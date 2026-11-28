@@ -3576,6 +3576,318 @@ mod c2_physical_tests {
     fn make_meter_with(total: u64, scanned: u64) -> MixedWorkMeter<'static> {
         MixedWorkMeter::new(total, u64::MAX, scanned, &NeverCancel)
     }
+    // PERF07B_TESTS_BEGIN
+    use crate::segment::postings::perf07b_observation;
+
+    // P01 — certified document/frequency access keeps the exact logical work,
+    // callbacks, scores and candidate-ledger release of the ordinary path.
+    #[test]
+    fn perf07b_p01_certified_work_and_ledger_parity() {
+        use crate::search::score::c3_score_observation;
+
+        let (_index, snapshot) = index(20);
+        let guard = snapshot.open_segment_reader(0).expect("guard");
+        let reader = guard.reader();
+        let mut live = vec![true; reader.doc_count() as usize];
+        for (position, flag) in live.iter_mut().enumerate() {
+            if position % 3 == 0 {
+                *flag = false;
+            }
+        }
+        let expected_live: Vec<u64> = vec![1, 2, 4, 5, 7, 8, 10, 11, 13, 14, 16, 17, 19];
+        assert_eq!(
+            (0..live.len() as u64)
+                .filter(|doc| live[*doc as usize])
+                .collect::<Vec<u64>>(),
+            expected_live,
+            "the effective-live mask is the deterministic test input"
+        );
+        let live_rows: Vec<Rc<Vec<bool>>> = vec![Rc::new(live.clone())];
+        let readers = [reader];
+        let inputs = strict_inputs(&readers, &live_rows[0]);
+        let field_id = reader.schema().field_id("grp").expect("grp field");
+        let cert = inputs
+            .stats
+            .field(field_id)
+            .expect("grp stats")
+            .certify_deferred("common")
+            .expect("the 13-live-doc /grp/common fixture is certifiable");
+
+        // Guarantee a real, complete priming of this owner's proof through the
+        // production cursor; no synthetic state is fabricated.
+        {
+            let entry = reader
+                .dictionary()
+                .expect("dictionary")
+                .lookup(field_id, "common")
+                .expect("grp/common")
+                .clone();
+            let mut priming = reader
+                .postings_for_entry(&entry)
+                .expect("open")
+                .into_doc_freq();
+            while priming.next().expect("priming decode").is_some() {}
+        }
+
+        struct Row {
+            total: u64,
+            scanned: u64,
+            failure: Option<(u64, u64)>,
+            callbacks: usize,
+            meter_total: u64,
+            forced_reads: u64,
+        }
+        let rows = [
+            Row {
+                total: u64::MAX,
+                scanned: 10,
+                failure: Some((10, 11)),
+                callbacks: 0,
+                meter_total: 20,
+                forced_reads: 55,
+            },
+            Row {
+                total: u64::MAX,
+                scanned: 19,
+                failure: Some((19, 20)),
+                callbacks: 0,
+                meter_total: 38,
+                forced_reads: 100,
+            },
+            Row {
+                total: u64::MAX,
+                scanned: 20,
+                failure: None,
+                callbacks: 13,
+                meter_total: 53,
+                forced_reads: 100,
+            },
+            Row {
+                total: u64::MAX,
+                scanned: 21,
+                failure: None,
+                callbacks: 13,
+                meter_total: 53,
+                forced_reads: 100,
+            },
+            Row {
+                total: 52,
+                scanned: 20,
+                failure: Some((52, 53)),
+                callbacks: 0,
+                meter_total: 40,
+                forced_reads: 100,
+            },
+            Row {
+                total: 53,
+                scanned: 20,
+                failure: None,
+                callbacks: 13,
+                meter_total: 53,
+                forced_reads: 100,
+            },
+        ];
+
+        let mut primaries = 0usize;
+        let mut recoveries = 0usize;
+        for row in rows {
+            let label = format!("total={} scanned={}", row.total, row.scanned);
+            let mut eager_scores: Option<Vec<u64>> = None;
+            for (visitor, force) in [
+                ("eager", true),
+                ("eager", false),
+                ("deferred", true),
+                ("deferred", false),
+            ] {
+                let mut budget = make_budget();
+                let mut meter = MixedWorkMeter::new(row.total, u64::MAX, row.scanned, &NeverCancel);
+                let mut observed: Vec<u64> = Vec::new();
+                let mut scores: Vec<u64> = Vec::new();
+                let mut tfs: Vec<u64> = Vec::new();
+                c2_observation::reset();
+                c3_score_observation::reset();
+                perf07b_observation::reset();
+                let guard = force
+                    .then(crate::segment::postings::perf07b_observation::ForceValidationGuard::arm);
+                let result = if visitor == "eager" {
+                    visit_strict_term_scored_with(
+                        reader,
+                        &inputs.leaves,
+                        &inputs.expansion,
+                        &inputs.stats,
+                        &inputs.positive,
+                        0,
+                        &live,
+                        &mut budget,
+                        &mut meter,
+                        &NeverCancel,
+                        |doc_id, score, matched, _| {
+                            assert_eq!(matched, 13, "{label}: matched count");
+                            assert!(score.is_finite(), "{label}: finite score");
+                            observed.push(doc_id);
+                            scores.push(score.to_bits());
+                            Ok(())
+                        },
+                    )
+                } else {
+                    visit_strict_term_deferred_with(
+                        reader,
+                        &inputs.leaves,
+                        &inputs.expansion,
+                        &inputs.stats,
+                        &inputs.positive,
+                        0,
+                        &live,
+                        &mut budget,
+                        &mut meter,
+                        &NeverCancel,
+                        &cert,
+                        |doc_id, tf, matched, _| {
+                            assert_eq!(matched, 13, "{label}: matched count");
+                            observed.push(doc_id);
+                            tfs.push(tf.get());
+                            Ok(())
+                        },
+                    )
+                };
+                drop(guard);
+                let counts = perf07b_observation::counts();
+                if force {
+                    assert_eq!(
+                        counts.position_varints, row.forced_reads,
+                        "{label}/{visitor}/forced: positional reads"
+                    );
+                    assert_eq!(counts.position_bytes, row.forced_reads);
+                    assert_eq!(counts.cache_hits, 0, "{label}/{visitor}/forced: no hit");
+                } else {
+                    assert_eq!(
+                        counts.position_varints, 0,
+                        "{label}/{visitor}/certified: no positional reads"
+                    );
+                    assert_eq!(counts.cache_hits, 1, "{label}/{visitor}/certified: hit");
+                }
+
+                match row.failure {
+                    Some((limit, requested)) => {
+                        match result.expect_err("this row must be rejected") {
+                            SearchError::ResourceLimit {
+                                limit: got_limit,
+                                requested: got_requested,
+                            } => assert_eq!(
+                                (got_limit, got_requested),
+                                (limit, requested),
+                                "{label}/{visitor}: exact resource payload"
+                            ),
+                            other => panic!(
+                                "{label}/{visitor}: expected {limit}/{requested}, got {other:?}"
+                            ),
+                        }
+                    }
+                    None => {
+                        result.expect("this row must succeed");
+                        assert_eq!(observed, expected_live, "{label}/{visitor}: live order");
+                        if visitor == "deferred" {
+                            assert!(
+                                tfs.iter().all(|tf| *tf == 1),
+                                "{label}/{visitor}: deferred tf is the literal 1"
+                            );
+                        }
+                    }
+                }
+                assert_eq!(
+                    meter.total_used(),
+                    row.meter_total,
+                    "{label}/{visitor}: work"
+                );
+                assert_eq!(
+                    observed.len(),
+                    row.callbacks,
+                    "{label}/{visitor}: callbacks"
+                );
+                assert_eq!(
+                    budget.segment_entries, 0,
+                    "{label}/{visitor}: entries released"
+                );
+                assert_eq!(budget.segment_bytes, 0, "{label}/{visitor}: bytes released");
+                assert_eq!(budget.global_bytes, 0, "{label}/{visitor}: global released");
+                if visitor == "eager" && row.failure.is_none() {
+                    match &eager_scores {
+                        None => eager_scores = Some(scores.clone()),
+                        Some(reference) => assert_eq!(
+                            &scores, reference,
+                            "{label}: certified scores keep the ordinary bits"
+                        ),
+                    }
+                }
+                primaries += 1;
+
+                // Immediate ordinary recovery on the same budget and reader.
+                let mut recovery_meter = MixedWorkMeter::new(53, u64::MAX, 20, &NeverCancel);
+                let mut recovered: Vec<u64> = Vec::new();
+                perf07b_observation::reset();
+                let recovered_result = if visitor == "eager" {
+                    visit_strict_term_scored_with(
+                        reader,
+                        &inputs.leaves,
+                        &inputs.expansion,
+                        &inputs.stats,
+                        &inputs.positive,
+                        0,
+                        &live,
+                        &mut budget,
+                        &mut recovery_meter,
+                        &NeverCancel,
+                        |doc_id, _, _, _| {
+                            recovered.push(doc_id);
+                            Ok(())
+                        },
+                    )
+                } else {
+                    visit_strict_term_deferred_with(
+                        reader,
+                        &inputs.leaves,
+                        &inputs.expansion,
+                        &inputs.stats,
+                        &inputs.positive,
+                        0,
+                        &live,
+                        &mut budget,
+                        &mut recovery_meter,
+                        &NeverCancel,
+                        &cert,
+                        |doc_id, _, _, _| {
+                            recovered.push(doc_id);
+                            Ok(())
+                        },
+                    )
+                };
+                recovered_result.expect("recovery succeeds");
+                assert_eq!(
+                    recovered, expected_live,
+                    "{label}/{visitor}: recovery order"
+                );
+                assert_eq!(
+                    recovery_meter.total_used(),
+                    53,
+                    "{label}/{visitor}: recovery work"
+                );
+                assert_eq!(
+                    perf07b_observation::counts().position_varints,
+                    0,
+                    "{label}/{visitor}: recovery reads no positions"
+                );
+                assert_eq!(budget.segment_entries, 0);
+                assert_eq!(budget.segment_bytes, 0);
+                assert_eq!(budget.global_bytes, 0);
+                recoveries += 1;
+            }
+        }
+
+        assert_eq!(primaries, 24, "P01 twenty-four primary calls");
+        assert_eq!(recoveries, 24, "P01 twenty-four recoveries");
+        eprintln!("PERF07B P01 primaries={primaries} recoveries={recoveries} evaluator_calls=48");
+    }
+    // PERF07B_TESTS_END
 }
 
 #[cfg(test)]

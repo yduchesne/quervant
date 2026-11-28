@@ -19249,5 +19249,832 @@ mod c2_tests {
         assert_eq!(rows, 6, "six exact boundaries");
         eprintln!("PERF07-A U06 rows={rows}");
     }
+    // PERF07B_TESTS_BEGIN
+    use crate::segment::error::SegmentError;
+    use crate::segment::postings::perf07b_observation;
+
+    /// One PERF-07-B query-shape row.
+    struct Q01Row {
+        label: &'static str,
+        query: fn() -> Query,
+        matching: Vec<usize>,
+        first_positions: u64,
+        repeat_positions: u64,
+        repeat_hits: u64,
+    }
+
+    fn q01_rows() -> Vec<Q01Row> {
+        let even: Vec<usize> = (0..40).filter(|index| index % 2 == 0).collect();
+        let all: Vec<usize> = (0..40).collect();
+        vec![
+            Q01Row {
+                label: "keyword",
+                query: term_common,
+                matching: all.clone(),
+                first_positions: 200,
+                repeat_positions: 0,
+                repeat_hits: 1,
+            },
+            Q01Row {
+                label: "text",
+                query: term_body,
+                matching: even.clone(),
+                first_positions: 100,
+                repeat_positions: 0,
+                repeat_hits: 1,
+            },
+            Q01Row {
+                label: "and",
+                query: || Query::And(vec![term_body()]),
+                matching: even.clone(),
+                first_positions: 100,
+                repeat_positions: 0,
+                repeat_hits: 1,
+            },
+            Q01Row {
+                label: "prefix",
+                query: || Query::Prefix {
+                    field: "body".to_owned(),
+                    prefix: "alp".to_owned(),
+                },
+                matching: even.clone(),
+                first_positions: 100,
+                repeat_positions: 0,
+                repeat_hits: 1,
+            },
+            Q01Row {
+                label: "or",
+                query: || {
+                    Query::Or(vec![
+                        term_body(),
+                        Query::Term {
+                            field: "body".to_owned(),
+                            value: FieldValue::Text("gamma".to_owned()),
+                        },
+                    ])
+                },
+                matching: all.clone(),
+                first_positions: 200,
+                repeat_positions: 0,
+                repeat_hits: 2,
+            },
+            Q01Row {
+                label: "phrase",
+                query: || Query::Phrase {
+                    field: "body".to_owned(),
+                    terms: vec!["alpha".to_owned(), "beta".to_owned()],
+                },
+                matching: even.clone(),
+                first_positions: 200,
+                repeat_positions: 200,
+                repeat_hits: 0,
+            },
+            Q01Row {
+                label: "reverse-phrase",
+                query: || Query::Phrase {
+                    field: "body".to_owned(),
+                    terms: vec!["beta".to_owned(), "alpha".to_owned()],
+                },
+                matching: Vec::new(),
+                first_positions: 200,
+                repeat_positions: 200,
+                repeat_hits: 0,
+            },
+            Q01Row {
+                label: "absent",
+                query: term_absent,
+                matching: Vec::new(),
+                first_positions: 0,
+                repeat_positions: 0,
+                repeat_hits: 0,
+            },
+        ]
+    }
+
+    fn q01_expected_keys(matching: &[usize], direction: SortDirection, k: usize) -> Vec<String> {
+        let mut keys: Vec<String> = matching.iter().map(|index| bounded_key(*index)).collect();
+        if matches!(direction, SortDirection::Desc) {
+            keys.reverse();
+        }
+        keys.truncate(k);
+        keys
+    }
+
+    fn q01_projected_doc_id(hit: &ProjectedHit) -> String {
+        let (_, values) = hit
+            .fields
+            .iter()
+            .find(|(name, _)| name == "doc_id")
+            .expect("projected doc_id");
+        match values {
+            FieldValues::Single(FieldValue::Keyword(value)) => value.clone(),
+            other => panic!("projected doc_id must be a keyword: {other:?}"),
+        }
+    }
+
+    // Q01 — every query shape keeps its literal results and only eligible
+    // non-positional consumers reuse a proof.
+    #[test]
+    fn perf07b_q01_query_shapes_and_nonpositional_reuse() {
+        let rows = q01_rows();
+        let mut row_count = 0usize;
+        let mut searches = 0usize;
+        for row in &rows {
+            for direction in [SortDirection::Asc, SortDirection::Desc] {
+                let label = format!("{}/{:?}", row.label, direction);
+                let fixture = Fixture::new(&[documents(40)]);
+                assert_eq!(fixture.snapshot.segment_count(), 1, "{label}: one segment");
+                let query = (row.query)();
+                let request = request(query, 3, doc_id_sort(direction, MissingValuePosition::Last));
+                let expected_keys = q01_expected_keys(&row.matching, direction, 3);
+
+                perf07b_observation::reset();
+                let first = fixture
+                    .searcher(SearchLimits::default(), TopKDuplicateConfig::default())
+                    .search(&request, &Budgets::new(), &NeverCancel)
+                    .expect("first ordinary search");
+                let cold = perf07b_observation::counts();
+                assert_eq!(
+                    cold.position_varints, row.first_positions,
+                    "{label}: first ordinary positional reads"
+                );
+                assert_eq!(
+                    cold.position_bytes, row.first_positions,
+                    "{label}: first ordinary positional bytes"
+                );
+                assert_eq!(cold.cache_hits, 0, "{label}: first ordinary is cold");
+                searches += 1;
+
+                perf07b_observation::reset();
+                let forced = {
+                    let _guard =
+                        crate::segment::postings::perf07b_observation::ForceValidationGuard::arm();
+                    fixture
+                        .searcher(SearchLimits::default(), TopKDuplicateConfig::default())
+                        .search(&request, &Budgets::new(), &NeverCancel)
+                        .expect("forced reference search")
+                };
+                let forced_counts = perf07b_observation::counts();
+                assert_eq!(
+                    forced_counts.position_varints, row.first_positions,
+                    "{label}: forced reference positional reads"
+                );
+                assert_eq!(
+                    forced_counts.cache_hits, 0,
+                    "{label}: forced reference never hits"
+                );
+                searches += 1;
+
+                perf07b_observation::reset();
+                let reuse = fixture
+                    .searcher(SearchLimits::default(), TopKDuplicateConfig::default())
+                    .search(&request, &Budgets::new(), &NeverCancel)
+                    .expect("repeated ordinary search");
+                let warm = perf07b_observation::counts();
+                assert_eq!(
+                    warm.position_varints, row.repeat_positions,
+                    "{label}: repeated ordinary positional reads"
+                );
+                assert_eq!(
+                    warm.position_bytes, row.repeat_positions,
+                    "{label}: repeated ordinary positional bytes"
+                );
+                assert_eq!(warm.cache_hits, row.repeat_hits, "{label}: repeated hits");
+                searches += 1;
+
+                for (name, response) in [("first", &first), ("forced", &forced), ("reuse", &reuse)]
+                {
+                    assert_eq!(
+                        response.total_hits,
+                        row.matching.len() as u64,
+                        "{label}/{name}: literal total"
+                    );
+                    let keys: Vec<String> = response
+                        .hits
+                        .iter()
+                        .map(|hit| hit.key.as_str().to_owned())
+                        .collect();
+                    assert_eq!(keys, expected_keys, "{label}/{name}: ordered keys");
+                    for hit in &response.hits {
+                        assert_eq!(
+                            q01_projected_doc_id(hit),
+                            hit.key.as_str(),
+                            "{label}/{name}: projected doc_id"
+                        );
+                    }
+                    if row.matching.is_empty() {
+                        assert!(response.hits.is_empty(), "{label}/{name}: empty page");
+                        assert!(response.next_cursor.is_none(), "{label}/{name}: no cursor");
+                    } else {
+                        assert!(!response.hits.is_empty(), "{label}/{name}: hits");
+                        assert!(
+                            response.next_cursor.is_some(),
+                            "{label}/{name}: a next page exists"
+                        );
+                    }
+                }
+                c3_assert_full_response(&forced, &first, &format!("{label}/forced"));
+                c3_assert_full_response(&reuse, &first, &format!("{label}/reuse"));
+                row_count += 1;
+            }
+        }
+        assert_eq!(row_count, 16, "Q01 sixteen rows");
+        assert_eq!(searches, 48, "Q01 48 searches");
+        eprintln!("PERF07B Q01 rows={row_count} searches={searches}");
+    }
+
+    fn q02_limits(entries: u64, bytes: u64, scanned: u64) -> SearchLimits {
+        SearchLimits::default()
+            .with_max_segment_candidate_entries(entries)
+            .expect("entries")
+            .with_max_total_candidate_bytes(bytes)
+            .expect("bytes")
+            .with_max_scanned_posting_occurrences(scanned)
+            .expect("scanned")
+    }
+
+    fn q02_error(result: SearchResult<UnifiedResponse>, expected: (u64, u64), label: &str) {
+        match result {
+            Err(SearchError::ResourceLimit { limit, requested }) => {
+                assert_eq!(
+                    (limit, requested),
+                    expected,
+                    "{label}: literal resource payload"
+                );
+            }
+            Err(other) => panic!("{label}: expected ResourceLimit {expected:?}, got {other:?}"),
+            Ok(_) => panic!("{label}: expected ResourceLimit {expected:?}, got success"),
+        }
+    }
+
+    // Q02 — exact resource payloads, error precedence and same-snapshot recovery.
+    #[test]
+    fn perf07b_q02_query_limits_and_same_snapshot_recovery() {
+        let fixture = Fixture::new(&[body_documents(12)]);
+        let request = request_asc(term_body(), 10);
+        let config = TopKDuplicateConfig::default();
+        let control_limits = q02_limits(36, 1536, 30);
+        let mut searches = 0usize;
+
+        // Healthy control under E36/B1536/S30 primes the real proof.
+        reset_witnesses();
+        let control = run_with(&fixture, &request, control_limits, config).expect("control");
+        searches += 1;
+        assert_eq!(control.total_hits, 12, "control literal total");
+        assert_eq!(
+            control
+                .hits
+                .iter()
+                .map(|hit| hit.key.as_str().to_owned())
+                .collect::<Vec<_>>(),
+            expected_ascending_keys(12, 10),
+            "control literal first ten keys"
+        );
+        assert!(
+            control.hits.iter().all(|hit| hit.score.is_some()),
+            "control returns BM25 scores"
+        );
+        assert!(control.next_cursor.is_some(), "control has a next page");
+
+        let rows: [(&str, SearchLimits, (u64, u64)); 3] = [
+            ("E", q02_limits(35, 1536, 30), (35, 36)),
+            ("B", q02_limits(36, 1535, 30), (1535, 1536)),
+            ("S", q02_limits(36, 1536, 29), (29, 30)),
+        ];
+        let mut primaries = 0usize;
+        let mut recoveries = 0usize;
+
+        for (label, limits, expected) in rows {
+            // Forced validation reference: all 30 occurrences are read.
+            perf07b_observation::reset();
+            let forced = {
+                let _guard =
+                    crate::segment::postings::perf07b_observation::ForceValidationGuard::arm();
+                run_with(&fixture, &request, limits, config)
+            };
+            let forced_counts = perf07b_observation::counts();
+            q02_error(forced, expected, &format!("{label}/forced"));
+            assert_eq!(
+                forced_counts.position_varints, 150,
+                "{label}/forced: 150 positional reads"
+            );
+            assert_eq!(forced_counts.position_bytes, 150);
+            primaries += 1;
+            // Immediate recovery on the same snapshot.
+            perf07b_observation::reset();
+            let recovered = run_with(&fixture, &request, control_limits, config)
+                .expect("recovery after forced failure");
+            assert_eq!(
+                perf07b_observation::counts().position_varints,
+                0,
+                "{label}/forced recovery: no positional reads"
+            );
+            c3_assert_full_response(&recovered, &control, &format!("{label}/forced recovery"));
+            recoveries += 1;
+
+            // Certified mode: identical error payload with no positional reads.
+            perf07b_observation::reset();
+            let certified = run_with(&fixture, &request, limits, config);
+            let certified_counts = perf07b_observation::counts();
+            q02_error(certified, expected, &format!("{label}/certified"));
+            assert_eq!(
+                certified_counts.position_varints, 0,
+                "{label}/certified: no positional reads"
+            );
+            assert_eq!(certified_counts.cache_hits, 1, "{label}/certified: one hit");
+            primaries += 1;
+            perf07b_observation::reset();
+            let recovered = run_with(&fixture, &request, control_limits, config)
+                .expect("recovery after certified failure");
+            assert_eq!(
+                perf07b_observation::counts().position_varints,
+                0,
+                "{label}/certified recovery: no positional reads"
+            );
+            c3_assert_full_response(&recovered, &control, &format!("{label}/certified recovery"));
+            recoveries += 1;
+        }
+
+        // The X row itself under both modes.
+        for (label, forced_mode) in [("X/forced", true), ("X/certified", false)] {
+            perf07b_observation::reset();
+            let response = if forced_mode {
+                let _guard =
+                    crate::segment::postings::perf07b_observation::ForceValidationGuard::arm();
+                run_with(&fixture, &request, control_limits, config)
+            } else {
+                run_with(&fixture, &request, control_limits, config)
+            }
+            .expect("X row succeeds");
+            let counts = perf07b_observation::counts();
+            if forced_mode {
+                assert_eq!(
+                    counts.position_varints, 150,
+                    "{label}: forced reads positions"
+                );
+            } else {
+                assert_eq!(counts.position_varints, 0, "{label}: certified reads none");
+                assert_eq!(counts.cache_hits, 1, "{label}: certified hit");
+            }
+            c3_assert_full_response(&response, &control, label);
+            primaries += 1;
+        }
+
+        assert_eq!(control_limits.max_scanned_posting_occurrences(), 30);
+        assert_eq!(primaries, 8, "Q02 eight primary calls");
+        assert_eq!(recoveries, 6, "Q02 six recoveries");
+        searches += primaries + recoveries;
+        assert_eq!(searches, 15, "Q02 fifteen searches");
+        eprintln!("PERF07B Q02 searches={searches} primaries={primaries} recoveries={recoveries}");
+    }
+
+    // Q03 — cancellation poll parity between forced and certified access.
+    #[test]
+    fn perf07b_q03_cancel_poll_parity() {
+        let fixture = Fixture::new(&[body_documents(40)]);
+        let request = request_asc(term_body(), 3);
+        let config = exact_set_config_threshold_one();
+        let limits = SearchLimits::default();
+
+        // Healthy control.
+        crate::search::score::c3_score_observation::reset();
+        perf07b_observation::reset();
+        let control = fixture
+            .searcher(limits, config)
+            .search(&request, &Budgets::new(), &NeverCancel)
+            .expect("control");
+        assert_eq!(control.total_hits, 40, "control total");
+        assert_eq!(
+            control
+                .hits
+                .iter()
+                .map(|hit| hit.key.as_str().to_owned())
+                .collect::<Vec<_>>(),
+            vec!["doc000000", "doc000001", "doc000002"],
+            "control literal keys"
+        );
+        assert_eq!(
+            crate::search::score::c3_score_observation::calls(),
+            3,
+            "control actual BM25 calls"
+        );
+        assert_eq!(
+            perf07b_observation::counts().cache_hits,
+            0,
+            "control is cold"
+        );
+
+        // Forced probe: measure the real poll count P.
+        let probe = CancelAfter {
+            polls: AtomicU64::new(0),
+            cancel_at: 0,
+        };
+        perf07b_observation::reset();
+        let forced_probe = {
+            let _guard = crate::segment::postings::perf07b_observation::ForceValidationGuard::arm();
+            fixture
+                .searcher(limits, config)
+                .search(&request, &Budgets::new(), &probe)
+                .expect("forced probe")
+        };
+        let p = probe.polls.load(Ordering::Relaxed);
+        assert!(p > 0 && p <= 4096, "forced probe poll count in range: {p}");
+        assert_eq!(
+            perf07b_observation::counts().position_varints,
+            500,
+            "forced probe reads all 500 positional components"
+        );
+        c3_assert_full_response(&forced_probe, &control, "forced probe");
+
+        // Certified probe: identical response and poll count, zero positions.
+        let certified_probe_cancel = CancelAfter {
+            polls: AtomicU64::new(0),
+            cancel_at: 0,
+        };
+        perf07b_observation::reset();
+        let certified_probe = fixture
+            .searcher(limits, config)
+            .search(&request, &Budgets::new(), &certified_probe_cancel)
+            .expect("certified probe");
+        assert_eq!(
+            certified_probe_cancel.polls.load(Ordering::Relaxed),
+            p,
+            "certified probe poll count equals P"
+        );
+        assert_eq!(
+            perf07b_observation::counts().position_varints,
+            0,
+            "certified probe reads no positions"
+        );
+        assert_eq!(perf07b_observation::counts().cache_hits, 1, "certified hit");
+        c3_assert_full_response(&certified_probe, &control, "certified probe");
+
+        // Sweep every cancellation point in both modes.
+        let mut pairs = 0usize;
+        for cancel_at in 1..=p + 1 {
+            let forced_cancel = CancelAfter {
+                polls: AtomicU64::new(0),
+                cancel_at,
+            };
+            perf07b_observation::reset();
+            let forced = {
+                let _guard =
+                    crate::segment::postings::perf07b_observation::ForceValidationGuard::arm();
+                fixture
+                    .searcher(limits, config)
+                    .search(&request, &Budgets::new(), &forced_cancel)
+            };
+            let forced_polls = forced_cancel.polls.load(Ordering::Relaxed);
+            let forced_positions = perf07b_observation::counts().position_varints;
+
+            let certified_cancel = CancelAfter {
+                polls: AtomicU64::new(0),
+                cancel_at,
+            };
+            perf07b_observation::reset();
+            let certified = fixture.searcher(limits, config).search(
+                &request,
+                &Budgets::new(),
+                &certified_cancel,
+            );
+            let certified_polls = certified_cancel.polls.load(Ordering::Relaxed);
+            let certified_positions = perf07b_observation::counts().position_varints;
+
+            assert_eq!(
+                forced_polls, certified_polls,
+                "cancel_at={cancel_at}: identical poll counts"
+            );
+            assert_eq!(
+                certified_positions, 0,
+                "cancel_at={cancel_at}: certified mode reads no positions"
+            );
+            if cancel_at <= p {
+                assert!(
+                    matches!(forced, Err(SearchError::Cancelled)),
+                    "cancel_at={cancel_at}: forced exact Cancelled"
+                );
+                assert!(
+                    matches!(certified, Err(SearchError::Cancelled)),
+                    "cancel_at={cancel_at}: certified exact Cancelled"
+                );
+                assert!(
+                    forced_positions <= 500,
+                    "cancel_at={cancel_at}: observed ordinary prefix within the extent"
+                );
+            } else {
+                let forced = forced.expect("final cancel point succeeds");
+                let certified = certified.expect("final cancel point succeeds");
+                c3_assert_full_response(
+                    &forced,
+                    &control,
+                    &format!("cancel_at={cancel_at}/forced"),
+                );
+                c3_assert_full_response(
+                    &certified,
+                    &control,
+                    &format!("cancel_at={cancel_at}/certified"),
+                );
+            }
+            pairs += 1;
+        }
+        assert_eq!(pairs as u64, p + 1, "one pair per cancellation point");
+
+        // Pre-cancelled flags in both modes, then a healthy recovery.
+        let flag = CancellationFlag::new();
+        flag.cancel();
+        perf07b_observation::reset();
+        let forced_flag = {
+            let _guard = crate::segment::postings::perf07b_observation::ForceValidationGuard::arm();
+            fixture
+                .searcher(limits, config)
+                .search(&request, &Budgets::new(), &flag)
+        };
+        assert!(matches!(forced_flag, Err(SearchError::Cancelled)));
+        perf07b_observation::reset();
+        let certified_flag =
+            fixture
+                .searcher(limits, config)
+                .search(&request, &Budgets::new(), &flag);
+        assert!(matches!(certified_flag, Err(SearchError::Cancelled)));
+        assert_eq!(perf07b_observation::counts().position_varints, 0);
+
+        perf07b_observation::reset();
+        let recovery = fixture
+            .searcher(limits, config)
+            .search(&request, &Budgets::new(), &NeverCancel)
+            .expect("healthy recovery");
+        assert_eq!(
+            perf07b_observation::counts().position_varints,
+            0,
+            "recovery reuses the retained proof"
+        );
+        c3_assert_full_response(&recovery, &control, "recovery");
+
+        let total = 2 * (p + 1) + 6;
+        eprintln!("PERF07B Q03 P={p} pairs={pairs} searches={total}");
+    }
+
+    // ---- Q04 fixtures -------------------------------------------------------
+
+    /// Open the pristine single-segment corpus and return the real
+    /// `grp/common` postings extent.
+    fn q04_entry(pristine: &[u8]) -> (u64, u64, u64) {
+        let reader = crate::segment::SegmentReader::open(
+            pristine.to_vec(),
+            crate::segment::SegmentLimits::default(),
+        )
+        .expect("pristine segment");
+        let field = reader.schema().field_id("grp").expect("grp field");
+        let entry = reader
+            .dictionary()
+            .expect("dictionary")
+            .lookup(field, "common")
+            .expect("grp/common")
+            .clone();
+        (entry.postings_offset, entry.postings_length, entry.doc_freq)
+    }
+
+    /// The final matching posting's position length: relative payload byte 214.
+    fn q04_corrupt_position_length(copied: &mut CopiedSegment, offset: u64, length: u64) {
+        assert_eq!(length, 218, "grp/common compact-short positional payload");
+        let start = usize::try_from(offset).expect("postings offset");
+        let body = copied.body_mut(crate::segment::SectionKind::Postings);
+        let original_len = body.len();
+        let payload = &body[start..start + 218];
+        assert_eq!(&payload[0..8], &[7u8, 1, 30, 30, 30, 30, 0x96, 0x01]);
+        assert_eq!(payload[8], 0, "first document delta");
+        assert!(payload[9..38].iter().all(|byte| *byte == 1));
+        assert!(payload[38..68].iter().all(|byte| *byte == 1));
+        assert_eq!(payload[68..218].len(), 150);
+        assert_eq!(payload[214], 1, "guard the final position length");
+        body[start + 214] = 0;
+        assert_eq!(body.len(), original_len, "payload length unchanged");
+    }
+
+    fn q04_expected_error(result: SearchResult<UnifiedResponse>, expected: &Expect04, label: &str) {
+        let error = match result {
+            Ok(_) => panic!("{label}: expected {expected:?}, got success"),
+            Err(error) => error,
+        };
+        match (error, expected) {
+            (
+                SearchError::Segment(SegmentError::Corrupt { context, detail }),
+                Expect04::SegmentCorrupt(c, d),
+            ) => {
+                assert_eq!(context, *c, "{label}: context");
+                assert_eq!(detail, *d, "{label}: detail");
+            }
+            (
+                SearchError::Segment(SegmentError::InvalidUtf8 { context, .. }),
+                Expect04::SegmentUtf8(c),
+            ) => assert_eq!(context, *c, "{label}: context"),
+            (
+                SearchError::Index(crate::index::IndexError::Segment(SegmentError::InvalidUtf8 {
+                    context,
+                    ..
+                })),
+                Expect04::IndexUtf8(c),
+            ) => assert_eq!(context, *c, "{label}: context"),
+            (SearchError::ResourceLimit { limit, requested }, Expect04::Limit(l, r)) => {
+                assert_eq!((limit, requested), (*l, *r), "{label}: resource payload");
+            }
+            (other, want) => panic!("{label}: expected {want:?}, got {other:?}"),
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Expect04 {
+        SegmentCorrupt(&'static str, &'static str),
+        SegmentUtf8(&'static str),
+        IndexUtf8(&'static str),
+        Limit(u64, u64),
+    }
+
+    // Q04 — positional corruption and error precedence are unchanged by reuse.
+    #[test]
+    fn perf07b_q04_position_corruption_and_error_precedence() {
+        let mut corpus = documents(30);
+        corpus.extend(other_documents(2, 30));
+        let fixture = Fixture::new(&[corpus]);
+        assert_eq!(fixture.snapshot.segment_count(), 1, "one segment");
+        let pristine = fixture.snapshot.segments()[0].bytes().to_vec();
+        let (offset, length, doc_freq) = q04_entry(&pristine);
+        assert_eq!(doc_freq, 30, "grp/common document frequency");
+        assert_eq!(length, 218, "grp/common extent");
+        let request = request_asc(term_common(), 3);
+        let mut searches = 0usize;
+        let mut controls = 0usize;
+
+        // Healthy control before the matrix.
+        let healthy_copied = CopiedSegment::parse(&pristine);
+        let healthy = c2_f1_snapshot("perf07b-q04-healthy-a", &healthy_copied, pristine.clone());
+        let healthy_control = c2_f1_run_snapshot(&fixture, &healthy, &request).expect("healthy");
+        assert_eq!(healthy_control.total_hits, 30, "healthy control total");
+        searches += 1;
+
+        struct Row04 {
+            label: &'static str,
+            position: bool,
+            doc_key: bool,
+            column: bool,
+            expect: Expect04,
+            reads: [u64; 3],
+        }
+
+        let rows = [
+            Row04 {
+                label: "P29",
+                position: true,
+                doc_key: false,
+                column: false,
+                expect: Expect04::SegmentCorrupt("postings", "zero position length"),
+                reads: [147, 147, 147],
+            },
+            Row04 {
+                label: "P29+D0",
+                position: true,
+                doc_key: true,
+                column: false,
+                expect: Expect04::SegmentCorrupt("postings", "zero position length"),
+                reads: [147, 147, 147],
+            },
+            Row04 {
+                label: "C0+P29+D0",
+                position: true,
+                doc_key: true,
+                column: true,
+                expect: Expect04::IndexUtf8("keyword"),
+                reads: [0, 0, 0],
+            },
+            Row04 {
+                label: "D0",
+                position: false,
+                doc_key: true,
+                column: false,
+                expect: Expect04::SegmentUtf8("doc key"),
+                reads: [150, 0, 150],
+            },
+            Row04 {
+                label: "Early-cap+P29",
+                position: true,
+                doc_key: false,
+                column: false,
+                expect: Expect04::Limit(5, 6),
+                reads: [30, 30, 30],
+            },
+        ];
+
+        for row in &rows {
+            let mut copied = CopiedSegment::parse(&pristine);
+            if row.position {
+                q04_corrupt_position_length(&mut copied, offset, length);
+            }
+            if row.doc_key {
+                u12_corrupt_doc_key(&mut copied, 0);
+            }
+            if row.column {
+                u12_corrupt_sort_column(&mut copied, 0);
+            }
+            let snapshot = c2_f1_snapshot(
+                &format!("perf07b-q04-{}", row.label),
+                &copied,
+                copied.rebuild(),
+            );
+            let early_cap = row.label == "Early-cap+P29";
+
+            let run = |force: bool| -> (SearchResult<UnifiedResponse>, u64) {
+                perf07b_observation::reset();
+                let result = if early_cap {
+                    let limits = SearchLimits::default()
+                        .with_max_scanned_posting_occurrences(5)
+                        .expect("scanned limit");
+                    if force {
+                        let _guard = crate::segment::postings::perf07b_observation::ForceValidationGuard::arm(
+                        );
+                        UnifiedSearcher::new(&snapshot, &fixture.schema, &fixture.registry, limits)
+                            .with_topk_duplicate_config(TopKDuplicateConfig::default())
+                            .search(&request, &Budgets::new(), &NeverCancel)
+                    } else {
+                        UnifiedSearcher::new(&snapshot, &fixture.schema, &fixture.registry, limits)
+                            .with_topk_duplicate_config(TopKDuplicateConfig::default())
+                            .search(&request, &Budgets::new(), &NeverCancel)
+                    }
+                } else if force {
+                    let _guard =
+                        crate::segment::postings::perf07b_observation::ForceValidationGuard::arm();
+                    c2_f1_run_snapshot(&fixture, &snapshot, &request)
+                } else {
+                    c2_f1_run_snapshot(&fixture, &snapshot, &request)
+                };
+                (result, perf07b_observation::counts().position_varints)
+            };
+
+            let (first, first_reads) = run(false);
+            q04_expected_error(first, &row.expect, &format!("{}/first", row.label));
+            assert_eq!(
+                first_reads, row.reads[0],
+                "{}/first: positional reads",
+                row.label
+            );
+            searches += 1;
+
+            let (repeat, repeat_reads) = run(false);
+            q04_expected_error(repeat, &row.expect, &format!("{}/repeat", row.label));
+            assert_eq!(
+                repeat_reads, row.reads[1],
+                "{}/repeat: positional reads",
+                row.label
+            );
+            searches += 1;
+
+            let (forced, forced_reads) = run(true);
+            q04_expected_error(forced, &row.expect, &format!("{}/forced", row.label));
+            assert_eq!(
+                forced_reads, row.reads[2],
+                "{}/forced: positional reads",
+                row.label
+            );
+            searches += 1;
+
+            // Absent-group control on this mutated snapshot.
+            let absent_request = request_asc(term_absent(), 3);
+            perf07b_observation::reset();
+            let absent = c2_f1_run_snapshot(&fixture, &snapshot, &absent_request);
+            match &row.expect {
+                Expect04::IndexUtf8(_) => {
+                    q04_expected_error(absent, &row.expect, &format!("{}/absent", row.label));
+                }
+                _ => {
+                    let absent = absent.expect("absent-group control succeeds");
+                    assert_eq!(absent.total_hits, 0, "{}/absent: no matches", row.label);
+                    assert!(absent.hits.is_empty(), "{}/absent: empty page", row.label);
+                    assert!(
+                        perf07b_observation::counts().position_varints == 0,
+                        "{}/absent: no postings access",
+                        row.label
+                    );
+                }
+            }
+            controls += 1;
+        }
+
+        // Healthy control after the matrix, on the same healthy snapshot so the
+        // complete cursor identity is comparable (distinct snapshots differ).
+        let healthy_after = c2_f1_run_snapshot(&fixture, &healthy, &request).expect("healthy");
+        c3_assert_full_response(&healthy_after, &healthy_control, "healthy after");
+        searches += 1;
+        controls += 1;
+
+        assert_eq!(
+            searches, 17,
+            "Q04 fifteen primaries plus two healthy controls"
+        );
+        assert_eq!(
+            controls, 6,
+            "Q04 five absent controls plus one healthy control"
+        );
+        eprintln!("PERF07B Q04 primaries=15 controls={controls} searches=22");
+    }
+    // PERF07B_TESTS_END
 }
 // C2_TESTS_CLOSE_MARKER

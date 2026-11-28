@@ -6,9 +6,20 @@
 //! `freq` occurrence records when positional.
 
 use super::error::{SegmentError, SegmentResult};
-use super::format::{ByteReader, ByteWriter};
+use super::format::{ByteReader, ByteWriter, reserve_exact_vec};
 use super::limits::SegmentLimits;
+use super::metadata::{
+    MetadataBudget, MetadataMeter, MetadataReservation, capacity_bytes, element_bytes,
+};
 use crate::analysis::{Cancellation, NeverCancel};
+use std::sync::{Arc, Mutex};
+
+/// Fixed number of retained postings-validation identities per verified owner.
+///
+/// This is a deterministic bounded first implementation, not a measured optimum:
+/// lookup scans at most this many keys and never scales with dictionary
+/// cardinality or allocates.
+const POSTINGS_VALIDATION_SLOTS: usize = 64;
 
 /// Postings carry doc ids and frequencies only.
 pub const OCCURRENCE_DOC_ONLY: u8 = 0;
@@ -110,6 +121,8 @@ pub struct DocFreqPosting {
 #[derive(Debug)]
 pub struct DocFreqPostingsReader<'a> {
     inner: PostingsReader<'a>,
+    /// Frozen at conversion; never re-evaluated per posting.
+    detail: DecodeDetail,
 }
 
 /// Validated source shape shared by both encoders.
@@ -709,16 +722,261 @@ pub struct PostingsReader<'a> {
     limits: SegmentLimits,
     current: Option<Posting>,
     finished: bool,
+    /// True while no error or unwind has interrupted this cursor's history.
+    ///
+    /// Only a cursor whose complete ordinary traversal reached successful
+    /// terminal validation may publish a reusable proof. Any error, cancellation
+    /// or unwind disarms it permanently, including across a later apparent EOF.
+    validation_clean: bool,
+    /// Owner-bound proof-cache handle; present only on eligible positional
+    /// cursors opened through a checked verified-owner accessor.
+    validation: Option<PostingsValidationBinding<'a>>,
 }
 
 /// Whether the shared decoder materializes positional occurrences.
 ///
 /// The plan places this beside the decoder; Rust does not permit `enum` items
 /// inside an `impl` block, so it is a private item of this module.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DecodeDetail {
+    /// Materialize occurrences (the ordinary and phrase-capable path).
     Full,
+    /// Validate every positional field without materializing occurrences.
     DocFreq,
+    /// Skip positional payload access entirely; only legal after this owner has
+    /// retained a complete, error-free validation of the same immutable extent.
+    CertifiedDocFreq,
+}
+
+/// Exact identity of one retired postings-validation fact.
+///
+/// The owner fixes the immutable bytes, whole `SegmentLimits`, document count and
+/// required/optional feature interpretation. This key fixes the term extent and
+/// the validated dictionary count inside that owner, so a term name, a content
+/// digest or a selected subset of limits is never sufficient identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PostingsValidationKey {
+    /// Offset relative to this owner's POSTINGS body.
+    offset: u64,
+    /// Complete exact per-term payload extent.
+    length: u64,
+    /// Checked equal to the parsed posting count before attachment.
+    doc_freq: u64,
+}
+
+/// Bounded optional state of one owner's postings-validation facts.
+#[derive(Debug)]
+enum PostingsValidationState {
+    /// Nothing retained; no allocation has been attempted.
+    Empty,
+    /// Exactly `POSTINGS_VALIDATION_SLOTS` FIFO slots plus their live charge.
+    Ready {
+        /// Fixed-length table; never grows or shrinks after admission.
+        slots: Vec<Option<PostingsValidationKey>>,
+        /// Next FIFO replacement slot.
+        next: usize,
+        /// Retained-metadata reservation, released with the last owner `Arc`.
+        _reservation: MetadataReservation,
+    },
+    /// Sticky optional capacity/accounting refusal for this owner.
+    Unavailable,
+}
+
+/// Segment-private, owner-scoped cache of completed postings validations.
+///
+/// Every operation uses a single non-blocking `try_lock`. Contention and poison
+/// are ordinary cache misses: they add no query error, no wait, no retry and no
+/// cancellation poll, and poisoned contents are never recovered.
+#[derive(Debug)]
+pub(super) struct PostingsValidationCache {
+    state: Mutex<PostingsValidationState>,
+}
+
+/// Owner-bound authorisation to skip positional payload access for one extent.
+///
+/// Constructed only by [`PostingsReader::with_validation_cache`], whose sole
+/// production caller is the checked verified-owner accessor.
+#[derive(Debug)]
+struct PostingsValidationBinding<'a> {
+    cache: &'a PostingsValidationCache,
+    budget: &'a Arc<MetadataBudget>,
+    key: PostingsValidationKey,
+}
+
+impl PostingsValidationCache {
+    /// A cache with no retained fact and no allocation.
+    pub(super) fn new() -> Self {
+        Self {
+            state: Mutex::new(PostingsValidationState::Empty),
+        }
+    }
+
+    /// `count * size_of::<Option<PostingsValidationKey>>()` for the fixed table.
+    #[cfg(test)]
+    pub(super) fn table_bytes(&self) -> SegmentResult<u64> {
+        element_bytes::<Option<PostingsValidationKey>>(POSTINGS_VALIDATION_SLOTS as u64)
+    }
+
+    /// One non-blocking lookup; anything but a resident exact key is a miss.
+    fn contains(&self, key: PostingsValidationKey) -> bool {
+        match self.state.try_lock() {
+            Ok(state) => match &*state {
+                PostingsValidationState::Ready { slots, .. } => {
+                    slots.iter().flatten().any(|existing| *existing == key)
+                }
+                PostingsValidationState::Empty | PostingsValidationState::Unavailable => false,
+            },
+            Err(_) => false,
+        }
+    }
+
+    /// Best-effort FIFO publication of one completed validation fact.
+    ///
+    /// Skipping publication (contention, poison, sticky refusal) never changes a
+    /// query result: the caller already completed ordinary validation.
+    fn publish(
+        &self,
+        budget: &Arc<MetadataBudget>,
+        limits: &SegmentLimits,
+        key: PostingsValidationKey,
+    ) {
+        let Ok(mut state) = self.state.try_lock() else {
+            return;
+        };
+        match &mut *state {
+            PostingsValidationState::Unavailable => {}
+            PostingsValidationState::Ready { slots, next, .. } => {
+                if slots.iter().flatten().any(|existing| *existing == key) {
+                    return;
+                }
+                let index = *next % POSTINGS_VALIDATION_SLOTS;
+                if slots[index].is_some() {
+                    #[cfg(test)]
+                    perf07b_observation::record_cache_eviction();
+                }
+                slots[index] = Some(key);
+                *next = (*next + 1) % POSTINGS_VALIDATION_SLOTS;
+                #[cfg(test)]
+                perf07b_observation::record_inserted_key();
+            }
+            PostingsValidationState::Empty => match Self::try_create_table(budget, limits) {
+                Some((mut slots, reservation)) => {
+                    slots[0] = Some(key);
+                    *state = PostingsValidationState::Ready {
+                        slots,
+                        next: 1 % POSTINGS_VALIDATION_SLOTS,
+                        _reservation: reservation,
+                    };
+                    #[cfg(test)]
+                    {
+                        perf07b_observation::record_cache_admission();
+                        perf07b_observation::record_inserted_key();
+                    }
+                }
+                None => {
+                    *state = PostingsValidationState::Unavailable;
+                    #[cfg(test)]
+                    perf07b_observation::record_cache_refusal();
+                }
+            },
+        }
+    }
+
+    /// Reserve, charge, allocate and reconcile the one fixed table.
+    ///
+    /// Only allocation/capacity/accounting refusal returns `None`; a temporary
+    /// reservation or vector is released by its own RAII owner.
+    fn try_create_table(
+        budget: &Arc<MetadataBudget>,
+        limits: &SegmentLimits,
+    ) -> Option<(Vec<Option<PostingsValidationKey>>, MetadataReservation)> {
+        let count = POSTINGS_VALIDATION_SLOTS as u64;
+        let bytes = element_bytes::<Option<PostingsValidationKey>>(count).ok()?;
+        limits
+            .check_alloc::<Option<PostingsValidationKey>>(count)
+            .ok()?;
+        let mut meter = MetadataMeter::reserve(budget, bytes).ok()?;
+        meter
+            .charge_vec::<Option<PostingsValidationKey>>(count)
+            .ok()?;
+        #[cfg(test)]
+        if perf07b_observation::fire_fault(perf07b_observation::FaultPoint::TableAllocate) {
+            return None;
+        }
+        let mut slots: Vec<Option<PostingsValidationKey>> = Vec::new();
+        reserve_exact_vec(&mut slots, POSTINGS_VALIDATION_SLOTS, limits).ok()?;
+        for _ in 0..POSTINGS_VALIDATION_SLOTS {
+            slots.push(None);
+        }
+        let measured = capacity_bytes::<Option<PostingsValidationKey>>(slots.capacity()).ok()?;
+        #[cfg(test)]
+        if perf07b_observation::fire_fault(perf07b_observation::FaultPoint::TableFinalize) {
+            // Exercise the real meter refusal: the reserved value is exactly
+            // `bytes`, so one more measured byte must be rejected.
+            let requested = bytes.checked_add(1)?;
+            let _refused = meter.finalize(requested);
+            return None;
+        }
+        let reservation = meter.finalize(measured).ok()?;
+        Some((slots, reservation))
+    }
+
+    /// Test-only read-only state inspection; never recovers a poisoned guard.
+    #[cfg(test)]
+    pub(super) fn snapshot(&self) -> PostingsValidationSnapshot {
+        match self.state.try_lock() {
+            Ok(state) => match &*state {
+                PostingsValidationState::Empty => PostingsValidationSnapshot::Empty,
+                PostingsValidationState::Unavailable => PostingsValidationSnapshot::Unavailable,
+                PostingsValidationState::Ready { slots, next, .. } => {
+                    PostingsValidationSnapshot::Ready {
+                        keys: slots
+                            .iter()
+                            .flatten()
+                            .map(|key| (key.offset, key.length, key.doc_freq))
+                            .collect(),
+                        next: *next,
+                        capacity: slots.capacity(),
+                    }
+                }
+            },
+            Err(std::sync::TryLockError::WouldBlock) => PostingsValidationSnapshot::Contended,
+            Err(std::sync::TryLockError::Poisoned(_)) => PostingsValidationSnapshot::Poisoned,
+        }
+    }
+
+    /// Test-only closure-based lock holder for contention and poison tests.
+    #[cfg(test)]
+    pub(super) fn hold_lock<R>(&self, body: impl FnOnce() -> R) -> R {
+        let guard = self.state.lock().expect("perf07b: lock the optional cache");
+        let result = body();
+        drop(guard);
+        result
+    }
+}
+
+/// Test-only observable state of the optional proof cache.
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum PostingsValidationSnapshot {
+    /// No fact retained and no allocation attempted.
+    Empty,
+    /// Retained facts in FIFO order with the next replacement slot and the
+    /// actual allocated capacity.
+    Ready {
+        /// Occupied `(offset, length, doc_freq)` identities.
+        keys: Vec<(u64, u64, u64)>,
+        /// Next FIFO replacement slot.
+        next: usize,
+        /// Actual allocated table capacity.
+        capacity: usize,
+    },
+    /// Sticky optional capacity/accounting refusal.
+    Unavailable,
+    /// The single try-lock found the table busy.
+    Contended,
+    /// The table is poisoned; its contents are never trusted.
+    Poisoned,
 }
 
 impl<'a> PostingsReader<'a> {
@@ -771,6 +1029,8 @@ impl<'a> PostingsReader<'a> {
             limits: *limits,
             current: None,
             finished: false,
+            validation_clean: true,
+            validation: None,
         })
     }
 
@@ -928,6 +1188,8 @@ impl<'a> PostingsReader<'a> {
             limits: *limits,
             current: None,
             finished: false,
+            validation_clean: true,
+            validation: None,
         })
     }
 
@@ -1054,6 +1316,8 @@ impl<'a> PostingsReader<'a> {
             limits: *limits,
             current: None,
             finished: false,
+            validation_clean: true,
+            validation: None,
         })
     }
 
@@ -1147,7 +1411,89 @@ impl<'a> PostingsReader<'a> {
     /// last full cached posting is NOT re-emitted.
     pub fn into_doc_freq(mut self) -> DocFreqPostingsReader<'a> {
         self.current = None; // drop any cached positional clone
-        DocFreqPostingsReader { inner: self }
+        let certified = self.certified_detail_eligible();
+        #[cfg(test)]
+        if certified {
+            perf07b_observation::record_cache_hit();
+        }
+        let detail = if certified {
+            DecodeDetail::CertifiedDocFreq
+        } else {
+            DecodeDetail::DocFreq
+        };
+        DocFreqPostingsReader {
+            inner: self,
+            detail,
+        }
+    }
+
+    /// Attach an owner-bound proof binding; no allocation, validation, lookup,
+    /// cancellation poll or new public error happens here.
+    ///
+    /// The only production caller is the checked verified-owner accessor, which
+    /// has already checked the extent and the dictionary count.
+    pub(super) fn with_validation_cache(
+        mut self,
+        cache: &'a PostingsValidationCache,
+        budget: &'a Arc<MetadataBudget>,
+        offset: u64,
+        length: u64,
+        doc_freq: u64,
+    ) -> Self {
+        if self.is_certified_eligible() {
+            self.validation = Some(PostingsValidationBinding {
+                cache,
+                budget,
+                key: PostingsValidationKey {
+                    offset,
+                    length,
+                    doc_freq,
+                },
+            });
+        }
+        self
+    }
+
+    /// Whether this successfully constructed cursor may ever omit positional
+    /// payload access: split or compact framing carrying positional records.
+    ///
+    /// Legacy interleaving always decodes positions adjacent to the
+    /// document/frequency records, and doc-only payloads have none to omit.
+    fn is_certified_eligible(&self) -> bool {
+        self.positional
+            && matches!(
+                self.streams,
+                PostingStreams::Split(_) | PostingStreams::Compact(_)
+            )
+    }
+
+    /// Freeze the access choice once, at consuming conversion.
+    ///
+    /// A proof published after this call is never picked up by this cursor, and a
+    /// cursor whose history was interrupted stays ordinary forever.
+    fn certified_detail_eligible(&self) -> bool {
+        let Some(binding) = self.validation.as_ref() else {
+            return false;
+        };
+        if !self.validation_clean || !self.is_certified_eligible() {
+            return false;
+        }
+        #[cfg(test)]
+        if perf07b_observation::force_validation_armed() {
+            return false;
+        }
+        binding.cache.contains(binding.key)
+    }
+
+    /// Retire this cursor's completed validation when a legal binding exists.
+    ///
+    /// Best effort only: no query error, cancellation callback or unbounded work.
+    fn publish_completed_validation_if_bound(&self) {
+        if let Some(binding) = self.validation.as_ref() {
+            binding
+                .cache
+                .publish(binding.budget, &self.limits, binding.key);
+        }
     }
 
     /// Return the next posting in ascending doc-id order.
@@ -1184,16 +1530,50 @@ impl<'a> PostingsReader<'a> {
         cancel: &dyn Cancellation,
         detail: DecodeDetail,
     ) -> SegmentResult<Option<(DocFreqPosting, Vec<Occurrence>)>> {
+        let prior_clean = self.validation_clean;
+        let was_finished = self.finished;
+        // Cleared before any decoding so an error, cancellation or unwind leaves
+        // this cursor permanently unable to publish.
+        self.validation_clean = false;
+        let result = self.read_one_body_with(cancel, detail);
+        if result.is_ok() {
+            if prior_clean
+                && !was_finished
+                && self.finished
+                && matches!(&result, Ok(None))
+                && detail != DecodeDetail::CertifiedDocFreq
+            {
+                // A complete, error-free ordinary traversal reached successful
+                // terminal validation. Repository-owned tests observe this site.
+                #[cfg(test)]
+                perf07b_observation::record_fully_validated_finish();
+                self.publish_completed_validation_if_bound();
+            }
+            self.validation_clean = prior_clean;
+        }
+        result
+    }
+
+    /// The single shared decoding body for every access detail.
+    fn read_one_body_with(
+        &mut self,
+        cancel: &dyn Cancellation,
+        detail: DecodeDetail,
+    ) -> SegmentResult<Option<(DocFreqPosting, Vec<Occurrence>)>> {
+        #[cfg(test)]
+        {
+            let _ = perf07b_observation::fire_fault(perf07b_observation::FaultPoint::ReadBody);
+        }
         cancel_result(cancel)?;
         if self.finished {
             return Ok(None);
         }
         if self.docs_read == self.posting_doc_count {
-            self.finish()?;
+            self.finish(detail)?;
             return Ok(None);
         }
         self.limits.check_entries(self.docs_read + 1)?;
-        let doc_id = self.read_doc_id()?;
+        let doc_id = self.read_doc_id(detail)?;
         if doc_id >= self.segment_doc_count {
             return Err(SegmentError::Corrupt {
                 context: "postings",
@@ -1223,7 +1603,11 @@ impl<'a> PostingsReader<'a> {
             }
             let mut previous_position: Option<u64> = None;
             let mut previous_value_index = 0u64;
-            for _ in 0..freq {
+            // The only positional omission: a certified owner-bound fact proves
+            // this exact extent already decoded and validated every occurrence.
+            let decode_positions = detail != DecodeDetail::CertifiedDocFreq;
+            let positional_components = if decode_positions { freq } else { 0 };
+            for _ in 0..positional_components {
                 let position_delta = self.position_varint("position delta")?;
                 let position = match previous_position {
                     None => position_delta,
@@ -1300,7 +1684,7 @@ impl<'a> PostingsReader<'a> {
     /// payloads encode an absolute id at every 128-posting block start and a
     /// strictly positive delta otherwise; the block boundary is also verified
     /// against the validated directory entry before the posting is returned.
-    fn read_doc_id(&mut self) -> SegmentResult<u64> {
+    fn read_doc_id(&mut self, detail: DecodeDetail) -> SegmentResult<u64> {
         match &mut self.streams {
             PostingStreams::Legacy(reader)
             | PostingStreams::Compact(CompactStreams { docs: reader, .. }) => {
@@ -1339,10 +1723,14 @@ impl<'a> PostingsReader<'a> {
                     if freqs_position != entry.freq_byte_offset {
                         return Err(split_corrupt("block frequency offset mismatch"));
                     }
-                    let positions_position = u64::try_from(split.positions.position())
-                        .map_err(|_| split_corrupt("length overflow"))?;
-                    if positions_position != entry.pos_byte_offset {
-                        return Err(split_corrupt("block position offset mismatch"));
+                    // Omitted only for a certified traversal, which never
+                    // advances or inspects the positional stream.
+                    if detail != DecodeDetail::CertifiedDocFreq {
+                        let positions_position = u64::try_from(split.positions.position())
+                            .map_err(|_| split_corrupt("length overflow"))?;
+                        if positions_position != entry.pos_byte_offset {
+                            return Err(split_corrupt("block position offset mismatch"));
+                        }
                     }
                     let absolute = split.docs.varint("doc id delta")?;
                     if absolute != entry.first_doc_id {
@@ -1399,8 +1787,7 @@ impl<'a> PostingsReader<'a> {
         };
         #[cfg(test)]
         perf07b_observation::record_position_bytes(
-            self.positional_cursor_position()
-                .saturating_sub(before),
+            self.positional_cursor_position().saturating_sub(before),
         );
         result
     }
@@ -1420,7 +1807,8 @@ impl<'a> PostingsReader<'a> {
     }
 
     /// Validate the end of the payload, then publish `finished`.
-    fn finish(&mut self) -> SegmentResult<()> {
+    fn finish(&mut self, detail: DecodeDetail) -> SegmentResult<()> {
+        let certified = detail == DecodeDetail::CertifiedDocFreq;
         match &mut self.streams {
             PostingStreams::Legacy(reader) => reader.expect_end("postings")?,
             PostingStreams::Split(split) => {
@@ -1430,7 +1818,7 @@ impl<'a> PostingsReader<'a> {
                 if !split.freqs.is_empty() {
                     return Err(split_corrupt("frequency stream trailing bytes"));
                 }
-                if !split.positions.is_empty() {
+                if !certified && !split.positions.is_empty() {
                     return Err(split_corrupt("position stream trailing bytes"));
                 }
                 if split.observed_freq_total != self.freq_total {
@@ -1444,7 +1832,7 @@ impl<'a> PostingsReader<'a> {
                 if !compact.freqs.is_empty() {
                     return Err(adaptive_corrupt("frequency stream trailing bytes"));
                 }
-                if !compact.positions.is_empty() {
+                if !certified && !compact.positions.is_empty() {
                     return Err(adaptive_corrupt("position stream trailing bytes"));
                 }
                 if compact.observed_freq_total != self.freq_total {
@@ -1511,7 +1899,7 @@ impl DocFreqPostingsReader<'_> {
         &mut self,
         cancel: &dyn Cancellation,
     ) -> SegmentResult<Option<DocFreqPosting>> {
-        let result = self.inner.read_one_with(cancel, DecodeDetail::DocFreq)?;
+        let result = self.inner.read_one_with(cancel, self.detail)?;
         Ok(result.map(|(head, occurrences)| {
             debug_assert!(occurrences.is_empty());
             head
@@ -1568,10 +1956,9 @@ pub(crate) mod perf07b_observation {
     use std::cell::Cell;
 
     thread_local! {
-        static COUNTS: Cell<Counts> = const { Cell::new(Counts {
-            position_varints: 0,
-            position_bytes: 0,
-        }) };
+        static COUNTS: Cell<Counts> = const { Cell::new(Counts::ZERO) };
+        static FORCE_VALIDATION: Cell<bool> = const { Cell::new(false) };
+        static FAULT: Cell<Option<(FaultPoint, FaultAction)>> = const { Cell::new(None) };
     }
 
     /// Observed positional payload work, cache activity and publication events.
@@ -1581,13 +1968,58 @@ pub(crate) mod perf07b_observation {
         pub position_varints: u64,
         /// Positional payload bytes consumed, including partial error advancement.
         pub position_bytes: u64,
+        /// Conversions that actually selected certified doc/frequency detail.
+        pub cache_hits: u64,
+        /// Ordinary cursors that first finished with a clean history.
+        pub fully_validated_finishes: u64,
+        /// Keys inserted into a resident table (duplicates excluded).
+        pub inserted_keys: u64,
+        /// First-time fixed-table admissions.
+        pub cache_admissions: u64,
+        /// Sticky optional capacity/accounting refusals.
+        pub cache_refusals: u64,
+        /// FIFO replacements of an occupied slot.
+        pub cache_evictions: u64,
+    }
+
+    impl Counts {
+        const ZERO: Self = Self {
+            position_varints: 0,
+            position_bytes: 0,
+            cache_hits: 0,
+            fully_validated_finishes: 0,
+            inserted_keys: 0,
+            cache_admissions: 0,
+            cache_refusals: 0,
+            cache_evictions: 0,
+        };
+    }
+
+    /// The three authorized one-shot fault points of this feature.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum FaultPoint {
+        /// After the table reservation and charge, before the allocation.
+        TableAllocate,
+        /// After the real bounded allocation, before the meter reconciliation.
+        TableFinalize,
+        /// At the start of one shared decoder body.
+        ReadBody,
+    }
+
+    /// What an armed fault point does when it fires.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum FaultAction {
+        /// Return the optional-table refusal path.
+        Refuse,
+        /// Panic (the tests catch it to prove cleanup).
+        Panic,
     }
 
     /// Clear every counter for the current thread.
     ///
     /// This never clears a retained proof, an owner or an armed guard.
     pub(crate) fn reset() {
-        COUNTS.with(|cell| cell.set(Counts::default()));
+        COUNTS.with(|cell| cell.set(Counts::ZERO));
     }
 
     /// Counters for the current thread.
@@ -1595,20 +2027,132 @@ pub(crate) mod perf07b_observation {
         COUNTS.with(Cell::get)
     }
 
-    pub(super) fn record_position_varint() {
+    fn bump(update: impl FnOnce(&mut Counts)) {
         COUNTS.with(|cell| {
             let mut counts = cell.get();
-            counts.position_varints += 1;
+            update(&mut counts);
             cell.set(counts);
         });
     }
 
+    pub(super) fn record_position_varint() {
+        bump(|counts| counts.position_varints += 1);
+    }
+
     pub(super) fn record_position_bytes(bytes: u64) {
-        COUNTS.with(|cell| {
-            let mut counts = cell.get();
-            counts.position_bytes += bytes;
-            cell.set(counts);
+        bump(|counts| counts.position_bytes += bytes);
+    }
+
+    pub(super) fn record_cache_hit() {
+        bump(|counts| counts.cache_hits += 1);
+    }
+
+    pub(super) fn record_fully_validated_finish() {
+        bump(|counts| counts.fully_validated_finishes += 1);
+    }
+
+    pub(super) fn record_inserted_key() {
+        bump(|counts| counts.inserted_keys += 1);
+    }
+
+    pub(super) fn record_cache_admission() {
+        bump(|counts| counts.cache_admissions += 1);
+    }
+
+    pub(super) fn record_cache_refusal() {
+        bump(|counts| counts.cache_refusals += 1);
+    }
+
+    pub(super) fn record_cache_eviction() {
+        bump(|counts| counts.cache_evictions += 1);
+    }
+
+    /// Whether the differential oracle seam currently forces ordinary
+    /// doc/frequency validation. Only conversion consults it.
+    pub(super) fn force_validation_armed() -> bool {
+        FORCE_VALIDATION.with(Cell::get)
+    }
+
+    /// Fire the armed one-shot fault for `point`, returning whether an optional
+    /// refusal was requested. Panic faults unwind from here.
+    pub(super) fn fire_fault(point: FaultPoint) -> bool {
+        let armed = FAULT.with(|cell| match cell.get() {
+            Some((armed, action)) if armed == point => {
+                cell.set(None);
+                Some(action)
+            }
+            _ => None,
         });
+        match armed {
+            None => false,
+            Some(FaultAction::Panic) => panic!("PERF07B injected panic at {point:?}"),
+            Some(FaultAction::Refuse) => true,
+        }
+    }
+
+    /// RAII arm that restores the previous force-validation setting.
+    #[derive(Debug)]
+    pub(crate) struct ForceValidationGuard {
+        previous: bool,
+    }
+
+    impl ForceValidationGuard {
+        /// Force ordinary doc/frequency validation until the guard drops.
+        pub(crate) fn arm() -> Self {
+            let previous = FORCE_VALIDATION.with(|cell| cell.replace(true));
+            Self { previous }
+        }
+    }
+
+    impl Drop for ForceValidationGuard {
+        fn drop(&mut self) {
+            FORCE_VALIDATION.with(|cell| cell.set(self.previous));
+        }
+    }
+
+    /// RAII arm that restores the previous fault setting.
+    #[derive(Debug)]
+    pub(crate) struct FaultGuard {
+        previous: Option<(FaultPoint, FaultAction)>,
+    }
+
+    impl FaultGuard {
+        fn arm(point: FaultPoint, action: FaultAction) -> Self {
+            let previous = FAULT.with(|cell| cell.replace(Some((point, action))));
+            Self { previous }
+        }
+
+        /// Refuse the optional table after its reservation and charge.
+        pub(crate) fn refuse_before_table_allocate() -> Self {
+            Self::arm(FaultPoint::TableAllocate, FaultAction::Refuse)
+        }
+
+        /// Panic after the table reservation and charge.
+        pub(crate) fn panic_before_table_allocate() -> Self {
+            Self::arm(FaultPoint::TableAllocate, FaultAction::Panic)
+        }
+
+        /// Refuse publication through the real meter reconciliation.
+        pub(crate) fn refuse_before_table_finalize() -> Self {
+            Self::arm(FaultPoint::TableFinalize, FaultAction::Refuse)
+        }
+
+        /// Panic while the publication lock is held, after the allocation.
+        pub(crate) fn panic_before_table_finalize() -> Self {
+            Self::arm(FaultPoint::TableFinalize, FaultAction::Panic)
+        }
+
+        /// Panic at the start of one shared decoder body.
+        pub(crate) fn panic_before_read_body() -> Self {
+            Self::arm(FaultPoint::ReadBody, FaultAction::Panic)
+        }
+    }
+
+    impl Drop for FaultGuard {
+        fn drop(&mut self) {
+            let previous = self.previous;
+            FAULT.with(|cell| cell.set(previous));
+        }
     }
 }
 
