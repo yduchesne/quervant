@@ -6490,3 +6490,314 @@ mod b3_key_identity_tests {
         assert_eq!(budget.used(), 0, "no leaked retained metadata");
     }
 }
+
+/// PERF-07-B — reuse a completed postings validation for non-positional reads.
+///
+/// The fixtures here install a genuinely encoded postings payload into a real
+/// container and read it through the production verified-owner path. Their
+/// reconstructed postings deliberately do not agree with the base fixture's
+/// empty document fields, so these tests never run queries or statistics. Query
+/// acceptance uses real writer corpora below in `unified`/`execute` and in the
+/// filesystem integration targets.
+#[cfg(test)]
+mod perf07b_tests {
+    use super::column_geometry_tests::{doc, fixture_schema};
+    use super::*;
+    use crate::analysis::AnalyzerRegistry;
+    use crate::segment::build::{Layout, SegmentBuilder};
+    use crate::segment::dictionary::{DictionaryEntry, encode_dictionary};
+    use crate::segment::format::{
+        ContainerBuilder, FEATURE_ADAPTIVE_POSTINGS, FEATURE_POSITIONAL, FEATURE_SPLIT_POSTINGS,
+    };
+    use crate::segment::postings::perf07b_observation;
+    use crate::segment::postings::{
+        Occurrence, Posting, encode_adaptive_postings_block, encode_postings_block,
+        encode_split_postings_block,
+    };
+
+    /// The postings families a segment can ask the reader to decode.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Family {
+        Legacy,
+        Split,
+        Adaptive,
+    }
+
+    impl Family {
+        fn label(self) -> &'static str {
+            match self {
+                Self::Legacy => "legacy",
+                Self::Split => "split",
+                Self::Adaptive => "adaptive",
+            }
+        }
+
+        fn feature(self) -> Option<(u16, u16)> {
+            match self {
+                Self::Legacy => None,
+                Self::Split => Some((FEATURE_SPLIT_POSTINGS, 1)),
+                Self::Adaptive => Some((FEATURE_ADAPTIVE_POSTINGS, 1)),
+            }
+        }
+    }
+
+    const TAG_TERM: &str = "t";
+
+    /// Temporary task-owned verified-owner fixture helper.
+    fn fixture_spare() -> u64 {
+        65_536
+    }
+
+    fn base_container(segment_doc_count: u64) -> Vec<u8> {
+        let mut builder = SegmentBuilder::new(fixture_schema(), AnalyzerRegistry::builtin())
+            .expect("builder")
+            .with_layout(Layout::Insertion)
+            .with_limits(SegmentLimits::default());
+        for index in 0..segment_doc_count {
+            builder
+                .add_document(doc(&format!("k{index:06}")))
+                .expect("add");
+        }
+        builder.build().expect("base build").bytes
+    }
+
+    /// Install one term's genuinely encoded payload as the DICTIONARY/POSTINGS
+    /// pair of a real container, selecting the family by required feature.
+    fn install_postings(
+        original: &[u8],
+        family: Family,
+        term: &str,
+        doc_freq: u64,
+        payload: Vec<u8>,
+    ) -> Vec<u8> {
+        let limits = SegmentLimits::default();
+        let view = parse_container(original, &limits).expect("container");
+        let reader = SegmentReader::open(original.to_vec(), limits).expect("open base");
+        let tag_field = reader.schema().field_id("tag").expect("tag field");
+        drop(reader);
+
+        let entry = DictionaryEntry {
+            term: term.to_owned(),
+            doc_freq,
+            postings_offset: 0,
+            postings_length: payload.len() as u64,
+        };
+        let dictionary =
+            encode_dictionary(&[(tag_field, vec![entry])], &limits).expect("dictionary");
+
+        let mut builder = ContainerBuilder::new(view.kind(), view.doc_count());
+        // `ContainerBuilder::new` already contributes the baseline 1/1 feature;
+        // never add it a second time.
+        for (feature, version) in view.required_features() {
+            if *feature == 1 && *version == 1 {
+                continue;
+            }
+            if Some((*feature, *version)) == Family::Split.feature()
+                || Some((*feature, *version)) == Family::Adaptive.feature()
+            {
+                continue;
+            }
+            if *feature == FEATURE_POSITIONAL {
+                continue;
+            }
+            builder.require_feature(*feature, *version);
+        }
+        builder.require_feature(FEATURE_POSITIONAL, 1);
+        if let Some((feature, version)) = family.feature() {
+            builder.require_feature(feature, version);
+        }
+        for (feature, version) in view.optional_features() {
+            builder.optional_feature(*feature, *version);
+        }
+        let mut sections: Vec<(SectionKind, u16, u64, Vec<u8>)> = Vec::new();
+        let mut saw_dictionary = false;
+        let mut saw_postings = false;
+        for section in view.sections() {
+            let body = match section.kind {
+                SectionKind::Dictionary => {
+                    saw_dictionary = true;
+                    dictionary.clone()
+                }
+                SectionKind::Postings => {
+                    saw_postings = true;
+                    payload.clone()
+                }
+                _ => {
+                    let start = section.offset as usize;
+                    original[start..start + section.length as usize].to_vec()
+                }
+            };
+            sections.push((section.kind, section.flags, section.aux, body));
+        }
+        // A base container built from empty documents emits no DICTIONARY/POSTINGS
+        // pair at all; install it in the producer's order (before DOC_KEYS).
+        if !saw_dictionary || !saw_postings {
+            let mut inserted = Vec::new();
+            if !saw_dictionary {
+                inserted.push((SectionKind::Dictionary, 0, 0, dictionary.clone()));
+            }
+            if !saw_postings {
+                inserted.push((SectionKind::Postings, 0, 0, payload.clone()));
+            }
+            let index = sections
+                .iter()
+                .position(|(kind, ..)| *kind == SectionKind::DocKeys)
+                .unwrap_or(sections.len());
+            sections.splice(index..index, inserted);
+        }
+        for (kind, flags, aux, body) in sections {
+            builder.section(kind, flags, aux, body);
+        }
+        builder.build().expect("rebuilt container")
+    }
+
+    /// One term encoded by the requested family over literal input postings.
+    fn codec_container(
+        family: Family,
+        segment_doc_count: u64,
+        postings: &[Posting],
+    ) -> Vec<u8> {
+        let limits = SegmentLimits::default();
+        let payload = match family {
+            Family::Legacy => encode_postings_block(segment_doc_count, postings, &limits),
+            Family::Split => encode_split_postings_block(segment_doc_count, postings, &limits),
+            Family::Adaptive => {
+                encode_adaptive_postings_block(segment_doc_count, postings, &limits)
+            }
+        }
+        .expect("encode postings");
+        let original = base_container(segment_doc_count);
+        install_postings(&original, family, TAG_TERM, postings.len() as u64, payload)
+    }
+
+    /// A real admitted owner holding `bytes`, plus its metadata budget.
+    fn admitted(
+        bytes: Vec<u8>,
+    ) -> (Arc<VerifiedSegmentState>, Arc<MetadataBudget>) {
+        let limits = SegmentLimits::default();
+        let allowance = candidate_allowance_for_test(&bytes, limits).expect("allowance");
+        let budget = MetadataBudget::new(
+            allowance
+                .checked_add(fixture_spare())
+                .expect("checked spare"),
+        );
+        let state = VerifiedSegmentState::build_cached(Arc::new(bytes), limits, &budget)
+            .expect("candidate")
+            .expect("admitted owner");
+        (state, budget)
+    }
+
+    fn tag_field_id(reader: &SegmentReader) -> u32 {
+        reader.schema().field_id("tag").expect("tag field")
+    }
+
+    fn entry<'a>(reader: &'a SegmentReader, field: u32) -> &'a DictionaryEntry {
+        reader
+            .dictionary()
+            .expect("dictionary")
+            .lookup(field, TAG_TERM)
+            .expect("term")
+    }
+
+    fn drain_doc_freq(reader: &SegmentReader) -> Vec<(u64, u64)> {
+        let field = tag_field_id(reader);
+        let entry = entry(reader, field).clone();
+        let mut cursor = reader
+            .postings_for_entry(&entry)
+            .expect("open postings")
+            .into_doc_freq();
+        let mut out = Vec::new();
+        loop {
+            match cursor.next().expect("decode") {
+                Some(pair) => out.push((pair.doc_id, pair.freq)),
+                None => break,
+            }
+        }
+        out
+    }
+
+    fn drain_full(reader: &SegmentReader) -> Vec<Posting> {
+        let field = tag_field_id(reader);
+        let entry = entry(reader, field).clone();
+        let mut cursor = reader.postings_for_entry(&entry).expect("open postings");
+        let mut out = Vec::new();
+        loop {
+            match cursor.next().expect("decode") {
+                Some(posting) => out.push(posting),
+                None => break,
+            }
+        }
+        out
+    }
+
+    /// §8.2 literal valid postings family: `doc_id = 2*i`, `freq = 1 + i%3`, and a
+    /// fully specified occurrence list. The independent oracle is this vector.
+    fn literal_postings(n: usize, doc_only: bool) -> Vec<Posting> {
+        (0..n)
+            .map(|index| {
+                let freq = 1 + (index as u64) % 3;
+                let occurrences = if doc_only {
+                    Vec::new()
+                } else {
+                    (0..freq)
+                        .map(|j| Occurrence {
+                            position: 1 + 2 * j,
+                            position_length: 1,
+                            value_index: j,
+                            start_offset: 4 * j,
+                            end_offset: 4 * j + 1,
+                        })
+                        .collect()
+                };
+                Posting {
+                    doc_id: 2 * index as u64,
+                    freq,
+                    occurrences,
+                }
+            })
+            .collect()
+    }
+
+    fn literal_pairs(postings: &[Posting]) -> Vec<(u64, u64)> {
+        postings.iter().map(|p| (p.doc_id, p.freq)).collect()
+    }
+
+    fn position_sum(postings: &[Posting]) -> u64 {
+        postings.iter().map(|p| p.freq).sum()
+    }
+
+    // R01 — immutable RED witness: the first traversal reads every positional
+    // component, a second traversal of the same immutable extent reads none.
+    #[test]
+    fn perf07b_r01_reuse_reads_no_positions() {
+        let n = 129usize;
+        let postings = literal_postings(n, false);
+        let bytes = codec_container(Family::Adaptive, 2 * n as u64, &postings);
+        let (state, _budget) = admitted(bytes);
+        let expected = literal_pairs(&postings);
+        let ordinary = 5 * position_sum(&postings);
+        assert_eq!(ordinary, 1290, "literal positional components for N=129");
+
+        let first = SegmentReader::from_shared(Arc::clone(&state));
+        perf07b_observation::reset();
+        let cold_pairs = drain_doc_freq(&first);
+        let cold = perf07b_observation::counts();
+        assert_eq!(cold_pairs, expected, "first traversal literal pairs");
+        assert_eq!(cold.position_varints, ordinary, "first traversal reads positions");
+        assert_eq!(cold.position_bytes, ordinary, "first traversal bytes");
+
+        let second = SegmentReader::from_shared(Arc::clone(&state));
+        perf07b_observation::reset();
+        let warm_pairs = drain_doc_freq(&second);
+        let warm = perf07b_observation::counts();
+        assert_eq!(warm_pairs, expected, "repeated traversal literal pairs");
+        assert_eq!(
+            warm.position_varints, 0,
+            "PERF07B R01 warm positional reads must be zero"
+        );
+        assert_eq!(
+            warm.position_bytes, 0,
+            "PERF07B R01 warm positional bytes must be zero"
+        );
+    }
+}

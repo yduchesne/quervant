@@ -1388,11 +1388,35 @@ impl<'a> PostingsReader<'a> {
 
     /// Read one positional component from the active payload.
     fn position_varint(&mut self, context: &'static str) -> SegmentResult<u64> {
-        match &mut self.streams {
+        #[cfg(test)]
+        let before = self.positional_cursor_position();
+        #[cfg(test)]
+        perf07b_observation::record_position_varint();
+        let result = match &mut self.streams {
             PostingStreams::Legacy(reader) => reader.varint(context),
             PostingStreams::Split(split) => split.positions.varint(context),
             PostingStreams::Compact(compact) => compact.positions.varint(context),
-        }
+        };
+        #[cfg(test)]
+        perf07b_observation::record_position_bytes(
+            self.positional_cursor_position()
+                .saturating_sub(before),
+        );
+        result
+    }
+
+    /// Test-only byte position of the reader selected for positional components.
+    ///
+    /// Legacy payloads interleave the components in the single block reader; the
+    /// split and compact payloads each have a dedicated positional stream.
+    #[cfg(test)]
+    fn positional_cursor_position(&self) -> u64 {
+        let position = match &self.streams {
+            PostingStreams::Legacy(reader) => reader.position(),
+            PostingStreams::Split(split) => split.positions.position(),
+            PostingStreams::Compact(compact) => compact.positions.position(),
+        };
+        u64::try_from(position).unwrap_or(u64::MAX)
     }
 
     /// Validate the end of the payload, then publish `finished`.
@@ -1529,6 +1553,62 @@ pub(crate) mod decode_observation {
 
     pub(super) fn record_cached_posting_clone() {
         CACHED_POSTING_CLONES.with(|cell| cell.set(cell.get() + 1));
+    }
+}
+
+/// Test-only witnesses for PERF-07-B postings-validation reuse.
+///
+/// The counters exist so the tests can prove, at the actual read sites, that a
+/// certified document/frequency traversal performs no positional payload reads
+/// and that validation/publication happens only on a complete clean traversal.
+/// They are compiled out of every non-test build: there is no production
+/// counter, metric or tracing hook.
+#[cfg(test)]
+pub(crate) mod perf07b_observation {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNTS: Cell<Counts> = const { Cell::new(Counts {
+            position_varints: 0,
+            position_bytes: 0,
+        }) };
+    }
+
+    /// Observed positional payload work, cache activity and publication events.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct Counts {
+        /// Positional component varint attempts (including failing attempts).
+        pub position_varints: u64,
+        /// Positional payload bytes consumed, including partial error advancement.
+        pub position_bytes: u64,
+    }
+
+    /// Clear every counter for the current thread.
+    ///
+    /// This never clears a retained proof, an owner or an armed guard.
+    pub(crate) fn reset() {
+        COUNTS.with(|cell| cell.set(Counts::default()));
+    }
+
+    /// Counters for the current thread.
+    pub(crate) fn counts() -> Counts {
+        COUNTS.with(Cell::get)
+    }
+
+    pub(super) fn record_position_varint() {
+        COUNTS.with(|cell| {
+            let mut counts = cell.get();
+            counts.position_varints += 1;
+            cell.set(counts);
+        });
+    }
+
+    pub(super) fn record_position_bytes(bytes: u64) {
+        COUNTS.with(|cell| {
+            let mut counts = cell.get();
+            counts.position_bytes += bytes;
+            cell.set(counts);
+        });
     }
 }
 
