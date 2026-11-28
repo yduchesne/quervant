@@ -1,0 +1,19 @@
+{
+  "base": "8a89fc6d1bca88941967ddc9b29d686b64a0a97a",
+  "checked_files": [
+    "crates/quervant-core/src/search/execute.rs",
+    "crates/quervant-core/src/search/unified.rs",
+    "crates/quervant-core/tests/perf06_c2_physical.rs",
+    "crates/quervant-core/tests/pr15g_b_rustfs.rs",
+    "crates/quervant-core/src/segment/reader.rs",
+    "crates/quervant-core/src/segment/postings.rs"
+  ],
+  "failures": [],
+  "r01_body_sha256": {
+    "25649c49b7be45cf47129230d1396409fa7ecd00": "64aa93f8dfbf813d53caa5726e8b811e433ea769df429193cd5856452e93f5ea",
+    "5a625c8ae23b903921999198d6942d48a5e152c8": "64aa93f8dfbf813d53caa5726e8b811e433ea769df429193cd5856452e93f5ea"
+  },
+  "red": "5a625c8ae23b903921999198d6942d48a5e152c8",
+  "status": "PASS",
+  "tested": "25649c49b7be45cf47129230d1396409fa7ecd00"
+}
