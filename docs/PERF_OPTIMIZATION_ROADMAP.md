@@ -875,3 +875,26 @@ contract: [architecture/PERF07B_POSTINGS_VALIDATION_CONTRACT.md](architecture/PE
 ## PERF-07-A-F1 acceptance continuation status (2026-11-28)
 
 F1 closes the reviewed acceptance/evidence gaps on the existing branch. Tested revision `1f9940844f6219cf31586ebfd6e470abcca74599`; only five existing test-function bodies changed (R05, R07, U02, U03, RF01), with production code byte-frozen and source-freeze verified. Local acceptance PASS on that revision (stable/MSRV, both feature regimes, real filesystem, real pinned RustFS; coverage 93.66% / 93.27% lines); hosted CI and independent review pending at documentation closeout. Report: [PERF07A_F1_EXECUTION_REPORT.md](pr-artifacts/perf-07-a/PERF07A_F1_EXECUTION_REPORT.md). No performance acquisition, measured speedup claim, baseline promotion or stage advance; PERF-07-I remains the qualification owner.
+
+### PERF-07-C status — snapshot-prepared effective-live membership (2026-11-29)
+
+**Implemented on `dev/perf-07-c`.** A and B (including B-F1) are merged through
+PR #136. C retains validated physical live flags at the existing verified
+segment owner and the effective membership, exact count and constant-time
+all-live predicate at the requesting immutable snapshot. An admitted repeated
+same-snapshot request, including one that opens fresh query-local guards,
+performs zero live-bit decoding, zero mask-intersection and zero initial
+summary recount; the four query producers (lexical execute, unified
+`select_keys`, unified `collect_mixed`, typed scan) all use the prepared path.
+Public reader/search APIs, score bits, error timing, cancellation, logical work
+and resource payloads are unchanged. Optional refusal/contention/poison use
+complete local preparation with sticky decline and no waiting.
+
+Acceptance includes the fourteen prescribed R/Q library bodies, real
+`FsDirectory` mutation/PIT/compaction I01, real pinned RustFS mutation/PIT RF01,
+workspace coverage 94.32% lines (88.84% branches) without features and 94.03%
+lines (88.66% branches) with all features, and the full local QA matrix on both
+Rust 1.98.1 and MSRV 1.85.0. C adds **no** speedup claim; PERF-07-I owns timing.
+D (score-demand planning) may now reuse the merged C owner/summary mechanism;
+C does not preauthorize D's API or scoring-omission changes. Evidence:
+[PERF07C_EXECUTION_REPORT.md](pr-artifacts/perf-07-c/PERF07C_EXECUTION_REPORT.md).

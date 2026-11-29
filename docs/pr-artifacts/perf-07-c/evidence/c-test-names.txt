@@ -1,0 +1,14 @@
+index::snapshot::verified_state_cache::perf07c_q04_validation_precedence_and_pruning
+index::snapshot::verified_state_cache::perf07c_r01_warm_effective_preparation_elides_slot_work
+index::snapshot::verified_state_cache::perf07c_r02_literal_membership_and_summary_matrix
+index::snapshot::verified_state_cache::perf07c_r03_owner_binding_and_mask_validation
+index::snapshot::verified_state_cache::perf07c_r04_metadata_admission_and_sticky_refusal
+index::snapshot::verified_state_cache::perf07c_r05_lifetime_and_reader_admission
+index::snapshot::verified_state_cache::perf07c_r06_live_codec_error_parity
+index::snapshot::verified_state_cache::perf07c_r07_concurrent_first_preparation
+index::snapshot::verified_state_cache::perf07c_r08_contention_and_poison_fallbacks
+search::score::tests::perf07c_r10_summary_norms_and_legacy_contract
+search::unified::c2_tests::perf07c_q01_consumers_and_pit_masks
+search::unified::c2_tests::perf07c_q02_resource_payloads_and_recovery
+search::unified::c2_tests::perf07c_q03_cancel_poll_parity
+segment::live_docs::tests::perf07c_r09_refusal_capacity_topup_and_unwind

@@ -1,0 +1,22 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.06s
+     Running unittests src/lib.rs (target/debug/deps/quervant_core-4bce05dee4e4fed4)
+
+running 15 tests
+test segment::reader::column_geometry_tests::perf07a_r02_first_use_single_scan_and_warm_reuse ... ok
+test segment::reader::column_geometry_tests::perf07a_r01_prepared_reordered_duplicate_utf8 ... ok
+test segment::reader::column_geometry_tests::perf07a_r03_unmetered_and_real_optional_refusal ... ok
+test segment::reader::column_geometry_tests::perf07a_r04_exact_metadata_and_independent_owners ... ok
+test segment::reader::column_geometry_tests::perf07a_r05_post_scan_finalize_refusal_no_rescan ... ok
+test search::unified::c2_tests::perf07a_u06_projection_exact_and_one_under_batch_memory ... ok
+test segment::reader::column_geometry_tests::perf07a_r08_concurrent_initialization_is_request_local ... ok
+test segment::reader::column_geometry_tests::perf07a_r09_initializer_unwind_and_recovery ... ok
+test search::unified::c2_tests::perf07a_u04_projection_unselected_corruption_precedes_stored ... ok
+test search::unified::c2_tests::perf07a_u03_projection_selected_order_and_parity ... ok
+test segment::reader::column_geometry_tests::perf07a_r06_corrupt_unselected_full_validation_matrix ... ok
+test search::unified::c2_tests::perf07a_u05_projection_multisegment_order_and_limits ... ok
+test segment::reader::column_geometry_tests::perf07a_r07_selection_order_and_singleton_boundary ... ok
+test search::unified::c2_tests::perf07a_u01_projection_prepared_offsets_no_full_keys ... ok
+test search::unified::c2_tests::perf07a_u02_projection_first_use_and_zero_metadata ... ok
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 1253 filtered out; finished in 0.55s
+

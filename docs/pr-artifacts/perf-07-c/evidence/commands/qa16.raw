@@ -1,0 +1,26 @@
+warning: unused doc comment
+   --> src/main.rs:425:1
+    |
+425 | / /// Per-thread acquisition counter. It is thread-local so that parallel tests
+426 | | /// cannot observe each other's sessions; production builds have no counter.
+    | |_---------------------------------------------------------------------------^
+    |   |
+    |   rustdoc does not generate documentation for macro invocations
+    |
+    = help: to document an item produced by a macro, the macro must produce the documentation as part of its expansion
+    = note: `#[warn(unused_doc_comments)]` (part of `#[warn(unused)]`) on by default
+
+warning: `pr15d-quervant-adapter` (bin "pr15d-quervant-adapter" test) generated 1 warning
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.04s
+     Running unittests src/main.rs (benchmarks/pr15d/adapters/quervant/target/debug/deps/pr15d_quervant_adapter-1597dbed63839874)
+
+running 6 tests
+test session_tests::reused_snapshot_returns_identical_results ... ok
+test session_tests::first_query_reports_index_open_separately_and_later_queries_do_not ... ok
+test session_tests::snapshot_lifetime_ends_with_the_query_session ... ok
+test session_tests::warm_queries_reuse_one_snapshot_instance_and_its_cache_slots ... ok
+test session_tests::query_session_constructs_exactly_one_snapshot_for_the_whole_session ... ok
+test session_tests::separate_sessions_get_independent_snapshots ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+

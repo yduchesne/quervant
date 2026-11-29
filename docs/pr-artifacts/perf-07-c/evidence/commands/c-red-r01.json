@@ -1,0 +1,42 @@
+{
+  "after": {
+    "head": "7f1da7a76542ae9ecf658521211eb6856e6f51f6",
+    "tracked_status": "",
+    "tree": "64e008e00178127959a4ebf58d160a78f6f1311e",
+    "unexpected_untracked": [],
+    "untracked_paths": []
+  },
+  "argv": [
+    "cargo",
+    "+1.98.1",
+    "test",
+    "-p",
+    "quervant-core",
+    "--lib",
+    "index::snapshot::verified_state_cache::perf07c_r01_warm_effective_preparation_elides_slot_work",
+    "--",
+    "--exact",
+    "--nocapture",
+    "--test-threads=1"
+  ],
+  "before": {
+    "head": "7f1da7a76542ae9ecf658521211eb6856e6f51f6",
+    "tracked_status": "",
+    "tree": "64e008e00178127959a4ebf58d160a78f6f1311e",
+    "unexpected_untracked": [],
+    "untracked_paths": []
+  },
+  "command_executed": true,
+  "command_returncode": 101,
+  "cwd": "/home/yduchesne/Dev/Github/yduchesne/quervant-red-c",
+  "error": null,
+  "finished_utc": "2026-11-29T13:03:35.918841+00:00",
+  "immutable_source_verified": true,
+  "label": "c-red-r01",
+  "raw_bytes": 1829,
+  "raw_file": "c-red-r01.raw",
+  "raw_sha256": "9b3c00bc5bb8d82c0e8f2bbe7e286626d4b0cc1e6fbb8422204c6aa90286ba83",
+  "recorder_sha256": "987e0330a3840c4567176668d4d96c805409ac8b21a762669115870429ff80a7",
+  "started_utc": "2026-11-29T13:03:35.735721+00:00",
+  "wrapper_exit": 101
+}

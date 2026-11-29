@@ -1,0 +1,42 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.06s
+     Running unittests src/lib.rs (target/debug/deps/quervant_core-4bce05dee4e4fed4)
+
+running 14 tests
+test index::snapshot::verified_state_cache::perf07c_q04_validation_precedence_and_pruning ... ok
+test index::snapshot::verified_state_cache::perf07c_r01_warm_effective_preparation_elides_slot_work ... ok
+test index::snapshot::verified_state_cache::perf07c_r02_literal_membership_and_summary_matrix ... ok
+test index::snapshot::verified_state_cache::perf07c_r03_owner_binding_and_mask_validation ... ok
+test index::snapshot::verified_state_cache::perf07c_r04_metadata_admission_and_sticky_refusal ... ok
+test index::snapshot::verified_state_cache::perf07c_r05_lifetime_and_reader_admission ... ok
+test index::snapshot::verified_state_cache::perf07c_r06_live_codec_error_parity ... ok
+test index::snapshot::verified_state_cache::perf07c_r07_concurrent_first_preparation ... ok
+test index::snapshot::verified_state_cache::perf07c_r08_contention_and_poison_fallbacks ... 
+thread 'index::snapshot::verified_state_cache::perf07c_r08_contention_and_poison_fallbacks' (2058354) panicked at crates/quervant-core/src/index/snapshot.rs:4175:46:
+PERF-07-C poison initializer
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'index::snapshot::verified_state_cache::perf07c_r08_contention_and_poison_fallbacks' (2058354) panicked at crates/quervant-core/src/index/snapshot.rs:4175:46:
+PERF-07-C poison initializer
+
+thread 'index::snapshot::verified_state_cache::perf07c_r08_contention_and_poison_fallbacks' (2058354) panicked at crates/quervant-core/src/index/snapshot.rs:4175:46:
+PERF-07-C poison initializer
+
+thread 'index::snapshot::verified_state_cache::perf07c_r08_contention_and_poison_fallbacks' (2058354) panicked at crates/quervant-core/src/index/snapshot.rs:4175:46:
+PERF-07-C poison initializer
+ok
+test search::score::tests::perf07c_r10_summary_norms_and_legacy_contract ... ok
+test search::unified::c2_tests::perf07c_q01_consumers_and_pit_masks ... ok
+test search::unified::c2_tests::perf07c_q02_resource_payloads_and_recovery ... PERF07C Q02 searches=15
+ok
+test search::unified::c2_tests::perf07c_q03_cancel_poll_parity ... PERF07C Q03 P=96 searches=200
+ok
+test segment::live_docs::tests::perf07c_r09_refusal_capacity_topup_and_unwind ... 
+thread 'segment::live_docs::tests::perf07c_r09_refusal_capacity_topup_and_unwind' (2058363) panicked at crates/quervant-core/src/segment/live_docs.rs:311:9:
+PERF-07-C injected panic after live-doc reservation
+
+thread 'segment::live_docs::tests::perf07c_r09_refusal_capacity_topup_and_unwind' (2058363) panicked at crates/quervant-core/src/segment/live_docs.rs:311:9:
+PERF-07-C injected panic after live-doc reservation
+ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 1254 filtered out; finished in 0.34s
+

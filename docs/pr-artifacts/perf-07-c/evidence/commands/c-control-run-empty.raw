@@ -1,0 +1,17 @@
+{
+  "argv": [
+    "/usr/bin/timeout",
+    "--signal=TERM",
+    "--kill-after=5s",
+    "30s",
+    "/home/yduchesne/Dev/Github/yduchesne/quervant/target/perf07c-evidence-wqmYhv1Z/control-empty/target2/debug/deps/quervant_core-4bce05dee4e4fed4",
+    "index::snapshot::verified_state_cache::perf07c_r08_contention_and_poison_fallbacks",
+    "--exact",
+    "--nocapture",
+    "--test-threads=1"
+  ],
+  "returncode": 101,
+  "exact_timeout_failure_present": true,
+  "one_test_selected": true,
+  "one_expected_failure": true
+}

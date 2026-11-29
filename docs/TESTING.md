@@ -283,3 +283,30 @@ PR 15I-B residual adds `direct_offsets_tests` residue cases for selected-only
 boundary checks, singleton scratch/result counters and forged selected/endpoint
 rejection, plus the v2 RustFS suite. The LZ4 winner passed 6/6 real RustFS v2
 tests; see `docs/pr-artifacts/pr-15i-b/residual-qa.md`.
+
+## PERF-07-C prepared effective-live acceptance
+
+- **Library filter:** `perf07c_` selects exactly the fourteen prescribed R/Q
+  bodies (R01–R10, Q01–Q04). `index::snapshot::verified_state_cache::` also
+  contains the existing G1–G5/C15A regression set.
+- **Structural counters:** private `cfg(test)` thread-local observations count
+  physical bit expansion, `base && mask` intersection and legacy summary recount
+  iterations only. They are not allocation, CPU or RSS measurements, and they do
+  not count masked BM25 norm/document-frequency work.
+- **Controls:** `ForceCLocal` is a scoped test-only bypass of C lookup and
+  publication; R07 is executed alone under a 30-second external timeout as a
+  deadlock bound. The R08 LOCK-EMPTY and LOCK-READY disposable controls inject a
+  blocking initializer acquisition into a detached disposable worktree and must
+  fail with the exact bounded timeout diagnostic; they are never delivered.
+- **RED:** R01 was committed as `RED_C` on the unoptimized baseline with only
+  observations and the witness; the warm repeat must fail as `(9,9,0)` versus
+  `(0,0,0)`.
+- **Real boundaries:** `perf06_c2_physical::perf07c_i01_real_fs_effective_live_masks_and_pit`
+  drives a real `FsDirectory` writer, mutations, a held PIT and compaction.
+  `pr15g_b_rustfs::perf07c_rf01_real_rustfs_effective_live_pit_mutations`
+  drives a pinned real RustFS service with cold bootstrap, mutations, a held PIT
+  and stale-cursor rejection. The local real-service command is:
+  `cargo +1.98.1 test -p quervant-core --all-features --test pr15g_b_rustfs -- --ignored --nocapture --test-threads=1`
+  with the documented `QUERVANT_RUSTFS_*` environment.
+- **No performance claim:** C makes no latency, throughput or Tantivy-parity
+  claim and performs no benchmark acquisition. PERF-07-I owns integrated timing.
