@@ -305,8 +305,19 @@ tests; see `docs/pr-artifacts/pr-15i-b/residual-qa.md`.
   drives a real `FsDirectory` writer, mutations, a held PIT and compaction.
   `pr15g_b_rustfs::perf07c_rf01_real_rustfs_effective_live_pit_mutations`
   drives a pinned real RustFS service with cold bootstrap, mutations, a held PIT
-  and stale-cursor rejection. The local real-service command is:
+  and stale-cursor rejection. Both C walks enforce literal page schedules and
+  check every continuation cursor's binding, last key, last sort value and last
+  score (12 I01 / 4 RF01 checks). Since C-F1, RF01 also performs real local
+  compaction, publishes the compacted segment through one absent-key tombstone
+  (so the ordinary remote commit is not a no-op) and cold-opens one compacted
+  segment at the new generation. The local real-service command is:
   `cargo +1.98.1 test -p quervant-core --all-features --test pr15g_b_rustfs -- --ignored --nocapture --test-threads=1`
   with the documented `QUERVANT_RUSTFS_*` environment.
 - **No performance claim:** C makes no latency, throughput or Tantivy-parity
   claim and performs no benchmark acquisition. PERF-07-I owns integrated timing.
+
+
+C-F1 also corrects the earlier coverage-label misreading: the original
+94.32%/88.84% figures were regions/functions, the measured **line** values were
+94.01% and 93.64%, and branch coverage was not measured. The C-F1 report and
+`evidence/coverage/` carry the header-aware extraction of the final logs.

@@ -1,0 +1,14 @@
+    Checking quervant-core v0.1.0 (/home/yduchesne/Dev/Github/yduchesne/quervant/crates/quervant-core)
+    Checking quervant-distributed v0.1.0 (/home/yduchesne/Dev/Github/yduchesne/quervant/crates/quervant-distributed)
+error: the variable `rank` is used as a loop counter
+   --> crates/quervant-core/tests/pr15g_b_rustfs.rs:829:9
+    |
+829 |         for hit in &response.hits {
+    |         ^^^^^^^^^^^^^^^^^^^^^^^^^ help: consider using: `for (rank, hit) in (start..).zip(response.hits.iter())`
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#explicit_counter_loop
+    = note: `-D clippy::explicit-counter-loop` implied by `-D warnings`
+    = help: to override `-D warnings` add `#[allow(clippy::explicit_counter_loop)]`
+
+error: could not compile `quervant-core` (test "pr15g_b_rustfs") due to 1 previous error
+warning: build failed, waiting for other jobs to finish...

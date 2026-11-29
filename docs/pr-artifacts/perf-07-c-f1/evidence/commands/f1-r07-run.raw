@@ -1,0 +1,16 @@
+{
+  "argv": [
+    "/usr/bin/timeout",
+    "--signal=TERM",
+    "--kill-after=5s",
+    "30s",
+    "/home/yduchesne/Dev/Github/yduchesne/quervant/target/debug/deps/quervant_core-4bce05dee4e4fed4",
+    "index::snapshot::verified_state_cache::perf07c_r07_concurrent_first_preparation",
+    "--exact",
+    "--nocapture",
+    "--test-threads=1"
+  ],
+  "returncode": 0,
+  "one_test_selected": true,
+  "one_passed": true
+}

@@ -1,0 +1,9 @@
+RED_C=7f1da7a76542ae9ecf658521211eb6856e6f51f6
+RED_tree=64e008e00178127959a4ebf58d160a78f6f1311e
+parents=fdb04e41077feb9151e9dfb335297d2d25ef9dfc
+base_is_ancestor=yes
+changed_files:
+crates/quervant-core/src/index/snapshot.rs
+crates/quervant-core/src/segment/reader.rs
+hash_object=7f1da7a76542ae9ecf658521211eb6856e6f51f6
+reconstructed_tree=64e008e00178127959a4ebf58d160a78f6f1311e

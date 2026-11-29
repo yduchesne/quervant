@@ -1,0 +1,72 @@
+{
+  "after": {
+    "head": "a5004b741dd49280a5a27135103d856b48808c59",
+    "tracked_status": "",
+    "tree": "a39d5f907e5bbc1cfdc76434ead484504911e757",
+    "unexpected_untracked": [],
+    "untracked_paths": [
+      "docs/pr-artifacts/perf-06-b/evidence/f2-ci-status.txt",
+      "docs/pr-artifacts/perf-07-c-f1/evidence/original-red/base-to-red.patch",
+      "docs/pr-artifacts/perf-07-c-f1/evidence/original-red/commit.raw",
+      "docs/pr-artifacts/perf-07-c-f1/evidence/original-red/identities.txt",
+      "docs/pr-artifacts/perf-07-c-f1/evidence/original-red/snapshot.rs.raw",
+      "docs/pr-artifacts/perf-07-c-f1/evidence/original-red/witness-FIX_BASE.txt",
+      "docs/pr-artifacts/perf-07-c-f1/evidence/original-red/witness-FIX_TESTED.txt",
+      "docs/pr-artifacts/perf-07-c-f1/evidence/original-red/witness-RED_C.txt",
+      "docs/pr-artifacts/perf-07-c-f1/evidence/original-red/witness-TESTED_C.txt",
+      "docs/pr-artifacts/perf-07-c-f1/evidence/r08-snapshot-diff.patch",
+      "docs/pr-artifacts/perf-07-c-f1/evidence/recovered-original/control-empty/build2.json",
+      "docs/pr-artifacts/perf-07-c-f1/evidence/recovered-original/control-empty/recovery.json",
+      "docs/pr-artifacts/perf-07-c-f1/evidence/recovered-original/control-ready/build2.json",
+      "docs/pr-artifacts/perf-07-c-f1/evidence/recovered-original/control-ready/recovery.json"
+    ]
+  },
+  "argv": [
+    "cargo",
+    "+1.98.1",
+    "test",
+    "-p",
+    "quervant-core",
+    "--lib",
+    "index::snapshot::verified_state_cache::perf07c_r04_metadata_admission_and_sticky_refusal",
+    "--",
+    "--exact",
+    "--nocapture",
+    "--test-threads=1"
+  ],
+  "before": {
+    "head": "a5004b741dd49280a5a27135103d856b48808c59",
+    "tracked_status": "",
+    "tree": "a39d5f907e5bbc1cfdc76434ead484504911e757",
+    "unexpected_untracked": [],
+    "untracked_paths": [
+      "docs/pr-artifacts/perf-06-b/evidence/f2-ci-status.txt",
+      "docs/pr-artifacts/perf-07-c-f1/evidence/original-red/base-to-red.patch",
+      "docs/pr-artifacts/perf-07-c-f1/evidence/original-red/commit.raw",
+      "docs/pr-artifacts/perf-07-c-f1/evidence/original-red/identities.txt",
+      "docs/pr-artifacts/perf-07-c-f1/evidence/original-red/snapshot.rs.raw",
+      "docs/pr-artifacts/perf-07-c-f1/evidence/original-red/witness-FIX_BASE.txt",
+      "docs/pr-artifacts/perf-07-c-f1/evidence/original-red/witness-FIX_TESTED.txt",
+      "docs/pr-artifacts/perf-07-c-f1/evidence/original-red/witness-RED_C.txt",
+      "docs/pr-artifacts/perf-07-c-f1/evidence/original-red/witness-TESTED_C.txt",
+      "docs/pr-artifacts/perf-07-c-f1/evidence/r08-snapshot-diff.patch",
+      "docs/pr-artifacts/perf-07-c-f1/evidence/recovered-original/control-empty/build2.json",
+      "docs/pr-artifacts/perf-07-c-f1/evidence/recovered-original/control-empty/recovery.json",
+      "docs/pr-artifacts/perf-07-c-f1/evidence/recovered-original/control-ready/build2.json",
+      "docs/pr-artifacts/perf-07-c-f1/evidence/recovered-original/control-ready/recovery.json"
+    ]
+  },
+  "command_executed": true,
+  "command_returncode": 0,
+  "cwd": "/home/yduchesne/Dev/Github/yduchesne/quervant",
+  "error": null,
+  "finished_utc": "2026-11-29T20:05:21.322793+00:00",
+  "immutable_source_verified": true,
+  "label": "f1-r04",
+  "raw_bytes": 1810,
+  "raw_file": "f1-r04.raw",
+  "raw_sha256": "fa550ccf5fd59f5a884208219b91457aa92693e76dd38f95734234cd4f2a7718",
+  "recorder_sha256": "987e0330a3840c4567176668d4d96c805409ac8b21a762669115870429ff80a7",
+  "started_utc": "2026-11-29T20:05:21.213097+00:00",
+  "wrapper_exit": 0
+}

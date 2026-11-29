@@ -1,0 +1,19 @@
+// PERF07C_RED_WITNESS_BEGIN
+    #[test]
+    fn perf07c_r01_warm_effective_preparation_elides_slot_work() {
+        let (bytes, doc_count) = live_segment(&P);
+        let snapshot = masked_snapshot(bytes, doc_count, Some(M1.to_vec()), 1 << 22);
+
+        reset_work_counts();
+        let first = perf07c_probe(&snapshot, 0);
+        let first_work = capture_work_counts();
+        assert_eq!(first, P_M1.to_vec());
+        assert_work(first_work, (9, 9, 0), "first");
+
+        reset_work_counts();
+        let repeat = perf07c_probe(&snapshot, 0);
+        let repeat_work = capture_work_counts();
+        assert_eq!(repeat, P_M1.to_vec());
+        assert_work(repeat_work, (0, 0, 0), "warm repeat");
+    }
+    // PERF07C_RED_WITNESS_END
