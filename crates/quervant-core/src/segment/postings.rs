@@ -104,8 +104,9 @@ pub struct Posting {
 
 /// An already validated physical posting's identity and frequency.
 ///
-/// Produced by [`DocFreqPostingsReader`], which validates every positional field
-/// of the posting but never materializes the occurrence vector.
+/// Produced by [`DocFreqPostingsReader`] without materializing occurrences.
+/// Positional fields are validated by the ordinary traversal or by a retained
+/// completed validation of the same immutable extent in the same verified owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DocFreqPosting {
     /// Physical doc id.
@@ -1520,11 +1521,13 @@ impl<'a> PostingsReader<'a> {
         Ok(Some(posting))
     }
 
-    /// The single validated decoder shared by the full and doc/freq-only readers.
+    /// The single decoder shared by full and document/frequency readers.
     ///
-    /// `detail` only selects whether positional occurrences are materialized into a
-    /// vector; every positional field is parsed and validated in both modes, so a
-    /// malformed posting is rejected identically either way.
+    /// Full detail materializes occurrences; ordinary document/frequency detail
+    /// validates them without materialization. Certified document/frequency
+    /// detail reuses a completed owner-bound validation of the same immutable
+    /// extent, omitting positional decoding and its position-cursor checks.
+    /// Document/frequency validation and applicable limits remain unchanged.
     fn read_one_with(
         &mut self,
         cancel: &dyn Cancellation,
@@ -1884,10 +1887,12 @@ fn cancel_result(cancel: &dyn Cancellation) -> SegmentResult<()> {
 }
 
 impl DocFreqPostingsReader<'_> {
-    /// Return the next `(doc_id, freq)` pair, discarding positional occurrences.
+    /// Return the next `(doc_id, freq)` pair without materializing occurrences.
     ///
-    /// All positional bytes are still parsed and validated before the record is
-    /// returned.
+    /// Ordinary traversal parses and validates all positional fields before
+    /// returning the record. An eligible owner-bound cursor may instead reuse a
+    /// completed validation of the same immutable extent and omit positional
+    /// payload reads. Document/frequency checks and applicable limits are unchanged.
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> SegmentResult<Option<DocFreqPosting>> {
         self.next_with(&NeverCancel)

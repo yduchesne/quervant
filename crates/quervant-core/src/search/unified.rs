@@ -19816,21 +19816,41 @@ mod c2_tests {
 
     // ---- Q04 fixtures -------------------------------------------------------
 
-    /// Open the pristine single-segment corpus and return the real
-    /// `grp/common` postings extent.
+    /// Verify the pristine corpus without sharing the query owner's proof cache.
     fn q04_entry(pristine: &[u8]) -> (u64, u64, u64) {
         let reader = crate::segment::SegmentReader::open(
             pristine.to_vec(),
             crate::segment::SegmentLimits::default(),
         )
         .expect("pristine segment");
+        assert_eq!(
+            reader.doc_count(),
+            32,
+            "Q04 pristine physical document count"
+        );
+        assert_eq!(
+            reader
+                .doc_keys()
+                .expect("pristine keys")
+                .iter()
+                .map(|key| key.as_str().to_owned())
+                .collect::<Vec<_>>(),
+            (0..32).map(bounded_key).collect::<Vec<_>>(),
+            "Q04 pristine physical key order"
+        );
         let field = reader.schema().field_id("grp").expect("grp field");
+        assert!(
+            reader
+                .field_norms()
+                .and_then(|norms| norms.field(field))
+                .is_some(),
+            "Q04 persisted grp norms keep statistics from priming postings"
+        );
         let entry = reader
             .dictionary()
             .expect("dictionary")
             .lookup(field, "common")
-            .expect("grp/common")
-            .clone();
+            .expect("grp/common");
         (entry.postings_offset, entry.postings_length, entry.doc_freq)
     }
 
@@ -19839,7 +19859,7 @@ mod c2_tests {
         assert_eq!(length, 218, "grp/common compact-short positional payload");
         let start = usize::try_from(offset).expect("postings offset");
         let body = copied.body_mut(crate::segment::SectionKind::Postings);
-        let original_len = body.len();
+        let before = body.clone();
         let payload = &body[start..start + 218];
         assert_eq!(&payload[0..8], &[7u8, 1, 30, 30, 30, 30, 0x96, 0x01]);
         assert_eq!(payload[8], 0, "first document delta");
@@ -19848,7 +19868,117 @@ mod c2_tests {
         assert_eq!(payload[68..218].len(), 150);
         assert_eq!(payload[214], 1, "guard the final position length");
         body[start + 214] = 0;
-        assert_eq!(body.len(), original_len, "payload length unchanged");
+        assert_eq!(body.len(), before.len(), "payload length unchanged");
+        assert_eq!(
+            body.iter()
+                .zip(&before)
+                .filter(|(after, before)| after != before)
+                .count(),
+            1,
+            "Q04 exactly one positional byte changed"
+        );
+    }
+
+    fn q04_postings_counts(
+        positions: u64,
+        hits: u64,
+        finishes: u64,
+        inserts: u64,
+        admissions: u64,
+    ) -> perf07b_observation::Counts {
+        perf07b_observation::Counts {
+            position_varints: positions,
+            position_bytes: positions,
+            cache_hits: hits,
+            fully_validated_finishes: finishes,
+            inserted_keys: inserts,
+            cache_admissions: admissions,
+            cache_refusals: 0,
+            cache_evictions: 0,
+        }
+    }
+
+    fn q04_assert_query_witness(
+        expected: perf07b_observation::Counts,
+        entered: bool,
+        expected_callbacks: usize,
+        label: &str,
+    ) {
+        let postings = perf07b_observation::counts();
+        let strict = c2_observation::strict_routes();
+        let legacy = c2_observation::legacy_routes();
+        let evaluators = physical::strict_evaluator_calls();
+        let callbacks = physical::callbacks();
+        assert_eq!(postings, expected, "{label}: exact postings observations");
+        assert_eq!(strict, usize::from(entered), "{label}: strict route");
+        assert_eq!(legacy, 0, "{label}: no legacy route");
+        assert_eq!(
+            evaluators,
+            usize::from(entered),
+            "{label}: the callback-observed evaluator is selected"
+        );
+        assert_eq!(
+            callbacks, expected_callbacks,
+            "{label}: completed candidate callbacks"
+        );
+        eprintln!(
+            "PERF07B F2 Q04 {label} strict={strict} evaluators={evaluators} \
+             callbacks={callbacks} observations={postings:?}"
+        );
+    }
+
+    /// Independent Full cursor: 29 good records, then the prescribed late fault.
+    fn q04_assert_full_position_fault(pristine: &[u8], offset: u64, length: u64) {
+        let mut copied = CopiedSegment::parse(pristine);
+        q04_corrupt_position_length(&mut copied, offset, length);
+        let reader = crate::segment::SegmentReader::open(
+            copied.rebuild(),
+            crate::segment::SegmentLimits::default(),
+        )
+        .expect("Q04 unmetered full probe opens the rechecksummed container");
+        let field = reader.schema().field_id("grp").expect("grp field");
+        let entry = reader
+            .dictionary()
+            .expect("dictionary")
+            .lookup(field, "common")
+            .expect("grp/common");
+        assert_eq!(
+            (entry.postings_offset, entry.postings_length, entry.doc_freq),
+            (offset, length, 30),
+            "Q04 full probe preserves the term extent and count"
+        );
+        perf07b_observation::reset();
+        let mut cursor = reader.postings_for_entry(entry).expect("full probe cursor");
+        for expected_doc in 0..29u64 {
+            let posting = cursor
+                .next()
+                .expect("Q04 probe prefix is valid")
+                .expect("Q04 probe prefix record");
+            assert_eq!(
+                posting.doc_id, expected_doc,
+                "Q04 full probe literal prefix"
+            );
+            assert_eq!(posting.freq, 1, "Q04 full probe frequency");
+            assert_eq!(posting.occurrences.len(), 1, "Q04 full probe full detail");
+        }
+        match cursor
+            .next()
+            .expect_err("Q04 doc 29 has zero position length")
+        {
+            SegmentError::Corrupt { context, detail } => {
+                assert_eq!(context, "postings");
+                assert_eq!(detail, "zero position length");
+            }
+            other => panic!("Q04 full probe expected the positional fault, got {other:?}"),
+        }
+        let observed = perf07b_observation::counts();
+        assert_eq!(observed, q04_postings_counts(147, 0, 0, 0, 0));
+        eprintln!(
+            "PERF07B F2 Q04 independent_full_probe accepted=29 fault_doc=29 \
+             observations={observed:?}"
+        );
+        // The cursor is dropped here immediately after the error. This owner was
+        // created by unmetered SegmentReader::open and never enters a snapshot.
     }
 
     fn q04_expected_error(result: SearchResult<UnifiedResponse>, expected: &Expect04, label: &str) {
@@ -19890,27 +20020,57 @@ mod c2_tests {
         Limit(u64, u64),
     }
 
-    // Q04 — positional corruption and error precedence are unchanged by reuse.
+    // Q04 — positional corruption, cache transitions and callback boundaries.
     #[test]
     fn perf07b_q04_position_corruption_and_error_precedence() {
         let mut corpus = documents(30);
         corpus.extend(other_documents(2, 30));
         let fixture = Fixture::new(&[corpus]);
         assert_eq!(fixture.snapshot.segment_count(), 1, "one segment");
-        let pristine = fixture.snapshot.segments()[0].bytes().to_vec();
+        let pristine = {
+            let guard = fixture
+                .snapshot
+                .open_segment_reader(0)
+                .expect("pristine guard");
+            let reader = guard.reader();
+            let live = fixture
+                .snapshot
+                .effective_live_docs(0, reader)
+                .expect("pristine effective-live mask");
+            assert_eq!(live.len(), 32, "Q04 effective-live mask length");
+            assert!(live.iter().all(|flag| *flag), "Q04 all 32 docs are live");
+            reader.bytes().to_vec()
+        };
         let (offset, length, doc_freq) = q04_entry(&pristine);
         assert_eq!(doc_freq, 30, "grp/common document frequency");
         assert_eq!(length, 218, "grp/common extent");
+        q04_assert_full_position_fault(&pristine, offset, length);
         let request = request_asc(term_common(), 3);
-        let mut searches = 0usize;
+        let mut primaries = 0usize;
         let mut controls = 0usize;
 
-        // Healthy control before the matrix.
+        // Positive callback witness: the same normal route completes 30 callbacks.
         let healthy_copied = CopiedSegment::parse(&pristine);
         let healthy = c2_f1_snapshot("perf07b-q04-healthy-a", &healthy_copied, pristine.clone());
+        reset_witnesses();
+        perf07b_observation::reset();
         let healthy_control = c2_f1_run_snapshot(&fixture, &healthy, &request).expect("healthy");
+        q04_assert_query_witness(
+            q04_postings_counts(150, 0, 1, 1, 1),
+            true,
+            30,
+            "healthy/first",
+        );
         assert_eq!(healthy_control.total_hits, 30, "healthy control total");
-        searches += 1;
+        assert_eq!(
+            keys(&healthy_control),
+            vec![bounded_key(0), bounded_key(1), bounded_key(2)]
+        );
+        assert!(
+            healthy_control.next_cursor.is_some(),
+            "healthy control has next page"
+        );
+        controls += 1;
 
         struct Row04 {
             label: &'static str,
@@ -19918,7 +20078,8 @@ mod c2_tests {
             doc_key: bool,
             column: bool,
             expect: Expect04,
-            reads: [u64; 3],
+            counts: [perf07b_observation::Counts; 3],
+            entered: bool,
         }
 
         let rows = [
@@ -19928,7 +20089,8 @@ mod c2_tests {
                 doc_key: false,
                 column: false,
                 expect: Expect04::SegmentCorrupt("postings", "zero position length"),
-                reads: [147, 147, 147],
+                counts: [q04_postings_counts(147, 0, 0, 0, 0); 3],
+                entered: true,
             },
             Row04 {
                 label: "P29+D0",
@@ -19936,7 +20098,8 @@ mod c2_tests {
                 doc_key: true,
                 column: false,
                 expect: Expect04::SegmentCorrupt("postings", "zero position length"),
-                reads: [147, 147, 147],
+                counts: [q04_postings_counts(147, 0, 0, 0, 0); 3],
+                entered: true,
             },
             Row04 {
                 label: "C0+P29+D0",
@@ -19944,7 +20107,8 @@ mod c2_tests {
                 doc_key: true,
                 column: true,
                 expect: Expect04::IndexUtf8("keyword"),
-                reads: [0, 0, 0],
+                counts: [q04_postings_counts(0, 0, 0, 0, 0); 3],
+                entered: false,
             },
             Row04 {
                 label: "D0",
@@ -19952,7 +20116,12 @@ mod c2_tests {
                 doc_key: true,
                 column: false,
                 expect: Expect04::SegmentUtf8("doc key"),
-                reads: [150, 0, 150],
+                counts: [
+                    q04_postings_counts(150, 0, 1, 1, 1),
+                    q04_postings_counts(0, 1, 0, 0, 0),
+                    q04_postings_counts(150, 0, 1, 0, 0),
+                ],
+                entered: true,
             },
             Row04 {
                 label: "Early-cap+P29",
@@ -19960,7 +20129,8 @@ mod c2_tests {
                 doc_key: false,
                 column: false,
                 expect: Expect04::Limit(5, 6),
-                reads: [30, 30, 30],
+                counts: [q04_postings_counts(30, 0, 0, 0, 0); 3],
+                entered: true,
             },
         ];
 
@@ -19982,64 +20152,46 @@ mod c2_tests {
             );
             let early_cap = row.label == "Early-cap+P29";
 
-            let run = |force: bool| -> (SearchResult<UnifiedResponse>, u64) {
+            let run = |attempt: usize, force: bool, attempt_label: &str| {
+                reset_witnesses();
                 perf07b_observation::reset();
+                let forcing = force.then(perf07b_observation::ForceValidationGuard::arm);
                 let result = if early_cap {
                     let limits = SearchLimits::default()
                         .with_max_scanned_posting_occurrences(5)
                         .expect("scanned limit");
-                    if force {
-                        let _guard = crate::segment::postings::perf07b_observation::ForceValidationGuard::arm(
-                        );
-                        UnifiedSearcher::new(&snapshot, &fixture.schema, &fixture.registry, limits)
-                            .with_topk_duplicate_config(TopKDuplicateConfig::default())
-                            .search(&request, &Budgets::new(), &NeverCancel)
-                    } else {
-                        UnifiedSearcher::new(&snapshot, &fixture.schema, &fixture.registry, limits)
-                            .with_topk_duplicate_config(TopKDuplicateConfig::default())
-                            .search(&request, &Budgets::new(), &NeverCancel)
-                    }
-                } else if force {
-                    let _guard =
-                        crate::segment::postings::perf07b_observation::ForceValidationGuard::arm();
-                    c2_f1_run_snapshot(&fixture, &snapshot, &request)
+                    UnifiedSearcher::new(&snapshot, &fixture.schema, &fixture.registry, limits)
+                        .with_topk_duplicate_config(TopKDuplicateConfig::default())
+                        .search(&request, &Budgets::new(), &NeverCancel)
                 } else {
                     c2_f1_run_snapshot(&fixture, &snapshot, &request)
                 };
-                (result, perf07b_observation::counts().position_varints)
+                drop(forcing);
+                let label = format!("{}/{attempt_label}", row.label);
+                q04_assert_query_witness(row.counts[attempt], row.entered, 0, &label);
+                q04_expected_error(result, &row.expect, &label);
             };
 
-            let (first, first_reads) = run(false);
-            q04_expected_error(first, &row.expect, &format!("{}/first", row.label));
-            assert_eq!(
-                first_reads, row.reads[0],
-                "{}/first: positional reads",
-                row.label
-            );
-            searches += 1;
+            for (attempt, force, label) in [
+                (0, false, "first"),
+                (1, false, "repeat"),
+                (2, true, "forced"),
+            ] {
+                run(attempt, force, label);
+                primaries += 1;
+            }
 
-            let (repeat, repeat_reads) = run(false);
-            q04_expected_error(repeat, &row.expect, &format!("{}/repeat", row.label));
-            assert_eq!(
-                repeat_reads, row.reads[1],
-                "{}/repeat: positional reads",
-                row.label
-            );
-            searches += 1;
-
-            let (forced, forced_reads) = run(true);
-            q04_expected_error(forced, &row.expect, &format!("{}/forced", row.label));
-            assert_eq!(
-                forced_reads, row.reads[2],
-                "{}/forced: positional reads",
-                row.label
-            );
-            searches += 1;
-
-            // Absent-group control on this mutated snapshot.
+            // Five existing absent-query controls, still on their mutated owners.
             let absent_request = request_asc(term_absent(), 3);
+            reset_witnesses();
             perf07b_observation::reset();
             let absent = c2_f1_run_snapshot(&fixture, &snapshot, &absent_request);
+            assert_eq!(
+                perf07b_observation::counts(),
+                perf07b_observation::Counts::default(),
+                "{}/absent: no positional or proof-cache activity",
+                row.label
+            );
             match &row.expect {
                 Expect04::IndexUtf8(_) => {
                     q04_expected_error(absent, &row.expect, &format!("{}/absent", row.label));
@@ -20049,8 +20201,8 @@ mod c2_tests {
                     assert_eq!(absent.total_hits, 0, "{}/absent: no matches", row.label);
                     assert!(absent.hits.is_empty(), "{}/absent: empty page", row.label);
                     assert!(
-                        perf07b_observation::counts().position_varints == 0,
-                        "{}/absent: no postings access",
+                        absent.next_cursor.is_none(),
+                        "{}/absent: no cursor",
                         row.label
                     );
                 }
@@ -20058,23 +20210,29 @@ mod c2_tests {
             controls += 1;
         }
 
-        // Healthy control after the matrix, on the same healthy snapshot so the
-        // complete cursor identity is comparable (distinct snapshots differ).
+        // The existing healthy repeat is also a positive certified-path witness.
+        reset_witnesses();
+        perf07b_observation::reset();
         let healthy_after = c2_f1_run_snapshot(&fixture, &healthy, &request).expect("healthy");
+        q04_assert_query_witness(
+            q04_postings_counts(0, 1, 0, 0, 0),
+            true,
+            30,
+            "healthy/repeat",
+        );
         c3_assert_full_response(&healthy_after, &healthy_control, "healthy after");
-        searches += 1;
         controls += 1;
 
-        assert_eq!(
-            searches, 17,
-            "Q04 fifteen primaries plus two healthy controls"
+        assert_eq!(primaries, 15, "Q04 five rows times three primary searches");
+        assert_eq!(controls, 7, "Q04 five absent plus two healthy controls");
+        let searches = primaries + controls;
+        assert_eq!(searches, 22, "Q04 unchanged search count");
+        eprintln!(
+            "PERF07B F2 Q04 primaries={primaries} controls={controls} \
+             searches={searches} independent_full_probes=1"
         );
-        assert_eq!(
-            controls, 6,
-            "Q04 five absent controls plus one healthy control"
-        );
-        eprintln!("PERF07B Q04 primaries=15 controls={controls} searches=22");
     }
+
     // PERF07B_TESTS_END
 }
 // C2_TESTS_CLOSE_MARKER

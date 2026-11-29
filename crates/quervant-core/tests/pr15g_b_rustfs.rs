@@ -661,6 +661,34 @@ fn perf07b_rf01_real_rustfs_lexical_cold_and_warm() {
             Some(perf07b_oracle(1, 1, 1, 260, 260).to_bits()),
             "singleton: literal score bits"
         );
+        assert_eq!(
+            singleton.generation,
+            snapshot.generation(),
+            "singleton: generation"
+        );
+        assert_eq!(
+            singleton.view_ordinal,
+            snapshot.view_ordinal(),
+            "singleton: view ordinal"
+        );
+        assert!(singleton.aggregation.is_none(), "singleton: no aggregation");
+        assert_eq!(
+            singleton.hits[0].fields,
+            vec![
+                (
+                    "title".to_owned(),
+                    FieldValues::Single(FieldValue::Text(
+                        "alpha alpha alpha alpha gamma gamma".to_owned()
+                    ))
+                ),
+                ("n".to_owned(), FieldValues::Single(FieldValue::I64(7))),
+                (
+                    "tag".to_owned(),
+                    FieldValues::Single(FieldValue::Keyword("t7".to_owned()))
+                ),
+            ],
+            "singleton: complete literal projection"
+        );
         per_hit += 1;
         requests_done.push(("singleton".to_owned(), singleton_request, singleton));
 
@@ -677,6 +705,17 @@ fn perf07b_rf01_real_rustfs_lexical_cold_and_warm() {
         assert_eq!(absent.total_hits, 0, "absent: total");
         assert!(absent.hits.is_empty(), "absent: empty page");
         assert!(absent.next_cursor.is_none(), "absent: no cursor");
+        assert_eq!(
+            absent.generation,
+            snapshot.generation(),
+            "absent: generation"
+        );
+        assert_eq!(
+            absent.view_ordinal,
+            snapshot.view_ordinal(),
+            "absent: view ordinal"
+        );
+        assert!(absent.aggregation.is_none(), "absent: no aggregation");
         requests_done.push(("absent".to_owned(), absent_request, absent));
 
         assert_eq!(requests_done.len(), 14, "RF01 fourteen first-pass requests");

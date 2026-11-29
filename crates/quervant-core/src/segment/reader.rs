@@ -8740,8 +8740,7 @@ mod perf07b_tests {
             let (state, budget, _) = a5_owner(2);
             let base = budget.used();
             let (tx, rx) = mpsc::channel();
-            let mut finished = None;
-            state.postings_validation.hold_lock(|| {
+            let (handle, received) = state.postings_validation.hold_lock(|| {
                 let worker_state = Arc::clone(&state);
                 let handle = std::thread::spawn(move || {
                     let reader = SegmentReader::from_shared(worker_state);
@@ -8750,20 +8749,17 @@ mod perf07b_tests {
                     let _ = tx.send((got, counts));
                 });
                 let received = rx.recv_timeout(Duration::from_secs(5));
-                match received {
-                    Ok(value) => {
-                        handle.join().expect("worker");
-                        finished = Some(value);
-                    }
-                    Err(error) => {
-                        handle.join().expect("worker");
-                        panic!(
-                            "R12 case 1: worker did not finish while the lock was held: {error}"
-                        );
-                    }
-                }
+                (handle, received)
             });
-            let (got, counts) = finished.expect("worker result");
+            // The cache lock is released before joining or reporting a failure.
+            if let Err(payload) = handle.join() {
+                std::panic::resume_unwind(payload);
+            }
+            let (got, counts) = received.unwrap_or_else(|error| {
+                panic!(
+                    "PERF07B R12 case 1: worker did not finish while the cache lock was held: {error:?}"
+                )
+            });
             assert_eq!(got, pairs, "case 1: ordinary success under contention");
             assert_eq!(
                 counts.position_varints, ordinary,
@@ -8797,8 +8793,7 @@ mod perf07b_tests {
             let before = snapshot_of(&state);
             let charge = budget.used();
             let (tx, rx) = mpsc::channel();
-            let mut finished = None;
-            state.postings_validation.hold_lock(|| {
+            let (handle, received) = state.postings_validation.hold_lock(|| {
                 let worker_state = Arc::clone(&state);
                 let handle = std::thread::spawn(move || {
                     let worker_reader = SegmentReader::from_shared(worker_state);
@@ -8806,18 +8801,18 @@ mod perf07b_tests {
                     let counts = perf07b_observation::counts();
                     let _ = tx.send((got, counts));
                 });
-                match rx.recv_timeout(Duration::from_secs(5)) {
-                    Ok(value) => {
-                        handle.join().expect("worker");
-                        finished = Some(value);
-                    }
-                    Err(error) => {
-                        handle.join().expect("worker");
-                        panic!("R12 case 2: worker did not finish: {error}");
-                    }
-                }
+                let received = rx.recv_timeout(Duration::from_secs(5));
+                (handle, received)
             });
-            let (got, counts) = finished.expect("worker result");
+            // The cache lock is released before joining or reporting a failure.
+            if let Err(payload) = handle.join() {
+                std::panic::resume_unwind(payload);
+            }
+            let (got, counts) = received.unwrap_or_else(|error| {
+                panic!(
+                    "PERF07B R12 case 2: worker did not finish while the cache lock was held: {error:?}"
+                )
+            });
             assert_eq!(got, pairs, "case 2: ordinary success");
             assert_eq!(
                 counts.position_varints, ordinary,
