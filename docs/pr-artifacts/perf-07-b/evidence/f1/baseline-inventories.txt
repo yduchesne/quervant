@@ -1,0 +1,6 @@
+FIX_BASE baseline inventories
+lib: 1254
+lib perf07b_: 20
+lib segment::tests:: exact-prefix: 83
+physical: 16
+rustfs: 3

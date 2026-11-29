@@ -1,0 +1,13 @@
+diff --git a/crates/quervant-core/src/segment/reader.rs b/crates/quervant-core/src/segment/reader.rs
+index ebcc665..ffad535 100644
+--- a/crates/quervant-core/src/segment/reader.rs
++++ b/crates/quervant-core/src/segment/reader.rs
+@@ -8797,6 +8797,8 @@ mod perf07b_tests {
+                 let worker_state = Arc::clone(&state);
+                 let handle = std::thread::spawn(move || {
+                     let worker_reader = SegmentReader::from_shared(worker_state);
++                    // F1 SCRATCH CONTROL 2: intentional blocking lock.
++                    worker_reader.shared.postings_validation.hold_lock(|| ());
+                     let got = drain_doc_freq(&worker_reader);
+                     let counts = perf07b_observation::counts();
+                     let _ = tx.send((got, counts));

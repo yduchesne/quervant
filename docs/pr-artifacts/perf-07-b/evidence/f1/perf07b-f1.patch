@@ -1,0 +1,483 @@
+diff --git a/crates/quervant-core/src/search/unified.rs b/crates/quervant-core/src/search/unified.rs
+index 8aea459f7d0f0410fc53693092c64708acf1a3f2..d308b98e532199d2155bfd56b1bea38575c29f17 100644
+--- a/crates/quervant-core/src/search/unified.rs
++++ b/crates/quervant-core/src/search/unified.rs
+@@ -19819,2 +19819 @@ mod c2_tests {
+-    /// Open the pristine single-segment corpus and return the real
+-    /// `grp/common` postings extent.
++    /// Verify the pristine corpus without sharing the query owner's proof cache.
+@@ -19826,0 +19826,15 @@ mod c2_tests {
++        assert_eq!(
++            reader.doc_count(),
++            32,
++            "Q04 pristine physical document count"
++        );
++        assert_eq!(
++            reader
++                .doc_keys()
++                .expect("pristine keys")
++                .iter()
++                .map(|key| key.as_str().to_owned())
++                .collect::<Vec<_>>(),
++            (0..32).map(bounded_key).collect::<Vec<_>>(),
++            "Q04 pristine physical key order"
++        );
+@@ -19827,0 +19842,7 @@ mod c2_tests {
++        assert!(
++            reader
++                .field_norms()
++                .and_then(|norms| norms.field(field))
++                .is_some(),
++            "Q04 persisted grp norms keep statistics from priming postings"
++        );
+@@ -19832,2 +19853 @@ mod c2_tests {
+-            .expect("grp/common")
+-            .clone();
++            .expect("grp/common");
+@@ -19842 +19862 @@ mod c2_tests {
+-        let original_len = body.len();
++        let before = body.clone();
+@@ -19851 +19871,111 @@ mod c2_tests {
+-        assert_eq!(body.len(), original_len, "payload length unchanged");
++        assert_eq!(body.len(), before.len(), "payload length unchanged");
++        assert_eq!(
++            body.iter()
++                .zip(&before)
++                .filter(|(after, before)| after != before)
++                .count(),
++            1,
++            "Q04 exactly one positional byte changed"
++        );
++    }
++
++    fn q04_postings_counts(
++        positions: u64,
++        hits: u64,
++        finishes: u64,
++        inserts: u64,
++        admissions: u64,
++    ) -> perf07b_observation::Counts {
++        perf07b_observation::Counts {
++            position_varints: positions,
++            position_bytes: positions,
++            cache_hits: hits,
++            fully_validated_finishes: finishes,
++            inserted_keys: inserts,
++            cache_admissions: admissions,
++            cache_refusals: 0,
++            cache_evictions: 0,
++        }
++    }
++
++    fn q04_assert_query_witness(
++        expected: perf07b_observation::Counts,
++        entered: bool,
++        expected_callbacks: usize,
++        label: &str,
++    ) {
++        let postings = perf07b_observation::counts();
++        let strict = c2_observation::strict_routes();
++        let legacy = c2_observation::legacy_routes();
++        let evaluators = physical::strict_evaluator_calls();
++        let callbacks = physical::callbacks();
++        assert_eq!(postings, expected, "{label}: exact postings observations");
++        assert_eq!(strict, usize::from(entered), "{label}: strict route");
++        assert_eq!(legacy, 0, "{label}: no legacy route");
++        assert_eq!(
++            evaluators,
++            usize::from(entered),
++            "{label}: the callback-observed evaluator is selected"
++        );
++        assert_eq!(
++            callbacks, expected_callbacks,
++            "{label}: completed candidate callbacks"
++        );
++        eprintln!(
++            "PERF07B F2 Q04 {label} strict={strict} evaluators={evaluators} \
++             callbacks={callbacks} observations={postings:?}"
++        );
++    }
++
++    /// Independent Full cursor: 29 good records, then the prescribed late fault.
++    fn q04_assert_full_position_fault(pristine: &[u8], offset: u64, length: u64) {
++        let mut copied = CopiedSegment::parse(pristine);
++        q04_corrupt_position_length(&mut copied, offset, length);
++        let reader = crate::segment::SegmentReader::open(
++            copied.rebuild(),
++            crate::segment::SegmentLimits::default(),
++        )
++        .expect("Q04 unmetered full probe opens the rechecksummed container");
++        let field = reader.schema().field_id("grp").expect("grp field");
++        let entry = reader
++            .dictionary()
++            .expect("dictionary")
++            .lookup(field, "common")
++            .expect("grp/common");
++        assert_eq!(
++            (entry.postings_offset, entry.postings_length, entry.doc_freq),
++            (offset, length, 30),
++            "Q04 full probe preserves the term extent and count"
++        );
++        perf07b_observation::reset();
++        let mut cursor = reader.postings_for_entry(entry).expect("full probe cursor");
++        for expected_doc in 0..29u64 {
++            let posting = cursor
++                .next()
++                .expect("Q04 probe prefix is valid")
++                .expect("Q04 probe prefix record");
++            assert_eq!(
++                posting.doc_id, expected_doc,
++                "Q04 full probe literal prefix"
++            );
++            assert_eq!(posting.freq, 1, "Q04 full probe frequency");
++            assert_eq!(posting.occurrences.len(), 1, "Q04 full probe full detail");
++        }
++        match cursor
++            .next()
++            .expect_err("Q04 doc 29 has zero position length")
++        {
++            SegmentError::Corrupt { context, detail } => {
++                assert_eq!(context, "postings");
++                assert_eq!(detail, "zero position length");
++            }
++            other => panic!("Q04 full probe expected the positional fault, got {other:?}"),
++        }
++        let observed = perf07b_observation::counts();
++        assert_eq!(observed, q04_postings_counts(147, 0, 0, 0, 0));
++        eprintln!(
++            "PERF07B F2 Q04 independent_full_probe accepted=29 fault_doc=29 \
++             observations={observed:?}"
++        );
++        // The cursor is dropped here immediately after the error. This owner was
++        // created by unmetered SegmentReader::open and never enters a snapshot.
+@@ -19893 +20023 @@ mod c2_tests {
+-    // Q04 — positional corruption and error precedence are unchanged by reuse.
++    // Q04 — positional corruption, cache transitions and callback boundaries.
+@@ -19900 +20030,14 @@ mod c2_tests {
+-        let pristine = fixture.snapshot.segments()[0].bytes().to_vec();
++        let pristine = {
++            let guard = fixture
++                .snapshot
++                .open_segment_reader(0)
++                .expect("pristine guard");
++            let reader = guard.reader();
++            let live = fixture
++                .snapshot
++                .effective_live_docs(0, reader)
++                .expect("pristine effective-live mask");
++            assert_eq!(live.len(), 32, "Q04 effective-live mask length");
++            assert!(live.iter().all(|flag| *flag), "Q04 all 32 docs are live");
++            reader.bytes().to_vec()
++        };
+@@ -19903,0 +20047 @@ mod c2_tests {
++        q04_assert_full_position_fault(&pristine, offset, length);
+@@ -19905 +20049 @@ mod c2_tests {
+-        let mut searches = 0usize;
++        let mut primaries = 0usize;
+@@ -19908 +20052 @@ mod c2_tests {
+-        // Healthy control before the matrix.
++        // Positive callback witness: the same normal route completes 30 callbacks.
+@@ -19910,0 +20055,2 @@ mod c2_tests {
++        reset_witnesses();
++        perf07b_observation::reset();
+@@ -19911,0 +20058,6 @@ mod c2_tests {
++        q04_assert_query_witness(
++            q04_postings_counts(150, 0, 1, 1, 1),
++            true,
++            30,
++            "healthy/first",
++        );
+@@ -19913 +20065,9 @@ mod c2_tests {
+-        searches += 1;
++        assert_eq!(
++            keys(&healthy_control),
++            vec![bounded_key(0), bounded_key(1), bounded_key(2)]
++        );
++        assert!(
++            healthy_control.next_cursor.is_some(),
++            "healthy control has next page"
++        );
++        controls += 1;
+@@ -19921 +20081,2 @@ mod c2_tests {
+-            reads: [u64; 3],
++            counts: [perf07b_observation::Counts; 3],
++            entered: bool,
+@@ -19931 +20092,2 @@ mod c2_tests {
+-                reads: [147, 147, 147],
++                counts: [q04_postings_counts(147, 0, 0, 0, 0); 3],
++                entered: true,
+@@ -19939 +20101,2 @@ mod c2_tests {
+-                reads: [147, 147, 147],
++                counts: [q04_postings_counts(147, 0, 0, 0, 0); 3],
++                entered: true,
+@@ -19947 +20110,2 @@ mod c2_tests {
+-                reads: [0, 0, 0],
++                counts: [q04_postings_counts(0, 0, 0, 0, 0); 3],
++                entered: false,
+@@ -19955 +20119,6 @@ mod c2_tests {
+-                reads: [150, 0, 150],
++                counts: [
++                    q04_postings_counts(150, 0, 1, 1, 1),
++                    q04_postings_counts(0, 1, 0, 0, 0),
++                    q04_postings_counts(150, 0, 1, 0, 0),
++                ],
++                entered: true,
+@@ -19963 +20132,2 @@ mod c2_tests {
+-                reads: [30, 30, 30],
++                counts: [q04_postings_counts(30, 0, 0, 0, 0); 3],
++                entered: true,
+@@ -19985 +20155,2 @@ mod c2_tests {
+-            let run = |force: bool| -> (SearchResult<UnifiedResponse>, u64) {
++            let run = |attempt: usize, force: bool, attempt_label: &str| {
++                reset_witnesses();
+@@ -19986,0 +20158 @@ mod c2_tests {
++                let forcing = force.then(perf07b_observation::ForceValidationGuard::arm);
+@@ -19991,15 +20163,3 @@ mod c2_tests {
+-                    if force {
+-                        let _guard = crate::segment::postings::perf07b_observation::ForceValidationGuard::arm(
+-                        );
+-                        UnifiedSearcher::new(&snapshot, &fixture.schema, &fixture.registry, limits)
+-                            .with_topk_duplicate_config(TopKDuplicateConfig::default())
+-                            .search(&request, &Budgets::new(), &NeverCancel)
+-                    } else {
+-                        UnifiedSearcher::new(&snapshot, &fixture.schema, &fixture.registry, limits)
+-                            .with_topk_duplicate_config(TopKDuplicateConfig::default())
+-                            .search(&request, &Budgets::new(), &NeverCancel)
+-                    }
+-                } else if force {
+-                    let _guard =
+-                        crate::segment::postings::perf07b_observation::ForceValidationGuard::arm();
+-                    c2_f1_run_snapshot(&fixture, &snapshot, &request)
++                    UnifiedSearcher::new(&snapshot, &fixture.schema, &fixture.registry, limits)
++                        .with_topk_duplicate_config(TopKDuplicateConfig::default())
++                        .search(&request, &Budgets::new(), &NeverCancel)
+@@ -20009 +20169,4 @@ mod c2_tests {
+-                (result, perf07b_observation::counts().position_varints)
++                drop(forcing);
++                let label = format!("{}/{attempt_label}", row.label);
++                q04_assert_query_witness(row.counts[attempt], row.entered, 0, &label);
++                q04_expected_error(result, &row.expect, &label);
+@@ -20012,26 +20175,8 @@ mod c2_tests {
+-            let (first, first_reads) = run(false);
+-            q04_expected_error(first, &row.expect, &format!("{}/first", row.label));
+-            assert_eq!(
+-                first_reads, row.reads[0],
+-                "{}/first: positional reads",
+-                row.label
+-            );
+-            searches += 1;
+-
+-            let (repeat, repeat_reads) = run(false);
+-            q04_expected_error(repeat, &row.expect, &format!("{}/repeat", row.label));
+-            assert_eq!(
+-                repeat_reads, row.reads[1],
+-                "{}/repeat: positional reads",
+-                row.label
+-            );
+-            searches += 1;
+-
+-            let (forced, forced_reads) = run(true);
+-            q04_expected_error(forced, &row.expect, &format!("{}/forced", row.label));
+-            assert_eq!(
+-                forced_reads, row.reads[2],
+-                "{}/forced: positional reads",
+-                row.label
+-            );
+-            searches += 1;
++            for (attempt, force, label) in [
++                (0, false, "first"),
++                (1, false, "repeat"),
++                (2, true, "forced"),
++            ] {
++                run(attempt, force, label);
++                primaries += 1;
++            }
+@@ -20039 +20184 @@ mod c2_tests {
+-            // Absent-group control on this mutated snapshot.
++            // Five existing absent-query controls, still on their mutated owners.
+@@ -20040,0 +20186 @@ mod c2_tests {
++            reset_witnesses();
+@@ -20042,0 +20189,6 @@ mod c2_tests {
++            assert_eq!(
++                perf07b_observation::counts(),
++                perf07b_observation::Counts::default(),
++                "{}/absent: no positional or proof-cache activity",
++                row.label
++            );
+@@ -20052,2 +20204,2 @@ mod c2_tests {
+-                        perf07b_observation::counts().position_varints == 0,
+-                        "{}/absent: no postings access",
++                        absent.next_cursor.is_none(),
++                        "{}/absent: no cursor",
+@@ -20061,2 +20213,3 @@ mod c2_tests {
+-        // Healthy control after the matrix, on the same healthy snapshot so the
+-        // complete cursor identity is comparable (distinct snapshots differ).
++        // The existing healthy repeat is also a positive certified-path witness.
++        reset_witnesses();
++        perf07b_observation::reset();
+@@ -20063,0 +20217,6 @@ mod c2_tests {
++        q04_assert_query_witness(
++            q04_postings_counts(0, 1, 0, 0, 0),
++            true,
++            30,
++            "healthy/repeat",
++        );
+@@ -20065 +20223,0 @@ mod c2_tests {
+-        searches += 1;
+@@ -20068,7 +20226,7 @@ mod c2_tests {
+-        assert_eq!(
+-            searches, 17,
+-            "Q04 fifteen primaries plus two healthy controls"
+-        );
+-        assert_eq!(
+-            controls, 6,
+-            "Q04 five absent controls plus one healthy control"
++        assert_eq!(primaries, 15, "Q04 five rows times three primary searches");
++        assert_eq!(controls, 7, "Q04 five absent plus two healthy controls");
++        let searches = primaries + controls;
++        assert_eq!(searches, 22, "Q04 unchanged search count");
++        eprintln!(
++            "PERF07B F2 Q04 primaries={primaries} controls={controls} \
++             searches={searches} independent_full_probes=1"
+@@ -20076 +20233,0 @@ mod c2_tests {
+-        eprintln!("PERF07B Q04 primaries=15 controls={controls} searches=22");
+@@ -20077,0 +20235 @@ mod c2_tests {
++
+diff --git a/crates/quervant-core/src/segment/postings.rs b/crates/quervant-core/src/segment/postings.rs
+index f4d3a72163fbf26c15d8edc865d957faa2d220d6..bd35c75a2e20821cb46a7070a9c0475f64457719 100644
+--- a/crates/quervant-core/src/segment/postings.rs
++++ b/crates/quervant-core/src/segment/postings.rs
+@@ -107,2 +107,3 @@ pub struct Posting {
+-/// Produced by [`DocFreqPostingsReader`], which validates every positional field
+-/// of the posting but never materializes the occurrence vector.
++/// Produced by [`DocFreqPostingsReader`] without materializing occurrences.
++/// Positional fields are validated by the ordinary traversal or by a retained
++/// completed validation of the same immutable extent in the same verified owner.
+@@ -1523 +1524 @@ impl<'a> PostingsReader<'a> {
+-    /// The single validated decoder shared by the full and doc/freq-only readers.
++    /// The single decoder shared by full and document/frequency readers.
+@@ -1525,3 +1526,5 @@ impl<'a> PostingsReader<'a> {
+-    /// `detail` only selects whether positional occurrences are materialized into a
+-    /// vector; every positional field is parsed and validated in both modes, so a
+-    /// malformed posting is rejected identically either way.
++    /// Full detail materializes occurrences; ordinary document/frequency detail
++    /// validates them without materialization. Certified document/frequency
++    /// detail reuses a completed owner-bound validation of the same immutable
++    /// extent, omitting positional decoding and its position-cursor checks.
++    /// Document/frequency validation and applicable limits remain unchanged.
+@@ -1887 +1890 @@ impl DocFreqPostingsReader<'_> {
+-    /// Return the next `(doc_id, freq)` pair, discarding positional occurrences.
++    /// Return the next `(doc_id, freq)` pair without materializing occurrences.
+@@ -1889,2 +1892,4 @@ impl DocFreqPostingsReader<'_> {
+-    /// All positional bytes are still parsed and validated before the record is
+-    /// returned.
++    /// Ordinary traversal parses and validates all positional fields before
++    /// returning the record. An eligible owner-bound cursor may instead reuse a
++    /// completed validation of the same immutable extent and omit positional
++    /// payload reads. Document/frequency checks and applicable limits are unchanged.
+diff --git a/crates/quervant-core/src/segment/reader.rs b/crates/quervant-core/src/segment/reader.rs
+index abf4f520760c218de243058ea9583ea8b6183ff9..ebcc66595c26a2286cec332fb04dec2b71ca4f1a 100644
+--- a/crates/quervant-core/src/segment/reader.rs
++++ b/crates/quervant-core/src/segment/reader.rs
+@@ -8743,2 +8743 @@ mod perf07b_tests {
+-            let mut finished = None;
+-            state.postings_validation.hold_lock(|| {
++            let (handle, received) = state.postings_validation.hold_lock(|| {
+@@ -8753,12 +8752,10 @@ mod perf07b_tests {
+-                match received {
+-                    Ok(value) => {
+-                        handle.join().expect("worker");
+-                        finished = Some(value);
+-                    }
+-                    Err(error) => {
+-                        handle.join().expect("worker");
+-                        panic!(
+-                            "R12 case 1: worker did not finish while the lock was held: {error}"
+-                        );
+-                    }
+-                }
++                (handle, received)
++            });
++            // The cache lock is released before joining or reporting a failure.
++            if let Err(payload) = handle.join() {
++                std::panic::resume_unwind(payload);
++            }
++            let (got, counts) = received.unwrap_or_else(|error| {
++                panic!(
++                    "PERF07B R12 case 1: worker did not finish while the cache lock was held: {error:?}"
++                )
+@@ -8766 +8762,0 @@ mod perf07b_tests {
+-            let (got, counts) = finished.expect("worker result");
+@@ -8800,2 +8796 @@ mod perf07b_tests {
+-            let mut finished = None;
+-            state.postings_validation.hold_lock(|| {
++            let (handle, received) = state.postings_validation.hold_lock(|| {
+@@ -8809,10 +8804,11 @@ mod perf07b_tests {
+-                match rx.recv_timeout(Duration::from_secs(5)) {
+-                    Ok(value) => {
+-                        handle.join().expect("worker");
+-                        finished = Some(value);
+-                    }
+-                    Err(error) => {
+-                        handle.join().expect("worker");
+-                        panic!("R12 case 2: worker did not finish: {error}");
+-                    }
+-                }
++                let received = rx.recv_timeout(Duration::from_secs(5));
++                (handle, received)
++            });
++            // The cache lock is released before joining or reporting a failure.
++            if let Err(payload) = handle.join() {
++                std::panic::resume_unwind(payload);
++            }
++            let (got, counts) = received.unwrap_or_else(|error| {
++                panic!(
++                    "PERF07B R12 case 2: worker did not finish while the cache lock was held: {error:?}"
++                )
+@@ -8820 +8815,0 @@ mod perf07b_tests {
+-            let (got, counts) = finished.expect("worker result");
+diff --git a/crates/quervant-core/tests/pr15g_b_rustfs.rs b/crates/quervant-core/tests/pr15g_b_rustfs.rs
+index 0aca8ccad19d9797a48d6572008d00b320cf6f29..409299fc000713c4f953d45669b4e9f885394cb5 100644
+--- a/crates/quervant-core/tests/pr15g_b_rustfs.rs
++++ b/crates/quervant-core/tests/pr15g_b_rustfs.rs
+@@ -663,0 +664,28 @@ fn perf07b_rf01_real_rustfs_lexical_cold_and_warm() {
++        assert_eq!(
++            singleton.generation,
++            snapshot.generation(),
++            "singleton: generation"
++        );
++        assert_eq!(
++            singleton.view_ordinal,
++            snapshot.view_ordinal(),
++            "singleton: view ordinal"
++        );
++        assert!(singleton.aggregation.is_none(), "singleton: no aggregation");
++        assert_eq!(
++            singleton.hits[0].fields,
++            vec![
++                (
++                    "title".to_owned(),
++                    FieldValues::Single(FieldValue::Text(
++                        "alpha alpha alpha alpha gamma gamma".to_owned()
++                    ))
++                ),
++                ("n".to_owned(), FieldValues::Single(FieldValue::I64(7))),
++                (
++                    "tag".to_owned(),
++                    FieldValues::Single(FieldValue::Keyword("t7".to_owned()))
++                ),
++            ],
++            "singleton: complete literal projection"
++        );
+@@ -679,0 +708,11 @@ fn perf07b_rf01_real_rustfs_lexical_cold_and_warm() {
++        assert_eq!(
++            absent.generation,
++            snapshot.generation(),
++            "absent: generation"
++        );
++        assert_eq!(
++            absent.view_ordinal,
++            snapshot.view_ordinal(),
++            "absent: view ordinal"
++        );
++        assert!(absent.aggregation.is_none(), "absent: no aggregation");

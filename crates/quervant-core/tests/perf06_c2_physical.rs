@@ -2391,3 +2391,464 @@ fn perf07a_i02_real_fs_pit_upsert_delete_compact_projection() {
         page_calls * 10
     );
 }
+// PERF07B_TESTS_BEGIN
+use quervant_core::contract::document::MutationRequest;
+use quervant_core::contract::error::{InvalidQueryReason, QueryError};
+
+fn perf07b_score_bits(response: &UnifiedResponse) -> Vec<Option<u64>> {
+    response
+        .hits
+        .iter()
+        .map(|hit| hit.score.map(f64::to_bits))
+        .collect()
+}
+
+fn perf07b_keys(response: &UnifiedResponse) -> Vec<String> {
+    response
+        .hits
+        .iter()
+        .map(|hit| hit.key.as_str().to_owned())
+        .collect()
+}
+
+/// PERF-07-B I01: real filesystem scoring corpus, five shapes, explicit cursors
+/// and repeated-request equality.
+#[test]
+fn perf07b_i01_real_fs_scores_consumers_and_cursors() {
+    let (_temp, schema, index) = reopen_scoring_corpus("perf07b-i01", 260, 6);
+    let snapshot = index.snapshot();
+    assert_eq!(snapshot.segment_count(), 2, "six-doc and 254-doc segments");
+    let registry = AnalyzerRegistry::builtin();
+    let total_length: u64 = (0..260).map(scoring_dl).sum();
+    assert_eq!(total_length, 1170, "literal scoring corpus token total");
+
+    enum Oracle {
+        /// `(fixed tf/dl, df, n, total_length)`.
+        Scalar(Option<(u64, u64)>, u64, u64, u64),
+        Phrase,
+    }
+    struct Shape {
+        label: &'static str,
+        query: Query,
+        matching: fn(usize) -> bool,
+        total: u64,
+        oracle: Oracle,
+    }
+    let alpha = || Query::Term {
+        field: "body".to_owned(),
+        value: FieldValue::Text("alpha".to_owned()),
+    };
+    let shapes = vec![
+        Shape {
+            label: "text-alpha",
+            query: alpha(),
+            matching: |_| true,
+            total: 260,
+            oracle: Oracle::Scalar(None, 260, 260, 1170),
+        },
+        Shape {
+            label: "and-alpha",
+            query: Query::And(vec![alpha()]),
+            matching: |_| true,
+            total: 260,
+            oracle: Oracle::Scalar(None, 260, 260, 1170),
+        },
+        Shape {
+            label: "prefix-al",
+            query: Query::Prefix {
+                field: "body".to_owned(),
+                prefix: "al".to_owned(),
+            },
+            matching: |_| true,
+            total: 260,
+            oracle: Oracle::Scalar(None, 260, 260, 1170),
+        },
+        Shape {
+            label: "keyword-grp",
+            query: Query::Term {
+                field: "grp".to_owned(),
+                value: FieldValue::Keyword("common".to_owned()),
+            },
+            matching: |_| true,
+            total: 260,
+            oracle: Oracle::Scalar(Some((1, 1)), 260, 260, 260),
+        },
+        Shape {
+            label: "phrase-alpha-alpha",
+            query: Query::Phrase {
+                field: "body".to_owned(),
+                terms: vec!["alpha".to_owned(), "alpha".to_owned()],
+            },
+            matching: |index| index % 4 != 0,
+            total: 195,
+            oracle: Oracle::Phrase,
+        },
+    ];
+
+    let mut combinations = 0usize;
+    let mut searches = 0usize;
+    let mut per_hit = 0usize;
+    let mut pairs = 0usize;
+
+    for shape in &shapes {
+        for direction in [SortDirection::Asc, SortDirection::Desc] {
+            let label = format!("{}/{:?}", shape.label, direction);
+            let mut order: Vec<usize> = (0..260).filter(|index| (shape.matching)(*index)).collect();
+            assert_eq!(
+                order.len() as u64,
+                shape.total,
+                "{label}: literal membership"
+            );
+            if matches!(direction, SortDirection::Desc) {
+                order.reverse();
+            }
+            let searcher =
+                UnifiedSearcher::new(&snapshot, &schema, &registry, SearchLimits::default());
+            let base = request(
+                shape.query.clone(),
+                10,
+                doc_id_sort(direction),
+                scoring_projection(),
+            );
+
+            let page1 = searcher
+                .search(&base, &Budgets::new(), &NeverCancel)
+                .expect("page 1");
+            searches += 1;
+            let mut page2_request = base.clone();
+            page2_request.after = page1.next_cursor.clone();
+            let page2 = searcher
+                .search(&page2_request, &Budgets::new(), &NeverCancel)
+                .expect("page 2");
+            searches += 1;
+
+            let page1_repeat = searcher
+                .search(&base, &Budgets::new(), &NeverCancel)
+                .expect("page 1 repeat");
+            searches += 1;
+            let page2_repeat = searcher
+                .search(&page2_request, &Budgets::new(), &NeverCancel)
+                .expect("page 2 repeat");
+            searches += 1;
+
+            assert_eq!(
+                page1_repeat, page1,
+                "{label}: repeated page 1 is fully equal"
+            );
+            assert_eq!(
+                page2_repeat, page2,
+                "{label}: repeated page 2 is fully equal"
+            );
+            assert_eq!(
+                perf07b_score_bits(&page1_repeat),
+                perf07b_score_bits(&page1),
+                "{label}: page 1 explicit score bits"
+            );
+            assert_eq!(
+                perf07b_score_bits(&page2_repeat),
+                perf07b_score_bits(&page2),
+                "{label}: page 2 explicit score bits"
+            );
+            pairs += 2;
+
+            for (name, page, offset) in [
+                ("page1", &page1, 0usize),
+                ("page2", &page2, 10usize),
+                ("page1-repeat", &page1_repeat, 0usize),
+                ("page2-repeat", &page2_repeat, 10usize),
+            ] {
+                assert_eq!(page.total_hits, shape.total, "{label}/{name}: total");
+                assert_eq!(page.hits.len(), 10, "{label}/{name}: ten hits");
+                assert_eq!(
+                    page.generation,
+                    snapshot.generation(),
+                    "{label}/{name}: generation"
+                );
+                assert_eq!(
+                    page.view_ordinal,
+                    snapshot.view_ordinal(),
+                    "{label}/{name}: view ordinal"
+                );
+                assert!(page.aggregation.is_none(), "{label}/{name}: no aggregation");
+                assert!(page.next_cursor.is_some(), "{label}/{name}: another page");
+                let cursor = page.next_cursor.as_ref().expect("cursor");
+                assert_eq!(
+                    cursor.snapshot_binding(),
+                    snapshot.binding_id(),
+                    "{label}/{name}: cursor is bound to this snapshot"
+                );
+                assert_eq!(
+                    perf07b_keys(page),
+                    order[offset..offset + 10]
+                        .iter()
+                        .map(|index| scoring_doc_key(*index))
+                        .collect::<Vec<_>>(),
+                    "{label}/{name}: literal key order"
+                );
+                for (rank, hit) in page.hits.iter().enumerate() {
+                    let index = order[offset + rank];
+                    assert_eq!(
+                        hit.fields,
+                        vec![
+                            (
+                                "doc_id".to_owned(),
+                                FieldValues::Single(FieldValue::Keyword(scoring_doc_key(index)))
+                            ),
+                            (
+                                "body".to_owned(),
+                                FieldValues::Single(FieldValue::Text(scoring_body(index)))
+                            ),
+                        ],
+                        "{label}/{name}: rank {rank} complete projection"
+                    );
+                    let score = hit
+                        .score
+                        .unwrap_or_else(|| panic!("{label}/{name}: rank {rank} scored"));
+                    match &shape.oracle {
+                        Oracle::Scalar(fixed, df, n, total) => {
+                            let (tf, dl) = fixed.unwrap_or((scoring_tf(index), scoring_dl(index)));
+                            assert_eq!(
+                                score.to_bits(),
+                                scoring_oracle(tf, dl, *df, *n, *total).to_bits(),
+                                "{label}/{name}: rank {rank} literal score bits"
+                            );
+                        }
+                        Oracle::Phrase => {}
+                    }
+                    per_hit += 1;
+                }
+            }
+            combinations += 1;
+        }
+    }
+
+    assert_eq!(combinations, 10, "I01 ten combinations");
+    assert_eq!(searches, 40, "I01 forty searches");
+    assert_eq!(per_hit, 400, "I01 four hundred per-hit checks");
+    assert_eq!(pairs, 20, "I01 twenty full-response pairs");
+    eprintln!(
+        "PERF07B I01 combinations={combinations} searches={searches} per-hit={per_hit} pairs={pairs}"
+    );
+}
+
+/// PERF-07-B I02: point-in-time mutation and compaction keep reuse correct.
+#[test]
+fn perf07b_i02_real_fs_pit_mutation_compaction_reuse() {
+    let (temp, schema, mut index) = reopen_scoring_corpus("perf07b-i02", 40, 6);
+    let old = index.snapshot();
+    let registry = AnalyzerRegistry::builtin();
+    let old_searcher = UnifiedSearcher::new(&old, &schema, &registry, SearchLimits::default());
+    let base = request(
+        Query::Term {
+            field: "body".to_owned(),
+            value: FieldValue::Text("alpha".to_owned()),
+        },
+        10,
+        doc_id_sort(SortDirection::Asc),
+        scoring_projection(),
+    );
+    let old_total_length: u64 = (0..40).map(scoring_dl).sum();
+    assert_eq!(old_total_length, 180, "input-derived old total length");
+    let mut walks = 0usize;
+    let mut page_calls = 0usize;
+
+    // Old snapshot, first and repeat.
+    let old_pages = p07a_i02_pages(&old_searcher, &old, &base, false);
+    walks += 1;
+    page_calls += old_pages.len();
+    let old_cursor = old_pages[0].next_cursor.clone().expect("old cursor");
+    let old_repeat = p07a_i02_pages(&old_searcher, &old, &base, false);
+    walks += 1;
+    page_calls += old_repeat.len();
+    assert_eq!(old_repeat, old_pages, "old repeat is fully equal");
+    for (page, (a, b)) in old_pages.iter().zip(&old_repeat).enumerate() {
+        assert_eq!(
+            perf07b_score_bits(a),
+            perf07b_score_bits(b),
+            "old page {page}: explicit score bits"
+        );
+        if let Some(cursor) = a.next_cursor.as_ref() {
+            assert_eq!(
+                cursor.snapshot_binding(),
+                old.binding_id(),
+                "old page {page}: cursor binding"
+            );
+        }
+    }
+
+    // Real mutation: delete s0002, upsert s0006, insert s0040.
+    let new_snapshot = {
+        let mut writer = index.writer().expect("writer");
+        writer
+            .apply(MutationRequest::delete(
+                DocumentKey::new("s0002").expect("key"),
+            ))
+            .expect("delete");
+        let mut updated = scoring_document(6);
+        updated
+            .insert(
+                "body",
+                FieldValues::Single(FieldValue::Text(P07A_I02_UPDATED_BODY.to_owned())),
+            )
+            .expect("body");
+        writer
+            .apply(MutationRequest::upsert(updated))
+            .expect("upsert");
+        writer.insert(scoring_document(40)).expect("insert");
+        writer.commit().expect("commit");
+        writer.refresh().expect("refresh")
+    };
+    let new_searcher =
+        UnifiedSearcher::new(&new_snapshot, &schema, &registry, SearchLimits::default());
+    let new_total_length: u64 =
+        old_total_length - scoring_dl(2) - scoring_dl(6) + 6 + scoring_dl(40);
+    assert_eq!(new_total_length, 178, "input-derived new total length");
+
+    let new_pages = p07a_i02_pages(&new_searcher, &new_snapshot, &base, true);
+    walks += 1;
+    page_calls += new_pages.len();
+    let new_repeat = p07a_i02_pages(&new_searcher, &new_snapshot, &base, true);
+    walks += 1;
+    page_calls += new_repeat.len();
+    assert_eq!(new_repeat, new_pages, "new repeat is fully equal");
+    for (page, response) in new_pages.iter().enumerate() {
+        assert_eq!(
+            response.generation,
+            new_snapshot.generation(),
+            "new page {page}: generation"
+        );
+        assert_eq!(
+            response.view_ordinal,
+            new_snapshot.view_ordinal(),
+            "new page {page}: view ordinal"
+        );
+        if let Some(cursor) = response.next_cursor.as_ref() {
+            assert_eq!(
+                cursor.snapshot_binding(),
+                new_snapshot.binding_id(),
+                "new page {page}: cursor binding"
+            );
+        }
+    }
+    let new_s0006 = new_pages[0]
+        .hits
+        .iter()
+        .find(|hit| hit.key.as_str() == scoring_doc_key(6))
+        .expect("new s0006");
+    assert_eq!(
+        new_s0006.fields[1].1,
+        FieldValues::Single(FieldValue::Text(P07A_I02_UPDATED_BODY.to_owned())),
+        "updated body"
+    );
+
+    // A held old snapshot is unchanged after the mutation.
+    let held_after_mutation = p07a_i02_pages(&old_searcher, &old, &base, false);
+    walks += 1;
+    page_calls += held_after_mutation.len();
+    assert_eq!(held_after_mutation, old_pages, "held old view unchanged");
+
+    // Stale cursor rejection.
+    let mut stale = base.clone();
+    stale.after = Some(old_cursor);
+    let error = new_searcher
+        .search(&stale, &Budgets::new(), &NeverCancel)
+        .expect_err("stale cursor");
+    assert!(
+        matches!(
+            error,
+            SearchError::Query(QueryError::InvalidQuery(
+                InvalidQueryReason::CursorPitMismatch
+            ))
+        ),
+        "{error:?}"
+    );
+
+    // Compact and reopen from the real filesystem.
+    {
+        let mut writer = index.writer().expect("writer");
+        writer.compact().expect("compact");
+        writer.commit().expect("commit compact");
+    }
+    index = Index::open_with_limits(
+        Arc::new(FsDirectory::open(temp.path()).expect("fs")),
+        schema.clone(),
+        AnalyzerRegistry::builtin(),
+        large_index_limits(),
+    )
+    .expect("reopen after compaction");
+    let reopened = index.snapshot();
+    assert_eq!(reopened.segment_count(), 1, "compaction merges segments");
+    let reopened_registry = AnalyzerRegistry::builtin();
+    let reopened_searcher = UnifiedSearcher::new(
+        &reopened,
+        &schema,
+        &reopened_registry,
+        SearchLimits::default(),
+    );
+    let compacted = p07a_i02_pages(&reopened_searcher, &reopened, &base, true);
+    walks += 1;
+    page_calls += compacted.len();
+    let compacted_repeat = p07a_i02_pages(&reopened_searcher, &reopened, &base, true);
+    walks += 1;
+    page_calls += compacted_repeat.len();
+    assert_eq!(
+        compacted_repeat, compacted,
+        "compacted repeat is fully equal"
+    );
+    p07a_i02_assert_logical_parity(&compacted, &new_pages);
+    for (page, (updated, compacted_page)) in new_pages.iter().zip(&compacted).enumerate() {
+        match (&updated.next_cursor, &compacted_page.next_cursor) {
+            (Some(a), Some(b)) => {
+                assert_eq!(a.last_key(), b.last_key(), "page {page}: last_key");
+                assert_eq!(
+                    a.last_sort_values(),
+                    b.last_sort_values(),
+                    "page {page}: last_sort_values"
+                );
+                assert_eq!(
+                    a.last_score().map(f64::to_bits),
+                    b.last_score().map(f64::to_bits),
+                    "page {page}: last_score"
+                );
+            }
+            (None, None) => {}
+            other => panic!("page {page}: cursor presence mismatch: {other:?}"),
+        }
+    }
+    for (page, response) in compacted.iter().enumerate() {
+        assert_eq!(
+            response.generation,
+            reopened.generation(),
+            "compacted page {page}: generation"
+        );
+        assert_eq!(
+            response.view_ordinal,
+            reopened.view_ordinal(),
+            "compacted page {page}: view ordinal"
+        );
+        if let Some(cursor) = response.next_cursor.as_ref() {
+            assert_eq!(
+                cursor.snapshot_binding(),
+                reopened.binding_id(),
+                "compacted page {page}: cursor binding"
+            );
+        }
+    }
+
+    // The held pre-mutation view survives compaction exactly.
+    let held_after_compaction = p07a_i02_pages(&old_searcher, &old, &base, false);
+    walks += 1;
+    page_calls += held_after_compaction.len();
+    assert_eq!(
+        held_after_compaction, old_pages,
+        "held pre-mutation view survives compaction"
+    );
+
+    assert_eq!(walks, 8, "I02 eight walks");
+    assert_eq!(page_calls, 32, "I02 thirty-two successful page calls");
+    eprintln!(
+        "PERF07B I02 walks={walks} page-calls={page_calls} per-hit-checks={}",
+        page_calls * 10
+    );
+}
+// PERF07B_TESTS_END

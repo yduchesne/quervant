@@ -843,6 +843,22 @@ still validates every positional varint in both full and doc/frequency-only
 modes, including postings that the caller will later reject or filter; the lean
 mode materializes no occurrence vector and clones no full posting.
 
+**PERF-07-B qualification (2026-11-28, historical statement above retained).** The
+"always validates every positional varint" sentence describes that pre-B
+contract and remains historically accurate. From PERF-07-B, a *document/frequency*
+cursor may omit positional payload access, but only when its verified segment
+owner already retained a complete, error-free pointer-free semantic validation of
+the exact same immutable term extent under the same feature/limit interpretation.
+Publication requires the ordinary traversal to reach successful terminal
+validation; errors, cancellation and unwinds permanently disarm that cursor.
+Exactly three positional operations are omitted, and only for that private
+certified detail; document/frequency validation, the occurrence allocation
+preflight, cancellation ordering, work/scanned charging and every query ledger are
+unchanged. Full and phrase access still decodes actual occurrences, and a miss,
+refusal, contention or poisoned optional cache always validates in full. Retention
+is a fixed 64-entry FIFO table under the existing optional metadata budget.
+See [architecture/PERF07B_POSTINGS_VALIDATION_CONTRACT.md](architecture/PERF07B_POSTINGS_VALIDATION_CONTRACT.md).
+
 **No skipping.** The block directory is skip-*ready* metadata only. `advance`
 remains the original sequential, validating walk, so a malformed earlier posting
 can never be jumped over. Sublinear seeking would require a separate approved

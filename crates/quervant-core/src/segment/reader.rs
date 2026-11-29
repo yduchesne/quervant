@@ -49,7 +49,7 @@ use super::metadata::{
     element_bytes,
 };
 use super::norms::{FieldNorms, FieldNormsReader};
-use super::postings::PostingsReader;
+use super::postings::{PostingsReader, PostingsValidationCache};
 use super::remap::DocRemap;
 use super::schema::{CodecField, CodecSchema};
 use super::spatial::{SpatialField, SpatialIndex, SpatialNode};
@@ -739,6 +739,14 @@ pub(crate) struct VerifiedSegmentState {
     access_budget: Option<Arc<MetadataBudget>>,
     /// PERF-06-B3: lazy, separately metered runtime key-fingerprint directory.
     key_fingerprints: KeyFingerprintCache,
+    /// PERF-07-B: bounded optional facts recording complete, error-free
+    /// positional validations of this owner's immutable postings extents.
+    ///
+    /// Mutable retained metadata, unlike every other field here: it only ever
+    /// authorises omitting positional payload access. The underlying bytes,
+    /// features and limits stay immutable, and a miss/refusal/contention is
+    /// always an ordinary (fully validating) read.
+    postings_validation: PostingsValidationCache,
     /// Retained-metadata reservation, released when the last `Arc` drops.
     metadata: Option<MetadataReservation>,
 }
@@ -867,6 +875,7 @@ impl VerifiedSegmentState {
             stored_blocks_init: Mutex::new(()),
             access_budget: None,
             key_fingerprints: KeyFingerprintCache::new(),
+            postings_validation: PostingsValidationCache::new(),
             metadata: None,
         }
     }
@@ -2025,6 +2034,19 @@ impl SegmentReader {
                 detail: "dictionary doc_freq does not match posting count".to_owned(),
             });
         }
+        // Only after every authoritative open check has passed may an eligible
+        // cursor borrow this owner's proof cache. Without an optional access
+        // account the reader stays unbound and always validates in full.
+        let reader = match self.shared.access_budget.as_ref() {
+            Some(budget) => reader.with_validation_cache(
+                &self.shared.postings_validation,
+                budget,
+                entry.postings_offset,
+                entry.postings_length,
+                entry.doc_freq,
+            ),
+            None => reader,
+        };
         Ok(reader)
     }
 
@@ -6488,5 +6510,3132 @@ mod b3_key_identity_tests {
         drop(reader);
         drop(state);
         assert_eq!(budget.used(), 0, "no leaked retained metadata");
+    }
+}
+
+/// PERF-07-B — reuse a completed postings validation for non-positional reads.
+///
+/// The fixtures here install a genuinely encoded postings payload into a real
+/// container and read it through the production verified-owner path. Their
+/// reconstructed postings deliberately do not agree with the base fixture's
+/// empty document fields, so these tests never run queries or statistics. Query
+/// acceptance uses real writer corpora below in `unified`/`execute` and in the
+/// filesystem integration targets.
+#[cfg(test)]
+mod perf07b_tests {
+    use super::column_geometry_tests::{doc, fixture_schema};
+    use super::*;
+    use crate::analysis::AnalyzerRegistry;
+    use crate::analysis::{Cancellation, NeverCancel};
+    use crate::segment::build::{Layout, SegmentBuilder};
+    use crate::segment::dictionary::{DictionaryEntry, encode_dictionary};
+    use crate::segment::format::{
+        ContainerBuilder, FEATURE_ADAPTIVE_POSTINGS, FEATURE_POSITIONAL, FEATURE_SPLIT_POSTINGS,
+    };
+    use crate::segment::postings::decode_observation;
+    use crate::segment::postings::perf07b_observation;
+    use crate::segment::postings::{
+        Occurrence, Posting, PostingsValidationSnapshot, encode_adaptive_postings_block,
+        encode_postings_block, encode_split_postings_block,
+    };
+
+    /// The postings families a segment can ask the reader to decode.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Family {
+        Legacy,
+        Split,
+        Adaptive,
+    }
+
+    impl Family {
+        fn label(self) -> &'static str {
+            match self {
+                Self::Legacy => "legacy",
+                Self::Split => "split",
+                Self::Adaptive => "adaptive",
+            }
+        }
+
+        fn feature(self) -> Option<(u16, u16)> {
+            match self {
+                Self::Legacy => None,
+                Self::Split => Some((FEATURE_SPLIT_POSTINGS, 1)),
+                Self::Adaptive => Some((FEATURE_ADAPTIVE_POSTINGS, 1)),
+            }
+        }
+    }
+
+    const TAG_TERM: &str = "t";
+
+    /// Temporary task-owned verified-owner fixture helper.
+    fn fixture_spare() -> u64 {
+        65_536
+    }
+
+    fn base_container(segment_doc_count: u64) -> Vec<u8> {
+        let mut builder = SegmentBuilder::new(fixture_schema(), AnalyzerRegistry::builtin())
+            .expect("builder")
+            .with_layout(Layout::Insertion)
+            .with_limits(SegmentLimits::default());
+        for index in 0..segment_doc_count {
+            builder
+                .add_document(doc(&format!("k{index:06}")))
+                .expect("add");
+        }
+        builder.build().expect("base build").bytes
+    }
+
+    /// Install one term's genuinely encoded payload as the DICTIONARY/POSTINGS
+    /// pair of a real container, selecting the family by required feature.
+    fn install_postings(
+        original: &[u8],
+        family: Family,
+        term: &str,
+        doc_freq: u64,
+        payload: Vec<u8>,
+    ) -> Vec<u8> {
+        install_postings_multi(
+            original,
+            family,
+            "tag",
+            &[(term.to_owned(), doc_freq, payload)],
+        )
+    }
+
+    /// Install several terms (in ascending term order) sharing one POSTINGS body.
+    fn install_postings_multi(
+        original: &[u8],
+        family: Family,
+        field_name: &str,
+        terms: &[(String, u64, Vec<u8>)],
+    ) -> Vec<u8> {
+        let limits = SegmentLimits::default();
+        let view = parse_container(original, &limits).expect("container");
+        let reader = SegmentReader::open(original.to_vec(), limits).expect("open base");
+        let target_field = reader
+            .schema()
+            .field_id(field_name)
+            .unwrap_or_else(|| panic!("field {field_name}"));
+        drop(reader);
+
+        let mut payload = Vec::new();
+        let mut entries = Vec::new();
+        for (term, doc_freq, body) in terms {
+            let offset = payload.len() as u64;
+            payload.extend_from_slice(body);
+            entries.push(DictionaryEntry {
+                term: term.clone(),
+                doc_freq: *doc_freq,
+                postings_offset: offset,
+                postings_length: body.len() as u64,
+            });
+        }
+        let dictionary =
+            encode_dictionary(&[(target_field, entries)], &limits).expect("dictionary");
+
+        let mut builder = ContainerBuilder::new(view.kind(), view.doc_count());
+        // `ContainerBuilder::new` already contributes the baseline 1/1 feature;
+        // never add it a second time.
+        for (feature, version) in view.required_features() {
+            if *feature == 1 && *version == 1 {
+                continue;
+            }
+            if Some((*feature, *version)) == Family::Split.feature()
+                || Some((*feature, *version)) == Family::Adaptive.feature()
+            {
+                continue;
+            }
+            if *feature == FEATURE_POSITIONAL {
+                continue;
+            }
+            builder.require_feature(*feature, *version);
+        }
+        builder.require_feature(FEATURE_POSITIONAL, 1);
+        if let Some((feature, version)) = family.feature() {
+            builder.require_feature(feature, version);
+        }
+        for (feature, version) in view.optional_features() {
+            builder.optional_feature(*feature, *version);
+        }
+        let mut sections: Vec<(SectionKind, u16, u64, Vec<u8>)> = Vec::new();
+        let mut saw_dictionary = false;
+        let mut saw_postings = false;
+        for section in view.sections() {
+            let body = match section.kind {
+                SectionKind::Dictionary => {
+                    saw_dictionary = true;
+                    dictionary.clone()
+                }
+                SectionKind::Postings => {
+                    saw_postings = true;
+                    payload.clone()
+                }
+                _ => {
+                    let start = section.offset as usize;
+                    original[start..start + section.length as usize].to_vec()
+                }
+            };
+            sections.push((section.kind, section.flags, section.aux, body));
+        }
+        // A base container built from empty documents emits no DICTIONARY/POSTINGS
+        // pair at all; install it in the producer's order (before DOC_KEYS).
+        if !saw_dictionary || !saw_postings {
+            let mut inserted = Vec::new();
+            if !saw_dictionary {
+                inserted.push((SectionKind::Dictionary, 0, 0, dictionary.clone()));
+            }
+            if !saw_postings {
+                inserted.push((SectionKind::Postings, 0, 0, payload.clone()));
+            }
+            let index = sections
+                .iter()
+                .position(|(kind, ..)| *kind == SectionKind::DocKeys)
+                .unwrap_or(sections.len());
+            sections.splice(index..index, inserted);
+        }
+        for (kind, flags, aux, body) in sections {
+            builder.section(kind, flags, aux, body);
+        }
+        builder.build().expect("rebuilt container")
+    }
+
+    /// One term encoded by the requested family over literal input postings.
+    fn codec_case(
+        family: Family,
+        segment_doc_count: u64,
+        postings: &[Posting],
+    ) -> (Vec<u8>, Vec<u8>) {
+        let limits = SegmentLimits::default();
+        let payload = match family {
+            Family::Legacy => encode_postings_block(segment_doc_count, postings, &limits),
+            Family::Split => encode_split_postings_block(segment_doc_count, postings, &limits),
+            Family::Adaptive => {
+                encode_adaptive_postings_block(segment_doc_count, postings, &limits)
+            }
+        }
+        .expect("encode postings");
+        let original = base_container(segment_doc_count);
+        let container = install_postings(
+            &original,
+            family,
+            TAG_TERM,
+            postings.len() as u64,
+            payload.clone(),
+        );
+        (container, payload)
+    }
+
+    fn codec_container(family: Family, segment_doc_count: u64, postings: &[Posting]) -> Vec<u8> {
+        codec_case(family, segment_doc_count, postings).0
+    }
+
+    fn raw_reader<'a>(
+        family: Family,
+        payload: &'a [u8],
+        segment_doc_count: u64,
+        limits: &SegmentLimits,
+    ) -> PostingsReader<'a> {
+        match family {
+            Family::Legacy => PostingsReader::new(payload, segment_doc_count, limits),
+            Family::Split => PostingsReader::new_split(payload, segment_doc_count, limits),
+            Family::Adaptive => PostingsReader::new_adaptive(payload, segment_doc_count, limits),
+        }
+        .expect("raw constructor")
+    }
+
+    fn drain_raw_full(family: Family, payload: &[u8], segment_doc_count: u64) -> Vec<Posting> {
+        let limits = SegmentLimits::default();
+        let mut reader = raw_reader(family, payload, segment_doc_count, &limits);
+        let mut out = Vec::new();
+        while let Some(posting) = reader.next().expect("raw full decode") {
+            out.push(posting);
+        }
+        out
+    }
+
+    fn drain_raw_doc_freq(
+        family: Family,
+        payload: &[u8],
+        segment_doc_count: u64,
+    ) -> Vec<(u64, u64)> {
+        let limits = SegmentLimits::default();
+        let mut reader = raw_reader(family, payload, segment_doc_count, &limits).into_doc_freq();
+        let mut out = Vec::new();
+        while let Some(pair) = reader.next().expect("raw doc/freq decode") {
+            out.push((pair.doc_id, pair.freq));
+        }
+        out
+    }
+
+    /// Expected first payload byte for one family/mode/count.
+    fn expected_marker(family: Family, doc_only: bool, n: usize) -> u8 {
+        match family {
+            Family::Legacy => {
+                if doc_only {
+                    0
+                } else {
+                    1
+                }
+            }
+            Family::Split => {
+                if doc_only {
+                    2
+                } else {
+                    3
+                }
+            }
+            Family::Adaptive => {
+                if n > 128 {
+                    if doc_only { 2 } else { 3 }
+                } else if n == 1 {
+                    if doc_only { 4 } else { 5 }
+                } else if doc_only {
+                    6
+                } else {
+                    7
+                }
+            }
+        }
+    }
+
+    fn snapshot_of(state: &VerifiedSegmentState) -> PostingsValidationSnapshot {
+        state.postings_validation.snapshot()
+    }
+
+    fn ready_keys(state: &VerifiedSegmentState) -> Option<(usize, usize)> {
+        match snapshot_of(state) {
+            PostingsValidationSnapshot::Ready { keys, capacity, .. } => {
+                Some((keys.len(), capacity))
+            }
+            _ => None,
+        }
+    }
+
+    fn is_eligible(family: Family, doc_only: bool) -> bool {
+        !doc_only && family != Family::Legacy
+    }
+
+    // R02 — format boundary matrix: 3 families × 2 occurrence modes × 6 counts,
+    // five complete traversals per row (raw full, raw doc/freq, cold owner
+    // doc/freq, repeated owner doc/freq, owner full after reuse).
+    #[test]
+    fn perf07b_r02_format_boundary_matrix() {
+        let mut rows = 0usize;
+        let mut traversals = 0usize;
+        for family in [Family::Legacy, Family::Split, Family::Adaptive] {
+            for doc_only in [false, true] {
+                for n in [1usize, 2, 127, 128, 129, 257] {
+                    let postings = literal_postings(n, doc_only);
+                    let segment_doc_count = 2 * n as u64;
+                    let (bytes, payload) = codec_case(family, segment_doc_count, &postings);
+                    let label = format!(
+                        "{}/{}/n={n}",
+                        family.label(),
+                        if doc_only { "doc" } else { "pos" }
+                    );
+                    let ordinary = if doc_only {
+                        0
+                    } else {
+                        5 * position_sum(&postings)
+                    };
+                    assert_eq!(
+                        payload[0],
+                        expected_marker(family, doc_only, n),
+                        "{label}: marker"
+                    );
+                    assert_eq!(postings.len() as u64, n as u64, "{label}: literal count");
+
+                    // 1. raw full
+                    decode_observation::reset();
+                    perf07b_observation::reset();
+                    let raw_full = drain_raw_full(family, &payload, segment_doc_count);
+                    traversals += 1;
+                    assert_eq!(raw_full, postings, "{label}: raw full literal postings");
+                    let raw_full_counts = perf07b_observation::counts();
+                    assert_eq!(
+                        raw_full_counts.position_varints, ordinary,
+                        "{label}: raw full positions"
+                    );
+                    let (reserves, clones) = decode_observation::counts();
+                    assert_eq!(
+                        reserves,
+                        if doc_only { 0 } else { n as u64 },
+                        "{label}: raw full reserves"
+                    );
+                    assert_eq!(clones, n as u64, "{label}: raw full clones");
+
+                    // 2. raw doc/freq: always ordinary, never certified.
+                    decode_observation::reset();
+                    perf07b_observation::reset();
+                    let raw_pairs = drain_raw_doc_freq(family, &payload, segment_doc_count);
+                    traversals += 1;
+                    assert_eq!(
+                        raw_pairs,
+                        literal_pairs(&postings),
+                        "{label}: raw doc/freq pairs"
+                    );
+                    let raw_counts = perf07b_observation::counts();
+                    assert_eq!(
+                        raw_counts.position_varints, ordinary,
+                        "{label}: raw doc/freq positions"
+                    );
+                    assert_eq!(raw_counts.cache_hits, 0, "{label}: raw never certified");
+                    assert_eq!(
+                        decode_observation::counts(),
+                        (0, 0),
+                        "{label}: raw doc/freq allocates nothing"
+                    );
+
+                    // 3./4. cold then repeated owner doc/freq.
+                    let (state, budget) = admitted(bytes);
+                    let cold = SegmentReader::from_shared(Arc::clone(&state));
+                    perf07b_observation::reset();
+                    let cold_pairs = drain_doc_freq(&cold);
+                    traversals += 1;
+                    assert_eq!(
+                        cold_pairs,
+                        literal_pairs(&postings),
+                        "{label}: cold owner pairs"
+                    );
+                    let cold_counts = perf07b_observation::counts();
+                    assert_eq!(
+                        cold_counts.position_varints, ordinary,
+                        "{label}: cold owner positions"
+                    );
+                    assert_eq!(cold_counts.cache_hits, 0, "{label}: cold never certified");
+                    assert_eq!(
+                        decode_observation::counts(),
+                        (0, 0),
+                        "{label}: cold allocates nothing"
+                    );
+
+                    perf07b_observation::reset();
+                    let warm_pairs = drain_doc_freq(&cold);
+                    traversals += 1;
+                    assert_eq!(
+                        warm_pairs,
+                        literal_pairs(&postings),
+                        "{label}: warm owner pairs"
+                    );
+                    let warm_counts = perf07b_observation::counts();
+                    assert_eq!(
+                        decode_observation::counts(),
+                        (0, 0),
+                        "{label}: warm allocates nothing"
+                    );
+                    if is_eligible(family, doc_only) {
+                        assert_eq!(warm_counts.position_varints, 0, "{label}: warm positions");
+                        assert_eq!(warm_counts.cache_hits, 1, "{label}: warm hit");
+                        assert_eq!(
+                            ready_keys(&state).map(|(keys, _)| keys),
+                            Some(1),
+                            "{label}: one resident key"
+                        );
+                    } else {
+                        assert_eq!(
+                            warm_counts.position_varints, ordinary,
+                            "{label}: not eligible"
+                        );
+                        assert_eq!(warm_counts.cache_hits, 0, "{label}: no hit");
+                        assert_eq!(
+                            snapshot_of(&state),
+                            PostingsValidationSnapshot::Empty,
+                            "{label}: no proof table for ineligible payloads"
+                        );
+                    }
+
+                    // 5. owner full after reuse still decodes literal occurrences.
+                    perf07b_observation::reset();
+                    let full = drain_full(&cold);
+                    traversals += 1;
+                    assert_eq!(full, postings, "{label}: owner full after reuse");
+                    assert_eq!(
+                        perf07b_observation::counts().position_varints,
+                        ordinary,
+                        "{label}: full stays positional"
+                    );
+                    drop(cold);
+                    drop(state);
+                    assert_eq!(budget.used(), 0, "{label}: budget released");
+                    rows += 1;
+                }
+            }
+        }
+        assert_eq!(rows, 36, "R02 row count");
+        assert_eq!(traversals, 180, "R02 traversal count");
+        eprintln!("PERF07B R02 rows={rows} traversals={traversals}");
+    }
+
+    // ---- shared fixtures/helpers for R03+ -------------------------------------
+
+    /// Exact A5 payload byte length for `n` literal positional postings.
+    fn literal_payload_len(postings: &[Posting]) -> u64 {
+        let segment_doc_count = 2 * postings.len() as u64;
+        encode_adaptive_postings_block(segment_doc_count, postings, &SegmentLimits::default())
+            .expect("encode")
+            .len() as u64
+    }
+
+    fn a5_owner(n: usize) -> (Arc<VerifiedSegmentState>, Arc<MetadataBudget>, Vec<Posting>) {
+        let postings = literal_postings(n, false);
+        let bytes = codec_container(Family::Adaptive, 2 * n as u64, &postings);
+        let (state, budget) = admitted(bytes);
+        (state, budget, postings)
+    }
+
+    /// A cancellation source that reports cancelled exactly once, at poll `at`.
+    #[derive(Debug)]
+    struct CancelAt {
+        at: u64,
+        polls: std::cell::Cell<u64>,
+        armed: std::cell::Cell<bool>,
+    }
+
+    impl CancelAt {
+        fn new(at: u64) -> Self {
+            Self {
+                at,
+                polls: std::cell::Cell::new(0),
+                armed: std::cell::Cell::new(true),
+            }
+        }
+
+        fn disable(&self) {
+            self.armed.set(false);
+        }
+    }
+
+    impl Cancellation for CancelAt {
+        fn is_cancelled(&self) -> bool {
+            let poll = self.polls.get() + 1;
+            self.polls.set(poll);
+            self.armed.get() && poll >= self.at
+        }
+    }
+
+    fn open_doc_freq<'a>(
+        reader: &'a SegmentReader,
+        entry: &DictionaryEntry,
+    ) -> crate::segment::postings::DocFreqPostingsReader<'a> {
+        reader
+            .postings_for_entry(entry)
+            .expect("open postings")
+            .into_doc_freq()
+    }
+
+    // R03 — terminal publication boundary: only a complete, error-free traversal
+    // through successful terminal validation retires a fact.
+    #[test]
+    fn perf07b_r03_terminal_publication_boundary() {
+        let mut histories = 0usize;
+
+        // Histories 1-3: no call / one Some / exactly two Some, then drop.
+        for records in [0usize, 1, 2] {
+            let (state, budget, postings) = a5_owner(2);
+            let base = budget.used();
+            assert!(base > 0, "owner retains its metadata charge");
+            let reader = SegmentReader::from_shared(Arc::clone(&state));
+            let field = tag_field_id(&reader);
+            let entry = entry(&reader, field).clone();
+            perf07b_observation::reset();
+            {
+                let mut cursor = open_doc_freq(&reader, &entry);
+                for index in 0..records {
+                    let pair = cursor.next().expect("decode").expect("record");
+                    assert_eq!(pair.doc_id, 2 * index as u64);
+                }
+                drop(cursor);
+            }
+            let counts = perf07b_observation::counts();
+            assert_eq!(counts.inserted_keys, 0, "records={records}: no insertion");
+            assert_eq!(
+                counts.cache_admissions, 0,
+                "records={records}: no admission"
+            );
+            assert_eq!(
+                snapshot_of(&state),
+                PostingsValidationSnapshot::Empty,
+                "records={records}: no table"
+            );
+            assert_eq!(budget.used(), base, "records={records}: no retained charge");
+            histories += 1;
+            // The next fresh complete traversal validates normally and publishes
+            // only at its terminal None.
+            perf07b_observation::reset();
+            let pairs = drain_doc_freq(&reader);
+            let counts = perf07b_observation::counts();
+            assert_eq!(
+                pairs,
+                literal_pairs(&postings),
+                "records={records}: complete pairs"
+            );
+            assert_eq!(
+                counts.position_varints,
+                5 * position_sum(&postings),
+                "records={records}: fresh traversal validates positions"
+            );
+            assert_eq!(
+                counts.inserted_keys, 1,
+                "records={records}: publishes at EOF"
+            );
+            assert_eq!(counts.fully_validated_finishes, 1);
+            drop(reader);
+            drop(state);
+            assert_eq!(budget.used(), 0, "records={records}: released");
+        }
+
+        // History 4: complete two Some plus None admits and inserts exactly once.
+        {
+            let (state, budget, postings) = a5_owner(2);
+            let reader = SegmentReader::from_shared(Arc::clone(&state));
+            let field = tag_field_id(&reader);
+            let entry = entry(&reader, field).clone();
+            perf07b_observation::reset();
+            let mut cursor = open_doc_freq(&reader, &entry);
+            let mut pairs = Vec::new();
+            while let Some(pair) = cursor.next().expect("decode") {
+                pairs.push((pair.doc_id, pair.freq));
+            }
+            let counts = perf07b_observation::counts();
+            assert_eq!(pairs, literal_pairs(&postings));
+            assert_eq!(counts.cache_admissions, 1);
+            assert_eq!(counts.inserted_keys, 1);
+            assert_eq!(counts.fully_validated_finishes, 1);
+            assert_eq!(counts.cache_evictions, 0);
+            let before = budget.used();
+            assert!(
+                matches!(
+                    snapshot_of(&state),
+                    PostingsValidationSnapshot::Ready { .. }
+                ),
+                "terminal EOF publishes"
+            );
+            histories += 1;
+
+            // History 5: two repeated EOF calls on that same completed cursor
+            // neither insert, refresh FIFO, retry a miss nor recharge.
+            perf07b_observation::reset();
+            for _ in 0..2 {
+                assert!(
+                    cursor.next().expect("decode").is_none(),
+                    "completed cursor is EOF"
+                );
+            }
+            let repeats = perf07b_observation::counts();
+            assert_eq!(repeats.inserted_keys, 0, "repeated EOF never inserts");
+            assert_eq!(
+                repeats.fully_validated_finishes, 0,
+                "repeated EOF is not a finish"
+            );
+            assert_eq!(repeats.cache_evictions, 0);
+            assert_eq!(repeats.cache_admissions, 0);
+            assert_eq!(budget.used(), before, "repeated EOF does not recharge");
+            assert_eq!(
+                ready_keys(&state).map(|(keys, _)| keys),
+                Some(1),
+                "single resident fact"
+            );
+            assert_eq!(
+                snapshot_of(&state),
+                PostingsValidationSnapshot::Ready {
+                    keys: vec![(0, literal_payload_len(&postings), 2)],
+                    next: 1,
+                    capacity: 64,
+                },
+                "history 5: FIFO pointer unchanged"
+            );
+            drop(cursor);
+            drop(reader);
+            drop(state);
+            assert_eq!(budget.used(), 0);
+            histories += 1;
+        }
+
+        // Control: an absent-term lookup on a genuinely empty built segment.
+        {
+            let bytes = base_container(4);
+            let (state, budget) = admitted(bytes);
+            let base = budget.used();
+            let reader = SegmentReader::from_shared(Arc::clone(&state));
+            assert!(
+                reader.dictionary().is_none(),
+                "empty segment has no dictionary"
+            );
+            perf07b_observation::reset();
+            assert_eq!(
+                perf07b_observation::counts(),
+                perf07b_observation::Counts::default()
+            );
+            assert_eq!(
+                snapshot_of(&state),
+                PostingsValidationSnapshot::Empty,
+                "control: no cache allocation"
+            );
+            assert_eq!(budget.used(), base, "control: no retained charge");
+            drop(reader);
+            drop(state);
+            histories += 1;
+        }
+
+        assert_eq!(histories, 6, "five histories plus one control");
+        eprintln!("PERF07B R03 histories={histories}");
+    }
+
+    // R04 — cancellation and unwind permanently disarm publication for that
+    // cursor without changing the ordinary decoding or poll order.
+    #[test]
+    fn perf07b_r04_cancel_and_unwind_disarm() {
+        let mut histories = 0usize;
+        let postings = literal_postings(2, false);
+        let ordinary = 5 * position_sum(&postings);
+
+        // Three cold boundaries: first record, second record, terminal EOF.
+        for boundary in [1u64, 2, 3] {
+            let (state, budget, _postings) = a5_owner(2);
+            let base = budget.used();
+            let reader = SegmentReader::from_shared(Arc::clone(&state));
+            let field = tag_field_id(&reader);
+            let entry = entry(&reader, field).clone();
+            let cancel = CancelAt::new(boundary);
+            perf07b_observation::reset();
+            let mut cursor = open_doc_freq(&reader, &entry);
+            let mut pairs = Vec::new();
+            let mut cancelled = None;
+            loop {
+                match cursor.next_with(&cancel) {
+                    Ok(Some(pair)) => pairs.push((pair.doc_id, pair.freq)),
+                    Ok(None) => break,
+                    Err(error) => {
+                        cancelled = Some(error);
+                        break;
+                    }
+                }
+            }
+            assert!(
+                matches!(cancelled, Some(SegmentError::Cancelled)),
+                "boundary {boundary}: exact Cancelled"
+            );
+            // Returning the error must not have published anything for this cursor.
+            assert_eq!(
+                snapshot_of(&state),
+                PostingsValidationSnapshot::Empty,
+                "boundary {boundary}: no proof from a cancelled cursor"
+            );
+            // Disable cancellation and continue that same cursor to completion.
+            cancel.disable();
+            while let Some(pair) = cursor.next_with(&cancel).expect("resumed decode") {
+                pairs.push((pair.doc_id, pair.freq));
+            }
+            assert_eq!(
+                pairs,
+                literal_pairs(&postings),
+                "boundary {boundary}: literal pairs"
+            );
+            let counts = perf07b_observation::counts();
+            assert_eq!(
+                counts.inserted_keys, 0,
+                "boundary {boundary}: error-resumed cursor never certifies"
+            );
+            assert_eq!(
+                snapshot_of(&state),
+                PostingsValidationSnapshot::Empty,
+                "boundary {boundary}: still no proof"
+            );
+            assert_eq!(
+                budget.used(),
+                base,
+                "boundary {boundary}: no retained charge"
+            );
+            history_counters(
+                &reader,
+                &postings,
+                ordinary,
+                &format!("boundary {boundary}: fresh traversal"),
+            );
+            drop(cursor);
+            drop(reader);
+            drop(state);
+            assert_eq!(budget.used(), 0, "boundary {boundary}: released");
+            histories += 1;
+        }
+
+        // Three ready boundaries: an existing proof survives and stays usable.
+        for boundary in [1u64, 2, 3] {
+            let (state, budget, _postings) = a5_owner(2);
+            let reader = SegmentReader::from_shared(Arc::clone(&state));
+            let field = tag_field_id(&reader);
+            let entry = entry(&reader, field).clone();
+            // Certify the owner first.
+            assert_eq!(drain_doc_freq(&reader), literal_pairs(&postings));
+            assert!(matches!(
+                snapshot_of(&state),
+                PostingsValidationSnapshot::Ready { .. }
+            ));
+            let cancel = CancelAt::new(boundary);
+            perf07b_observation::reset();
+            let mut cursor = open_doc_freq(&reader, &entry);
+            let mut pairs = Vec::new();
+            let mut cancelled = None;
+            loop {
+                match cursor.next_with(&cancel) {
+                    Ok(Some(pair)) => pairs.push((pair.doc_id, pair.freq)),
+                    Ok(None) => break,
+                    Err(error) => {
+                        cancelled = Some(error);
+                        break;
+                    }
+                }
+            }
+            assert!(
+                matches!(cancelled, Some(SegmentError::Cancelled)),
+                "ready boundary {boundary}: exact Cancelled"
+            );
+            cancel.disable();
+            while let Some(pair) = cursor.next_with(&cancel).expect("resumed certified decode") {
+                pairs.push((pair.doc_id, pair.freq));
+            }
+            assert_eq!(
+                pairs,
+                literal_pairs(&postings),
+                "ready boundary {boundary}: pairs"
+            );
+            let counts = perf07b_observation::counts();
+            assert_eq!(
+                counts.position_varints, 0,
+                "ready boundary {boundary}: certified cursor keeps its proof"
+            );
+            assert_eq!(
+                ready_keys(&state).map(|(keys, _)| keys),
+                Some(1),
+                "ready boundary {boundary}: proof survives cancellation"
+            );
+            drop(cursor);
+            drop(reader);
+            drop(state);
+            assert_eq!(budget.used(), 0);
+            histories += 1;
+        }
+
+        // One unwind: the panic is caught, the arm resets, the cursor resumes and
+        // still never certifies; a fresh cursor recovers.
+        {
+            let (state, budget, _postings) = a5_owner(2);
+            let base = budget.used();
+            let reader = SegmentReader::from_shared(Arc::clone(&state));
+            let field = tag_field_id(&reader);
+            let entry = entry(&reader, field).clone();
+            let mut cursor = open_doc_freq(&reader, &entry);
+            let guard = perf07b_observation::FaultGuard::panic_before_read_body();
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = cursor.next();
+            }));
+            drop(guard);
+            assert!(panicked.is_err(), "armed fault must panic");
+            assert_eq!(
+                snapshot_of(&state),
+                PostingsValidationSnapshot::Empty,
+                "unwound cursor published nothing"
+            );
+            let mut pairs = Vec::new();
+            while let Some(pair) = cursor.next().expect("resumed decode") {
+                pairs.push((pair.doc_id, pair.freq));
+            }
+            assert_eq!(pairs, literal_pairs(&postings), "resumed after unwind");
+            assert_eq!(
+                perf07b_observation::counts().inserted_keys,
+                0,
+                "an unwound cursor never certifies"
+            );
+            assert_eq!(budget.used(), base, "no retained charge after unwind");
+            history_counters(&reader, &postings, ordinary, "post-unwind fresh traversal");
+            drop(cursor);
+            drop(reader);
+            drop(state);
+            assert_eq!(budget.used(), 0);
+            histories += 1;
+        }
+
+        assert_eq!(histories, 7, "3 cold + 3 ready + 1 panic");
+        eprintln!("PERF07B R04 histories={histories}");
+    }
+
+    /// Fresh traversal on `reader` validates every position and then certifies.
+    fn history_counters(reader: &SegmentReader, postings: &[Posting], ordinary: u64, label: &str) {
+        perf07b_observation::reset();
+        assert_eq!(
+            drain_doc_freq(reader),
+            literal_pairs(postings),
+            "{label}: pairs"
+        );
+        let counts = perf07b_observation::counts();
+        assert_eq!(
+            counts.position_varints, ordinary,
+            "{label}: validates positions"
+        );
+        assert_eq!(
+            counts.inserted_keys, 1,
+            "{label}: publishes at terminal EOF"
+        );
+        // A successor is now certified and reads no positional payload.
+        perf07b_observation::reset();
+        assert_eq!(
+            drain_doc_freq(reader),
+            literal_pairs(postings),
+            "{label}: successor"
+        );
+        let successor = perf07b_observation::counts();
+        assert_eq!(successor.position_varints, 0, "{label}: successor reuse");
+        assert_eq!(successor.cache_hits, 1, "{label}: successor hit");
+    }
+
+    // R05 — a real error followed by an apparently successful EOF must never
+    // certify: the decoder error is not an injected fault.
+    #[test]
+    fn perf07b_r05_error_resume_never_certifies() {
+        // Complete 25-byte A5 compact payload: an overlong positional varint for
+        // the first document, then two well-formed one-occurrence records.
+        let mut payload = vec![7, 1, 2, 2, 3, 3, 12];
+        payload.extend_from_slice(&[0, 1, 1]);
+        payload.extend_from_slice(&[1, 1, 1]);
+        payload.extend_from_slice(&[0x80, 0x00, 1, 1, 0, 0, 1, 1, 1, 0, 0, 1]);
+        assert_eq!(payload.len(), 25, "fixed 25-byte error-resumption payload");
+
+        let build = || {
+            let original = base_container(4);
+            install_postings(&original, Family::Adaptive, TAG_TERM, 2, payload.clone())
+        };
+
+        // Doc/freq history.
+        {
+            let (state, budget) = admitted(build());
+            let reader = SegmentReader::from_shared(Arc::clone(&state));
+            let field = tag_field_id(&reader);
+            let entry = entry(&reader, field).clone();
+            perf07b_observation::reset();
+            let mut cursor = open_doc_freq(&reader, &entry);
+            let first = cursor.next().expect_err("overlong positional varint");
+            match first {
+                SegmentError::InvalidVarint { context } => {
+                    assert_eq!(context, "position delta");
+                }
+                other => panic!("unexpected first error: {other:?}"),
+            }
+            let second = cursor.next().expect("second call").expect("record");
+            assert_eq!((second.doc_id, second.freq), (1, 1));
+            let third = cursor.next().expect("third call").expect("record");
+            assert_eq!((third.doc_id, third.freq), (2, 1));
+            assert!(
+                cursor.next().expect("fourth call").is_none(),
+                "terminal EOF"
+            );
+            let counts = perf07b_observation::counts();
+            assert_eq!(
+                counts.position_varints, 11,
+                "11 attempted positional components"
+            );
+            assert_eq!(counts.position_bytes, 12, "12 consumed positional bytes");
+            assert_eq!(
+                counts.inserted_keys, 0,
+                "error-resumed cursor never certifies"
+            );
+            assert_eq!(
+                snapshot_of(&state),
+                PostingsValidationSnapshot::Empty,
+                "no optional table retention"
+            );
+            // A fresh cursor on the same owner/extent fails identically.
+            let mut fresh = open_doc_freq(&reader, &entry);
+            match fresh.next().expect_err("fresh cursor must fail") {
+                SegmentError::InvalidVarint { context } => assert_eq!(context, "position delta"),
+                other => panic!("unexpected fresh error: {other:?}"),
+            }
+            drop(fresh);
+            drop(reader);
+            drop(state);
+            assert_eq!(budget.used(), 0);
+        }
+
+        // Full history on a separate fresh owner.
+        {
+            let (state, budget) = admitted(build());
+            let reader = SegmentReader::from_shared(Arc::clone(&state));
+            let field = tag_field_id(&reader);
+            let entry = entry(&reader, field).clone();
+            perf07b_observation::reset();
+            let mut cursor = reader.postings_for_entry(&entry).expect("open");
+            match cursor.next().expect_err("overlong positional varint") {
+                SegmentError::InvalidVarint { context } => assert_eq!(context, "position delta"),
+                other => panic!("unexpected first error: {other:?}"),
+            }
+            let expected_occurrence = Occurrence {
+                position: 1,
+                position_length: 1,
+                value_index: 0,
+                start_offset: 0,
+                end_offset: 1,
+            };
+            for doc_id in [1u64, 2] {
+                let posting = cursor.next().expect("call").expect("record");
+                assert_eq!(posting.doc_id, doc_id);
+                assert_eq!(posting.freq, 1);
+                assert_eq!(posting.occurrences, vec![expected_occurrence]);
+            }
+            assert!(cursor.next().expect("terminal").is_none());
+            let counts = perf07b_observation::counts();
+            assert_eq!(counts.position_varints, 11);
+            assert_eq!(counts.position_bytes, 12);
+            assert_eq!(counts.inserted_keys, 0);
+            assert_eq!(snapshot_of(&state), PostingsValidationSnapshot::Empty);
+            let mut fresh = reader.postings_for_entry(&entry).expect("open fresh");
+            match fresh.next().expect_err("fresh cursor must fail") {
+                SegmentError::InvalidVarint { context } => assert_eq!(context, "position delta"),
+                other => panic!("unexpected fresh error: {other:?}"),
+            }
+            drop(fresh);
+            drop(cursor);
+            drop(reader);
+            drop(state);
+            assert_eq!(budget.used(), 0);
+        }
+        eprintln!("PERF07B R05 histories=2");
+    }
+
+    // R06 — the access choice is frozen once, at consuming conversion.
+    #[test]
+    fn perf07b_r06_conversion_and_proof_timing() {
+        let n = 129usize;
+        let postings = literal_postings(n, false);
+        let pairs = literal_pairs(&postings);
+        let ordinary = 5 * position_sum(&postings);
+        let mut histories = 0usize;
+
+        // 1. Cold full prefix, then convert: the remainder stays ordinary and the
+        // complete clean history publishes at EOF.
+        {
+            let (state, budget, _) = a5_owner(n);
+            let reader = SegmentReader::from_shared(Arc::clone(&state));
+            let field = tag_field_id(&reader);
+            let entry = entry(&reader, field).clone();
+            let mut full = reader.postings_for_entry(&entry).expect("open");
+            let prefix = full.next().expect("prefix").expect("record");
+            assert_eq!((prefix.doc_id, prefix.freq), pairs[0]);
+            perf07b_observation::reset();
+            let mut lean = full.into_doc_freq();
+            let mut rest = Vec::new();
+            while let Some(pair) = lean.next().expect("decode") {
+                rest.push((pair.doc_id, pair.freq));
+            }
+            assert_eq!(rest, pairs[1..], "history 1: remainder");
+            let counts = perf07b_observation::counts();
+            assert_eq!(
+                counts.position_varints,
+                ordinary - 5 * pairs[0].1,
+                "history 1: remaining validation is ordinary"
+            );
+            assert_eq!(
+                counts.cache_hits, 0,
+                "history 1: converted before any proof"
+            );
+            assert_eq!(
+                counts.inserted_keys, 1,
+                "history 1: complete clean history publishes"
+            );
+            drop(lean);
+            drop(reader);
+            drop(state);
+            assert_eq!(budget.used(), 0);
+            histories += 1;
+        }
+
+        // 2. Pre-certified owner, full prefix then convert: no further positional
+        // reads and no reinsertion.
+        {
+            let (state, budget, _) = a5_owner(n);
+            let reader = SegmentReader::from_shared(Arc::clone(&state));
+            let field = tag_field_id(&reader);
+            let entry = entry(&reader, field).clone();
+            assert_eq!(drain_doc_freq(&reader), pairs, "history 2: certify");
+            let mut full = reader.postings_for_entry(&entry).expect("open");
+            let prefix = full.next().expect("prefix").expect("record");
+            assert_eq!((prefix.doc_id, prefix.freq), pairs[0]);
+            assert_eq!(prefix.occurrences.len() as u64, pairs[0].1);
+            perf07b_observation::reset();
+            let mut lean = full.into_doc_freq();
+            let mut rest = Vec::new();
+            while let Some(pair) = lean.next().expect("decode") {
+                rest.push((pair.doc_id, pair.freq));
+            }
+            assert_eq!(rest.len(), n - 1, "history 2: remaining pairs only");
+            assert_eq!(rest, pairs[1..], "history 2: no re-emitted prefix");
+            let counts = perf07b_observation::counts();
+            assert_eq!(
+                counts.position_varints, 0,
+                "history 2: no positions after conversion"
+            );
+            assert_eq!(
+                counts.cache_hits, 1,
+                "history 2: single conversion lookup hits"
+            );
+            assert_eq!(counts.inserted_keys, 0, "history 2: no reinsert");
+            drop(lean);
+            drop(reader);
+            drop(state);
+            assert_eq!(budget.used(), 0);
+            histories += 1;
+        }
+
+        // 3. Pre-certified sequential advance then convert: no re-emission.
+        {
+            let (state, budget, _) = a5_owner(n);
+            let reader = SegmentReader::from_shared(Arc::clone(&state));
+            let field = tag_field_id(&reader);
+            let entry = entry(&reader, field).clone();
+            assert_eq!(drain_doc_freq(&reader), pairs, "history 3: certify");
+            let mut full = reader.postings_for_entry(&entry).expect("open");
+            let target = pairs[n - 1].0;
+            perf07b_observation::reset();
+            let reached = full
+                .advance_with(target, &NeverCancel)
+                .expect("advance")
+                .expect("reached");
+            assert_eq!((reached.doc_id, reached.freq), pairs[n - 1]);
+            assert_eq!(reached.occurrences.len() as u64, reached.freq);
+            assert!(
+                perf07b_observation::counts().position_varints > 0,
+                "history 3: sequential full advance still decodes occurrences"
+            );
+            let mut lean = full.into_doc_freq();
+            assert!(
+                lean.next().expect("converted").is_none(),
+                "history 3: no re-emission"
+            );
+            drop(lean);
+            drop(reader);
+            drop(state);
+            assert_eq!(budget.used(), 0);
+            histories += 1;
+        }
+
+        // 4. Open a bound reader before another cursor certifies; its conversion
+        // may then hit.
+        {
+            let (state, budget, _) = a5_owner(n);
+            let reader = SegmentReader::from_shared(Arc::clone(&state));
+            let field = tag_field_id(&reader);
+            let entry = entry(&reader, field).clone();
+            let pending = reader.postings_for_entry(&entry).expect("open pending");
+            assert!(matches!(
+                snapshot_of(&state),
+                PostingsValidationSnapshot::Empty
+            ));
+            assert_eq!(
+                drain_doc_freq(&reader),
+                pairs,
+                "history 4: certify concurrently"
+            );
+            perf07b_observation::reset();
+            let mut lean = pending.into_doc_freq();
+            let mut got = Vec::new();
+            while let Some(pair) = lean.next().expect("decode") {
+                got.push((pair.doc_id, pair.freq));
+            }
+            assert_eq!(got, pairs);
+            let counts = perf07b_observation::counts();
+            assert_eq!(
+                counts.position_varints, 0,
+                "history 4: conversion lookup hit"
+            );
+            assert_eq!(counts.cache_hits, 1);
+            drop(lean);
+            drop(reader);
+            drop(state);
+            assert_eq!(budget.used(), 0);
+            histories += 1;
+        }
+
+        // 5. Convert cold, then another cursor certifies: no midstream upgrade.
+        {
+            let (state, budget, _) = a5_owner(n);
+            let reader = SegmentReader::from_shared(Arc::clone(&state));
+            let field = tag_field_id(&reader);
+            let entry = entry(&reader, field).clone();
+            let mut early = open_doc_freq(&reader, &entry);
+            let first = early.next().expect("first").expect("record");
+            assert_eq!((first.doc_id, first.freq), pairs[0]);
+            assert_eq!(
+                drain_doc_freq(&reader),
+                pairs,
+                "history 5: later certification"
+            );
+            assert!(matches!(
+                snapshot_of(&state),
+                PostingsValidationSnapshot::Ready { .. }
+            ));
+            perf07b_observation::reset();
+            let mut got = vec![pairs[0]];
+            while let Some(pair) = early.next().expect("decode") {
+                got.push((pair.doc_id, pair.freq));
+            }
+            assert_eq!(got, pairs);
+            let counts = perf07b_observation::counts();
+            assert_eq!(counts.cache_hits, 0, "history 5: no midstream upgrade");
+            assert_eq!(
+                counts.position_varints,
+                ordinary - 5 * pairs[0].1,
+                "history 5: stays ordinary to the end"
+            );
+            drop(early);
+            drop(reader);
+            drop(state);
+            assert_eq!(budget.used(), 0);
+            histories += 1;
+        }
+
+        // 6. Early cancellation on Full, later certification, then conversion:
+        // the interrupted cursor stays ordinary and never publishes.
+        {
+            let (state, budget, _) = a5_owner(n);
+            let reader = SegmentReader::from_shared(Arc::clone(&state));
+            let field = tag_field_id(&reader);
+            let entry = entry(&reader, field).clone();
+            let cancel = CancelAt::new(1);
+            let mut full = reader.postings_for_entry(&entry).expect("open");
+            assert!(matches!(
+                full.next_with(&cancel),
+                Err(SegmentError::Cancelled)
+            ));
+            cancel.disable();
+            assert_eq!(
+                drain_doc_freq(&reader),
+                pairs,
+                "history 6: later certification"
+            );
+            let before = ready_keys(&state).map(|(keys, _)| keys);
+            perf07b_observation::reset();
+            let mut lean = full.into_doc_freq();
+            let mut got = Vec::new();
+            while let Some(pair) = lean.next().expect("decode") {
+                got.push((pair.doc_id, pair.freq));
+            }
+            assert_eq!(got, pairs);
+            let counts = perf07b_observation::counts();
+            assert_eq!(
+                counts.cache_hits, 0,
+                "history 6: prior error disarms conversion"
+            );
+            assert_eq!(
+                counts.position_varints, ordinary,
+                "history 6: revalidates positions"
+            );
+            assert_eq!(counts.inserted_keys, 0, "history 6: never publishes");
+            assert_eq!(ready_keys(&state).map(|(keys, _)| keys), before);
+            drop(lean);
+            drop(reader);
+            drop(state);
+            assert_eq!(budget.used(), 0);
+            histories += 1;
+        }
+
+        assert_eq!(histories, 6, "R06 six isolated histories");
+        eprintln!("PERF07B R06 histories={histories}");
+    }
+
+    /// A minimal one-keyword-field schema so limit rows exercise postings only.
+    fn minimal_schema() -> crate::contract::schema::Schema {
+        use crate::contract::document::Cardinality;
+        use crate::contract::schema::{FieldDefinition, FieldOptions, Schema};
+        use crate::contract::value::FieldType;
+        Schema::new(
+            vec![
+                FieldDefinition::new(
+                    "body",
+                    FieldType::Keyword,
+                    Cardinality::Single,
+                    FieldOptions::new(true, false, false),
+                )
+                .with_normalizer("keyword"),
+            ],
+            None,
+        )
+        .expect("minimal schema")
+    }
+
+    fn minimal_container(segment_doc_count: u64) -> Vec<u8> {
+        let mut builder = SegmentBuilder::new(minimal_schema(), AnalyzerRegistry::builtin())
+            .expect("builder")
+            .with_layout(Layout::Insertion)
+            .with_limits(SegmentLimits::default());
+        for index in 0..segment_doc_count {
+            builder
+                .add_document(doc(&format!("k{index:06}")))
+                .expect("add");
+        }
+        builder.build().expect("build").bytes
+    }
+
+    fn admitted_with_limits(
+        bytes: Vec<u8>,
+        limits: SegmentLimits,
+    ) -> (Arc<VerifiedSegmentState>, Arc<MetadataBudget>) {
+        let allowance = candidate_allowance_for_test(&bytes, limits).expect("allowance");
+        let budget = MetadataBudget::new(allowance.checked_add(fixture_spare()).expect("checked"));
+        let state = VerifiedSegmentState::build_cached(Arc::new(bytes), limits, &budget)
+            .expect("candidate")
+            .expect("admitted owner");
+        (state, budget)
+    }
+
+    fn drain_term_doc_freq(reader: &SegmentReader, term: &str) -> Vec<(u64, u64)> {
+        let field = tag_field_id(reader);
+        let entry = reader
+            .dictionary()
+            .expect("dictionary")
+            .lookup(field, term)
+            .unwrap_or_else(|| panic!("term {term}"))
+            .clone();
+        let mut cursor = reader
+            .postings_for_entry(&entry)
+            .expect("open")
+            .into_doc_freq();
+        let mut out = Vec::new();
+        while let Some(pair) = cursor.next().expect("decode") {
+            out.push((pair.doc_id, pair.freq));
+        }
+        out
+    }
+
+    fn occurrence(position: u64) -> Occurrence {
+        Occurrence {
+            position,
+            position_length: 1,
+            value_index: 0,
+            start_offset: 0,
+            end_offset: 1,
+        }
+    }
+
+    // R07 — only the same owner, exact extent/count and fixed interpretation may
+    // authorise omission.
+    #[test]
+    fn perf07b_r07_owner_extent_feature_and_limit_identity() {
+        let limits = SegmentLimits::default();
+        let mut rows = 0usize;
+
+        // 1. Same owner via an Arc clone: exact hit, zero positions.
+        {
+            let (state, budget, postings) = a5_owner(2);
+            let first = SegmentReader::from_shared(Arc::clone(&state));
+            assert_eq!(drain_doc_freq(&first), literal_pairs(&postings));
+            let second = SegmentReader::from_shared(Arc::clone(&state));
+            perf07b_observation::reset();
+            assert_eq!(drain_doc_freq(&second), literal_pairs(&postings));
+            let counts = perf07b_observation::counts();
+            assert_eq!(counts.position_varints, 0, "row 1: clone hits");
+            assert_eq!(counts.cache_hits, 1);
+            drop(first);
+            drop(second);
+            drop(state);
+            assert_eq!(budget.used(), 0);
+            rows += 1;
+        }
+
+        // 2. Same bytes, distinct owners: no shared fact.
+        {
+            let postings = literal_postings(2, false);
+            let bytes = codec_container(Family::Adaptive, 4, &postings);
+            let shared_bytes = Arc::new(bytes);
+            let allowance = candidate_allowance_for_test(&shared_bytes, limits).expect("allowance");
+            let first_budget = MetadataBudget::new(allowance + fixture_spare());
+            let second_budget = MetadataBudget::new(allowance + fixture_spare());
+            let first = VerifiedSegmentState::build_cached(
+                Arc::clone(&shared_bytes),
+                limits,
+                &first_budget,
+            )
+            .expect("candidate")
+            .expect("admitted");
+            let second = VerifiedSegmentState::build_cached(
+                Arc::clone(&shared_bytes),
+                limits,
+                &second_budget,
+            )
+            .expect("candidate")
+            .expect("admitted");
+            let a = SegmentReader::from_shared(Arc::clone(&first));
+            assert_eq!(drain_doc_freq(&a), literal_pairs(&postings));
+            assert!(matches!(
+                snapshot_of(&first),
+                PostingsValidationSnapshot::Ready { .. }
+            ));
+            assert_eq!(
+                snapshot_of(&second),
+                PostingsValidationSnapshot::Empty,
+                "row 2: distinct owner has no shared key or table"
+            );
+            let b = SegmentReader::from_shared(Arc::clone(&second));
+            perf07b_observation::reset();
+            assert_eq!(drain_doc_freq(&b), literal_pairs(&postings));
+            let counts = perf07b_observation::counts();
+            assert_eq!(
+                counts.position_varints,
+                5 * position_sum(&postings),
+                "row 2: second owner's first read is ordinary"
+            );
+            assert_eq!(counts.cache_hits, 0);
+            drop(a);
+            drop(b);
+            drop(first);
+            drop(second);
+            assert_eq!(first_budget.used(), 0);
+            assert_eq!(second_budget.used(), 0);
+            rows += 1;
+        }
+
+        // 3. Two positional terms with equal df/length but distinct offsets.
+        {
+            let postings = literal_postings(2, false);
+            let segment_doc_count = 2 * 2u64;
+            let payload_a = encode_adaptive_postings_block(segment_doc_count, &postings, &limits)
+                .expect("encode a");
+            let payload_b = encode_adaptive_postings_block(segment_doc_count, &postings, &limits)
+                .expect("encode b");
+            assert_eq!(payload_a.len(), payload_b.len(), "row 3: equal extents");
+            let original = base_container(segment_doc_count);
+            let bytes = install_postings_multi(
+                &original,
+                Family::Adaptive,
+                "tag",
+                &[
+                    ("ta".to_owned(), postings.len() as u64, payload_a),
+                    ("tb".to_owned(), postings.len() as u64, payload_b),
+                ],
+            );
+            let (state, budget) = admitted(bytes);
+            let reader = SegmentReader::from_shared(Arc::clone(&state));
+            assert_eq!(drain_term_doc_freq(&reader, "ta"), literal_pairs(&postings));
+            perf07b_observation::reset();
+            assert_eq!(drain_term_doc_freq(&reader, "tb"), literal_pairs(&postings));
+            let counts = perf07b_observation::counts();
+            assert_eq!(
+                counts.position_varints,
+                5 * position_sum(&postings),
+                "row 3: distinct extent is not certified by the first"
+            );
+            assert_eq!(counts.cache_hits, 0);
+            drop(reader);
+            drop(state);
+            assert_eq!(budget.used(), 0);
+            rows += 1;
+        }
+
+        // 4. Wrong dictionary doc_freq fails before binding or any read.
+        {
+            let postings = literal_postings(2, false);
+            let payload = encode_adaptive_postings_block(4, &postings, &limits).expect("encode");
+            let original = base_container(4);
+            let bytes = install_postings(
+                &original,
+                Family::Adaptive,
+                TAG_TERM,
+                3, // deliberately wrong: real count is 2
+                payload,
+            );
+            let (state, budget) = admitted(bytes);
+            let reader = SegmentReader::from_shared(Arc::clone(&state));
+            let field = tag_field_id(&reader);
+            let entry = entry(&reader, field).clone();
+            perf07b_observation::reset();
+            match reader.postings_for_entry(&entry) {
+                Err(SegmentError::Corrupt { context, detail }) => {
+                    assert_eq!(context, "postings");
+                    assert_eq!(detail, "dictionary doc_freq does not match posting count");
+                }
+                other => panic!("row 4: expected doc_freq mismatch, got {other:?}"),
+            }
+            assert_eq!(perf07b_observation::counts().position_varints, 0);
+            assert_eq!(snapshot_of(&state), PostingsValidationSnapshot::Empty);
+            drop(reader);
+            drop(state);
+            assert_eq!(budget.used(), 0);
+            rows += 1;
+        }
+
+        // 5. Same exact extent/count under a different term string still reuses
+        // the byte fact; the existing API stays usable.
+        {
+            let (state, budget, postings) = a5_owner(2);
+            let reader = SegmentReader::from_shared(Arc::clone(&state));
+            assert_eq!(drain_doc_freq(&reader), literal_pairs(&postings));
+            let field = tag_field_id(&reader);
+            let mut renamed = entry(&reader, field).clone();
+            renamed.term = "renamed".to_owned();
+            perf07b_observation::reset();
+            let mut cursor = open_doc_freq(&reader, &renamed);
+            let mut got = Vec::new();
+            while let Some(pair) = cursor.next().expect("decode") {
+                got.push((pair.doc_id, pair.freq));
+            }
+            assert_eq!(
+                got,
+                literal_pairs(&postings),
+                "row 5: same bytes, same pairs"
+            );
+            let counts = perf07b_observation::counts();
+            assert_eq!(
+                counts.position_varints, 0,
+                "row 5: identical extent may hit"
+            );
+            assert_eq!(counts.cache_hits, 1);
+            drop(cursor);
+            drop(reader);
+            drop(state);
+            assert_eq!(budget.used(), 0);
+            rows += 1;
+        }
+
+        // 6. A rechecksummed second owner with a late corruption is not covered by
+        // the first owner's fact.
+        {
+            let postings = literal_postings(2, false);
+            let payload = encode_adaptive_postings_block(4, &postings, &limits).expect("encode");
+            let mut bad = payload.clone();
+            let index = bad.len() - 4; // last occurrence's position-length byte
+            assert_eq!(bad[index], 1, "row 6: guard the byte to corrupt");
+            bad[index] = 0;
+            assert_eq!(bad.len(), payload.len(), "row 6: equal-length corruption");
+
+            let original = base_container(4);
+            let good_bytes = install_postings(&original, Family::Adaptive, TAG_TERM, 2, payload);
+            let bad_bytes = install_postings(&original, Family::Adaptive, TAG_TERM, 2, bad);
+            let (good, good_budget) = admitted(good_bytes);
+            let good_reader = SegmentReader::from_shared(Arc::clone(&good));
+            assert_eq!(drain_doc_freq(&good_reader), literal_pairs(&postings));
+            assert!(matches!(
+                snapshot_of(&good),
+                PostingsValidationSnapshot::Ready { .. }
+            ));
+
+            let (bad_state, bad_budget) = admitted(bad_bytes);
+            let bad_reader = SegmentReader::from_shared(Arc::clone(&bad_state));
+            let field = tag_field_id(&bad_reader);
+            let bad_entry = entry(&bad_reader, field).clone();
+            perf07b_observation::reset();
+            let mut cursor = open_doc_freq(&bad_reader, &bad_entry);
+            assert_eq!(cursor.next().expect("first").expect("record").doc_id, 0);
+            match cursor.next() {
+                Err(SegmentError::Corrupt { context, detail }) => {
+                    assert_eq!(context, "postings");
+                    assert_eq!(detail, "zero position length");
+                }
+                other => panic!("row 6: expected real corruption, got {other:?}"),
+            }
+            assert_eq!(
+                snapshot_of(&bad_state),
+                PostingsValidationSnapshot::Empty,
+                "row 6: no cross-owner hit"
+            );
+            drop(cursor);
+            drop(bad_reader);
+            drop(good_reader);
+            drop(bad_state);
+            drop(good);
+            assert_eq!(bad_budget.used(), 0);
+            assert_eq!(good_budget.used(), 0);
+            rows += 1;
+        }
+
+        // 7. Stricter decoded-entry limit: same bytes, no borrowed proof.
+        {
+            let postings = vec![
+                Posting {
+                    doc_id: 0,
+                    freq: 5,
+                    occurrences: (0..5).map(|j| occurrence(1 + 2 * j)).collect(),
+                },
+                Posting {
+                    doc_id: 1,
+                    freq: 1,
+                    occurrences: vec![occurrence(1)],
+                },
+            ];
+            let payload = encode_adaptive_postings_block(4, &postings, &limits).expect("encode");
+            let original = minimal_container(4);
+            let bytes = install_postings_multi(
+                &original,
+                Family::Adaptive,
+                "body",
+                &[(TAG_TERM.to_owned(), 2, payload)],
+            );
+            let (generous, generous_budget) = admitted_with_limits(bytes.clone(), limits);
+            let generous_reader = SegmentReader::from_shared(Arc::clone(&generous));
+            let generous_field = generous_reader
+                .schema()
+                .field_id("body")
+                .expect("body field");
+            assert_eq!(
+                drain_doc_freq_field(&generous_reader, generous_field),
+                literal_pairs(&postings)
+            );
+            assert!(matches!(
+                snapshot_of(&generous),
+                PostingsValidationSnapshot::Ready { .. }
+            ));
+
+            let strict_limits = limits.with_max_decoded_entries(4);
+            let (strict, strict_budget) = admitted_with_limits(bytes, strict_limits);
+            let strict_reader = SegmentReader::from_shared(Arc::clone(&strict));
+            let field = strict_reader.schema().field_id("body").expect("body field");
+            let strict_entry = entry(&strict_reader, field).clone();
+            let mut strict_cursor = strict_reader
+                .postings_for_entry(&strict_entry)
+                .expect("strict owner opens under its own limits")
+                .into_doc_freq();
+            match strict_cursor.next() {
+                Err(SegmentError::LimitExceeded { limit, requested }) => {
+                    assert_eq!(limit, 4);
+                    assert_eq!(requested, 5);
+                }
+                other => panic!("row 7: expected entries limit, got {other:?}"),
+            }
+            drop(strict_cursor);
+            assert_eq!(snapshot_of(&strict), PostingsValidationSnapshot::Empty);
+            drop(strict_reader);
+            drop(generous_reader);
+            drop(strict);
+            drop(generous);
+            assert_eq!(strict_budget.used(), 0);
+            assert_eq!(generous_budget.used(), 0);
+            rows += 1;
+        }
+
+        // 8. Stricter single-allocation limit: same bytes, no borrowed proof.
+        {
+            assert_eq!(
+                std::mem::size_of::<Occurrence>(),
+                40,
+                "Occurrence is five u64"
+            );
+            let postings = vec![Posting {
+                doc_id: 0,
+                freq: 2048,
+                occurrences: (0..2048).map(|j| occurrence(1 + 2 * j)).collect(),
+            }];
+            let payload = encode_adaptive_postings_block(2, &postings, &limits).expect("encode");
+            let original = minimal_container(2);
+            let bytes = install_postings_multi(
+                &original,
+                Family::Adaptive,
+                "body",
+                &[(TAG_TERM.to_owned(), 1, payload)],
+            );
+            let (generous, generous_budget) = admitted_with_limits(bytes.clone(), limits);
+            let generous_reader = SegmentReader::from_shared(Arc::clone(&generous));
+            let generous_field = generous_reader
+                .schema()
+                .field_id("body")
+                .expect("body field");
+            assert_eq!(
+                drain_doc_freq_field(&generous_reader, generous_field),
+                literal_pairs(&postings)
+            );
+            assert!(matches!(
+                snapshot_of(&generous),
+                PostingsValidationSnapshot::Ready { .. }
+            ));
+
+            let strict_limits = limits.with_max_single_allocation(65_536);
+            let (strict, strict_budget) = admitted_with_limits(bytes, strict_limits);
+            let strict_reader = SegmentReader::from_shared(Arc::clone(&strict));
+            let field = strict_reader.schema().field_id("body").expect("body field");
+            let strict_entry = entry(&strict_reader, field).clone();
+            let mut cursor = strict_reader
+                .postings_for_entry(&strict_entry)
+                .expect("open strict")
+                .into_doc_freq();
+            match cursor.next() {
+                Err(SegmentError::LimitExceeded { limit, requested }) => {
+                    assert_eq!(limit, 65_536);
+                    assert_eq!(requested, 81_920);
+                }
+                other => panic!("row 8: expected occurrence preflight, got {other:?}"),
+            }
+            assert_eq!(snapshot_of(&strict), PostingsValidationSnapshot::Empty);
+            drop(cursor);
+            drop(strict_reader);
+            drop(generous_reader);
+            drop(strict);
+            drop(generous);
+            assert_eq!(strict_budget.used(), 0);
+            assert_eq!(generous_budget.used(), 0);
+            rows += 1;
+        }
+
+        assert_eq!(rows, 8, "R07 eight identity rows");
+        eprintln!("PERF07B R07 rows={rows}");
+    }
+
+    /// Unmetered validated owner with a test-supplied optional access account.
+    fn isolated_owner(bytes: Vec<u8>, budget: Arc<MetadataBudget>) -> Arc<VerifiedSegmentState> {
+        let mut state = VerifiedSegmentState::validate(Arc::new(bytes), SegmentLimits::default())
+            .expect("validated state");
+        Arc::get_mut(&mut state).expect("unique").access_budget = Some(budget);
+        state
+    }
+
+    fn validated_owner(bytes: Vec<u8>) -> Arc<VerifiedSegmentState> {
+        VerifiedSegmentState::validate(Arc::new(bytes), SegmentLimits::default())
+            .expect("validated state")
+    }
+
+    // R08 — optional-table admission refusal and exact capacity accounting.
+    #[test]
+    fn perf07b_r08_admission_refusal_and_capacity() {
+        let postings = literal_postings(2, false);
+        let bytes = codec_container(Family::Adaptive, 4, &postings);
+        let pairs = literal_pairs(&postings);
+        let ordinary = 5 * position_sum(&postings);
+        let table_bytes = {
+            let probe = validated_owner(bytes.clone());
+            probe
+                .postings_validation
+                .table_bytes()
+                .expect("table bytes")
+        };
+        assert!(table_bytes > 0);
+        let mut rows = 0usize;
+        let mut capacity_deviation = false;
+
+        for (label, cap) in [
+            ("cap0", 0u64),
+            ("capC-1", table_bytes - 1),
+            ("capC", table_bytes),
+        ] {
+            let budget = MetadataBudget::new(cap);
+            let state = isolated_owner(bytes.clone(), Arc::clone(&budget));
+            let reader = SegmentReader::from_shared(Arc::clone(&state));
+            perf07b_observation::reset();
+            assert_eq!(drain_doc_freq(&reader), pairs, "{label}: literal pairs");
+            let first = perf07b_observation::counts();
+            assert_eq!(
+                first.position_varints, ordinary,
+                "{label}: first traversal validates positions"
+            );
+            if label == "capC" {
+                match snapshot_of(&state) {
+                    PostingsValidationSnapshot::Ready { capacity, .. } => {
+                        assert_eq!(capacity, 64, "capC: exact requested capacity");
+                        assert_eq!(
+                            budget.used(),
+                            table_bytes,
+                            "capC: retained charge equals the requested table"
+                        );
+                        perf07b_observation::reset();
+                        assert_eq!(drain_doc_freq(&reader), pairs);
+                        let reused = perf07b_observation::counts();
+                        assert_eq!(reused.position_varints, 0, "capC: certified reuse");
+                        assert_eq!(reused.cache_hits, 1);
+                        drop(reader);
+                        drop(state);
+                        assert_eq!(budget.used(), 0);
+                        rows += 1;
+                        continue;
+                    }
+                    PostingsValidationSnapshot::Unavailable => {
+                        capacity_deviation = true;
+                        eprintln!(
+                            "ACTUAL_CAPACITY_EXCEEDS_ALLOWANCE requested=64 actual=unknown \
+                             (allocator returned more than the exact reservation)"
+                        );
+                    }
+                    other => panic!("capC: unexpected state {other:?}"),
+                }
+            }
+            assert_eq!(
+                snapshot_of(&state),
+                PostingsValidationSnapshot::Unavailable,
+                "{label}: sticky refusal"
+            );
+            assert_eq!(budget.used(), 0, "{label}: no retained charge");
+            let refusals = perf07b_observation::counts().cache_refusals;
+            assert_eq!(refusals, 1, "{label}: exactly one admission attempt");
+            perf07b_observation::reset();
+            assert_eq!(drain_doc_freq(&reader), pairs, "{label}: repeat pairs");
+            let repeat = perf07b_observation::counts();
+            assert_eq!(
+                repeat.position_varints, ordinary,
+                "{label}: repeat is ordinary"
+            );
+            assert_eq!(repeat.cache_refusals, 0, "{label}: no allocation retry");
+            drop(reader);
+            drop(state);
+            assert_eq!(budget.used(), 0, "{label}: released");
+            rows += 1;
+        }
+
+        // No access account at all: unbound, no admission attempt, no retention.
+        {
+            let state = validated_owner(bytes.clone());
+            assert!(!state.has_access_budget(), "no access account");
+            let reader = SegmentReader::from_shared(Arc::clone(&state));
+            perf07b_observation::reset();
+            assert_eq!(drain_doc_freq(&reader), pairs);
+            let counts = perf07b_observation::counts();
+            assert_eq!(counts.position_varints, ordinary);
+            assert_eq!(counts.cache_admissions + counts.cache_refusals, 0);
+            assert_eq!(snapshot_of(&state), PostingsValidationSnapshot::Empty);
+            drop(reader);
+            drop(state);
+            rows += 1;
+        }
+
+        // Injected refusal after a successful reservation and charge.
+        {
+            let budget = MetadataBudget::new(table_bytes + fixture_spare());
+            let state = isolated_owner(bytes.clone(), Arc::clone(&budget));
+            let reader = SegmentReader::from_shared(Arc::clone(&state));
+            let guard = perf07b_observation::FaultGuard::refuse_before_table_allocate();
+            perf07b_observation::reset();
+            assert_eq!(drain_doc_freq(&reader), pairs);
+            drop(guard);
+            let counts = perf07b_observation::counts();
+            assert_eq!(
+                counts.position_varints, ordinary,
+                "injected: ordinary validation"
+            );
+            assert_eq!(counts.cache_refusals, 1);
+            assert_eq!(
+                snapshot_of(&state),
+                PostingsValidationSnapshot::Unavailable,
+                "injected refusal is sticky"
+            );
+            assert_eq!(budget.used(), 0, "temporary reservation released");
+            perf07b_observation::reset();
+            assert_eq!(drain_doc_freq(&reader), pairs);
+            assert_eq!(
+                perf07b_observation::counts().position_varints,
+                ordinary,
+                "injected: repeat stays ordinary"
+            );
+            drop(reader);
+            drop(state);
+            assert_eq!(budget.used(), 0);
+            rows += 1;
+        }
+
+        // INJECTED_METADATA_FINALIZE_REFUSAL: the real meter rejects a measured
+        // charge one byte over the reserved allowance.
+        {
+            let budget = MetadataBudget::new(table_bytes + fixture_spare());
+            let state = isolated_owner(bytes.clone(), Arc::clone(&budget));
+            let reader = SegmentReader::from_shared(Arc::clone(&state));
+            let guard = perf07b_observation::FaultGuard::refuse_before_table_finalize();
+            perf07b_observation::reset();
+            assert_eq!(drain_doc_freq(&reader), pairs);
+            drop(guard);
+            let counts = perf07b_observation::counts();
+            assert_eq!(counts.position_varints, ordinary);
+            assert_eq!(
+                counts.cache_refusals, 1,
+                "INJECTED_METADATA_FINALIZE_REFUSAL"
+            );
+            assert_eq!(snapshot_of(&state), PostingsValidationSnapshot::Unavailable);
+            assert_eq!(budget.used(), 0, "reservation and vector released");
+            perf07b_observation::reset();
+            assert_eq!(drain_doc_freq(&reader), pairs);
+            assert_eq!(
+                perf07b_observation::counts().position_varints,
+                ordinary,
+                "finalize refusal: repeat stays ordinary"
+            );
+            drop(reader);
+            drop(state);
+            assert_eq!(budget.used(), 0);
+            rows += 1;
+        }
+
+        // INJECTED_PANIC_BEFORE_TABLE_ALLOCATE: the same one-shot arm also
+        // supports an explicit panic; the temporary charge is released and the
+        // optional cache is left untrusted.
+        {
+            let budget = MetadataBudget::new(table_bytes + fixture_spare());
+            let state = isolated_owner(bytes.clone(), Arc::clone(&budget));
+            let base = budget.used();
+            let reader = SegmentReader::from_shared(Arc::clone(&state));
+            let guard = perf07b_observation::FaultGuard::panic_before_table_allocate();
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = drain_doc_freq(&reader);
+            }));
+            drop(guard);
+            assert!(panicked.is_err(), "INJECTED_PANIC_BEFORE_TABLE_ALLOCATE");
+            assert_eq!(
+                budget.used(),
+                base,
+                "reservation and vector released on unwind"
+            );
+            assert_eq!(
+                snapshot_of(&state),
+                PostingsValidationSnapshot::Poisoned,
+                "the optional cache is untrusted after the unwind"
+            );
+            perf07b_observation::reset();
+            assert_eq!(
+                drain_doc_freq(&reader),
+                pairs,
+                "ordinary recovery after the panic"
+            );
+            assert_eq!(
+                perf07b_observation::counts().position_varints,
+                ordinary,
+                "recovery validates positions"
+            );
+            drop(reader);
+            drop(state);
+            assert_eq!(budget.used(), 0);
+        }
+
+        assert_eq!(rows, 6, "R08 six rows");
+        eprintln!(
+            "PERF07B R08 rows={rows} table_bytes={table_bytes} capacity_deviation={capacity_deviation}"
+        );
+    }
+
+    // R09 — real `build_cached` owner accounting and reservation lifetime.
+    #[test]
+    fn perf07b_r09_real_owner_reservation_lifetime() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<VerifiedSegmentState>();
+
+        let postings = literal_postings(2, false);
+        let pairs = literal_pairs(&postings);
+        let ordinary = 5 * position_sum(&postings);
+        let bytes = codec_container(Family::Adaptive, 4, &postings);
+
+        let (state, budget) = admitted(bytes.clone());
+        let b0 = budget.used();
+        assert!(b0 > 0, "owner retains its own metadata charge");
+        let table = state
+            .postings_validation
+            .table_bytes()
+            .expect("table bytes");
+
+        let reader = SegmentReader::from_shared(Arc::clone(&state));
+        assert_eq!(drain_doc_freq(&reader), pairs);
+        match snapshot_of(&state) {
+            PostingsValidationSnapshot::Ready { capacity, .. } => {
+                assert_eq!(capacity, 64, "exact requested capacity");
+                assert_eq!(budget.used(), b0 + table, "B0 + C_actual");
+            }
+            other => panic!("R09: expected an admitted table, got {other:?}"),
+        }
+
+        // Dropping cursors and temporary reader handles keeps the owner charge.
+        let owner_clone = Arc::clone(&state);
+        drop(reader);
+        assert_eq!(budget.used(), b0 + table);
+
+        // Releasing the original owner while a reader still holds it changes nothing.
+        let reader = SegmentReader::from_shared(Arc::clone(&owner_clone));
+        drop(state);
+        assert_eq!(budget.used(), b0 + table);
+
+        let weak = Arc::downgrade(&owner_clone);
+        drop(reader);
+        assert!(weak.upgrade().is_some(), "owner clone still alive");
+        drop(owner_clone);
+        assert!(weak.upgrade().is_none(), "last owner released");
+        assert_eq!(budget.used(), 0, "exactly zero after the last drop");
+
+        // Second genuine owner: a refused publication retains nothing.
+        let (state, budget) = admitted(bytes);
+        let b0 = budget.used();
+        assert!(b0 > 0);
+        let reader = SegmentReader::from_shared(Arc::clone(&state));
+        let guard = perf07b_observation::FaultGuard::refuse_before_table_allocate();
+        perf07b_observation::reset();
+        assert_eq!(drain_doc_freq(&reader), pairs);
+        drop(guard);
+        assert_eq!(
+            budget.used(),
+            b0,
+            "refused publication retains no table charge"
+        );
+        assert_eq!(
+            perf07b_observation::counts().position_varints,
+            ordinary,
+            "refused publication still validated"
+        );
+        assert_eq!(snapshot_of(&state), PostingsValidationSnapshot::Unavailable);
+        perf07b_observation::reset();
+        assert_eq!(drain_doc_freq(&reader), pairs, "ordinary same-owner repeat");
+        assert_eq!(perf07b_observation::counts().position_varints, ordinary);
+        drop(reader);
+        drop(state);
+        assert_eq!(budget.used(), 0);
+        eprintln!("PERF07B R09 owners=2 table_bytes={table}");
+    }
+
+    // R10 — exactly 64 FIFO slots; a captured proof survives eviction.
+    #[test]
+    fn perf07b_r10_fifo_bound_and_captured_proof() {
+        let postings = literal_postings(2, false);
+        let pairs = literal_pairs(&postings);
+        let ordinary = 5 * position_sum(&postings);
+        let segment_doc_count = 4u64;
+        let payload =
+            encode_adaptive_postings_block(segment_doc_count, &postings, &SegmentLimits::default())
+                .expect("encode");
+        let length = payload.len() as u64;
+        let terms: Vec<(String, u64, Vec<u8>)> = (0..65)
+            .map(|index| {
+                (
+                    format!("t{index:03}"),
+                    postings.len() as u64,
+                    payload.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(terms.len(), 65, "t000 through t064 inclusive");
+        let original = base_container(segment_doc_count);
+        let bytes = install_postings_multi(&original, Family::Adaptive, "tag", &terms);
+        let (state, budget) = admitted(bytes);
+        let reader = SegmentReader::from_shared(Arc::clone(&state));
+        let offset = |index: u64| (index * length, length, postings.len() as u64);
+
+        // Validate the first 64 distinct terms: full table, one admission, FIFO at 0.
+        perf07b_observation::reset();
+        for index in 0..64u64 {
+            assert_eq!(drain_term_doc_freq(&reader, &format!("t{index:03}")), pairs);
+        }
+        let counts = perf07b_observation::counts();
+        assert_eq!(counts.cache_admissions, 1, "one table allocation");
+        assert_eq!(counts.inserted_keys, 64);
+        assert_eq!(counts.cache_evictions, 0);
+        let before = snapshot_of(&state);
+        match &before {
+            PostingsValidationSnapshot::Ready {
+                keys,
+                next,
+                capacity,
+            } => {
+                assert_eq!(keys.len(), 64, "occupancy 64");
+                assert_eq!(*next, 0, "next replacement slot is 0");
+                assert_eq!(*capacity, 64, "fixed capacity");
+                let expected: Vec<(u64, u64, u64)> = (0..64).map(offset).collect();
+                let mut found = keys.clone();
+                found.sort_unstable();
+                let mut wanted = expected.clone();
+                wanted.sort_unstable();
+                assert_eq!(found, wanted, "occupied key set is terms 0..64");
+            }
+            other => panic!("R10: expected a full table, got {other:?}"),
+        }
+        let charge = budget.used();
+
+        // Hit term 0 without reordering anything.
+        perf07b_observation::reset();
+        assert_eq!(drain_term_doc_freq(&reader, "t000"), pairs);
+        let hit = perf07b_observation::counts();
+        assert_eq!(hit.position_varints, 0, "term 0 hit reads no positions");
+        assert_eq!(hit.cache_hits, 1);
+        assert_eq!(snapshot_of(&state), before, "a hit never reorders FIFO");
+
+        // An ordinary forced-validating duplicate completion inserts nothing.
+        {
+            let _guard = perf07b_observation::ForceValidationGuard::arm();
+            perf07b_observation::reset();
+            assert_eq!(drain_term_doc_freq(&reader, "t000"), pairs);
+            let duplicate = perf07b_observation::counts();
+            assert_eq!(
+                duplicate.position_varints, ordinary,
+                "forced ordinary validation"
+            );
+            assert_eq!(
+                duplicate.inserted_keys, 0,
+                "duplicate publication inserts nothing"
+            );
+        }
+        assert_eq!(
+            snapshot_of(&state),
+            before,
+            "duplicate completion keeps next/FIFO"
+        );
+
+        // Bind a certified term-0 cursor and keep it alive across the eviction.
+        let field = tag_field_id(&reader);
+        let entry0 = reader
+            .dictionary()
+            .expect("dictionary")
+            .lookup(field, "t000")
+            .expect("term")
+            .clone();
+        perf07b_observation::reset();
+        let mut held = open_doc_freq(&reader, &entry0);
+        assert_eq!(
+            perf07b_observation::counts().cache_hits,
+            1,
+            "held cursor is certified"
+        );
+
+        // Complete the previously uncached term 64: evicts slot 0.
+        perf07b_observation::reset();
+        assert_eq!(drain_term_doc_freq(&reader, "t064"), pairs);
+        let evicted = perf07b_observation::counts();
+        assert_eq!(
+            evicted.cache_evictions, 1,
+            "the 65th distinct key evicts slot 0"
+        );
+        assert_eq!(evicted.inserted_keys, 1);
+        match snapshot_of(&state) {
+            PostingsValidationSnapshot::Ready {
+                keys,
+                next,
+                capacity,
+            } => {
+                assert_eq!(capacity, 64);
+                assert_eq!(keys.len(), 64);
+                assert_eq!(next, 1, "next is 1");
+                assert!(!keys.contains(&offset(0)), "term 0 evicted");
+                assert!(keys.contains(&offset(1)), "term 1 kept");
+                assert!(keys.contains(&offset(64)), "term 64 present");
+            }
+            other => panic!("R10: expected full table after eviction, got {other:?}"),
+        }
+        assert_eq!(budget.used(), charge, "charge unchanged by eviction");
+
+        // The held cursor keeps its captured proof: zero positions, no reinsert.
+        perf07b_observation::reset();
+        let mut got = Vec::new();
+        while let Some(pair) = held.next().expect("held decode") {
+            got.push((pair.doc_id, pair.freq));
+        }
+        assert_eq!(got, pairs, "held cursor literal pairs");
+        let captured = perf07b_observation::counts();
+        assert_eq!(
+            captured.position_varints, 0,
+            "captured proof survives eviction"
+        );
+        assert_eq!(
+            captured.inserted_keys, 0,
+            "certified completion never republishes"
+        );
+        drop(held);
+
+        // A newly opened term-0 cursor is ordinary: it validates, inserts and
+        // evicts slot 1, leaving next at 2.
+        perf07b_observation::reset();
+        assert_eq!(drain_term_doc_freq(&reader, "t000"), pairs);
+        let reinserted = perf07b_observation::counts();
+        assert_eq!(
+            reinserted.position_varints, ordinary,
+            "cold again after eviction"
+        );
+        assert_eq!(reinserted.inserted_keys, 1);
+        assert_eq!(reinserted.cache_evictions, 1);
+        match snapshot_of(&state) {
+            PostingsValidationSnapshot::Ready { keys, next, .. } => {
+                assert_eq!(keys.len(), 64);
+                assert_eq!(next, 2, "next advanced to 2");
+                assert!(keys.contains(&offset(0)), "term 0 back in the table");
+                assert!(!keys.contains(&offset(1)), "term 1 evicted");
+            }
+            other => panic!("R10: expected full table after reinsertion, got {other:?}"),
+        }
+        drop(reader);
+        drop(state);
+        assert_eq!(budget.used(), 0);
+        eprintln!("PERF07B R10 terms=65 slots=64");
+    }
+
+    // R11 — concurrent cold first use may duplicate validation but never the
+    // retained table.
+    #[test]
+    fn perf07b_r11_concurrent_first_use() {
+        let postings = literal_postings(4, false);
+        let pairs = literal_pairs(&postings);
+        let ordinary = 5 * position_sum(&postings);
+        let (state, budget) = admitted(codec_container(Family::Adaptive, 8, &postings));
+        let base = budget.used();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let state = Arc::clone(&state);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let reader = SegmentReader::from_shared(state);
+                let field = reader.schema().field_id("tag").expect("tag field");
+                let dict = reader.dictionary().expect("dictionary");
+                let entry = dict.lookup(field, TAG_TERM).expect("term").clone();
+                // Open and convert before the barrier so both are cold.
+                let mut cursor = reader
+                    .postings_for_entry(&entry)
+                    .expect("open")
+                    .into_doc_freq();
+                perf07b_observation::reset();
+                barrier.wait();
+                let mut got = Vec::new();
+                while let Some(pair) = cursor.next().expect("decode") {
+                    got.push((pair.doc_id, pair.freq));
+                }
+                (
+                    got,
+                    perf07b_observation::counts(),
+                    std::mem::size_of_val(&reader),
+                )
+            }));
+        }
+        let mut admissions = 0u64;
+        let mut inserted = 0u64;
+        let mut validated = 0u64;
+        for handle in handles {
+            let (got, counts, _) = handle.join().expect("worker");
+            assert_eq!(got, pairs, "worker literal pairs");
+            assert_eq!(counts.position_varints, ordinary, "both workers validated");
+            assert_eq!(counts.cache_hits, 0, "both workers were cold");
+            validated += 1;
+            admissions += counts.cache_admissions;
+            inserted += counts.inserted_keys;
+        }
+        assert_eq!(validated, 2);
+        assert_eq!(admissions, 1, "exactly one retained table allocation");
+        assert_eq!(inserted, 1, "exactly one key retained");
+        match snapshot_of(&state) {
+            PostingsValidationSnapshot::Ready {
+                keys,
+                next,
+                capacity,
+            } => {
+                assert_eq!(keys.len(), 1, "one exact key");
+                assert_eq!(next, 1);
+                assert_eq!(capacity, 64);
+            }
+            other => panic!("R11: expected one admitted table, got {other:?}"),
+        }
+        assert_eq!(budget.used(), base + 2048, "one charge for one table");
+
+        let reader = SegmentReader::from_shared(Arc::clone(&state));
+        perf07b_observation::reset();
+        assert_eq!(drain_doc_freq(&reader), pairs);
+        let later = perf07b_observation::counts();
+        assert_eq!(later.position_varints, 0, "later single-thread read hits");
+        assert_eq!(later.cache_hits, 1);
+        drop(reader);
+        drop(state);
+        assert_eq!(budget.used(), 0);
+        eprintln!("PERF07B R11 workers=2 admissions={admissions} inserted={inserted}");
+    }
+
+    // R12 — contention, poison and unwind never add an error and never leak.
+    #[test]
+    fn perf07b_r12_contention_poison_and_unwind_release() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let postings = literal_postings(2, false);
+        let pairs = literal_pairs(&postings);
+        let ordinary = 5 * position_sum(&postings);
+        let mut cases = 0usize;
+
+        // Case 1: Empty held while a worker converts and drains.
+        {
+            let (state, budget, _) = a5_owner(2);
+            let base = budget.used();
+            let (tx, rx) = mpsc::channel();
+            let (handle, received) = state.postings_validation.hold_lock(|| {
+                let worker_state = Arc::clone(&state);
+                let handle = std::thread::spawn(move || {
+                    let reader = SegmentReader::from_shared(worker_state);
+                    let got = drain_doc_freq(&reader);
+                    let counts = perf07b_observation::counts();
+                    let _ = tx.send((got, counts));
+                });
+                let received = rx.recv_timeout(Duration::from_secs(5));
+                (handle, received)
+            });
+            // The cache lock is released before joining or reporting a failure.
+            if let Err(payload) = handle.join() {
+                std::panic::resume_unwind(payload);
+            }
+            let (got, counts) = received.unwrap_or_else(|error| {
+                panic!(
+                    "PERF07B R12 case 1: worker did not finish while the cache lock was held: {error:?}"
+                )
+            });
+            assert_eq!(got, pairs, "case 1: ordinary success under contention");
+            assert_eq!(
+                counts.position_varints, ordinary,
+                "case 1: contention falls back to ordinary validation"
+            );
+            assert_eq!(counts.cache_admissions, 0, "case 1: publication skipped");
+            assert_eq!(
+                counts.cache_refusals, 0,
+                "case 1: contention is not a refusal"
+            );
+            assert_eq!(snapshot_of(&state), PostingsValidationSnapshot::Empty);
+            assert_eq!(budget.used(), base, "case 1: nothing retained");
+            // After release a new reader can validate and publish.
+            let reader = SegmentReader::from_shared(Arc::clone(&state));
+            assert_eq!(drain_doc_freq(&reader), pairs);
+            assert!(matches!(
+                snapshot_of(&state),
+                PostingsValidationSnapshot::Ready { .. }
+            ));
+            drop(reader);
+            drop(state);
+            assert_eq!(budget.used(), 0);
+            cases += 1;
+        }
+
+        // Case 2: Ready held while a worker drains.
+        {
+            let (state, budget, _) = a5_owner(2);
+            let reader = SegmentReader::from_shared(Arc::clone(&state));
+            assert_eq!(drain_doc_freq(&reader), pairs);
+            let before = snapshot_of(&state);
+            let charge = budget.used();
+            let (tx, rx) = mpsc::channel();
+            let (handle, received) = state.postings_validation.hold_lock(|| {
+                let worker_state = Arc::clone(&state);
+                let handle = std::thread::spawn(move || {
+                    let worker_reader = SegmentReader::from_shared(worker_state);
+                    let got = drain_doc_freq(&worker_reader);
+                    let counts = perf07b_observation::counts();
+                    let _ = tx.send((got, counts));
+                });
+                let received = rx.recv_timeout(Duration::from_secs(5));
+                (handle, received)
+            });
+            // The cache lock is released before joining or reporting a failure.
+            if let Err(payload) = handle.join() {
+                std::panic::resume_unwind(payload);
+            }
+            let (got, counts) = received.unwrap_or_else(|error| {
+                panic!(
+                    "PERF07B R12 case 2: worker did not finish while the cache lock was held: {error:?}"
+                )
+            });
+            assert_eq!(got, pairs, "case 2: ordinary success");
+            assert_eq!(
+                counts.position_varints, ordinary,
+                "case 2: a held ready table is a straight miss"
+            );
+            assert_eq!(counts.cache_hits, 0);
+            assert_eq!(counts.inserted_keys, 0);
+            assert_eq!(snapshot_of(&state), before, "case 2: ready state unchanged");
+            assert_eq!(budget.used(), charge, "case 2: charge unchanged");
+            // Later unlocked lookup hits.
+            perf07b_observation::reset();
+            assert_eq!(drain_doc_freq(&reader), pairs);
+            assert_eq!(
+                perf07b_observation::counts().position_varints,
+                0,
+                "case 2: later hit"
+            );
+            drop(reader);
+            drop(state);
+            assert_eq!(budget.used(), 0);
+            cases += 1;
+        }
+
+        // Case 3: poison a ready cache.
+        {
+            let (state, budget, _) = a5_owner(2);
+            let reader = SegmentReader::from_shared(Arc::clone(&state));
+            assert_eq!(drain_doc_freq(&reader), pairs);
+            let charge = budget.used();
+            let poison_state = Arc::clone(&state);
+            let outcome = std::thread::spawn(move || {
+                poison_state
+                    .postings_validation
+                    .hold_lock(|| panic!("PERF07B deliberately poison the optional cache"))
+            })
+            .join();
+            assert!(outcome.is_err(), "the poisoning thread panicked");
+            assert_eq!(
+                snapshot_of(&state),
+                PostingsValidationSnapshot::Poisoned,
+                "case 3: poisoned, never recovered"
+            );
+            perf07b_observation::reset();
+            assert_eq!(
+                drain_doc_freq(&reader),
+                pairs,
+                "case 3: ordinary success after poison"
+            );
+            let counts = perf07b_observation::counts();
+            assert_eq!(
+                counts.position_varints, ordinary,
+                "case 3: never trusts poison"
+            );
+            assert_eq!(counts.cache_hits, 0);
+            assert_eq!(snapshot_of(&state), PostingsValidationSnapshot::Poisoned);
+            assert_eq!(
+                budget.used(),
+                charge,
+                "case 3: ready charge retained until drop"
+            );
+            drop(reader);
+            drop(state);
+            assert_eq!(budget.used(), 0, "case 3: released with the owner");
+            cases += 1;
+        }
+
+        // Case 4: panic while the publication lock is held.
+        {
+            let (state, budget, _) = a5_owner(2);
+            let base = budget.used();
+            let reader = SegmentReader::from_shared(Arc::clone(&state));
+            let guard = perf07b_observation::FaultGuard::panic_before_table_finalize();
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = drain_doc_freq(&reader);
+            }));
+            drop(guard);
+            assert!(panicked.is_err(), "case 4: the publication fault panicked");
+            assert_eq!(
+                budget.used(),
+                base,
+                "case 4: temporary meter and vector released"
+            );
+            assert_eq!(
+                snapshot_of(&state),
+                PostingsValidationSnapshot::Poisoned,
+                "case 4: the optional cache is untrusted"
+            );
+            perf07b_observation::reset();
+            assert_eq!(
+                drain_doc_freq(&reader),
+                pairs,
+                "case 4: new reader succeeds"
+            );
+            assert_eq!(
+                perf07b_observation::counts().position_varints,
+                ordinary,
+                "case 4: ordinary decoding, no fabricated entry"
+            );
+            drop(reader);
+            drop(state);
+            assert_eq!(budget.used(), 0, "case 4: final owner drop leaves 0");
+            cases += 1;
+        }
+
+        assert_eq!(cases, 4, "R12 four cases");
+        eprintln!("PERF07B R12 cases={cases}");
+    }
+
+    /// The four §8.3 tiny fixtures with their fixed byte guards.
+    #[derive(Clone, Copy, Debug)]
+    enum Tiny {
+        Legacy,
+        Split,
+        CompactShort,
+        Singleton,
+    }
+
+    /// Literal two-document postings: ids `[0,2]`, frequencies `[2,2]`, and the
+    /// two fully specified occurrences per document.
+    fn tiny_posting(doc_id: u64) -> Posting {
+        Posting {
+            doc_id,
+            freq: 2,
+            occurrences: vec![
+                Occurrence {
+                    position: 1,
+                    position_length: 1,
+                    value_index: 1,
+                    start_offset: 0,
+                    end_offset: 1,
+                },
+                Occurrence {
+                    position: 2,
+                    position_length: 1,
+                    value_index: 2,
+                    start_offset: 2,
+                    end_offset: 3,
+                },
+            ],
+        }
+    }
+
+    fn tiny_postings() -> Vec<Posting> {
+        vec![tiny_posting(0), tiny_posting(2)]
+    }
+
+    fn tiny_singleton_postings() -> Vec<Posting> {
+        vec![tiny_posting(0)]
+    }
+
+    fn tiny_segment_doc_count(tiny: Tiny) -> u64 {
+        match tiny {
+            Tiny::Singleton => 2,
+            _ => 4,
+        }
+    }
+
+    fn tiny_payload(tiny: Tiny) -> Vec<u8> {
+        let limits = SegmentLimits::default();
+        match tiny {
+            Tiny::Legacy => encode_postings_block(4, &tiny_postings(), &limits),
+            Tiny::Split => encode_split_postings_block(4, &tiny_postings(), &limits),
+            Tiny::CompactShort => encode_adaptive_postings_block(4, &tiny_postings(), &limits),
+            Tiny::Singleton => {
+                encode_adaptive_postings_block(2, &tiny_singleton_postings(), &limits)
+            }
+        }
+        .expect("encode tiny payload")
+    }
+
+    /// Byte offsets of the last occurrence's five one-byte fields.
+    fn tiny_last_fields(tiny: Tiny) -> [usize; 5] {
+        match tiny {
+            Tiny::Legacy => [36, 37, 38, 39, 40],
+            Tiny::Split => [75, 76, 77, 78, 79],
+            Tiny::CompactShort => [26, 27, 28, 29, 30],
+            Tiny::Singleton => [13, 14, 15, 16, 17],
+        }
+    }
+
+    fn tiny_first_frequency(tiny: Tiny) -> usize {
+        match tiny {
+            Tiny::Legacy => 18,
+            Tiny::Split => 58,
+            Tiny::CompactShort => 9,
+            Tiny::Singleton => 7,
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum Expect {
+        NonMonotonePosition(u64),
+        Corrupt(&'static str, &'static str),
+        Truncated(&'static str, u64, u64),
+    }
+
+    fn assert_error(error: SegmentError, expected: &Expect, label: &str) {
+        match (error, expected) {
+            (SegmentError::NonMonotonePosition { doc_id }, Expect::NonMonotonePosition(want)) => {
+                assert_eq!(doc_id, *want, "{label}: doc id");
+            }
+            (SegmentError::Corrupt { context, detail }, Expect::Corrupt(c, d)) => {
+                assert_eq!(context, *c, "{label}: context");
+                assert_eq!(detail, *d, "{label}: detail");
+            }
+            (
+                SegmentError::Truncated {
+                    context,
+                    needed,
+                    available,
+                },
+                Expect::Truncated(c, n, a),
+            ) => {
+                assert_eq!(context, *c, "{label}: truncation context");
+                assert_eq!(needed, *n, "{label}: needed");
+                assert_eq!(available, *a, "{label}: available");
+            }
+            (other, want) => panic!("{label}: expected {want:?}, got {other:?}"),
+        }
+    }
+
+    fn tiny_container(tiny: Tiny, payload: &[u8]) -> Vec<u8> {
+        let family = match tiny {
+            Tiny::Legacy => Family::Legacy,
+            Tiny::Split => Family::Split,
+            Tiny::CompactShort | Tiny::Singleton => Family::Adaptive,
+        };
+        let doc_freq = if matches!(tiny, Tiny::Singleton) {
+            1
+        } else {
+            2
+        };
+        let original = base_container(tiny_segment_doc_count(tiny));
+        install_postings(&original, family, TAG_TERM, doc_freq, payload.to_vec())
+    }
+
+    // R13 — real positional corruption is still rejected on every family and no
+    // proof is ever inserted from a failing traversal.
+    #[test]
+    fn perf07b_r13_real_positional_corruption_matrix() {
+        let mut rows = 0usize;
+        // Valid-source guards: exact extents and headers before any mutation.
+        assert_eq!(tiny_payload(Tiny::Legacy).len(), 41);
+        assert_eq!(tiny_payload(Tiny::Split).len(), 120);
+        assert_eq!(tiny_payload(Tiny::CompactShort).len(), 31);
+        assert_eq!(tiny_payload(Tiny::Singleton).len(), 18);
+        assert_eq!(&tiny_payload(Tiny::Split)[..8], &[3, 1, 0, 0, 128, 0, 0, 0]);
+        assert_eq!(
+            &tiny_payload(Tiny::Split)[48..56],
+            &[20, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            &tiny_payload(Tiny::CompactShort)[..7],
+            &[7, 1, 2, 4, 2, 2, 20]
+        );
+        assert_eq!(&tiny_payload(Tiny::Singleton)[..6], &[5, 1, 2, 1, 1, 10]);
+
+        for tiny in [
+            Tiny::Legacy,
+            Tiny::Split,
+            Tiny::CompactShort,
+            Tiny::Singleton,
+        ] {
+            let label_family = format!("{tiny:?}");
+            let valid = tiny_payload(tiny);
+            let fields = tiny_last_fields(tiny);
+            let doc_id = if matches!(tiny, Tiny::Singleton) {
+                0
+            } else {
+                2
+            };
+
+            // Mutation 1: position delta -> 0.
+            let mutations: Vec<(&str, Vec<u8>, Expect)> = {
+                let mut delta_zero = valid.clone();
+                assert_eq!(delta_zero[fields[0]], 1, "{label_family}: guard delta");
+                delta_zero[fields[0]] = 0;
+
+                // Mutation 2: position length -> 0.
+                let mut length_zero = valid.clone();
+                assert_eq!(length_zero[fields[1]], 1, "{label_family}: guard length");
+                length_zero[fields[1]] = 0;
+
+                // Mutation 3: value index -> 0 after the earlier value 1.
+                let mut value_zero = valid.clone();
+                assert_eq!(value_zero[fields[2]], 2, "{label_family}: guard value");
+                value_zero[fields[2]] = 0;
+
+                // Mutation 4: start offset 4 while the end offset stays 3.
+                let mut start_over = valid.clone();
+                assert_eq!(start_over[fields[3]], 2, "{label_family}: guard start");
+                start_over[fields[3]] = 4;
+
+                // Mutation 5: the final end-offset byte becomes 0x80.
+                let mut truncated = valid.clone();
+                assert_eq!(truncated[fields[4]], 3, "{label_family}: guard end");
+                truncated[fields[4]] = 0x80;
+
+                // Mutation 6: one extra, correctly framed positional byte.
+                let trailing = match tiny {
+                    Tiny::Legacy => {
+                        let mut body = valid.clone();
+                        body.push(0);
+                        (body, Expect::Corrupt("postings", "1 trailing bytes"))
+                    }
+                    Tiny::Split => {
+                        let mut body = valid.clone();
+                        body[48] = 21;
+                        let directory_at = 80;
+                        body.insert(directory_at, 0);
+                        (
+                            body,
+                            Expect::Corrupt("split postings", "position stream trailing bytes"),
+                        )
+                    }
+                    Tiny::CompactShort => {
+                        let mut body = valid.clone();
+                        body[6] = 21;
+                        body.push(0);
+                        (
+                            body,
+                            Expect::Corrupt("adaptive postings", "position stream trailing bytes"),
+                        )
+                    }
+                    Tiny::Singleton => {
+                        let mut body = valid.clone();
+                        body[5] = 11;
+                        body.push(0);
+                        (
+                            body,
+                            Expect::Corrupt("adaptive postings", "position stream trailing bytes"),
+                        )
+                    }
+                };
+
+                vec![
+                    (
+                        "delta-zero",
+                        delta_zero,
+                        Expect::NonMonotonePosition(doc_id),
+                    ),
+                    (
+                        "length-zero",
+                        length_zero,
+                        Expect::Corrupt("postings", "zero position length"),
+                    ),
+                    (
+                        "value-zero",
+                        value_zero,
+                        Expect::Corrupt("postings", "value index decreased"),
+                    ),
+                    (
+                        "start-over-end",
+                        start_over,
+                        Expect::Corrupt("postings", "start offset exceeds end offset"),
+                    ),
+                    (
+                        "truncated-end",
+                        truncated,
+                        Expect::Truncated("end offset", 1, 0),
+                    ),
+                    ("trailing-byte", trailing.0, trailing.1),
+                ]
+            };
+
+            for (mutation, body, expected) in mutations {
+                let label = format!("{label_family}/{mutation}");
+                let bytes = tiny_container(tiny, &body);
+                let (state, budget) = admitted(bytes);
+                // Two fresh cursors on the same owner fail identically.
+                for attempt in 0..2 {
+                    let reader = SegmentReader::from_shared(Arc::clone(&state));
+                    let field = tag_field_id(&reader);
+                    let entry = entry(&reader, field).clone();
+                    let mut cursor = open_doc_freq(&reader, &entry);
+                    let observed = loop {
+                        match cursor.next() {
+                            Ok(Some(_)) => continue,
+                            Ok(None) => panic!("{label}: attempt {attempt} unexpectedly succeeded"),
+                            Err(error) => break error,
+                        }
+                    };
+                    assert_error(observed, &expected, &label);
+                    assert_eq!(
+                        snapshot_of(&state),
+                        PostingsValidationSnapshot::Empty,
+                        "{label}: attempt {attempt} must not publish a proof"
+                    );
+                    drop(cursor);
+                    drop(reader);
+                }
+                // A separately opened raw reference produces the same error.
+                let limits = SegmentLimits::default();
+                let family = match tiny {
+                    Tiny::Legacy => Family::Legacy,
+                    Tiny::Split => Family::Split,
+                    Tiny::CompactShort | Tiny::Singleton => Family::Adaptive,
+                };
+                let mut raw = raw_reader(family, &body, tiny_segment_doc_count(tiny), &limits)
+                    .into_doc_freq();
+                let raw_error = loop {
+                    match raw.next() {
+                        Ok(Some(_)) => continue,
+                        Ok(None) => panic!("{label}: raw reference unexpectedly succeeded"),
+                        Err(error) => break error,
+                    }
+                };
+                assert_error(raw_error, &expected, &format!("{label}/raw"));
+                drop(state);
+                assert_eq!(budget.used(), 0, "{label}: released");
+                rows += 1;
+            }
+        }
+
+        assert_eq!(rows, 24, "R13 four fixtures times six mutations");
+        eprintln!("PERF07B R13 rows={rows}");
+    }
+
+    // R14 — terminal stream/directory validation and competing faults keep their
+    // exact precedence.
+    #[test]
+    fn perf07b_r14_terminal_directory_and_competing_faults() {
+        let limits = SegmentLimits::default();
+        let mut rows = 0usize;
+
+        // 1. Split declared frequency total 4 -> 3 at the fixed header offset.
+        {
+            let mut payload = tiny_payload(Tiny::Split);
+            assert_eq!(
+                payload[24..32],
+                [4, 0, 0, 0, 0, 0, 0, 0],
+                "guard freq_total"
+            );
+            payload[24] = 3;
+            let bytes = tiny_container(Tiny::Split, &payload);
+            let (state, budget) = admitted(bytes);
+            let reader = SegmentReader::from_shared(Arc::clone(&state));
+            let field = tag_field_id(&reader);
+            let entry = entry(&reader, field).clone();
+            let mut cursor = open_doc_freq(&reader, &entry);
+            let observed = loop {
+                match cursor.next() {
+                    Ok(Some(_)) => continue,
+                    Ok(None) => panic!("row 1: unexpectedly succeeded"),
+                    Err(error) => break error,
+                }
+            };
+            assert_error(
+                observed,
+                &Expect::Corrupt("split postings", "frequency total mismatch"),
+                "row 1",
+            );
+            assert_eq!(snapshot_of(&state), PostingsValidationSnapshot::Empty);
+            drop(cursor);
+            drop(reader);
+            drop(state);
+            assert_eq!(budget.used(), 0);
+            rows += 1;
+        }
+
+        // 2. Adaptive short declared frequency total 4 -> 3 at header byte 3.
+        {
+            let mut payload = tiny_payload(Tiny::CompactShort);
+            assert_eq!(payload[3], 4, "guard adaptive freq_total");
+            payload[3] = 3;
+            let bytes = tiny_container(Tiny::CompactShort, &payload);
+            let (state, budget) = admitted(bytes);
+            let reader = SegmentReader::from_shared(Arc::clone(&state));
+            let field = tag_field_id(&reader);
+            let entry = entry(&reader, field).clone();
+            let mut cursor = open_doc_freq(&reader, &entry);
+            let observed = loop {
+                match cursor.next() {
+                    Ok(Some(_)) => continue,
+                    Ok(None) => panic!("row 2: unexpectedly succeeded"),
+                    Err(error) => break error,
+                }
+            };
+            assert_error(
+                observed,
+                &Expect::Corrupt("adaptive postings", "frequency total mismatch"),
+                "row 2",
+            );
+            assert_eq!(snapshot_of(&state), PostingsValidationSnapshot::Empty);
+            drop(cursor);
+            drop(reader);
+            drop(state);
+            assert_eq!(budget.used(), 0);
+            rows += 1;
+        }
+
+        // 3. A3 split with 129 postings: the second block's directory position
+        // offset is one byte too large.
+        {
+            let postings: Vec<Posting> = (0..129u64)
+                .map(|index| Posting {
+                    doc_id: 2 * index,
+                    freq: 2,
+                    occurrences: tiny_posting(0).occurrences,
+                })
+                .collect();
+            let segment_doc_count = 258u64;
+            let mut payload = encode_split_postings_block(segment_doc_count, &postings, &limits)
+                .expect("encode 129-posting split");
+            assert_eq!(payload.len(), 1685, "guarded total extent");
+            assert_eq!(u64::from_le_bytes(payload[32..40].try_into().unwrap()), 130);
+            assert_eq!(u64::from_le_bytes(payload[40..48].try_into().unwrap()), 129);
+            assert_eq!(
+                u64::from_le_bytes(payload[48..56].try_into().unwrap()),
+                1290
+            );
+            assert_eq!(
+                u64::from_le_bytes(payload[1677..1685].try_into().unwrap()),
+                1280,
+                "guard second block position offset"
+            );
+            payload[1677..1685].copy_from_slice(&1281u64.to_le_bytes());
+
+            let original = base_container(segment_doc_count);
+            let bytes = install_postings(&original, Family::Split, TAG_TERM, 129, payload);
+            let (state, budget) = admitted(bytes);
+            let reader = SegmentReader::from_shared(Arc::clone(&state));
+            let field = tag_field_id(&reader);
+            let entry = entry(&reader, field).clone();
+            perf07b_observation::reset();
+            let mut cursor = open_doc_freq(&reader, &entry);
+            let mut decoded = 0usize;
+            let observed = loop {
+                match cursor.next() {
+                    Ok(Some(_)) => decoded += 1,
+                    Ok(None) => panic!("row 3: unexpectedly succeeded"),
+                    Err(error) => break error,
+                }
+            };
+            assert_eq!(
+                decoded, 128,
+                "row 3: 128 postings decoded before the mismatch"
+            );
+            assert_error(
+                observed,
+                &Expect::Corrupt("split postings", "block position offset mismatch"),
+                "row 3",
+            );
+            let counts = perf07b_observation::counts();
+            assert_eq!(counts.position_varints, 1280, "row 3: positional reads");
+            assert_eq!(counts.position_bytes, 1280, "row 3: positional bytes");
+            assert_eq!(snapshot_of(&state), PostingsValidationSnapshot::Empty);
+            drop(cursor);
+            drop(reader);
+            drop(state);
+            assert_eq!(budget.used(), 0);
+            rows += 1;
+        }
+
+        // 4-6. Zero first frequency wins before any position read, even with a
+        // later zero position length present.
+        for tiny in [Tiny::Legacy, Tiny::Split, Tiny::CompactShort] {
+            let label = format!("zero-frequency/{tiny:?}");
+            let valid = tiny_payload(tiny);
+            let freq_index = tiny_first_frequency(tiny);
+            let fields = tiny_last_fields(tiny);
+            let mut payload = valid.clone();
+            assert_eq!(payload[freq_index], 2, "{label}: guard first frequency");
+            assert_eq!(payload[fields[1]], 1, "{label}: guard later length");
+            payload[freq_index] = 0;
+            payload[fields[1]] = 0;
+            let bytes = tiny_container(tiny, &payload);
+            let (state, budget) = admitted(bytes);
+            let reader = SegmentReader::from_shared(Arc::clone(&state));
+            let field = tag_field_id(&reader);
+            let entry = entry(&reader, field).clone();
+            perf07b_observation::reset();
+            let mut cursor = open_doc_freq(&reader, &entry);
+            match cursor.next() {
+                Err(SegmentError::ZeroFrequency { doc_id }) => {
+                    assert_eq!(doc_id, 0, "{label}: doc id");
+                }
+                other => panic!("{label}: expected ZeroFrequency, got {other:?}"),
+            }
+            assert_eq!(
+                perf07b_observation::counts().position_varints,
+                0,
+                "{label}: no position read before the frequency error"
+            );
+            assert_eq!(snapshot_of(&state), PostingsValidationSnapshot::Empty);
+            drop(cursor);
+            drop(reader);
+            drop(state);
+            assert_eq!(budget.used(), 0);
+            rows += 1;
+        }
+
+        // 7. A compact-short payload fed to the split constructor.
+        {
+            let payload = tiny_payload(Tiny::CompactShort);
+            let error = match PostingsReader::new_split(&payload, 4, &limits) {
+                Err(error) => error,
+                Ok(_) => panic!("row 7: split constructor must reject marker 7"),
+            };
+            assert_error(
+                error,
+                &Expect::Corrupt("split postings", "invalid occurrence marker"),
+                "row 7",
+            );
+            rows += 1;
+        }
+
+        // 8. A legitimate 128-posting split payload fed to the adaptive
+        // constructor: delegation then the canonical-count rejection.
+        {
+            let postings = literal_postings(128, false);
+            let payload =
+                encode_split_postings_block(256, &postings, &limits).expect("encode split 128");
+            let error = match PostingsReader::new_adaptive(&payload, 256, &limits) {
+                Err(error) => error,
+                Ok(_) => panic!("row 8: adaptive constructor must reject a compact split"),
+            };
+            assert_error(
+                error,
+                &Expect::Corrupt("adaptive postings", "noncanonical split posting count"),
+                "row 8",
+            );
+            rows += 1;
+        }
+
+        assert_eq!(rows, 8, "R14 eight rows");
+        eprintln!("PERF07B R14 rows={rows}");
+    }
+
+    // R15 — deterministic arithmetic differential across all families.
+    #[test]
+    fn perf07b_r15_deterministic_input_differential() {
+        let sizes = [1usize, 2, 3, 7, 31, 127, 128, 129, 257];
+        let mut rows = 0usize;
+        for case in 0..64usize {
+            for family in [Family::Legacy, Family::Split, Family::Adaptive] {
+                let n = sizes[case % sizes.len()];
+                let segment_doc_count = 3 * n as u64 + 3;
+                let postings: Vec<Posting> = (0..n)
+                    .map(|index| {
+                        let index = index as u64;
+                        let freq = 1 + (index + case as u64) % 7;
+                        let occurrences = (0..freq)
+                            .map(|j| Occurrence {
+                                position: 1 + 2 * j,
+                                position_length: 1 + j % 2,
+                                value_index: j / 2,
+                                start_offset: 3 * j,
+                                end_offset: 3 * j + 1,
+                            })
+                            .collect();
+                        Posting {
+                            doc_id: 3 * index + (case as u64) % 3,
+                            freq,
+                            occurrences,
+                        }
+                    })
+                    .collect();
+                let pairs = literal_pairs(&postings);
+                let ordinary = 5 * position_sum(&postings);
+                let label = format!("case={case}/{}/{n}", family.label());
+
+                let (bytes, payload) = codec_case(family, segment_doc_count, &postings);
+                // Raw full equals the complete literal input.
+                assert_eq!(
+                    drain_raw_full(family, &payload, segment_doc_count),
+                    postings,
+                    "{label}: raw full literal"
+                );
+
+                // Cold owner doc/freq, then repeated owner doc/freq.
+                let (state, budget) = admitted(bytes);
+                let reader = SegmentReader::from_shared(Arc::clone(&state));
+                perf07b_observation::reset();
+                assert_eq!(drain_doc_freq(&reader), pairs, "{label}: cold owner pairs");
+                let cold = perf07b_observation::counts();
+                assert_eq!(cold.position_varints, ordinary, "{label}: cold positions");
+                assert_eq!(cold.cache_hits, 0, "{label}: cold never certified");
+                perf07b_observation::reset();
+                assert_eq!(drain_doc_freq(&reader), pairs, "{label}: repeated pairs");
+                let warm = perf07b_observation::counts();
+                if family == Family::Legacy {
+                    assert_eq!(warm.position_varints, ordinary, "{label}: legacy warm");
+                    assert_eq!(warm.cache_hits, 0, "{label}: legacy no hit");
+                } else {
+                    assert_eq!(warm.position_varints, 0, "{label}: eligible warm");
+                    assert_eq!(warm.cache_hits, 1, "{label}: eligible hit");
+                }
+                drop(reader);
+                drop(state);
+                assert_eq!(budget.used(), 0, "{label}: released");
+                rows += 1;
+            }
+        }
+        assert_eq!(rows, 192, "R15 64 cases times 3 families");
+        eprintln!("PERF07B R15 rows={rows}");
+    }
+
+    /// A real admitted owner holding `bytes`, plus its metadata budget.
+    fn admitted(bytes: Vec<u8>) -> (Arc<VerifiedSegmentState>, Arc<MetadataBudget>) {
+        let limits = SegmentLimits::default();
+        let allowance = candidate_allowance_for_test(&bytes, limits).expect("allowance");
+        let budget = MetadataBudget::new(
+            allowance
+                .checked_add(fixture_spare())
+                .expect("checked spare"),
+        );
+        let state = VerifiedSegmentState::build_cached(Arc::new(bytes), limits, &budget)
+            .expect("candidate")
+            .expect("admitted owner");
+        (state, budget)
+    }
+
+    fn tag_field_id(reader: &SegmentReader) -> u32 {
+        reader.schema().field_id("tag").expect("tag field")
+    }
+
+    fn entry(reader: &SegmentReader, field: u32) -> &DictionaryEntry {
+        reader
+            .dictionary()
+            .expect("dictionary")
+            .lookup(field, TAG_TERM)
+            .expect("term")
+    }
+
+    fn drain_doc_freq(reader: &SegmentReader) -> Vec<(u64, u64)> {
+        drain_doc_freq_field(reader, tag_field_id(reader))
+    }
+
+    fn drain_doc_freq_field(reader: &SegmentReader, field: u32) -> Vec<(u64, u64)> {
+        let entry = entry(reader, field).clone();
+        let mut cursor = reader
+            .postings_for_entry(&entry)
+            .expect("open postings")
+            .into_doc_freq();
+        let mut out = Vec::new();
+        while let Some(pair) = cursor.next().expect("decode") {
+            out.push((pair.doc_id, pair.freq));
+        }
+        out
+    }
+
+    fn drain_full(reader: &SegmentReader) -> Vec<Posting> {
+        let field = tag_field_id(reader);
+        let entry = entry(reader, field).clone();
+        let mut cursor = reader.postings_for_entry(&entry).expect("open postings");
+        let mut out = Vec::new();
+        while let Some(posting) = cursor.next().expect("decode") {
+            out.push(posting);
+        }
+        out
+    }
+
+    /// §8.2 literal valid postings family: `doc_id = 2*i`, `freq = 1 + i%3`, and a
+    /// fully specified occurrence list. The independent oracle is this vector.
+    fn literal_postings(n: usize, doc_only: bool) -> Vec<Posting> {
+        (0..n)
+            .map(|index| {
+                let freq = 1 + (index as u64) % 3;
+                let occurrences = if doc_only {
+                    Vec::new()
+                } else {
+                    (0..freq)
+                        .map(|j| Occurrence {
+                            position: 1 + 2 * j,
+                            position_length: 1,
+                            value_index: j,
+                            start_offset: 4 * j,
+                            end_offset: 4 * j + 1,
+                        })
+                        .collect()
+                };
+                Posting {
+                    doc_id: 2 * index as u64,
+                    freq,
+                    occurrences,
+                }
+            })
+            .collect()
+    }
+
+    fn literal_pairs(postings: &[Posting]) -> Vec<(u64, u64)> {
+        postings.iter().map(|p| (p.doc_id, p.freq)).collect()
+    }
+
+    fn position_sum(postings: &[Posting]) -> u64 {
+        postings.iter().map(|p| p.freq).sum()
+    }
+
+    // R01 — immutable RED witness: the first traversal reads every positional
+    // component, a second traversal of the same immutable extent reads none.
+    #[test]
+    // The witness body is frozen byte-for-byte after the RED revision.
+    #[rustfmt::skip]
+    fn perf07b_r01_reuse_reads_no_positions() {
+        let n = 129usize;
+        let postings = literal_postings(n, false);
+        let bytes = codec_container(Family::Adaptive, 2 * n as u64, &postings);
+        let (state, _budget) = admitted(bytes);
+        let expected = literal_pairs(&postings);
+        let ordinary = 5 * position_sum(&postings);
+        assert_eq!(ordinary, 1290, "literal positional components for N=129");
+
+        let first = SegmentReader::from_shared(Arc::clone(&state));
+        perf07b_observation::reset();
+        let cold_pairs = drain_doc_freq(&first);
+        let cold = perf07b_observation::counts();
+        assert_eq!(cold_pairs, expected, "first traversal literal pairs");
+        assert_eq!(cold.position_varints, ordinary, "first traversal reads positions");
+        assert_eq!(cold.position_bytes, ordinary, "first traversal bytes");
+
+        let second = SegmentReader::from_shared(Arc::clone(&state));
+        perf07b_observation::reset();
+        let warm_pairs = drain_doc_freq(&second);
+        let warm = perf07b_observation::counts();
+        assert_eq!(warm_pairs, expected, "repeated traversal literal pairs");
+        assert_eq!(
+            warm.position_varints, 0,
+            "PERF07B R01 warm positional reads must be zero"
+        );
+        assert_eq!(
+            warm.position_bytes, 0,
+            "PERF07B R01 warm positional bytes must be zero"
+        );
     }
 }

@@ -1,0 +1,88 @@
+{
+  "admission_amendments_applied": [
+    {
+      "base_masked_sha256": "b88e26fcbd6d52c3241f3fcdecafb917a6b3140982dadf104c884d3c376f1894",
+      "change": "one LF after masked U03 before the exact U04 comment",
+      "path": "crates/quervant-core/src/search/unified.rs",
+      "removed_bytes": 1,
+      "reviewed_masked_sha256": "d17778aeb6168527c123e94061b16355d44d2fb560a53295092ef2a0975ded2d",
+      "rule": "A1-01",
+      "source_blob": "b60322503baa099ef333c9221a9577cd779f6322",
+      "source_modified": false,
+      "source_sha256": "1183590dd8bd6951c611ae4b48d89babc2237d1f099f30a84b562f35032d1b25"
+    }
+  ],
+  "allowed_body_hashes": {
+    "crates/quervant-core/src/search/unified.rs": {
+      "base": {
+        "perf07a_u02_projection_first_use_and_zero_metadata": "ae9e91eb7d80d22a634499698d58c3d379865a657f539310058998b68707fd84",
+        "perf07a_u03_projection_selected_order_and_parity": "72d440cb00cca39765904c2ce2b201e5ee1cdb04a29c0da5d98c95ee62bd6582"
+      },
+      "reviewed": {
+        "perf07a_u02_projection_first_use_and_zero_metadata": "7ee73696ebbed234f77da2e951784e483f65389f4b070fb74af775347eb92e93",
+        "perf07a_u03_projection_selected_order_and_parity": "c6f3b7ad7d59aa8c5d3ab7a1b91984b5ea09331c32c9f407616ddfaa0eb288a6"
+      }
+    },
+    "crates/quervant-core/src/segment/reader.rs": {
+      "base": {
+        "perf07a_r05_post_scan_finalize_refusal_no_rescan": "66bf68393088dbabfe9463799638e0729386a31c2fb39d89e3ba857a13203773",
+        "perf07a_r07_selection_order_and_singleton_boundary": "237c8c0d552c8db1e8283ca1bd82444f663a7cd177349b4348a5b2cf9e97d650"
+      },
+      "reviewed": {
+        "perf07a_r05_post_scan_finalize_refusal_no_rescan": "cb08c53e5f7d2d77b9989740e217145863020ef35a1e1743ec21c9f5845fc725",
+        "perf07a_r07_selection_order_and_singleton_boundary": "2749d726f3e5313abfe7f38229b79ca33c8dc8b46e8d53a3d53724b0b1860334"
+      }
+    },
+    "crates/quervant-core/tests/pr15g_b_rustfs.rs": {
+      "base": {
+        "perf07a_rf01_real_rustfs_multi_hit_cold_and_warm_projection": "329da64c654e7a42bec821f9f1ce0ff927543b0c448a0a3b5a7f0be9a67f333a"
+      },
+      "reviewed": {
+        "perf07a_rf01_real_rustfs_multi_hit_cold_and_warm_projection": "2c9ca7ce89d21244792e0a5523e2110525406e1e59a32aba5a064deee57b5a14"
+      }
+    }
+  },
+  "base": "8a89fc6d1bca88941967ddc9b29d686b64a0a97a",
+  "base_tree": "20bb3f91f21ebde47a84378530f60db3eaecafee",
+  "changed_paths": [
+    "crates/quervant-core/src/search/unified.rs",
+    "crates/quervant-core/src/segment/reader.rs",
+    "crates/quervant-core/tests/pr15g_b_rustfs.rs",
+    "docs/PERF_OPTIMIZATION_ROADMAP.md",
+    "docs/pr-artifacts/perf-07-a/PERF07A_EXECUTION_REPORT.md",
+    "docs/pr-artifacts/perf-07-a/PERF07A_F1_DETAILED_FIXUP_PLAN.md",
+    "docs/pr-artifacts/perf-07-a/PERF07A_F1_EXECUTION_REPORT.md",
+    "docs/pr-artifacts/perf-07-a/evidence/f1/PERF07A_F1_DETAILED_FIXUP_PLAN.md.verbatim.b64",
+    "docs/pr-artifacts/perf-07-a/evidence/f1/RAW-B64-MANIFEST.txt",
+    "docs/pr-artifacts/perf-07-a/evidence/f1/SHA256SUMS",
+    "docs/pr-artifacts/perf-07-a/evidence/f1/commands.tsv.b64",
+    "docs/pr-artifacts/perf-07-a/evidence/f1/coverage-allfeatures-total.txt",
+    "docs/pr-artifacts/perf-07-a/evidence/f1/coverage-default-total.txt",
+    "docs/pr-artifacts/perf-07-a/evidence/f1/f1-adapter-contract.log.b64",
+    "docs/pr-artifacts/perf-07-a/evidence/f1/f1-c2-list.log",
+    "docs/pr-artifacts/perf-07-a/evidence/f1/f1-lib-list.log",
+    "docs/pr-artifacts/perf-07-a/evidence/f1/f1-perf06-c2.log.b64",
+    "docs/pr-artifacts/perf-07-a/evidence/f1/f1-r-group.log.b64",
+    "docs/pr-artifacts/perf-07-a/evidence/f1/f1-red-replay.log",
+    "docs/pr-artifacts/perf-07-a/evidence/f1/f1-rustfs-b1.log.b64",
+    "docs/pr-artifacts/perf-07-a/evidence/f1/f1-rustfs-gb-rf01.log.b64",
+    "docs/pr-artifacts/perf-07-a/evidence/f1/f1-rustfs-list.log",
+    "docs/pr-artifacts/perf-07-a/evidence/f1/f1-scripts.log",
+    "docs/pr-artifacts/perf-07-a/evidence/f1/f1-test-185-af.log.b64",
+    "docs/pr-artifacts/perf-07-a/evidence/f1/f1-test-185.log.b64",
+    "docs/pr-artifacts/perf-07-a/evidence/f1/f1-test-198-af.log.b64",
+    "docs/pr-artifacts/perf-07-a/evidence/f1/f1-test-198.log.b64",
+    "docs/pr-artifacts/perf-07-a/evidence/f1/f1-u-group.log.b64",
+    "docs/pr-artifacts/perf-07-a/evidence/f1/f1-u01.log.b64",
+    "docs/pr-artifacts/perf-07-a/evidence/f1/historical-count-excerpt.txt.b64",
+    "docs/pr-artifacts/perf-07-a/evidence/f1/historical-red-attribution.txt.b64",
+    "docs/pr-artifacts/perf-07-a/evidence/f1/rustfs-health.txt",
+    "docs/pr-artifacts/perf-07-a/evidence/f1/rustfs-stop.log",
+    "docs/pr-artifacts/perf-07-a/evidence/f1/rustfs-topology.txt",
+    "docs/pr-artifacts/perf-07-a/evidence/f1/source-freeze.txt"
+  ],
+  "failures": [],
+  "reviewed": "f7437954c87e070ffc5df15bbc4d80c826ace3e7",
+  "reviewed_tree": "aecc07cc6a1bbd6de7b73a557f2a86b9297feeee",
+  "status": "PASS"
+}

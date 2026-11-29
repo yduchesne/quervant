@@ -829,6 +829,49 @@ no adoption decision.
 
 Selective multi-hit physical document-key verification is implemented on `dev/perf-07-a`, tested revision `29fe4a2d596b3df43cd29f18722983098d664a47`; local acceptance PASS; hosted CI pending at documentation closeout. The existing verified DOC_KEYS offsets are reused; the one-scan borrowed fallback preserves complete validation and original selected-key error precedence without reconstructing N owned keys. The existing STORED projection, scores, exact counts, ordering, reader admission and logical budgets are unchanged. Plan: [PERF07A_DETAILED_IMPLEMENTATION_PLAN.md](pr-artifacts/perf-07-a/PERF07A_DETAILED_IMPLEMENTATION_PLAN.md); report: [PERF07A_EXECUTION_REPORT.md](pr-artifacts/perf-07-a/PERF07A_EXECUTION_REPORT.md). Independent acceptance remains pending. No real benchmark or measured speedup claim; B–I are not started.
 
+## PERF-07-B-F1 review-fixup status (2026-11-28)
+
+Review findings F1–F4 on PR #136 are closed on `dev/perf-07-b`. F1 releases the
+optional postings-validation cache lock before joining a blocked contention
+worker in both R12 cases, proven by two disposable bounded rejecting controls
+that each fail with the intended Timeout diagnostic and exit 101. F2 completes
+Q04's observations: exact positional/proof counters per attempt (including D0's
+published-then-hit and forced `F=1/I=0/A=0` states), healthy 30-callback
+witnesses on the same route that reports zero callbacks for every primary error,
+one independent unmetered Full-reader probe reaching the late doc-29 fault, and
+unchanged 22-search accounting (15 primaries + 7 controls). F3 adds RF01's
+complete singleton literal projection and the singleton/absent snapshot metadata.
+F4 corrects three stale API comments.
+
+Tested revision `05d6cc78ffb0b5b03a0c1c6c2305ec3cb4c06fd5`; only four Rust paths
+changed, with the complete diff byte-identical to the supplied canonical patch;
+test registrations, ignore attributes and query counts are unchanged. Local
+acceptance passed on that revision (stable/MSRV, both feature regimes, real
+filesystem, real pinned RustFS, coverage 93.85% / 93.47% lines). Status:
+**IMPLEMENTED — local acceptance passed; hosted CI pending.** Report:
+[PERF07B_F1_EXECUTION_REPORT.md](pr-artifacts/perf-07-b/PERF07B_F1_EXECUTION_REPORT.md).
+Independent re-review remains pending; no performance claim, and PERF-07-I owns
+timing.
+
+## PERF-07-B implementation status (2026-11-28)
+
+Non-positional postings reuse is implemented on `dev/perf-07-b`. A verified segment
+owner retains at most 64 exact completed postings validations under its existing
+optional metadata budget; a later document/frequency cursor whose single
+non-blocking lookup matches reads no positional payload, while first use, every
+miss, allocation refusal, contention, poison and all full/phrase reads still
+validate in full. Document/frequency validation, cancellation ordering, logical
+work/scanned charges, scores, formats and public APIs are unchanged; a proof never
+implies query success and complete remote segment materialization is unchanged.
+The 64-entry FIFO is a fixed bounded design limit, not a measured optimum.
+
+Status: **IMPLEMENTED — local acceptance passed; hosted CI and independent review
+pending.** No measured speedup, cross-engine claim or baseline promotion; PERF-07-I
+owns performance qualification, and C–I are not started. Plan:
+[PERF07B_DETAILED_IMPLEMENTATION_PLAN.md](pr-artifacts/perf-07-b/PERF07B_DETAILED_IMPLEMENTATION_PLAN.md);
+report: [PERF07B_EXECUTION_REPORT.md](pr-artifacts/perf-07-b/PERF07B_EXECUTION_REPORT.md);
+contract: [architecture/PERF07B_POSTINGS_VALIDATION_CONTRACT.md](architecture/PERF07B_POSTINGS_VALIDATION_CONTRACT.md).
+
 ## PERF-07-A-F1 acceptance continuation status (2026-11-28)
 
 F1 closes the reviewed acceptance/evidence gaps on the existing branch. Tested revision `1f9940844f6219cf31586ebfd6e470abcca74599`; only five existing test-function bodies changed (R05, R07, U02, U03, RF01), with production code byte-frozen and source-freeze verified. Local acceptance PASS on that revision (stable/MSRV, both feature regimes, real filesystem, real pinned RustFS; coverage 93.66% / 93.27% lines); hosted CI and independent review pending at documentation closeout. Report: [PERF07A_F1_EXECUTION_REPORT.md](pr-artifacts/perf-07-a/PERF07A_F1_EXECUTION_REPORT.md). No performance acquisition, measured speedup claim, baseline promotion or stage advance; PERF-07-I remains the qualification owner.

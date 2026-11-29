@@ -242,3 +242,33 @@ The snapshot-owned optional numeric keyword ordinal map (one field, one exact
 Final projection verifies every selected physical key in original selection order before STORED processing for that segment. A ready validated DOC_KEYS offset directory is reused from the exact immutable verified state; no full query-local key cache is built. A pre-existing full local cache is borrowed. Otherwise one shared semantic validation scan compares selected expected keys using bounded O(K) scratch without constructing unselected owned keys. A first-use admitted directory captures offsets during that same scan. If optional metadata admission fails before scanning, perform the one validating fallback; if it fails after a completed scan, reuse the private comparison outcome without rescanning. Invalid or unselected corrupt keys retain the established typed failure ordering. Complete directory publication and RAII metadata accounting remain unchanged. No wire-format, public API, logical-budget, or storage-lifecycle change.
 
 Implementation/tested source: `29fe4a2d596b3df43cd29f18722983098d664a47`; verification: local acceptance PASS (stable and MSRV, both feature regimes, real filesystem and real RustFS); hosted CI pending at documentation closeout. See [PERF-07-A execution report](../pr-artifacts/perf-07-a/PERF07A_EXECUTION_REPORT.md). This is structural correctness evidence, not measured warm-performance qualification; PERF-07-I owns timing.
+
+### PERF-07-B — bounded reuse of a completed postings validation (2026-11-28)
+
+The verified owner now also holds a **mutable optional** `PostingsValidationCache`:
+at most 64 exact `(offset, length, doc_freq)` identities recording that this
+owner's immutable postings extent already passed a complete, error-free semantic
+validation. It is deliberately distinct from the immutable verified
+bytes/metadata, from the runtime key-fingerprint directory and from the
+STORED/key offset certificates: those describe decoded *contents*, whereas this
+cache only authorises omitting positional payload access for a non-positional
+cursor. Their poison, waiting and accounting policies are unchanged; this cache
+additionally treats contention and poison as a plain miss with no query error and
+never recovers poisoned data.
+
+Admission reserves and charges the fixed table through the same
+`MetadataMeter`/`MetadataReservation` machinery before allocating, reconciles the
+actual capacity, and keeps the reservation inside the ready state so it is
+released when the last owning `Arc<VerifiedSegmentState>` drops. Refusal is sticky
+per owner and simply means "always validate". Eviction does not resize or
+recharge; a cursor that captured a matching key keeps using its private proof
+after eviction because the bytes and interpretation are immutable.
+
+A snapshot-only query state is never certified: only a complete ordinary
+traversal of an admitted owner can publish. Errors, cancellation and unwinds
+permanently disarm the cursor that experienced them, so a later apparent EOF on
+that cursor cannot publish. See
+[PERF07B_POSTINGS_VALIDATION_CONTRACT.md](PERF07B_POSTINGS_VALIDATION_CONTRACT.md)
+and the [execution report](../pr-artifacts/perf-07-b/PERF07B_EXECUTION_REPORT.md).
+This is structural correctness evidence, not measured performance; PERF-07-I owns
+timing.
