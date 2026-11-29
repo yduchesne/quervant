@@ -1,0 +1,4 @@
+runtime=podman
+container=quervant-perf07b-f1-1795911514-1756925 bucket=quervant-perf07b-f1-1795911514-1756925 evidence=/home/yduchesne/Dev/Github/yduchesne/quervant/target/perf07-b-f1-evidence-1750905/rustfs-viuWaQ3O
+docker.io/rustfs/rustfs@sha256:1803faef57627e2d9c2e7d89d655d712ddded5389040054987163043fecb6a3c docker.io/rustfs/rustfs@sha256:1803faef57627e2d9c2e7d89d655d712ddded5389040054987163043fecb6a3c
+probe 1: healthy

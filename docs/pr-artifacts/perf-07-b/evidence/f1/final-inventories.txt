@@ -1,0 +1,7 @@
+FIX_TESTED 05d6cc78ffb0b5b03a0c1c6c2305ec3cb4c06fd5 inventories
+lib: 1254
+lib perf07b_: 20
+lib segment::tests:: exact-prefix: 83
+lib ignored attr: n/a (lib)
+physical: 16
+rustfs: 3

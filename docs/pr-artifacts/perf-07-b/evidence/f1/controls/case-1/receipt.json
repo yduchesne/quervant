@@ -1,0 +1,18 @@
+{
+  "case": 1,
+  "argv": [
+    "/usr/bin/timeout",
+    "--signal=TERM",
+    "--kill-after=5s",
+    "30s",
+    "/home/yduchesne/Dev/Github/yduchesne/quervant/target/perf07-b-f1-evidence-1750905/control-target/debug/deps/quervant_core-4bce05dee4e4fed4",
+    "segment::reader::perf07b_tests::perf07b_r12_contention_poison_and_unwind_release",
+    "--exact",
+    "--nocapture",
+    "--test-threads=1"
+  ],
+  "returncode": 101,
+  "exact_timeout_failure_present": true,
+  "one_test_selected": true,
+  "one_expected_failure": true
+}
