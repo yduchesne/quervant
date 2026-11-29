@@ -1,0 +1,44 @@
+[
+  {
+    "path": "/home/yduchesne/Dev/Github/yduchesne/quervant/target/perf07c-f1-evidence-verEFF0Z/commands/f1-qa11.raw",
+    "regions": {
+      "total": 143034,
+      "missed": 8115,
+      "percent": 94.33
+    },
+    "functions": {
+      "total": 6664,
+      "missed": 744,
+      "percent": 88.84
+    },
+    "lines": {
+      "total": 85876,
+      "missed": 5143,
+      "percent": 94.01
+    },
+    "branches": {
+      "measured": false
+    }
+  },
+  {
+    "path": "/home/yduchesne/Dev/Github/yduchesne/quervant/target/perf07c-f1-evidence-verEFF0Z/commands/f1-qa12.raw",
+    "regions": {
+      "total": 145792,
+      "missed": 8690,
+      "percent": 94.04
+    },
+    "functions": {
+      "total": 6778,
+      "missed": 769,
+      "percent": 88.65
+    },
+    "lines": {
+      "total": 87386,
+      "missed": 5558,
+      "percent": 93.64
+    },
+    "branches": {
+      "measured": false
+    }
+  }
+]

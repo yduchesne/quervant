@@ -1,0 +1,47 @@
+{
+  "after": {
+    "head": "728a42dd2acafa7b063abbaea75a098ae043dd55",
+    "tracked_status": "",
+    "tree": "bd6b30735b9f63e21f211b56e24b9a095dcb0a20",
+    "unexpected_untracked": [],
+    "untracked_paths": []
+  },
+  "argv": [
+    "python3",
+    "/home/yduchesne/Dev/Github/yduchesne/quervant/target/perf07c-evidence-wqmYhv1Z/capture_stdout_stderr.py",
+    "/home/yduchesne/Dev/Github/yduchesne/quervant/target/perf07c-evidence-wqmYhv1Z/control-ready/build2.json",
+    "/home/yduchesne/Dev/Github/yduchesne/quervant/target/perf07c-evidence-wqmYhv1Z/control-ready/build2.stderr",
+    "--",
+    "env",
+    "CARGO_TARGET_DIR=/home/yduchesne/Dev/Github/yduchesne/quervant/target/perf07c-evidence-wqmYhv1Z/control-ready/target2",
+    "cargo",
+    "+1.98.1",
+    "test",
+    "--locked",
+    "-p",
+    "quervant-core",
+    "--lib",
+    "--no-run",
+    "--message-format=json"
+  ],
+  "before": {
+    "head": "728a42dd2acafa7b063abbaea75a098ae043dd55",
+    "tracked_status": "",
+    "tree": "bd6b30735b9f63e21f211b56e24b9a095dcb0a20",
+    "unexpected_untracked": [],
+    "untracked_paths": []
+  },
+  "command_executed": true,
+  "command_returncode": 0,
+  "cwd": "/home/yduchesne/Dev/Github/yduchesne/quervant-ctrl-ready",
+  "error": null,
+  "finished_utc": "2026-11-29T13:04:56.790377+00:00",
+  "immutable_source_verified": true,
+  "label": "c-control-build-ready",
+  "raw_bytes": 503,
+  "raw_file": "c-control-build-ready.raw",
+  "raw_sha256": "a7fe8e357921567820f088874daf55a1bb7a5d13b50704437c9dc39a8ae3bd48",
+  "recorder_sha256": "987e0330a3840c4567176668d4d96c805409ac8b21a762669115870429ff80a7",
+  "started_utc": "2026-11-29T13:04:18.807944+00:00",
+  "wrapper_exit": 0
+}

@@ -1,0 +1,77 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.06s
+     Running unittests src/lib.rs (target/debug/deps/quervant_core-4bce05dee4e4fed4)
+
+running 20 tests
+PERF07B P01 primaries=24 recoveries=24 evaluator_calls=48
+test search::execute::c2_physical_tests::perf07b_p01_certified_work_and_ledger_parity ... ok
+PERF07B R03 histories=6
+test segment::reader::perf07b_tests::perf07b_r03_terminal_publication_boundary ... ok
+test segment::reader::perf07b_tests::perf07b_r01_reuse_reads_no_positions ... ok
+PERF07B R05 histories=2
+test segment::reader::perf07b_tests::perf07b_r05_error_resume_never_certifies ... ok
+
+thread 'segment::reader::perf07b_tests::perf07b_r04_cancel_and_unwind_disarm' (2155968) panicked at crates/quervant-core/src/segment/postings.rs:2093:41:
+PERF07B injected panic at ReadBody
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+PERF07B R04 histories=7
+test segment::reader::perf07b_tests::perf07b_r04_cancel_and_unwind_disarm ... ok
+
+thread 'segment::reader::perf07b_tests::perf07b_r08_admission_refusal_and_capacity' (2155972) panicked at crates/quervant-core/src/segment/postings.rs:2093:41:
+PERF07B injected panic at TableAllocate
+PERF07B R08 rows=6 table_bytes=2048 capacity_deviation=false
+test segment::reader::perf07b_tests::perf07b_r08_admission_refusal_and_capacity ... ok
+PERF07B R09 owners=2 table_bytes=2048
+test segment::reader::perf07b_tests::perf07b_r09_real_owner_reservation_lifetime ... ok
+PERF07B F2 Q04 independent_full_probe accepted=29 fault_doc=29 observations=Counts { position_varints: 147, position_bytes: 147, cache_hits: 0, fully_validated_finishes: 0, inserted_keys: 0, cache_admissions: 0, cache_refusals: 0, cache_evictions: 0 }
+PERF07B R10 terms=65 slots=64
+test segment::reader::perf07b_tests::perf07b_r10_fifo_bound_and_captured_proof ... ok
+PERF07B R11 workers=2 admissions=1 inserted=1
+test segment::reader::perf07b_tests::perf07b_r11_concurrent_first_use ... ok
+PERF07B Q02 searches=15 primaries=8 recoveries=6
+test search::unified::c2_tests::perf07b_q02_query_limits_and_same_snapshot_recovery ... ok
+PERF07B F2 Q04 healthy/first strict=1 evaluators=1 callbacks=30 observations=Counts { position_varints: 150, position_bytes: 150, cache_hits: 0, fully_validated_finishes: 1, inserted_keys: 1, cache_admissions: 1, cache_refusals: 0, cache_evictions: 0 }
+
+thread '<unnamed>' (2155982) panicked at crates/quervant-core/src/segment/reader.rs:8918:35:
+PERF07B deliberately poison the optional cache
+
+thread 'segment::reader::perf07b_tests::perf07b_r12_contention_poison_and_unwind_release' (2155978) panicked at crates/quervant-core/src/segment/postings.rs:2093:41:
+PERF07B injected panic at TableFinalize
+PERF07B R12 cases=4
+test segment::reader::perf07b_tests::perf07b_r12_contention_poison_and_unwind_release ... ok
+PERF07B R07 rows=8
+test segment::reader::perf07b_tests::perf07b_r07_owner_extent_feature_and_limit_identity ... ok
+PERF07B F2 Q04 P29/first strict=1 evaluators=1 callbacks=0 observations=Counts { position_varints: 147, position_bytes: 147, cache_hits: 0, fully_validated_finishes: 0, inserted_keys: 0, cache_admissions: 0, cache_refusals: 0, cache_evictions: 0 }
+PERF07B F2 Q04 P29/repeat strict=1 evaluators=1 callbacks=0 observations=Counts { position_varints: 147, position_bytes: 147, cache_hits: 0, fully_validated_finishes: 0, inserted_keys: 0, cache_admissions: 0, cache_refusals: 0, cache_evictions: 0 }
+PERF07B F2 Q04 P29/forced strict=1 evaluators=1 callbacks=0 observations=Counts { position_varints: 147, position_bytes: 147, cache_hits: 0, fully_validated_finishes: 0, inserted_keys: 0, cache_admissions: 0, cache_refusals: 0, cache_evictions: 0 }
+PERF07B R14 rows=8
+PERF07B F2 Q04 P29+D0/first strict=1 evaluators=1 callbacks=0 observations=Counts { position_varints: 147, position_bytes: 147, cache_hits: 0, fully_validated_finishes: 0, inserted_keys: 0, cache_admissions: 0, cache_refusals: 0, cache_evictions: 0 }
+test segment::reader::perf07b_tests::perf07b_r14_terminal_directory_and_competing_faults ... ok
+PERF07B F2 Q04 P29+D0/repeat strict=1 evaluators=1 callbacks=0 observations=Counts { position_varints: 147, position_bytes: 147, cache_hits: 0, fully_validated_finishes: 0, inserted_keys: 0, cache_admissions: 0, cache_refusals: 0, cache_evictions: 0 }
+PERF07B F2 Q04 P29+D0/forced strict=1 evaluators=1 callbacks=0 observations=Counts { position_varints: 147, position_bytes: 147, cache_hits: 0, fully_validated_finishes: 0, inserted_keys: 0, cache_admissions: 0, cache_refusals: 0, cache_evictions: 0 }
+PERF07B F2 Q04 C0+P29+D0/first strict=0 evaluators=0 callbacks=0 observations=Counts { position_varints: 0, position_bytes: 0, cache_hits: 0, fully_validated_finishes: 0, inserted_keys: 0, cache_admissions: 0, cache_refusals: 0, cache_evictions: 0 }
+PERF07B F2 Q04 C0+P29+D0/repeat strict=0 evaluators=0 callbacks=0 observations=Counts { position_varints: 0, position_bytes: 0, cache_hits: 0, fully_validated_finishes: 0, inserted_keys: 0, cache_admissions: 0, cache_refusals: 0, cache_evictions: 0 }
+PERF07B F2 Q04 C0+P29+D0/forced strict=0 evaluators=0 callbacks=0 observations=Counts { position_varints: 0, position_bytes: 0, cache_hits: 0, fully_validated_finishes: 0, inserted_keys: 0, cache_admissions: 0, cache_refusals: 0, cache_evictions: 0 }
+PERF07B R13 rows=24
+test segment::reader::perf07b_tests::perf07b_r13_real_positional_corruption_matrix ... ok
+PERF07B F2 Q04 D0/first strict=1 evaluators=1 callbacks=0 observations=Counts { position_varints: 150, position_bytes: 150, cache_hits: 0, fully_validated_finishes: 1, inserted_keys: 1, cache_admissions: 1, cache_refusals: 0, cache_evictions: 0 }
+PERF07B F2 Q04 D0/repeat strict=1 evaluators=1 callbacks=0 observations=Counts { position_varints: 0, position_bytes: 0, cache_hits: 1, fully_validated_finishes: 0, inserted_keys: 0, cache_admissions: 0, cache_refusals: 0, cache_evictions: 0 }
+PERF07B F2 Q04 D0/forced strict=1 evaluators=1 callbacks=0 observations=Counts { position_varints: 150, position_bytes: 150, cache_hits: 0, fully_validated_finishes: 1, inserted_keys: 0, cache_admissions: 0, cache_refusals: 0, cache_evictions: 0 }
+PERF07B F2 Q04 Early-cap+P29/first strict=1 evaluators=1 callbacks=0 observations=Counts { position_varints: 30, position_bytes: 30, cache_hits: 0, fully_validated_finishes: 0, inserted_keys: 0, cache_admissions: 0, cache_refusals: 0, cache_evictions: 0 }
+PERF07B F2 Q04 Early-cap+P29/repeat strict=1 evaluators=1 callbacks=0 observations=Counts { position_varints: 30, position_bytes: 30, cache_hits: 0, fully_validated_finishes: 0, inserted_keys: 0, cache_admissions: 0, cache_refusals: 0, cache_evictions: 0 }
+PERF07B F2 Q04 Early-cap+P29/forced strict=1 evaluators=1 callbacks=0 observations=Counts { position_varints: 30, position_bytes: 30, cache_hits: 0, fully_validated_finishes: 0, inserted_keys: 0, cache_admissions: 0, cache_refusals: 0, cache_evictions: 0 }
+PERF07B F2 Q04 healthy/repeat strict=1 evaluators=1 callbacks=30 observations=Counts { position_varints: 0, position_bytes: 0, cache_hits: 1, fully_validated_finishes: 0, inserted_keys: 0, cache_admissions: 0, cache_refusals: 0, cache_evictions: 0 }
+PERF07B F2 Q04 primaries=15 controls=7 searches=22 independent_full_probes=1
+test search::unified::c2_tests::perf07b_q04_position_corruption_and_error_precedence ... ok
+PERF07B R06 histories=6
+test segment::reader::perf07b_tests::perf07b_r06_conversion_and_proof_timing ... ok
+PERF07B Q03 P=96 pairs=97 searches=200
+test search::unified::c2_tests::perf07b_q03_cancel_poll_parity ... ok
+PERF07B R02 rows=36 traversals=180
+test segment::reader::perf07b_tests::perf07b_r02_format_boundary_matrix ... ok
+PERF07B Q01 rows=16 searches=48
+test search::unified::c2_tests::perf07b_q01_query_shapes_and_nonpositional_reuse ... ok
+PERF07B R15 rows=192
+test segment::reader::perf07b_tests::perf07b_r15_deterministic_input_differential ... ok
+
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 1248 filtered out; finished in 1.44s
+

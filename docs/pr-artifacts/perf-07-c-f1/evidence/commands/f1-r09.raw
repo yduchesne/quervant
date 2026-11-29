@@ -1,0 +1,17 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.07s
+     Running unittests src/lib.rs (target/debug/deps/quervant_core-4bce05dee4e4fed4)
+
+running 1 test
+test segment::live_docs::tests::perf07c_r09_refusal_capacity_topup_and_unwind ... 
+thread 'segment::live_docs::tests::perf07c_r09_refusal_capacity_topup_and_unwind' (2159108) panicked at crates/quervant-core/src/segment/live_docs.rs:314:9:
+PERF-07-C injected panic after live-doc reservation
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'segment::live_docs::tests::perf07c_r09_refusal_capacity_topup_and_unwind' (2159108) panicked at crates/quervant-core/src/segment/live_docs.rs:314:9:
+PERF-07-C injected panic after live-doc reservation
+PERF07C_F1_R09_CAPACITY row=topup requested_capacity_slots=16 flag_count=9 actual_capacity_slots=16 actual_capacity_bytes=16 allowance_bytes=9 budget_limit_bytes=16 used_before_finalize_bytes=9 used_after_finalize_bytes=16 used_after_release_bytes=0
+PERF07C_F1_R09_CAPACITY row=refuse requested_capacity_slots=16 flag_count=9 actual_capacity_slots=16 actual_capacity_bytes=16 allowance_bytes=9 budget_limit_bytes=15 used_before_finalize_bytes=9 used_after_finalize_bytes=0 used_after_release_bytes=0
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1267 filtered out; finished in 0.00s
+

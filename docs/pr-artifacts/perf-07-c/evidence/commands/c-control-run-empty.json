@@ -1,0 +1,39 @@
+{
+  "after": {
+    "head": "c1e43dadca0ce2b5ecdca3954d0fca61daf4c5bb",
+    "tracked_status": "",
+    "tree": "2f52ea298890d04b527d433b0a3521b11e42026d",
+    "unexpected_untracked": [],
+    "untracked_paths": []
+  },
+  "argv": [
+    "python3",
+    "/home/yduchesne/Dev/Github/yduchesne/quervant/target/perf07c-evidence-wqmYhv1Z/run_c_control.py",
+    "--build-json",
+    "/home/yduchesne/Dev/Github/yduchesne/quervant/target/perf07c-evidence-wqmYhv1Z/control-empty/build2.json",
+    "--log",
+    "/home/yduchesne/Dev/Github/yduchesne/quervant/target/perf07c-evidence-wqmYhv1Z/control-empty/run2.log",
+    "--marker",
+    "PERF07C R08 physical-empty-held: worker did not finish while the cache lock was held: Timeout"
+  ],
+  "before": {
+    "head": "c1e43dadca0ce2b5ecdca3954d0fca61daf4c5bb",
+    "tracked_status": "",
+    "tree": "2f52ea298890d04b527d433b0a3521b11e42026d",
+    "unexpected_untracked": [],
+    "untracked_paths": []
+  },
+  "command_executed": true,
+  "command_returncode": 0,
+  "cwd": "/home/yduchesne/Dev/Github/yduchesne/quervant-ctrl-empty",
+  "error": null,
+  "finished_utc": "2026-11-29T13:04:18.762131+00:00",
+  "immutable_source_verified": true,
+  "label": "c-control-run-empty",
+  "raw_bytes": 519,
+  "raw_file": "c-control-run-empty.raw",
+  "raw_sha256": "26c44a2f7371b17bdcf859d2654c4e5158d70be4e092df5c4da74c2ddb6b030f",
+  "recorder_sha256": "987e0330a3840c4567176668d4d96c805409ac8b21a762669115870429ff80a7",
+  "started_utc": "2026-11-29T13:04:13.714186+00:00",
+  "wrapper_exit": 0
+}

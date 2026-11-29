@@ -1,0 +1,33 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.06s
+     Running unittests src/lib.rs (target/debug/deps/quervant_core-4bce05dee4e4fed4)
+
+running 26 tests
+test search::score::tests::c3_s01_certificate_matrix ... ok
+test search::score::tests::c3_s02_uniform_bound_and_bits ... ok
+test search::unified::b3_tests::c3_u13_collision_with_deferred_frequency ... ok
+test search::execute::c2_physical_tests::c3_p01_deferred_decode_and_ledger ... ok
+test search::unified::b3_tests::c3_u14_multione_deferred_scores ... ok
+test search::unified::c2_tests::c3_u01_winner_score_count ... ok
+test search::unified::c2_tests::c3_u05_native_later_segment_boundary ... ok
+test search::unified::c2_tests::c3_u08_rank_ties_and_null_order ... ok
+test search::unified::c2_tests::c3_u07_replacement_and_final_identity ... ok
+test search::unified::c2_tests::c3_u12_private_representation ... ok
+test search::unified::tests::c3_insert_exact_one_over_atomic ... ok
+test search::unified::tests::c3_path_batch_parity_and_memory_reject ... ok
+test search::unified::tests::c3_path_failed_then_success ... ok
+test search::unified::tests::c3_path_heap_exact_one_over ... ok
+test search::unified::tests::c3_path_larger_replacement ... ok
+test search::unified::tests::c3_path_noncompetitive_zero_charge ... ok
+test search::unified::tests::c3_path_smaller_replacement ... ok
+test search::unified::tests::c3_replacement_overlap_peak ... ok
+test search::unified::tests::c3_replacement_reject_atomic ... ok
+test search::unified::c2_tests::c3_u03_uncertified_stats_eager_precedence ... ok
+test search::unified::c2_tests::c3_u04_corruption_precedence ... ok
+test search::unified::c2_tests::c3_u09_logical_budget_edges ... ok
+test search::unified::c2_tests::c3_u06_b3_refusal_matrix ... ok
+test search::unified::c2_tests::c3_u10_cancel_poll_parity ... ok
+test search::unified::c2_tests::c3_u02_dispatch_and_count_matrix ... ok
+test search::unified::c2_tests::c3_u11_seeded_final_scores ... ok
+
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 1242 filtered out; finished in 1.25s
+

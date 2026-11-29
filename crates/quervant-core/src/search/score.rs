@@ -7,9 +7,11 @@
 //! postings.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+#[cfg(test)]
 use std::rc::Rc;
 
 use crate::analysis::Cancellation;
+use crate::segment::live_docs::LiveDocsView;
 use crate::segment::{DictionaryEntry, FieldNorms, SegmentReader};
 
 use super::error::{SearchError, SearchResult};
@@ -546,15 +548,16 @@ fn lookup_term<'d>(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_stats<'a>(
     readers: &'a [&'a SegmentReader],
-    live: &[Rc<Vec<bool>>],
+    live: &[LiveDocsView<'_>],
     scoring_field_ids: &[u32],
     query_terms: &QueryTerms,
     limits: &SearchLimits,
     work: &mut SearchWork<'_>,
     cancel: &dyn Cancellation,
 ) -> SearchResult<SnapshotStats<'a>> {
-    // B2: this remains the single initial per-bitmap pass; it now also retains the
-    // exact per-segment counts for the query-local summary.
+    // PERF-07-C: this remains the single initial per-bitmap pass, but now copies
+    // the exact count prepared alongside complete live data instead of recounting
+    // every flag. The query-local numeric summary and checked global sum remain.
     let mut live_summaries: Vec<SegmentLiveSummary> = Vec::new();
     live_summaries
         .try_reserve_exact(live.len())
@@ -564,13 +567,13 @@ pub(crate) fn compute_stats<'a>(
         })?;
     let mut n = 0u64;
     for bitmap in live {
-        let count = bitmap.iter().filter(|flag| **flag).count() as u64;
+        let count = bitmap.live_count();
         n = n.checked_add(count).ok_or(SearchError::ResourceLimit {
             limit: u64::MAX,
             requested: u64::MAX,
         })?;
         live_summaries.push(SegmentLiveSummary {
-            slot_count: bitmap.len(),
+            slot_count: bitmap.slot_count(),
             live_count: count,
         });
     }
@@ -613,8 +616,7 @@ pub(crate) fn compute_stats<'a>(
             match persisted {
                 Some(norms) => {
                     let segment_live = &live[segment_index];
-                    let all_live = live_summaries[segment_index].live_count
-                        == live_summaries[segment_index].slot_count as u64;
+                    let all_live = segment_live.all_live();
                     if all_live {
                         total_length = total_length.checked_add(norms.total_token_count()).ok_or(
                             SearchError::ResourceLimit {
@@ -789,6 +791,43 @@ pub(crate) fn compute_stats<'a>(
     })
 }
 
+/// Test-only compatibility wrapper: old `Rc<Vec<bool>>` inputs to the real
+/// [`compute_stats`].
+///
+/// Existing pre-PERF-07-C tests keep their exact Rc-based fixtures; this
+/// allocates `Local` views (counting each input's true length once) and then
+/// calls the **production** statistics function unchanged.
+#[cfg(test)]
+pub(crate) fn compute_stats_from_flags<'a>(
+    readers: &'a [&'a SegmentReader],
+    live: &[Rc<Vec<bool>>],
+    scoring_field_ids: &[u32],
+    query_terms: &QueryTerms,
+    limits: &SearchLimits,
+    work: &mut SearchWork<'_>,
+    cancel: &dyn Cancellation,
+) -> SearchResult<SnapshotStats<'a>> {
+    let mut views: Vec<LiveDocsView<'static>> = Vec::new();
+    views
+        .try_reserve_exact(live.len())
+        .map_err(|_| SearchError::ResourceLimit {
+            limit: u64::MAX,
+            requested: live.len() as u64,
+        })?;
+    for flags in live {
+        views.push(LiveDocsView::from_test_flags(Rc::clone(flags)));
+    }
+    compute_stats(
+        readers,
+        &views,
+        scoring_field_ids,
+        query_terms,
+        limits,
+        work,
+        cancel,
+    )
+}
+
 // Keep `FieldNorms` in scope for the type-level docs and future direct use.
 #[allow(dead_code)]
 type _FieldNormsRef<'a> = &'a FieldNorms;
@@ -796,6 +835,9 @@ type _FieldNormsRef<'a> = &'a FieldNorms;
 #[cfg(test)]
 mod tests {
     use super::*;
+    // PERF-07-C: keep the historical Rc-based statistics fixtures verbatim by
+    // routing them through the test-only compatibility adapter.
+    use crate::search::score::compute_stats_from_flags as compute_stats;
 
     #[test]
     fn bm25_golden_values() {
@@ -1809,5 +1851,339 @@ mod tests {
         );
 
         eprintln!("C3 S02 checked={checked} uniform-bound cases plus degenerate rows");
+    }
+
+    // -----------------------------------------------------------------------
+    // PERF-07-C — snapshot-prepared effective-live statistics
+    // -----------------------------------------------------------------------
+
+    use crate::analysis::CancellationFlag;
+    use crate::index::{ReaderSnapshot, SegmentMeta, SegmentSnapshot};
+    use crate::segment::live_docs::{capture_work_counts, reset_work_counts};
+    use std::sync::Arc;
+
+    const LEGACY_GOLDEN: &[u8] = include_bytes!("../../tests/fixtures/segment/golden.seg");
+    const NORMS_GOLDEN: &[u8] = include_bytes!("../../tests/fixtures/segment/golden_norms.seg");
+    const TT: [bool; 2] = [true, true];
+    const FT: [bool; 2] = [false, true];
+    const FF: [bool; 2] = [false, false];
+
+    fn r10_segment(bytes: &[u8], id: &str) -> SegmentSnapshot {
+        let bytes = Arc::new(bytes.to_vec());
+        SegmentSnapshot::new(
+            SegmentMeta::new(
+                id,
+                format!("test/{id}"),
+                quervant_objectstore::ContentDescriptor::of(&bytes),
+                Vec::new(),
+                Vec::new(),
+                None,
+            ),
+            bytes,
+            2,
+        )
+    }
+
+    fn r10_snapshot(segments: Vec<SegmentSnapshot>, masks: Vec<Option<&[bool]>>) -> ReaderSnapshot {
+        ReaderSnapshot::for_test_with_masks(
+            segments,
+            masks
+                .into_iter()
+                .map(|mask| mask.map(|flags| Arc::new(flags.to_vec())))
+                .collect(),
+            crate::segment::SegmentLimits::default(),
+            1 << 22,
+            1 << 22,
+        )
+        .expect("r10 snapshot")
+    }
+
+    // R10 — prepared statistics, legacy data and exact lookup errors.
+    #[test]
+    fn perf07c_r10_summary_norms_and_legacy_contract() {
+        use crate::analysis::NeverCancel;
+        use crate::segment::SegmentLimits;
+
+        // Physical fixture identity and the shared title field id.
+        let legacy_reader = SegmentReader::open(LEGACY_GOLDEN.to_vec(), SegmentLimits::default())
+            .expect("legacy golden");
+        let norms_reader = SegmentReader::open(NORMS_GOLDEN.to_vec(), SegmentLimits::default())
+            .expect("norms golden");
+        assert_eq!(
+            *legacy_reader.live_docs().expect("legacy live"),
+            vec![true, true]
+        );
+        assert_eq!(
+            *norms_reader.live_docs().expect("norms live"),
+            vec![true, true]
+        );
+        assert!(legacy_reader.field_norms().is_none(), "legacy has no norms");
+        assert!(
+            norms_reader.field_norms().is_some(),
+            "norms fixture has norms"
+        );
+        let field_id = legacy_reader.schema().field_id("title").expect("title");
+        assert_eq!(
+            field_id,
+            norms_reader.schema().field_id("title").expect("title")
+        );
+        drop(legacy_reader);
+        drop(norms_reader);
+
+        struct Row {
+            label: &'static str,
+            segments: &'static [&'static [u8]],
+            masks: &'static [&'static [bool]],
+            expected_n: u64,
+            expected_df: u64,
+            expected_avgdl: f64,
+            summary: &'static [u64],
+        }
+        let rows = [
+            Row {
+                label: "S1",
+                segments: &[NORMS_GOLDEN],
+                masks: &[&TT],
+                expected_n: 2,
+                expected_df: 2,
+                expected_avgdl: 2.0,
+                summary: &[2],
+            },
+            Row {
+                label: "S2",
+                segments: &[NORMS_GOLDEN],
+                masks: &[&FT],
+                expected_n: 1,
+                expected_df: 1,
+                expected_avgdl: 2.0,
+                summary: &[1],
+            },
+            Row {
+                label: "S3",
+                segments: &[NORMS_GOLDEN],
+                masks: &[&FF],
+                expected_n: 0,
+                expected_df: 0,
+                expected_avgdl: 0.0,
+                summary: &[0],
+            },
+            Row {
+                label: "S4",
+                segments: &[LEGACY_GOLDEN, NORMS_GOLDEN],
+                masks: &[&TT, &TT],
+                expected_n: 4,
+                expected_df: 4,
+                expected_avgdl: 2.0,
+                summary: &[2, 2],
+            },
+            Row {
+                label: "S5",
+                segments: &[LEGACY_GOLDEN, NORMS_GOLDEN],
+                masks: &[&TT, &FT],
+                expected_n: 3,
+                expected_df: 3,
+                expected_avgdl: 2.0,
+                summary: &[2, 1],
+            },
+            Row {
+                label: "S6",
+                segments: &[LEGACY_GOLDEN, NORMS_GOLDEN],
+                masks: &[&TT, &FF],
+                expected_n: 2,
+                expected_df: 2,
+                expected_avgdl: 2.0,
+                summary: &[2, 0],
+            },
+        ];
+        let limits = SearchLimits::default();
+        for row in rows {
+            let segments = row
+                .segments
+                .iter()
+                .enumerate()
+                .map(|(index, bytes)| r10_segment(bytes, &format!("c-r10-{}-{index}", row.label)))
+                .collect::<Vec<_>>();
+            let snapshot = r10_snapshot(segments, row.masks.iter().copied().map(Some).collect());
+            // Prime both C cells with real guarded prepared views.
+            for index in 0..snapshot.segment_count() {
+                let guard = snapshot.open_segment_reader(index).expect("warm guard");
+                let view = snapshot
+                    .prepared_effective_live_docs(index, &guard)
+                    .expect("warm view");
+                drop(view);
+                drop(guard);
+            }
+
+            let guards = (0..snapshot.segment_count())
+                .map(|index| snapshot.open_segment_reader(index).expect("stats guard"))
+                .collect::<Vec<_>>();
+            let readers = guards
+                .iter()
+                .map(|guard| guard.reader())
+                .collect::<Vec<_>>();
+            reset_work_counts();
+            let views = guards
+                .iter()
+                .enumerate()
+                .map(|(index, guard)| {
+                    snapshot
+                        .prepared_effective_live_docs(index, guard)
+                        .expect("prepared stats view")
+                })
+                .collect::<Vec<_>>();
+            let terms = query_for(field_id, "hello");
+            let mut work = SearchWork::new(limits.max_total_work_units(), &NeverCancel);
+            let stats = super::compute_stats(
+                &readers,
+                &views,
+                &[field_id],
+                &terms,
+                &limits,
+                &mut work,
+                &NeverCancel,
+            )
+            .expect("prepared stats");
+            let work_counts = capture_work_counts();
+            assert_eq!(
+                (
+                    work_counts.decode_flags,
+                    work_counts.intersection_flags,
+                    work_counts.summary_scan_flags
+                ),
+                (0, 0, 0),
+                "{}: warm preparation and stats are zero work",
+                row.label
+            );
+            let field = stats.field(field_id).expect("field stats");
+            assert_eq!(field.n, row.expected_n, "{}: n", row.label);
+            assert_eq!(
+                field.doc_freq("hello"),
+                row.expected_df,
+                "{}: df",
+                row.label
+            );
+            assert_eq!(
+                field.avgdl.to_bits(),
+                row.expected_avgdl.to_bits(),
+                "{}: avgdl bits",
+                row.label
+            );
+            for (index, expected) in row.summary.iter().enumerate() {
+                let count = stats
+                    .verified_segment_live_count(index, 2)
+                    .expect("summary count");
+                assert_eq!(count, *expected, "{}: segment {index} summary", row.label);
+            }
+            for (tf, dl) in [(1u64, 2u64), (3u64, 2u64)] {
+                let expected =
+                    frozen_scalar_bm25(tf, row.expected_df, row.expected_n, dl, row.expected_avgdl)
+                        .expect("oracle");
+                let actual = field.bm25_score("hello", tf, dl).expect("score");
+                assert_eq!(
+                    actual.to_bits(),
+                    expected.to_bits(),
+                    "{}: tf={tf} dl={dl} score bits",
+                    row.label
+                );
+            }
+            if row.expected_n == 0 {
+                assert_eq!(
+                    field
+                        .bm25_score("hello", 1, 2)
+                        .expect("zero score")
+                        .to_bits(),
+                    0.0f64.to_bits(),
+                    "{}: empty collection is +0.0",
+                    row.label
+                );
+            }
+            if row.label == "S1" {
+                match stats.verified_segment_live_count(1, 2) {
+                    Err(SearchError::CorruptIndex { detail }) => {
+                        assert_eq!(detail, "snapshot live summary segment index is missing")
+                    }
+                    other => panic!("unexpected missing-index result: {other:?}"),
+                }
+                match stats.verified_segment_live_count(0, 3) {
+                    Err(SearchError::CorruptIndex { detail }) => {
+                        assert_eq!(detail, "snapshot live summary slot count mismatch")
+                    }
+                    other => panic!("unexpected slot-mismatch result: {other:?}"),
+                }
+            }
+            drop(views);
+            drop(guards);
+        }
+
+        // Stats-error rows with explicit local views.
+        {
+            let reader = SegmentReader::open(NORMS_GOLDEN.to_vec(), SegmentLimits::default())
+                .expect("norms golden");
+            let field_id = reader.schema().field_id("title").expect("title");
+            let terms = query_for(field_id, "hello");
+            let readers = [&reader];
+            let live = vec![Rc::new(vec![true])];
+            reset_work_counts();
+            let mut work = SearchWork::new(limits.max_total_work_units(), &NeverCancel);
+            match compute_stats(
+                &readers,
+                &live,
+                &[field_id],
+                &terms,
+                &limits,
+                &mut work,
+                &NeverCancel,
+            ) {
+                Err(SearchError::CorruptIndex { detail }) => assert_eq!(
+                    detail,
+                    "segment live bitmap length does not match doc count"
+                ),
+                other => panic!("unexpected malformed-length result: {other:?}"),
+            }
+
+            let cancelled = CancellationFlag::new();
+            cancelled.cancel();
+            reset_work_counts();
+            let mut work = SearchWork::new(limits.max_total_work_units(), &cancelled);
+            match compute_stats(
+                &readers,
+                &live,
+                &[field_id],
+                &terms,
+                &limits,
+                &mut work,
+                &cancelled,
+            ) {
+                Err(SearchError::Cancelled) => {}
+                other => panic!("unexpected cancellation result: {other:?}"),
+            }
+
+            let legacy = SegmentReader::open(LEGACY_GOLDEN.to_vec(), SegmentLimits::default())
+                .expect("legacy golden");
+            let field_id = legacy.schema().field_id("title").expect("title");
+            let terms = query_for(field_id, "hello");
+            let readers = [&legacy];
+            let live = vec![Rc::new(vec![true, true])];
+            let tight = limits
+                .with_max_field_length_entries(1)
+                .expect("tight field length bound");
+            reset_work_counts();
+            let mut work = SearchWork::new(tight.max_total_work_units(), &NeverCancel);
+            match compute_stats(
+                &readers,
+                &live,
+                &[field_id],
+                &terms,
+                &tight,
+                &mut work,
+                &NeverCancel,
+            ) {
+                Err(SearchError::ResourceLimit {
+                    limit: 1,
+                    requested: 2,
+                }) => {}
+                other => panic!("unexpected legacy budget result: {other:?}"),
+            }
+        }
     }
 }

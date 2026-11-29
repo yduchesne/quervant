@@ -1,0 +1,24 @@
+{
+  "case": "empty",
+  "original_path": "/home/yduchesne/Dev/Github/yduchesne/quervant/target/perf07c-evidence-wqmYhv1Z/control-empty/build2.json",
+  "bytes": 114863,
+  "sha256": "3cc1cfd936b517a8c19f8df34391ad0604aef7969461a501de2cba053f4b1ecc",
+  "matched_build_receipt": "docs/pr-artifacts/perf-07-c/evidence/commands/c-control-build-empty.json",
+  "matched_run_receipt": "docs/pr-artifacts/perf-07-c/evidence/commands/c-control-run-empty.json",
+  "executable": "/home/yduchesne/Dev/Github/yduchesne/quervant/target/perf07c-evidence-wqmYhv1Z/control-empty/target2/debug/deps/quervant_core-4bce05dee4e4fed4",
+  "run_argv": [
+    "/usr/bin/timeout",
+    "--signal=TERM",
+    "--kill-after=5s",
+    "30s",
+    "/home/yduchesne/Dev/Github/yduchesne/quervant/target/perf07c-evidence-wqmYhv1Z/control-empty/target2/debug/deps/quervant_core-4bce05dee4e4fed4",
+    "index::snapshot::verified_state_cache::perf07c_r08_contention_and_poison_fallbacks",
+    "--exact",
+    "--nocapture",
+    "--test-threads=1"
+  ],
+  "control_commit": "c1e43dadca0ce2b5ecdca3954d0fca61daf4c5bb",
+  "control_parent": "5cdba7cf2f30079c972d61e316f0199584ce8c3c",
+  "control_tree": "2f52ea298890d04b527d433b0a3521b11e42026d",
+  "build_finished_success": true
+}

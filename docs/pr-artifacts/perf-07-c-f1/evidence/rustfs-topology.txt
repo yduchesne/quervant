@@ -1,0 +1,7 @@
+runtime=podman
+runtime_version=podman version 4.9.3
+container=quervant-perf07c-f1-1795982749-2156243
+bucket=quervant-perf07c-f1-1795982749-2156243
+image_digest=sha256:1803faef57627e2d9c2e7d89d655d712ddded5389040054987163043fecb6a3c
+health=ok
+endpoint=http://127.0.0.1:19007

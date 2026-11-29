@@ -875,3 +875,46 @@ contract: [architecture/PERF07B_POSTINGS_VALIDATION_CONTRACT.md](architecture/PE
 ## PERF-07-A-F1 acceptance continuation status (2026-11-28)
 
 F1 closes the reviewed acceptance/evidence gaps on the existing branch. Tested revision `1f9940844f6219cf31586ebfd6e470abcca74599`; only five existing test-function bodies changed (R05, R07, U02, U03, RF01), with production code byte-frozen and source-freeze verified. Local acceptance PASS on that revision (stable/MSRV, both feature regimes, real filesystem, real pinned RustFS; coverage 93.66% / 93.27% lines); hosted CI and independent review pending at documentation closeout. Report: [PERF07A_F1_EXECUTION_REPORT.md](pr-artifacts/perf-07-a/PERF07A_F1_EXECUTION_REPORT.md). No performance acquisition, measured speedup claim, baseline promotion or stage advance; PERF-07-I remains the qualification owner.
+
+### PERF-07-C status — snapshot-prepared effective-live membership (2026-11-29)
+
+**Implemented on `dev/perf-07-c`.** A and B (including B-F1) are merged through
+PR #136. C retains validated physical live flags at the existing verified
+segment owner and the effective membership, exact count and constant-time
+all-live predicate at the requesting immutable snapshot. An admitted repeated
+same-snapshot request, including one that opens fresh query-local guards,
+performs zero live-bit decoding, zero mask-intersection and zero initial
+summary recount; the four query producers (lexical execute, unified
+`select_keys`, unified `collect_mixed`, typed scan) all use the prepared path.
+Public reader/search APIs, score bits, error timing, cancellation, logical work
+and resource payloads are unchanged. Optional refusal/contention/poison use
+complete local preparation with sticky decline and no waiting.
+
+Acceptance included the fourteen prescribed R/Q library bodies, real
+`FsDirectory` mutation/PIT/compaction I01 and real pinned RustFS mutation/PIT
+RF01 (compacted-segment coverage was added later by C-F1), the full local QA
+matrix on both Rust 1.98.1 and MSRV 1.85.0, and historical **line** coverage of
+94.01% without features and 93.64% with all features. The original report's
+"94.32%/88.84% lines/branches" wording was a column mislabel: 94.32% and 88.84%
+were regions and functions; branch coverage was not measured (`0/0`, displayed
+`-`). C adds **no** speedup claim; PERF-07-I owns timing. D (score-demand
+planning) may reuse C's owner/summary mechanism only after C is merged and
+accepted; C does not preauthorize D's API or scoring-omission changes. Evidence:
+[PERF07C_EXECUTION_REPORT.md](pr-artifacts/perf-07-c/PERF07C_EXECUTION_REPORT.md).
+
+
+### PERF-07-C-F1 acceptance repair status (2026-11-29)
+
+F1 closes the review's acceptance/evidence gaps without changing executable
+production behavior: R03 now captures metadata usage before each rejected
+binding/index call; R04/R05/R09 emit the measured owner/payload/capacity/admission
+records and assert per-owner release; Q01 validates warm/forced key selection,
+literal batch scores/projection/identity and per-attempt routes, and literal PIT
+old-first keys; Q04 validates pruned-success hits/generation/view; I01 and RF01
+walks enforce literal page schedules and 12/4 cursor-field checks. RF01 now
+performs real local compaction (g3), one absent-key tombstone publication (g4),
+and a genuinely cold one-segment/three-document remote reopen. Measured final
+line coverage is 94.01% default / 93.64% all features; branch coverage remains
+unmeasured. Standalone remote `compact()` followed by a mutation-free
+`commit()` is still a separately deferred lifecycle issue. See
+[PERF07C_F1_EXECUTION_REPORT.md](pr-artifacts/perf-07-c-f1/PERF07C_F1_EXECUTION_REPORT.md).

@@ -1,0 +1,21 @@
+
+running 1 test
+test index::snapshot::verified_state_cache::perf07c_r08_contention_and_poison_fallbacks ... 
+thread 'index::snapshot::verified_state_cache::perf07c_r08_contention_and_poison_fallbacks' (2142603) panicked at crates/quervant-core/src/index/snapshot.rs:4175:46:
+PERF-07-C poison initializer
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'index::snapshot::verified_state_cache::perf07c_r08_contention_and_poison_fallbacks' (2142603) panicked at crates/quervant-core/src/index/snapshot.rs:4175:46:
+PERF-07-C poison initializer
+
+thread 'index::snapshot::verified_state_cache::perf07c_r08_contention_and_poison_fallbacks' (2142603) panicked at crates/quervant-core/src/index/snapshot.rs:4166:17:
+PERF07C R08 physical-ready-held: worker did not finish while the cache lock was held: Timeout
+FAILED
+
+failures:
+
+failures:
+    index::snapshot::verified_state_cache::perf07c_r08_contention_and_poison_fallbacks
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1267 filtered out; finished in 5.01s
+

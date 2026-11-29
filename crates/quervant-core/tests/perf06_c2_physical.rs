@@ -2852,3 +2852,507 @@ fn perf07b_i02_real_fs_pit_mutation_compaction_reuse() {
     );
 }
 // PERF07B_TESTS_END
+
+// PERF-07-C I01 — real FsDirectory effective-live masks and held PIT.
+
+fn i01_index_of(key: &str) -> usize {
+    key[1..].parse::<usize>().expect("scoring key index")
+}
+
+fn i01_body(key: &str, mutated: bool) -> String {
+    if mutated && key == "s0003" {
+        "beta beta".to_owned()
+    } else {
+        scoring_body(i01_index_of(key))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn i01_walk(
+    snapshot: &ReaderSnapshot,
+    schema: &Schema,
+    registry: &AnalyzerRegistry,
+    query: Query,
+    mutated: bool,
+    expected_keys: &[&str],
+    expected_total: u64,
+    oracle: impl Fn(usize) -> f64,
+    checked_cursors: &mut usize,
+) -> Vec<UnifiedResponse> {
+    use quervant_core::search::SortValue;
+
+    const TOP_K: usize = 3;
+    assert_eq!(
+        expected_total,
+        expected_keys.len() as u64,
+        "C I01 literal total/keys"
+    );
+    let expected_pages = expected_keys.len().div_ceil(TOP_K).max(1);
+    let searcher = UnifiedSearcher::new(snapshot, schema, registry, SearchLimits::default());
+    let mut pages = Vec::new();
+    let mut after = None;
+    for page_index in 0..expected_pages {
+        let start = page_index * TOP_K;
+        let end = (start + TOP_K).min(expected_keys.len());
+        let mut page = request(
+            query.clone(),
+            TOP_K,
+            doc_id_sort(SortDirection::Asc),
+            scoring_projection(),
+        );
+        page.after = after;
+        let response = searcher
+            .search(&page, &Budgets::new(), &NeverCancel)
+            .expect("C I01 walk");
+        assert_eq!(response.total_hits, expected_total, "C I01 total");
+        assert_eq!(response.generation, snapshot.generation());
+        assert_eq!(response.view_ordinal, snapshot.view_ordinal());
+        assert!(response.aggregation.is_none(), "C I01 aggregation");
+        assert_eq!(
+            response.hits.len(),
+            end - start,
+            "C I01 page {page_index} size"
+        );
+        assert_eq!(
+            response
+                .hits
+                .iter()
+                .map(|hit| hit.key.as_str().to_owned())
+                .collect::<Vec<_>>(),
+            expected_keys[start..end]
+                .iter()
+                .map(|key| (*key).to_owned())
+                .collect::<Vec<_>>(),
+            "C I01 page {page_index} keys"
+        );
+        for hit in &response.hits {
+            let key = hit.key.as_str();
+            assert_eq!(hit.fields.len(), 2, "C I01 projection fields");
+            assert_eq!(hit.fields[0].0, "doc_id");
+            match &hit.fields[0].1 {
+                FieldValues::Single(FieldValue::Keyword(value)) => assert_eq!(value, key),
+                other => panic!("C I01 doc_id projection: {other:?}"),
+            }
+            assert_eq!(hit.fields[1].0, "body");
+            match &hit.fields[1].1 {
+                FieldValues::Single(FieldValue::Text(value)) => {
+                    assert_eq!(value, &i01_body(key, mutated), "C I01 body for {key}");
+                }
+                other => panic!("C I01 body projection: {other:?}"),
+            }
+            let expected = oracle(i01_index_of(key));
+            assert_eq!(
+                hit.score.expect("C I01 scored").to_bits(),
+                expected.to_bits(),
+                "C I01 score bits for {key}"
+            );
+        }
+        let has_more = page_index + 1 < expected_pages;
+        assert_eq!(
+            response.next_cursor.is_some(),
+            has_more,
+            "C I01 page {page_index} cursor presence"
+        );
+        if let Some(cursor) = &response.next_cursor {
+            let last_key = expected_keys[end - 1];
+            assert_eq!(
+                cursor.snapshot_binding(),
+                snapshot.binding_id(),
+                "C I01 cursor binding"
+            );
+            assert_eq!(
+                cursor.last_key().as_str(),
+                last_key,
+                "C I01 cursor last key"
+            );
+            assert_eq!(
+                cursor.last_sort_values(),
+                &[SortValue::Value(FieldValue::Keyword(last_key.to_owned()))],
+                "C I01 cursor last sort value"
+            );
+            assert_eq!(cursor.last_score(), None, "C I01 cursor last score");
+            *checked_cursors += 1;
+        }
+        after = response.next_cursor.clone();
+        pages.push(response);
+    }
+    assert!(after.is_none(), "C I01 final cursor");
+    assert_eq!(pages.len(), expected_pages, "C I01 fixed page schedule");
+    let walked: Vec<&str> = pages
+        .iter()
+        .flat_map(|page| page.hits.iter().map(|hit| hit.key.as_str()))
+        .collect();
+    assert_eq!(walked, expected_keys, "C I01 walked keys");
+    pages
+}
+
+#[test]
+fn perf07c_i01_real_fs_effective_live_masks_and_pit() {
+    use quervant_core::contract::error::{InvalidQueryReason, QueryError};
+
+    let (temp, schema, index) = reopen_scoring_corpus("perf07c-i01", 9, 4);
+    let registry = AnalyzerRegistry::builtin();
+    let old_pit = index.pin().expect("old PIT");
+    let old = Arc::clone(old_pit.snapshot());
+    assert_eq!(
+        old.segments()
+            .iter()
+            .map(|segment| segment.doc_count())
+            .sum::<u64>(),
+        9
+    );
+
+    let tf = [1u64, 2, 3, 4, 1, 2, 3, 4, 1];
+    let dl = [1u64, 3, 5, 7, 5, 2, 4, 6, 4];
+    assert_eq!(tf.iter().sum::<u64>(), 21);
+    assert_eq!(dl.iter().sum::<u64>(), 37);
+    let old_alpha_strings: Vec<String> = (0..9).map(scoring_doc_key).collect();
+    let old_alpha_keys: Vec<&str> = old_alpha_strings.iter().map(String::as_str).collect();
+    let old_alpha = |i: usize| scoring_oracle(scoring_tf(i), scoring_dl(i), 9, 9, 37);
+
+    let mut requests = 0usize;
+    let mut per_hit = 0usize;
+    let mut checked_cursors = 0usize;
+
+    // Phase 1: old first.
+    let old_alpha_pages = i01_walk(
+        &old,
+        &schema,
+        &registry,
+        text_term("body", "alpha"),
+        false,
+        &old_alpha_keys,
+        9,
+        old_alpha,
+        &mut checked_cursors,
+    );
+    requests += old_alpha_pages.len();
+    per_hit += old_alpha_pages.iter().map(|p| p.hits.len()).sum::<usize>();
+    assert_eq!(old_alpha_pages.len(), 3, "old alpha pages");
+    let old_beta = i01_walk(
+        &old,
+        &schema,
+        &registry,
+        text_term("body", "beta"),
+        false,
+        &[],
+        0,
+        |_| 0.0,
+        &mut checked_cursors,
+    );
+    requests += old_beta.len();
+    assert_eq!(old_beta.len(), 1, "old beta single empty page");
+    assert!(old_beta[0].next_cursor.is_none());
+
+    // Phase 2: old repeat.
+    let old_alpha_repeat = i01_walk(
+        &old,
+        &schema,
+        &registry,
+        text_term("body", "alpha"),
+        false,
+        &old_alpha_keys,
+        9,
+        old_alpha,
+        &mut checked_cursors,
+    );
+    requests += old_alpha_repeat.len();
+    per_hit += old_alpha_repeat.iter().map(|p| p.hits.len()).sum::<usize>();
+    assert_eq!(old_alpha_repeat, old_alpha_pages, "old repeat equality");
+    let old_beta_repeat = i01_walk(
+        &old,
+        &schema,
+        &registry,
+        text_term("body", "beta"),
+        false,
+        &[],
+        0,
+        |_| 0.0,
+        &mut checked_cursors,
+    );
+    requests += old_beta_repeat.len();
+    assert_eq!(old_beta_repeat, old_beta, "old beta repeat equality");
+
+    // Real writer mutations.
+    let new_snapshot = {
+        let mut writer = index.writer().expect("writer");
+        for key in ["s0001", "s0004", "s0007"] {
+            writer
+                .apply(quervant_core::contract::document::MutationRequest::delete(
+                    DocumentKey::new(key).expect("key"),
+                ))
+                .expect("delete");
+        }
+        let mut updated = scoring_document(3);
+        updated
+            .insert(
+                "body",
+                FieldValues::Single(FieldValue::Text("beta beta".to_owned())),
+            )
+            .expect("body");
+        writer
+            .apply(quervant_core::contract::document::MutationRequest::upsert(
+                updated,
+            ))
+            .expect("upsert");
+        writer.insert(scoring_document(9)).expect("insert");
+        writer.commit().expect("commit");
+        writer.refresh().expect("refresh")
+    };
+    assert_eq!(new_snapshot.document_count(), 7, "new logical count");
+    let new_alpha_keys = ["s0000", "s0002", "s0005", "s0006", "s0008", "s0009"];
+    let new_alpha = |i: usize| scoring_oracle(scoring_tf(i), scoring_dl(i), 6, 7, 24);
+    let new_beta = |i: usize| {
+        assert_eq!(i, 3, "beta only matches s0003");
+        scoring_oracle(2, 2, 1, 7, 24)
+    };
+
+    // Phase 3: new first.
+    let new_alpha_pages = i01_walk(
+        &new_snapshot,
+        &schema,
+        &registry,
+        text_term("body", "alpha"),
+        true,
+        &new_alpha_keys,
+        6,
+        new_alpha,
+        &mut checked_cursors,
+    );
+    requests += new_alpha_pages.len();
+    per_hit += new_alpha_pages.iter().map(|p| p.hits.len()).sum::<usize>();
+    assert_eq!(new_alpha_pages.len(), 2, "new alpha pages");
+    let new_beta_pages = i01_walk(
+        &new_snapshot,
+        &schema,
+        &registry,
+        text_term("body", "beta"),
+        true,
+        &["s0003"],
+        1,
+        new_beta,
+        &mut checked_cursors,
+    );
+    requests += new_beta_pages.len();
+    per_hit += new_beta_pages.iter().map(|p| p.hits.len()).sum::<usize>();
+    assert_eq!(new_beta_pages.len(), 1, "new beta page");
+
+    // Phase 4: new repeat.
+    let new_alpha_repeat = i01_walk(
+        &new_snapshot,
+        &schema,
+        &registry,
+        text_term("body", "alpha"),
+        true,
+        &new_alpha_keys,
+        6,
+        new_alpha,
+        &mut checked_cursors,
+    );
+    requests += new_alpha_repeat.len();
+    per_hit += new_alpha_repeat.iter().map(|p| p.hits.len()).sum::<usize>();
+    assert_eq!(new_alpha_repeat, new_alpha_pages, "new repeat equality");
+    let new_beta_repeat = i01_walk(
+        &new_snapshot,
+        &schema,
+        &registry,
+        text_term("body", "beta"),
+        true,
+        &["s0003"],
+        1,
+        new_beta,
+        &mut checked_cursors,
+    );
+    requests += new_beta_repeat.len();
+    per_hit += new_beta_repeat.iter().map(|p| p.hits.len()).sum::<usize>();
+    assert_eq!(new_beta_repeat, new_beta_pages, "new beta repeat equality");
+
+    // Phase 5: held old view after mutation.
+    let old_after_mutation = i01_walk(
+        &old,
+        &schema,
+        &registry,
+        text_term("body", "alpha"),
+        false,
+        &old_alpha_keys,
+        9,
+        old_alpha,
+        &mut checked_cursors,
+    );
+    requests += old_after_mutation.len();
+    per_hit += old_after_mutation
+        .iter()
+        .map(|p| p.hits.len())
+        .sum::<usize>();
+    assert_eq!(old_after_mutation, old_alpha_pages, "held old equality");
+    let old_beta_after_mutation = i01_walk(
+        &old,
+        &schema,
+        &registry,
+        text_term("body", "beta"),
+        false,
+        &[],
+        0,
+        |_| 0.0,
+        &mut checked_cursors,
+    );
+    requests += old_beta_after_mutation.len();
+    assert_eq!(old_beta_after_mutation, old_beta, "held old beta equality");
+
+    // Stale cursor rejection on the new snapshot.
+    let old_cursor = old_alpha_pages[0]
+        .next_cursor
+        .clone()
+        .expect("old first-page cursor");
+    let mut stale = request(
+        text_term("body", "alpha"),
+        3,
+        doc_id_sort(SortDirection::Asc),
+        scoring_projection(),
+    );
+    stale.after = Some(old_cursor);
+    let error = UnifiedSearcher::new(&new_snapshot, &schema, &registry, SearchLimits::default())
+        .search(&stale, &Budgets::new(), &NeverCancel)
+        .expect_err("stale cursor");
+    assert!(
+        matches!(
+            error,
+            SearchError::Query(QueryError::InvalidQuery(
+                InvalidQueryReason::CursorPitMismatch
+            ))
+        ),
+        "stale cursor error: {error:?}"
+    );
+
+    // Phase 6: compact/commit and cold reopen from the filesystem.
+    {
+        let mut writer = index.writer().expect("writer");
+        writer.compact().expect("compact");
+        writer.commit().expect("commit compact");
+    }
+    let limits = large_index_limits();
+    let reopened = Index::open_with_limits(
+        Arc::new(FsDirectory::open(temp.path()).expect("fs")),
+        schema.clone(),
+        registry.clone(),
+        limits,
+    )
+    .expect("cold reopen");
+    let compacted = reopened.snapshot();
+    assert_eq!(
+        compacted.segment_count(),
+        1,
+        "compaction leaves one segment"
+    );
+    let compacted_alpha = i01_walk(
+        &compacted,
+        &schema,
+        &registry,
+        text_term("body", "alpha"),
+        true,
+        &new_alpha_keys,
+        6,
+        new_alpha,
+        &mut checked_cursors,
+    );
+    requests += compacted_alpha.len();
+    per_hit += compacted_alpha.iter().map(|p| p.hits.len()).sum::<usize>();
+    assert_eq!(compacted_alpha.len(), 2, "compacted alpha pages");
+    let compacted_beta = i01_walk(
+        &compacted,
+        &schema,
+        &registry,
+        text_term("body", "beta"),
+        true,
+        &["s0003"],
+        1,
+        new_beta,
+        &mut checked_cursors,
+    );
+    requests += compacted_beta.len();
+    per_hit += compacted_beta.iter().map(|p| p.hits.len()).sum::<usize>();
+
+    // Phase 7: compacted repeat.
+    let compacted_repeat = i01_walk(
+        &compacted,
+        &schema,
+        &registry,
+        text_term("body", "alpha"),
+        true,
+        &new_alpha_keys,
+        6,
+        new_alpha,
+        &mut checked_cursors,
+    );
+    requests += compacted_repeat.len();
+    per_hit += compacted_repeat.iter().map(|p| p.hits.len()).sum::<usize>();
+    assert_eq!(
+        compacted_repeat, compacted_alpha,
+        "compacted repeat equality"
+    );
+    let compacted_beta_repeat = i01_walk(
+        &compacted,
+        &schema,
+        &registry,
+        text_term("body", "beta"),
+        true,
+        &["s0003"],
+        1,
+        new_beta,
+        &mut checked_cursors,
+    );
+    requests += compacted_beta_repeat.len();
+    per_hit += compacted_beta_repeat
+        .iter()
+        .map(|p| p.hits.len())
+        .sum::<usize>();
+    assert_eq!(
+        compacted_beta_repeat, compacted_beta,
+        "compacted beta repeat"
+    );
+
+    // Phase 8: held old view after compaction.
+    let old_after_compaction = i01_walk(
+        &old,
+        &schema,
+        &registry,
+        text_term("body", "alpha"),
+        false,
+        &old_alpha_keys,
+        9,
+        old_alpha,
+        &mut checked_cursors,
+    );
+    requests += old_after_compaction.len();
+    per_hit += old_after_compaction
+        .iter()
+        .map(|p| p.hits.len())
+        .sum::<usize>();
+    assert_eq!(
+        old_after_compaction, old_alpha_pages,
+        "held old after compaction"
+    );
+    let old_beta_after_compaction = i01_walk(
+        &old,
+        &schema,
+        &registry,
+        text_term("body", "beta"),
+        false,
+        &[],
+        0,
+        |_| 0.0,
+        &mut checked_cursors,
+    );
+    requests += old_beta_after_compaction.len();
+    assert_eq!(
+        old_beta_after_compaction, old_beta,
+        "held old beta after compaction"
+    );
+
+    assert_eq!(requests, 28, "I01 successful requests");
+    assert_eq!(per_hit, 64, "I01 per-hit checks");
+    assert_eq!(checked_cursors, 12, "I01 cursor checks");
+    eprintln!(
+        "PERF07C I01 phases=8 requests={requests} per-hit-checks={per_hit} cursor-checks={checked_cursors} stale-cursor=1"
+    );
+}

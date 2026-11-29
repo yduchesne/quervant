@@ -1,0 +1,57 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.06s
+     Running unittests src/lib.rs (target/debug/deps/quervant_core-4bce05dee4e4fed4)
+
+running 50 tests
+test index::snapshot::verified_state_cache::c15a01_t02_explicit_sorted_remap_allowance_is_exact ... ok
+test index::snapshot::verified_state_cache::c15a01_t03_remap_allowance_scales_with_doc_count ... ok
+test index::snapshot::verified_state_cache::g1_01_verified_state_and_snapshot_are_send_sync ... ok
+test index::snapshot::verified_state_cache::c15a01_t01_implicit_identity_remap_allowance_is_exact ... ok
+test index::snapshot::verified_state_cache::c15a01_t04_absent_and_present_remap_allowances_match ... ok
+test index::snapshot::verified_state_cache::c15a03_t08b_state_zero_and_absent_section_agree_through_snapshot ... ok
+test index::snapshot::verified_state_cache::g1_04_legacy_segment_features_unchanged ... ok
+test index::snapshot::verified_state_cache::g2_01_zero_metadata_cap_uses_uncached_reader ... ok
+test index::snapshot::verified_state_cache::c15a01_t05_absent_remap_segment_is_cached_and_reused ... ok
+test index::snapshot::verified_state_cache::c15a01_t09_absent_remap_corruption_still_fails_closed ... ok
+test index::snapshot::verified_state_cache::g1_03_standalone_and_directory_open_unchanged ... ok
+test index::snapshot::verified_state_cache::g1_02_query_local_caches_are_per_reader ... ok
+test index::snapshot::verified_state_cache::c15a01_t06_absent_remap_falls_back_one_under_allowance ... ok
+test index::snapshot::verified_state_cache::g1_05_zero_cap_and_cached_readers_are_equivalent ... ok
+test index::snapshot::verified_state_cache::g2_05_single_state_is_charged_once_under_a_large_cap ... ok
+test index::snapshot::verified_state_cache::g2_10_reservation_releases_on_last_arc_after_snapshot_drop ... ok
+test index::snapshot::verified_state_cache::g2_06_to_09_nested_classes_are_accounted ... ok
+test index::snapshot::verified_state_cache::g2_12_over_limit_input_reports_authoritative_error ... ok
+test index::snapshot::verified_state_cache::g2_02_exact_allowance_admits_and_one_byte_over_falls_back ... ok
+test index::snapshot::verified_state_cache::g3_03_section_digest_corruption_fails_closed ... ok
+test index::snapshot::verified_state_cache::g3_02_envelope_corruption_fails_closed ... ok
+test index::snapshot::verified_state_cache::g3_01_repeated_reads_reuse_same_verified_state ... ok
+test index::snapshot::verified_state_cache::g2_04_repeated_failed_candidates_do_not_leak ... ok
+test index::snapshot::verified_state_cache::g3_04_malformed_metadata_fails_closed ... ok
+test index::snapshot::verified_state_cache::g2_11_cache_hits_keep_full_admission_charge ... ok
+test index::snapshot::verified_state_cache::g3_04b_malformed_json_paths_fail_closed ... ok
+test index::snapshot::verified_state_cache::g3_05_descriptor_verification_unchanged ... ok
+test index::snapshot::verified_state_cache::g4_05_artificial_build_failure_recovers ... ok
+test index::snapshot::verified_state_cache::g4_06_poisoned_slot_fails_closed ... ok
+test index::snapshot::verified_state_cache::g3_07_effective_masks_remain_snapshot_owned ... ok
+test index::snapshot::verified_state_cache::g3_06_same_ids_different_bytes_are_never_trusted ... ok
+test index::snapshot::verified_state_cache::g4_07_panic_during_build_restores_slot ... ok
+test index::snapshot::verified_state_cache::g4_08_guard_outlives_snapshot ... ok
+test index::snapshot::verified_state_cache::g4_10_out_of_range_index_is_typed ... ok
+test index::snapshot::verified_state_cache::g4_09_no_lock_held_across_query ... ok
+test index::snapshot::verified_state_cache::g4_04_failed_validation_wakes_waiters ... ok
+test index::snapshot::verified_state_cache::g4_11_cache_hit_still_obeys_admission_budget ... ok
+test index::snapshot::verified_state_cache::perf07c_r01_warm_effective_preparation_elides_slot_work ... ok
+test index::snapshot::verified_state_cache::g5_03_reopened_index_with_exact_resident_cap_uses_fallback ... ok
+test index::snapshot::verified_state_cache::g5_01_column_geometry_retention_follows_metadata_admission ... ok
+test index::snapshot::verified_state_cache::perf07c_r05_lifetime_and_reader_admission ... ok
+test index::snapshot::verified_state_cache::perf07c_r03_owner_binding_and_mask_validation ... ok
+test index::snapshot::verified_state_cache::g5_02_private_zero_exact_and_one_under_observable_fallback ... ok
+test index::snapshot::verified_state_cache::perf07c_q04_validation_precedence_and_pruning ... ok
+test index::snapshot::verified_state_cache::g4_01_racing_first_opens_verify_once ... ok
+test index::snapshot::verified_state_cache::perf07c_r07_concurrent_first_preparation ... ok
+test index::snapshot::verified_state_cache::perf07c_r04_metadata_admission_and_sticky_refusal ... ok
+test index::snapshot::verified_state_cache::perf07c_r02_literal_membership_and_summary_matrix ... ok
+test index::snapshot::verified_state_cache::perf07c_r08_contention_and_poison_fallbacks ... ok
+test index::snapshot::verified_state_cache::perf07c_r06_live_codec_error_parity ... ok
+
+test result: ok. 50 passed; 0 failed; 0 ignored; 0 measured; 1218 filtered out; finished in 0.03s
+

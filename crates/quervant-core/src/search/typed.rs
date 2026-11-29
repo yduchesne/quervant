@@ -720,7 +720,9 @@ impl<'a> TypedSearcher<'a> {
                 self.limits.max_segment_candidate_entries(),
             )?;
             let geo_sort = build_geo_sort_distances(sort, reader, &columns, guard, &mut scratch)?;
-            let live = self.snapshot.effective_live_docs(index, reader)?;
+            let live = self
+                .snapshot
+                .prepared_effective_live_docs(index, &guarded)?;
             for (doc_id, is_live) in live.iter().enumerate() {
                 if !*is_live {
                     continue;

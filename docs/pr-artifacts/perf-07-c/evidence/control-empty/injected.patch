@@ -1,0 +1,18 @@
+diff --git a/crates/quervant-core/src/segment/live_docs.rs b/crates/quervant-core/src/segment/live_docs.rs
+index bc36648..54fcc87 100644
+--- a/crates/quervant-core/src/segment/live_docs.rs
++++ b/crates/quervant-core/src/segment/live_docs.rs
+@@ -154,6 +154,13 @@ impl LiveDocsCache {
+         retention_eligible: bool,
+         build: impl FnOnce(bool) -> SegmentResult<LiveDocsCandidate>,
+     ) -> SegmentResult<LiveDocsView<'_>> {
++        if self.value.get().is_none() {
++            drop(
++                self.init
++                    .lock()
++                    .unwrap_or_else(std::sync::PoisonError::into_inner),
++            );
++        }
+         #[cfg(test)]
+         if force_c_local_active() {
+             return Ok(local_view(build(false)?));

@@ -1,0 +1,10 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.07s
+     Running unittests src/lib.rs (target/debug/deps/quervant_core-4bce05dee4e4fed4)
+
+running 3 tests
+test search::score::tests::b2_u03_invalid_summary_lookup_fails_closed ... ok
+test search::score::tests::b2_u01_live_summary_all_and_partial ... ok
+test search::score::tests::b2_u02_two_segment_mixed_counts ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 1265 filtered out; finished in 0.00s
+

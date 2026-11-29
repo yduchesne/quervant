@@ -19,6 +19,7 @@
 //! The byte figures are conservative logical accounting units, not process RSS.
 
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(test)]
 use std::rc::Rc;
 
 use crate::analysis::Cancellation;
@@ -26,6 +27,7 @@ use crate::analysis::limits::CANCELLATION_POLL_INTERVAL;
 use crate::contract::document::DocumentKey;
 use crate::contract::result::TopK;
 use crate::index::ReaderSnapshot;
+use crate::segment::live_docs::LiveDocsView;
 use crate::segment::{Occurrence, SegmentReader};
 
 use super::error::{SearchError, SearchResult};
@@ -1046,14 +1048,14 @@ pub(crate) fn execute_search(
         }
     }
 
-    let mut live: Vec<Rc<Vec<bool>>> = Vec::new();
+    let mut live: Vec<LiveDocsView<'_>> = Vec::new();
     live.try_reserve_exact(readers.len())
         .map_err(|_| SearchError::ResourceLimit {
             limit: search_limits.max_segment_candidate_entries(),
             requested: readers.len() as u64,
         })?;
-    for (index, reader) in readers.iter().enumerate() {
-        live.push(snapshot.effective_live_docs(index, reader)?);
+    for (index, guard) in guards.iter().enumerate() {
+        live.push(snapshot.prepared_effective_live_docs(index, guard)?);
     }
 
     let expansion = expand_query(&readers, compiled, search_limits, &mut work, cancel)?;
@@ -2665,12 +2667,15 @@ fn strict_term_shape_error() -> SearchError {
 #[cfg(test)]
 mod c2_physical_tests {
     use super::*;
+    // PERF-07-C: historical Rc-based statistics fixtures route through the
+    // test-only compatibility adapter.
     use crate::analysis::{AnalysisLimits, AnalyzerRegistry, NeverCancel};
     use crate::contract::document::{Cardinality, Document, DocumentKey, FieldValues};
     use crate::contract::query::Query;
     use crate::contract::schema::{FieldDefinition, FieldOptions, Schema};
     use crate::contract::value::{FieldType, FieldValue};
     use crate::index::{Index, IndexLimits};
+    use crate::search::score::compute_stats_from_flags as compute_stats;
     use crate::segment::SegmentReader;
     use crate::segment::{
         ContainerBuilder, ContainerKind, SectionKind, SegmentLimits, parse_container,
@@ -3893,6 +3898,9 @@ mod c2_physical_tests {
 #[cfg(test)]
 mod budget_tests {
     use super::*;
+    // PERF-07-C: historical Rc-based statistics fixtures route through the
+    // test-only compatibility adapter.
+    use crate::search::score::compute_stats_from_flags as compute_stats;
 
     fn limits(entries: u64, bytes: u64) -> SearchLimits {
         SearchLimits::default()

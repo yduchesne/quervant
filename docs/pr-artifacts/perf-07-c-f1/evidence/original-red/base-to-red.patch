@@ -1,0 +1,179 @@
+diff --git a/crates/quervant-core/src/index/snapshot.rs b/crates/quervant-core/src/index/snapshot.rs
+index 65fef3bc9b66467580ee3f2e9c367a1bdaf8543e..8ff612409cb2bee072ef93d59e51cf3fb99c48c0 100644
+--- a/crates/quervant-core/src/index/snapshot.rs
++++ b/crates/quervant-core/src/index/snapshot.rs
+@@ -756,7 +756,10 @@ impl ReaderSnapshot {
+                 let combined: Vec<bool> = base
+                     .iter()
+                     .zip(mask.iter())
+-                    .map(|(live, masked)| *live && *masked)
++                    .map(|(live, masked)| {
++                        crate::segment::reader::record_intersection();
++                        *live && *masked
++                    })
+                     .collect();
+                 Ok(Rc::new(combined))
+             }
+@@ -830,6 +833,28 @@ impl ReaderSnapshot {
+         )
+     }
+ 
++    /// Test-only masked construction with an independent retained-metadata cap.
++    #[cfg(test)]
++    pub(crate) fn for_test_with_masks(
++        segments: Vec<SegmentSnapshot>,
++        masks: Vec<Option<Arc<Vec<bool>>>>,
++        segment_limits: SegmentLimits,
++        reader_copy_limit: u64,
++        metadata_cap: u64,
++    ) -> IndexResult<Self> {
++        let mut snapshot = Self::new_with_masks(
++            None,
++            0,
++            segments,
++            masks,
++            segment_limits,
++            PinCounter::new(1).expect("pin counter"),
++            reader_copy_limit,
++        )?;
++        snapshot.metadata_budget = MetadataBudget::new(metadata_cap);
++        Ok(snapshot)
++    }
++
+     /// Currently reserved retained-metadata bytes.
+     #[cfg(test)]
+     #[must_use]
+@@ -2874,4 +2899,80 @@ mod verified_state_cache {
+         assert_eq!(snapshot.reader_copy_used(), 0);
+         assert!(snapshot.metadata_used() > 0);
+     }
++
++    // --- PERF-07-C RED witness: only R01 and its helpers exist here. ---
++    use crate::segment::reader::{capture_work_counts, reset_work_counts};
++
++    const P: [bool; 9] = [true, false, true, true, false, true, false, true, true];
++    const M1: [bool; 9] = [true, true, false, true, true, false, true, false, true];
++    const P_M1: [bool; 9] = [true, false, false, true, false, false, false, false, true];
++
++    fn live_segment(flags: &[bool]) -> (Vec<u8>, u64) {
++        let mut builder = SegmentBuilder::new(fixture_schema(), AnalyzerRegistry::builtin())
++            .expect("builder")
++            .with_layout(Layout::Insertion);
++        for (index, live) in flags.iter().enumerate() {
++            let mut doc = SegmentDocument::new(
++                DocumentKey::new(format!("pc{index:06}")).expect("key"),
++            )
++            .with_live(*live);
++            doc.insert(
++                "body",
++                FieldValues::Single(FieldValue::Text("alpha beta gamma".to_owned())),
++            )
++            .expect("body");
++            builder.add_document(doc).expect("add");
++        }
++        let built = builder.build().expect("build");
++        (built.bytes, flags.len() as u64)
++    }
++
++    fn masked_snapshot(
++        bytes: Vec<u8>,
++        doc_count: u64,
++        mask: Option<Vec<bool>>,
++        metadata_cap: u64,
++    ) -> ReaderSnapshot {
++        ReaderSnapshot::for_test_with_masks(
++            vec![segment_snapshot(bytes, doc_count, "c-live")],
++            vec![mask.map(Arc::new)],
++            SegmentLimits::default(),
++            1 << 22,
++            metadata_cap,
++        )
++        .expect("masked snapshot")
++    }
++
++    /// RED bridge: on the unoptimized baseline this invokes the legacy accessor.
++    fn perf07c_probe(snapshot: &ReaderSnapshot, index: usize) -> Vec<bool> {
++        let guard = snapshot.open_segment_reader(index).expect("probe guard");
++        let rc = snapshot
++            .effective_live_docs(index, guard.reader())
++            .expect("live");
++        (*rc).clone()
++    }
++
++    fn assert_work(counts: (u64, u64, u64), expected: (u64, u64, u64), label: &str) {
++        assert_eq!(counts, expected, "{label}: observed slot work");
++    }
++
++    // PERF07C_RED_WITNESS_BEGIN
++    #[test]
++    fn perf07c_r01_warm_effective_preparation_elides_slot_work() {
++        let (bytes, doc_count) = live_segment(&P);
++        let snapshot = masked_snapshot(bytes, doc_count, Some(M1.to_vec()), 1 << 22);
++
++        reset_work_counts();
++        let first = perf07c_probe(&snapshot, 0);
++        let first_work = capture_work_counts();
++        assert_eq!(first, P_M1.to_vec());
++        assert_work(first_work, (9, 9, 0), "first");
++
++        reset_work_counts();
++        let repeat = perf07c_probe(&snapshot, 0);
++        let repeat_work = capture_work_counts();
++        assert_eq!(repeat, P_M1.to_vec());
++        assert_work(repeat_work, (0, 0, 0), "warm repeat");
++    }
++    // PERF07C_RED_WITNESS_END
+ }
+diff --git a/crates/quervant-core/src/segment/reader.rs b/crates/quervant-core/src/segment/reader.rs
+index ebcc66595c26a2286cec332fb04dec2b71ca4f1a..aed80e7ccf12c42d6396ea26f595e9d37fa3c521 100644
+--- a/crates/quervant-core/src/segment/reader.rs
++++ b/crates/quervant-core/src/segment/reader.rs
+@@ -71,6 +71,40 @@ use crate::storage::{Directory, ReadHandle, StorageKey};
+ /// [`SegmentError::LimitExceeded`] that routes to the verified uncached fallback
+ /// instead of aborting the process. `extend_from_slice` cannot grow past the
+ /// reserved capacity.
++
++// --- PERF-07-C RED observations (test-only) ---
++#[cfg(test)]
++thread_local! {
++    static LIVE_WORK: std::cell::Cell<(u64, u64, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
++}
++
++#[cfg(test)]
++pub(crate) fn record_decode_flag() {
++    LIVE_WORK.with(|counts| {
++        let (decode, intersection, summary) = counts.get();
++        counts.set((decode + 1, intersection, summary));
++    });
++}
++
++#[cfg(test)]
++pub(crate) fn record_intersection() {
++    LIVE_WORK.with(|counts| {
++        let (decode, intersection, summary) = counts.get();
++        counts.set((decode, intersection + 1, summary));
++    });
++}
++
++#[cfg(test)]
++pub(crate) fn reset_work_counts() {
++    LIVE_WORK.with(|counts| counts.set((0, 0, 0)));
++}
++
++#[cfg(test)]
++pub(crate) fn capture_work_counts() -> (u64, u64, u64) {
++    LIVE_WORK.with(std::cell::Cell::get)
++}
++// --- end PERF-07-C RED observations ---
++
+ fn copy_slice_fallible<T: Copy>(
+     source: &[T],
+     limits: &SegmentLimits,
+@@ -3137,6 +3171,7 @@ fn decode_live_docs(reader: &SegmentReader) -> SegmentResult<Vec<bool>> {
+             requested: count,
+         })?;
+     for index in 0..count_usize {
++        record_decode_flag();
+         live.push(bitmap[index / 8] & (1 << (index % 8)) != 0);
+     }
+     Ok(live)

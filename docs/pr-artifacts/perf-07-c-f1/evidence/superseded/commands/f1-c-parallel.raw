@@ -1,0 +1,51 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.06s
+     Running unittests src/lib.rs (target/debug/deps/quervant_core-4bce05dee4e4fed4)
+
+running 14 tests
+PERF07C_F1_R04_SETUP owner_bytes=3539 physical_capacity_slots=9 effective_capacity_slots=9 physical_payload_bytes=9 effective_payload_bytes=9 used_after_prepare_bytes=3557
+test index::snapshot::verified_state_cache::perf07c_r01_warm_effective_preparation_elides_slot_work ... ok
+test index::snapshot::verified_state_cache::perf07c_r07_concurrent_first_preparation ... ok
+PERF07C_F1_R05_ADMISSION encoded_reader_bytes=2073 reader_limit_bytes=4145 refused_requested_reader_bytes=4146 reader_used_with_first_guard_bytes=2073
+test index::snapshot::verified_state_cache::perf07c_r05_lifetime_and_reader_admission ... ok
+PERF07C_F1_R04_ROW row=B0 preparations=3 metadata_limit_bytes=0 used_before_drop_bytes=0 used_after_drop_bytes=0
+test index::snapshot::verified_state_cache::perf07c_q04_validation_precedence_and_pruning ... ok
+test index::snapshot::verified_state_cache::perf07c_r03_owner_binding_and_mask_validation ... ok
+PERF07C_F1_R04_ROW row=B1 preparations=3 metadata_limit_bytes=4194304 owner_bytes=3539 residual_bytes=8 pressure_bytes=4190757 used_after_first_bytes=4194296 used_after_repeat_bytes=4194296 used_after_pressure_release_bytes=3539 expected_retained_payload_bytes=0 used_after_drop_bytes=0
+PERF07C_F1_R04_ROW row=B2 preparations=3 metadata_limit_bytes=4194304 owner_bytes=3539 residual_bytes=9 pressure_bytes=4190756 used_after_first_bytes=4194304 used_after_repeat_bytes=4194304 used_after_pressure_release_bytes=3548 expected_retained_payload_bytes=9 used_after_drop_bytes=0
+
+thread 'index::snapshot::verified_state_cache::perf07c_r08_contention_and_poison_fallbacks' (2155916) panicked at crates/quervant-core/src/index/snapshot.rs:4231:46:
+PERF-07-C poison initializer
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+PERF07C_F1_R04_ROW row=B3 preparations=3 metadata_limit_bytes=4194304 owner_bytes=3539 residual_bytes=17 pressure_bytes=4190748 used_after_first_bytes=4194296 used_after_repeat_bytes=4194296 used_after_pressure_release_bytes=3548 expected_retained_payload_bytes=9 used_after_drop_bytes=0
+PERF07C_F1_R04_ROW row=B4 preparations=3 metadata_limit_bytes=4194304 owner_bytes=3539 residual_bytes=18 pressure_bytes=4190747 used_after_first_bytes=4194304 used_after_repeat_bytes=4194304 used_after_pressure_release_bytes=3557 expected_retained_payload_bytes=18 used_after_drop_bytes=0
+test index::snapshot::verified_state_cache::perf07c_r04_metadata_admission_and_sticky_refusal ... ok
+
+thread 'segment::live_docs::tests::perf07c_r09_refusal_capacity_topup_and_unwind' (2155925) panicked at crates/quervant-core/src/segment/live_docs.rs:314:9:
+PERF-07-C injected panic after live-doc reservation
+
+thread 'segment::live_docs::tests::perf07c_r09_refusal_capacity_topup_and_unwind' (2155925) panicked at crates/quervant-core/src/segment/live_docs.rs:314:9:
+PERF-07-C injected panic after live-doc reservation
+PERF07C_F1_R09_CAPACITY row=topup requested_capacity_slots=16 flag_count=9 actual_capacity_slots=16 actual_capacity_bytes=16 allowance_bytes=9 budget_limit_bytes=16 used_before_finalize_bytes=9 used_after_finalize_bytes=16 used_after_release_bytes=0
+PERF07C_F1_R09_CAPACITY row=refuse requested_capacity_slots=16 flag_count=9 actual_capacity_slots=16 actual_capacity_bytes=16 allowance_bytes=9 budget_limit_bytes=15 used_before_finalize_bytes=9 used_after_finalize_bytes=0 used_after_release_bytes=0
+test segment::live_docs::tests::perf07c_r09_refusal_capacity_topup_and_unwind ... ok
+
+thread 'index::snapshot::verified_state_cache::perf07c_r08_contention_and_poison_fallbacks' (2155916) panicked at crates/quervant-core/src/index/snapshot.rs:4231:46:
+PERF-07-C poison initializer
+test search::score::tests::perf07c_r10_summary_norms_and_legacy_contract ... ok
+
+thread 'index::snapshot::verified_state_cache::perf07c_r08_contention_and_poison_fallbacks' (2155916) panicked at crates/quervant-core/src/index/snapshot.rs:4231:46:
+PERF-07-C poison initializer
+
+thread 'index::snapshot::verified_state_cache::perf07c_r08_contention_and_poison_fallbacks' (2155916) panicked at crates/quervant-core/src/index/snapshot.rs:4231:46:
+PERF-07-C poison initializer
+test index::snapshot::verified_state_cache::perf07c_r08_contention_and_poison_fallbacks ... ok
+test index::snapshot::verified_state_cache::perf07c_r06_live_codec_error_parity ... ok
+test index::snapshot::verified_state_cache::perf07c_r02_literal_membership_and_summary_matrix ... ok
+PERF07C Q02 searches=15
+test search::unified::c2_tests::perf07c_q02_resource_payloads_and_recovery ... ok
+PERF07C Q03 P=96 searches=200
+test search::unified::c2_tests::perf07c_q03_cancel_poll_parity ... ok
+test search::unified::c2_tests::perf07c_q01_consumers_and_pit_masks ... ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 1254 filtered out; finished in 0.15s
+

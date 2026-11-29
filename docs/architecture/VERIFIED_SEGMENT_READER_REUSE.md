@@ -272,3 +272,52 @@ that cursor cannot publish. See
 and the [execution report](../pr-artifacts/perf-07-b/PERF07B_EXECUTION_REPORT.md).
 This is structural correctness evidence, not measured performance; PERF-07-I owns
 timing.
+
+## Amendment — PERF-07-C prepared effective-live membership (2026-11-29)
+
+PERF-07-C retains **complete validated live membership** at two distinct, already
+existing lifetimes; it does not change the public reader API or the encoded
+format.
+
+- **Physical prepared data** is owned inline by the existing
+  `VerifiedSegmentState` (`prepared_live: LiveDocsCache`). It is the
+  `LIVE_DOCS` bitmap expanded once into validated `bool` flags with an exact
+  live count. It is independent of the public query-local
+  `SegmentReader::live_docs` `Rc<Vec<bool>>` cache, which keeps its historical
+  per-reader identity and laziness. This explicitly reconciles the earlier
+  statement that physical live bytes are retained only in encoded form: that
+  remains true of the authoritative container bytes, while C adds an
+  accounted, optional, prepared expansion.
+- **Effective prepared data** is owned inline by the requesting snapshot's
+  existing `SegmentCacheSlot` (`effective_live: LiveDocsCache`). It is
+  `physical.flags.zip(mask.flags)` with the current zip-truncation semantics,
+  an exact live count and the constant-time `all_live` predicate. A different
+  snapshot, generation, view or binding always gets a different effective
+  owner; equal numeric generations or identical segment ids never share a
+  value. A `None` mask returns the physical view directly and leaves the
+  effective cell `Empty`.
+
+Both caches are nonblocking and sticky: `Empty`, `Declined` (a complete local
+fallback after a documented optional refusal) and `Ready`. A `Ready` value is
+served by borrow before the initializer mutex is inspected, so a later held or
+poisoned initializer cannot block a warm request. Contention, poison while
+`Empty`, ineligible owners (no access budget, including a zero metadata cap) and
+optional allocation/top-up/finalization refusal all produce a complete local
+view; only genuine codec/container corruption propagates its original typed
+error at the original lazy consumer boundary. No cache lock is held across query
+evaluation, scoring, projection, aggregation, callbacks or cancellation.
+
+The retained payload charge is the **actual `Vec<bool>` capacity**, measured and
+reconciled after allocation (`capacity_bytes::<bool>(capacity)`), not
+`ceil(N/8)`. The physical reservation is owned by the last
+`Arc<VerifiedSegmentState>` and can outlive a dropped snapshot through a guarded
+reader. The effective reservation is owned by the snapshot/PitHandle lifetime
+and cannot outlive it; views borrow their owner, so no borrowed view escapes
+either. The fixed per-segment cache control/header fields are inline in the
+existing snapshot segment-slot array and are **not** part of the
+retained-payload account (nor is that account an RSS bound). Snapshot-lifetime
+retention with sticky decline is intentional; no LRU or eviction service is
+added. See
+[PERF07C_EXECUTION_REPORT.md](../pr-artifacts/perf-07-c/PERF07C_EXECUTION_REPORT.md).
+This is structural work-elimination evidence, not a measured speedup;
+PERF-07-I owns timing.
