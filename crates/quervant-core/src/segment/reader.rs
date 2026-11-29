@@ -44,6 +44,7 @@ use super::format::{
 };
 use super::json_paths::{JsonDocOffset, JsonPathDirectory, JsonPathsReader};
 use super::limits::SegmentLimits;
+use super::live_docs::{self, LiveDocsCache, LiveDocsCandidate, LiveDocsView};
 use super::metadata::{
     MetadataBudget, MetadataMeter, MetadataReservation, accumulate, capacity_bytes, count_bound,
     element_bytes,
@@ -747,6 +748,12 @@ pub(crate) struct VerifiedSegmentState {
     /// features and limits stay immutable, and a miss/refusal/contention is
     /// always an ordinary (fully validating) read.
     postings_validation: PostingsValidationCache,
+    /// PERF-07-C: optional, nonblocking retained physical live flags.
+    ///
+    /// This is the existing verified-segment owner retaining validated,
+    /// bit-expanded live membership. It is independent of the public per-reader
+    /// `Rc<Vec<bool>>` cache and of the snapshot-owned effective flags.
+    prepared_live: LiveDocsCache,
     /// Retained-metadata reservation, released when the last `Arc` drops.
     metadata: Option<MetadataReservation>,
 }
@@ -876,6 +883,7 @@ impl VerifiedSegmentState {
             access_budget: None,
             key_fingerprints: KeyFingerprintCache::new(),
             postings_validation: PostingsValidationCache::new(),
+            prepared_live: LiveDocsCache::new(),
             metadata: None,
         }
     }
@@ -1910,6 +1918,55 @@ impl SegmentReader {
                 context: "live docs",
                 detail: "doc id out of range".to_owned(),
             })
+    }
+
+    /// Whether this reader's verified owner may retain prepared live flags.
+    ///
+    /// A zero metadata cap or a refused verified-state admission has no access
+    /// budget, so no C cell may be admitted for it.
+    pub(crate) fn live_docs_retention_eligible(&self) -> bool {
+        self.shared.access_budget.is_some()
+    }
+
+    /// Prepare (or reuse) complete physical live flags for this verified owner.
+    ///
+    /// A `Ready` owner entry is returned by borrow; otherwise the existing live
+    /// decoder's authoritative validation and bit-expansion algorithm runs once
+    /// and may be retained. This is independent of the public per-reader
+    /// `Rc` cache.
+    pub(crate) fn prepared_live_docs(&self) -> SegmentResult<LiveDocsView<'_>> {
+        let shared = &self.shared;
+        shared
+            .prepared_live
+            .prepare(self.live_docs_retention_eligible(), |retain| {
+                let body =
+                    shared
+                        .body(SectionKind::LiveDocs)
+                        .ok_or(SegmentError::MissingSection {
+                            kind: SectionKind::LiveDocs as u16,
+                        })?;
+                let (count, bitmap) = validate_live_docs(&shared.limits, shared.doc_count, body)?;
+                let budget = if retain {
+                    shared.access_budget.as_ref()
+                } else {
+                    None
+                };
+                let flags = (0..count).map(|index| {
+                    live_docs::record_decode_flag();
+                    bitmap[index / 8] & (1 << (index % 8)) != 0
+                });
+                live_docs::build_live_candidate(
+                    flags,
+                    budget,
+                    shared.limits.max_single_allocation(),
+                )
+            })
+    }
+
+    /// Test-only access to the physical prepared-live cache.
+    #[cfg(test)]
+    pub(crate) fn prepared_live_cache_for_test(&self) -> &LiveDocsCache {
+        &self.shared.prepared_live
     }
 
     /// Decode one document's column value for a field.
@@ -3101,6 +3158,27 @@ fn decode_live_docs(reader: &SegmentReader) -> SegmentResult<Vec<bool>> {
         .ok_or(SegmentError::MissingSection {
             kind: SectionKind::LiveDocs as u16,
         })?;
+    let (count_usize, bitmap) =
+        validate_live_docs(&reader.shared.limits, reader.shared.doc_count, body)?;
+    let flags = (0..count_usize).map(|index| {
+        live_docs::record_decode_flag();
+        bitmap[index / 8] & (1 << (index % 8)) != 0
+    });
+    live_docs::build_live_candidate(flags, None, reader.shared.limits.max_single_allocation())
+        .map(LiveDocsCandidate::into_flags)
+}
+
+/// Validate one `LIVE_DOCS` body in the authoritative order and return its
+/// document count and bitmap bytes.
+///
+/// Validation is deliberately lazy (consumption-time only) and preserves every
+/// existing error variant, context, field and order. Unused trailing padding bits
+/// stay ignored.
+fn validate_live_docs<'a>(
+    limits: &SegmentLimits,
+    doc_count: u64,
+    body: &'a [u8],
+) -> SegmentResult<(usize, &'a [u8])> {
     let mut bytes = ByteReader::new(body);
     let version = bytes.u16("live docs version")?;
     if version != 1 {
@@ -3117,29 +3195,20 @@ fn decode_live_docs(reader: &SegmentReader) -> SegmentResult<Vec<bool>> {
         });
     }
     let count = bytes.u64("live docs count")?;
-    if count != reader.shared.doc_count {
+    if count != doc_count {
         return Err(SegmentError::Corrupt {
             context: "live docs",
             detail: "live-doc count does not match segment doc_count".to_owned(),
         });
     }
     let count_usize = usize::try_from(count).map_err(|_| SegmentError::LimitExceeded {
-        limit: reader.shared.limits.max_single_allocation(),
+        limit: limits.max_single_allocation(),
         requested: count,
     })?;
     let bitmap_len = count_usize.div_ceil(8);
     let bitmap = bytes.bytes(bitmap_len, "live docs bitmap")?;
     bytes.expect_end("live docs")?;
-    let mut live = Vec::new();
-    live.try_reserve_exact(count_usize)
-        .map_err(|_| SegmentError::LimitExceeded {
-            limit: reader.shared.limits.max_single_allocation(),
-            requested: count,
-        })?;
-    for index in 0..count_usize {
-        live.push(bitmap[index / 8] & (1 << (index % 8)) != 0);
-    }
-    Ok(live)
+    Ok((count_usize, bitmap))
 }
 
 fn validate_stored_header(

@@ -13,6 +13,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashSet};
+#[cfg(test)]
 use std::rc::Rc;
 use std::sync::Arc;
 #[cfg(feature = "pr15i-d3c-experiment")]
@@ -56,6 +57,7 @@ use super::typed_compare::{
 use super::unified_cursor::{self, UnifiedCursor};
 use super::unified_plan::{self, UnifiedNode, UnifiedPlan};
 use super::work::{MixedWorkMeter, TypedCharge};
+use crate::segment::live_docs::LiveDocsView;
 
 /// One projected result.
 #[derive(Debug, Clone, PartialEq)]
@@ -332,9 +334,9 @@ impl<'a> UnifiedSearcher<'a> {
                 }
             }
         }
-        let mut live: Vec<Rc<Vec<bool>>> = Vec::new();
-        for (index, reader) in readers.iter().enumerate() {
-            live.push(self.snapshot.effective_live_docs(index, reader)?);
+        let mut live: Vec<LiveDocsView<'_>> = Vec::new();
+        for (index, guard) in guards.iter().enumerate() {
+            live.push(self.snapshot.prepared_effective_live_docs(index, guard)?);
         }
         let synth = plan::synthetic_query(&plan);
         let mut meter = MixedWorkMeter::new(
@@ -800,9 +802,9 @@ impl<'a> UnifiedSearcher<'a> {
                 }
             }
         }
-        let mut live: Vec<Rc<Vec<bool>>> = Vec::new();
-        for (index, reader) in readers.iter().enumerate() {
-            live.push(self.snapshot.effective_live_docs(index, reader)?);
+        let mut live: Vec<LiveDocsView<'_>> = Vec::new();
+        for (index, guard) in guards.iter().enumerate() {
+            live.push(self.snapshot.prepared_effective_live_docs(index, guard)?);
         }
         let synth = plan::synthetic_query(plan);
         // One authoritative work meter for the whole mixed request. Lexical and
@@ -1085,7 +1087,7 @@ fn collect_mixed_legacy_body<'a>(
     request: &'a UnifiedRequest,
     readers: &[&SegmentReader],
     guards: &[crate::index::GuardedSegmentReader],
-    live: &[Rc<Vec<bool>>],
+    live: &[LiveDocsView<'_>],
     expansion: &super::expand::Expansion,
     stats: &SnapshotStats<'_>,
     ordinal_map: Option<&Arc<SnapshotKeywordOrdinals>>,
@@ -1463,7 +1465,7 @@ fn collect_strict_term_ordinal_body<'a, const DEFERRED: bool>(
     request: &'a UnifiedRequest,
     readers: &[&SegmentReader],
     guards: &[crate::index::GuardedSegmentReader],
-    live: &[Rc<Vec<bool>>],
+    live: &[LiveDocsView<'_>],
     expansion: &super::expand::Expansion,
     stats: &SnapshotStats<'_>,
     ordinal_map: &Arc<SnapshotKeywordOrdinals>,
@@ -11920,6 +11922,8 @@ mod b3_tests {
 mod c2_tests {
     use super::execute::c2_observation as physical;
     use super::*;
+    // PERF-07-C: historical Rc-based statistics fixtures route through the
+    // test-only compatibility adapter.
     use crate::analysis::{Cancellation, CancellationFlag, NeverCancel};
     use crate::contract::aggregation::Aggregation;
     use crate::contract::document::{
@@ -11932,6 +11936,7 @@ mod c2_tests {
     use crate::contract::schema::{FieldDefinition, FieldOptions, Schema};
     use crate::contract::value::{FieldType, FieldValue, GeoPoint, JsonNumber, JsonValue};
     use crate::index::{Index, IndexLimits, ReaderSnapshot};
+    use crate::search::score::compute_stats_from_flags as compute_stats;
     use crate::storage::{Directory, MemoryDirectory};
     use std::num::NonZeroUsize;
     use std::sync::Arc;
@@ -20234,5 +20239,782 @@ mod c2_tests {
     }
 
     // PERF07B_TESTS_END
+
+    // -----------------------------------------------------------------------
+    // PERF-07-C — all consumers and snapshot generations
+    // -----------------------------------------------------------------------
+
+    use crate::segment::live_docs::{ForceCLocal, capture_work_counts, reset_work_counts};
+
+    fn c_work() -> (u64, u64, u64) {
+        let counts = capture_work_counts();
+        (
+            counts.decode_flags,
+            counts.intersection_flags,
+            counts.summary_scan_flags,
+        )
+    }
+
+    fn measure_unified<R>(op: impl Fn() -> R, force: bool) -> (R, (u64, u64, u64)) {
+        reset_work_counts();
+        let result = {
+            let _forced = force.then(ForceCLocal::install);
+            op()
+        };
+        let work = c_work();
+        (result, work)
+    }
+
+    fn assert_doc_id_projection(fields: &[(String, FieldValues)], key: &str) {
+        assert_eq!(fields.len(), 1, "exact one projected field");
+        assert_eq!(fields[0].0, "doc_id");
+        match &fields[0].1 {
+            FieldValues::Single(FieldValue::Keyword(value)) => assert_eq!(value, key),
+            other => panic!("unexpected doc_id projection: {other:?}"),
+        }
+    }
+
+    /// Q01 — eight consumers, three operations each, then four PIT searches.
+    #[test]
+    fn perf07c_q01_consumers_and_pit_masks() {
+        use crate::search::analytics::{AggregateMetric, MetricValue};
+        use crate::search::typed::{TypedSearchRequest, TypedSearcher};
+        use crate::search::typed_compare::SortValue;
+
+        let term = (1.0_f64 + 0.5 / 40.5).ln() * 2.2 / 2.2;
+        let s40 = 0.0_f64 + term;
+        let phrase_term = (1.0_f64 + 20.5 / 20.5).ln() * 2.2 / 2.2;
+        let sphrase = (0.0_f64 + phrase_term) + phrase_term;
+        let phrase = || Query::Phrase {
+            field: "body".to_owned(),
+            terms: vec!["alpha".to_owned(), "beta".to_owned()],
+        };
+        let range_n = || Query::Range {
+            field: "n".to_owned(),
+            lower: Bound::Included(FieldValue::I64(0)),
+            upper: Bound::Included(FieldValue::I64(2)),
+        };
+
+        // L — lexical searcher.
+        {
+            let fixture = Fixture::new(&[documents(40)]);
+            let config = TopKDuplicateConfig::default();
+            let run = || {
+                crate::search::LexicalSearcher::new(
+                    &fixture.snapshot,
+                    &fixture.schema,
+                    &fixture.registry,
+                    SearchLimits::default(),
+                )
+                .search(
+                    &term_common(),
+                    TopK::new(3).expect("top-k"),
+                    &Budgets::new(),
+                    &NeverCancel,
+                )
+                .expect("lexical")
+            };
+            let (first, first_work) = measure_unified(run, false);
+            assert_eq!(first_work, (40, 40, 0), "L first");
+            assert_eq!(first.total_hits, 40);
+            assert_eq!(
+                first
+                    .hits
+                    .iter()
+                    .map(|h| h.key.as_str().to_owned())
+                    .collect::<Vec<_>>(),
+                vec!["doc000000", "doc000001", "doc000002"]
+            );
+            for hit in &first.hits {
+                assert_eq!(hit.score.to_bits(), s40.to_bits(), "L score bits");
+            }
+            assert_eq!(first.generation, Some(1));
+            assert_eq!(first.view_ordinal, 0);
+            let (warm, warm_work) = measure_unified(run, false);
+            assert_eq!(warm_work, (0, 0, 0), "L warm");
+            assert_eq!(warm, first);
+            let (forced, forced_work) = measure_unified(run, true);
+            assert_eq!(forced_work, (40, 40, 0), "L forced");
+            assert_eq!(forced, first);
+            let _ = config;
+        }
+
+        // U, P, U-T — unified searches with their literal routes.
+        for (label, query, total, keys, score, strict) in [
+            (
+                "U",
+                term_common(),
+                40u64,
+                vec![0usize, 1, 2],
+                Some(s40),
+                1usize,
+            ),
+            ("P", phrase(), 20, vec![0, 2, 4], Some(sphrase), 0),
+            ("U-T", range_n(), 3, vec![0, 1, 2], None, 0),
+        ] {
+            let fixture = Fixture::new(&[documents(40)]);
+            let request = request_asc(query, 3);
+            let config = exact_set_config_threshold_one();
+            let run = || {
+                fixture
+                    .searcher(SearchLimits::default(), config)
+                    .search(&request, &Budgets::new(), &NeverCancel)
+                    .expect("unified")
+            };
+            reset_witnesses();
+            let (first, first_work) = measure_unified(run, false);
+            assert_eq!(first_work, (40, 40, 0), "{label} first");
+            assert_eq!(first.total_hits, total, "{label} total");
+            assert_eq!(c2_observation::strict_routes(), strict, "{label} route");
+            assert_eq!(
+                first
+                    .hits
+                    .iter()
+                    .map(|h| h.key.as_str().to_owned())
+                    .collect::<Vec<_>>(),
+                keys.iter().map(|i| bounded_key(*i)).collect::<Vec<_>>(),
+                "{label} keys"
+            );
+            for hit in &first.hits {
+                match score {
+                    Some(expected) => assert_eq!(
+                        hit.score.expect("scored").to_bits(),
+                        expected.to_bits(),
+                        "{label} score bits"
+                    ),
+                    None => assert!(hit.score.is_none(), "{label} typed score is None"),
+                }
+                assert_doc_id_projection(&hit.fields, hit.key.as_str());
+            }
+            assert_eq!(first.generation, Some(1));
+            assert_eq!(first.view_ordinal, 0);
+            assert!(first.aggregation.is_none());
+            if total > 3 {
+                assert!(first.next_cursor.is_some(), "{label} cursor");
+            } else {
+                assert!(first.next_cursor.is_none(), "{label} no cursor");
+            }
+            let (warm, warm_work) = measure_unified(run, false);
+            assert_eq!(warm_work, (0, 0, 0), "{label} warm");
+            assert_eq!(warm, first, "{label} warm equality");
+            let (forced, forced_work) = measure_unified(run, true);
+            assert_eq!(forced_work, (40, 40, 0), "{label} forced");
+            assert_eq!(forced, first, "{label} forced equality");
+        }
+
+        // K — complete key selection.
+        {
+            let fixture = Fixture::new(&[documents(40)]);
+            let config = exact_set_config_threshold_one();
+            let run = || {
+                fixture
+                    .searcher(SearchLimits::default(), config)
+                    .select_keys(&term_common(), 1000, &Budgets::new(), &NeverCancel)
+                    .expect("select keys")
+            };
+            let (first, first_work) = measure_unified(run, false);
+            assert_eq!(first_work, (40, 40, 0), "K first");
+            match first {
+                CompleteKeySelection::Complete(keys) => assert_eq!(
+                    keys.iter().map(DocumentKey::as_str).collect::<Vec<_>>(),
+                    (0..40).map(bounded_key).collect::<Vec<_>>()
+                ),
+                CompleteKeySelection::LimitExceeded { .. } => panic!("K must be complete"),
+            }
+            let (_, warm_work) = measure_unified(run, false);
+            assert_eq!(warm_work, (0, 0, 0), "K warm");
+            let (_, forced_work) = measure_unified(run, true);
+            assert_eq!(forced_work, (40, 40, 0), "K forced");
+        }
+
+        // B — batch execution.
+        {
+            let fixture = Fixture::new(&[documents(40)]);
+            let request = request_asc(term_common(), 3);
+            let config = exact_set_config_threshold_one();
+            let run = || {
+                let mut meter =
+                    BatchExecutionMeter::new(1_000_000_000, 1_000_000_000, 1_000_000_000);
+                let response = fixture
+                    .searcher(SearchLimits::default(), config)
+                    .search_with_batch(&request, &Budgets::new(), &NeverCancel, &mut meter)
+                    .expect("batch");
+                assert_eq!(meter.memory.current(), 0, "B memory released");
+                assert!(meter.work.used() > 0, "B work positive");
+                (response, meter.work.used(), meter.memory.peak())
+            };
+            let (first, first_work) = measure_unified(run, false);
+            assert_eq!(first_work, (40, 40, 0), "B first");
+            let (first_response, first_used, first_peak) = first;
+            assert_eq!(first_response.total_hits, 40);
+            assert_eq!(
+                first_response
+                    .hits
+                    .iter()
+                    .map(|h| h.key.as_str().to_owned())
+                    .collect::<Vec<_>>(),
+                vec!["doc000000", "doc000001", "doc000002"]
+            );
+            assert!(first_response.hits.iter().all(|h| h.score.is_some()));
+            assert!(first_response.next_cursor.is_some());
+            assert!(first_response.aggregation.is_none());
+            let (warm, warm_work) = measure_unified(run, false);
+            assert_eq!(warm_work, (0, 0, 0), "B warm");
+            let (forced, forced_work) = measure_unified(run, true);
+            assert_eq!(forced_work, (40, 40, 0), "B forced");
+            // The three batch attempts agree on response, work and peak memory.
+            assert_eq!(warm.0, first_response);
+            assert_eq!(forced.0, first_response);
+            assert_eq!(warm.1, first_used, "B warm work equals first");
+            assert_eq!(forced.1, first_used, "B forced work equals first");
+            assert_eq!(warm.2, first_peak, "B warm peak equals first");
+            assert_eq!(forced.2, first_peak, "B forced peak equals first");
+        }
+
+        // T — typed search.
+        {
+            let fixture = Fixture::new(&[documents(40)]);
+            let request = TypedSearchRequest {
+                query: range_n(),
+                sort: doc_id_sort(SortDirection::Asc, MissingValuePosition::Last),
+                top_k: TopK::new(3).expect("top-k"),
+                after: None,
+                primary_time_field: None,
+            };
+            let run = || {
+                TypedSearcher::new(&fixture.snapshot, &fixture.schema, SearchLimits::default())
+                    .search(&request, &Budgets::new(), &NeverCancel)
+                    .expect("typed")
+            };
+            let (first, first_work) = measure_unified(run, false);
+            assert_eq!(first_work, (40, 40, 0), "T first");
+            assert_eq!(first.total_hits, 3);
+            assert_eq!(
+                first
+                    .hits
+                    .iter()
+                    .map(|h| h.key.as_str().to_owned())
+                    .collect::<Vec<_>>(),
+                vec!["doc000000", "doc000001", "doc000002"]
+            );
+            for hit in &first.hits {
+                assert_eq!(hit.sort_values.len(), 1);
+                match &hit.sort_values[0] {
+                    SortValue::Value(FieldValue::Keyword(value)) => {
+                        assert_eq!(value, hit.key.as_str())
+                    }
+                    other => panic!("unexpected typed sort value {other:?}"),
+                }
+            }
+            assert!(first.next_cursor.is_none());
+            assert_eq!(first.generation, Some(1));
+            assert_eq!(first.view_ordinal, 0);
+            assert_eq!(
+                (
+                    first.diagnostics.segments_considered,
+                    first.diagnostics.segments_skipped_by_time,
+                    first.diagnostics.live_documents_examined,
+                    first.diagnostics.matching_documents
+                ),
+                (1, 0, 40, 3)
+            );
+            let (warm, warm_work) = measure_unified(run, false);
+            assert_eq!(warm_work, (0, 0, 0), "T warm");
+            assert_eq!(warm, first);
+            let (forced, forced_work) = measure_unified(run, true);
+            assert_eq!(forced_work, (40, 40, 0), "T forced");
+            assert_eq!(forced, first);
+        }
+
+        // A — typed aggregation.
+        {
+            let fixture = Fixture::new(&[documents(40)]);
+            let request = crate::search::analytics::AggregateRequest {
+                query: range_n(),
+                group_fields: Vec::new(),
+                time_bucket: None,
+                metrics: vec![AggregateMetric::Count],
+                frequency_top_k: None,
+                primary_time_field: None,
+            };
+            let run = || {
+                TypedSearcher::new(&fixture.snapshot, &fixture.schema, SearchLimits::default())
+                    .aggregate(&request, &Budgets::new(), &NeverCancel)
+                    .expect("aggregate")
+            };
+            let (first, first_work) = measure_unified(run, false);
+            assert_eq!(first_work, (40, 40, 0), "A first");
+            assert_eq!(first.groups.len(), 1);
+            assert_eq!(first.groups[0].key, vec![0]);
+            assert!(first.groups[0].components.is_empty());
+            assert_eq!(first.groups[0].metrics, vec![MetricValue::Count(3)]);
+            assert!(first.groups[0].frequencies.is_none());
+            assert_eq!(
+                (
+                    first.diagnostics.segments_considered,
+                    first.diagnostics.segments_skipped_by_time,
+                    first.diagnostics.live_documents_examined,
+                    first.diagnostics.matching_documents
+                ),
+                (1, 0, 40, 3)
+            );
+            assert_eq!(first.generation, Some(1));
+            assert_eq!(first.view_ordinal, 0);
+            let (warm, warm_work) = measure_unified(run, false);
+            assert_eq!(warm_work, (0, 0, 0), "A warm");
+            assert_eq!(warm, first);
+            let (forced, forced_work) = measure_unified(run, true);
+            assert_eq!(forced_work, (40, 40, 0), "A forced");
+            assert_eq!(forced, first);
+        }
+
+        // PIT — two segments, mutation, old and new generations.
+        {
+            let fixture =
+                Fixture::new(&[documents(6), documents(12).into_iter().skip(6).collect()]);
+            let request = request_asc(term_common(), 3);
+            let config = exact_set_config_threshold_one();
+            let old = Arc::clone(&fixture.snapshot);
+            let run_on = |snapshot: &Arc<ReaderSnapshot>| {
+                UnifiedSearcher::new(
+                    snapshot,
+                    &fixture.schema,
+                    &fixture.registry,
+                    SearchLimits::default(),
+                )
+                .with_topk_duplicate_config(config)
+                .search(&request, &Budgets::new(), &NeverCancel)
+                .expect("pit search")
+            };
+            let old_slots: u64 = old.segments().iter().map(|s| s.doc_count()).sum();
+            assert_eq!(old_slots, 12);
+            let (old_first, old_first_work) = measure_unified(|| run_on(&old), false);
+            assert_eq!(old_first_work, (12, 12, 0), "PIT old first");
+            assert_eq!(old_first.total_hits, 12);
+            assert_eq!(old_first.generation, Some(2));
+            assert_eq!(old_first.view_ordinal, 0);
+            let s12 = 0.0_f64 + ((1.0_f64 + 0.5 / (12.0 + 0.5)).ln() * 2.2 / 2.2);
+            for hit in &old_first.hits {
+                assert_eq!(hit.score.expect("scored").to_bits(), s12.to_bits());
+                assert_doc_id_projection(&hit.fields, hit.key.as_str());
+            }
+            assert!(old_first.next_cursor.is_some());
+            assert!(old_first.aggregation.is_none());
+
+            let new_snapshot = {
+                let mut writer = fixture.writer();
+                for index in [0usize, 4, 9] {
+                    writer
+                        .apply(MutationRequest::delete(
+                            DocumentKey::new(bounded_key(index)).expect("key"),
+                        ))
+                        .expect("delete");
+                }
+                writer
+                    .apply(MutationRequest::insert(document(500)))
+                    .expect("insert");
+                let outcome = writer.commit().expect("commit");
+                assert!(outcome.generation > 2);
+                writer.refresh().expect("refresh")
+            };
+            let new_slots: u64 = new_snapshot.segments().iter().map(|s| s.doc_count()).sum();
+            assert_eq!(new_slots, 13);
+            let (new_first, new_first_work) = measure_unified(|| run_on(&new_snapshot), false);
+            assert_eq!(new_first_work, (13, 13, 0), "PIT new first");
+            assert_eq!(new_first.total_hits, 10);
+            assert_eq!(new_first.generation, Some(3));
+            assert_eq!(new_first.view_ordinal, 0);
+            assert_eq!(
+                new_first
+                    .hits
+                    .iter()
+                    .map(|h| h.key.as_str().to_owned())
+                    .collect::<Vec<_>>(),
+                vec!["doc000001", "doc000002", "doc000003"]
+            );
+            let s10 = 0.0_f64 + ((1.0_f64 + 0.5 / (10.0 + 0.5)).ln() * 2.2 / 2.2);
+            for hit in &new_first.hits {
+                assert_eq!(hit.score.expect("scored").to_bits(), s10.to_bits());
+                assert_doc_id_projection(&hit.fields, hit.key.as_str());
+            }
+            assert!(new_first.next_cursor.is_some());
+            assert!(new_first.aggregation.is_none());
+
+            let (new_repeat, new_repeat_work) = measure_unified(|| run_on(&new_snapshot), false);
+            assert_eq!(new_repeat_work, (0, 0, 0), "PIT new repeat");
+            assert_eq!(new_repeat, new_first);
+            let (old_repeat, old_repeat_work) = measure_unified(|| run_on(&old), false);
+            assert_eq!(old_repeat_work, (0, 0, 0), "PIT old repeat");
+            assert_eq!(old_repeat, old_first);
+        }
+    }
+
+    /// Local frozen scalar BM25 oracle (independent of the production scorer).
+    fn c_frozen_bm25(tf: u64, df: u64, n: u64, dl: u64, avgdl: f64) -> f64 {
+        if tf == 0 || n == 0 || avgdl <= 0.0 {
+            return 0.0;
+        }
+        let tf = tf as f64;
+        let df = df as f64;
+        let n = n as f64;
+        let dl = dl as f64;
+        let idf = (1.0 + (n - df + 0.5) / (df + 0.5)).ln();
+        let denominator = tf + 1.2 * (1.0 - 0.75 + 0.75 * dl / avgdl);
+        idf * (tf * (1.2 + 1.0)) / denominator
+    }
+
+    fn q02_run(
+        fixture: &Fixture,
+        request: &UnifiedRequest,
+        limits: SearchLimits,
+        force: bool,
+    ) -> (SearchResult<UnifiedResponse>, (u64, u64, u64), u64, u64) {
+        reset_work_counts();
+        perf07b_observation::reset();
+        let result = {
+            let _forced = force.then(ForceCLocal::install);
+            run_with(fixture, request, limits, TopKDuplicateConfig::default())
+        };
+        let work = c_work();
+        let counts = perf07b_observation::counts();
+        (result, work, counts.position_varints, counts.cache_hits)
+    }
+
+    // Q02 — resource payloads and recovery, exactly fifteen searches.
+    #[test]
+    fn perf07c_q02_resource_payloads_and_recovery() {
+        let fixture = Fixture::new(&[body_documents(12)]);
+        let request = request_asc(term_body(), 10);
+        let x = q02_limits(36, 1536, 30);
+        let e = q02_limits(35, 1536, 30);
+        let b = q02_limits(36, 1535, 30);
+        let s = q02_limits(36, 1536, 29);
+        let mut searches = 0usize;
+
+        // 1. Normal X control primes C and B.
+        let (result, work, positions, hits) = q02_run(&fixture, &request, x, false);
+        searches += 1;
+        let control = result.expect("control");
+        assert_eq!(work, (12, 12, 0), "call1 C first");
+        assert_eq!(positions, 150, "call1 positional reads");
+        assert_eq!(hits, 0, "call1 B cold");
+        assert_eq!(control.total_hits, 12);
+        assert_eq!(
+            control
+                .hits
+                .iter()
+                .map(|h| h.key.as_str().to_owned())
+                .collect::<Vec<_>>(),
+            expected_ascending_keys(12, 10)
+        );
+        assert_eq!(control.generation, Some(1));
+        assert_eq!(control.view_ordinal, 0);
+        assert!(control.next_cursor.is_some());
+        assert!(control.aggregation.is_none());
+        for (index, hit) in control.hits.iter().enumerate() {
+            assert_doc_id_projection(&hit.fields, hit.key.as_str());
+            let tf = 1 + (index as u64) % 4;
+            let dl = tf + (index as u64) % 5;
+            let expected = c_frozen_bm25(tf, 12, 12, dl, 4.25);
+            assert_eq!(
+                hit.score.expect("scored").to_bits(),
+                expected.to_bits(),
+                "call1 doc {index} score bits"
+            );
+        }
+
+        // 2. Forced C-local E error.
+        let (result, work, positions, hits) = q02_run(&fixture, &request, e, true);
+        searches += 1;
+        q02_error(result, (35, 36), "forced E");
+        assert_eq!(work, (12, 12, 0), "forced E C work");
+        assert_eq!((positions, hits), (0, 1), "forced E B warm");
+
+        // 3. Recovery.
+        let (result, work, positions, hits) = q02_run(&fixture, &request, x, false);
+        searches += 1;
+        let recovered = result.expect("recovery 1");
+        assert_eq!(work, (0, 0, 0), "recovery 1 C zero");
+        assert_eq!((positions, hits), (0, 1), "recovery 1 B warm");
+        c3_assert_full_response(&recovered, &control, "recovery 1");
+
+        // 4. Warm E error.
+        let (result, work, positions, hits) = q02_run(&fixture, &request, e, false);
+        searches += 1;
+        q02_error(result, (35, 36), "warm E");
+        assert_eq!(work, (0, 0, 0), "warm E C zero");
+        assert_eq!((positions, hits), (0, 1), "warm E B warm");
+
+        // 5. Recovery.
+        let (result, work, positions, hits) = q02_run(&fixture, &request, x, false);
+        searches += 1;
+        let recovered = result.expect("recovery 2");
+        assert_eq!(work, (0, 0, 0), "recovery 2 C zero");
+        assert_eq!((positions, hits), (0, 1), "recovery 2 B warm");
+        c3_assert_full_response(&recovered, &control, "recovery 2");
+
+        // 6. Forced C-local B error.
+        let (result, work, positions, hits) = q02_run(&fixture, &request, b, true);
+        searches += 1;
+        q02_error(result, (1535, 1536), "forced B");
+        assert_eq!(work, (12, 12, 0), "forced B C work");
+        assert_eq!((positions, hits), (0, 1), "forced B B warm");
+
+        // 7. Recovery.
+        let (result, work, positions, hits) = q02_run(&fixture, &request, x, false);
+        searches += 1;
+        let recovered = result.expect("recovery 3");
+        assert_eq!(work, (0, 0, 0), "recovery 3 C zero");
+        assert_eq!((positions, hits), (0, 1), "recovery 3 B warm");
+        c3_assert_full_response(&recovered, &control, "recovery 3");
+
+        // 8. Warm B error.
+        let (result, work, positions, hits) = q02_run(&fixture, &request, b, false);
+        searches += 1;
+        q02_error(result, (1535, 1536), "warm B");
+        assert_eq!(work, (0, 0, 0), "warm B C zero");
+        assert_eq!((positions, hits), (0, 1), "warm B B warm");
+
+        // 9. Recovery.
+        let (result, work, positions, hits) = q02_run(&fixture, &request, x, false);
+        searches += 1;
+        let recovered = result.expect("recovery 4");
+        assert_eq!(work, (0, 0, 0), "recovery 4 C zero");
+        assert_eq!((positions, hits), (0, 1), "recovery 4 B warm");
+        c3_assert_full_response(&recovered, &control, "recovery 4");
+
+        // 10. Forced C-local S error.
+        let (result, work, positions, hits) = q02_run(&fixture, &request, s, true);
+        searches += 1;
+        q02_error(result, (29, 30), "forced S");
+        assert_eq!(work, (12, 12, 0), "forced S C work");
+        assert_eq!((positions, hits), (0, 1), "forced S B warm");
+
+        // 11. Recovery.
+        let (result, work, positions, hits) = q02_run(&fixture, &request, x, false);
+        searches += 1;
+        let recovered = result.expect("recovery 5");
+        assert_eq!(work, (0, 0, 0), "recovery 5 C zero");
+        assert_eq!((positions, hits), (0, 1), "recovery 5 B warm");
+        c3_assert_full_response(&recovered, &control, "recovery 5");
+
+        // 12. Warm S error.
+        let (result, work, positions, hits) = q02_run(&fixture, &request, s, false);
+        searches += 1;
+        q02_error(result, (29, 30), "warm S");
+        assert_eq!(work, (0, 0, 0), "warm S C zero");
+        assert_eq!((positions, hits), (0, 1), "warm S B warm");
+
+        // 13. Recovery.
+        let (result, work, positions, hits) = q02_run(&fixture, &request, x, false);
+        searches += 1;
+        let recovered = result.expect("recovery 6");
+        assert_eq!(work, (0, 0, 0), "recovery 6 C zero");
+        assert_eq!((positions, hits), (0, 1), "recovery 6 B warm");
+        c3_assert_full_response(&recovered, &control, "recovery 6");
+
+        // 14. Forced C-local X success.
+        let (result, work, positions, hits) = q02_run(&fixture, &request, x, true);
+        searches += 1;
+        let forced = result.expect("forced X");
+        assert_eq!(work, (12, 12, 0), "forced X C work");
+        assert_eq!((positions, hits), (0, 1), "forced X B warm");
+        c3_assert_full_response(&forced, &control, "forced X");
+
+        // 15. Warm normal X success.
+        let (result, work, positions, hits) = q02_run(&fixture, &request, x, false);
+        searches += 1;
+        let warm = result.expect("warm X");
+        assert_eq!(work, (0, 0, 0), "warm X C zero");
+        assert_eq!((positions, hits), (0, 1), "warm X B warm");
+        c3_assert_full_response(&warm, &control, "warm X");
+
+        assert_eq!(searches, 15, "Q02 exactly fifteen searches");
+        eprintln!("PERF07C Q02 searches={searches}");
+    }
+
+    fn q03_run(
+        fixture: &Fixture,
+        request: &UnifiedRequest,
+        config: TopKDuplicateConfig,
+        cancel: &dyn Cancellation,
+        force: bool,
+    ) -> (SearchResult<UnifiedResponse>, (u64, u64, u64), u64, u64) {
+        reset_work_counts();
+        perf07b_observation::reset();
+        let result = {
+            let _forced = force.then(ForceCLocal::install);
+            fixture.searcher(SearchLimits::default(), config).search(
+                request,
+                &Budgets::new(),
+                cancel,
+            )
+        };
+        let work = c_work();
+        let counts = perf07b_observation::counts();
+        (result, work, counts.position_varints, counts.cache_hits)
+    }
+
+    // Q03 — every cancellation point, exact poll-count parity.
+    #[test]
+    fn perf07c_q03_cancel_poll_parity() {
+        let fixture = Fixture::new(&[body_documents(40)]);
+        let request = request_asc(term_body(), 3);
+        let config = exact_set_config_threshold_one();
+        let mut searches = 0usize;
+
+        // 1. Healthy control primes B and C.
+        crate::search::score::c3_score_observation::reset();
+        let (result, work, positions, hits) =
+            q03_run(&fixture, &request, config, &NeverCancel, false);
+        searches += 1;
+        let control = result.expect("control");
+        assert_eq!(work, (40, 40, 0), "control C first");
+        assert_eq!((positions, hits), (500, 0), "control B cold");
+        assert_eq!(control.total_hits, 40);
+        assert_eq!(
+            control
+                .hits
+                .iter()
+                .map(|h| h.key.as_str().to_owned())
+                .collect::<Vec<_>>(),
+            vec!["doc000000", "doc000001", "doc000002"]
+        );
+        assert_eq!(control.generation, Some(1));
+        assert_eq!(control.view_ordinal, 0);
+        assert!(control.next_cursor.is_some());
+        assert!(control.aggregation.is_none());
+        for (index, hit) in control.hits.iter().enumerate() {
+            assert_doc_id_projection(&hit.fields, hit.key.as_str());
+            let (tf, dl) = match index {
+                0 => (1, 1),
+                1 => (2, 3),
+                _ => (3, 5),
+            };
+            let expected = c_frozen_bm25(tf, 40, 40, dl, 4.5);
+            assert_eq!(
+                hit.score.expect("scored").to_bits(),
+                expected.to_bits(),
+                "control doc {index} score bits"
+            );
+        }
+        assert_eq!(
+            crate::search::score::c3_score_observation::calls(),
+            3,
+            "control actual BM25 calls"
+        );
+
+        // 2. Healthy forced-C-local probe with cancel_at 0 measures P.
+        let probe = CancelAfter {
+            polls: AtomicU64::new(0),
+            cancel_at: 0,
+        };
+        let (result, work, positions, hits) = q03_run(&fixture, &request, config, &probe, true);
+        searches += 1;
+        let p = probe.polls.load(Ordering::Relaxed);
+        assert!(p > 0 && p <= 4096, "forced probe poll count in range: {p}");
+        let forced_probe = result.expect("forced probe");
+        assert_eq!(work, (40, 40, 0), "forced probe C");
+        assert_eq!((positions, hits), (0, 1), "forced probe B warm");
+        c3_assert_full_response(&forced_probe, &control, "forced probe");
+
+        // 3. Healthy warm probe requires exactly P polls and zero C work.
+        let warm_probe_cancel = CancelAfter {
+            polls: AtomicU64::new(0),
+            cancel_at: 0,
+        };
+        let (result, work, positions, hits) =
+            q03_run(&fixture, &request, config, &warm_probe_cancel, false);
+        searches += 1;
+        assert_eq!(
+            warm_probe_cancel.polls.load(Ordering::Relaxed),
+            p,
+            "warm probe P"
+        );
+        let warm_probe = result.expect("warm probe");
+        assert_eq!(work, (0, 0, 0), "warm probe C zero");
+        assert_eq!((positions, hits), (0, 1), "warm probe B warm");
+        c3_assert_full_response(&warm_probe, &control, "warm probe");
+
+        // 4. Sweep every cancellation point in both modes.
+        let mut pairs = 0usize;
+        for cancel_at in 1..=p + 1 {
+            let forced_cancel = CancelAfter {
+                polls: AtomicU64::new(0),
+                cancel_at,
+            };
+            let (forced, forced_work, forced_positions, _) =
+                q03_run(&fixture, &request, config, &forced_cancel, true);
+            searches += 1;
+            let forced_polls = forced_cancel.polls.load(Ordering::Relaxed);
+
+            let warm_cancel = CancelAfter {
+                polls: AtomicU64::new(0),
+                cancel_at,
+            };
+            let (warm, warm_work, warm_positions, _) =
+                q03_run(&fixture, &request, config, &warm_cancel, false);
+            searches += 1;
+            let warm_polls = warm_cancel.polls.load(Ordering::Relaxed);
+            assert_eq!(
+                forced_polls, warm_polls,
+                "cancel_at={cancel_at}: poll parity"
+            );
+            assert_eq!(
+                forced_positions, 0,
+                "cancel_at={cancel_at}: forced positions"
+            );
+            assert_eq!(warm_positions, 0, "cancel_at={cancel_at}: warm positions");
+            assert_eq!(warm_work, (0, 0, 0), "cancel_at={cancel_at}: warm C zero");
+            if cancel_at <= p {
+                assert!(
+                    matches!(forced, Err(SearchError::Cancelled)),
+                    "cancel_at={cancel_at}: forced Cancelled"
+                );
+                assert!(
+                    matches!(warm, Err(SearchError::Cancelled)),
+                    "cancel_at={cancel_at}: warm Cancelled"
+                );
+            } else {
+                let forced = forced.expect("final point forced success");
+                let warm = warm.expect("final point warm success");
+                c3_assert_full_response(&forced, &control, "final point forced");
+                c3_assert_full_response(&warm, &control, "final point warm");
+                assert_eq!(forced_work, (40, 40, 0), "final point forced C");
+            }
+            pairs += 1;
+        }
+        assert_eq!(pairs as u64, p + 1, "every cancellation point executed");
+
+        // 5. Already-cancelled forced and normal: Cancelled with no C work.
+        for force in [true, false] {
+            let cancelled = CancellationFlag::new();
+            cancelled.cancel();
+            let (result, work, positions, hits) =
+                q03_run(&fixture, &request, config, &cancelled, force);
+            searches += 1;
+            assert!(matches!(result, Err(SearchError::Cancelled)));
+            assert_eq!(work, (0, 0, 0), "already-cancelled C zero");
+            assert_eq!((positions, hits), (0, 0), "already-cancelled B untouched");
+        }
+
+        // 6. Healthy normal recovery.
+        crate::search::score::c3_score_observation::reset();
+        let (result, work, positions, hits) =
+            q03_run(&fixture, &request, config, &NeverCancel, false);
+        searches += 1;
+        let recovered = result.expect("recovery");
+        assert_eq!(work, (0, 0, 0), "recovery C zero");
+        assert_eq!((positions, hits), (0, 1), "recovery B warm");
+        c3_assert_full_response(&recovered, &control, "recovery");
+        assert_eq!(
+            crate::search::score::c3_score_observation::calls(),
+            3,
+            "recovery actual BM25 calls"
+        );
+
+        assert_eq!(searches as u64, 2 * p + 8, "Q03 search count 2P+8");
+        eprintln!("PERF07C Q03 P={p} searches={searches}");
+    }
 }
 // C2_TESTS_CLOSE_MARKER

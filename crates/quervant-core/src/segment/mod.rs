@@ -16,6 +16,7 @@ pub mod error;
 pub mod format;
 pub(crate) mod json_paths;
 pub mod limits;
+pub(crate) mod live_docs;
 pub mod manifest;
 pub(crate) mod metadata;
 pub mod model;

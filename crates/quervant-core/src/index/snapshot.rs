@@ -14,6 +14,7 @@
 //! [`SegmentSnapshot::bytes`].
 
 use std::collections::BTreeSet;
+#[cfg(test)]
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -21,6 +22,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use quervant_objectstore::ContentDescriptor;
 
 use crate::contract::document::DocumentKey;
+use crate::segment::live_docs::{self, LiveDocsCache, LiveDocsView};
 use crate::segment::metadata::MetadataBudget;
 use crate::segment::reader::VerifiedSegmentState;
 use crate::segment::{SegmentLimits, SegmentReader, TimeBounds};
@@ -300,6 +302,11 @@ enum SlotState {
 struct SegmentCacheSlot {
     state: Mutex<SlotState>,
     ready: Condvar,
+    /// PERF-07-C: optional, nonblocking retained effective live flags for this
+    /// exact snapshot segment. The inline control fields are part of the
+    /// snapshot's fixed per-segment slot array and are not charged to the
+    /// retained-payload account; only the retained `bool` payload is metered.
+    effective_live: LiveDocsCache,
 }
 
 impl SegmentCacheSlot {
@@ -307,6 +314,7 @@ impl SegmentCacheSlot {
         Self {
             state: Mutex::new(SlotState::Empty),
             ready: Condvar::new(),
+            effective_live: LiveDocsCache::new(),
         }
     }
 }
@@ -737,8 +745,75 @@ impl ReaderSnapshot {
         )?)
     }
 
-    /// The effective live flags for one segment: the segment's own live bitmap
-    /// intersected with the generation mask, if present.
+    /// The prepared effective live flags for one segment: the segment's own live
+    /// bitmap intersected with the generation mask, if present.
+    ///
+    /// Both validation of the supplied guard's binding/index and the optional
+    /// effective retention live in this exact snapshot. A `Ready` effective entry
+    /// is returned by borrow with **zero** flag decoding, intersection or recount.
+    ///
+    /// # Errors
+    ///
+    /// [`IndexError::SegmentOutOfRange`], [`IndexError::CorruptCommittedState`] for
+    /// a foreign guard, or the authoritative codec/metadata error.
+    pub(crate) fn prepared_effective_live_docs<'a>(
+        &'a self,
+        index: usize,
+        guard: &'a GuardedSegmentReader,
+    ) -> IndexResult<LiveDocsView<'a>> {
+        if index >= self.segments.len() {
+            return Err(IndexError::SegmentOutOfRange {
+                index,
+                count: self.segments.len(),
+            });
+        }
+        // Binding validation precedes any cache lookup (and the test-only bypass).
+        if guard.snapshot_binding() != self.binding_id || guard.segment_index() != index {
+            return Err(IndexError::CorruptCommittedState {
+                detail: "effective live reader does not match snapshot".to_owned(),
+            });
+        }
+        let reader = guard.reader();
+        let Some(mask) = self.live_mask(index) else {
+            // No mask: the physical prepared view is already exactly effective and
+            // the effective cell stays Empty.
+            return Ok(reader.prepared_live_docs()?);
+        };
+        let slot = &self.slots[index];
+        let retention_eligible = reader.live_docs_retention_eligible();
+        slot.effective_live
+            .prepare(retention_eligible, |retain| {
+                // Obtain successful physical preparation first.
+                let base = reader.prepared_live_docs()?;
+                let budget = if retain {
+                    Some(&self.metadata_budget)
+                } else {
+                    None
+                };
+                let flags = base.iter().zip(mask.iter()).map(|(live, masked)| {
+                    live_docs::record_intersection();
+                    *live && *masked
+                });
+                live_docs::build_live_candidate(
+                    flags,
+                    budget,
+                    self.segment_limits.max_single_allocation(),
+                )
+            })
+            .map_err(IndexError::from)
+    }
+
+    /// Test-only access to one segment's effective prepared-live cache.
+    #[cfg(test)]
+    pub(crate) fn effective_live_cache_for_test(&self, index: usize) -> &LiveDocsCache {
+        &self.slots[index].effective_live
+    }
+
+    /// Test-only legacy reference: the pre-PERF-07-C decode/zip implementation.
+    ///
+    /// This is never a production query path; it exists only to preserve the
+    /// historical membership/count oracle and its observations for old tests.
+    #[cfg(test)]
     pub(crate) fn effective_live_docs(
         &self,
         index: usize,
@@ -756,7 +831,10 @@ impl ReaderSnapshot {
                 let combined: Vec<bool> = base
                     .iter()
                     .zip(mask.iter())
-                    .map(|(live, masked)| *live && *masked)
+                    .map(|(live, masked)| {
+                        live_docs::record_intersection();
+                        *live && *masked
+                    })
                     .collect();
                 Ok(Rc::new(combined))
             }
@@ -828,6 +906,34 @@ impl ReaderSnapshot {
             reader_copy_limit,
             metadata_cap,
         )
+    }
+
+    /// Build a snapshot with generation-specific masks and an independent
+    /// retained-metadata cap.
+    ///
+    /// Test-only: production masked construction always sets
+    /// `metadata_cap = reader_copy_limit`. This goes through the real
+    /// [`ReaderSnapshot::new_with_masks`] validation and replaces the empty
+    /// retained-metadata budget before any reader is acquired.
+    #[cfg(test)]
+    pub(crate) fn for_test_with_masks(
+        segments: Vec<SegmentSnapshot>,
+        masks: Vec<Option<Arc<Vec<bool>>>>,
+        segment_limits: SegmentLimits,
+        reader_copy_limit: u64,
+        metadata_cap: u64,
+    ) -> IndexResult<Self> {
+        let mut snapshot = Self::new_with_masks(
+            None,
+            0,
+            segments,
+            masks,
+            segment_limits,
+            PinCounter::new(1).expect("pin counter"),
+            reader_copy_limit,
+        )?;
+        snapshot.metadata_budget = MetadataBudget::new(metadata_cap);
+        Ok(snapshot)
     }
 
     /// Currently reserved retained-metadata bytes.
@@ -2873,5 +2979,1691 @@ mod verified_state_cache {
         drop(guard);
         assert_eq!(snapshot.reader_copy_used(), 0);
         assert!(snapshot.metadata_used() > 0);
+    }
+
+    // -----------------------------------------------------------------------
+    // PERF-07-C — snapshot-prepared effective-live membership
+    // -----------------------------------------------------------------------
+
+    use crate::segment::SegmentError;
+    use crate::segment::live_docs::{
+        self, ForceCLocal, LiveDocsCacheState, LiveWorkCounts, capture_work_counts,
+        reset_work_counts,
+    };
+
+    /// The literal nine-slot physical fixture flags (physical id order).
+    const P: [bool; 9] = [true, false, true, true, false, true, false, true, true];
+    const M1: [bool; 9] = [true, true, false, true, true, false, true, false, true];
+    const M2: [bool; 9] = [false, false, true, false, true, true, false, true, false];
+    const P_M1: [bool; 9] = [true, false, false, true, false, false, false, false, true];
+    const P_M2: [bool; 9] = [false, false, true, false, false, true, false, true, false];
+    const NINE_TRUE: [bool; 9] = [true; 9];
+    const NINE_FALSE: [bool; 9] = [false; 9];
+    const EIGHT_TRUE: [bool; 8] = [true; 8];
+
+    fn live_segment(flags: &[bool]) -> (Vec<u8>, u64) {
+        let mut builder = SegmentBuilder::new(fixture_schema(), AnalyzerRegistry::builtin())
+            .expect("builder")
+            .with_layout(Layout::Insertion);
+        for (index, live) in flags.iter().enumerate() {
+            let mut doc =
+                SegmentDocument::new(DocumentKey::new(format!("pc{index:06}")).expect("key"))
+                    .with_live(*live);
+            doc.insert(
+                "body",
+                FieldValues::Single(FieldValue::Text("alpha beta gamma".to_owned())),
+            )
+            .expect("body");
+            builder.add_document(doc).expect("add");
+        }
+        let built = builder.build().expect("build");
+        (built.bytes, flags.len() as u64)
+    }
+
+    fn masked_snapshot(
+        bytes: Vec<u8>,
+        doc_count: u64,
+        mask: Option<Vec<bool>>,
+        metadata_cap: u64,
+    ) -> ReaderSnapshot {
+        ReaderSnapshot::for_test_with_masks(
+            vec![segment_snapshot(bytes, doc_count, "c-live")],
+            vec![mask.map(Arc::new)],
+            SegmentLimits::default(),
+            1 << 22,
+            metadata_cap,
+        )
+        .expect("masked snapshot")
+    }
+
+    /// PERF-07-C RED bridge. `RED_C` uses the legacy effective accessor; after
+    /// implementation this single helper switches to the prepared accessor. The
+    /// marked R01 body is never edited.
+    fn perf07c_probe(snapshot: &ReaderSnapshot, index: usize) -> Vec<bool> {
+        let guard = snapshot.open_segment_reader(index).expect("probe guard");
+        let view = snapshot
+            .prepared_effective_live_docs(index, &guard)
+            .expect("prepared live");
+        view.as_slice().to_vec()
+    }
+
+    /// One prepared-view observation for the structural matrix rows.
+    struct ViewProbe {
+        flags: Vec<bool>,
+        ptr: usize,
+        count: u64,
+        slots: usize,
+        all_live: bool,
+        work: LiveWorkCounts,
+    }
+
+    fn probe_view(snapshot: &ReaderSnapshot, index: usize, force: bool) -> ViewProbe {
+        let guard = snapshot.open_segment_reader(index).expect("probe guard");
+        let view = {
+            let _forced = force.then(ForceCLocal::install);
+            snapshot
+                .prepared_effective_live_docs(index, &guard)
+                .expect("prepared live")
+        };
+        let probe = ViewProbe {
+            flags: view.as_slice().to_vec(),
+            ptr: view.as_slice().as_ptr() as usize,
+            count: view.live_count(),
+            slots: view.slot_count(),
+            all_live: view.all_live(),
+            work: capture_work_counts(),
+        };
+        drop(view);
+        probe
+    }
+
+    fn assert_work(counts: LiveWorkCounts, expected: (u64, u64, u64), label: &str) {
+        assert_eq!(
+            (
+                counts.decode_flags,
+                counts.intersection_flags,
+                counts.summary_scan_flags
+            ),
+            expected,
+            "{label}: observed slot work"
+        );
+    }
+
+    // PERF07C_RED_WITNESS_BEGIN
+    #[test]
+    fn perf07c_r01_warm_effective_preparation_elides_slot_work() {
+        let (bytes, doc_count) = live_segment(&P);
+        let snapshot = masked_snapshot(bytes, doc_count, Some(M1.to_vec()), 1 << 22);
+
+        reset_work_counts();
+        let first = perf07c_probe(&snapshot, 0);
+        let first_work = capture_work_counts();
+        assert_eq!(first, P_M1.to_vec());
+        assert_work(first_work, (9, 9, 0), "first");
+
+        reset_work_counts();
+        let repeat = perf07c_probe(&snapshot, 0);
+        let repeat_work = capture_work_counts();
+        assert_eq!(repeat, P_M1.to_vec());
+        assert_work(repeat_work, (0, 0, 0), "warm repeat");
+    }
+    // PERF07C_RED_WITNESS_END
+
+    type R02Row = (&'static [bool], Option<&'static [bool]>, &'static [bool]);
+
+    // R02 — literal membership/count/all-live matrix and pointer reuse.
+    #[test]
+    fn perf07c_r02_literal_membership_and_summary_matrix() {
+        let rows: [R02Row; 10] = [
+            (&[], None, &[]),
+            (&[true], None, &[true]),
+            (&[false], None, &[false]),
+            (&EIGHT_TRUE, None, &EIGHT_TRUE),
+            (&NINE_TRUE, None, &NINE_TRUE),
+            (&P, None, &P),
+            (&P, Some(&M1), &P_M1),
+            (&P, Some(&M2), &P_M2),
+            (&P, Some(&NINE_FALSE), &NINE_FALSE),
+            (&NINE_TRUE, Some(&NINE_TRUE), &NINE_TRUE),
+        ];
+        let mut decode_total = 0u64;
+        let mut intersection_total = 0u64;
+        for (row_index, (physical, mask, expected)) in rows.iter().enumerate() {
+            let slots = physical.len();
+            let count = expected.iter().filter(|flag| **flag).count() as u64;
+            let all_live = count == slots as u64;
+            let (bytes, doc_count) = live_segment(physical);
+            let snapshot = masked_snapshot(bytes, doc_count, mask.map(|m| m.to_vec()), 1 << 22);
+            let masked = mask.is_some();
+            let expected_first = (slots as u64, if masked { slots as u64 } else { 0 }, 0u64);
+
+            reset_work_counts();
+            let first = probe_view(&snapshot, 0, false);
+            assert_eq!(first.flags, *expected, "row {row_index}: first flags");
+            assert_eq!(first.slots, slots, "row {row_index}: slots");
+            assert_eq!(first.count, count, "row {row_index}: count");
+            assert_eq!(first.all_live, all_live, "row {row_index}: all live");
+            assert_work(
+                first.work,
+                expected_first,
+                &format!("row {row_index} first"),
+            );
+            decode_total += first.work.decode_flags;
+            intersection_total += first.work.intersection_flags;
+            let charge_after_first = snapshot.metadata_used();
+            let state = snapshot.effective_live_cache_for_test(0).state_for_test();
+            assert_eq!(
+                state,
+                if masked {
+                    LiveDocsCacheState::Ready
+                } else {
+                    LiveDocsCacheState::Empty
+                },
+                "row {row_index}: effective cache state"
+            );
+
+            reset_work_counts();
+            let repeat = probe_view(&snapshot, 0, false);
+            assert_eq!(repeat.flags, *expected, "row {row_index}: repeat flags");
+            assert_eq!(repeat.count, count, "row {row_index}: repeat count");
+            assert_eq!(repeat.slots, slots, "row {row_index}: repeat slots");
+            assert_eq!(
+                repeat.all_live, all_live,
+                "row {row_index}: repeat all live"
+            );
+            assert_work(repeat.work, (0, 0, 0), &format!("row {row_index} repeat"));
+            assert_eq!(
+                snapshot.metadata_used(),
+                charge_after_first,
+                "row {row_index}: warm reuse adds no charge"
+            );
+            if masked && slots > 0 {
+                assert_eq!(
+                    repeat.ptr, first.ptr,
+                    "row {row_index}: retained pointer reuse"
+                );
+            }
+
+            reset_work_counts();
+            let forced = probe_view(&snapshot, 0, true);
+            assert_eq!(forced.flags, *expected, "row {row_index}: forced flags");
+            assert_eq!(forced.count, count, "row {row_index}: forced count");
+            assert_eq!(
+                forced.all_live, all_live,
+                "row {row_index}: forced all live"
+            );
+            assert_work(
+                forced.work,
+                expected_first,
+                &format!("row {row_index} forced"),
+            );
+            decode_total += forced.work.decode_flags;
+            intersection_total += forced.work.intersection_flags;
+            assert_eq!(
+                snapshot.metadata_used(),
+                charge_after_first,
+                "row {row_index}: forced control leaves charge unchanged"
+            );
+            assert_eq!(
+                snapshot.effective_live_cache_for_test(0).state_for_test(),
+                if masked {
+                    LiveDocsCacheState::Ready
+                } else {
+                    LiveDocsCacheState::Empty
+                },
+                "row {row_index}: forced control leaves state unchanged"
+            );
+            if masked && slots > 0 {
+                assert_ne!(
+                    forced.ptr, first.ptr,
+                    "row {row_index}: forced result is local"
+                );
+            }
+        }
+        assert_eq!((decode_total, intersection_total, 0u64), (128, 72, 0));
+
+        // Separately counted legacy-reference comparison (not part of the 30 calls).
+        let (bytes, doc_count) = live_segment(&P);
+        let snapshot = masked_snapshot(bytes, doc_count, Some(M1.to_vec()), 1 << 22);
+        reset_work_counts();
+        let guard = snapshot.open_segment_reader(0).expect("legacy guard");
+        let legacy = snapshot
+            .effective_live_docs(0, guard.reader())
+            .expect("legacy flags");
+        let legacy_view = live_docs::LiveDocsView::from_test_flags(legacy);
+        let legacy_work = capture_work_counts();
+        assert_eq!(legacy_view.as_slice(), &P_M1);
+        assert_eq!(legacy_view.live_count(), 3);
+        assert_work(legacy_work, (9, 9, 9), "legacy reference");
+    }
+
+    fn snapshot_with_identity(
+        bytes: Vec<u8>,
+        doc_count: u64,
+        segment_id: &str,
+        generation: u64,
+        view: u64,
+        mask: Option<Vec<bool>>,
+    ) -> ReaderSnapshot {
+        ReaderSnapshot::new_with_masks(
+            Some(generation),
+            view,
+            vec![segment_snapshot(bytes, doc_count, segment_id)],
+            vec![mask.map(Arc::new)],
+            SegmentLimits::default(),
+            PinCounter::new(1).expect("pins"),
+            1 << 22,
+        )
+        .expect("snapshot")
+    }
+
+    fn cold_prepare(snapshot: &ReaderSnapshot, index: usize) -> ViewProbe {
+        reset_work_counts();
+        probe_view(snapshot, index, false)
+    }
+
+    fn physical_state(snapshot: &ReaderSnapshot) -> LiveDocsCacheState {
+        let guard = snapshot.open_segment_reader(0).expect("state guard");
+        guard
+            .reader()
+            .prepared_live_cache_for_test()
+            .state_for_test()
+    }
+
+    // R03 — identities, masks, owners and binding validation.
+    #[test]
+    fn perf07c_r03_owner_binding_and_mask_validation() {
+        let (p_bytes, p_docs) = live_segment(&P);
+        let (d_bytes, d_docs) = live_segment(&NINE_TRUE);
+        let a = Arc::new(snapshot_with_identity(
+            p_bytes.clone(),
+            p_docs,
+            "c-shared",
+            1,
+            1,
+            Some(M1.to_vec()),
+        ));
+        let b = Arc::new(snapshot_with_identity(
+            p_bytes.clone(),
+            p_docs,
+            "c-shared",
+            2,
+            2,
+            Some(M2.to_vec()),
+        ));
+        let c = Arc::new(snapshot_with_identity(
+            p_bytes.clone(),
+            p_docs,
+            "c-shared",
+            1,
+            1,
+            Some(M2.to_vec()),
+        ));
+        let d = Arc::new(snapshot_with_identity(
+            d_bytes,
+            d_docs,
+            "c-shared",
+            1,
+            1,
+            Some(M1.to_vec()),
+        ));
+
+        let mut cold = (0u64, 0u64, 0u64);
+        let mut repeat_total = (0u64, 0u64, 0u64);
+        let mut ptrs = Vec::new();
+        for (label, snapshot, expected) in [
+            ("A", &a, &P_M1),
+            ("B", &b, &P_M2),
+            ("C", &c, &P_M2),
+            (
+                "D",
+                &d,
+                &[true, true, false, true, true, false, true, false, true],
+            ),
+        ] {
+            let first = cold_prepare(snapshot, 0);
+            assert_eq!(&first.flags, expected, "{label}: first flags");
+            assert_work(first.work, (9, 9, 0), &format!("{label}: cold preparation"));
+            cold.0 += first.work.decode_flags;
+            cold.1 += first.work.intersection_flags;
+            cold.2 += first.work.summary_scan_flags;
+            let second = cold_prepare(snapshot, 0);
+            assert_eq!(&second.flags, expected, "{label}: repeat flags");
+            assert_work(second.work, (0, 0, 0), &format!("{label}: repeat"));
+            assert_eq!(second.ptr, first.ptr, "{label}: same-owner pointer reuse");
+            repeat_total.0 += second.work.decode_flags;
+            repeat_total.1 += second.work.intersection_flags;
+            repeat_total.2 += second.work.summary_scan_flags;
+            ptrs.push(first.ptr);
+        }
+        // A prepared once more through an Arc clone (the fifth repeat).
+        let a_clone = Arc::clone(&a);
+        let again = cold_prepare(&a_clone, 0);
+        assert_eq!(&again.flags, &P_M1, "A clone: flags");
+        assert_work(again.work, (0, 0, 0), "A clone: repeat");
+        repeat_total.0 += again.work.decode_flags;
+        repeat_total.1 += again.work.intersection_flags;
+        repeat_total.2 += again.work.summary_scan_flags;
+        assert_eq!(cold, (36, 36, 0), "four cold preparations: D/I/S");
+        assert_eq!(repeat_total, (0, 0, 0), "five repeats: no slot work");
+        ptrs.sort_unstable();
+        ptrs.dedup();
+        assert_eq!(ptrs.len(), 4, "distinct owners retain distinct payloads");
+
+        // Constructor validation.
+        let seg = segment_snapshot(p_bytes.clone(), p_docs, "c-err");
+        let limits = SegmentLimits::default();
+        let make = |masks: Vec<Option<Arc<Vec<bool>>>>| {
+            ReaderSnapshot::new_with_masks(
+                None,
+                0,
+                vec![seg.clone()],
+                masks,
+                limits,
+                PinCounter::new(1).expect("pins"),
+                1 << 22,
+            )
+        };
+        for masks in [vec![], vec![None, None]] {
+            match make(masks) {
+                Err(IndexError::CorruptCommittedState { detail }) => {
+                    assert_eq!(detail, "snapshot mask count does not match segment count")
+                }
+                other => panic!("expected mask-count rejection, got {other:?}"),
+            }
+        }
+        for length in [8usize, 10usize] {
+            match make(vec![Some(Arc::new(vec![true; length]))]) {
+                Err(IndexError::CorruptCommittedState { detail }) => assert_eq!(
+                    detail,
+                    "snapshot mask length does not match segment doc count"
+                ),
+                other => panic!("expected mask-length rejection, got {other:?}"),
+            }
+        }
+
+        // Foreign guard, wrong slot, and out-of-range precedence.
+        let two = ReaderSnapshot::new_with_masks(
+            None,
+            0,
+            vec![
+                segment_snapshot(p_bytes.clone(), p_docs, "c-two-a"),
+                segment_snapshot(p_bytes.clone(), p_docs, "c-two-b"),
+            ],
+            vec![Some(Arc::new(M1.to_vec())), Some(Arc::new(M1.to_vec()))],
+            SegmentLimits::default(),
+            PinCounter::new(1).expect("pins"),
+            1 << 22,
+        )
+        .expect("two-segment snapshot");
+        let a_guard = a.open_segment_reader(0).expect("A guard");
+        let two_guard = two.open_segment_reader(0).expect("two-slot guard");
+        let single_guard = c.open_segment_reader(0).expect("single guard");
+        // Warm the target cells so a lookup-before-binding bug would hit Ready.
+        let _ = cold_prepare(&b, 0);
+        let _ = cold_prepare(&two, 1);
+        let _ = cold_prepare(&c, 0);
+
+        for force in [false, true] {
+            // 1. Guard admitted by A passed to B/index0.
+            reset_work_counts();
+            let error = {
+                let _forced = force.then(ForceCLocal::install);
+                match b.prepared_effective_live_docs(0, &a_guard) {
+                    Ok(_) => panic!("foreign guard unexpectedly accepted"),
+                    Err(error) => error,
+                }
+            };
+            assert_mismatch(&error);
+            assert_work(capture_work_counts(), (0, 0, 0), "foreign guard");
+            let before = b.metadata_used();
+            assert_eq!(b.metadata_used(), before);
+
+            // 2. Guard for slot0 passed to index1 in one two-segment snapshot.
+            reset_work_counts();
+            let error = {
+                let _forced = force.then(ForceCLocal::install);
+                match two.prepared_effective_live_docs(1, &two_guard) {
+                    Ok(_) => panic!("wrong slot unexpectedly accepted"),
+                    Err(error) => error,
+                }
+            };
+            assert_mismatch(&error);
+            assert_work(capture_work_counts(), (0, 0, 0), "wrong slot");
+
+            // 3. Out-of-range index precedes binding rejection.
+            reset_work_counts();
+            let error = {
+                let _forced = force.then(ForceCLocal::install);
+                match c.prepared_effective_live_docs(1, &single_guard) {
+                    Ok(_) => panic!("out-of-range index unexpectedly accepted"),
+                    Err(error) => error,
+                }
+            };
+            assert!(matches!(
+                error,
+                IndexError::SegmentOutOfRange { index: 1, count: 1 }
+            ));
+            assert_work(capture_work_counts(), (0, 0, 0), "out of range");
+        }
+
+        // Resealed replacement bytes under A's identifiers never inherit state.
+        let mut corrupt = p_bytes.clone();
+        retamper(&mut corrupt, SectionKind::LiveDocs, |body| {
+            body[0..2].copy_from_slice(&2u16.to_le_bytes());
+        });
+        let replacement = snapshot_with_identity(corrupt, p_docs, "c-shared", 1, 1, None);
+        reset_work_counts();
+        let guard = replacement
+            .open_segment_reader(0)
+            .expect("replacement guard should open lazily");
+        match replacement.prepared_effective_live_docs(0, &guard) {
+            Ok(_) => panic!("expected live-version corruption"),
+            Err(IndexError::Segment(SegmentError::Corrupt { context, detail })) => {
+                assert_eq!(context, "live docs version");
+                assert_eq!(detail, "unsupported 2");
+            }
+            Err(other) => panic!("expected live-version corruption, got {other:?}"),
+        }
+        assert_work(capture_work_counts(), (0, 0, 0), "corrupt replacement");
+        assert_eq!(physical_state(&replacement), LiveDocsCacheState::Empty);
+        assert_eq!(
+            replacement
+                .effective_live_cache_for_test(0)
+                .state_for_test(),
+            LiveDocsCacheState::Empty
+        );
+
+        // A's warm snapshot still serves its own validated flags.
+        let warm = cold_prepare(&a, 0);
+        assert_eq!(&warm.flags, &P_M1, "A remains correct");
+        assert_work(warm.work, (0, 0, 0), "A remains warm");
+    }
+
+    fn assert_mismatch(error: &IndexError) {
+        match error {
+            IndexError::CorruptCommittedState { detail } => {
+                assert_eq!(detail, "effective live reader does not match snapshot")
+            }
+            other => panic!("expected binding mismatch, got {other:?}"),
+        }
+    }
+
+    // R04 — real retained-metadata pressure and sticky refusal.
+    #[test]
+    fn perf07c_r04_metadata_admission_and_sticky_refusal() {
+        use crate::segment::metadata::{MetadataMeter, capacity_bytes};
+
+        const ROOMY: u64 = 1 << 22;
+
+        // One roomy setup probe measures the physical/effective payload charges.
+        let (bytes, doc_count) = live_segment(&P);
+        let setup = masked_snapshot(bytes, doc_count, Some(M1.to_vec()), ROOMY);
+        let capacity = {
+            let guard = setup.open_segment_reader(0).expect("setup guard");
+            let view = setup
+                .prepared_effective_live_docs(0, &guard)
+                .expect("setup view");
+            let physical = guard
+                .reader()
+                .prepared_live_cache_for_test()
+                .retained_capacity_for_test()
+                .expect("physical capacity");
+            let effective = setup
+                .effective_live_cache_for_test(0)
+                .retained_capacity_for_test()
+                .expect("effective capacity");
+            drop(view);
+            assert_eq!(physical, effective, "equal physical/effective capacities");
+            let charge = capacity_bytes::<bool>(physical).expect("charge");
+            assert!(charge >= 9, "payload charge {charge} must be at least nine");
+            charge
+        };
+        drop(setup);
+        let c = capacity;
+
+        let mut decode = 0u64;
+        let mut intersection = 0u64;
+
+        // B0 — whole metadata cap zero: no owner admission, no pressure, no cells.
+        {
+            let (bytes, doc_count) = live_segment(&P);
+            let snapshot = masked_snapshot(bytes, doc_count, Some(M1.to_vec()), 0);
+            for call in 0..3 {
+                let probe = cold_prepare(&snapshot, 0);
+                assert_eq!(&probe.flags, &P_M1, "B0 call {call}");
+                assert_eq!(probe.count, 3);
+                assert_eq!(probe.slots, 9);
+                assert!(!probe.all_live);
+                assert_work(probe.work, (9, 9, 0), &format!("B0 call {call}"));
+                decode += probe.work.decode_flags;
+                intersection += probe.work.intersection_flags;
+                assert_eq!(
+                    physical_state(&snapshot),
+                    LiveDocsCacheState::Empty,
+                    "B0 physical cell must stay empty"
+                );
+                assert_eq!(
+                    snapshot.effective_live_cache_for_test(0).state_for_test(),
+                    LiveDocsCacheState::Empty,
+                    "B0 effective cell must stay empty"
+                );
+                assert_eq!(snapshot.metadata_used(), 0, "B0 ineligible owner");
+            }
+        }
+
+        struct PressureRow {
+            label: &'static str,
+            residual: u64,
+            first: (LiveDocsCacheState, LiveDocsCacheState),
+            repeat: (u64, u64, u64),
+            third: (u64, u64, u64),
+            retained: u64,
+        }
+        let rows = [
+            PressureRow {
+                label: "B1",
+                residual: c - 1,
+                first: (LiveDocsCacheState::Declined, LiveDocsCacheState::Declined),
+                repeat: (9, 9, 0),
+                third: (9, 9, 0),
+                retained: 0,
+            },
+            PressureRow {
+                label: "B2",
+                residual: c,
+                first: (LiveDocsCacheState::Ready, LiveDocsCacheState::Declined),
+                repeat: (0, 9, 0),
+                third: (0, 9, 0),
+                retained: c,
+            },
+            PressureRow {
+                label: "B3",
+                residual: 2 * c - 1,
+                first: (LiveDocsCacheState::Ready, LiveDocsCacheState::Declined),
+                repeat: (0, 9, 0),
+                third: (0, 9, 0),
+                retained: c,
+            },
+            PressureRow {
+                label: "B4",
+                residual: 2 * c,
+                first: (LiveDocsCacheState::Ready, LiveDocsCacheState::Ready),
+                repeat: (0, 0, 0),
+                third: (0, 0, 0),
+                retained: 2 * c,
+            },
+        ];
+        for row in rows {
+            let (bytes, doc_count) = live_segment(&P);
+            let snapshot = masked_snapshot(bytes, doc_count, Some(M1.to_vec()), ROOMY);
+            // Admit the verified owner with roomy capacity and record its charge.
+            let owner = snapshot.open_segment_reader(0).expect("owner guard");
+            let owner_charge = snapshot.metadata_used();
+            drop(owner);
+            assert!(owner_charge > 0, "{}: admitted owner charge", row.label);
+            assert_eq!(
+                physical_state(&snapshot),
+                LiveDocsCacheState::Empty,
+                "{}: physical cell starts empty",
+                row.label
+            );
+            let budget = snapshot.metadata_budget_handle();
+            let pressure = ROOMY - owner_charge - row.residual;
+            let hold = MetadataMeter::reserve(&budget, pressure).expect("pressure reserve");
+
+            let first = cold_prepare(&snapshot, 0);
+            assert_eq!(&first.flags, &P_M1, "{}: first flags", row.label);
+            assert_eq!((first.count, first.slots, first.all_live), (3, 9, false));
+            assert_work(first.work, (9, 9, 0), &format!("{}: first", row.label));
+            decode += first.work.decode_flags;
+            intersection += first.work.intersection_flags;
+            assert_eq!(
+                physical_state(&snapshot),
+                row.first.0,
+                "{}: physical cell after first",
+                row.label
+            );
+            assert_eq!(
+                snapshot.effective_live_cache_for_test(0).state_for_test(),
+                row.first.1,
+                "{}: effective cell after first",
+                row.label
+            );
+
+            let repeat = cold_prepare(&snapshot, 0);
+            assert_eq!(&repeat.flags, &P_M1, "{}: repeat flags", row.label);
+            assert_work(repeat.work, row.repeat, &format!("{}: repeat", row.label));
+            decode += repeat.work.decode_flags;
+            intersection += repeat.work.intersection_flags;
+            assert_eq!(
+                snapshot.effective_live_cache_for_test(0).state_for_test(),
+                row.first.1,
+                "{}: effective cell remains sticky",
+                row.label
+            );
+
+            // Release the pressure only at the third call.
+            drop(hold);
+            let third = cold_prepare(&snapshot, 0);
+            assert_eq!(&third.flags, &P_M1, "{}: third flags", row.label);
+            assert_work(third.work, row.third, &format!("{}: third", row.label));
+            decode += third.work.decode_flags;
+            intersection += third.work.intersection_flags;
+            assert_eq!(
+                snapshot.metadata_used(),
+                owner_charge + row.retained,
+                "{}: retained charge",
+                row.label
+            );
+            drop(snapshot);
+        }
+        assert_eq!((decode, intersection), (81, 117), "R04 measured totals");
+    }
+
+    // R05 — physical/effective lifetimes and unchanged reader admission.
+    #[test]
+    fn perf07c_r05_lifetime_and_reader_admission() {
+        use crate::segment::live_docs::{LiveDocsCache, PreparedLiveDocs};
+        use crate::segment::metadata::capacity_bytes;
+
+        assert_send_sync::<PreparedLiveDocs>();
+        assert_send_sync::<LiveDocsCache>();
+        assert_send_sync::<VerifiedSegmentState>();
+        assert_send_sync::<ReaderSnapshot>();
+
+        // 1. Physical prepared data survives snapshot drop through the guard.
+        {
+            let (bytes, doc_count) = live_segment(&P);
+            let snapshot = Arc::new(masked_snapshot(bytes, doc_count, None, 1 << 22));
+            let guard = snapshot.open_segment_reader(0).expect("physical guard");
+            let owner_charge = snapshot.metadata_used();
+            let view = snapshot
+                .prepared_effective_live_docs(0, &guard)
+                .expect("physical view");
+            let capacity = guard
+                .reader()
+                .prepared_live_cache_for_test()
+                .retained_capacity_for_test()
+                .expect("physical capacity");
+            let payload = capacity_bytes::<bool>(capacity).expect("physical charge");
+            drop(view);
+            assert_eq!(snapshot.metadata_used(), owner_charge + payload);
+            let budget = snapshot.metadata_budget_handle();
+            drop(snapshot);
+            assert_eq!(budget.used(), owner_charge + payload);
+            reset_work_counts();
+            let retained = guard
+                .reader()
+                .prepared_live_docs()
+                .expect("retained physical view");
+            assert_eq!(retained.as_slice(), &P);
+            drop(retained);
+            assert_work(
+                capture_work_counts(),
+                (0, 0, 0),
+                "physical after snapshot drop",
+            );
+            drop(guard);
+            assert_eq!(budget.used(), 0);
+        }
+
+        // 2. Effective prepared data is tied to the snapshot lifetime.
+        {
+            let (bytes, doc_count) = live_segment(&P);
+            let snapshot = Arc::new(masked_snapshot(
+                bytes,
+                doc_count,
+                Some(M1.to_vec()),
+                1 << 22,
+            ));
+            let budget = snapshot.metadata_budget_handle();
+            let guard = snapshot.open_segment_reader(0).expect("effective guard");
+            let owner_charge = snapshot.metadata_used();
+            let view = snapshot
+                .prepared_effective_live_docs(0, &guard)
+                .expect("effective view");
+            let effective = snapshot
+                .effective_live_cache_for_test(0)
+                .retained_capacity_for_test()
+                .expect("effective capacity");
+            let payload = capacity_bytes::<bool>(effective).expect("effective charge");
+            drop(view);
+            drop(guard);
+            let expected = owner_charge + 2 * payload;
+            assert_eq!(snapshot.metadata_used(), expected);
+            let second = Arc::clone(&snapshot);
+            drop(snapshot);
+            assert_eq!(
+                budget.used(),
+                expected,
+                "one snapshot owner drop keeps charge"
+            );
+            let fresh = second.open_segment_reader(0).expect("fresh guard");
+            reset_work_counts();
+            let warm = second
+                .prepared_effective_live_docs(0, &fresh)
+                .expect("warm effective view");
+            assert_eq!(warm.as_slice(), &P_M1);
+            assert_eq!(warm.live_count(), 3);
+            drop(warm);
+            assert_work(
+                capture_work_counts(),
+                (0, 0, 0),
+                "effective warm across Arc",
+            );
+            drop(fresh);
+            drop(second);
+            assert_eq!(budget.used(), 0);
+        }
+
+        // 3. Reader admission is unchanged even with a ready payload.
+        {
+            let (bytes, doc_count) = live_segment(&P);
+            let encoded = bytes.len() as u64;
+            let reader_limit = encoded
+                .checked_mul(2)
+                .and_then(|v| v.checked_sub(1))
+                .expect("reader limit");
+            let segments = vec![segment_snapshot(bytes, doc_count, "c-adm")];
+            let snapshot = ReaderSnapshot::for_test_with_masks(
+                segments,
+                vec![None],
+                SegmentLimits::default(),
+                reader_limit,
+                1 << 22,
+            )
+            .expect("admission snapshot");
+            let guard = snapshot.open_segment_reader(0).expect("first admission");
+            let _warm = snapshot
+                .prepared_effective_live_docs(0, &guard)
+                .expect("warm physical");
+            assert_eq!(snapshot.reader_copy_used(), encoded);
+            match snapshot.open_segment_reader(0) {
+                Err(IndexError::ResourceLimit { limit, requested }) => {
+                    assert_eq!(limit, reader_limit);
+                    assert_eq!(requested, 2 * encoded);
+                }
+                other => panic!("expected admission refusal, got {other:?}"),
+            }
+            drop(guard);
+            assert_eq!(snapshot.reader_copy_used(), 0);
+            let guard = snapshot.open_segment_reader(0).expect("second admission");
+            reset_work_counts();
+            let warm = snapshot
+                .prepared_effective_live_docs(0, &guard)
+                .expect("warm after admission");
+            assert_eq!(warm.as_slice(), &P);
+            drop(warm);
+            assert_work(capture_work_counts(), (0, 0, 0), "warm after admission");
+        }
+    }
+
+    /// A rebuildable, checksum-valid copy of one segment container.
+    struct RawContainer {
+        doc_count: u64,
+        required: Vec<(u16, u16)>,
+        optional: Vec<(u16, u16)>,
+        sections: Vec<(SectionKind, u16, u64, Option<Vec<u8>>)>,
+    }
+
+    impl RawContainer {
+        fn parse(bytes: &[u8]) -> Self {
+            let view = parse_container(bytes, &SegmentLimits::default()).expect("container");
+            Self {
+                doc_count: view.doc_count(),
+                required: view.required_features().to_vec(),
+                optional: view.optional_features().to_vec(),
+                sections: view
+                    .sections()
+                    .iter()
+                    .map(|entry| {
+                        (
+                            entry.kind,
+                            entry.flags,
+                            entry.aux,
+                            view.body(entry.kind).map(|body| body.to_vec()),
+                        )
+                    })
+                    .collect(),
+            }
+        }
+
+        fn set_body(&mut self, kind: SectionKind, body: Option<Vec<u8>>) {
+            let slot = self
+                .sections
+                .iter_mut()
+                .find(|(section, _, _, _)| *section == kind)
+                .expect("section present");
+            slot.3 = body;
+        }
+
+        fn body(&self, kind: SectionKind) -> Vec<u8> {
+            self.sections
+                .iter()
+                .find(|(section, _, _, _)| *section == kind)
+                .and_then(|(_, _, _, body)| body.clone())
+                .expect("section body")
+        }
+
+        fn rebuild(&self) -> Vec<u8> {
+            let mut builder = ContainerBuilder::new(ContainerKind::Segment, self.doc_count);
+            for (id, version) in &self.required {
+                builder.require_feature(*id, *version);
+            }
+            for (id, version) in &self.optional {
+                builder.optional_feature(*id, *version);
+            }
+            for (kind, flags, aux, body) in &self.sections {
+                if let Some(body) = body {
+                    builder.section(*kind, *flags, *aux, body.clone());
+                }
+            }
+            builder.build().expect("checksum-valid rebuild")
+        }
+    }
+
+    fn r06_access(snapshot: &ReaderSnapshot, force: bool) -> Result<Vec<bool>, IndexError> {
+        let guard = snapshot
+            .open_segment_reader(0)
+            .expect("semantic rows must open lazily");
+        let result = {
+            let _forced = force.then(ForceCLocal::install);
+            snapshot.prepared_effective_live_docs(0, &guard)
+        };
+        result.map(|view| view.as_slice().to_vec())
+    }
+
+    // R06 — exact semantic codec error parity and padding compatibility.
+    #[test]
+    fn perf07c_r06_live_codec_error_parity() {
+        let (bytes, doc_count) = live_segment(&P);
+        assert_eq!(doc_count, 9);
+        let raw = RawContainer::parse(&bytes);
+        let valid = raw.body(SectionKind::LiveDocs);
+        assert_eq!(valid.len(), 13, "version+present+count+two bitmap bytes");
+
+        #[derive(Clone, Copy)]
+        enum Expected {
+            Missing,
+            Truncated(&'static str, u64, u64),
+            Corrupt(&'static str, &'static str),
+            Success,
+        }
+
+        let rows: Vec<(&str, Vec<u8>, Expected)> = {
+            let mut rows = Vec::new();
+            {
+                let mut with_body =
+                    |label: &'static str, body: Option<Vec<u8>>, expected: Expected| {
+                        let mut copy = RawContainer::parse(&bytes);
+                        copy.set_body(SectionKind::LiveDocs, body);
+                        rows.push((label, copy.rebuild(), expected));
+                    };
+
+                with_body("C1", None, Expected::Missing);
+                with_body(
+                    "C2",
+                    Some(Vec::new()),
+                    Expected::Truncated("live docs version", 2, 0),
+                );
+                let mut version2 = valid.clone();
+                version2[0..2].copy_from_slice(&2u16.to_le_bytes());
+                with_body(
+                    "C3",
+                    Some(version2),
+                    Expected::Corrupt("live docs version", "unsupported 2"),
+                );
+                with_body(
+                    "C4",
+                    Some(vec![1, 0]),
+                    Expected::Truncated("live docs present", 1, 0),
+                );
+                let mut presence0 = valid.clone();
+                presence0[2] = 0;
+                with_body(
+                    "C5",
+                    Some(presence0),
+                    Expected::Corrupt("live docs", "unexpected presence tag"),
+                );
+                with_body(
+                    "C6",
+                    Some(vec![1, 0, 1]),
+                    Expected::Truncated("live docs count", 8, 0),
+                );
+                let mut count8 = valid.clone();
+                count8[3..11].copy_from_slice(&8u64.to_le_bytes());
+                with_body(
+                    "C7",
+                    Some(count8),
+                    Expected::Corrupt(
+                        "live docs",
+                        "live-doc count does not match segment doc_count",
+                    ),
+                );
+                with_body(
+                    "C8",
+                    Some(valid[..12].to_vec()),
+                    Expected::Truncated("live docs bitmap", 2, 1),
+                );
+                let mut trailing = valid.clone();
+                trailing.push(0);
+                with_body(
+                    "C9",
+                    Some(trailing),
+                    Expected::Corrupt("live docs", "1 trailing bytes"),
+                );
+                let mut padded = valid.clone();
+                padded[11] = 0xFF;
+                padded[12] = 0xFF;
+                with_body("C10", Some(padded), Expected::Success);
+            }
+            rows
+        };
+
+        let mut errors = 0usize;
+        let mut successes = 0usize;
+        let mut decode = 0u64;
+        let mut intersection = 0u64;
+        for (label, bytes, expected) in rows {
+            let normal = Arc::new(masked_snapshot(bytes.clone(), doc_count, None, 1 << 22));
+            let forced = Arc::new(masked_snapshot(bytes, doc_count, None, 1 << 22));
+            for (regime, snapshot, force) in [("normal", &normal, false), ("forced", &forced, true)]
+            {
+                for pass in 0..2 {
+                    reset_work_counts();
+                    let result = r06_access(snapshot, force);
+                    let work = capture_work_counts();
+                    match expected {
+                        Expected::Success => {
+                            let flags = result.expect("padding-compatible success");
+                            assert_eq!(flags, NINE_TRUE.to_vec(), "{label} {regime} {pass}");
+                            successes += 1;
+                            decode += work.decode_flags;
+                            intersection += work.intersection_flags;
+                        }
+                        Expected::Missing => {
+                            assert!(
+                                matches!(
+                                    result,
+                                    Err(IndexError::Segment(SegmentError::MissingSection {
+                                        kind: 6
+                                    }))
+                                ),
+                                "{label} {regime} {pass}"
+                            );
+                            assert_work(work, (0, 0, 0), &format!("{label} {regime} {pass}"));
+                            errors += 1;
+                        }
+                        Expected::Truncated(context, needed, available) => {
+                            match result {
+                                Err(IndexError::Segment(SegmentError::Truncated {
+                                    context: actual_context,
+                                    needed: actual_needed,
+                                    available: actual_available,
+                                })) => {
+                                    assert_eq!(actual_context, context, "{label} {regime} {pass}");
+                                    assert_eq!(actual_needed, needed, "{label} {regime} {pass}");
+                                    assert_eq!(
+                                        actual_available, available,
+                                        "{label} {regime} {pass}"
+                                    );
+                                }
+                                other => panic!("{label} {regime} {pass}: got {other:?}"),
+                            }
+                            assert_work(work, (0, 0, 0), &format!("{label} {regime} {pass}"));
+                            errors += 1;
+                        }
+                        Expected::Corrupt(context, detail) => match result {
+                            Err(IndexError::Segment(SegmentError::Corrupt {
+                                context: actual_context,
+                                detail: actual_detail,
+                            })) => {
+                                assert_eq!(actual_context, context, "{label} {regime} {pass}");
+                                assert_eq!(actual_detail, detail, "{label} {regime} {pass}");
+                            }
+                            other => panic!("{label} {regime} {pass}: got {other:?}"),
+                        },
+                    }
+                    if matches!(expected, Expected::Corrupt(_, _)) {
+                        assert_work(work, (0, 0, 0), &format!("{label} {regime} {pass}"));
+                        errors += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(errors, 36, "R06 semantic errors");
+        assert_eq!(successes, 4, "R06 padding-compatible successes");
+        assert_eq!((decode, intersection), (27, 0), "R06 aggregate work");
+    }
+
+    // R07 — concurrent first preparation publishes at most one retained value.
+    #[test]
+    fn perf07c_r07_concurrent_first_preparation() {
+        use crate::segment::metadata::capacity_bytes;
+        use std::sync::mpsc;
+
+        let (bytes, doc_count) = live_segment(&P);
+        let snapshot = Arc::new(masked_snapshot(
+            bytes,
+            doc_count,
+            Some(M1.to_vec()),
+            1 << 22,
+        ));
+        let owner_charge = {
+            let guard = snapshot.open_segment_reader(0).expect("admit owner");
+            drop(guard);
+            snapshot.metadata_used()
+        };
+        {
+            let guard = snapshot.open_segment_reader(0).expect("state guard");
+            assert_eq!(
+                guard
+                    .reader()
+                    .prepared_live_cache_for_test()
+                    .state_for_test(),
+                LiveDocsCacheState::Empty
+            );
+        }
+        assert_eq!(
+            snapshot.effective_live_cache_for_test(0).state_for_test(),
+            LiveDocsCacheState::Empty
+        );
+
+        let barrier = Arc::new(Barrier::new(2));
+        let (tx, rx) = mpsc::channel();
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let snapshot = Arc::clone(&snapshot);
+            let barrier = Arc::clone(&barrier);
+            let tx = tx.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                reset_work_counts();
+                let probe = probe_view(&snapshot, 0, false);
+                let _ = tx.send(probe);
+            }));
+        }
+        drop(tx);
+        for _ in 0..2 {
+            let probe = rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("worker observation");
+            assert_eq!(probe.flags, P_M1.to_vec());
+            assert_eq!((probe.count, probe.slots, probe.all_live), (3, 9, false));
+        }
+        for handle in handles {
+            handle.join().expect("worker join");
+        }
+        let physical_capacity = {
+            let guard = snapshot.open_segment_reader(0).expect("post guard");
+            assert_eq!(
+                guard
+                    .reader()
+                    .prepared_live_cache_for_test()
+                    .state_for_test(),
+                LiveDocsCacheState::Ready
+            );
+            guard
+                .reader()
+                .prepared_live_cache_for_test()
+                .retained_capacity_for_test()
+                .expect("physical capacity")
+        };
+        let effective_capacity = snapshot
+            .effective_live_cache_for_test(0)
+            .retained_capacity_for_test()
+            .expect("effective capacity");
+        assert_eq!(physical_capacity, effective_capacity);
+        let payload = capacity_bytes::<bool>(physical_capacity).expect("payload charge");
+        assert_eq!(
+            snapshot.metadata_used(),
+            owner_charge + 2 * payload,
+            "exactly one physical and one effective publication"
+        );
+        assert_eq!(snapshot.reader_copy_used(), 0, "worker guards released");
+        let warm = cold_prepare(&snapshot, 0);
+        assert_eq!(warm.flags, P_M1.to_vec());
+        assert_work(warm.work, (0, 0, 0), "main warm after concurrency");
+    }
+
+    fn spawn_probe_worker(
+        snapshot: &Arc<ReaderSnapshot>,
+    ) -> (
+        std::thread::JoinHandle<()>,
+        std::sync::mpsc::Receiver<ViewProbe>,
+    ) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let snapshot = Arc::clone(snapshot);
+        let handle = std::thread::spawn(move || {
+            reset_work_counts();
+            let probe = probe_view(&snapshot, 0, false);
+            let _ = tx.send(probe);
+        });
+        (handle, rx)
+    }
+
+    fn held_worker(
+        snapshot: &Arc<ReaderSnapshot>,
+        cache: &crate::segment::live_docs::LiveDocsCache,
+        case: &str,
+    ) -> ViewProbe {
+        let mut handle = None;
+        let mut received = None;
+        cache.with_init_lock_for_test(|| {
+            let (worker, rx) = spawn_probe_worker(snapshot);
+            handle = Some(worker);
+            received = Some(rx.recv_timeout(std::time::Duration::from_secs(5)));
+        });
+        let handle = handle.expect("worker spawned");
+        match received.expect("receive slot") {
+            Ok(probe) => {
+                handle.join().expect("worker join");
+                probe
+            }
+            Err(error) => {
+                handle.join().expect("worker join");
+                panic!(
+                    "PERF07C R08 {case}: worker did not finish while the cache lock was held: {error:?}"
+                );
+            }
+        }
+    }
+
+    fn poison_cache(cache: &crate::segment::live_docs::LiveDocsCache) {
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            cache.with_init_lock_for_test(|| panic!("PERF-07-C poison initializer"));
+        }));
+        assert!(poisoned.is_err(), "initializer must have panicked");
+    }
+
+    // R08 — held/poisoned initializers and nonblocking fallbacks.
+    #[test]
+    fn perf07c_r08_contention_and_poison_fallbacks() {
+        // 1. Empty physical held: worker falls back locally, then main publishes.
+        {
+            let (bytes, doc_count) = live_segment(&P);
+            let snapshot = Arc::new(masked_snapshot(bytes, doc_count, None, 1 << 22));
+            {
+                let guard = snapshot.open_segment_reader(0).expect("admit");
+                drop(guard);
+            }
+            let holder = snapshot.open_segment_reader(0).expect("holder");
+            let cache = holder.reader().prepared_live_cache_for_test();
+            let worker = held_worker(&snapshot, cache, "physical-empty-held");
+            assert_eq!(worker.flags, P.to_vec(), "physical-empty-held worker flags");
+            assert_work(worker.work, (9, 0, 0), "physical-empty-held worker");
+            assert_eq!(cache.state_for_test(), LiveDocsCacheState::Empty);
+            let first = cold_prepare(&snapshot, 0);
+            assert_work(first.work, (9, 0, 0), "physical-empty-held main first");
+            let warm = cold_prepare(&snapshot, 0);
+            assert_work(warm.work, (0, 0, 0), "physical-empty-held main warm");
+            drop(holder);
+        }
+
+        // 2. Empty effective held: physical is ready, effective falls back.
+        {
+            let (bytes, doc_count) = live_segment(&P);
+            let snapshot = Arc::new(masked_snapshot(
+                bytes,
+                doc_count,
+                Some(M1.to_vec()),
+                1 << 22,
+            ));
+            {
+                let guard = snapshot.open_segment_reader(0).expect("physical setup");
+                let _ = guard.reader().prepared_live_docs().expect("physical ready");
+            }
+            let cache = snapshot.effective_live_cache_for_test(0);
+            let worker = held_worker(&snapshot, cache, "effective-empty-held");
+            assert_eq!(
+                worker.flags,
+                P_M1.to_vec(),
+                "effective-empty-held worker flags"
+            );
+            assert_work(worker.work, (0, 9, 0), "effective-empty-held worker");
+            assert_eq!(cache.state_for_test(), LiveDocsCacheState::Empty);
+            let first = cold_prepare(&snapshot, 0);
+            assert_work(first.work, (0, 9, 0), "effective-empty-held main first");
+            let warm = cold_prepare(&snapshot, 0);
+            assert_work(warm.work, (0, 0, 0), "effective-empty-held main warm");
+        }
+
+        // 3. Empty physical poisoned: two local calls, cell stays empty.
+        {
+            let (bytes, doc_count) = live_segment(&P);
+            let snapshot = Arc::new(masked_snapshot(bytes, doc_count, None, 1 << 22));
+            let holder = snapshot.open_segment_reader(0).expect("holder");
+            let cache = holder.reader().prepared_live_cache_for_test();
+            poison_cache(cache);
+            for call in 0..2 {
+                let probe = cold_prepare(&snapshot, 0);
+                assert_eq!(probe.flags, P.to_vec(), "physical-empty-poisoned {call}");
+                assert_work(
+                    probe.work,
+                    (9, 0, 0),
+                    &format!("physical-empty-poisoned {call}"),
+                );
+            }
+            assert_eq!(cache.state_for_test(), LiveDocsCacheState::Empty);
+            drop(holder);
+        }
+
+        // 4. Empty effective poisoned: physical ready, effective stays empty.
+        {
+            let (bytes, doc_count) = live_segment(&P);
+            let snapshot = Arc::new(masked_snapshot(
+                bytes,
+                doc_count,
+                Some(M1.to_vec()),
+                1 << 22,
+            ));
+            {
+                let guard = snapshot.open_segment_reader(0).expect("physical setup");
+                let _ = guard.reader().prepared_live_docs().expect("physical ready");
+            }
+            let cache = snapshot.effective_live_cache_for_test(0);
+            poison_cache(cache);
+            for call in 0..2 {
+                let probe = cold_prepare(&snapshot, 0);
+                assert_eq!(
+                    probe.flags,
+                    P_M1.to_vec(),
+                    "effective-empty-poisoned {call}"
+                );
+                assert_work(
+                    probe.work,
+                    (0, 9, 0),
+                    &format!("effective-empty-poisoned {call}"),
+                );
+            }
+            assert_eq!(cache.state_for_test(), LiveDocsCacheState::Empty);
+        }
+
+        // 5. Ready physical held: worker returns the retained borrow without waiting.
+        {
+            let (bytes, doc_count) = live_segment(&P);
+            let snapshot = Arc::new(masked_snapshot(bytes, doc_count, None, 1 << 22));
+            let holder = snapshot.open_segment_reader(0).expect("holder");
+            let cache = holder.reader().prepared_live_cache_for_test();
+            {
+                let guard = snapshot.open_segment_reader(0).expect("ready setup");
+                let _ = guard.reader().prepared_live_docs().expect("physical ready");
+            }
+            let worker = held_worker(&snapshot, cache, "physical-ready-held");
+            assert_work(worker.work, (0, 0, 0), "physical-ready-held worker");
+            assert_eq!(cache.state_for_test(), LiveDocsCacheState::Ready);
+            let main = cold_prepare(&snapshot, 0);
+            assert_work(main.work, (0, 0, 0), "physical-ready-held main");
+            assert_eq!(main.ptr, worker.ptr, "physical-ready-held same pointer");
+            drop(holder);
+        }
+
+        // 6. Ready physical poisoned: retained value remains usable.
+        {
+            let (bytes, doc_count) = live_segment(&P);
+            let snapshot = Arc::new(masked_snapshot(bytes, doc_count, None, 1 << 22));
+            let holder = snapshot.open_segment_reader(0).expect("holder");
+            let cache = holder.reader().prepared_live_cache_for_test();
+            {
+                let guard = snapshot.open_segment_reader(0).expect("ready setup");
+                let _ = guard.reader().prepared_live_docs().expect("physical ready");
+            }
+            poison_cache(cache);
+            let first = cold_prepare(&snapshot, 0);
+            let second = cold_prepare(&snapshot, 0);
+            assert_work(first.work, (0, 0, 0), "physical-ready-poisoned first");
+            assert_work(second.work, (0, 0, 0), "physical-ready-poisoned second");
+            assert_eq!(
+                first.ptr, second.ptr,
+                "physical-ready-poisoned same pointer"
+            );
+            drop(holder);
+        }
+
+        // 7. Ready effective held: retained borrow is served without the lock.
+        {
+            let (bytes, doc_count) = live_segment(&P);
+            let snapshot = Arc::new(masked_snapshot(
+                bytes,
+                doc_count,
+                Some(M1.to_vec()),
+                1 << 22,
+            ));
+            let _ = cold_prepare(&snapshot, 0);
+            let cache = snapshot.effective_live_cache_for_test(0);
+            let worker = held_worker(&snapshot, cache, "effective-ready-held");
+            assert_work(worker.work, (0, 0, 0), "effective-ready-held worker");
+            let main = cold_prepare(&snapshot, 0);
+            assert_work(main.work, (0, 0, 0), "effective-ready-held main");
+            assert_eq!(main.ptr, worker.ptr, "effective-ready-held same pointer");
+            assert_eq!(cache.state_for_test(), LiveDocsCacheState::Ready);
+        }
+
+        // 8. Ready effective poisoned: retained value remains usable.
+        {
+            let (bytes, doc_count) = live_segment(&P);
+            let snapshot = Arc::new(masked_snapshot(
+                bytes,
+                doc_count,
+                Some(M1.to_vec()),
+                1 << 22,
+            ));
+            let _ = cold_prepare(&snapshot, 0);
+            let cache = snapshot.effective_live_cache_for_test(0);
+            poison_cache(cache);
+            let first = cold_prepare(&snapshot, 0);
+            let second = cold_prepare(&snapshot, 0);
+            assert_work(first.work, (0, 0, 0), "effective-ready-poisoned first");
+            assert_work(second.work, (0, 0, 0), "effective-ready-poisoned second");
+            assert_eq!(
+                first.ptr, second.ptr,
+                "effective-ready-poisoned same pointer"
+            );
+        }
+    }
+
+    // Q04 — validation, cancellation, live corruption and typed pruning.
+    fn q04_schema() -> Schema {
+        Schema::new(
+            vec![
+                FieldDefinition::new(
+                    "body",
+                    FieldType::Text,
+                    Cardinality::Single,
+                    FieldOptions::indexed_stored(),
+                )
+                .with_analyzer("standard"),
+                FieldDefinition::new(
+                    "when",
+                    FieldType::Timestamp,
+                    Cardinality::Single,
+                    FieldOptions::new(true, true, true),
+                ),
+            ],
+            Some("when".to_owned()),
+        )
+        .expect("q04 schema")
+    }
+
+    fn q04_pristine() -> (Vec<u8>, crate::segment::TimeBounds) {
+        let mut builder = SegmentBuilder::new(q04_schema(), AnalyzerRegistry::builtin())
+            .expect("builder")
+            .with_layout(Layout::Insertion);
+        for (index, key) in ["a", "b", "c"].iter().enumerate() {
+            let mut doc = SegmentDocument::new(DocumentKey::new(*key).expect("key"));
+            doc.insert(
+                "body",
+                FieldValues::Single(FieldValue::Text("alpha".to_owned())),
+            )
+            .expect("body");
+            doc.insert(
+                "when",
+                FieldValues::Single(FieldValue::Timestamp(Timestamp::from_micros(
+                    1_000 + index as i64,
+                ))),
+            )
+            .expect("when");
+            builder.add_document(doc).expect("add");
+        }
+        let built = builder.build().expect("build");
+        let reader = SegmentReader::open(built.bytes.clone(), SegmentLimits::default())
+            .expect("pristine reader");
+        let bounds = *reader.time_bounds().expect("time bounds present");
+        assert!(bounds.known, "known time bounds");
+        assert_eq!(bounds.presence, crate::segment::bounds::PRESENCE_ALL);
+        assert_eq!(bounds.live_count, 3);
+        assert_eq!(bounds.present_count, 3);
+        assert_eq!((bounds.min_micros, bounds.max_micros), (1_000, 1_002));
+        let when_id = reader.schema().field_id("when").expect("when field");
+        assert_eq!(bounds.field_id, when_id);
+        (built.bytes, bounds)
+    }
+
+    fn q04_snapshot(bytes: Vec<u8>, bounds: crate::segment::TimeBounds) -> ReaderSnapshot {
+        let bytes = Arc::new(bytes);
+        let meta = SegmentMeta::new(
+            "c-q04",
+            "test/c-q04",
+            ContentDescriptor::of(&bytes),
+            Vec::new(),
+            Vec::new(),
+            Some(bounds),
+        );
+        let segment = SegmentSnapshot::new(meta, Arc::clone(&bytes), 3);
+        ReaderSnapshot::for_test_with_masks(
+            vec![segment],
+            vec![None],
+            SegmentLimits::default(),
+            1 << 22,
+            1 << 22,
+        )
+        .expect("q04 snapshot")
+    }
+
+    fn q04_bad_bytes(pristine: &[u8]) -> Vec<u8> {
+        let mut raw = RawContainer::parse(pristine);
+        let mut body = raw.body(SectionKind::LiveDocs);
+        body[0..2].copy_from_slice(&2u16.to_le_bytes());
+        raw.set_body(SectionKind::LiveDocs, Some(body));
+        raw.rebuild()
+    }
+
+    #[test]
+    fn perf07c_q04_validation_precedence_and_pruning() {
+        use crate::analysis::{CancellationFlag, NeverCancel};
+        use crate::contract::budget::Budgets;
+        use crate::contract::error::{InvalidQueryReason, QueryError};
+        use crate::contract::query::Query;
+        use crate::contract::result::{Sort, TopK};
+        use crate::search::{
+            SearchError, SearchLimits, TypedSearchRequest, TypedSearcher, UnifiedRequest,
+            UnifiedSearcher,
+        };
+
+        let (pristine, bounds) = q04_pristine();
+        let bad = q04_bad_bytes(&pristine);
+        let schema = q04_schema();
+        let registry = AnalyzerRegistry::builtin();
+        let missing_query = Query::Term {
+            field: "missing".to_owned(),
+            value: FieldValue::Keyword("x".to_owned()),
+        };
+        let valid_query = Query::Term {
+            field: "body".to_owned(),
+            value: FieldValue::Text("alpha".to_owned()),
+        };
+        let time_query = Query::TimeRange {
+            field: "when".to_owned(),
+            start: Timestamp::from_micros(2_000),
+            end: Timestamp::from_micros(2_001),
+        };
+
+        let mut typed_errors = 0usize;
+        let mut empty_successes = 0usize;
+        for force in [false, true] {
+            // P1: bad live + unknown field.
+            {
+                let snapshot = q04_snapshot(bad.clone(), bounds);
+                let request = UnifiedRequest::new(missing_query.clone(), TopK::new(3).expect("k"));
+                let searcher =
+                    UnifiedSearcher::new(&snapshot, &schema, &registry, SearchLimits::default());
+                reset_work_counts();
+                let result = {
+                    let _forced = force.then(ForceCLocal::install);
+                    searcher.search(&request, &Budgets::new(), &NeverCancel)
+                };
+                assert_work(capture_work_counts(), (0, 0, 0), "P1");
+                match result {
+                    Err(SearchError::Query(QueryError::InvalidQuery(
+                        InvalidQueryReason::UnknownField { field },
+                    ))) => assert_eq!(field, "missing"),
+                    other => panic!("P1 unexpected result: {other:?}"),
+                }
+                typed_errors += 1;
+            }
+
+            // P2: bad live + already cancelled.
+            {
+                let snapshot = q04_snapshot(bad.clone(), bounds);
+                let request = UnifiedRequest::new(valid_query.clone(), TopK::new(3).expect("k"));
+                let cancelled = CancellationFlag::new();
+                cancelled.cancel();
+                let searcher =
+                    UnifiedSearcher::new(&snapshot, &schema, &registry, SearchLimits::default());
+                reset_work_counts();
+                let result = {
+                    let _forced = force.then(ForceCLocal::install);
+                    searcher.search(&request, &Budgets::new(), &cancelled)
+                };
+                assert_work(capture_work_counts(), (0, 0, 0), "P2");
+                assert!(matches!(result, Err(SearchError::Cancelled)), "P2");
+                typed_errors += 1;
+            }
+
+            // P3: bad live + healthy valid request.
+            {
+                let snapshot = q04_snapshot(bad.clone(), bounds);
+                let request = UnifiedRequest::new(valid_query.clone(), TopK::new(3).expect("k"));
+                let searcher =
+                    UnifiedSearcher::new(&snapshot, &schema, &registry, SearchLimits::default());
+                reset_work_counts();
+                let result = {
+                    let _forced = force.then(ForceCLocal::install);
+                    searcher.search(&request, &Budgets::new(), &NeverCancel)
+                };
+                assert_work(capture_work_counts(), (0, 0, 0), "P3");
+                match result {
+                    Err(SearchError::Index(IndexError::Segment(SegmentError::Corrupt {
+                        context,
+                        detail,
+                    }))) => {
+                        assert_eq!(context, "live docs version");
+                        assert_eq!(detail, "unsupported 2");
+                    }
+                    other => panic!("P3 unexpected result: {other:?}"),
+                }
+                typed_errors += 1;
+            }
+
+            // P4: bad live + typed time range that the bounds prune.
+            {
+                let snapshot = q04_snapshot(bad.clone(), bounds);
+                let request = TypedSearchRequest {
+                    query: time_query.clone(),
+                    sort: Sort::default(),
+                    top_k: TopK::new(3).expect("k"),
+                    after: None,
+                    primary_time_field: None,
+                };
+                let searcher = TypedSearcher::new(&snapshot, &schema, SearchLimits::default());
+                reset_work_counts();
+                let result = {
+                    let _forced = force.then(ForceCLocal::install);
+                    searcher.search(&request, &Budgets::new(), &NeverCancel)
+                };
+                assert_work(capture_work_counts(), (0, 0, 0), "P4");
+                let response = result.expect("P4 pruned success");
+                assert_eq!(response.total_hits, 0);
+                assert!(response.next_cursor.is_none());
+                assert_eq!(
+                    (
+                        response.diagnostics.segments_considered,
+                        response.diagnostics.segments_skipped_by_time,
+                        response.diagnostics.live_documents_examined,
+                        response.diagnostics.matching_documents
+                    ),
+                    (1, 1, 0, 0)
+                );
+                assert_eq!(snapshot.verification_count(), 0, "P4 never verifies");
+                empty_successes += 1;
+            }
+
+            // P5: same typed range with pruning disabled.
+            {
+                let snapshot = q04_snapshot(bad.clone(), bounds);
+                let request = TypedSearchRequest {
+                    query: time_query.clone(),
+                    sort: Sort::default(),
+                    top_k: TopK::new(3).expect("k"),
+                    after: None,
+                    primary_time_field: None,
+                };
+                let searcher = TypedSearcher::new(&snapshot, &schema, SearchLimits::default())
+                    .with_pruning_disabled(true);
+                reset_work_counts();
+                let result = {
+                    let _forced = force.then(ForceCLocal::install);
+                    searcher.search(&request, &Budgets::new(), &NeverCancel)
+                };
+                assert_work(capture_work_counts(), (0, 0, 0), "P5");
+                match result {
+                    Err(SearchError::Index(IndexError::Segment(SegmentError::Corrupt {
+                        context,
+                        detail,
+                    }))) => {
+                        assert_eq!(context, "live docs version");
+                        assert_eq!(detail, "unsupported 2");
+                    }
+                    other => panic!("P5 unexpected result: {other:?}"),
+                }
+                typed_errors += 1;
+            }
+
+            // P6: pristine, C-warm, unknown field.
+            {
+                let snapshot = q04_snapshot(pristine.clone(), bounds);
+                {
+                    let guard = snapshot.open_segment_reader(0).expect("P6 warm guard");
+                    let view = snapshot
+                        .prepared_effective_live_docs(0, &guard)
+                        .expect("P6 warm view");
+                    drop(view);
+                }
+                let request = UnifiedRequest::new(missing_query.clone(), TopK::new(3).expect("k"));
+                let searcher =
+                    UnifiedSearcher::new(&snapshot, &schema, &registry, SearchLimits::default());
+                reset_work_counts();
+                let result = {
+                    let _forced = force.then(ForceCLocal::install);
+                    searcher.search(&request, &Budgets::new(), &NeverCancel)
+                };
+                assert_work(capture_work_counts(), (0, 0, 0), "P6");
+                match result {
+                    Err(SearchError::Query(QueryError::InvalidQuery(
+                        InvalidQueryReason::UnknownField { field },
+                    ))) => assert_eq!(field, "missing"),
+                    other => panic!("P6 unexpected result: {other:?}"),
+                }
+                typed_errors += 1;
+            }
+
+            // P7: pristine, C-warm, already cancelled.
+            {
+                let snapshot = q04_snapshot(pristine.clone(), bounds);
+                {
+                    let guard = snapshot.open_segment_reader(0).expect("P7 warm guard");
+                    let view = snapshot
+                        .prepared_effective_live_docs(0, &guard)
+                        .expect("P7 warm view");
+                    drop(view);
+                }
+                let request = UnifiedRequest::new(valid_query.clone(), TopK::new(3).expect("k"));
+                let cancelled = CancellationFlag::new();
+                cancelled.cancel();
+                let searcher =
+                    UnifiedSearcher::new(&snapshot, &schema, &registry, SearchLimits::default());
+                reset_work_counts();
+                let result = {
+                    let _forced = force.then(ForceCLocal::install);
+                    searcher.search(&request, &Budgets::new(), &cancelled)
+                };
+                assert_work(capture_work_counts(), (0, 0, 0), "P7");
+                assert!(matches!(result, Err(SearchError::Cancelled)), "P7");
+                typed_errors += 1;
+            }
+        }
+        assert_eq!(typed_errors, 12, "Q04 twelve typed errors");
+        assert_eq!(empty_successes, 2, "Q04 two pruned empty successes");
     }
 }

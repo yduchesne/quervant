@@ -760,3 +760,402 @@ fn perf07b_rf01_real_rustfs_lexical_cold_and_warm() {
     });
 }
 // PERF07B_TESTS_END
+
+// PERF-07-C RF01 — real pinned RustFS effective-live PIT and mutations.
+
+fn perf07c_rf01_fields(title: &str, n: i64) -> Vec<(String, FieldValues)> {
+    vec![
+        (
+            "title".to_owned(),
+            FieldValues::Single(FieldValue::Text(title.to_owned())),
+        ),
+        ("n".to_owned(), FieldValues::Single(FieldValue::I64(n))),
+        (
+            "tag".to_owned(),
+            FieldValues::Single(FieldValue::Keyword(format!("t{n}"))),
+        ),
+    ]
+}
+
+fn perf07c_rf01_walk(
+    snapshot: &quervant_core::index::ReaderSnapshot,
+    query: Query,
+    top_k: usize,
+    expected: &[(&str, &str, i64, f64)],
+) -> Vec<UnifiedResponse> {
+    let mut pages = Vec::new();
+    let mut after = None;
+    loop {
+        let mut page = request(query.clone(), perf07b_n_sort(SortDirection::Asc), top_k);
+        page.after = after;
+        let response = search(snapshot, &page);
+        assert_eq!(response.total_hits, expected.len() as u64, "RF01 total");
+        assert_eq!(
+            response.generation,
+            snapshot.generation(),
+            "RF01 generation"
+        );
+        assert_eq!(
+            response.view_ordinal,
+            snapshot.view_ordinal(),
+            "RF01 view ordinal"
+        );
+        assert!(response.aggregation.is_none(), "RF01 aggregation");
+        after = response.next_cursor.clone();
+        pages.push(response);
+        if after.is_none() {
+            break;
+        }
+    }
+    let walked: Vec<String> = pages
+        .iter()
+        .flat_map(|page| page.hits.iter().map(|hit| hit.key.as_str().to_owned()))
+        .collect();
+    assert_eq!(
+        walked,
+        expected
+            .iter()
+            .map(|(key, _, _, _)| (*key).to_owned())
+            .collect::<Vec<_>>(),
+        "RF01 walked keys"
+    );
+    let mut rank = 0usize;
+    for page in &pages {
+        for hit in &page.hits {
+            let (key, title, n, score) = expected[rank];
+            assert_eq!(hit.key.as_str(), key, "RF01 key");
+            assert_eq!(
+                hit.fields,
+                perf07c_rf01_fields(title, n),
+                "RF01 projection for {key}"
+            );
+            assert_eq!(
+                hit.score.expect("RF01 scored").to_bits(),
+                score.to_bits(),
+                "RF01 score bits for {key}"
+            );
+            rank += 1;
+        }
+    }
+    pages
+}
+
+#[test]
+#[ignore = "requires a running pinned RustFS instance"]
+fn perf07c_rf01_real_rustfs_effective_live_pit_mutations() {
+    run(async {
+        use quervant_core::contract::document::MutationRequest;
+        use quervant_core::contract::error::{InvalidQueryReason, QueryError};
+        use quervant_core::search::SearchError;
+
+        let (endpoint, bucket, access, secret, region) = require_env();
+        let store = Arc::new(
+            S3ObjectStore::new(S3Config::rustfs(endpoint, region, bucket, access, secret))
+                .expect("config"),
+        );
+        store.create_bucket_if_absent().await.expect("bucket");
+        let run = run_id();
+        let prefix = format!("perf07c/rf01-{}-{}", std::process::id(), run);
+        let workspace_for = |suffix: &str| {
+            std::env::temp_dir().join(format!(
+                "quervant-perf07c-rf01-{}-{run}-{suffix}",
+                std::process::id()
+            ))
+        };
+        let config_for = |suffix: &str| {
+            RemoteConfig::new(
+                RemoteKeyPrefix::parse(prefix.clone()).expect("prefix"),
+                workspace_for(suffix),
+            )
+        };
+
+        // g1: a(alpha,1), b(alpha alpha,2), c(beta,3).
+        {
+            let config = config_for("initial");
+            let workspace = config.workspace_root().to_path_buf();
+            let index = RemoteIndex::create(
+                Arc::clone(&store),
+                config.clone(),
+                schema(),
+                registry(),
+                IndexLimits::default(),
+            )
+            .await
+            .expect("create");
+            {
+                let mut writer = index.writer().await.expect("writer");
+                writer.insert(document("a", "alpha", 1)).expect("insert a");
+                writer
+                    .insert(document("b", "alpha alpha", 2))
+                    .expect("insert b");
+                writer.insert(document("c", "beta", 3)).expect("insert c");
+                assert_eq!(writer.commit().await.expect("commit").generation, 1);
+            }
+            drop(index);
+            std::fs::remove_dir_all(&workspace).expect("remove initial workspace");
+        }
+
+        // Cold open g1 from an empty disposable workspace.
+        let g1_config = config_for("g1");
+        let g1_workspace = g1_config.workspace_root().to_path_buf();
+        let reopened = RemoteIndex::open_existing(
+            Arc::clone(&store),
+            g1_config.clone(),
+            schema(),
+            registry(),
+            IndexLimits::default(),
+        )
+        .await
+        .expect("cold reopen g1");
+        assert_eq!(reopened.generation(), Some(1));
+        assert_eq!(reopened.snapshot().document_count(), 3);
+        let old_pit = reopened.pin().expect("old PIT");
+        let old = Arc::clone(old_pit.snapshot());
+
+        let alpha = || Query::Term {
+            field: "title".into(),
+            value: FieldValue::Text("alpha".into()),
+        };
+        let beta = || Query::Term {
+            field: "title".into(),
+            value: FieldValue::Text("beta".into()),
+        };
+        let old_alpha_expect = [
+            ("a", "alpha", 1, perf07b_oracle(1, 1, 2, 3, 4)),
+            ("b", "alpha alpha", 2, perf07b_oracle(2, 2, 2, 3, 4)),
+        ];
+        let old_beta_expect = [("c", "beta", 3, perf07b_oracle(1, 1, 1, 3, 4))];
+
+        let mut requests = 0usize;
+        let mut per_hit = 0usize;
+        let mut comparisons = 0usize;
+
+        // Phase 1: old first.
+        let old_alpha = perf07c_rf01_walk(&old, alpha(), 1, &old_alpha_expect);
+        requests += old_alpha.len();
+        per_hit += old_alpha.iter().map(|p| p.hits.len()).sum::<usize>();
+        let old_beta = perf07c_rf01_walk(&old, beta(), 3, &old_beta_expect);
+        requests += old_beta.len();
+        per_hit += old_beta.iter().map(|p| p.hits.len()).sum::<usize>();
+        let provider_p1 = reopened.transfer_stats().requests();
+
+        // Phase 2: old repeat.
+        let old_alpha_repeat = perf07c_rf01_walk(&old, alpha(), 1, &old_alpha_expect);
+        requests += old_alpha_repeat.len();
+        per_hit += old_alpha_repeat.iter().map(|p| p.hits.len()).sum::<usize>();
+        let old_beta_repeat = perf07c_rf01_walk(&old, beta(), 3, &old_beta_expect);
+        requests += old_beta_repeat.len();
+        per_hit += old_beta_repeat.iter().map(|p| p.hits.len()).sum::<usize>();
+        assert_eq!(old_alpha_repeat, old_alpha, "old alpha repeat equality");
+        assert_eq!(old_beta_repeat, old_beta, "old beta repeat equality");
+        assert_eq!(
+            reopened.transfer_stats().requests(),
+            provider_p1,
+            "old repeat provider requests"
+        );
+        comparisons += 1;
+
+        // Mutate to g2: a -> beta beta, delete b, insert d.
+        {
+            let mut writer = reopened.writer().await.expect("writer");
+            writer
+                .apply(MutationRequest::upsert(document("a", "beta beta", 1)))
+                .expect("upsert a");
+            writer
+                .apply(MutationRequest::delete(DocumentKey::new("b").expect("key")))
+                .expect("delete b");
+            writer
+                .insert(document("d", "alpha alpha alpha", 4))
+                .expect("insert d");
+            let outcome = writer.commit().await.expect("commit g2");
+            assert_eq!(outcome.generation, 2);
+        }
+
+        // Cold open g2 from a separate empty workspace.
+        let g2_config = config_for("g2");
+        let g2_workspace = g2_config.workspace_root().to_path_buf();
+        let g2 = RemoteIndex::open_existing(
+            Arc::clone(&store),
+            g2_config.clone(),
+            schema(),
+            registry(),
+            IndexLimits::default(),
+        )
+        .await
+        .expect("cold reopen g2");
+        assert_eq!(g2.generation(), Some(2));
+        let new_snapshot = g2.snapshot();
+        assert_eq!(new_snapshot.document_count(), 3);
+
+        let new_alpha_expect = [("d", "alpha alpha alpha", 4, perf07b_oracle(3, 3, 1, 3, 6))];
+        let new_beta_expect = [
+            ("a", "beta beta", 1, perf07b_oracle(2, 2, 2, 3, 6)),
+            ("c", "beta", 3, perf07b_oracle(1, 1, 2, 3, 6)),
+        ];
+
+        // Phase 3: new first.
+        let new_alpha = perf07c_rf01_walk(&new_snapshot, alpha(), 1, &new_alpha_expect);
+        requests += new_alpha.len();
+        per_hit += new_alpha.iter().map(|p| p.hits.len()).sum::<usize>();
+        let new_beta = perf07c_rf01_walk(&new_snapshot, beta(), 3, &new_beta_expect);
+        requests += new_beta.len();
+        per_hit += new_beta.iter().map(|p| p.hits.len()).sum::<usize>();
+        assert_eq!(new_alpha.len(), 1, "new alpha single page");
+        assert!(new_alpha[0].next_cursor.is_none());
+        let provider_p3 = g2.transfer_stats().requests();
+
+        // Phase 4: new repeat.
+        let new_alpha_repeat = perf07c_rf01_walk(&new_snapshot, alpha(), 1, &new_alpha_expect);
+        requests += new_alpha_repeat.len();
+        per_hit += new_alpha_repeat.iter().map(|p| p.hits.len()).sum::<usize>();
+        let new_beta_repeat = perf07c_rf01_walk(&new_snapshot, beta(), 3, &new_beta_expect);
+        requests += new_beta_repeat.len();
+        per_hit += new_beta_repeat.iter().map(|p| p.hits.len()).sum::<usize>();
+        assert_eq!(new_alpha_repeat, new_alpha, "new alpha repeat equality");
+        assert_eq!(new_beta_repeat, new_beta, "new beta repeat equality");
+        assert_eq!(
+            g2.transfer_stats().requests(),
+            provider_p3,
+            "new repeat provider requests"
+        );
+        comparisons += 1;
+
+        // Phase 5: held old view after mutation.
+        let old_alpha_after_mutation = perf07c_rf01_walk(&old, alpha(), 1, &old_alpha_expect);
+        requests += old_alpha_after_mutation.len();
+        per_hit += old_alpha_after_mutation
+            .iter()
+            .map(|p| p.hits.len())
+            .sum::<usize>();
+        let old_beta_after_mutation = perf07c_rf01_walk(&old, beta(), 3, &old_beta_expect);
+        requests += old_beta_after_mutation.len();
+        per_hit += old_beta_after_mutation
+            .iter()
+            .map(|p| p.hits.len())
+            .sum::<usize>();
+        assert_eq!(old_alpha_after_mutation, old_alpha, "held old alpha");
+        assert_eq!(old_beta_after_mutation, old_beta, "held old beta");
+
+        // Stale cursor from old alpha page 1 on g2.
+        let old_cursor = old_alpha[0].next_cursor.clone().expect("old cursor");
+        let mut stale = request(alpha(), perf07b_n_sort(SortDirection::Asc), 1);
+        stale.after = Some(old_cursor);
+        let error = UnifiedSearcher::new(
+            &new_snapshot,
+            &schema(),
+            &registry(),
+            SearchLimits::default(),
+        )
+        .search(&stale, &Budgets::new(), &CancellationFlag::new())
+        .expect_err("stale cursor");
+        assert!(
+            matches!(
+                error,
+                SearchError::Query(QueryError::InvalidQuery(
+                    InvalidQueryReason::CursorPitMismatch
+                ))
+            ),
+            "stale cursor error: {error:?}"
+        );
+
+        // A second independent cold reopen of g2 in another empty workspace.
+        //
+        // NOTE: the current remote writer cannot publish a local compaction:
+        // `compact()` advances the local CURRENT and the following remote
+        // `commit()` observes `no_op == true`, so the generation is never
+        // published. That is a pre-existing remote-lifecycle limitation outside
+        // PERF-07-C's scope (real filesystem compaction is covered by I01). This
+        // phase therefore proves a second genuinely cold bootstrap of the same
+        // committed generation with the identical C-prepared membership.
+        let compacted_config = config_for("compacted");
+        let compacted_workspace = compacted_config.workspace_root().to_path_buf();
+        let compacted = RemoteIndex::open_existing(
+            Arc::clone(&store),
+            compacted_config.clone(),
+            schema(),
+            registry(),
+            IndexLimits::default(),
+        )
+        .await
+        .expect("second cold reopen of g2");
+        let compacted_snapshot = compacted.snapshot();
+        assert_eq!(
+            compacted_snapshot.segment_count(),
+            2,
+            "g2 remains its two immutable segments"
+        );
+
+        // Phase 6: compacted first.
+        let compacted_alpha = perf07c_rf01_walk(&compacted_snapshot, alpha(), 1, &new_alpha_expect);
+        requests += compacted_alpha.len();
+        per_hit += compacted_alpha.iter().map(|p| p.hits.len()).sum::<usize>();
+        let compacted_beta = perf07c_rf01_walk(&compacted_snapshot, beta(), 3, &new_beta_expect);
+        requests += compacted_beta.len();
+        per_hit += compacted_beta.iter().map(|p| p.hits.len()).sum::<usize>();
+        let provider_p6 = compacted.transfer_stats().requests();
+
+        // Phase 7: compacted repeat.
+        let compacted_alpha_repeat =
+            perf07c_rf01_walk(&compacted_snapshot, alpha(), 1, &new_alpha_expect);
+        requests += compacted_alpha_repeat.len();
+        per_hit += compacted_alpha_repeat
+            .iter()
+            .map(|p| p.hits.len())
+            .sum::<usize>();
+        let compacted_beta_repeat =
+            perf07c_rf01_walk(&compacted_snapshot, beta(), 3, &new_beta_expect);
+        requests += compacted_beta_repeat.len();
+        per_hit += compacted_beta_repeat
+            .iter()
+            .map(|p| p.hits.len())
+            .sum::<usize>();
+        assert_eq!(compacted_alpha_repeat, compacted_alpha, "compacted alpha");
+        assert_eq!(compacted_beta_repeat, compacted_beta, "compacted beta");
+        assert_eq!(
+            compacted.transfer_stats().requests(),
+            provider_p6,
+            "compacted repeat provider requests"
+        );
+        comparisons += 1;
+
+        // Phase 8: held old view after compaction.
+        let old_alpha_after_compaction = perf07c_rf01_walk(&old, alpha(), 1, &old_alpha_expect);
+        requests += old_alpha_after_compaction.len();
+        per_hit += old_alpha_after_compaction
+            .iter()
+            .map(|p| p.hits.len())
+            .sum::<usize>();
+        let old_beta_after_compaction = perf07c_rf01_walk(&old, beta(), 3, &old_beta_expect);
+        requests += old_beta_after_compaction.len();
+        per_hit += old_beta_after_compaction
+            .iter()
+            .map(|p| p.hits.len())
+            .sum::<usize>();
+        assert_eq!(
+            old_alpha_after_compaction, old_alpha,
+            "held old alpha after compaction"
+        );
+        assert_eq!(
+            old_beta_after_compaction, old_beta,
+            "held old beta after compaction"
+        );
+
+        assert_eq!(requests, 20, "RF01 successful requests");
+        assert_eq!(per_hit, 24, "RF01 per-hit checks");
+        assert_eq!(comparisons, 3, "RF01 provider-repeat comparisons");
+        eprintln!(
+            "PERF07C RF01 phases=8 requests={requests} per-hit-checks={per_hit} \
+             provider-pairs=3 stale-cursor=1"
+        );
+
+        drop(old);
+        drop(old_pit);
+        drop(reopened);
+        drop(compacted_snapshot);
+        drop(compacted);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&g1_workspace);
+        let _ = std::fs::remove_dir_all(&g2_workspace);
+        let _ = std::fs::remove_dir_all(&compacted_workspace);
+    });
+}
