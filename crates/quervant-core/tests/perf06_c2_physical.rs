@@ -2877,14 +2877,26 @@ fn i01_walk(
     expected_keys: &[&str],
     expected_total: u64,
     oracle: impl Fn(usize) -> f64,
+    checked_cursors: &mut usize,
 ) -> Vec<UnifiedResponse> {
+    use quervant_core::search::SortValue;
+
+    const TOP_K: usize = 3;
+    assert_eq!(
+        expected_total,
+        expected_keys.len() as u64,
+        "C I01 literal total/keys"
+    );
+    let expected_pages = expected_keys.len().div_ceil(TOP_K).max(1);
     let searcher = UnifiedSearcher::new(snapshot, schema, registry, SearchLimits::default());
     let mut pages = Vec::new();
     let mut after = None;
-    loop {
+    for page_index in 0..expected_pages {
+        let start = page_index * TOP_K;
+        let end = (start + TOP_K).min(expected_keys.len());
         let mut page = request(
             query.clone(),
-            3,
+            TOP_K,
             doc_id_sort(SortDirection::Asc),
             scoring_projection(),
         );
@@ -2896,6 +2908,23 @@ fn i01_walk(
         assert_eq!(response.generation, snapshot.generation());
         assert_eq!(response.view_ordinal, snapshot.view_ordinal());
         assert!(response.aggregation.is_none(), "C I01 aggregation");
+        assert_eq!(
+            response.hits.len(),
+            end - start,
+            "C I01 page {page_index} size"
+        );
+        assert_eq!(
+            response
+                .hits
+                .iter()
+                .map(|hit| hit.key.as_str().to_owned())
+                .collect::<Vec<_>>(),
+            expected_keys[start..end]
+                .iter()
+                .map(|key| (*key).to_owned())
+                .collect::<Vec<_>>(),
+            "C I01 page {page_index} keys"
+        );
         for hit in &response.hits {
             let key = hit.key.as_str();
             assert_eq!(hit.fields.len(), 2, "C I01 projection fields");
@@ -2918,12 +2947,37 @@ fn i01_walk(
                 "C I01 score bits for {key}"
             );
         }
+        let has_more = page_index + 1 < expected_pages;
+        assert_eq!(
+            response.next_cursor.is_some(),
+            has_more,
+            "C I01 page {page_index} cursor presence"
+        );
+        if let Some(cursor) = &response.next_cursor {
+            let last_key = expected_keys[end - 1];
+            assert_eq!(
+                cursor.snapshot_binding(),
+                snapshot.binding_id(),
+                "C I01 cursor binding"
+            );
+            assert_eq!(
+                cursor.last_key().as_str(),
+                last_key,
+                "C I01 cursor last key"
+            );
+            assert_eq!(
+                cursor.last_sort_values(),
+                &[SortValue::Value(FieldValue::Keyword(last_key.to_owned()))],
+                "C I01 cursor last sort value"
+            );
+            assert_eq!(cursor.last_score(), None, "C I01 cursor last score");
+            *checked_cursors += 1;
+        }
         after = response.next_cursor.clone();
         pages.push(response);
-        if after.is_none() {
-            break;
-        }
     }
+    assert!(after.is_none(), "C I01 final cursor");
+    assert_eq!(pages.len(), expected_pages, "C I01 fixed page schedule");
     let walked: Vec<&str> = pages
         .iter()
         .flat_map(|page| page.hits.iter().map(|hit| hit.key.as_str()))
@@ -2958,6 +3012,7 @@ fn perf07c_i01_real_fs_effective_live_masks_and_pit() {
 
     let mut requests = 0usize;
     let mut per_hit = 0usize;
+    let mut checked_cursors = 0usize;
 
     // Phase 1: old first.
     let old_alpha_pages = i01_walk(
@@ -2969,6 +3024,7 @@ fn perf07c_i01_real_fs_effective_live_masks_and_pit() {
         &old_alpha_keys,
         9,
         old_alpha,
+        &mut checked_cursors,
     );
     requests += old_alpha_pages.len();
     per_hit += old_alpha_pages.iter().map(|p| p.hits.len()).sum::<usize>();
@@ -2982,6 +3038,7 @@ fn perf07c_i01_real_fs_effective_live_masks_and_pit() {
         &[],
         0,
         |_| 0.0,
+        &mut checked_cursors,
     );
     requests += old_beta.len();
     assert_eq!(old_beta.len(), 1, "old beta single empty page");
@@ -2997,6 +3054,7 @@ fn perf07c_i01_real_fs_effective_live_masks_and_pit() {
         &old_alpha_keys,
         9,
         old_alpha,
+        &mut checked_cursors,
     );
     requests += old_alpha_repeat.len();
     per_hit += old_alpha_repeat.iter().map(|p| p.hits.len()).sum::<usize>();
@@ -3010,6 +3068,7 @@ fn perf07c_i01_real_fs_effective_live_masks_and_pit() {
         &[],
         0,
         |_| 0.0,
+        &mut checked_cursors,
     );
     requests += old_beta_repeat.len();
     assert_eq!(old_beta_repeat, old_beta, "old beta repeat equality");
@@ -3058,6 +3117,7 @@ fn perf07c_i01_real_fs_effective_live_masks_and_pit() {
         &new_alpha_keys,
         6,
         new_alpha,
+        &mut checked_cursors,
     );
     requests += new_alpha_pages.len();
     per_hit += new_alpha_pages.iter().map(|p| p.hits.len()).sum::<usize>();
@@ -3071,6 +3131,7 @@ fn perf07c_i01_real_fs_effective_live_masks_and_pit() {
         &["s0003"],
         1,
         new_beta,
+        &mut checked_cursors,
     );
     requests += new_beta_pages.len();
     per_hit += new_beta_pages.iter().map(|p| p.hits.len()).sum::<usize>();
@@ -3086,6 +3147,7 @@ fn perf07c_i01_real_fs_effective_live_masks_and_pit() {
         &new_alpha_keys,
         6,
         new_alpha,
+        &mut checked_cursors,
     );
     requests += new_alpha_repeat.len();
     per_hit += new_alpha_repeat.iter().map(|p| p.hits.len()).sum::<usize>();
@@ -3099,6 +3161,7 @@ fn perf07c_i01_real_fs_effective_live_masks_and_pit() {
         &["s0003"],
         1,
         new_beta,
+        &mut checked_cursors,
     );
     requests += new_beta_repeat.len();
     per_hit += new_beta_repeat.iter().map(|p| p.hits.len()).sum::<usize>();
@@ -3114,6 +3177,7 @@ fn perf07c_i01_real_fs_effective_live_masks_and_pit() {
         &old_alpha_keys,
         9,
         old_alpha,
+        &mut checked_cursors,
     );
     requests += old_after_mutation.len();
     per_hit += old_after_mutation
@@ -3130,6 +3194,7 @@ fn perf07c_i01_real_fs_effective_live_masks_and_pit() {
         &[],
         0,
         |_| 0.0,
+        &mut checked_cursors,
     );
     requests += old_beta_after_mutation.len();
     assert_eq!(old_beta_after_mutation, old_beta, "held old beta equality");
@@ -3188,6 +3253,7 @@ fn perf07c_i01_real_fs_effective_live_masks_and_pit() {
         &new_alpha_keys,
         6,
         new_alpha,
+        &mut checked_cursors,
     );
     requests += compacted_alpha.len();
     per_hit += compacted_alpha.iter().map(|p| p.hits.len()).sum::<usize>();
@@ -3201,6 +3267,7 @@ fn perf07c_i01_real_fs_effective_live_masks_and_pit() {
         &["s0003"],
         1,
         new_beta,
+        &mut checked_cursors,
     );
     requests += compacted_beta.len();
     per_hit += compacted_beta.iter().map(|p| p.hits.len()).sum::<usize>();
@@ -3215,6 +3282,7 @@ fn perf07c_i01_real_fs_effective_live_masks_and_pit() {
         &new_alpha_keys,
         6,
         new_alpha,
+        &mut checked_cursors,
     );
     requests += compacted_repeat.len();
     per_hit += compacted_repeat.iter().map(|p| p.hits.len()).sum::<usize>();
@@ -3231,6 +3299,7 @@ fn perf07c_i01_real_fs_effective_live_masks_and_pit() {
         &["s0003"],
         1,
         new_beta,
+        &mut checked_cursors,
     );
     requests += compacted_beta_repeat.len();
     per_hit += compacted_beta_repeat
@@ -3252,6 +3321,7 @@ fn perf07c_i01_real_fs_effective_live_masks_and_pit() {
         &old_alpha_keys,
         9,
         old_alpha,
+        &mut checked_cursors,
     );
     requests += old_after_compaction.len();
     per_hit += old_after_compaction
@@ -3271,6 +3341,7 @@ fn perf07c_i01_real_fs_effective_live_masks_and_pit() {
         &[],
         0,
         |_| 0.0,
+        &mut checked_cursors,
     );
     requests += old_beta_after_compaction.len();
     assert_eq!(
@@ -3280,5 +3351,8 @@ fn perf07c_i01_real_fs_effective_live_masks_and_pit() {
 
     assert_eq!(requests, 28, "I01 successful requests");
     assert_eq!(per_hit, 64, "I01 per-hit checks");
-    eprintln!("PERF07C I01 phases=8 requests={requests} per-hit-checks={per_hit} stale-cursor=1");
+    assert_eq!(checked_cursors, 12, "I01 cursor checks");
+    eprintln!(
+        "PERF07C I01 phases=8 requests={requests} per-hit-checks={per_hit} cursor-checks={checked_cursors} stale-cursor=1"
+    );
 }

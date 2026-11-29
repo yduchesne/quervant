@@ -3407,6 +3407,7 @@ mod verified_state_cache {
         for force in [false, true] {
             // 1. Guard admitted by A passed to B/index0.
             reset_work_counts();
+            let foreign_metadata_before = b.metadata_used();
             let error = {
                 let _forced = force.then(ForceCLocal::install);
                 match b.prepared_effective_live_docs(0, &a_guard) {
@@ -3416,11 +3417,15 @@ mod verified_state_cache {
             };
             assert_mismatch(&error);
             assert_work(capture_work_counts(), (0, 0, 0), "foreign guard");
-            let before = b.metadata_used();
-            assert_eq!(b.metadata_used(), before);
+            assert_eq!(
+                b.metadata_used(),
+                foreign_metadata_before,
+                "foreign guard force={force}: metadata usage changed"
+            );
 
             // 2. Guard for slot0 passed to index1 in one two-segment snapshot.
             reset_work_counts();
+            let wrong_slot_metadata_before = two.metadata_used();
             let error = {
                 let _forced = force.then(ForceCLocal::install);
                 match two.prepared_effective_live_docs(1, &two_guard) {
@@ -3430,9 +3435,15 @@ mod verified_state_cache {
             };
             assert_mismatch(&error);
             assert_work(capture_work_counts(), (0, 0, 0), "wrong slot");
+            assert_eq!(
+                two.metadata_used(),
+                wrong_slot_metadata_before,
+                "wrong slot force={force}: metadata usage changed"
+            );
 
             // 3. Out-of-range index precedes binding rejection.
             reset_work_counts();
+            let out_of_range_metadata_before = c.metadata_used();
             let error = {
                 let _forced = force.then(ForceCLocal::install);
                 match c.prepared_effective_live_docs(1, &single_guard) {
@@ -3445,6 +3456,11 @@ mod verified_state_cache {
                 IndexError::SegmentOutOfRange { index: 1, count: 1 }
             ));
             assert_work(capture_work_counts(), (0, 0, 0), "out of range");
+            assert_eq!(
+                c.metadata_used(),
+                out_of_range_metadata_before,
+                "out of range force={force}: metadata usage changed"
+            );
         }
 
         // Resealed replacement bytes under A's identifiers never inherit state.
@@ -3501,6 +3517,7 @@ mod verified_state_cache {
         let setup = masked_snapshot(bytes, doc_count, Some(M1.to_vec()), ROOMY);
         let capacity = {
             let guard = setup.open_segment_reader(0).expect("setup guard");
+            let owner_bytes = setup.metadata_used();
             let view = setup
                 .prepared_effective_live_docs(0, &guard)
                 .expect("setup view");
@@ -3517,6 +3534,17 @@ mod verified_state_cache {
             assert_eq!(physical, effective, "equal physical/effective capacities");
             let charge = capacity_bytes::<bool>(physical).expect("charge");
             assert!(charge >= 9, "payload charge {charge} must be at least nine");
+            let effective_payload_bytes =
+                capacity_bytes::<bool>(effective).expect("effective charge");
+            let used_after_prepare_bytes = setup.metadata_used();
+            assert_eq!(
+                used_after_prepare_bytes,
+                owner_bytes + charge + effective_payload_bytes,
+                "R04 setup: measured owner and payload charges"
+            );
+            eprintln!(
+                "PERF07C_F1_R04_SETUP owner_bytes={owner_bytes} physical_capacity_slots={physical} effective_capacity_slots={effective} physical_payload_bytes={charge} effective_payload_bytes={effective_payload_bytes} used_after_prepare_bytes={used_after_prepare_bytes}"
+            );
             charge
         };
         drop(setup);
@@ -3529,6 +3557,7 @@ mod verified_state_cache {
         {
             let (bytes, doc_count) = live_segment(&P);
             let snapshot = masked_snapshot(bytes, doc_count, Some(M1.to_vec()), 0);
+            let budget = snapshot.metadata_budget_handle();
             for call in 0..3 {
                 let probe = cold_prepare(&snapshot, 0);
                 assert_eq!(&probe.flags, &P_M1, "B0 call {call}");
@@ -3550,6 +3579,16 @@ mod verified_state_cache {
                 );
                 assert_eq!(snapshot.metadata_used(), 0, "B0 ineligible owner");
             }
+            let used_before_drop_bytes = snapshot.metadata_used();
+            drop(snapshot);
+            let used_after_drop_bytes = budget.used();
+            assert_eq!(
+                used_after_drop_bytes, 0,
+                "B0: metadata released after snapshot drop"
+            );
+            eprintln!(
+                "PERF07C_F1_R04_ROW row=B0 preparations=3 metadata_limit_bytes=0 used_before_drop_bytes={used_before_drop_bytes} used_after_drop_bytes={used_after_drop_bytes}"
+            );
         }
 
         struct PressureRow {
@@ -3630,6 +3669,7 @@ mod verified_state_cache {
                 "{}: effective cell after first",
                 row.label
             );
+            let used_after_first_bytes = snapshot.metadata_used();
 
             let repeat = cold_prepare(&snapshot, 0);
             assert_eq!(&repeat.flags, &P_M1, "{}: repeat flags", row.label);
@@ -3642,6 +3682,7 @@ mod verified_state_cache {
                 "{}: effective cell remains sticky",
                 row.label
             );
+            let used_after_repeat_bytes = snapshot.metadata_used();
 
             // Release the pressure only at the third call.
             drop(hold);
@@ -3650,13 +3691,24 @@ mod verified_state_cache {
             assert_work(third.work, row.third, &format!("{}: third", row.label));
             decode += third.work.decode_flags;
             intersection += third.work.intersection_flags;
+            let used_after_pressure_release_bytes = snapshot.metadata_used();
             assert_eq!(
-                snapshot.metadata_used(),
+                used_after_pressure_release_bytes,
                 owner_charge + row.retained,
                 "{}: retained charge",
                 row.label
             );
             drop(snapshot);
+            let used_after_drop_bytes = budget.used();
+            assert_eq!(
+                used_after_drop_bytes, 0,
+                "{}: metadata released after snapshot drop",
+                row.label
+            );
+            eprintln!(
+                "PERF07C_F1_R04_ROW row={} preparations=3 metadata_limit_bytes={ROOMY} owner_bytes={owner_charge} residual_bytes={} pressure_bytes={pressure} used_after_first_bytes={used_after_first_bytes} used_after_repeat_bytes={used_after_repeat_bytes} used_after_pressure_release_bytes={used_after_pressure_release_bytes} expected_retained_payload_bytes={} used_after_drop_bytes={used_after_drop_bytes}",
+                row.label, row.residual, row.retained
+            );
         }
         assert_eq!((decode, intersection), (81, 117), "R04 measured totals");
     }
@@ -3783,6 +3835,10 @@ mod verified_state_cache {
                 Err(IndexError::ResourceLimit { limit, requested }) => {
                     assert_eq!(limit, reader_limit);
                     assert_eq!(requested, 2 * encoded);
+                    eprintln!(
+                        "PERF07C_F1_R05_ADMISSION encoded_reader_bytes={encoded} reader_limit_bytes={limit} refused_requested_reader_bytes={requested} reader_used_with_first_guard_bytes={}",
+                        snapshot.reader_copy_used()
+                    );
                 }
                 other => panic!("expected admission refusal, got {other:?}"),
             }
@@ -4565,6 +4621,9 @@ mod verified_state_cache {
                 assert_work(capture_work_counts(), (0, 0, 0), "P4");
                 let response = result.expect("P4 pruned success");
                 assert_eq!(response.total_hits, 0);
+                assert!(response.hits.is_empty(), "P4 empty hits");
+                assert_eq!(response.generation, None, "P4 generation");
+                assert_eq!(response.view_ordinal, 0, "P4 view");
                 assert!(response.next_cursor.is_none());
                 assert_eq!(
                     (

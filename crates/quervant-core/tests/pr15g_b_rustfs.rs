@@ -782,10 +782,17 @@ fn perf07c_rf01_walk(
     query: Query,
     top_k: usize,
     expected: &[(&str, &str, i64, f64)],
+    checked_cursors: &mut usize,
 ) -> Vec<UnifiedResponse> {
+    use quervant_core::search::SortValue;
+
+    assert!(top_k > 0, "RF01 top_k must be positive");
+    let expected_pages = expected.len().div_ceil(top_k).max(1);
     let mut pages = Vec::new();
     let mut after = None;
-    loop {
+    for page_index in 0..expected_pages {
+        let start = page_index * top_k;
+        let end = (start + top_k).min(expected.len());
         let mut page = request(query.clone(), perf07b_n_sort(SortDirection::Asc), top_k);
         page.after = after;
         let response = search(snapshot, &page);
@@ -801,27 +808,24 @@ fn perf07c_rf01_walk(
             "RF01 view ordinal"
         );
         assert!(response.aggregation.is_none(), "RF01 aggregation");
-        after = response.next_cursor.clone();
-        pages.push(response);
-        if after.is_none() {
-            break;
-        }
-    }
-    let walked: Vec<String> = pages
-        .iter()
-        .flat_map(|page| page.hits.iter().map(|hit| hit.key.as_str().to_owned()))
-        .collect();
-    assert_eq!(
-        walked,
-        expected
-            .iter()
-            .map(|(key, _, _, _)| (*key).to_owned())
-            .collect::<Vec<_>>(),
-        "RF01 walked keys"
-    );
-    let mut rank = 0usize;
-    for page in &pages {
-        for hit in &page.hits {
+        assert_eq!(
+            response.hits.len(),
+            end - start,
+            "RF01 page {page_index} size"
+        );
+        assert_eq!(
+            response
+                .hits
+                .iter()
+                .map(|hit| hit.key.as_str().to_owned())
+                .collect::<Vec<_>>(),
+            expected[start..end]
+                .iter()
+                .map(|(key, _, _, _)| (*key).to_owned())
+                .collect::<Vec<_>>(),
+            "RF01 page {page_index} keys"
+        );
+        for (rank, hit) in (start..).zip(response.hits.iter()) {
             let (key, title, n, score) = expected[rank];
             assert_eq!(hit.key.as_str(), key, "RF01 key");
             assert_eq!(
@@ -834,9 +838,46 @@ fn perf07c_rf01_walk(
                 score.to_bits(),
                 "RF01 score bits for {key}"
             );
-            rank += 1;
         }
+        let has_more = page_index + 1 < expected_pages;
+        assert_eq!(
+            response.next_cursor.is_some(),
+            has_more,
+            "RF01 page {page_index} cursor presence"
+        );
+        if let Some(cursor) = &response.next_cursor {
+            let (last_key, _, last_n, _) = expected[end - 1];
+            assert_eq!(
+                cursor.snapshot_binding(),
+                snapshot.binding_id(),
+                "RF01 cursor binding"
+            );
+            assert_eq!(cursor.last_key().as_str(), last_key, "RF01 cursor last key");
+            assert_eq!(
+                cursor.last_sort_values(),
+                &[SortValue::Value(FieldValue::I64(last_n))],
+                "RF01 cursor last sort value"
+            );
+            assert_eq!(cursor.last_score(), None, "RF01 cursor last score");
+            *checked_cursors += 1;
+        }
+        after = response.next_cursor.clone();
+        pages.push(response);
     }
+    assert!(after.is_none(), "RF01 final cursor");
+    assert_eq!(pages.len(), expected_pages, "RF01 fixed page schedule");
+    let walked: Vec<String> = pages
+        .iter()
+        .flat_map(|page| page.hits.iter().map(|hit| hit.key.as_str().to_owned()))
+        .collect();
+    assert_eq!(
+        walked,
+        expected
+            .iter()
+            .map(|(key, _, _, _)| (*key).to_owned())
+            .collect::<Vec<_>>(),
+        "RF01 walked keys"
+    );
     pages
 }
 
@@ -844,7 +885,7 @@ fn perf07c_rf01_walk(
 #[ignore = "requires a running pinned RustFS instance"]
 fn perf07c_rf01_real_rustfs_effective_live_pit_mutations() {
     run(async {
-        use quervant_core::contract::document::MutationRequest;
+        use quervant_core::contract::document::{MutationIntent, MutationRequest};
         use quervant_core::contract::error::{InvalidQueryReason, QueryError};
         use quervant_core::search::SearchError;
 
@@ -929,30 +970,31 @@ fn perf07c_rf01_real_rustfs_effective_live_pit_mutations() {
         let mut requests = 0usize;
         let mut per_hit = 0usize;
         let mut comparisons = 0usize;
+        let mut checked_cursors = 0usize;
 
         // Phase 1: old first.
-        let old_alpha = perf07c_rf01_walk(&old, alpha(), 1, &old_alpha_expect);
+        let old_alpha =
+            perf07c_rf01_walk(&old, alpha(), 1, &old_alpha_expect, &mut checked_cursors);
         requests += old_alpha.len();
         per_hit += old_alpha.iter().map(|p| p.hits.len()).sum::<usize>();
-        let old_beta = perf07c_rf01_walk(&old, beta(), 3, &old_beta_expect);
+        let old_beta = perf07c_rf01_walk(&old, beta(), 3, &old_beta_expect, &mut checked_cursors);
         requests += old_beta.len();
         per_hit += old_beta.iter().map(|p| p.hits.len()).sum::<usize>();
         let provider_p1 = reopened.transfer_stats().requests();
 
         // Phase 2: old repeat.
-        let old_alpha_repeat = perf07c_rf01_walk(&old, alpha(), 1, &old_alpha_expect);
+        let old_alpha_repeat =
+            perf07c_rf01_walk(&old, alpha(), 1, &old_alpha_expect, &mut checked_cursors);
         requests += old_alpha_repeat.len();
         per_hit += old_alpha_repeat.iter().map(|p| p.hits.len()).sum::<usize>();
-        let old_beta_repeat = perf07c_rf01_walk(&old, beta(), 3, &old_beta_expect);
+        let old_beta_repeat =
+            perf07c_rf01_walk(&old, beta(), 3, &old_beta_expect, &mut checked_cursors);
         requests += old_beta_repeat.len();
         per_hit += old_beta_repeat.iter().map(|p| p.hits.len()).sum::<usize>();
         assert_eq!(old_alpha_repeat, old_alpha, "old alpha repeat equality");
         assert_eq!(old_beta_repeat, old_beta, "old beta repeat equality");
-        assert_eq!(
-            reopened.transfer_stats().requests(),
-            provider_p1,
-            "old repeat provider requests"
-        );
+        let provider_p2 = reopened.transfer_stats().requests();
+        assert_eq!(provider_p2, provider_p1, "old repeat provider requests");
         comparisons += 1;
 
         // Mutate to g2: a -> beta beta, delete b, insert d.
@@ -994,10 +1036,22 @@ fn perf07c_rf01_real_rustfs_effective_live_pit_mutations() {
         ];
 
         // Phase 3: new first.
-        let new_alpha = perf07c_rf01_walk(&new_snapshot, alpha(), 1, &new_alpha_expect);
+        let new_alpha = perf07c_rf01_walk(
+            &new_snapshot,
+            alpha(),
+            1,
+            &new_alpha_expect,
+            &mut checked_cursors,
+        );
         requests += new_alpha.len();
         per_hit += new_alpha.iter().map(|p| p.hits.len()).sum::<usize>();
-        let new_beta = perf07c_rf01_walk(&new_snapshot, beta(), 3, &new_beta_expect);
+        let new_beta = perf07c_rf01_walk(
+            &new_snapshot,
+            beta(),
+            3,
+            &new_beta_expect,
+            &mut checked_cursors,
+        );
         requests += new_beta.len();
         per_hit += new_beta.iter().map(|p| p.hits.len()).sum::<usize>();
         assert_eq!(new_alpha.len(), 1, "new alpha single page");
@@ -1005,29 +1059,40 @@ fn perf07c_rf01_real_rustfs_effective_live_pit_mutations() {
         let provider_p3 = g2.transfer_stats().requests();
 
         // Phase 4: new repeat.
-        let new_alpha_repeat = perf07c_rf01_walk(&new_snapshot, alpha(), 1, &new_alpha_expect);
+        let new_alpha_repeat = perf07c_rf01_walk(
+            &new_snapshot,
+            alpha(),
+            1,
+            &new_alpha_expect,
+            &mut checked_cursors,
+        );
         requests += new_alpha_repeat.len();
         per_hit += new_alpha_repeat.iter().map(|p| p.hits.len()).sum::<usize>();
-        let new_beta_repeat = perf07c_rf01_walk(&new_snapshot, beta(), 3, &new_beta_expect);
+        let new_beta_repeat = perf07c_rf01_walk(
+            &new_snapshot,
+            beta(),
+            3,
+            &new_beta_expect,
+            &mut checked_cursors,
+        );
         requests += new_beta_repeat.len();
         per_hit += new_beta_repeat.iter().map(|p| p.hits.len()).sum::<usize>();
         assert_eq!(new_alpha_repeat, new_alpha, "new alpha repeat equality");
         assert_eq!(new_beta_repeat, new_beta, "new beta repeat equality");
-        assert_eq!(
-            g2.transfer_stats().requests(),
-            provider_p3,
-            "new repeat provider requests"
-        );
+        let provider_p4 = g2.transfer_stats().requests();
+        assert_eq!(provider_p4, provider_p3, "new repeat provider requests");
         comparisons += 1;
 
         // Phase 5: held old view after mutation.
-        let old_alpha_after_mutation = perf07c_rf01_walk(&old, alpha(), 1, &old_alpha_expect);
+        let old_alpha_after_mutation =
+            perf07c_rf01_walk(&old, alpha(), 1, &old_alpha_expect, &mut checked_cursors);
         requests += old_alpha_after_mutation.len();
         per_hit += old_alpha_after_mutation
             .iter()
             .map(|p| p.hits.len())
             .sum::<usize>();
-        let old_beta_after_mutation = perf07c_rf01_walk(&old, beta(), 3, &old_beta_expect);
+        let old_beta_after_mutation =
+            perf07c_rf01_walk(&old, beta(), 3, &old_beta_expect, &mut checked_cursors);
         requests += old_beta_after_mutation.len();
         per_hit += old_beta_after_mutation
             .iter()
@@ -1058,17 +1123,46 @@ fn perf07c_rf01_real_rustfs_effective_live_pit_mutations() {
             "stale cursor error: {error:?}"
         );
 
-        // A second independent cold reopen of g2 in another empty workspace.
-        //
-        // NOTE: the current remote writer cannot publish a local compaction:
-        // `compact()` advances the local CURRENT and the following remote
-        // `commit()` observes `no_op == true`, so the generation is never
-        // published. That is a pre-existing remote-lifecycle limitation outside
-        // PERF-07-C's scope (real filesystem compaction is covered by I01). This
-        // phase therefore proves a second genuinely cold bootstrap of the same
-        // committed generation with the identical C-prepared membership.
+        // Real compaction followed by a tombstone-only remote publication.
+        {
+            let mut writer = g2.writer().await.expect("compaction writer");
+            assert_eq!(writer.generation(), Some(2));
+            assert_eq!(writer.reader().segment_count(), 2);
+            assert_eq!(writer.reader().document_count(), 3);
+
+            let merged = writer.compact().expect("real local compaction");
+            assert!(!merged.no_op, "RF01 compaction must execute");
+            assert_eq!(merged.generation, 3);
+            assert_eq!(merged.documents, 3);
+            assert_eq!(merged.segments_merged, 2);
+            assert_eq!(writer.reader().segment_count(), 1);
+            assert_eq!(writer.reader().document_count(), 3);
+
+            let sentinel_key =
+                DocumentKey::new("perf07c-rf01-absent-publish").expect("sentinel key");
+            let deleted = writer
+                .apply(MutationRequest::delete(sentinel_key.clone()))
+                .expect("admit absent-key publication tombstone");
+            assert_eq!(deleted.key, sentinel_key);
+            assert_eq!(deleted.intent, MutationIntent::Delete);
+            assert_eq!(deleted.revision, Some(1));
+            assert!(!deleted.replayed);
+
+            let published = writer.commit().await.expect("publish compacted segment");
+            assert!(!published.no_op, "RF01 remote publication must execute");
+            assert_eq!(published.generation, 4);
+            assert_eq!(published.documents, 0);
+            assert_eq!(published.segments_added, 0);
+            assert_eq!(writer.reader().segment_count(), 1);
+            assert_eq!(writer.reader().document_count(), 3);
+        }
+
         let compacted_config = config_for("compacted");
         let compacted_workspace = compacted_config.workspace_root().to_path_buf();
+        assert!(
+            !compacted_workspace.exists(),
+            "RF01 compacted workspace must be absent before cold open"
+        );
         let compacted = RemoteIndex::open_existing(
             Arc::clone(&store),
             compacted_config.clone(),
@@ -1077,33 +1171,54 @@ fn perf07c_rf01_real_rustfs_effective_live_pit_mutations() {
             IndexLimits::default(),
         )
         .await
-        .expect("second cold reopen of g2");
+        .expect("cold reopen published compacted generation");
+        assert_eq!(compacted.generation(), Some(4));
         let compacted_snapshot = compacted.snapshot();
-        assert_eq!(
-            compacted_snapshot.segment_count(),
-            2,
-            "g2 remains its two immutable segments"
-        );
+        assert_eq!(compacted_snapshot.generation(), Some(4));
+        assert_eq!(compacted_snapshot.segment_count(), 1);
+        assert_eq!(compacted_snapshot.document_count(), 3);
 
         // Phase 6: compacted first.
-        let compacted_alpha = perf07c_rf01_walk(&compacted_snapshot, alpha(), 1, &new_alpha_expect);
+        let compacted_alpha = perf07c_rf01_walk(
+            &compacted_snapshot,
+            alpha(),
+            1,
+            &new_alpha_expect,
+            &mut checked_cursors,
+        );
         requests += compacted_alpha.len();
         per_hit += compacted_alpha.iter().map(|p| p.hits.len()).sum::<usize>();
-        let compacted_beta = perf07c_rf01_walk(&compacted_snapshot, beta(), 3, &new_beta_expect);
+        let compacted_beta = perf07c_rf01_walk(
+            &compacted_snapshot,
+            beta(),
+            3,
+            &new_beta_expect,
+            &mut checked_cursors,
+        );
         requests += compacted_beta.len();
         per_hit += compacted_beta.iter().map(|p| p.hits.len()).sum::<usize>();
         let provider_p6 = compacted.transfer_stats().requests();
 
         // Phase 7: compacted repeat.
-        let compacted_alpha_repeat =
-            perf07c_rf01_walk(&compacted_snapshot, alpha(), 1, &new_alpha_expect);
+        let compacted_alpha_repeat = perf07c_rf01_walk(
+            &compacted_snapshot,
+            alpha(),
+            1,
+            &new_alpha_expect,
+            &mut checked_cursors,
+        );
         requests += compacted_alpha_repeat.len();
         per_hit += compacted_alpha_repeat
             .iter()
             .map(|p| p.hits.len())
             .sum::<usize>();
-        let compacted_beta_repeat =
-            perf07c_rf01_walk(&compacted_snapshot, beta(), 3, &new_beta_expect);
+        let compacted_beta_repeat = perf07c_rf01_walk(
+            &compacted_snapshot,
+            beta(),
+            3,
+            &new_beta_expect,
+            &mut checked_cursors,
+        );
         requests += compacted_beta_repeat.len();
         per_hit += compacted_beta_repeat
             .iter()
@@ -1111,21 +1226,23 @@ fn perf07c_rf01_real_rustfs_effective_live_pit_mutations() {
             .sum::<usize>();
         assert_eq!(compacted_alpha_repeat, compacted_alpha, "compacted alpha");
         assert_eq!(compacted_beta_repeat, compacted_beta, "compacted beta");
+        let provider_p7 = compacted.transfer_stats().requests();
         assert_eq!(
-            compacted.transfer_stats().requests(),
-            provider_p6,
+            provider_p7, provider_p6,
             "compacted repeat provider requests"
         );
         comparisons += 1;
 
         // Phase 8: held old view after compaction.
-        let old_alpha_after_compaction = perf07c_rf01_walk(&old, alpha(), 1, &old_alpha_expect);
+        let old_alpha_after_compaction =
+            perf07c_rf01_walk(&old, alpha(), 1, &old_alpha_expect, &mut checked_cursors);
         requests += old_alpha_after_compaction.len();
         per_hit += old_alpha_after_compaction
             .iter()
             .map(|p| p.hits.len())
             .sum::<usize>();
-        let old_beta_after_compaction = perf07c_rf01_walk(&old, beta(), 3, &old_beta_expect);
+        let old_beta_after_compaction =
+            perf07c_rf01_walk(&old, beta(), 3, &old_beta_expect, &mut checked_cursors);
         requests += old_beta_after_compaction.len();
         per_hit += old_beta_after_compaction
             .iter()
@@ -1143,19 +1260,30 @@ fn perf07c_rf01_real_rustfs_effective_live_pit_mutations() {
         assert_eq!(requests, 20, "RF01 successful requests");
         assert_eq!(per_hit, 24, "RF01 per-hit checks");
         assert_eq!(comparisons, 3, "RF01 provider-repeat comparisons");
+        assert_eq!(checked_cursors, 4, "RF01 cursor checks");
         eprintln!(
-            "PERF07C RF01 phases=8 requests={requests} per-hit-checks={per_hit} \
-             provider-pairs=3 stale-cursor=1"
+            "PERF07C RF01 phases=8 requests={requests} per-hit-checks={per_hit} cursor-checks={checked_cursors} provider-pairs=3 provider-old={provider_p1}->{provider_p2} provider-new={provider_p3}->{provider_p4} provider-compacted={provider_p6}->{provider_p7} stale-cursor=1"
         );
 
         drop(old);
         drop(old_pit);
         drop(reopened);
+        drop(new_snapshot);
+        drop(g2);
         drop(compacted_snapshot);
         drop(compacted);
         drop(store);
-        let _ = std::fs::remove_dir_all(&g1_workspace);
-        let _ = std::fs::remove_dir_all(&g2_workspace);
-        let _ = std::fs::remove_dir_all(&compacted_workspace);
+        std::fs::remove_dir_all(&g1_workspace).unwrap_or_else(|error| {
+            panic!("remove g1 workspace {}: {error}", g1_workspace.display())
+        });
+        std::fs::remove_dir_all(&g2_workspace).unwrap_or_else(|error| {
+            panic!("remove g2 workspace {}: {error}", g2_workspace.display())
+        });
+        std::fs::remove_dir_all(&compacted_workspace).unwrap_or_else(|error| {
+            panic!(
+                "remove compacted workspace {}: {error}",
+                compacted_workspace.display()
+            )
+        });
     });
 }

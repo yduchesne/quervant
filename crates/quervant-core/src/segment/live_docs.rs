@@ -122,7 +122,7 @@ impl LiveDocsCandidate {
     }
 }
 
-/// Optional, nonblocking, sticky two-state cache of prepared live data.
+/// Optional, nonblocking three-state cache of prepared live data.
 ///
 /// The three `OnceLock` states map to `Empty` (uninitialized), `Declined`
 /// (initialized `None`) and `Ready` (initialized `Some`). `Declined` is sticky
@@ -143,8 +143,11 @@ impl LiveDocsCache {
 
     /// Prepare (or reuse) complete live flags.
     ///
-    /// `build(true)` is invoked at most once per cache and only while holding
-    /// this cache's initializer; it may or may not return a retained candidate.
+    /// Each call invokes `build(true)` at most once, while holding this cache's
+    /// initializer after rechecking Empty. A complete candidate publishes Ready
+    /// or Declined and prevents later retained attempts. A returned build error
+    /// leaves Empty, so a later call may retry; an unwind can poison the
+    /// initializer, after which an Empty cache uses local fallback.
     /// `build(false)` performs fused local construction.
     ///
     /// A published `Ready` value is returned by borrow, without touching the
@@ -895,7 +898,9 @@ mod tests {
             let budget = MetadataBudget::new(c - limit);
             let mut meter = MetadataMeter::reserve(&budget, 9).expect("allowance");
             meter.charge_vec::<bool>(9).expect("charge");
+            let used_before_finalize_bytes = budget.used();
             let candidate = finish_live_candidate(flags, 6, 9, Some(meter));
+            let used_after_finalize_bytes = budget.used();
             if limit == 0 {
                 let reservation = candidate.reservation.expect("exact top-up succeeds");
                 assert_eq!(candidate.live_count, 6);
@@ -912,6 +917,11 @@ mod tests {
                 );
                 assert_eq!(budget.used(), 0, "{label}: full refund");
             }
+            let used_after_release_bytes = budget.used();
+            eprintln!(
+                "PERF07C_F1_R09_CAPACITY row={label} requested_capacity_slots=16 flag_count=9 actual_capacity_slots={actual} actual_capacity_bytes={c} allowance_bytes=9 budget_limit_bytes={} used_before_finalize_bytes={used_before_finalize_bytes} used_after_finalize_bytes={used_after_finalize_bytes} used_after_release_bytes={used_after_release_bytes}",
+                budget.limit()
+            );
         }
 
         // Impossible local capacity fails before consuming any element.

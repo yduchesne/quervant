@@ -20340,32 +20340,40 @@ mod c2_tests {
         }
 
         // U, P, U-T — unified searches with their literal routes.
-        for (label, query, total, keys, score, strict) in [
+        for (label, query, total, keys, score, expected_routes) in [
             (
                 "U",
                 term_common(),
                 40u64,
                 vec![0usize, 1, 2],
                 Some(s40),
-                1usize,
+                (1usize, 0usize),
             ),
-            ("P", phrase(), 20, vec![0, 2, 4], Some(sphrase), 0),
-            ("U-T", range_n(), 3, vec![0, 1, 2], None, 0),
+            ("P", phrase(), 20, vec![0, 2, 4], Some(sphrase), (0, 1)),
+            ("U-T", range_n(), 3, vec![0, 1, 2], None, (0, 1)),
         ] {
             let fixture = Fixture::new(&[documents(40)]);
             let request = request_asc(query, 3);
             let config = exact_set_config_threshold_one();
             let run = || {
-                fixture
+                reset_witnesses();
+                let response = fixture
                     .searcher(SearchLimits::default(), config)
                     .search(&request, &Budgets::new(), &NeverCancel)
-                    .expect("unified")
+                    .expect("unified");
+                assert_eq!(
+                    (
+                        c2_observation::strict_routes(),
+                        c2_observation::legacy_routes()
+                    ),
+                    expected_routes,
+                    "{label} route"
+                );
+                response
             };
-            reset_witnesses();
             let (first, first_work) = measure_unified(run, false);
             assert_eq!(first_work, (40, 40, 0), "{label} first");
             assert_eq!(first.total_hits, total, "{label} total");
-            assert_eq!(c2_observation::strict_routes(), strict, "{label} route");
             assert_eq!(
                 first
                     .hits
@@ -20396,10 +20404,10 @@ mod c2_tests {
             }
             let (warm, warm_work) = measure_unified(run, false);
             assert_eq!(warm_work, (0, 0, 0), "{label} warm");
-            assert_eq!(warm, first, "{label} warm equality");
+            c3_assert_full_response(&warm, &first, &format!("{label} warm"));
             let (forced, forced_work) = measure_unified(run, true);
             assert_eq!(forced_work, (40, 40, 0), "{label} forced");
-            assert_eq!(forced, first, "{label} forced equality");
+            c3_assert_full_response(&forced, &first, &format!("{label} forced"));
         }
 
         // K — complete key selection.
@@ -20414,17 +20422,19 @@ mod c2_tests {
             };
             let (first, first_work) = measure_unified(run, false);
             assert_eq!(first_work, (40, 40, 0), "K first");
-            match first {
+            match &first {
                 CompleteKeySelection::Complete(keys) => assert_eq!(
                     keys.iter().map(DocumentKey::as_str).collect::<Vec<_>>(),
                     (0..40).map(bounded_key).collect::<Vec<_>>()
                 ),
                 CompleteKeySelection::LimitExceeded { .. } => panic!("K must be complete"),
             }
-            let (_, warm_work) = measure_unified(run, false);
+            let (warm, warm_work) = measure_unified(run, false);
             assert_eq!(warm_work, (0, 0, 0), "K warm");
-            let (_, forced_work) = measure_unified(run, true);
+            assert_eq!(warm, first, "K warm complete key set");
+            let (forced, forced_work) = measure_unified(run, true);
             assert_eq!(forced_work, (40, 40, 0), "K forced");
+            assert_eq!(forced, first, "K forced complete key set");
         }
 
         // B — batch execution.
@@ -20433,6 +20443,7 @@ mod c2_tests {
             let request = request_asc(term_common(), 3);
             let config = exact_set_config_threshold_one();
             let run = || {
+                reset_witnesses();
                 let mut meter =
                     BatchExecutionMeter::new(1_000_000_000, 1_000_000_000, 1_000_000_000);
                 let response = fixture
@@ -20441,6 +20452,14 @@ mod c2_tests {
                     .expect("batch");
                 assert_eq!(meter.memory.current(), 0, "B memory released");
                 assert!(meter.work.used() > 0, "B work positive");
+                assert_eq!(
+                    (
+                        c2_observation::strict_routes(),
+                        c2_observation::legacy_routes()
+                    ),
+                    (0, 1),
+                    "B batch route"
+                );
                 (response, meter.work.used(), meter.memory.peak())
             };
             let (first, first_work) = measure_unified(run, false);
@@ -20455,7 +20474,16 @@ mod c2_tests {
                     .collect::<Vec<_>>(),
                 vec!["doc000000", "doc000001", "doc000002"]
             );
-            assert!(first_response.hits.iter().all(|h| h.score.is_some()));
+            for hit in &first_response.hits {
+                assert_eq!(
+                    hit.score.expect("B scored").to_bits(),
+                    s40.to_bits(),
+                    "B score bits"
+                );
+                assert_doc_id_projection(&hit.fields, hit.key.as_str());
+            }
+            assert_eq!(first_response.generation, Some(1), "B generation");
+            assert_eq!(first_response.view_ordinal, 0, "B view");
             assert!(first_response.next_cursor.is_some());
             assert!(first_response.aggregation.is_none());
             let (warm, warm_work) = measure_unified(run, false);
@@ -20463,8 +20491,8 @@ mod c2_tests {
             let (forced, forced_work) = measure_unified(run, true);
             assert_eq!(forced_work, (40, 40, 0), "B forced");
             // The three batch attempts agree on response, work and peak memory.
-            assert_eq!(warm.0, first_response);
-            assert_eq!(forced.0, first_response);
+            c3_assert_full_response(&warm.0, &first_response, "B warm");
+            c3_assert_full_response(&forced.0, &first_response, "B forced");
             assert_eq!(warm.1, first_used, "B warm work equals first");
             assert_eq!(forced.1, first_used, "B forced work equals first");
             assert_eq!(warm.2, first_peak, "B warm peak equals first");
@@ -20591,6 +20619,15 @@ mod c2_tests {
             let (old_first, old_first_work) = measure_unified(|| run_on(&old), false);
             assert_eq!(old_first_work, (12, 12, 0), "PIT old first");
             assert_eq!(old_first.total_hits, 12);
+            assert_eq!(
+                keys(&old_first),
+                vec![
+                    "doc000000".to_owned(),
+                    "doc000001".to_owned(),
+                    "doc000002".to_owned()
+                ],
+                "PIT old first keys"
+            );
             assert_eq!(old_first.generation, Some(2));
             assert_eq!(old_first.view_ordinal, 0);
             let s12 = 0.0_f64 + ((1.0_f64 + 0.5 / (12.0 + 0.5)).ln() * 2.2 / 2.2);
@@ -20642,10 +20679,10 @@ mod c2_tests {
 
             let (new_repeat, new_repeat_work) = measure_unified(|| run_on(&new_snapshot), false);
             assert_eq!(new_repeat_work, (0, 0, 0), "PIT new repeat");
-            assert_eq!(new_repeat, new_first);
+            c3_assert_full_response(&new_repeat, &new_first, "PIT new repeat");
             let (old_repeat, old_repeat_work) = measure_unified(|| run_on(&old), false);
             assert_eq!(old_repeat_work, (0, 0, 0), "PIT old repeat");
-            assert_eq!(old_repeat, old_first);
+            c3_assert_full_response(&old_repeat, &old_first, "PIT old repeat");
         }
     }
 
