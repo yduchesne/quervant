@@ -15356,41 +15356,58 @@ mod c2_tests {
             }
         }
 
-        // Injected shared-stat faults break only the Legacy scorer.
+        // Exact fault-specific scorer errors, while both scoreless modes
+        // return the complete successful public response without score work.
         use crate::search::score::c3_score_observation::{StatFault, StatFaultArm};
         for fault in [StatFault::DfAboveN, StatFault::MissingIdf] {
-            for demand in [
-                QueryDemand::Legacy,
-                QueryDemand::NoScores,
-                QueryDemand::CountOnly,
-            ] {
+            for demand in [QueryDemand::Legacy, QueryDemand::NoScores, QueryDemand::CountOnly] {
                 let request = if demand == QueryDemand::CountOnly {
                     UnifiedRequest::count_only(term_common())
                 } else {
-                    let mut request =
-                        UnifiedRequest::new(term_common(), TopK::new(3).expect("top-k"));
+                    let mut request = UnifiedRequest::new(term_common(), TopK::new(3).expect("top-k"));
                     request.sort = doc_id_sort(SortDirection::Asc, MissingValuePosition::Last);
                     request.demand = demand;
                     request
                 };
+                crate::search::score::perf07d_observation::reset();
+                crate::search::score::idf_observation::reset();
+                crate::search::score::c3_score_observation::reset();
                 let result = {
                     let _fault = StatFaultArm::arm(fault);
                     run_ineligible(&native, &request)
                 };
                 if demand == QueryDemand::Legacy {
-                    assert!(
-                        matches!(
-                            result,
-                            Err(SearchError::InvalidScore { .. })
-                                | Err(SearchError::CorruptIndex { .. })
-                        ),
-                        "{fault:?}/legacy: {result:?}"
-                    );
+                    match (fault, result) {
+                        (StatFault::DfAboveN, Err(SearchError::InvalidScore { detail })) => {
+                            assert_eq!(detail, "document frequency exceeds the live-document count");
+                        }
+                        (StatFault::MissingIdf, Err(SearchError::CorruptIndex { detail })) => {
+                            assert_eq!(detail, "prepared BM25 IDF missing for valid term");
+                        }
+                        other => panic!("unexpected Legacy scoring fault: {other:?}"),
+                    }
                 } else {
-                    assert!(
-                        result.is_ok(),
-                        "{fault:?}/{demand:?}: new modes ignore BM25 stats"
+                    let response = result.expect("scoreless ignores scorer-only stat faults");
+                    assert_eq!(response.total_hits, 12);
+                    assert_eq!(response.generation, Some(2));
+                    assert_eq!(response.view_ordinal, 0);
+                    assert_eq!(response.aggregation, None);
+                    assert_eq!(
+                        crate::search::score::perf07d_observation::score_activity(),
+                        (0, 0, 0, 0, 0, 0, 0),
+                        "{fault:?}/{demand:?}: no scorer work"
                     );
+                    if demand == QueryDemand::CountOnly {
+                        assert!(response.hits.is_empty());
+                        assert!(response.next_cursor.is_none());
+                    } else {
+                        assert_eq!(keys(&response), vec![bounded_key(0), bounded_key(1), bounded_key(2)]);
+                        assert!(response.hits.iter().all(|hit| hit.score.is_none()));
+                        let cursor = response.next_cursor.expect("scoreless page continues");
+                        assert_eq!(cursor.snapshot_binding(), native.snapshot.binding_id());
+                        assert_eq!(cursor.last_key().as_str(), bounded_key(2));
+                        assert_eq!(cursor.last_score(), None);
+                    }
                 }
             }
         }
@@ -15406,6 +15423,12 @@ mod c2_tests {
         let right = run_ineligible(&native, &default).expect("default legacy");
         assert_eq!(left.hits, right.hits);
         assert_eq!(left.total_hits, right.total_hits);
+        assert_eq!(left.generation, Some(2));
+        assert_eq!(left.view_ordinal, 0);
+        assert_eq!(left.aggregation, None);
+        assert_eq!(left.generation, right.generation);
+        assert_eq!(left.view_ordinal, right.view_ordinal);
+        assert_eq!(left.aggregation, right.aggregation);
         assert_eq!(left.next_cursor, right.next_cursor);
 
         // Real normless unrelated corruption: the same reader-admitted bytes.
@@ -15445,7 +15468,23 @@ mod c2_tests {
         };
         u12_corrupt_final_posting(&mut u12_copy, common_offset, common_length);
         let u12_rebuilt = u12_copy.rebuild();
-        let u12_snapshot = c2_f1_snapshot("perf07d-q07-normless", &u12_copy, u12_rebuilt);
+        // An independent ordinary decoder must see the genuine late fault;
+        // query owners below do not inherit its cursor/certificate state.
+        let ordinary = SegmentReader::open(
+            u12_rebuilt.clone(), crate::segment::SegmentLimits::default(),
+        ).expect("normless ordinary admission");
+        assert!(ordinary.field_norms().is_none());
+        drop(ordinary);
+        u12_probe_final_posting(&u12_rebuilt);
+        let u12_snapshot = c2_f1_snapshot(
+            "perf07d-q07-normless-legacy", &u12_copy, u12_rebuilt.clone()
+        );
+        let u12_noscores_snapshot = c2_f1_snapshot(
+            "perf07d-q07-normless-noscores", &u12_copy, u12_rebuilt.clone()
+        );
+        let u12_count_snapshot = c2_f1_snapshot(
+            "perf07d-q07-normless-count", &u12_copy, u12_rebuilt
+        );
         assert_eq!(u12_snapshot.generation(), None);
         assert_eq!(u12_snapshot.view_ordinal(), 0);
 
@@ -15471,7 +15510,9 @@ mod c2_tests {
         let mut no_scores_other = request_asc(other.clone(), 3);
         no_scores_other.projection = perf07d_projection();
         no_scores_other.demand = QueryDemand::NoScores;
-        let no_scores_response = c2_f1_run_snapshot(&u12_fixture, &u12_snapshot, &no_scores_other)
+        let no_scores_response = c2_f1_run_snapshot(
+            &u12_fixture, &u12_noscores_snapshot, &no_scores_other
+        )
             .expect("no-scores normless");
         assert_eq!(no_scores_response.total_hits, 2);
         assert_eq!(no_scores_response.generation, None);
@@ -15498,7 +15539,7 @@ mod c2_tests {
         crate::search::score::c3_score_observation::reset();
         let count_response = c2_f1_run_snapshot(
             &u12_fixture,
-            &u12_snapshot,
+            &u12_count_snapshot,
             &UnifiedRequest::count_only(other),
         )
         .expect("count normless");
