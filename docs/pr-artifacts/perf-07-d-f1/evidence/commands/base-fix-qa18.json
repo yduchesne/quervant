@@ -1,0 +1,37 @@
+{
+  "after": {
+    "head": "ce9221e8485c06f3c68b2ccbe66ef7f2878ced79",
+    "tracked_status": "",
+    "tree": "87555466b2213ec97db19e8e188531aa5b9f1401",
+    "unexpected_untracked": [],
+    "untracked_paths": []
+  },
+  "argv": [
+    "cargo",
+    "+1.98.1",
+    "check",
+    "--locked",
+    "--manifest-path",
+    "benchmarks/pr15i_b/selected_probe/Cargo.toml"
+  ],
+  "before": {
+    "head": "ce9221e8485c06f3c68b2ccbe66ef7f2878ced79",
+    "tracked_status": "",
+    "tree": "87555466b2213ec97db19e8e188531aa5b9f1401",
+    "unexpected_untracked": [],
+    "untracked_paths": []
+  },
+  "command_executed": true,
+  "command_returncode": 101,
+  "cwd": "/tmp/quervant-f1-base",
+  "error": null,
+  "finished_utc": "2026-11-30T17:31:55.936784+00:00",
+  "immutable_source_verified": true,
+  "label": "base-fix-qa18",
+  "raw_bytes": 290,
+  "raw_file": "base-fix-qa18.raw",
+  "raw_sha256": "13ad56f8ae517df10e291280ad78810685d21cd37dd167a9b23adb1c6d08a372",
+  "recorder_sha256": "987e0330a3840c4567176668d4d96c805409ac8b21a762669115870429ff80a7",
+  "started_utc": "2026-11-30T17:31:55.736606+00:00",
+  "wrapper_exit": 101
+}

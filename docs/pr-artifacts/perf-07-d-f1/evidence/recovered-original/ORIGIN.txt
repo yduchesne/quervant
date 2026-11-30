@@ -1,0 +1,4 @@
+origin: target/perf07-d-evidence-main/commands/red-r01.{raw,json}
+recovered: 2026-11-30
+source: RED_D 742b8905ce96de4c2b8362ede3a1fc94e0d5bb62
+tree: 7e88b3e6fb432f2b3757c7cc95caeaea14445437

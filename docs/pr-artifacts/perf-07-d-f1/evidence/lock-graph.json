@@ -1,0 +1,13 @@
+{
+  "original_sha256": "f5732149819eb1b5ea9206c0fd470dadf9fd943ca00c98d96cc6b882c04fbb0e",
+  "patch_sha256": "0fb1a71739f7eca6021611b4c4973fdf9dbf1b5c8017b3d89ecad4583c48b1e7",
+  "result_sha256": "b84b010a4b8245946f114510bf63796273500e5fd984a4c5825e659ae5aa73fb",
+  "format_version": 4,
+  "packages_before": 84,
+  "packages_after": 76,
+  "removed": ["cc","find-msvc-tools","getrandom","jobserver","pkg-config","r-efi","shlex","zstd","zstd-safe","zstd-sys"],
+  "added": ["lz4_flex 0.11.6","twox-hash 2.1.5"],
+  "changed_retained": ["quervant-core: zstd edge -> lz4_flex"],
+  "stable_locked_check": "PASS",
+  "msrv_locked_check": "PASS"
+}
