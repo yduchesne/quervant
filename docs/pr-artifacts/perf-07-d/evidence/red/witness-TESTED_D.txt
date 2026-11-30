@@ -1,0 +1,84 @@
+    #[test]
+    fn perf07d_r01_no_score_omits_bm25_preparation() {
+        use crate::search::score::{c3_score_observation, idf_observation, perf07d_observation};
+
+        let fixture = Fixture::new(&[body_documents(12)]);
+        let mut request = request_asc(term_body(), 3);
+        let legacy = run_with(
+            &fixture,
+            &request,
+            SearchLimits::default(),
+            exact_set_config_threshold_one(),
+        )
+        .expect("legacy search");
+        assert_eq!(legacy.total_hits, 12);
+        assert_eq!(keys(&legacy), vec!["doc000000", "doc000001", "doc000002"]);
+        assert_eq!(
+            bits(&legacy),
+            vec![0x3fad3912aebff795, 0x3fae19f47670934a, 0x3fae67f34f37ac9f,]
+        );
+
+        request.demand = QueryDemand::NoScores;
+        let _scope = perf07d_observation::Scope::new();
+        perf07d_observation::reset();
+        idf_observation::reset();
+        c3_score_observation::reset();
+        reset_witnesses();
+        let response = run_with(
+            &fixture,
+            &request,
+            SearchLimits::default(),
+            exact_set_config_threshold_one(),
+        )
+        .expect("no-score search");
+        let observed = perf07d_observation::counts();
+        assert_eq!(
+            (
+                observed.field_preparations,
+                idf_observation::count(),
+                c3_score_observation::calls(),
+            ),
+            (0, 0, 0),
+            "PERF07D R01 no-score warm preparation"
+        );
+
+        assert_eq!(response.total_hits, 12);
+        assert_eq!(keys(&response), vec!["doc000000", "doc000001", "doc000002"]);
+        for (hit, index) in response.hits.iter().zip(0..3usize) {
+            assert_eq!(hit.score, None, "no-score hit {index}");
+            assert_eq!(
+                hit.fields,
+                vec![(
+                    "doc_id".to_owned(),
+                    FieldValues::Single(FieldValue::Keyword(bounded_key(index))),
+                )]
+            );
+        }
+        assert_eq!(response.generation, Some(1));
+        assert_eq!(response.view_ordinal, 0);
+        assert_eq!(response.aggregation, None);
+        let cursor = response.next_cursor.as_ref().expect("continuation");
+        assert_eq!(cursor.snapshot_binding(), fixture.snapshot.binding_id());
+        assert_eq!(cursor.last_key().as_str(), "doc000002");
+        assert_eq!(
+            cursor.last_sort_values(),
+            &[SortValue::Value(FieldValue::Keyword(
+                "doc000002".to_owned()
+            ))]
+        );
+        assert_eq!(cursor.last_score(), None);
+        assert_eq!(observed.stats_calls, 0, "stats calls");
+        assert_eq!(observed.persisted_norm_sources, 0, "persisted norm sources");
+        assert_eq!(observed.legacy_reconstructions, 0, "legacy reconstructions");
+        assert_eq!(observed.length_lookups, 0, "length lookups");
+        assert_eq!(
+            perf07d_observation::score_activity(),
+            (0, 0, 0, 0, 0, 0, 0),
+            "complete no-score activity"
+        );
+        assert_eq!(observed.strict_df_calls, 1, "strict df helper calls");
+        assert_eq!(c2_observation::strict_routes(), 1, "strict route");
+        assert_eq!(physical::strict_evaluator_calls(), 1, "strict evaluator");
+        assert_eq!(c3_observation::deferred_routes(), 0, "no deferred route");
+        assert_eq!(c3_score_observation::calls(), 0, "no scorer calls");
+    }

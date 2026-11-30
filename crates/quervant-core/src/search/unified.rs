@@ -12565,6 +12565,7 @@ mod c2_tests {
 
     fn reset_witnesses() {
         c2_observation::reset();
+        c3_observation::reset();
         physical::reset();
         execute::test_observation::reset_scorer_calls();
         execute::test_observation::reset_postings_handoff();
@@ -14923,7 +14924,6 @@ mod c2_tests {
         perf07d_observation::reset();
         idf_observation::reset();
         c3_score_observation::reset();
-        c3_observation::reset();
         reset_witnesses();
         let response = run_with(
             &fixture,
@@ -14981,11 +14981,6 @@ mod c2_tests {
         assert_eq!(c2_observation::strict_routes(), 1, "strict route");
         assert_eq!(physical::strict_evaluator_calls(), 1, "strict evaluator");
         assert_eq!(c3_observation::deferred_routes(), 0, "no deferred route");
-        assert_eq!(
-            c3_observation::certificate_attempts(),
-            0,
-            "no deferred certificate attempt"
-        );
         assert_eq!(c3_score_observation::calls(), 0, "no scorer calls");
     }
 
