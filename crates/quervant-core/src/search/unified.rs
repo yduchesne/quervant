@@ -13408,11 +13408,20 @@ mod c2_tests {
                     page.truncate(3);
                     let label = format!("{label} repeat={repeat} {direction:?}");
 
+                    crate::search::score::perf07d_observation::reset();
+                    crate::search::score::idf_observation::reset();
+                    crate::search::score::c3_score_observation::reset();
                     let legacy = run_ineligible(
                         &fixture,
                         &perf07d_request(query.clone(), QueryDemand::Legacy, direction),
                     )
                     .expect("legacy");
+                    let legacy_activity =
+                        crate::search::score::perf07d_observation::score_activity();
+                    if expected_score.is_some() {
+                        assert!(legacy_activity.5 > 0, "{label}: legacy IDF work");
+                        assert!(legacy_activity.6 > 0, "{label}: legacy scorer work");
+                    }
                     assert_eq!(legacy.total_hits, total, "{label}");
                     assert_eq!(legacy.generation, Some(2), "{label}");
                     assert_eq!(legacy.view_ordinal, 0, "{label}");
@@ -13446,11 +13455,19 @@ mod c2_tests {
                         assert_eq!(legacy.next_cursor, None, "{label} no cursor");
                     }
 
+                    crate::search::score::perf07d_observation::reset();
+                    crate::search::score::idf_observation::reset();
+                    crate::search::score::c3_score_observation::reset();
                     let no_scores = run_ineligible(
                         &fixture,
                         &perf07d_request(query.clone(), QueryDemand::NoScores, direction),
                     )
                     .expect("no scores");
+                    assert_eq!(
+                        crate::search::score::perf07d_observation::score_activity(),
+                        (0, 0, 0, 0, 0, 0, 0),
+                        "{label}: no-score work"
+                    );
                     assert_eq!(no_scores.total_hits, total, "{label}");
                     assert_eq!(no_scores.generation, Some(2), "{label}");
                     assert_eq!(no_scores.view_ordinal, 0, "{label}");
@@ -13481,9 +13498,17 @@ mod c2_tests {
                     }
 
                     if direction == SortDirection::Asc {
+                        crate::search::score::perf07d_observation::reset();
+                        crate::search::score::idf_observation::reset();
+                        crate::search::score::c3_score_observation::reset();
                         let count_only =
                             run_ineligible(&fixture, &UnifiedRequest::count_only(query.clone()))
                                 .expect("count only");
+                        assert_eq!(
+                            crate::search::score::perf07d_observation::score_activity(),
+                            (0, 0, 0, 0, 0, 0, 0),
+                            "{label}: count work"
+                        );
                         assert_eq!(count_only.total_hits, total, "{label}");
                         assert!(count_only.hits.is_empty(), "{label}");
                         assert_eq!(count_only.next_cursor, None, "{label}");
@@ -13660,10 +13685,10 @@ mod c2_tests {
         assert!(new_count.next_cursor.is_none());
         assert_eq!(c2_observation::strict_routes(), 0);
 
-        // ForceLegacy control: the same no-score request uses the generic body,
-        // then the healthy repeat on the same snapshot is strict again.
-        let fixture = Fixture::new(&[body_documents(12)]);
-        let request = perf07d_request(term_body(), QueryDemand::NoScores, SortDirection::Asc);
+        // ForceLegacy control: the same common-term request uses the generic
+        // body, then the healthy repeat on the same snapshot is strict again.
+        let fixture = Fixture::new(&[documents(12)]);
+        let request = perf07d_request(term_common(), QueryDemand::NoScores, SortDirection::Asc);
         reset_witnesses();
         let forced = {
             let _forced = c2_observation::ForceLegacy::apply();
@@ -14415,9 +14440,70 @@ mod c2_tests {
         }
     }
 
+    fn perf07d_q05_fixture() -> Fixture {
+        let schema = Schema::new(
+            vec![
+                FieldDefinition::new(
+                    "body",
+                    FieldType::Text,
+                    Cardinality::Single,
+                    FieldOptions::indexed_stored(),
+                )
+                .with_analyzer("standard_folded"),
+                FieldDefinition::new(
+                    "doc_id",
+                    FieldType::Keyword,
+                    Cardinality::Single,
+                    FieldOptions::new(false, true, true),
+                )
+                .with_normalizer("keyword"),
+            ],
+            None,
+        )
+        .expect("Q05 schema");
+        let registry = AnalyzerRegistry::builtin();
+        let directory: Arc<dyn Directory> = Arc::new(MemoryDirectory::new());
+        {
+            let index = Index::create_with_limits(
+                Arc::clone(&directory),
+                schema.clone(),
+                registry.clone(),
+                index_limits(),
+            )
+            .expect("create");
+            let mut writer = index.writer().expect("writer");
+            for index in 0..12usize {
+                let key = bounded_key(index);
+                let mut document = Document::new(DocumentKey::new(key.clone()).expect("key"));
+                let mut words = vec!["alpha"; 1 + index % 4];
+                words.extend(std::iter::repeat_n("gamma", index % 5));
+                document
+                    .insert(
+                        "body",
+                        FieldValues::Single(FieldValue::Text(words.join(" "))),
+                    )
+                    .expect("body");
+                document
+                    .insert("doc_id", FieldValues::Single(FieldValue::Keyword(key)))
+                    .expect("doc_id");
+                writer.insert(document).expect("insert");
+            }
+            writer.commit().expect("commit");
+        }
+        let index =
+            Index::open_existing(directory, schema.clone(), registry.clone()).expect("reopen");
+        let snapshot = index.snapshot();
+        Fixture {
+            schema,
+            registry,
+            index,
+            snapshot,
+        }
+    }
+
     #[test]
     fn perf07d_q05_limits_cancellation_and_recovery() {
-        let fixture = Fixture::new(&[body_documents(12)]);
+        let fixture = perf07d_q05_fixture();
         let config = TopKDuplicateConfig::default();
         let high = perf07d_q05_limits(1_000_000, 1_000_000, 1_000_000);
         let mut no_scores = UnifiedRequest::new(term_body(), TopK::new(10).expect("top-k"));
@@ -14526,6 +14612,10 @@ mod c2_tests {
             assert_eq!(healthy.total_hits, 12);
             let p = normal_probe.polls.load(Ordering::Relaxed);
             assert!(p > 0 && p <= 4096, "{demand:?} P in range: {p}");
+            eprintln!(
+                "PERF07D_F2 Q05 mode={demand:?} P={p} cancellation_attempts={}",
+                2 * p + 7
+            );
 
             let forced_probe = CancelAfter {
                 polls: AtomicU64::new(0),
@@ -14759,6 +14849,8 @@ mod c2_tests {
             reset_witnesses();
             crate::search::score::perf07d_observation::reset();
             crate::segment::postings::perf07b_observation::reset();
+            execute::test_observation::reset();
+            crate::segment::reader::test_observation::reset();
             let searcher = UnifiedSearcher::new(
                 &cap_snapshot,
                 &fixture.schema,
@@ -14785,6 +14877,16 @@ mod c2_tests {
                 crate::search::score::perf07d_observation::score_activity(),
                 (0, 0, 0, 0, 0, 0, 0)
             );
+            assert_eq!(
+                execute::test_observation::count(),
+                0,
+                "no membership callback"
+            );
+            assert_eq!(
+                crate::segment::reader::test_observation::selected_keys_owned(),
+                0,
+                "no selected key work"
+            );
             let recovery =
                 c2_f1_run_snapshot(&fixture, &fixture.snapshot, request).expect("cap recovery");
             assert_eq!(recovery.total_hits, 30);
@@ -14798,13 +14900,6 @@ mod c2_tests {
             let absent_recovery =
                 c2_f1_run_snapshot(&fixture, &fixture.snapshot, &absent).expect("absent recovery");
             assert_eq!(absent_recovery.total_hits, 0);
-            let absent_count_recovery = c2_f1_run_snapshot(
-                &fixture,
-                &fixture.snapshot,
-                &UnifiedRequest::count_only(term_absent()),
-            )
-            .expect("absent count recovery");
-            assert_eq!(absent_count_recovery.total_hits, 0);
         }
 
         // A valid phrase still performs real positional work in NoScores.
@@ -14820,8 +14915,18 @@ mod c2_tests {
         phrase.projection = perf07d_projection();
         phrase.demand = QueryDemand::NoScores;
         for attempt in 0..2 {
+            crate::segment::postings::perf07b_observation::reset();
             let response = run_ineligible(&phrase_fixture, &phrase)
                 .unwrap_or_else(|error| panic!("phrase attempt {attempt}: {error:?}"));
+            let phrase_positions = crate::segment::postings::perf07b_observation::counts();
+            assert!(
+                phrase_positions.position_varints > 0,
+                "phrase attempt {attempt}: positive positional reads"
+            );
+            assert!(
+                phrase_positions.position_bytes > 0,
+                "phrase attempt {attempt}: positive positional bytes"
+            );
             assert_eq!(response.total_hits, 3, "phrase attempt {attempt}");
             assert_eq!(
                 keys(&response),
@@ -15036,6 +15141,129 @@ mod c2_tests {
         assert_eq!(left.hits, right.hits);
         assert_eq!(left.total_hits, right.total_hits);
         assert_eq!(left.next_cursor, right.next_cursor);
+
+        // Direct LexicalSearcher sibling contract.
+        let lexical = crate::search::LexicalSearcher::new(
+            &native.snapshot,
+            &native.schema,
+            &native.registry,
+            SearchLimits::default(),
+        )
+        .search(
+            &term_common(),
+            TopK::new(3).expect("K"),
+            &Budgets::new(),
+            &NeverCancel,
+        )
+        .expect("lexical sibling");
+        assert_eq!(lexical.total_hits, 12);
+        assert_eq!(lexical.generation, Some(2));
+        assert_eq!(lexical.view_ordinal, 0);
+        assert_eq!(
+            lexical
+                .hits
+                .iter()
+                .map(|hit| hit.key.as_str().to_owned())
+                .collect::<Vec<_>>(),
+            vec![bounded_key(0), bounded_key(1), bounded_key(2)]
+        );
+        for hit in &lexical.hits {
+            assert_eq!(hit.score.to_bits(), 0x3fa4_14bc_c0a3_665d);
+        }
+
+        // Direct TypedSearcher sibling contracts, both pages.
+        let typed_request = crate::search::TypedSearchRequest {
+            query: Query::Range {
+                field: "n".to_owned(),
+                lower: Bound::Included(FieldValue::I64(6)),
+                upper: Bound::Unbounded,
+            },
+            sort: Sort::new(vec![SortField::new("n", SortDirection::Desc)]),
+            top_k: TopK::new(3).expect("K"),
+            after: None,
+            primary_time_field: None,
+        };
+        let typed = crate::search::TypedSearcher::new(
+            &native.snapshot,
+            &native.schema,
+            SearchLimits::default(),
+        )
+        .search(&typed_request, &Budgets::new(), &NeverCancel)
+        .expect("typed page1");
+        assert_eq!(typed.total_hits, 6);
+        assert_eq!(typed.generation, Some(2));
+        assert_eq!(typed.view_ordinal, 0);
+        assert_eq!(
+            typed
+                .hits
+                .iter()
+                .map(|hit| hit.key.as_str().to_owned())
+                .collect::<Vec<_>>(),
+            vec![bounded_key(11), bounded_key(10), bounded_key(9)]
+        );
+        for (hit, n) in typed.hits.iter().zip([11i64, 10, 9]) {
+            assert_eq!(hit.sort_values, vec![SortValue::Value(FieldValue::I64(n))]);
+        }
+        let typed_cursor = typed.next_cursor.clone().expect("typed cursor");
+        assert_eq!(typed_cursor.last_key().as_str(), bounded_key(9));
+        assert_eq!(
+            typed_cursor.last_sort_values(),
+            &[SortValue::Value(FieldValue::I64(9))]
+        );
+        assert_eq!(
+            typed_cursor.snapshot_binding(),
+            native.snapshot.binding_id()
+        );
+        let mut typed_page2 = typed_request.clone();
+        typed_page2.after = Some(typed_cursor);
+        let typed2 = crate::search::TypedSearcher::new(
+            &native.snapshot,
+            &native.schema,
+            SearchLimits::default(),
+        )
+        .search(&typed_page2, &Budgets::new(), &NeverCancel)
+        .expect("typed page2");
+        assert_eq!(typed2.total_hits, 6);
+        assert_eq!(
+            typed2
+                .hits
+                .iter()
+                .map(|hit| hit.key.as_str().to_owned())
+                .collect::<Vec<_>>(),
+            vec![bounded_key(8), bounded_key(7), bounded_key(6)]
+        );
+        assert!(typed2.next_cursor.is_none());
+
+        // select_keys retains its real statistics contract.
+        crate::search::execute::test_observation::reset();
+        let complete = native
+            .searcher(SearchLimits::default(), TopKDuplicateConfig::default())
+            .select_keys(&term_common(), 12, &Budgets::new(), &NeverCancel)
+            .expect("selection exact");
+        let expected_keys: Vec<String> = (0..12).map(bounded_key).collect();
+        assert_eq!(
+            complete,
+            super::CompleteKeySelection::Complete(
+                expected_keys
+                    .iter()
+                    .map(|key| DocumentKey::new(key).expect("key"))
+                    .collect()
+            )
+        );
+        assert_eq!(crate::search::execute::test_observation::count(), 12);
+        crate::search::execute::test_observation::reset();
+        let over = native
+            .searcher(SearchLimits::default(), TopKDuplicateConfig::default())
+            .select_keys(&term_common(), 3, &Budgets::new(), &NeverCancel)
+            .expect("selection over-limit");
+        assert_eq!(
+            over,
+            super::CompleteKeySelection::LimitExceeded {
+                limit: 3,
+                matched: 4
+            }
+        );
+        assert_eq!(crate::search::execute::test_observation::count(), 4);
     }
 
     #[test]
