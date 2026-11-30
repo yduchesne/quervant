@@ -932,6 +932,9 @@ mod tests {
             let mut meter = BatchExecutionMeter::new(high, high, high);
             let before = meter.memory.current();
             assert_eq!(before, 0, "{label}: initial memory");
+            crate::search::score::perf07d_observation::reset();
+            crate::search::score::idf_observation::reset();
+            crate::search::score::c3_score_observation::reset();
             let (response, retained) = execute_slot(
                 &searcher,
                 request,
@@ -943,6 +946,11 @@ mod tests {
             assert_eq!(retained, expected_retained, "{label}: independent byte oracle");
             assert_eq!(meter.memory.current() - before, expected_retained);
             assert_eq!(response_bytes(&response).expect("size"), expected_retained);
+            assert_eq!(
+                crate::search::score::perf07d_observation::score_activity(),
+                (0, 0, 0, 0, 0, 0, 0),
+                "{label}: no-score work"
+            );
             assert_eq!(response.total_hits, 10);
             match label {
                 "no-scores" => {
@@ -998,7 +1006,9 @@ mod tests {
             &mut meter,
             None,
         ) {
-            Err(QueryError::InvalidQuery(InvalidQueryReason::InvalidDemandCombination { reason })) => {
+            Err(SearchError::Query(QueryError::InvalidQuery(
+                InvalidQueryReason::InvalidDemandCombination { reason },
+            ))) => {
                 assert_eq!(reason, "no-scores requires an explicit sort for positive lexical queries");
             }
             other => panic!("private invalid-demand error: {other:?}"),
