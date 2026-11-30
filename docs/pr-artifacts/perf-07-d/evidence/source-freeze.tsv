@@ -1,4 +1,4 @@
 role	commit	tree	note
 TESTED_D	5f86bcc27f7705b5ef48d309a2b1e92899c6989a	eac5a5309ee4c32ec11a31e7c77b8eb588605253	final non-docs source freeze
-H_D_pre_manifest	a59f19ad7c817783c0fd87144fda58cadc744ac3	d0908565e35f2aa109e8ae6cf5b0bc9732fa6681	docs/evidence only; non-docs diff vs TESTED_D empty
 R01_SHA256	40b91f502c27a9a0f8fbf5b5a775d83b74c4bb2cbc48bfb9bbf9646e19ab5856	-	identical at RED_D and TESTED_D
+H_D_docs_base	05b9336b705bc1dd84ee8732fcf84c3ed4b779c4	a3b8454bf7ea65611c17e159802f1b751307dec0	docs/evidence only; non-docs diff vs TESTED_D empty

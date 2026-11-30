@@ -395,8 +395,8 @@
     },
     {
       "path": "evidence/source-freeze.tsv",
-      "bytes": 403,
-      "sha256": "b2c8194d99121f5834f37680754ca33702635e954b0715f38b783fe2afb49010"
+      "bytes": 400,
+      "sha256": "15469840825f8fc4f4fe6542332ff30331f67db1327b83352ccade8b1727de11"
     },
     {
       "path": "evidence/source-identities.tsv",
