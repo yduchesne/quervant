@@ -1504,6 +1504,9 @@ fn perf07d_rf01_real_rustfs_demand_cold_and_pit() {
         no_scores += old_beta_repeat.len();
         assert_eq!(old_alpha_repeat, old_alpha);
         assert_eq!(old_beta_repeat, old_beta);
+        perf07d_rf01_count(&old, alpha(), 2);
+        perf07d_rf01_count(&old, beta(), 1);
+        count += 2;
         let provider_p2 = reopened.transfer_stats().requests();
         assert_eq!(provider_p2, provider_p1);
 
@@ -1600,6 +1603,9 @@ fn perf07d_rf01_real_rustfs_demand_cold_and_pit() {
         no_scores += new_beta_repeat.len();
         assert_eq!(new_alpha_repeat, new_alpha);
         assert_eq!(new_beta_repeat, new_beta);
+        perf07d_rf01_count(&new_snapshot, alpha(), 1);
+        perf07d_rf01_count(&new_snapshot, beta(), 2);
+        count += 2;
         let provider_p4 = g2.transfer_stats().requests();
         assert_eq!(provider_p4, provider_p3);
 
@@ -1755,6 +1761,9 @@ fn perf07d_rf01_real_rustfs_demand_cold_and_pit() {
         no_scores += compacted_beta_repeat.len();
         assert_eq!(compacted_alpha_repeat, compacted_alpha);
         assert_eq!(compacted_beta_repeat, compacted_beta);
+        perf07d_rf01_count(&compacted_snapshot, alpha(), 1);
+        perf07d_rf01_count(&compacted_snapshot, beta(), 2);
+        count += 2;
         let provider_p7 = compacted.transfer_stats().requests();
         assert_eq!(provider_p7, provider_p6);
 
