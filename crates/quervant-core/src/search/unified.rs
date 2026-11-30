@@ -13397,6 +13397,13 @@ mod c2_tests {
 
         let mut legacy_cursor: Option<UnifiedCursor> = None;
         let mut no_scores_cursor: Option<UnifiedCursor> = None;
+        let mut first_responses: Vec<(
+            UnifiedResponse,
+            UnifiedResponse,
+            Option<UnifiedResponse>,
+        )> = Vec::new();
+        let mut response_row = 0usize;
+        let mut request_count = 0usize;
         for repeat in 0..2 {
             for (label, query, expected_indices, expected_score) in &rows {
                 let total = expected_indices.len() as u64;
@@ -13416,6 +13423,7 @@ mod c2_tests {
                         &perf07d_request(query.clone(), QueryDemand::Legacy, direction),
                     )
                     .expect("legacy");
+                    request_count += 1;
                     let legacy_activity =
                         crate::search::score::perf07d_observation::score_activity();
                     if expected_score.is_some() {
@@ -13450,6 +13458,13 @@ mod c2_tests {
                             cursor.last_key().as_str(),
                             bounded_key(*page.last().unwrap())
                         );
+                        assert_eq!(cursor.snapshot_binding(), fixture.snapshot.binding_id());
+                        assert_eq!(
+                            cursor.last_sort_values(),
+                            &[SortValue::Value(FieldValue::Keyword(
+                                bounded_key(*page.last().unwrap())
+                            ))]
+                        );
                         assert_eq!(cursor.last_score(), None, "{label} legacy cursor score");
                     } else {
                         assert_eq!(legacy.next_cursor, None, "{label} no cursor");
@@ -13463,6 +13478,7 @@ mod c2_tests {
                         &perf07d_request(query.clone(), QueryDemand::NoScores, direction),
                     )
                     .expect("no scores");
+                    request_count += 1;
                     assert_eq!(
                         crate::search::score::perf07d_observation::score_activity(),
                         (0, 0, 0, 0, 0, 0, 0),
@@ -13487,6 +13503,13 @@ mod c2_tests {
                             cursor.last_key().as_str(),
                             bounded_key(*page.last().unwrap())
                         );
+                        assert_eq!(cursor.snapshot_binding(), fixture.snapshot.binding_id());
+                        assert_eq!(
+                            cursor.last_sort_values(),
+                            &[SortValue::Value(FieldValue::Keyword(
+                                bounded_key(*page.last().unwrap())
+                            ))]
+                        );
                         assert_eq!(cursor.last_score(), None);
                         if repeat == 0 && direction == SortDirection::Asc && legacy_cursor.is_none()
                         {
@@ -13504,6 +13527,7 @@ mod c2_tests {
                         let count_only =
                             run_ineligible(&fixture, &UnifiedRequest::count_only(query.clone()))
                                 .expect("count only");
+                        request_count += 1;
                         assert_eq!(
                             crate::search::score::perf07d_observation::score_activity(),
                             (0, 0, 0, 0, 0, 0, 0),
@@ -13515,10 +13539,42 @@ mod c2_tests {
                         assert_eq!(count_only.generation, Some(2), "{label}");
                         assert_eq!(count_only.view_ordinal, 0, "{label}");
                         assert_eq!(count_only.aggregation, None, "{label}");
+                        // Every row is independently compared against the complete
+                        // first-pass result: hits, fields, score bits, tokens and identity.
+                        if repeat == 0 {
+                            first_responses.push((
+                                legacy.clone(),
+                                no_scores.clone(),
+                                Some(count_only),
+                            ));
+                        } else {
+                            let expected = &first_responses[response_row];
+                            assert_eq!(legacy, expected.0, "{label}: repeated Legacy response");
+                            assert_eq!(no_scores, expected.1, "{label}: repeated NoScores response");
+                            assert_eq!(
+                                Some(count_only),
+                                expected.2,
+                                "{label}: repeated CountOnly response"
+                            );
+                        }
+                    } else if repeat == 0 {
+                        first_responses.push((legacy.clone(), no_scores.clone(), None));
+                    } else {
+                        let expected = &first_responses[response_row];
+                        assert_eq!(legacy, expected.0, "{label}: repeated Legacy response");
+                        assert_eq!(no_scores, expected.1, "{label}: repeated NoScores response");
+                        assert_eq!(expected.2, None, "{label}: no CountOnly in descending row");
                     }
+                    response_row += 1;
                 }
             }
+            if repeat == 0 {
+                assert_eq!(first_responses.len(), 20, "ten query shapes times two directions");
+                response_row = 0;
+            }
         }
+        assert_eq!(request_count, 100, "Q01 exact search invocation count");
+        assert_eq!(response_row, 20, "all first-pass responses compared");
         let legacy_cursor = legacy_cursor.expect("legacy cursor captured");
         let no_scores_cursor = no_scores_cursor.expect("no-score cursor captured");
         assert_eq!(legacy_cursor.last_key(), no_scores_cursor.last_key());
