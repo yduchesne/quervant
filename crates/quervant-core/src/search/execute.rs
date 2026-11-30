@@ -4327,6 +4327,103 @@ mod c2_physical_tests {
         assert_eq!(budget.segment_entries, 0);
         assert_eq!(budget.segment_bytes, 0);
         assert_eq!(budget.global_bytes, 0);
+        // Three-live generic exact cap and direct move-pointer proof.
+        let (_index3, snapshot3) = index(3);
+        let guard3 = snapshot3.open_segment_reader(0).expect("guard3");
+        let reader3 = guard3.reader();
+        let live3 = Rc::new(vec![true, true, true]);
+        let readers3 = [reader3];
+        let inputs3 = strict_inputs(&readers3, &live3);
+        let views3 = vec![LiveDocsView::from_test_flags(Rc::clone(&live3))];
+        let summary3 = prepare_live_summary(&views3).expect("summary3");
+        let exact_limits = SearchLimits::default()
+            .with_max_segment_candidate_entries(9)
+            .expect("entries")
+            .with_max_total_candidate_bytes(384)
+            .expect("bytes");
+        crate::search::score::perf07d_observation::reset();
+        crate::search::score::idf_observation::reset();
+        c3_score_observation::reset();
+        test_observation::reset_scorer_calls();
+        let mut budget3 = CandidateBudget::new(&exact_limits);
+        let mut meter3 = make_meter();
+        let rows3 = evaluate_lexical_unscored_with(
+            reader3,
+            &inputs3.leaves,
+            &inputs3.expansion,
+            &summary3,
+            &inputs3.positive,
+            0,
+            &live3,
+            &mut budget3,
+            &mut meter3,
+            &mut None,
+            false,
+            true,
+            &NeverCancel,
+            |_, _, _, _| Ok(true),
+        )
+        .expect("generic exact cap");
+        assert_eq!(
+            rows3.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+        for (_, score) in &rows3 {
+            assert_eq!(score.to_bits(), 0);
+        }
+        assert_eq!(
+            crate::search::score::perf07d_observation::score_activity(),
+            (0, 0, 0, 0, 0, 0, 0)
+        );
+        assert_eq!(test_observation::single_term_scorer_calls(), 0);
+        assert_eq!(budget3.segment_entries, 0);
+        assert_eq!(budget3.segment_bytes, 0);
+        assert_eq!(budget3.global_bytes, 0);
+
+        let mut budget_ptr = make_budget();
+        let mut ledger_ptr = SegmentCandidateLedger::new(&mut budget_ptr).expect("ledger");
+        let mut leaf_meter = make_meter();
+        let (mut leaf_ptr, charges) = {
+            let mut work = SearchWork::shared(&mut leaf_meter);
+            build_leaf_data(
+                reader3,
+                &inputs3.leaves,
+                &inputs3.expansion,
+                0,
+                &live3,
+                &mut work,
+                &mut ledger_ptr,
+                None,
+                &NeverCancel,
+            )
+            .expect("build leaf data")
+        };
+        let source = match &leaf_ptr[..] {
+            [LeafData::Term { terms, .. }] => terms[0].postings.as_slice() as *const [(u64, u64)],
+            _ => unreachable!(),
+        };
+        let source_capacity = match &leaf_ptr[..] {
+            [LeafData::Term { terms, .. }] => terms[0].postings.capacity(),
+            _ => unreachable!(),
+        };
+        let taken = take_strict_one_term_postings(&mut leaf_ptr, false).expect("take");
+        assert_eq!(
+            source,
+            taken.as_slice() as *const [(u64, u64)],
+            "moved Vec retains pointer"
+        );
+        assert_eq!(source_capacity, taken.capacity(), "moved Vec retains capacity");
+        assert_eq!(taken, vec![(0, 1), (1, 1), (2, 1)]);
+        drop(taken);
+        drop(leaf_ptr);
+        ledger_ptr
+            .release_with_memory(charges.entries, charges.bytes, None)
+            .expect("release leaf");
+        ledger_ptr.finish().expect("finish");
+        drop(ledger_ptr);
+        assert_eq!(budget_ptr.segment_entries, 0);
+        assert_eq!(budget_ptr.segment_bytes, 0);
+        assert_eq!(budget_ptr.global_bytes, 0);
     }
 }
 
