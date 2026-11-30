@@ -13854,8 +13854,105 @@ mod c2_tests {
         assert_eq!(b3_preflight_fallbacks(), 0);
         assert_eq!(keys(&b3_healthy), keys(&b3_refused));
         assert!(b3_healthy.hits.iter().all(|hit| hit.score.is_none()));
-    }
+        // Actual B1 ResourceBudget refusal on a copied owner, then a healthy
+        // identical owner.
+        use crate::index::KeywordOrdinalUnavailable;
+        use crate::segment::metadata::MetadataMeter;
+        let b1_fixture = Fixture::new(&[documents(12)]);
+        let pristine_bytes = {
+            let guard = b1_fixture.snapshot.open_segment_reader(0).expect("guard");
+            guard.reader().bytes().to_vec()
+        };
+        let copied = CopiedSegment::parse(&pristine_bytes);
+        let rebuilt = copied.rebuild();
+        let refused_snapshot = p07a_snapshot(
+            "perf07d-q02-b1",
+            &copied,
+            rebuilt.clone(),
+            256 * 1024 * 1024,
+        );
+        assert_eq!(refused_snapshot.generation(), None);
+        assert_eq!(refused_snapshot.view_ordinal(), 0);
+        let doc_field = {
+            let guard = refused_snapshot.open_segment_reader(0).expect("guard");
+            let reader = guard.reader();
+            reader.schema().field_id("doc_id").expect("doc_id field")
+        };
+        let guards: Vec<_> = (0..refused_snapshot.segment_count())
+            .map(|index| refused_snapshot.open_segment_reader(index).expect("guard"))
+            .collect();
+        // prepare effective-live once with no query/postings/key/ordinal work.
+        {
+            let _live = refused_snapshot
+                .prepared_effective_live_docs(0, &guards[0])
+                .expect("prepared live");
+        }
+        let budget = refused_snapshot.metadata_budget_handle();
+        let cap = budget.limit();
+        let retained = refused_snapshot.metadata_used();
+        assert!(cap > retained);
+        let pressure =
+            MetadataMeter::reserve(&budget, cap - retained).expect("metadata pressure reservation");
+        assert_eq!(budget.used(), cap, "budget at cap");
+        let first = refused_snapshot
+            .prepare_keyword_ordinals(doc_field, &guards, &NeverCancel)
+            .expect("first refusal call");
+        assert!(matches!(
+            first,
+            crate::index::KeywordOrdinalPreparation::NotAvailable(
+                KeywordOrdinalUnavailable::ResourceBudget
+            )
+        ));
+        drop(pressure);
+        assert_eq!(budget.used(), retained, "pressure released");
+        let second = refused_snapshot
+            .prepare_keyword_ordinals(doc_field, &guards, &NeverCancel)
+            .expect("sticky refusal call");
+        assert!(matches!(
+            second,
+            crate::index::KeywordOrdinalPreparation::NotAvailable(
+                KeywordOrdinalUnavailable::ResourceBudget
+            )
+        ));
+        assert_eq!(budget.used(), retained, "sticky refusal usage");
+        drop(guards);
+        b2_observation::reset();
+        reset_witnesses();
+        crate::search::score::perf07d_observation::reset();
+        crate::search::score::idf_observation::reset();
+        crate::search::score::c3_score_observation::reset();
+        let b1_request = perf07d_request(term_common(), QueryDemand::NoScores, SortDirection::Asc);
+        let b1_primary = c2_f1_run_snapshot(&b1_fixture, &refused_snapshot, &b1_request)
+            .expect("B1 refused primary");
+        assert_eq!(b1_primary.total_hits, 12);
+        assert_eq!(b2_observation::map_preparations(), 1);
+        assert_eq!(b2_observation::optional_fallbacks(), 1);
+        assert_eq!(b2_observation::ready_uses(), 0);
+        assert_eq!(c2_observation::strict_routes(), 0);
+        assert_eq!(c2_observation::legacy_routes(), 1);
+        assert!(b1_primary.hits.iter().all(|hit| hit.score.is_none()));
 
+        // Healthy identical owner: Ready map and strict route.
+        let healthy_copied = CopiedSegment::parse(&pristine_bytes);
+        let healthy_rebuilt = healthy_copied.rebuild();
+        let healthy_snapshot = p07a_snapshot(
+            "perf07d-q02-b1-healthy",
+            &healthy_copied,
+            healthy_rebuilt,
+            256 * 1024 * 1024,
+        );
+        b2_observation::reset();
+        reset_witnesses();
+        let b1_healthy = c2_f1_run_snapshot(&b1_fixture, &healthy_snapshot, &b1_request)
+            .expect("B1 healthy primary");
+        assert_eq!(b1_healthy.total_hits, 12);
+        assert_eq!(b2_observation::map_preparations(), 1);
+        assert_eq!(b2_observation::optional_fallbacks(), 0);
+        assert_eq!(b2_observation::ready_uses(), 1);
+        assert_eq!(c2_observation::strict_routes(), 1);
+        assert!(b1_healthy.hits.iter().all(|hit| hit.score.is_none()));
+        assert_eq!(keys(&b1_healthy), keys(&b1_primary));
+    }
     fn perf07d_q03_document(index: usize) -> Document {
         let mut doc = document(index);
         let rank = match index {
@@ -15141,6 +15238,111 @@ mod c2_tests {
         assert_eq!(left.hits, right.hits);
         assert_eq!(left.total_hits, right.total_hits);
         assert_eq!(left.next_cursor, right.next_cursor);
+
+        // Real normless unrelated corruption: the same reader-admitted bytes.
+        let mut u12_corpus = documents(30);
+        u12_corpus.extend(other_documents(2, 30));
+        let u12_fixture = Fixture::new(&[u12_corpus]);
+        let u12_pristine = {
+            let guard = u12_fixture.snapshot.open_segment_reader(0).expect("guard");
+            guard.reader().bytes().to_vec()
+        };
+        let mut u12_copy = CopiedSegment::parse(&u12_pristine);
+        let norm_index = u12_copy
+            .sections
+            .iter()
+            .position(|(kind, _, _, _)| *kind == SectionKind::FieldNorms)
+            .expect("FieldNorms section");
+        u12_copy.sections.remove(norm_index);
+        let feat_index = u12_copy
+            .required
+            .iter()
+            .position(|(id, version)| *id == FEATURE_FIELD_NORMS && *version == 1)
+            .expect("required norms");
+        u12_copy.required.remove(feat_index);
+        let (common_offset, common_length) = {
+            let reader = SegmentReader::open(
+                u12_pristine.clone(),
+                crate::segment::SegmentLimits::default(),
+            )
+            .expect("pristine open");
+            let field = reader.schema().field_id("grp").expect("grp");
+            let entry = reader
+                .dictionary()
+                .expect("dictionary")
+                .lookup(field, "common")
+                .expect("common entry");
+            (entry.postings_offset, entry.postings_length)
+        };
+        u12_corrupt_final_posting(&mut u12_copy, common_offset, common_length);
+        let u12_rebuilt = u12_copy.rebuild();
+        let u12_snapshot = c2_f1_snapshot("perf07d-q07-normless", &u12_copy, u12_rebuilt);
+        assert_eq!(u12_snapshot.generation(), None);
+        assert_eq!(u12_snapshot.view_ordinal(), 0);
+
+        let other = Query::Term {
+            field: "grp".to_owned(),
+            value: FieldValue::Keyword("other".to_owned()),
+        };
+        let mut legacy_other = request_asc(other.clone(), 3);
+        legacy_other.projection = perf07d_projection();
+        let legacy_error = c2_f1_run_snapshot(&u12_fixture, &u12_snapshot, &legacy_other)
+            .expect_err("legacy normless corruption");
+        assert!(
+            matches!(
+                legacy_error,
+                SearchError::Segment(crate::segment::SegmentError::ZeroFrequency { doc_id: 29 })
+            ),
+            "{legacy_error:?}"
+        );
+
+        crate::search::score::perf07d_observation::reset();
+        crate::search::score::idf_observation::reset();
+        crate::search::score::c3_score_observation::reset();
+        let mut no_scores_other = request_asc(other.clone(), 3);
+        no_scores_other.projection = perf07d_projection();
+        no_scores_other.demand = QueryDemand::NoScores;
+        let no_scores_response = c2_f1_run_snapshot(&u12_fixture, &u12_snapshot, &no_scores_other)
+            .expect("no-scores normless");
+        assert_eq!(no_scores_response.total_hits, 2);
+        assert_eq!(no_scores_response.generation, None);
+        assert_eq!(no_scores_response.view_ordinal, 0);
+        assert_eq!(no_scores_response.aggregation, None);
+        assert_eq!(
+            keys(&no_scores_response),
+            vec![bounded_key(30), bounded_key(31)]
+        );
+        assert!(
+            no_scores_response
+                .hits
+                .iter()
+                .all(|hit| hit.score.is_none())
+        );
+        assert!(no_scores_response.next_cursor.is_none());
+        assert_eq!(
+            crate::search::score::perf07d_observation::score_activity(),
+            (0, 0, 0, 0, 0, 0, 0)
+        );
+
+        crate::search::score::perf07d_observation::reset();
+        crate::search::score::idf_observation::reset();
+        crate::search::score::c3_score_observation::reset();
+        let count_response = c2_f1_run_snapshot(
+            &u12_fixture,
+            &u12_snapshot,
+            &UnifiedRequest::count_only(other),
+        )
+        .expect("count normless");
+        assert_eq!(count_response.total_hits, 2);
+        assert!(count_response.hits.is_empty());
+        assert!(count_response.next_cursor.is_none());
+        assert_eq!(count_response.generation, None);
+        assert_eq!(count_response.view_ordinal, 0);
+        assert_eq!(count_response.aggregation, None);
+        assert_eq!(
+            crate::search::score::perf07d_observation::score_activity(),
+            (0, 0, 0, 0, 0, 0, 0)
+        );
 
         // Direct LexicalSearcher sibling contract.
         let lexical = crate::search::LexicalSearcher::new(

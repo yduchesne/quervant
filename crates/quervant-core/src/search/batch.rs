@@ -1047,7 +1047,6 @@ mod tests {
             )))
         ));
 
-        let old_pit = index.pin().expect("old pin");
         {
             let mut writer = index.writer().expect("writer");
             writer
@@ -1069,12 +1068,11 @@ mod tests {
             writer.refresh().expect("refresh");
         }
         let count = QueryRequest::count_only(perf07d_batch_term());
-        let held = match perf07d_pinned(&old_pit, &schema, &registry, &policy, count.clone(), None)
-            .slot(0)
-        {
-            Some(PerQueryOutcome::Success(hit)) => hit.total_hits,
-            other => panic!("held: {other:?}"),
-        };
+        let held =
+            match perf07d_pinned(&pit, &schema, &registry, &policy, count.clone(), None).slot(0) {
+                Some(PerQueryOutcome::Success(hit)) => hit.total_hits,
+                other => panic!("held: {other:?}"),
+            };
         assert_eq!(held, 10);
         let fresh_index =
             Index::open_existing(Arc::clone(&directory), schema.clone(), registry.clone())

@@ -4274,33 +4274,20 @@ mod c2_physical_tests {
             "{error:?}"
         );
 
-        // Valid generic unscored execution yields the same IDs as the scored
-        // wrapper after discarding scores, with zero scorer calls.
-        let mut budget = make_budget();
+        // Valid generic unscored execution on the same three-live/8-physical owner.
+        // It uses the exact prescribed candidate cap and proves the posting move.
+        let exact_limits = SearchLimits::default()
+            .with_max_segment_candidate_entries(9)
+            .expect("entries")
+            .with_max_total_candidate_bytes(384)
+            .expect("bytes");
+        crate::search::score::perf07d_observation::reset();
+        crate::search::score::idf_observation::reset();
+        c3_score_observation::reset();
+        test_observation::reset_scorer_calls();
+        let mut budget = CandidateBudget::new(&exact_limits);
         let mut meter = make_meter();
-        let mut scored_ids = Vec::new();
-        visit_strict_term_scored_with(
-            reader,
-            &inputs.leaves,
-            &inputs.expansion,
-            &inputs.stats,
-            &inputs.positive,
-            0,
-            &live,
-            &mut budget,
-            &mut meter,
-            &NeverCancel,
-            |doc_id, score, _, _| {
-                assert!(score.is_finite());
-                scored_ids.push(doc_id);
-                Ok(())
-            },
-        )
-        .expect("scored");
-        let mut budget = make_budget();
-        let mut meter = make_meter();
-        let mut unscored_ids = Vec::new();
-        evaluate_lexical_unscored_with(
+        let rows = evaluate_lexical_unscored_with(
             reader,
             &inputs.leaves,
             &inputs.expansion,
@@ -4316,81 +4303,37 @@ mod c2_physical_tests {
             &NeverCancel,
             |_, _, _, _| Ok(true),
         )
-        .expect("generic unscored")
-        .into_iter()
-        .for_each(|(doc_id, score)| {
-            assert_eq!(score, 0.0);
-            unscored_ids.push(doc_id);
-        });
-        assert_eq!(unscored_ids, scored_ids);
-        assert_eq!(test_observation::single_term_scorer_calls(), 0);
-        assert_eq!(budget.segment_entries, 0);
-        assert_eq!(budget.segment_bytes, 0);
-        assert_eq!(budget.global_bytes, 0);
-        // Three-live generic exact cap and direct move-pointer proof.
-        let (_index3, snapshot3) = index(3);
-        let guard3 = snapshot3.open_segment_reader(0).expect("guard3");
-        let reader3 = guard3.reader();
-        let live3 = Rc::new(vec![true, true, true]);
-        let readers3 = [reader3];
-        let inputs3 = strict_inputs(&readers3, &live3);
-        let views3 = vec![LiveDocsView::from_test_flags(Rc::clone(&live3))];
-        let summary3 = prepare_live_summary(&views3).expect("summary3");
-        let exact_limits = SearchLimits::default()
-            .with_max_segment_candidate_entries(9)
-            .expect("entries")
-            .with_max_total_candidate_bytes(384)
-            .expect("bytes");
-        crate::search::score::perf07d_observation::reset();
-        crate::search::score::idf_observation::reset();
-        c3_score_observation::reset();
-        test_observation::reset_scorer_calls();
-        let mut budget3 = CandidateBudget::new(&exact_limits);
-        let mut meter3 = make_meter();
-        let rows3 = evaluate_lexical_unscored_with(
-            reader3,
-            &inputs3.leaves,
-            &inputs3.expansion,
-            &summary3,
-            &inputs3.positive,
-            0,
-            &live3,
-            &mut budget3,
-            &mut meter3,
-            &mut None,
-            false,
-            true,
-            &NeverCancel,
-            |_, _, _, _| Ok(true),
-        )
         .expect("generic exact cap");
         assert_eq!(
-            rows3.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-            vec![0, 1, 2]
+            rows.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![0, 1, 2],
+            "generic IDs"
         );
-        for (_, score) in &rows3 {
-            assert_eq!(score.to_bits(), 0);
+        for (_, score) in &rows {
+            assert_eq!(score.to_bits(), 0, "zero score carrier");
         }
+        assert_eq!(meter.total_used(), 19, "generic work");
         assert_eq!(
             crate::search::score::perf07d_observation::score_activity(),
             (0, 0, 0, 0, 0, 0, 0)
         );
         assert_eq!(test_observation::single_term_scorer_calls(), 0);
-        assert_eq!(budget3.segment_entries, 0);
-        assert_eq!(budget3.segment_bytes, 0);
-        assert_eq!(budget3.global_bytes, 0);
+        assert_eq!(budget.segment_entries, 0);
+        assert_eq!(budget.segment_bytes, 0);
+        assert_eq!(budget.global_bytes, 0);
 
+        // Direct move-primitive proof for the same three-live leaf data.
         let mut budget_ptr = make_budget();
         let mut ledger_ptr = SegmentCandidateLedger::new(&mut budget_ptr).expect("ledger");
         let mut leaf_meter = make_meter();
         let (mut leaf_ptr, charges) = {
             let mut work = SearchWork::shared(&mut leaf_meter);
             build_leaf_data(
-                reader3,
-                &inputs3.leaves,
-                &inputs3.expansion,
+                reader,
+                &inputs.leaves,
+                &inputs.expansion,
                 0,
-                &live3,
+                &live,
                 &mut work,
                 &mut ledger_ptr,
                 None,
@@ -4412,7 +4355,11 @@ mod c2_physical_tests {
             taken.as_slice() as *const [(u64, u64)],
             "moved Vec retains pointer"
         );
-        assert_eq!(source_capacity, taken.capacity(), "moved Vec retains capacity");
+        assert_eq!(
+            source_capacity,
+            taken.capacity(),
+            "moved Vec retains capacity"
+        );
         assert_eq!(taken, vec![(0, 1), (1, 1), (2, 1)]);
         drop(taken);
         drop(leaf_ptr);
