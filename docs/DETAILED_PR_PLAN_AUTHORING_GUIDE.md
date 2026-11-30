@@ -329,6 +329,64 @@ The plan **MUST** instruct the agent:
 
 The plan author must make this authorization explicit in the opening execution contract and reflect it in the exception matrix, the implementation sequence, and the final coding-agent instructions. Do not hardcode stage identifiers or a fixed number of stages into this generic rule: execution stages are **defined by the individual plan**.
 
+Continuous execution does not mean repeatedly running comprehensive acceptance gates before implementation is complete; authors must schedule terminal gates under Section 3G.
+
+---
+
+# 3G. Cost-aware verification scheduling and terminal-gate readiness
+
+**This section governs authors of detailed PR execution plans; it is not a set of instructions for the coding agent to discover or interpret.** The plan author MUST translate the requirements below into explicit, task-specific stages, gate definitions, commands, readiness checks, exception decisions and evidence instructions **inside the generated execution plan**. A citation to this guide alone does not supply executable instructions.
+
+Required verification is not optional, but **when it runs matters**. Repeatedly executing a costly final acceptance matrix while known implementation, fixtures or mandatory test oracles are unfinished wastes resources and produces evidence that will be invalidated by subsequent changes. Conversely, deferring every test until the end hides defects. The plan must distinguish these activities:
+
+| Verification class | Purpose and permitted timing | Examples (illustrative, not universal) |
+|---|---|---|
+| **Baseline / prerequisite** | Establish required starting conditions **before** dependent work; run only the scope needed for that decision. | Existing failure reproduction, toolchain compatibility prerequisite, indispensable storage-service qualification. |
+| **Incremental / focused** | Give prompt feedback throughout implementation, after relevant edits or milestones. Repeat when affected code changes. | Targeted unit tests, affected contract/regression tests, static checks, small real-boundary slices, fixture and oracle probes. |
+| **Terminal / comprehensive** | Establish final acceptance for the **completed, stable candidate** after the plan's readiness condition is met. Normally execute once per qualifying frozen candidate; repeat when a concrete failure or invalidating change requires it. | Full multi-toolchain/feature matrix, complete integration or stress campaign, coverage qualification, full correctness sweep, performance qualification, release or deployment verification. |
+
+Classify by **dependencies, cost, invalidation risk and the purpose of the evidence**, not by a command's name. A small mandatory integration test may be incremental; an expensive repeat of the same harness may be terminal. An early comprehensive run is permitted when necessary to establish a prerequisite or investigate a real defect, but its purpose must be stated and its evidence must **not** be misrepresented as final acceptance of unfinished work. The same distinction applies to non-Rust verification, external-service tests, security scans, data migrations, benchmark campaigns and any other expensive or disruptive gate.
+
+## Mandatory readiness admission for terminal gates
+
+For each terminal gate or terminal group, the plan author MUST define an observable, deterministic **ready-to-run predicate**. Unless a gate has a separately justified earlier dependency, the predicate must require:
+
+1. **Implementation inventory closed:** all mandatory implementation steps, fixtures, acceptance-test bodies, assertions, negative cases and work-item dependencies that can affect the gate are implemented. An outstanding required row is **not** closed by a green test suite or by declaring the PR `BLOCKED`.
+2. **Focused verification passed:** relevant targeted checks and representative real-boundary tests have executed on the current candidate; defects and expected error behavior have been addressed. These do not substitute for final gates.
+3. **Candidate stable:** source, tests, dependency manifests, feature configuration and any other inputs relevant to the gate have been committed and identified by a fixed revision (or an equally explicit immutable input identity). The plan states which changes invalidate that identity.
+4. **Execution prerequisites available:** the required topology, dependencies, resource limits, harness inputs and credentials are ready, or a specific documented blocker has been classified under the exception matrix. A genuine isolated blocker does not prevent independent authorized work.
+
+**If readiness is false, the generated plan must direct continued implementation or targeted diagnosis, not start terminal verification merely to record progress.** If readiness cannot be achieved because of a concrete HARD STOP or external dependency, preserve the incomplete status and do not claim terminal acceptance. Continue other safe, independent work under Section 3F.
+
+## Required gate schedule in every applicable execution plan
+
+The plan author MUST include a gate schedule (table or equivalent) that supplies, for each mandatory gate or sensible group:
+
+| Required field | What the generated plan must decide |
+|---|---|
+| **Gate and acceptance purpose** | What invariant or outcome the gate establishes; whether it is baseline, incremental or terminal. |
+| **Timing / prerequisite** | The exact step or observable condition that permits execution. For terminal gates, reference the plan's readiness predicate and fixed candidate identity. |
+| **Invocation / topology** | Authoritative commands, versions, feature sets, environment, real-service topology, repetitions and evidence artifacts where they affect correctness. |
+| **Invalidation / rerun policy** | Which changes or failures require repeating this gate, its dependent gates or the whole acceptance matrix. |
+| **Outcome and disposition** | PASS/FAIL/BLOCKED/NOT APPLICABLE rules, required evidence and the next authorized action. |
+
+Use a **two-stage validation cadence** in the generated implementation sequence:
+
+1. **Implement and validate incrementally.** Execute scoped, inexpensive checks after affected edits; finish all mandatory behavior and tests. Before any expensive final sweep, perform an explicit source-level inventory audit. Do not freeze a candidate while known mandatory rows are unfinished.
+2. **Admit and verify the final candidate.** Once the readiness predicate is true, freeze the candidate and run each mandatory terminal gate in the plan's specified order, recording its exact input revision and results. Only after all required gates pass may the plan authorize completion-status updates; human approvals, merges or releases remain separately controlled.
+
+For the normal successful path, **avoid repeated complete terminal campaigns on partial candidates**. A plan may group related terminal commands to minimize setup and compilation duplication, but must preserve every required configuration and acceptance topology. Prior results may be reused only where the plan explicitly demonstrates that the inputs, relevant code/test/configuration, toolchain, topology and acceptance scope are equivalent and the governing testing policy permits reuse.
+
+**A terminal failure is not permission to weaken or skip a gate.** Classify it under Section 3C, apply an authorized correction, and rerun affected mandatory checks after any invalidating change. If a source/test/manifest/CI change invalidates the full final matrix under [`AGENTS.md`](../AGENTS.md), the plan must require the full affected rerun on a new immutable candidate. “Normally once” is a scheduling goal, **not** a cap on necessary reruns. Documentation-only follow-ups need an explicit determination of whether they change any verification input; they cannot silently invalidate or waive evidence.
+
+Automated CI may run on pushes regardless of the locally planned sequence. Do not suppress required CI or treat its premature green result as proof that unfinished acceptance cases exist. Similarly, do not postpone a safety-critical prerequisite, a test required to choose a design, or an authoritative gate that the repository explicitly mandates earlier; classify it as baseline/incremental and record why.
+
+## Applicability to fixups and interrupted PRs
+
+When writing a fixup or continuation plan, reconcile the current branch and existing receipts with Section 3A. Preserve verified work and reuse qualifying evidence. List all still-open work before scheduling the next terminal campaign; **do not instruct the agent to repeat a full QA sweep after each small fix**. Specify the new readiness boundary, frozen revision, invalidation policy and any genuinely needed reruns.
+
+The generated plan must encode these timing rules in the **opening execution contract, implementation sequence, gate schedule, decision matrix and closeout criteria**. The agent must not have to infer which gate is terminal, whether readiness has been reached or whether another run is justified.
+
 ---
 
 # 4. Recommended document structure
@@ -350,6 +408,7 @@ Test matrices
 Integration/vertical-slice tests
 Authoritative test harness / execution topology (when relevant)
 Failure classification and completion evidence
+Verification staging, terminal readiness, invalidation and rerun policy
 Documentation updates
 Expected files changed
 Files that should normally not change
@@ -675,7 +734,7 @@ Typical HARD STOP triggers for affected work include unapproved distributed/vect
 
 # 28. Recommended implementation sequence
 
-Phase 0: inspect fresh main and implementation branch (if any), run baseline tests and record failures.
+Phase 0: inspect fresh main and implementation branch (if any), run **necessary scoped baseline checks** and record failures.
 
 Phase 1: establish Rust API/format contracts and invariants.
 
@@ -683,13 +742,13 @@ Phase 2: implement the smallest segment/storage/query change.
 
 Phase 3: integrate local filesystem and/or RustFS as required.
 
-Phase 4: run deterministic unit, integration, recovery and fault-injection tests.
+Phase 4: complete required implementation and test oracles; run **focused** deterministic unit, integration, recovery and fault-injection checks as changes are made.
 
-Phase 5: run applicable correctness-gated benchmarks and instrumentation-overhead checks.
+Phase 5: check terminal-gate readiness under Section 3G; run any required early diagnostic benchmarks only when justified, then run final correctness-gated benchmarks and instrumentation-overhead qualification at their prescribed admission boundary.
 
-Phase 6: execute repository-prescribed formatting, linting, tests and documentation reconciliation.
+Phase 6: freeze the completed candidate, execute the **terminal** repository-prescribed verification matrix (including formatting, linting, testing, coverage and real-boundary gates as applicable), and reconcile documentation with verified results.
 
-Do not invent exact command names; inspect the repository's current CI and scripts.
+Do not invent exact command names; inspect the repository's current CI and scripts. The plan's stage definitions must distinguish routine focused checks from terminal campaigns and specify which changes require rerunning final checks. Required preliminary, safety-critical, CI and recovery gates remain mandatory.
 
 ---
 
@@ -702,7 +761,8 @@ Do not invent exact command names; inspect the repository's current CI and scrip
 - [ ] Query/segment correctness and negative cases tested.
 - [ ] No v0.2 distribution or v0.3 vector scope leakage.
 - [ ] Benchmarks are correctness-gated and reproducible when applicable.
-- [ ] Required commands actually passed; unresolved failures classified.
+- [ ] Required commands actually passed at their specified stage on the correct tested inputs; unresolved failures classified.
+- [ ] Terminal gates were admitted only after their stated readiness prerequisites, with invalidating changes and reruns accounted for.
 - [ ] Documentation reflects delivered behavior, not future promises.
 
 ---
@@ -846,13 +906,14 @@ Unit-test matrix with stable IDs
 Local/RustFS integration and fault-injection matrix
 Correctness and benchmark acceptance where applicable
 Execution topology, exact authoritative commands and evidence
+Verification classes, terminal-gate readiness, gate schedule and rerun/invalidation rules
 Failure classification, cancellation and retry/idempotency behavior
 Documentation updates
 Expected files / normally unchanged files
 Explicit reuse requirements
 Preauthorized Architectural Decisions and Exception-Handling Matrix when applicable
 AUTO-RESOLVE / DEFER AND CONTINUE / HARD STOP handling and reports
-Ordered phases (baseline -> implementation -> tests -> QA)
+Ordered phases (scoped baseline -> implementation and focused checks -> readiness admission and freeze -> terminal QA)
 Reviewer checklist and objective PR acceptance gates
 Suggested PR description and next-PR dependencies
 Critical coding-agent rules
@@ -904,6 +965,9 @@ Before delivering a detailed PR plan, verify:
 - [ ] Required-gate failures must be classified with evidence before being called pre-existing/flaky/unrelated.
 - [ ] Roadmap/DONE status is explicitly downstream of successful acceptance gates.
 - [ ] Full repository QA gates are named.
+- [ ] Baseline, incremental and terminal gates are classified, with task-specific timing, readiness and evidence.
+- [ ] Known unfinished required work prevents premature terminal acceptance; normal-case full verification is scheduled after completion, not after each partial fix.
+- [ ] Terminal reruns are tied to concrete failures or invalidating changes; no required gate is skipped and premature CI is not mistaken for acceptance.
 - [ ] Future PR responsibilities are not accidentally absorbed.
 
 ---
