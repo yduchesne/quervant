@@ -14934,6 +14934,52 @@ mod c2_tests {
             q04_corrupt_position_length(copied, postings_offset, postings_length);
         });
 
+        // Independent ordinary-reader decoder probes. Each owner is distinct
+        // from all measured query searchers and their validation caches.
+        let probe_positions = |bytes: Vec<u8>| {
+            let reader = crate::segment::SegmentReader::open(
+                bytes,
+                crate::segment::SegmentLimits::default(),
+            ).expect("position-corrupt ordinary admission");
+            let field = reader.schema().field_id("grp").expect("grp field");
+            let mut postings = reader.postings(field, "common")
+                .expect("ordinary lookup").expect("ordinary postings");
+            for doc_id in 0..29u64 {
+                let posting = postings.next_with(&NeverCancel)
+                    .expect("healthy prefix").expect("posting exists");
+                assert_eq!(posting.doc_id, doc_id);
+                assert_eq!(posting.freq, 1);
+            }
+            let error = postings.next_with(&NeverCancel)
+                .expect_err("late positional fault");
+            assert!(
+                matches!(
+                    error,
+                    crate::segment::SegmentError::Corrupt { context: "postings", ref detail }
+                    if detail == "zero position length"
+                ),
+                "{error:?}"
+            );
+        };
+        let mut f_probe = CopiedSegment::parse(&pristine);
+        u12_corrupt_final_posting(&mut f_probe, postings_offset, postings_length);
+        u12_probe_final_posting(&f_probe.rebuild());
+        let mut p_probe = CopiedSegment::parse(&pristine);
+        q04_corrupt_position_length(&mut p_probe, postings_offset, postings_length);
+        probe_positions(p_probe.rebuild());
+        let mut fd_probe = CopiedSegment::parse(&pristine);
+        u12_corrupt_doc_key(&mut fd_probe, 0);
+        u12_corrupt_final_posting(&mut fd_probe, postings_offset, postings_length);
+        let fd_bytes = fd_probe.rebuild();
+        u12_probe_doc_keys(&fd_bytes);
+        u12_probe_final_posting(&fd_bytes);
+        let mut pd_probe = CopiedSegment::parse(&pristine);
+        u12_corrupt_doc_key(&mut pd_probe, 0);
+        q04_corrupt_position_length(&mut pd_probe, postings_offset, postings_length);
+        let pd_bytes = pd_probe.rebuild();
+        u12_probe_doc_keys(&pd_bytes);
+        probe_positions(pd_bytes);
+
         let no_scores = perf07d_request(term_common(), QueryDemand::NoScores, SortDirection::Asc);
         let no_scores = {
             let mut request = no_scores;
@@ -15004,7 +15050,13 @@ mod c2_tests {
         let malformed = build("perf07d-q06-col", &|copied| {
             u12_corrupt_sort_column(copied, 0);
             q04_corrupt_position_length(copied, postings_offset, postings_length);
+            u12_corrupt_doc_key(copied, 0);
         });
+        let mut col_probe = CopiedSegment::parse(&pristine);
+        u12_corrupt_sort_column(&mut col_probe, 0);
+        q04_corrupt_position_length(&mut col_probe, postings_offset, postings_length);
+        u12_corrupt_doc_key(&mut col_probe, 0);
+        u12_probe_sort_column(&col_probe.rebuild());
         for request in [&no_scores, &count_only] {
             let result = c2_f1_run_snapshot(&fixture, &malformed, request);
             assert!(
@@ -15016,21 +15068,28 @@ mod c2_tests {
                 ),
                 "{result:?}"
             );
+            let recovery = c2_f1_run_snapshot(&fixture, &fixture.snapshot, request)
+                .expect("malformed-column immediate recovery");
+            assert_eq!(recovery.total_hits, 30);
         }
 
-        // An unqueried posting fault is never touched by a different query.
-        let absent = perf07d_request(term_absent(), QueryDemand::NoScores, SortDirection::Asc);
-        let absent_response =
-            c2_f1_run_snapshot(&fixture, &position, &absent).expect("absent query");
-        assert_eq!(absent_response.total_hits, 0);
-        assert!(absent_response.hits.is_empty());
-        let absent_count = c2_f1_run_snapshot(
-            &fixture,
-            &position,
-            &UnifiedRequest::count_only(term_absent()),
-        )
-        .expect("absent count");
-        assert_eq!(absent_count.total_hits, 0);
+        // The independent unqueried-position fault remains invisible to an
+        // absent query. Pair each primary with its own high-limit recovery.
+        for absent in [
+            perf07d_request(term_absent(), QueryDemand::NoScores, SortDirection::Asc),
+            UnifiedRequest::count_only(term_absent()),
+        ] {
+            let response = c2_f1_run_snapshot(&fixture, &position, &absent)
+                .expect("unqueried posting is not accessed");
+            assert_eq!(response.total_hits, 0);
+            assert!(response.hits.is_empty());
+            assert!(response.next_cursor.is_none());
+            assert_eq!(response.aggregation, None);
+            let recovery = c2_f1_run_snapshot(&fixture, &fixture.snapshot, &absent)
+                .expect("immediate absent recovery");
+            assert_eq!(recovery.total_hits, 0);
+            assert!(recovery.hits.is_empty());
+        }
 
         // Occurrence cap before the late positional fault, on a fresh
         // corrupted-P owner for each mode.
@@ -15089,16 +15148,6 @@ mod c2_tests {
             assert_eq!(recovery.total_hits, 30);
         }
 
-        // Every competing primary has one full high-limit recovery per mode.
-        for request in [&no_scores, &count_only] {
-            let malformed_recovery = c2_f1_run_snapshot(&fixture, &fixture.snapshot, request)
-                .expect("malformed recovery");
-            assert_eq!(malformed_recovery.total_hits, 30);
-            let absent_recovery =
-                c2_f1_run_snapshot(&fixture, &fixture.snapshot, &absent).expect("absent recovery");
-            assert_eq!(absent_recovery.total_hits, 0);
-        }
-
         // A valid phrase still performs real positional work in NoScores.
         let phrase_fixture = Fixture::new(&[documents(6)]);
         let mut phrase = UnifiedRequest::new(
@@ -15111,8 +15160,12 @@ mod c2_tests {
         phrase.sort = doc_id_sort(SortDirection::Asc, MissingValuePosition::Last);
         phrase.projection = perf07d_projection();
         phrase.demand = QueryDemand::NoScores;
+        let mut first_phrase = None;
         for attempt in 0..2 {
             crate::segment::postings::perf07b_observation::reset();
+            crate::search::score::perf07d_observation::reset();
+            crate::search::score::idf_observation::reset();
+            crate::search::score::c3_score_observation::reset();
             let response = run_ineligible(&phrase_fixture, &phrase)
                 .unwrap_or_else(|error| panic!("phrase attempt {attempt}: {error:?}"));
             let phrase_positions = crate::segment::postings::perf07b_observation::counts();
@@ -15125,11 +15178,27 @@ mod c2_tests {
                 "phrase attempt {attempt}: positive positional bytes"
             );
             assert_eq!(response.total_hits, 3, "phrase attempt {attempt}");
+            assert_eq!(response.generation, Some(1));
+            assert_eq!(response.view_ordinal, 0);
+            assert_eq!(response.aggregation, None);
             assert_eq!(
                 keys(&response),
                 vec![bounded_key(0), bounded_key(2), bounded_key(4)]
             );
-            assert!(response.hits.iter().all(|hit| hit.score.is_none()));
+            for (hit, index) in response.hits.iter().zip([0usize, 2, 4]) {
+                assert_eq!(hit.fields, perf07d_expected_fields(index));
+                assert_eq!(hit.score, None);
+            }
+            assert!(response.next_cursor.is_none());
+            assert_eq!(
+                crate::search::score::perf07d_observation::score_activity(),
+                (0, 0, 0, 0, 0, 0, 0)
+            );
+            if let Some(first) = &first_phrase {
+                assert_eq!(&response, first, "cold/warm phrase response parity");
+            } else {
+                first_phrase = Some(response);
+            }
         }
     }
 
