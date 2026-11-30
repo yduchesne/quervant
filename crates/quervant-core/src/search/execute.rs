@@ -35,7 +35,7 @@ use super::expand::{Expansion, expand_query};
 use super::limits::SearchLimits;
 use super::phrase::{PhraseMatch, PhraseTermData, match_phrase};
 use super::plan::{CompiledLeaf, CompiledNode, CompiledQuery, PhraseToken};
-use super::score::{DeferredBm25, SnapshotStats, compute_stats};
+use super::score::{DeferredBm25, SnapshotLiveSummary, SnapshotStats, compute_stats};
 use super::topk::TopKSelector;
 use super::{SearchHit, SearchResponse};
 
@@ -2206,6 +2206,97 @@ pub(crate) fn evaluate_lexical_with<F>(
     typed_examination: bool,
     postings_candidate_eligible: bool,
     cancel: &dyn Cancellation,
+    is_match: F,
+) -> SearchResult<Vec<(u64, f64)>>
+where
+    F: FnMut(
+        u64,
+        &[LeafData],
+        &mut MixedWorkMeter<'_>,
+        Option<&mut (dyn MemoryCharge + '_)>,
+    ) -> SearchResult<bool>,
+{
+    evaluate_lexical_payload_with::<true, _>(
+        reader,
+        leaves,
+        expansion,
+        Some(stats),
+        stats.live_summary(),
+        positive,
+        segment_index,
+        live,
+        budget,
+        meter,
+        memory,
+        typed_examination,
+        postings_candidate_eligible,
+        cancel,
+        is_match,
+    )
+}
+
+/// No-score lexical evaluator: identical membership, validation and logical
+/// admissions, but no BM25 preparation, scoring or score map.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_lexical_unscored_with<F>(
+    reader: &SegmentReader,
+    leaves: &[CompiledLeaf],
+    expansion: &Expansion,
+    live_summary: &SnapshotLiveSummary,
+    positive: &BTreeSet<usize>,
+    segment_index: usize,
+    live: &[bool],
+    budget: &mut CandidateBudget,
+    meter: &mut MixedWorkMeter<'_>,
+    memory: &mut Option<&mut (dyn MemoryCharge + '_)>,
+    typed_examination: bool,
+    postings_candidate_eligible: bool,
+    cancel: &dyn Cancellation,
+    is_match: F,
+) -> SearchResult<Vec<(u64, f64)>>
+where
+    F: FnMut(
+        u64,
+        &[LeafData],
+        &mut MixedWorkMeter<'_>,
+        Option<&mut (dyn MemoryCharge + '_)>,
+    ) -> SearchResult<bool>,
+{
+    evaluate_lexical_payload_with::<false, _>(
+        reader,
+        leaves,
+        expansion,
+        None,
+        live_summary,
+        positive,
+        segment_index,
+        live,
+        budget,
+        meter,
+        memory,
+        typed_examination,
+        postings_candidate_eligible,
+        cancel,
+        is_match,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_lexical_payload_with<const SCORES: bool, F>(
+    reader: &SegmentReader,
+    leaves: &[CompiledLeaf],
+    expansion: &Expansion,
+    stats: Option<&SnapshotStats<'_>>,
+    live_summary: &SnapshotLiveSummary,
+    positive: &BTreeSet<usize>,
+    segment_index: usize,
+    live: &[bool],
+    budget: &mut CandidateBudget,
+    meter: &mut MixedWorkMeter<'_>,
+    memory: &mut Option<&mut (dyn MemoryCharge + '_)>,
+    typed_examination: bool,
+    postings_candidate_eligible: bool,
+    cancel: &dyn Cancellation,
     mut is_match: F,
 ) -> SearchResult<Vec<(u64, f64)>>
 where
@@ -2255,7 +2346,8 @@ where
         };
         // Preserve the legacy logical charge: one examination per effective-live
         // document, not one per candidate posting and not `postings.len()`.
-        let verified_live_count = stats.verified_segment_live_count(segment_index, live.len())?;
+        let verified_live_count =
+            live_summary.verified_segment_live_count(segment_index, live.len())?;
         let live_count = effective_live_examination_count(live, verified_live_count, meter)?;
         if live_count > 0 {
             meter.charge_lexical(live_count)?;
@@ -2315,40 +2407,60 @@ where
     let matched_bytes = bytes_for_count(matched_entries, SET_BYTES_PER_ENTRY)?;
     ledger.reserve_with_memory(matched_entries, matched_bytes, memory.as_deref_mut())?;
 
-    let (scored_vec, scored_charges): (Vec<(u64, f64)>, Charges) = if postings_candidate_eligible {
-        // Reconfirm only the already runtime-validated one-term shape.
-        let (field_id, term) = match leaf_data.as_slice() {
-            [LeafData::Term { field_id, terms }] if terms.len() == 1 && !typed_examination => {
-                (*field_id, terms[0].term.as_str())
-            }
-            _ => {
-                return Err(SearchError::CorruptIndex {
-                    detail: "single-term postings eligibility mismatch".to_owned(),
-                });
-            }
-        };
-        score_single_term_candidates(
-            &single_term_matched,
-            field_id,
-            term,
-            stats,
-            segment_index,
-            positive,
-            &mut ledger,
-            memory.as_deref_mut(),
-        )?
+    let (scored_vec, scored_charges): (Vec<(u64, f64)>, Charges) = if SCORES {
+        let stats = stats.ok_or_else(|| SearchError::CorruptIndex {
+            detail: "missing scored statistics".to_owned(),
+        })?;
+        if postings_candidate_eligible {
+            // Reconfirm only the already runtime-validated one-term shape.
+            let (field_id, term) = match leaf_data.as_slice() {
+                [LeafData::Term { field_id, terms }] if terms.len() == 1 && !typed_examination => {
+                    (*field_id, terms[0].term.as_str())
+                }
+                _ => {
+                    return Err(SearchError::CorruptIndex {
+                        detail: "single-term postings eligibility mismatch".to_owned(),
+                    });
+                }
+            };
+            score_single_term_candidates(
+                &single_term_matched,
+                field_id,
+                term,
+                stats,
+                segment_index,
+                positive,
+                &mut ledger,
+                memory.as_deref_mut(),
+            )?
+        } else {
+            // The existing scorer is unchanged for all other query shapes.
+            let (scored, charges) = score_segment(
+                matched.iter(),
+                &leaf_data,
+                stats,
+                segment_index,
+                positive,
+                &mut ledger,
+                memory.as_deref_mut(),
+            )?;
+            (scored.into_iter().collect(), charges)
+        }
     } else {
-        // The existing scorer is unchanged for all other query shapes.
-        let (scored, charges) = score_segment(
-            matched.iter(),
-            &leaf_data,
-            stats,
-            segment_index,
-            positive,
-            &mut ledger,
-            memory.as_deref_mut(),
-        )?;
-        (scored.into_iter().collect(), charges)
+        // Keep the full-M logical admission and the ascending carrier order, but
+        // never call either scorer. This zero is an internal carrier only.
+        let entries = matched_entries;
+        let bytes = bytes_for_count(entries, SCORED_MAP_BYTES_PER_ENTRY)?;
+        ledger.reserve_with_memory(entries, bytes, memory.as_deref_mut())?;
+        let scored = if postings_candidate_eligible {
+            single_term_matched
+                .iter()
+                .map(|(doc_id, _)| (*doc_id, 0.0))
+                .collect()
+        } else {
+            matched.iter().map(|doc_id| (*doc_id, 0.0)).collect()
+        };
+        (scored, Charges { entries, bytes })
     };
 
     // Drop both buffers and decoded leaves before their logical reservations.
@@ -2390,11 +2502,12 @@ where
 /// physical `doc_id` order. No second full-M scored vector, score array, second
 /// postings reader or second BM25 implementation exists.
 #[allow(clippy::too_many_arguments)]
-fn visit_strict_term_payload_with<const DEFERRED: bool, F>(
+fn visit_strict_term_payload_with<const SCORES: bool, const DEFERRED: bool, F>(
     reader: &SegmentReader,
     leaves: &[CompiledLeaf],
     expansion: &Expansion,
-    stats: &SnapshotStats<'_>,
+    stats: Option<&SnapshotStats<'_>>,
+    live_summary: &SnapshotLiveSummary,
     positive: &BTreeSet<usize>,
     segment_index: usize,
     live: &[bool],
@@ -2440,7 +2553,8 @@ where
 
     // Accepted strict N examination charge: once per effective-live document, not
     // once per candidate posting. Same polls, same order as `evaluate_lexical_with`.
-    let verified_live_count = stats.verified_segment_live_count(segment_index, live.len())?;
+    let verified_live_count =
+        live_summary.verified_segment_live_count(segment_index, live.len())?;
     let live_count = effective_live_examination_count(live, verified_live_count, meter)?;
     if live_count > 0 {
         meter.charge_lexical(live_count)?;
@@ -2482,6 +2596,10 @@ where
     // document. A request-wide certificate rejection has already selected eager
     // C2, so a mismatch here is only private internal misuse.
     if DEFERRED {
+        if !SCORES {
+            return Err(strict_term_shape_error());
+        }
+        let stats = stats.ok_or_else(strict_term_shape_error)?;
         let cert = certificate.ok_or_else(strict_term_shape_error)?;
         let field = stats.field(field_id).ok_or_else(strict_term_shape_error)?;
         if !cert.matches(field, term) {
@@ -2507,9 +2625,10 @@ where
     // proved every frequency positive, so the second word stays the raw integer
     // term frequency and only retained returned hits are scored after heap
     // selection. The eager statements below are the accepted C2 block verbatim.
-    if !DEFERRED {
+    if SCORES && !DEFERRED {
         #[cfg(test)]
         c2_observation::record_inplace_start(&scored_postings);
+        let stats = stats.ok_or_else(strict_term_shape_error)?;
         let field_stats = if positive.contains(&0) {
             stats.field(field_id)
         } else {
@@ -2581,11 +2700,12 @@ pub(crate) fn visit_strict_term_scored_with<F>(
 where
     F: FnMut(u64, f64, usize, &mut CandidateBudget) -> SearchResult<()>,
 {
-    visit_strict_term_payload_with::<false, _>(
+    visit_strict_term_payload_with::<true, false, _>(
         reader,
         leaves,
         expansion,
-        stats,
+        Some(stats),
+        stats.live_summary(),
         positive,
         segment_index,
         live,
@@ -2623,11 +2743,12 @@ pub(crate) fn visit_strict_term_deferred_with<F>(
 where
     F: FnMut(u64, std::num::NonZeroU64, usize, &mut CandidateBudget) -> SearchResult<()>,
 {
-    visit_strict_term_payload_with::<true, _>(
+    visit_strict_term_payload_with::<true, true, _>(
         reader,
         leaves,
         expansion,
-        stats,
+        Some(stats),
+        stats.live_summary(),
         positive,
         segment_index,
         live,
@@ -2643,6 +2764,43 @@ where
             ))?;
             on_candidate(doc_id, tf, matched_count, budget)
         },
+    )
+}
+
+/// No-score strict-term entry point: identical decoding, validation, `N`
+/// examination charge, logical admissions and release order, but neither eager
+/// nor deferred scoring is reachable and the callback receives no score/tf.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn visit_strict_term_unscored_with<F>(
+    reader: &SegmentReader,
+    leaves: &[CompiledLeaf],
+    expansion: &Expansion,
+    live_summary: &SnapshotLiveSummary,
+    positive: &BTreeSet<usize>,
+    segment_index: usize,
+    live: &[bool],
+    budget: &mut CandidateBudget,
+    meter: &mut MixedWorkMeter<'_>,
+    cancel: &dyn Cancellation,
+    mut on_payload: F,
+) -> SearchResult<()>
+where
+    F: FnMut(u64, usize, &mut CandidateBudget) -> SearchResult<()>,
+{
+    visit_strict_term_payload_with::<false, false, _>(
+        reader,
+        leaves,
+        expansion,
+        None,
+        live_summary,
+        positive,
+        segment_index,
+        live,
+        budget,
+        meter,
+        cancel,
+        None,
+        |doc_id, _word, matched_count, budget| on_payload(doc_id, matched_count, budget),
     )
 }
 
@@ -2675,8 +2833,11 @@ mod c2_physical_tests {
     use crate::contract::schema::{FieldDefinition, FieldOptions, Schema};
     use crate::contract::value::{FieldType, FieldValue};
     use crate::index::{Index, IndexLimits};
-    use crate::search::score::compute_stats_from_flags as compute_stats;
+    use crate::search::score::{
+        c3_score_observation, compute_stats_from_flags as compute_stats, prepare_live_summary,
+    };
     use crate::segment::SegmentReader;
+    use crate::segment::live_docs::LiveDocsView;
     use crate::segment::{
         ContainerBuilder, ContainerKind, SectionKind, SegmentLimits, parse_container,
     };
@@ -3893,6 +4054,209 @@ mod c2_physical_tests {
         eprintln!("PERF07B P01 primaries={primaries} recoveries={recoveries} evaluator_calls=48");
     }
     // PERF07B_TESTS_END
+
+    #[test]
+    fn perf07d_x01_unscored_shape_validation_and_ledger() {
+        let (_index, snapshot) = index(8);
+        let guard = snapshot.open_segment_reader(0).expect("guard");
+        let reader = guard.reader();
+        let readers = [reader];
+
+        // Zero matches: no callbacks, no scorer/IDF/length work.
+        let live = Rc::new(vec![false; reader.doc_count() as usize]);
+        let inputs = strict_inputs(&readers, &live);
+        let views = vec![LiveDocsView::from_test_flags(Rc::clone(&live))];
+        let summary = prepare_live_summary(&views).expect("summary");
+        crate::search::score::perf07d_observation::reset();
+        crate::search::score::idf_observation::reset();
+        c3_score_observation::reset();
+        let mut budget = make_budget();
+        let mut meter = make_meter();
+        let mut callbacks = 0usize;
+        visit_strict_term_unscored_with(
+            reader,
+            &inputs.leaves,
+            &inputs.expansion,
+            &summary,
+            &inputs.positive,
+            0,
+            &live,
+            &mut budget,
+            &mut meter,
+            &NeverCancel,
+            |_, _, _| {
+                callbacks += 1;
+                Ok(())
+            },
+        )
+        .expect("zero-match unscored");
+        assert_eq!(callbacks, 0);
+        assert_eq!(
+            crate::search::score::perf07d_observation::score_activity(),
+            (0, 0, 0, 0, 0, 0, 0)
+        );
+
+        // Three matches: ascending callbacks, matched_count 3, no deferred payload.
+        let live = Rc::new(vec![true, true, true, false, false, false, false, false]);
+        let inputs = strict_inputs(&readers, &live);
+        let views = vec![LiveDocsView::from_test_flags(Rc::clone(&live))];
+        let summary = prepare_live_summary(&views).expect("summary");
+        let mut budget = make_budget();
+        let mut meter = make_meter();
+        let mut ids = Vec::new();
+        visit_strict_term_unscored_with(
+            reader,
+            &inputs.leaves,
+            &inputs.expansion,
+            &summary,
+            &inputs.positive,
+            0,
+            &live,
+            &mut budget,
+            &mut meter,
+            &NeverCancel,
+            |doc_id, matched, _| {
+                assert_eq!(matched, 3);
+                ids.push(doc_id);
+                Ok(())
+            },
+        )
+        .expect("three-match unscored");
+        assert_eq!(ids, vec![0, 1, 2]);
+
+        // Runtime shape failures use the existing typed corruption, not a panic.
+        let mut leaves = inputs.leaves.clone();
+        leaves.push(leaves[0].clone());
+        let mut budget = make_budget();
+        let error = visit_strict_term_unscored_with(
+            reader,
+            &leaves,
+            &inputs.expansion,
+            &summary,
+            &inputs.positive,
+            0,
+            &live,
+            &mut budget,
+            &mut meter,
+            &NeverCancel,
+            |_, _, _| panic!("no callback on a shape mismatch"),
+        )
+        .expect_err("two leaves");
+        assert!(
+            matches!(error, SearchError::CorruptIndex { ref detail } if detail == "single-term postings eligibility mismatch"),
+            "{error:?}"
+        );
+        let mut budget = make_budget();
+        let error = visit_strict_term_unscored_with(
+            reader,
+            &inputs.leaves,
+            &inputs.expansion,
+            &summary,
+            &BTreeSet::new(),
+            0,
+            &live,
+            &mut budget,
+            &mut meter,
+            &NeverCancel,
+            |_, _, _| panic!("no callback on a shape mismatch"),
+        )
+        .expect_err("empty positive set");
+        assert!(matches!(error, SearchError::CorruptIndex { .. }));
+
+        // Summary lookup failures happen at the accepted position.
+        let empty_summary = prepare_live_summary(&[]).expect("empty summary");
+        let mut budget = make_budget();
+        let error = visit_strict_term_unscored_with(
+            reader,
+            &inputs.leaves,
+            &inputs.expansion,
+            &empty_summary,
+            &inputs.positive,
+            0,
+            &live,
+            &mut budget,
+            &mut meter,
+            &NeverCancel,
+            |_, _, _| panic!("no callback on a summary error"),
+        )
+        .expect_err("missing summary");
+        assert!(
+            matches!(error, SearchError::CorruptIndex { ref detail } if detail == "snapshot live summary segment index is missing"),
+            "{error:?}"
+        );
+        let short_view = vec![LiveDocsView::from_test_flags(Rc::new(vec![true]))];
+        let short_summary = prepare_live_summary(&short_view).expect("short summary");
+        let mut budget = make_budget();
+        let error = visit_strict_term_unscored_with(
+            reader,
+            &inputs.leaves,
+            &inputs.expansion,
+            &short_summary,
+            &inputs.positive,
+            0,
+            &live,
+            &mut budget,
+            &mut meter,
+            &NeverCancel,
+            |_, _, _| panic!("no callback on a summary error"),
+        )
+        .expect_err("slot mismatch");
+        assert!(
+            matches!(error, SearchError::CorruptIndex { ref detail } if detail == "snapshot live summary slot count mismatch"),
+            "{error:?}"
+        );
+
+        // Valid generic unscored execution yields the same IDs as the scored
+        // wrapper after discarding scores, with zero scorer calls.
+        let mut budget = make_budget();
+        let mut meter = make_meter();
+        let mut scored_ids = Vec::new();
+        visit_strict_term_scored_with(
+            reader,
+            &inputs.leaves,
+            &inputs.expansion,
+            &inputs.stats,
+            &inputs.positive,
+            0,
+            &live,
+            &mut budget,
+            &mut meter,
+            &NeverCancel,
+            |doc_id, score, _, _| {
+                assert!(score.is_finite());
+                scored_ids.push(doc_id);
+                Ok(())
+            },
+        )
+        .expect("scored");
+        let mut budget = make_budget();
+        let mut meter = make_meter();
+        let mut unscored_ids = Vec::new();
+        evaluate_lexical_unscored_with(
+            reader,
+            &inputs.leaves,
+            &inputs.expansion,
+            &summary,
+            &inputs.positive,
+            0,
+            &live,
+            &mut budget,
+            &mut meter,
+            &mut None,
+            false,
+            true,
+            &NeverCancel,
+            |_, _, _, _| Ok(true),
+        )
+        .expect("generic unscored")
+        .into_iter()
+        .for_each(|(doc_id, score)| {
+            assert_eq!(score, 0.0);
+            unscored_ids.push(doc_id);
+        });
+        assert_eq!(unscored_ids, scored_ids);
+        assert_eq!(test_observation::single_term_scorer_calls(), 0);
+    }
 }
 
 #[cfg(test)]
@@ -5224,7 +5588,7 @@ mod budget_tests {
         let limits = SearchLimits::default();
         let readers: [&SegmentReader; 0] = [];
         let live: Vec<Rc<Vec<bool>>> = Vec::new();
-        let terms: super::super::score::QueryTerms = BTreeMap::new();
+        let terms: crate::search::score::QueryTerms = BTreeMap::new();
         let mut work = SearchWork::new(limits.max_total_work_units(), &cancel);
         let stats = compute_stats(&readers, &live, &[], &terms, &limits, &mut work, &cancel)
             .expect("empty scoring stats");
@@ -5266,7 +5630,7 @@ mod budget_tests {
         let limits = SearchLimits::default();
         let readers = [&reader];
         let live = vec![Rc::new(vec![true; reader.doc_count() as usize])];
-        let mut terms: super::super::score::QueryTerms = BTreeMap::new();
+        let mut terms: crate::search::score::QueryTerms = BTreeMap::new();
         terms.insert(field_id, BTreeSet::from(["hello".to_owned()]));
         let mut work = SearchWork::new(limits.max_total_work_units(), &cancel);
         let stats = compute_stats(
@@ -5413,7 +5777,7 @@ mod budget_tests {
         let limits = SearchLimits::default();
         let readers = [&reader];
         let live = vec![Rc::new(vec![true; reader.doc_count() as usize])];
-        let mut terms: super::super::score::QueryTerms = BTreeMap::new();
+        let mut terms: crate::search::score::QueryTerms = BTreeMap::new();
         terms.insert(field_id, BTreeSet::from(["hello".to_owned()]));
         let mut work = SearchWork::new(limits.max_total_work_units(), &NeverCancel);
         let stats = compute_stats(
@@ -5483,7 +5847,7 @@ mod budget_tests {
         let limits = SearchLimits::default();
         let readers = [&reader];
         let live = vec![Rc::new(vec![true; reader.doc_count() as usize])];
-        let mut terms: super::super::score::QueryTerms = BTreeMap::new();
+        let mut terms: crate::search::score::QueryTerms = BTreeMap::new();
         terms.insert(field_id, BTreeSet::from(["hello".to_owned()]));
         let mut work = SearchWork::new(limits.max_total_work_units(), &NeverCancel);
         let stats = compute_stats(
@@ -5547,7 +5911,7 @@ mod budget_tests {
         let base_limits = SearchLimits::default();
         let readers = [&reader];
         let live = vec![Rc::new(vec![true; reader.doc_count() as usize])];
-        let mut terms: super::super::score::QueryTerms = BTreeMap::new();
+        let mut terms: crate::search::score::QueryTerms = BTreeMap::new();
         terms.insert(field_id, BTreeSet::from(["hello".to_owned()]));
         let mut work = SearchWork::new(base_limits.max_total_work_units(), &NeverCancel);
         let stats = compute_stats(
@@ -5633,7 +5997,7 @@ mod budget_tests {
         let limits = SearchLimits::default();
         let readers = [&reader];
         let live = vec![Rc::new(vec![true; reader.doc_count() as usize])];
-        let mut terms: super::super::score::QueryTerms = BTreeMap::new();
+        let mut terms: crate::search::score::QueryTerms = BTreeMap::new();
         terms.insert(field_id, BTreeSet::from(["hello".to_owned()]));
 
         let mut source = reader
@@ -5683,7 +6047,7 @@ mod budget_tests {
         assert!(matches!(single_err, Err(SearchError::InvalidScore { .. })));
 
         // Missing field stats: both leave the initialized +0.0 score untouched.
-        let empty_terms: super::super::score::QueryTerms = BTreeMap::new();
+        let empty_terms: crate::search::score::QueryTerms = BTreeMap::new();
         let mut work = SearchWork::new(limits.max_total_work_units(), &NeverCancel);
         let no_stats = compute_stats(
             &readers,
@@ -5743,7 +6107,7 @@ mod budget_tests {
         let limits = SearchLimits::default();
         let readers = [&reader];
         let live = vec![Rc::new(vec![true; reader.doc_count() as usize])];
-        let mut terms: super::super::score::QueryTerms = BTreeMap::new();
+        let mut terms: crate::search::score::QueryTerms = BTreeMap::new();
         terms.insert(field_id, BTreeSet::from(["hello".to_owned()]));
         let mut work = SearchWork::new(limits.max_total_work_units(), &NeverCancel);
         let stats = compute_stats(
@@ -5987,8 +6351,8 @@ mod budget_tests {
         let n = n as f64;
         let dl = dl as f64;
         let idf = (1.0 + (n - df + 0.5) / (df + 0.5)).ln();
-        let k1 = super::super::score::BM25_K1;
-        let b = super::super::score::BM25_B;
+        let k1 = crate::search::score::BM25_K1;
+        let b = crate::search::score::BM25_B;
         let denominator = tf + k1 * (1.0 - b + b * dl / avgdl);
         let score = idf * (tf * (k1 + 1.0)) / denominator;
         if score.is_finite() && score >= 0.0 {
@@ -6090,10 +6454,10 @@ mod budget_tests {
         let limits = SearchLimits::default();
         let readers = [&legacy, &norms];
         let live = vec![Rc::new(vec![true, true]), Rc::new(vec![true, true])];
-        let mut terms: super::super::score::QueryTerms = BTreeMap::new();
+        let mut terms: crate::search::score::QueryTerms = BTreeMap::new();
         terms.insert(field_id, BTreeSet::from(["hello".to_owned()]));
 
-        super::super::score::idf_observation::reset();
+        crate::search::score::idf_observation::reset();
         let mut work = SearchWork::new(limits.max_total_work_units(), &NeverCancel);
         let stats = compute_stats(
             &readers,
@@ -6106,7 +6470,7 @@ mod budget_tests {
         )
         .expect("two-segment stats");
         assert_eq!(
-            super::super::score::idf_observation::count(),
+            crate::search::score::idf_observation::count(),
             1,
             "one valid positive (field, term) prepares exactly one IDF"
         );
@@ -6153,7 +6517,7 @@ mod budget_tests {
             }
         }
         assert_eq!(
-            super::super::score::idf_observation::count(),
+            crate::search::score::idf_observation::count(),
             1,
             "hits, repetitions, both scorers and both segments must reuse the weight"
         );
@@ -6170,9 +6534,9 @@ mod budget_tests {
             &NeverCancel,
         )
         .expect("fresh query stats");
-        assert_eq!(super::super::score::idf_observation::count(), 2);
+        assert_eq!(crate::search::score::idf_observation::count(), 2);
 
-        let mut absent: super::super::score::QueryTerms = BTreeMap::new();
+        let mut absent: crate::search::score::QueryTerms = BTreeMap::new();
         absent.insert(field_id, BTreeSet::from(["absent_term".to_owned()]));
         let mut work = SearchWork::new(limits.max_total_work_units(), &NeverCancel);
         let absent_stats = compute_stats(
@@ -6186,7 +6550,7 @@ mod budget_tests {
         )
         .expect("absent-term stats");
         assert_eq!(
-            super::super::score::idf_observation::count(),
+            crate::search::score::idf_observation::count(),
             2,
             "zero-df terms must not consume a logarithm"
         );
@@ -6213,12 +6577,12 @@ mod budget_tests {
         let limits = SearchLimits::default();
         let readers = [&reader];
         let live = vec![Rc::new(vec![true; reader.doc_count() as usize])];
-        let mut terms: super::super::score::QueryTerms = BTreeMap::new();
+        let mut terms: crate::search::score::QueryTerms = BTreeMap::new();
         terms.insert(
             field_id,
             BTreeSet::from(["hello".to_owned(), "there".to_owned()]),
         );
-        super::super::score::idf_observation::reset();
+        crate::search::score::idf_observation::reset();
         let mut work = SearchWork::new(limits.max_total_work_units(), &NeverCancel);
         let stats = compute_stats(
             &readers,
@@ -6231,7 +6595,7 @@ mod budget_tests {
         )
         .unwrap();
         assert_eq!(
-            super::super::score::idf_observation::count(),
+            crate::search::score::idf_observation::count(),
             2,
             "both present query terms must be prepared exactly once"
         );
@@ -6324,7 +6688,7 @@ mod budget_tests {
         // Every contribution above used a prepared weight: term, phrase and strict
         // scoring must not evaluate another IDF logarithm after preparation.
         assert_eq!(
-            super::super::score::idf_observation::count(),
+            crate::search::score::idf_observation::count(),
             2,
             "phrase and strict scoring must reuse the prepared IDFs"
         );
@@ -6345,13 +6709,13 @@ mod budget_tests {
         let limits = SearchLimits::default();
         let readers = [&reader];
         let live = vec![Rc::new(vec![true; reader.doc_count() as usize])];
-        let mut terms: super::super::score::QueryTerms = BTreeMap::new();
+        let mut terms: crate::search::score::QueryTerms = BTreeMap::new();
         terms.insert(
             title_id,
             BTreeSet::from(["hello".to_owned(), "there".to_owned()]),
         );
         terms.insert(path_id, BTreeSet::from(["/b".to_owned()]));
-        super::super::score::idf_observation::reset();
+        crate::search::score::idf_observation::reset();
         let mut work = SearchWork::new(limits.max_total_work_units(), &NeverCancel);
         let stats = compute_stats(
             &readers,
@@ -6364,7 +6728,7 @@ mod budget_tests {
         )
         .unwrap();
         assert_eq!(
-            super::super::score::idf_observation::count(),
+            crate::search::score::idf_observation::count(),
             3,
             "hello, there and /b are each prepared exactly once"
         );
@@ -6448,7 +6812,7 @@ mod budget_tests {
         // All three contributions came from prepared weights: scoring must not
         // evaluate any additional IDF logarithm.
         assert_eq!(
-            super::super::score::idf_observation::count(),
+            crate::search::score::idf_observation::count(),
             3,
             "multi-contribution scoring must reuse the prepared IDFs"
         );

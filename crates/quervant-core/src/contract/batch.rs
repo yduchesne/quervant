@@ -372,7 +372,9 @@ pub const DEFAULT_MAX_QUERIES_PER_BATCH: usize = 16;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::contract::aggregation::Aggregate;
     use crate::contract::document::Cardinality;
+    use crate::contract::result::{SortDirection, SortField};
     use crate::contract::schema::{FieldDefinition, FieldOptions};
     use crate::contract::value::FieldType;
 
@@ -490,6 +492,169 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    fn demand_schema() -> Schema {
+        Schema::new(
+            vec![
+                FieldDefinition::new(
+                    "title",
+                    FieldType::Text,
+                    Cardinality::Single,
+                    FieldOptions::indexed_stored(),
+                ),
+                FieldDefinition::new(
+                    "hidden",
+                    FieldType::Text,
+                    Cardinality::Single,
+                    FieldOptions::new(true, false, false),
+                ),
+                FieldDefinition::new(
+                    "n",
+                    FieldType::I64,
+                    Cardinality::Single,
+                    FieldOptions::new(false, true, true),
+                ),
+            ],
+            None,
+        )
+        .unwrap()
+    }
+
+    fn demand_term(field: &str) -> Query {
+        Query::Term {
+            field: field.into(),
+            value: FieldValue::Text("x".into()),
+        }
+    }
+
+    #[test]
+    fn perf07d_a02_batch_demand_defaults_and_validation() {
+        let schema = demand_schema();
+        let supported = CapabilitySet::new();
+        let defaults = QueryRequest::new(demand_term("title"));
+        assert_eq!(defaults.demand, QueryDemand::Legacy);
+        assert_eq!(defaults.top_k, TopK { limit: 10 });
+        assert_eq!(defaults.sort, Sort::default());
+        assert_eq!(defaults.projection, Projection::Source);
+        assert_eq!(defaults.pit, None);
+        assert_eq!(defaults.cursor, None);
+        assert!(defaults.validate(&schema, &supported).is_ok());
+
+        let canonical = QueryRequest::count_only(Query::MatchAll);
+        assert_eq!(canonical.demand, QueryDemand::CountOnly);
+        assert_eq!(canonical.top_k, TopK { limit: 0 });
+        assert_eq!(canonical.sort, Sort::default());
+        assert_eq!(canonical.projection, Projection::Fields(Vec::new()));
+        assert_eq!(canonical.aggregation, None);
+        assert_eq!(canonical.pit, None);
+        assert_eq!(canonical.cursor, None);
+        assert_eq!(canonical.clone(), canonical);
+        assert!(canonical.validate(&schema, &supported).is_ok());
+
+        // Existing query validation still wins over demand validation.
+        let invalid_query = QueryRequest {
+            demand: QueryDemand::NoScores,
+            ..QueryRequest::new(demand_term("missing"))
+        };
+        assert!(matches!(
+            invalid_query.validate(&schema, &supported),
+            Err(QueryError::InvalidQuery(
+                InvalidQueryReason::UnknownField { .. }
+            ))
+        ));
+
+        // Sort validation wins over N1 because N2 requires an empty sort.
+        let bad_sort = QueryRequest {
+            demand: QueryDemand::NoScores,
+            top_k: TopK { limit: 0 },
+            sort: Sort::new(vec![SortField::new("missing_sort", SortDirection::Asc)]),
+            ..QueryRequest::new(Query::MatchAll)
+        };
+        assert!(matches!(
+            bad_sort.validate(&schema, &supported),
+            Err(QueryError::InvalidQuery(
+                InvalidQueryReason::InvalidSortField { field }
+            )) if field == "missing_sort"
+        ));
+
+        // Projection validation wins over N2.
+        let bad_projection = QueryRequest {
+            demand: QueryDemand::NoScores,
+            projection: Projection::Fields(vec!["hidden".into()]),
+            ..QueryRequest::new(demand_term("title"))
+        };
+        assert!(matches!(
+            bad_projection.validate(&schema, &supported),
+            Err(QueryError::InvalidQuery(
+                InvalidQueryReason::UnstoredProjection { field }
+            )) if field == "hidden"
+        ));
+
+        // Canonical CountOnly plus an invalid aggregation keeps the existing
+        // aggregation error.
+        let mut bad_aggregation = QueryRequest::count_only(Query::MatchAll);
+        bad_aggregation.aggregation = Some(Aggregation {
+            aggregates: vec![Aggregate::sum("missing")],
+            ..Aggregation::default()
+        });
+        assert!(matches!(
+            bad_aggregation.validate(&schema, &supported),
+            Err(QueryError::InvalidQuery(
+                InvalidQueryReason::UnknownField { .. }
+            ))
+        ));
+
+        // A matching PIT does not make CountOnly accept a cursor.
+        let pit = PitId::new("pit").unwrap();
+        let mut cursor_request = QueryRequest::count_only(Query::MatchAll);
+        cursor_request.pit = Some(pit.clone());
+        cursor_request.cursor = Some(Cursor::new(
+            pit,
+            Sort::default(),
+            DocumentKey::new("k").unwrap(),
+            crate::contract::value::Timestamp::from_micros(10),
+        ));
+        assert!(matches!(
+            cursor_request.validate(&schema, &supported),
+            Err(QueryError::InvalidQuery(
+                InvalidQueryReason::InvalidDemandCombination {
+                    reason: "count-only does not accept a cursor"
+                }
+            ))
+        ));
+
+        // NoScores N1/N2 exact errors through the real request validator.
+        let n1 = QueryRequest {
+            demand: QueryDemand::NoScores,
+            top_k: TopK { limit: 0 },
+            sort: Sort::new(vec![SortField::new("n", SortDirection::Asc)]),
+            ..QueryRequest::new(demand_term("title"))
+        };
+        assert!(matches!(
+            n1.validate(&schema, &supported),
+            Err(QueryError::InvalidQuery(
+                InvalidQueryReason::InvalidDemandCombination {
+                    reason: "no-scores requires a positive result window"
+                }
+            ))
+        ));
+        let n2 = QueryRequest {
+            demand: QueryDemand::NoScores,
+            ..QueryRequest::new(demand_term("title"))
+        };
+        assert!(matches!(
+            n2.validate(&schema, &supported),
+            Err(QueryError::InvalidQuery(
+                InvalidQueryReason::InvalidDemandCombination {
+                    reason: "no-scores requires an explicit sort for positive lexical queries"
+                }
+            ))
+        ));
+        let mut accepted = n2;
+        accepted.sort = Sort::new(vec![SortField::new("n", SortDirection::Asc)]);
+        accepted.projection = Projection::Fields(vec!["title".into()]);
+        assert!(accepted.validate(&schema, &supported).is_ok());
     }
 }
 

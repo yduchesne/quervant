@@ -493,8 +493,20 @@ fn project_hit(hit: &ProjectedHit) -> SearchHit {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::contract::document::{DocumentKey, FieldValues};
+    use crate::contract::aggregation::{Aggregate, Aggregation};
+    use crate::contract::batch::BatchBudget;
+    use crate::contract::budget::Budgets;
+    use crate::contract::document::{Cardinality, Document, DocumentKey, FieldValues};
+    use crate::contract::query::Query;
+    use crate::contract::result::{
+        Cursor, MissingValuePosition, Projection, QueryDemand, Sort, SortDirection, SortField, TopK,
+    };
+    use crate::contract::schema::{FieldDefinition, FieldOptions};
+    use crate::contract::value::FieldType;
     use crate::contract::value::FieldValue;
+    use crate::index::{Index, IndexLimits};
+    use crate::storage::{Directory, MemoryDirectory};
+    use std::sync::Arc;
 
     #[test]
     fn project_hit_preserves_all_five_states() {
@@ -563,5 +575,496 @@ mod tests {
         assert!(meter.response.charge_response(bytes).is_ok());
         // The cumulative meter is not reset: a second slot exceeds 100.
         assert!(meter.response.charge_response(bytes).is_err());
+    }
+
+    fn perf07d_batch_schema() -> Schema {
+        Schema::new(
+            vec![
+                FieldDefinition::new(
+                    "body",
+                    FieldType::Text,
+                    Cardinality::Single,
+                    FieldOptions::indexed_stored(),
+                )
+                .with_analyzer("standard_folded"),
+                FieldDefinition::new(
+                    "doc_id",
+                    FieldType::Keyword,
+                    Cardinality::Single,
+                    FieldOptions::new(false, true, true),
+                )
+                .with_normalizer("keyword"),
+                FieldDefinition::new(
+                    "n",
+                    FieldType::I64,
+                    Cardinality::Single,
+                    FieldOptions::new(false, true, true),
+                ),
+            ],
+            None,
+        )
+        .expect("schema")
+    }
+
+    fn perf07d_batch_document(index: usize) -> Document {
+        let key = format!("doc{index:06}");
+        let mut document = Document::new(DocumentKey::new(key.clone()).expect("key"));
+        document
+            .insert(
+                "body",
+                FieldValues::Single(FieldValue::Text(if index % 2 == 0 {
+                    "alpha beta".to_owned()
+                } else {
+                    "gamma delta".to_owned()
+                })),
+            )
+            .expect("body");
+        document
+            .insert("doc_id", FieldValues::Single(FieldValue::Keyword(key)))
+            .expect("doc_id");
+        document
+            .insert("n", FieldValues::Single(FieldValue::I64(index as i64)))
+            .expect("n");
+        document
+    }
+
+    fn perf07d_batch_fixture() -> (Arc<dyn Directory>, Schema, AnalyzerRegistry, Index) {
+        let directory: Arc<dyn Directory> = Arc::new(MemoryDirectory::new());
+        let schema = perf07d_batch_schema();
+        let registry = AnalyzerRegistry::builtin();
+        let limits = IndexLimits::new()
+            .with_max_pending_docs(100_000)
+            .with_max_pending_bytes(64 * 1024 * 1024);
+        {
+            let index = Index::create_with_limits(
+                Arc::clone(&directory),
+                schema.clone(),
+                registry.clone(),
+                limits,
+            )
+            .expect("create");
+            for (start, end) in [(0usize, 10usize), (10, 20)] {
+                let mut writer = index.writer().expect("writer");
+                for position in start..end {
+                    writer
+                        .insert(perf07d_batch_document(position))
+                        .expect("insert");
+                }
+                writer.commit().expect("commit");
+            }
+        }
+        let index = Index::open_existing(Arc::clone(&directory), schema.clone(), registry.clone())
+            .expect("reopen");
+        (directory, schema, registry, index)
+    }
+
+    fn perf07d_batch_sort() -> Sort {
+        let mut field = SortField::new("doc_id", SortDirection::Asc);
+        field.missing = MissingValuePosition::Last;
+        Sort::new(vec![field])
+    }
+
+    fn perf07d_batch_projection() -> Projection {
+        Projection::Fields(vec!["doc_id".to_owned(), "body".to_owned(), "n".to_owned()])
+    }
+
+    fn perf07d_batch_term() -> Query {
+        Query::Term {
+            field: "body".to_owned(),
+            value: FieldValue::Text("alpha".to_owned()),
+        }
+    }
+
+    fn perf07d_batch_requests() -> Vec<QueryRequest> {
+        let mut legacy = QueryRequest::new(perf07d_batch_term());
+        legacy.sort = perf07d_batch_sort();
+        legacy.top_k = TopK::new(3).expect("top-k");
+        legacy.projection = perf07d_batch_projection();
+        let mut no_scores = legacy.clone();
+        no_scores.demand = QueryDemand::NoScores;
+        let mut count = QueryRequest::count_only(perf07d_batch_term());
+        count.aggregation = Some(Aggregation {
+            aggregates: vec![Aggregate::count()],
+            ..Aggregation::default()
+        });
+        let mut invalid = QueryRequest::new(perf07d_batch_term());
+        invalid.demand = QueryDemand::NoScores;
+        vec![
+            legacy,
+            no_scores,
+            count,
+            invalid,
+            QueryRequest::count_only(Query::MatchAll),
+        ]
+    }
+
+    fn perf07d_batch_limits(response_limit: u64) -> Budgets {
+        Budgets::new()
+            .with(BudgetKind::QueriesPerBatch, 64)
+            .expect("queries")
+            .with(BudgetKind::BatchAggregate, 1u64 << 32)
+            .expect("aggregate")
+            .with(BudgetKind::BatchMemoryBytes, 1u64 << 30)
+            .expect("memory")
+            .with(BudgetKind::BatchResponseBytes, response_limit)
+            .expect("response")
+    }
+
+    fn perf07d_batch_policy(response_limit: u64) -> BudgetPolicy {
+        let limits = perf07d_batch_limits(response_limit);
+        BudgetPolicy::new(limits, Budgets::new(), Budgets::new(), Budgets::new())
+    }
+
+    fn perf07d_batch_request(
+        requests: Vec<QueryRequest>,
+        response_limit: u64,
+    ) -> BatchQueryRequest {
+        BatchQueryRequest::new(
+            requests,
+            None,
+            BatchBudget::new(64).with_limits(perf07d_batch_limits(response_limit)),
+        )
+    }
+
+    fn perf07d_batch_run(
+        index: &Index,
+        requests: Vec<QueryRequest>,
+        response_limit: u64,
+    ) -> BatchQueryResponse {
+        let schema = perf07d_batch_schema();
+        let registry = AnalyzerRegistry::builtin();
+        let snapshot = index.snapshot();
+        execute_batch(
+            &snapshot,
+            &schema,
+            &registry,
+            SearchLimits::default(),
+            &perf07d_batch_request(requests, response_limit),
+            &perf07d_batch_policy(response_limit),
+            &CapabilitySet::new(),
+            &crate::analysis::NeverCancel,
+        )
+        .expect("batch")
+    }
+
+    fn perf07d_batch_verify(response: &BatchQueryResponse, response_limit: u64, r: u64) {
+        match response.slot(0).expect("slot 0") {
+            PerQueryOutcome::Success(hit) => {
+                assert_eq!(hit.total_hits, 10);
+                assert_eq!(
+                    hit.hits
+                        .iter()
+                        .map(|hit| hit.key.as_str())
+                        .collect::<Vec<_>>(),
+                    vec!["doc000000", "doc000002", "doc000004"]
+                );
+                assert!(hit.hits.iter().all(|hit| hit.score.is_some()));
+                assert!(hit.next_cursor.is_none());
+            }
+            other => panic!("slot 0: {other:?}"),
+        }
+        match response.slot(1).expect("slot 1") {
+            PerQueryOutcome::Success(hit) => {
+                assert_eq!(hit.total_hits, 10);
+                assert_eq!(
+                    hit.hits
+                        .iter()
+                        .map(|hit| hit.key.as_str())
+                        .collect::<Vec<_>>(),
+                    vec!["doc000000", "doc000002", "doc000004"]
+                );
+                assert!(hit.hits.iter().all(|hit| hit.score.is_none()));
+            }
+            other => panic!("slot 1: {other:?}"),
+        }
+        match response.slot(2).expect("slot 2") {
+            PerQueryOutcome::Success(hit) => {
+                assert_eq!(hit.total_hits, 10);
+                assert!(hit.hits.is_empty());
+                assert!(hit.next_cursor.is_none());
+                let aggregation = hit.aggregation.as_ref().expect("count aggregation");
+                assert_eq!(aggregation.groups.len(), 1);
+                assert_eq!(
+                    aggregation.groups[0].metrics,
+                    vec![crate::contract::aggregation::AggregationMetricValue::Count(
+                        10
+                    )]
+                );
+            }
+            other => panic!("slot 2: {other:?}"),
+        }
+        match response.slot(3).expect("slot 3") {
+            PerQueryOutcome::Failure(QueryError::InvalidQuery(
+                InvalidQueryReason::InvalidDemandCombination { reason },
+            )) => {
+                assert_eq!(
+                    *reason,
+                    "no-scores requires an explicit sort for positive lexical queries"
+                );
+            }
+            other => panic!("slot 3: {other:?}"),
+        }
+        if response_limit == r - 1 {
+            assert!(matches!(
+                response.slot(4),
+                Some(PerQueryOutcome::Failure(QueryError::BudgetExceeded {
+                    kind: BudgetKind::BatchResponseBytes
+                }))
+            ));
+        } else {
+            match response.slot(4).expect("slot 4") {
+                PerQueryOutcome::Success(hit) => {
+                    assert_eq!(hit.total_hits, 20);
+                    assert!(hit.hits.is_empty());
+                    assert!(hit.next_cursor.is_none());
+                }
+                other => panic!("slot 4: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn perf07d_b01_mixed_demands_and_slot_memory() {
+        let (_directory, _schema, _registry, index) = perf07d_batch_fixture();
+        let f = std::mem::size_of::<FieldValues>() as u64;
+        let r = 1747 + 18 * f;
+        let high = 1_000_000_000u64;
+        let control = perf07d_batch_run(&index, perf07d_batch_requests(), high);
+        perf07d_batch_verify(&control, high, r);
+        let exact = perf07d_batch_run(&index, perf07d_batch_requests(), r);
+        perf07d_batch_verify(&exact, r, r);
+        let below = perf07d_batch_run(&index, perf07d_batch_requests(), r - 1);
+        perf07d_batch_verify(&below, r - 1, r);
+        let recovered = perf07d_batch_run(&index, perf07d_batch_requests(), high);
+        perf07d_batch_verify(&recovered, high, r);
+
+        let schema = perf07d_batch_schema();
+        let registry = AnalyzerRegistry::builtin();
+        let snapshot = index.snapshot();
+        let searcher = UnifiedSearcher::new(&snapshot, &schema, &registry, SearchLimits::default());
+        let requests = [
+            {
+                let mut request = QueryRequest::new(perf07d_batch_term());
+                request.sort = perf07d_batch_sort();
+                request.top_k = TopK::new(3).expect("top-k");
+                request.projection = perf07d_batch_projection();
+                request.demand = QueryDemand::NoScores;
+                request
+            },
+            {
+                let mut request = QueryRequest::count_only(perf07d_batch_term());
+                request.aggregation = Some(Aggregation {
+                    aggregates: vec![Aggregate::count()],
+                    ..Aggregation::default()
+                });
+                request
+            },
+        ];
+        for request in requests {
+            let mut meter = BatchExecutionMeter::new(high, high, high);
+            let before = meter.memory.current();
+            let (response, retained) = execute_slot(
+                &searcher,
+                &request,
+                &crate::analysis::NeverCancel,
+                &mut meter,
+                None,
+            )
+            .expect("slot");
+            assert_eq!(meter.memory.current() - before, retained);
+            assert_eq!(retained, response_bytes(&response).expect("size"));
+            meter.memory.release_memory(retained).expect("release");
+            assert_eq!(meter.memory.current(), 0);
+        }
+    }
+
+    fn perf07d_pinned(
+        pit: &PitHandle,
+        schema: &Schema,
+        registry: &AnalyzerRegistry,
+        policy: &BudgetPolicy,
+        request: QueryRequest,
+        cursor: Option<Cursor>,
+    ) -> BatchQueryResponse {
+        let mut slot = request;
+        slot.cursor = cursor;
+        let batch = BatchQueryRequest::new(
+            vec![slot],
+            Some(pit.id().clone()),
+            BatchBudget::new(16).with_limits(policy.server().clone()),
+        );
+        execute_batch_pinned(
+            pit,
+            schema,
+            registry,
+            SearchLimits::default(),
+            &batch,
+            policy,
+            &CapabilitySet::new(),
+            &crate::analysis::NeverCancel,
+            Timestamp::from_micros(1000),
+            Timestamp::from_micros(10000),
+        )
+        .expect("pinned batch")
+    }
+
+    #[test]
+    fn perf07d_b02_pinned_cursor_demand_and_budget() {
+        let (directory, _schema, _registry, index) = perf07d_batch_fixture();
+        let pit = index.pin().expect("pin");
+        let schema = perf07d_batch_schema();
+        let registry = AnalyzerRegistry::builtin();
+        let policy = perf07d_batch_policy(1_000_000_000);
+        let mut request = QueryRequest::new(perf07d_batch_term());
+        request.sort = perf07d_batch_sort();
+        request.top_k = TopK::new(3).expect("top-k");
+        request.projection = perf07d_batch_projection();
+        request.demand = QueryDemand::NoScores;
+
+        let mut cursor = None;
+        let mut seen = Vec::new();
+        for page in 0..4 {
+            let response = perf07d_pinned(
+                &pit,
+                &schema,
+                &registry,
+                &policy,
+                request.clone(),
+                cursor.clone(),
+            );
+            let hit = match response.slot(0).expect("slot") {
+                PerQueryOutcome::Success(hit) => hit,
+                other => panic!("page {page}: {other:?}"),
+            };
+            assert_eq!(hit.total_hits, 10);
+            assert!(hit.hits.iter().all(|hit| hit.score.is_none()));
+            seen.push(
+                hit.hits
+                    .iter()
+                    .map(|hit| hit.key.as_str().to_owned())
+                    .collect::<Vec<_>>(),
+            );
+            cursor = hit.next_cursor.clone();
+            if page < 3 {
+                assert!(cursor.is_some());
+            } else {
+                assert!(cursor.is_none());
+            }
+        }
+        assert_eq!(
+            seen,
+            vec![
+                vec!["doc000000", "doc000002", "doc000004"],
+                vec!["doc000006", "doc000008", "doc000010"],
+                vec!["doc000012", "doc000014", "doc000016"],
+                vec!["doc000018"],
+            ]
+        );
+
+        let mut legacy = request.clone();
+        legacy.demand = QueryDemand::Legacy;
+        let legacy_page = perf07d_pinned(&pit, &schema, &registry, &policy, legacy.clone(), None);
+        let legacy_token = match legacy_page.slot(0).expect("slot") {
+            PerQueryOutcome::Success(hit) => hit.next_cursor.clone().expect("token"),
+            other => panic!("{other:?}"),
+        };
+        let mut no_scores_with_legacy = request.clone();
+        no_scores_with_legacy.demand = QueryDemand::NoScores;
+        assert!(matches!(
+            perf07d_pinned(
+                &pit,
+                &schema,
+                &registry,
+                &policy,
+                no_scores_with_legacy,
+                Some(legacy_token.clone())
+            )
+            .slot(0),
+            Some(PerQueryOutcome::Failure(QueryError::InvalidQuery(
+                InvalidQueryReason::CursorSortMismatch
+            )))
+        ));
+        let first_no_scores =
+            perf07d_pinned(&pit, &schema, &registry, &policy, request.clone(), None);
+        let no_scores_token = match first_no_scores.slot(0).expect("slot") {
+            PerQueryOutcome::Success(hit) => hit.next_cursor.clone().expect("token"),
+            other => panic!("{other:?}"),
+        };
+        assert!(matches!(
+            perf07d_pinned(
+                &pit,
+                &schema,
+                &registry,
+                &policy,
+                legacy,
+                Some(no_scores_token)
+            )
+            .slot(0),
+            Some(PerQueryOutcome::Failure(QueryError::InvalidQuery(
+                InvalidQueryReason::CursorSortMismatch
+            )))
+        ));
+        let mut count_with_token = QueryRequest::count_only(perf07d_batch_term());
+        count_with_token.cursor = Some(legacy_token.clone());
+        assert!(matches!(
+            perf07d_pinned(
+                &pit,
+                &schema,
+                &registry,
+                &policy,
+                count_with_token,
+                Some(legacy_token)
+            )
+            .slot(0),
+            Some(PerQueryOutcome::Failure(QueryError::InvalidQuery(
+                InvalidQueryReason::InvalidDemandCombination {
+                    reason: "count-only does not accept a cursor"
+                }
+            )))
+        ));
+
+        let old_pit = index.pin().expect("old pin");
+        {
+            let mut writer = index.writer().expect("writer");
+            writer
+                .apply(crate::contract::document::MutationRequest::delete(
+                    DocumentKey::new("doc000000").expect("key"),
+                ))
+                .expect("delete");
+            let mut updated = perf07d_batch_document(2);
+            updated
+                .insert(
+                    "body",
+                    FieldValues::Single(FieldValue::Text("gamma delta".to_owned())),
+                )
+                .expect("body");
+            writer
+                .apply(crate::contract::document::MutationRequest::upsert(updated))
+                .expect("upsert");
+            writer.commit().expect("commit");
+            writer.refresh().expect("refresh");
+        }
+        let count = QueryRequest::count_only(perf07d_batch_term());
+        let held = match perf07d_pinned(&old_pit, &schema, &registry, &policy, count.clone(), None)
+            .slot(0)
+        {
+            Some(PerQueryOutcome::Success(hit)) => hit.total_hits,
+            other => panic!("held: {other:?}"),
+        };
+        assert_eq!(held, 10);
+        let fresh_index =
+            Index::open_existing(Arc::clone(&directory), schema.clone(), registry.clone())
+                .expect("fresh opener");
+        let fresh_pit = fresh_index.pin().expect("fresh pin");
+        let fresh =
+            match perf07d_pinned(&fresh_pit, &schema, &registry, &policy, count, None).slot(0) {
+                Some(PerQueryOutcome::Success(hit)) => {
+                    assert!(hit.hits.is_empty());
+                    assert!(hit.next_cursor.is_none());
+                    hit.total_hits
+                }
+                other => panic!("fresh: {other:?}"),
+            };
+        assert_eq!(fresh, 8);
     }
 }

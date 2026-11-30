@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 
 use crate::contract::document::DocumentKey;
 use crate::contract::query::{Bound, ConcreteJsonPath, JsonPathExpr, JsonPathSegment, Query};
-use crate::contract::result::{MultiValueSelector, Sort};
+use crate::contract::result::{MultiValueSelector, QueryDemand, Sort};
 use crate::contract::value::{FieldValue, JsonNumber, JsonValue, Timestamp};
 use crate::segment::CodecSchema;
 
@@ -89,6 +89,28 @@ pub(crate) fn fingerprint(query: &Query, schema: &CodecSchema, sort: &Sort) -> [
     encode_sort(&mut buffer, sort);
     let mut hasher = Sha256::new();
     hasher.update(&buffer);
+    hasher.finalize().into()
+}
+
+/// Demand-bound fingerprint. Legacy keeps the exact existing bytes; explicit
+/// demand modes domain-separate the same query/schema/sort identity so a token
+/// cannot be reused across modes.
+pub(crate) fn fingerprint_for_demand(
+    demand: QueryDemand,
+    query: &Query,
+    schema: &CodecSchema,
+    sort: &Sort,
+) -> [u8; 32] {
+    let base = fingerprint(query, schema, sort);
+    let tag = match demand {
+        QueryDemand::Legacy => return base,
+        QueryDemand::NoScores => 0x01,
+        QueryDemand::CountOnly => 0x02,
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(b"quervant-unified-cursor-demand-v1");
+    hasher.update([tag]);
+    hasher.update(base);
     hasher.finalize().into()
 }
 
@@ -738,6 +760,55 @@ mod tests {
             ),
             ("not", Query::Not(Box::new(Query::MatchAll))),
         ]
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            out.push(DIGITS[(byte >> 4) as usize] as char);
+            out.push(DIGITS[(byte & 0x0f) as usize] as char);
+        }
+        out
+    }
+
+    #[test]
+    fn perf07d_a03_demand_fingerprint_binding() {
+        use crate::analysis::{AnalyzerRegistry, SchemaAnalyzerBindings};
+        use crate::contract::schema::Schema;
+
+        let schema = Schema::new(Vec::new(), None).expect("empty schema");
+        let registry = AnalyzerRegistry::builtin();
+        let bindings =
+            SchemaAnalyzerBindings::resolve(&schema, &registry).expect("analyzer bindings");
+        let codec = CodecSchema::from_contract(&schema, &bindings).expect("codec schema");
+        let query = Query::MatchAll;
+        let sort = Sort::default();
+
+        let legacy = fingerprint_for_demand(QueryDemand::Legacy, &query, &codec, &sort);
+        let no_scores = fingerprint_for_demand(QueryDemand::NoScores, &query, &codec, &sort);
+        let count_only = fingerprint_for_demand(QueryDemand::CountOnly, &query, &codec, &sort);
+
+        assert_eq!(
+            hex(&legacy),
+            "518ac39c1a7207579dea44f68b2f9c70246b82c82556025dbd7a8d2582220016"
+        );
+        assert_eq!(
+            hex(&no_scores),
+            "9bf02c360cda4a825d37cf55725c5f20e325fa683502daa80140a54f1cb6481d"
+        );
+        assert_eq!(
+            hex(&count_only),
+            "75885ae994870962ef8541b3d0450c28fb2292ee5d3de84f4e23b7ae14e0bfb2"
+        );
+        assert_eq!(legacy, fingerprint(&query, &codec, &sort));
+        assert_ne!(legacy, no_scores);
+        assert_ne!(legacy, count_only);
+        assert_ne!(no_scores, count_only);
+        assert_eq!(
+            no_scores,
+            fingerprint_for_demand(QueryDemand::NoScores, &query, &codec, &sort)
+        );
     }
 
     #[test]

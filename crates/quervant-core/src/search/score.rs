@@ -329,6 +329,10 @@ pub(crate) mod perf07d_observation {
         update(|counts| counts.length_lookups = counts.length_lookups.saturating_add(1));
     }
 
+    pub(crate) fn note_strict_df_call() {
+        update(|counts| counts.strict_df_calls = counts.strict_df_calls.saturating_add(1));
+    }
+
     /// Complete observed score activity in the fixed contract order.
     pub(crate) fn score_activity() -> (u64, u64, u64, u64, u64, u64, u64) {
         let counts = counts();
@@ -526,18 +530,15 @@ struct SegmentLiveSummary {
     live_count: u64,
 }
 
-/// Snapshot-wide statistics for every scoring field.
+/// Request-local numeric live summary copied from the already-prepared C live
+/// views. It owns no bitmap bytes and performs no scan or validation itself.
 #[derive(Debug)]
-pub(crate) struct SnapshotStats<'a> {
-    pub(crate) fields: BTreeMap<u32, FieldStats<'a>>,
-    segment_live: Vec<SegmentLiveSummary>,
+pub(crate) struct SnapshotLiveSummary {
+    n: u64,
+    segments: Vec<SegmentLiveSummary>,
 }
 
-impl<'a> SnapshotStats<'a> {
-    pub(crate) fn field(&self, field_id: u32) -> Option<&FieldStats<'a>> {
-        self.fields.get(&field_id)
-    }
-
+impl SnapshotLiveSummary {
     /// Checked, constant-time read of the query-local effective-live count for one
     /// segment. No recount, allocation, work charge or segment re-open.
     pub(crate) fn verified_segment_live_count(
@@ -545,7 +546,7 @@ impl<'a> SnapshotStats<'a> {
         segment_index: usize,
         bitmap_slots: usize,
     ) -> SearchResult<u64> {
-        let Some(summary) = self.segment_live.get(segment_index) else {
+        let Some(summary) = self.segments.get(segment_index) else {
             return Err(SearchError::CorruptIndex {
                 detail: "snapshot live summary segment index is missing".to_owned(),
             });
@@ -556,6 +557,145 @@ impl<'a> SnapshotStats<'a> {
             });
         }
         Ok(summary.live_count)
+    }
+}
+
+/// Copy the exact effective-live counts prepared by PERF-07-C into one
+/// request-local numeric summary. This is the initial `compute_stats` loop,
+/// mechanically extracted; it performs no bitmap flag scan, reader reopen,
+/// validation, cancellation or work charge.
+pub(crate) fn prepare_live_summary(live: &[LiveDocsView<'_>]) -> SearchResult<SnapshotLiveSummary> {
+    let mut summaries: Vec<SegmentLiveSummary> = Vec::new();
+    summaries
+        .try_reserve_exact(live.len())
+        .map_err(|_| SearchError::ResourceLimit {
+            limit: u64::MAX,
+            requested: live.len() as u64,
+        })?;
+    let mut n = 0u64;
+    for bitmap in live {
+        let count = bitmap.live_count();
+        n = n.checked_add(count).ok_or(SearchError::ResourceLimit {
+            limit: u64::MAX,
+            requested: u64::MAX,
+        })?;
+        summaries.push(SegmentLiveSummary {
+            slot_count: bitmap.slot_count(),
+            live_count: count,
+        });
+    }
+    Ok(SnapshotLiveSummary {
+        n,
+        segments: summaries,
+    })
+}
+
+/// Exact effective-live document frequency for one analyzed term on one field,
+/// without BM25 statistics.
+///
+/// `Some(df)` is usable only when every segment's count is a sound effective-live
+/// cardinality. `None` means the ordinary generic NoScores route must be used;
+/// complete queried-postings validation still determines real corruption.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn exact_term_doc_frequency(
+    readers: &[&SegmentReader],
+    live: &[LiveDocsView<'_>],
+    live_summary: &SnapshotLiveSummary,
+    field_id: u32,
+    term: &str,
+    limits: &SearchLimits,
+    work: &mut SearchWork<'_>,
+    cancel: &dyn Cancellation,
+) -> SearchResult<Option<u64>> {
+    #[cfg(test)]
+    perf07d_observation::note_strict_df_call();
+    let mut document_frequency = 0u64;
+    let mut usable = true;
+    let mut dictionary_terms = 0u64;
+    for (segment_index, reader) in readers.iter().enumerate() {
+        work.check_cancelled()?;
+        if reader.doc_count() != live[segment_index].len() as u64 {
+            return Err(SearchError::CorruptIndex {
+                detail: "segment live bitmap length does not match doc count".to_owned(),
+            });
+        }
+        let live_view = &live[segment_index];
+        let segment_live =
+            live_summary.verified_segment_live_count(segment_index, live_view.len())?;
+        if live_view.all_live() {
+            let entries = reader.dictionary().and_then(|dict| dict.field(field_id));
+            if let Some(entries) = entries {
+                if let Some(entry) =
+                    lookup_term(entries, term, &mut dictionary_terms, limits, work)?
+                {
+                    if entry.doc_freq > segment_live {
+                        usable = false;
+                    }
+                    document_frequency = document_frequency.checked_add(entry.doc_freq).ok_or(
+                        SearchError::ResourceLimit {
+                            limit: live_summary.n,
+                            requested: u64::MAX,
+                        },
+                    )?;
+                }
+            }
+        } else {
+            let Some(postings) = reader.postings(field_id, term)? else {
+                continue;
+            };
+            let mut postings = postings.into_doc_freq();
+            while let Some(posting) = postings.next_with(cancel)? {
+                work.charge_scanned(posting.freq)?;
+                let is_live = *live_view
+                    .get(usize::try_from(posting.doc_id).unwrap_or(usize::MAX))
+                    .ok_or_else(|| SearchError::CorruptIndex {
+                        detail: "posting doc id is out of range".to_owned(),
+                    })?;
+                if !is_live {
+                    continue;
+                }
+                document_frequency =
+                    document_frequency
+                        .checked_add(1)
+                        .ok_or(SearchError::ResourceLimit {
+                            limit: live_summary.n,
+                            requested: u64::MAX,
+                        })?;
+            }
+        }
+    }
+    if document_frequency > live_summary.n {
+        usable = false;
+    }
+    Ok(usable.then_some(document_frequency))
+}
+
+/// Snapshot-wide statistics for every scoring field.
+#[derive(Debug)]
+pub(crate) struct SnapshotStats<'a> {
+    pub(crate) fields: BTreeMap<u32, FieldStats<'a>>,
+    live: SnapshotLiveSummary,
+}
+
+impl<'a> SnapshotStats<'a> {
+    pub(crate) fn field(&self, field_id: u32) -> Option<&FieldStats<'a>> {
+        self.fields.get(&field_id)
+    }
+
+    /// Borrow the request-local live summary owned by these statistics.
+    pub(crate) fn live_summary(&self) -> &SnapshotLiveSummary {
+        &self.live
+    }
+
+    /// Forwarding accessor retained for existing tests.
+    #[cfg(test)]
+    pub(crate) fn verified_segment_live_count(
+        &self,
+        segment_index: usize,
+        bitmap_slots: usize,
+    ) -> SearchResult<u64> {
+        self.live
+            .verified_segment_live_count(segment_index, bitmap_slots)
     }
 }
 
@@ -664,28 +804,11 @@ pub(crate) fn compute_stats<'a>(
 ) -> SearchResult<SnapshotStats<'a>> {
     #[cfg(test)]
     perf07d_observation::note_stats_call();
-    // PERF-07-C: this remains the single initial per-bitmap pass, but now copies
-    // the exact count prepared alongside complete live data instead of recounting
-    // every flag. The query-local numeric summary and checked global sum remain.
-    let mut live_summaries: Vec<SegmentLiveSummary> = Vec::new();
-    live_summaries
-        .try_reserve_exact(live.len())
-        .map_err(|_| SearchError::ResourceLimit {
-            limit: u64::MAX,
-            requested: live.len() as u64,
-        })?;
-    let mut n = 0u64;
-    for bitmap in live {
-        let count = bitmap.live_count();
-        n = n.checked_add(count).ok_or(SearchError::ResourceLimit {
-            limit: u64::MAX,
-            requested: u64::MAX,
-        })?;
-        live_summaries.push(SegmentLiveSummary {
-            slot_count: bitmap.slot_count(),
-            live_count: count,
-        });
-    }
+    // PERF-07-C: the single initial per-bitmap count pass is mechanically
+    // extracted into the independent live-summary owner. The query-local numeric
+    // summary and checked global sum remain unchanged.
+    let live_summary = prepare_live_summary(live)?;
+    let n = live_summary.n;
     let mut length_entries: u64 = 0;
     let mut length_bytes: u64 = 0;
     let mut dictionary_terms: u64 = 0;
@@ -902,7 +1025,7 @@ pub(crate) fn compute_stats<'a>(
     }
     Ok(SnapshotStats {
         fields,
-        segment_live: live_summaries,
+        live: live_summary,
     })
 }
 
@@ -953,6 +1076,161 @@ mod tests {
     // PERF-07-C: keep the historical Rc-based statistics fixtures verbatim by
     // routing them through the test-only compatibility adapter.
     use crate::search::score::compute_stats_from_flags as compute_stats;
+
+    #[test]
+    fn perf07d_s01_live_summary_and_strict_cardinality() {
+        use crate::analysis::NeverCancel;
+        use crate::segment::SegmentLimits;
+        use crate::segment::live_docs::LiveDocsView;
+
+        const LEGACY: &[u8] = include_bytes!("../../tests/fixtures/segment/golden.seg");
+        const NORMS: &[u8] = include_bytes!("../../tests/fixtures/segment/golden_norms.seg");
+        let legacy =
+            SegmentReader::open(LEGACY.to_vec(), SegmentLimits::default()).expect("legacy golden");
+        let norms =
+            SegmentReader::open(NORMS.to_vec(), SegmentLimits::default()).expect("norms golden");
+        let field_id = legacy.schema().field_id("title").expect("title");
+        let limits = SearchLimits::default();
+
+        let _scope = perf07d_observation::Scope::new();
+        for (reader, masks) in [
+            (
+                &legacy,
+                vec![
+                    (vec![true, true], 2u64, 2u64),
+                    (vec![true, false], 1, 1),
+                    (vec![false, true], 1, 1),
+                    (vec![false, false], 0, 0),
+                ],
+            ),
+            (
+                &norms,
+                vec![
+                    (vec![true, true], 2u64, 2u64),
+                    (vec![true, false], 1, 1),
+                    (vec![false, true], 1, 1),
+                    (vec![false, false], 0, 0),
+                ],
+            ),
+        ] {
+            for (flags, expected_n, expected_df) in masks {
+                let views = vec![LiveDocsView::from_test_flags(Rc::new(flags))];
+                let summary = prepare_live_summary(&views).expect("summary");
+                assert_eq!(
+                    summary.verified_segment_live_count(0, 2).expect("count"),
+                    expected_n
+                );
+                perf07d_observation::reset();
+                idf_observation::reset();
+                c3_score_observation::reset();
+                let mut work = SearchWork::new(limits.max_total_work_units(), &NeverCancel);
+                let df = exact_term_doc_frequency(
+                    &[reader],
+                    &views,
+                    &summary,
+                    field_id,
+                    "hello",
+                    &limits,
+                    &mut work,
+                    &NeverCancel,
+                )
+                .expect("exact df");
+                assert_eq!(df, Some(expected_df));
+                assert_eq!(perf07d_observation::score_activity(), (0, 0, 0, 0, 0, 0, 0));
+
+                let mut work = SearchWork::new(limits.max_total_work_units(), &NeverCancel);
+                let absent = exact_term_doc_frequency(
+                    &[reader],
+                    &views,
+                    &summary,
+                    field_id,
+                    "absent",
+                    &limits,
+                    &mut work,
+                    &NeverCancel,
+                )
+                .expect("absent df");
+                assert_eq!(absent, Some(0));
+            }
+        }
+
+        let views = vec![
+            LiveDocsView::from_test_flags(Rc::new(vec![true, true])),
+            LiveDocsView::from_test_flags(Rc::new(vec![false, true])),
+        ];
+        let summary = prepare_live_summary(&views).expect("mixed summary");
+        assert_eq!(summary.n, 3);
+        let mut work = SearchWork::new(limits.max_total_work_units(), &NeverCancel);
+        let df = exact_term_doc_frequency(
+            &[&legacy, &norms],
+            &views,
+            &summary,
+            field_id,
+            "hello",
+            &limits,
+            &mut work,
+            &NeverCancel,
+        )
+        .expect("mixed df");
+        assert_eq!(df, Some(3));
+
+        match summary.verified_segment_live_count(2, 2) {
+            Err(SearchError::CorruptIndex { detail }) => {
+                assert_eq!(detail, "snapshot live summary segment index is missing");
+            }
+            other => panic!("unexpected missing summary: {other:?}"),
+        }
+        match summary.verified_segment_live_count(0, 3) {
+            Err(SearchError::CorruptIndex { detail }) => {
+                assert_eq!(detail, "snapshot live summary slot count mismatch");
+            }
+            other => panic!("unexpected slot mismatch: {other:?}"),
+        }
+
+        // Private numeric proof boundary: a declared dictionary df above the
+        // effective-live count makes the proof unusable; df == live is accepted.
+        let views = vec![LiveDocsView::from_test_flags(Rc::new(vec![true, true]))];
+        let short = SnapshotLiveSummary {
+            n: 1,
+            segments: vec![SegmentLiveSummary {
+                slot_count: 2,
+                live_count: 1,
+            }],
+        };
+        let mut work = SearchWork::new(limits.max_total_work_units(), &NeverCancel);
+        let declined = exact_term_doc_frequency(
+            &[&legacy],
+            &views,
+            &short,
+            field_id,
+            "hello",
+            &limits,
+            &mut work,
+            &NeverCancel,
+        )
+        .expect("declined proof");
+        assert_eq!(declined, None);
+        let exact = SnapshotLiveSummary {
+            n: 2,
+            segments: vec![SegmentLiveSummary {
+                slot_count: 2,
+                live_count: 2,
+            }],
+        };
+        let mut work = SearchWork::new(limits.max_total_work_units(), &NeverCancel);
+        let accepted = exact_term_doc_frequency(
+            &[&legacy],
+            &views,
+            &exact,
+            field_id,
+            "hello",
+            &limits,
+            &mut work,
+            &NeverCancel,
+        )
+        .expect("accepted proof");
+        assert_eq!(accepted, Some(2));
+    }
 
     #[test]
     fn bm25_golden_values() {
