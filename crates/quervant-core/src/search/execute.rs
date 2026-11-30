@@ -4120,7 +4120,10 @@ mod c2_physical_tests {
         let inputs = strict_inputs(&readers, &live);
         let views = vec![LiveDocsView::from_test_flags(Rc::clone(&live))];
         let summary = prepare_live_summary(&views).expect("summary");
-        assert_eq!(live.as_slice(), &[true, true, true, false, false, false, false, false]);
+        assert_eq!(
+            live.as_slice(),
+            &[true, true, true, false, false, false, false, false]
+        );
         test_observation::reset_postings_handoff();
         test_observation::reset_scorer_calls();
         c2_observation::reset();
@@ -4150,7 +4153,11 @@ mod c2_physical_tests {
         .expect("three-match unscored");
         assert_eq!(ids, vec![0, 1, 2]);
         assert_eq!(meter.total_used(), 19, "three-live strict work");
-        assert_eq!(test_observation::postings_moves(), 1, "one posting Vec handoff");
+        assert_eq!(
+            test_observation::postings_moves(),
+            1,
+            "one posting Vec handoff"
+        );
         assert_eq!(test_observation::postings_rejection_fallbacks(), 0);
         assert_eq!(c2_observation::strict_membership_observations(), 3);
         assert_eq!(c2_observation::converted_rows(), 0);
@@ -4339,8 +4346,7 @@ mod c2_physical_tests {
 
         // A separately observed scored reference uses the same three-live
         // prepared statistics and an independent scalar BM25 expression.
-        let expected = (1.0_f64 + (3.0 - 3.0 + 0.5) / (3.0 + 0.5)).ln()
-            * (1.0 * (1.2 + 1.0))
+        let expected = (1.0_f64 + (3.0 - 3.0 + 0.5) / (3.0 + 0.5)).ln() * (1.0 * (1.2 + 1.0))
             / (1.0 + 1.2 * (1.0 - 0.75 + 0.75 * 1.0 / 1.0));
         crate::search::score::perf07d_observation::reset();
         crate::search::score::idf_observation::reset();
@@ -4468,7 +4474,10 @@ mod c2_physical_tests {
         assert_eq!(taken, vec![(0, 1), (1, 1), (2, 1)]);
         match &leaf_ptr[..] {
             [LeafData::Term { terms, .. }] => {
-                assert!(terms[0].postings.is_empty(), "source postings Vec was taken");
+                assert!(
+                    terms[0].postings.is_empty(),
+                    "source postings Vec was taken"
+                );
             }
             _ => unreachable!(),
         }
