@@ -4150,9 +4150,9 @@ mod c2_physical_tests {
         });
         let corrupt = SegmentReader::open(rebuilt, crate::segment::SegmentLimits::default())
             .expect("ordinary admission");
-        let live = Rc::new(vec![true; 8]);
-        let views = vec![LiveDocsView::from_test_flags(Rc::clone(&live))];
-        let summary = prepare_live_summary(&views).expect("summary");
+        let corrupt_live = Rc::new(vec![true; 8]);
+        let corrupt_views = vec![LiveDocsView::from_test_flags(Rc::clone(&corrupt_live))];
+        let corrupt_summary = prepare_live_summary(&corrupt_views).expect("corrupt summary");
         test_observation::reset_postings_handoff();
         test_observation::reset_scorer_calls();
         c2_observation::reset();
@@ -4163,10 +4163,10 @@ mod c2_physical_tests {
             &corrupt,
             &inputs.leaves,
             &inputs.expansion,
-            &summary,
+            &corrupt_summary,
             &inputs.positive,
             0,
-            &live,
+            &corrupt_live,
             &mut budget,
             &mut meter,
             &NeverCancel,

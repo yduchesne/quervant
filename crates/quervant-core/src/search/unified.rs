@@ -13891,13 +13891,13 @@ mod c2_tests {
                 0..=2 => keyword("a"),
                 3 | 5 => SortValue::Missing,
                 4 => SortValue::Null,
-                6 => keyword("é"),
+                6 => keyword("z"),
                 7 => keyword("b"),
                 _ => unreachable!(),
             },
             5 => match index {
                 0 => keyword("b"),
-                1 => keyword("a"),
+                1 => keyword("z"),
                 2 => keyword("a"),
                 3 | 5 => SortValue::Missing,
                 4 => SortValue::Null,
@@ -13914,6 +13914,14 @@ mod c2_tests {
         let first: Vec<Document> = (0..4).map(perf07d_q03_document).collect();
         let second: Vec<Document> = (4..8).map(perf07d_q03_document).collect();
         let fixture = Fixture::new(&[first, second]);
+        assert_eq!(
+            perf07d_q03_sort_value(4, 6),
+            SortValue::Value(FieldValue::Keyword("z".to_owned()))
+        );
+        assert_eq!(
+            perf07d_q03_sort_value(5, 1),
+            SortValue::Value(FieldValue::Keyword("z".to_owned()))
+        );
         let projection = Projection::Fields(vec!["doc_id".to_owned(), "n".to_owned()]);
         let mut rank_asc = SortField::new("rank", SortDirection::Asc);
         rank_asc.missing = MissingValuePosition::Last;
@@ -14737,15 +14745,28 @@ mod c2_tests {
         .expect("absent count");
         assert_eq!(absent_count.total_hits, 0);
 
-        // Occurrence cap before the late positional fault.
+        // Occurrence cap before the late positional fault, on a fresh
+        // corrupted-P owner for each mode.
         let cap_limits = perf07d_q05_limits(1_000_000, 1_000_000, 5);
-        for request in [&no_scores, &count_only] {
+        for (mode, request) in [("no-scores", &no_scores), ("count-only", &count_only)] {
+            let mut cap_copied = CopiedSegment::parse(&pristine);
+            q04_corrupt_position_length(&mut cap_copied, postings_offset, postings_length);
+            let cap_rebuilt = cap_copied.rebuild();
+            let cap_snapshot =
+                c2_f1_snapshot(&format!("perf07d-q06-cap-{mode}"), &cap_copied, cap_rebuilt);
+            assert_eq!(cap_snapshot.generation(), None);
+            assert_eq!(cap_snapshot.view_ordinal(), 0);
             reset_witnesses();
             crate::search::score::perf07d_observation::reset();
             crate::segment::postings::perf07b_observation::reset();
-            let result = fixture
-                .searcher(cap_limits, TopKDuplicateConfig::default())
-                .search(request, &Budgets::new(), &NeverCancel);
+            let searcher = UnifiedSearcher::new(
+                &cap_snapshot,
+                &fixture.schema,
+                &fixture.registry,
+                cap_limits,
+            )
+            .with_topk_duplicate_config(TopKDuplicateConfig::default());
+            let result = searcher.search(request, &Budgets::new(), &NeverCancel);
             assert!(matches!(
                 result,
                 Err(SearchError::ResourceLimit {
@@ -14753,7 +14774,13 @@ mod c2_tests {
                     requested: 6
                 })
             ));
-            let _counts = crate::segment::postings::perf07b_observation::counts();
+            let counts = crate::segment::postings::perf07b_observation::counts();
+            assert_eq!(counts.position_varints, 30);
+            assert_eq!(counts.position_bytes, 30);
+            assert_eq!(counts.cache_hits, 0);
+            assert_eq!(counts.fully_validated_finishes, 0);
+            assert_eq!(counts.inserted_keys, 0);
+            assert_eq!(counts.cache_admissions, 0);
             assert_eq!(
                 crate::search::score::perf07d_observation::score_activity(),
                 (0, 0, 0, 0, 0, 0, 0)

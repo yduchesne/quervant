@@ -947,6 +947,7 @@ mod tests {
         request.demand = QueryDemand::NoScores;
 
         let mut cursor = None;
+        let mut first_no_scores_token = None;
         let mut seen = Vec::new();
         for page in 0..4 {
             let response = perf07d_pinned(
@@ -969,6 +970,9 @@ mod tests {
                     .map(|hit| hit.key.as_str().to_owned())
                     .collect::<Vec<_>>(),
             );
+            if page == 0 {
+                first_no_scores_token = hit.next_cursor.clone();
+            }
             cursor = hit.next_cursor.clone();
             if page < 3 {
                 assert!(cursor.is_some());
@@ -1009,12 +1013,7 @@ mod tests {
                 InvalidQueryReason::CursorSortMismatch
             )))
         ));
-        let first_no_scores =
-            perf07d_pinned(&pit, &schema, &registry, &policy, request.clone(), None);
-        let no_scores_token = match first_no_scores.slot(0).expect("slot") {
-            PerQueryOutcome::Success(hit) => hit.next_cursor.clone().expect("token"),
-            other => panic!("{other:?}"),
-        };
+        let no_scores_token = first_no_scores_token.expect("call-1 NoScores token");
         assert!(matches!(
             perf07d_pinned(
                 &pit,
@@ -1022,7 +1021,7 @@ mod tests {
                 &registry,
                 &policy,
                 legacy,
-                Some(no_scores_token)
+                Some(no_scores_token.clone())
             )
             .slot(0),
             Some(PerQueryOutcome::Failure(QueryError::InvalidQuery(
@@ -1103,7 +1102,7 @@ mod tests {
                 &registry,
                 &policy,
                 old_token_request,
-                Some(legacy_token)
+                Some(no_scores_token)
             )
             .slot(0),
             Some(PerQueryOutcome::Failure(QueryError::InvalidQuery(
