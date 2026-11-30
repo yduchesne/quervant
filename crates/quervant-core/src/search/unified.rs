@@ -14404,9 +14404,9 @@ mod c2_tests {
         };
         let aggregations = [("count", count), ("sum", sum), ("group", grouped)];
         let alpha_score = perf07d_bm25(1, 10, 20, 2, 2.0);
-        let assert_count_shape = |response: &UnifiedResponse, total: u64, gen: Option<u64>| {
+        let assert_count_shape = |response: &UnifiedResponse, total: u64, generation: Option<u64>| {
             assert_eq!(response.total_hits, total);
-            assert_eq!(response.generation, gen);
+            assert_eq!(response.generation, generation);
             assert_eq!(response.view_ordinal, 0);
             assert_eq!(response.aggregation, None);
             assert!(response.hits.is_empty());
@@ -14762,7 +14762,42 @@ mod c2_tests {
             ),
         ];
         for (demand, request, boundaries) in &requests {
+            let assert_complete = |value: &UnifiedResponse| {
+                assert_eq!(value.total_hits, 12);
+                assert_eq!(value.generation, Some(1));
+                assert_eq!(value.view_ordinal, 0);
+                assert_eq!(value.aggregation, None);
+                match demand {
+                    QueryDemand::NoScores => {
+                        assert_eq!(keys(value), (0..10).map(bounded_key).collect::<Vec<_>>());
+                        for (index, hit) in value.hits.iter().enumerate() {
+                            assert_eq!(hit.score, None);
+                            assert_eq!(
+                                hit.fields,
+                                vec![(
+                                    "doc_id".to_owned(),
+                                    FieldValues::Single(FieldValue::Keyword(bounded_key(index))),
+                                )]
+                            );
+                        }
+                        let cursor = value.next_cursor.as_ref().expect("Q05 continuation");
+                        assert_eq!(cursor.snapshot_binding(), fixture.snapshot.binding_id());
+                        assert_eq!(cursor.last_key().as_str(), bounded_key(9));
+                        assert_eq!(
+                            cursor.last_sort_values(),
+                            &[SortValue::Value(FieldValue::Keyword(bounded_key(9)))]
+                        );
+                        assert_eq!(cursor.last_score(), None);
+                    }
+                    QueryDemand::CountOnly => {
+                        assert!(value.hits.is_empty());
+                        assert!(value.next_cursor.is_none());
+                    }
+                    QueryDemand::Legacy => unreachable!(),
+                }
+            };
             let control = run_with(&fixture, request, high, config).expect("control");
+            assert_complete(&control);
             assert_eq!(control.total_hits, 12);
             match demand {
                 QueryDemand::NoScores => {
@@ -14789,7 +14824,8 @@ mod c2_tests {
                         perf07d_q05_error(result, *expected, &format!("{demand:?} {label}"));
                         let recovered =
                             run_with(&fixture, request, high, config).expect("recovery");
-                        assert_eq!(recovered.total_hits, 12);
+                        assert_complete(&recovered);
+                        assert_eq!(recovered, control, "Q05 immediate recovery is exact");
                         match demand {
                             QueryDemand::NoScores => {
                                 assert_eq!(keys(&recovered), keys(&control));
@@ -14803,7 +14839,8 @@ mod c2_tests {
                         }
                     } else {
                         let response = result.expect("exact boundary succeeds");
-                        assert_eq!(response.total_hits, 12);
+                        assert_complete(&response);
+                        assert_eq!(response, control, "Q05 exact-cap response is complete");
                         match demand {
                             QueryDemand::NoScores => {
                                 assert_eq!(keys(&response), keys(&control));
@@ -14841,6 +14878,21 @@ mod c2_tests {
             };
             let healthy = run(&normal_probe).expect("normal probe");
             assert_eq!(healthy.total_hits, 12);
+            assert_eq!(healthy.generation, Some(1));
+            assert_eq!(healthy.view_ordinal, 0);
+            assert_eq!(healthy.aggregation, None);
+            match demand {
+                QueryDemand::NoScores => {
+                    assert_eq!(keys(&healthy), (0..10).map(bounded_key).collect::<Vec<_>>());
+                    assert!(healthy.hits.iter().all(|hit| hit.score.is_none()));
+                    assert!(healthy.next_cursor.is_some());
+                }
+                QueryDemand::CountOnly => {
+                    assert!(healthy.hits.is_empty());
+                    assert!(healthy.next_cursor.is_none());
+                }
+                QueryDemand::Legacy => unreachable!(),
+            }
             let p = normal_probe.polls.load(Ordering::Relaxed);
             assert!(p > 0 && p <= 4096, "{demand:?} P in range: {p}");
             eprintln!(
@@ -14861,7 +14913,7 @@ mod c2_tests {
                 p,
                 "{demand:?} forced P"
             );
-            assert_eq!(forced_response.total_hits, 12);
+            assert_eq!(forced_response, healthy, "Q05 forced-C full response parity");
 
             for cancel_at in 1..=p {
                 let normal = CancelAfter {
@@ -14894,7 +14946,7 @@ mod c2_tests {
                 polls: AtomicU64::new(0),
                 cancel_at: p + 1,
             };
-            assert_eq!(run(&after).expect("P+1 normal").total_hits, 12);
+            assert_eq!(run(&after).expect("P+1 normal"), healthy);
             let after_forced = CancelAfter {
                 polls: AtomicU64::new(0),
                 cancel_at: p + 1,
@@ -14903,7 +14955,7 @@ mod c2_tests {
                 let _forced = crate::segment::live_docs::ForceCLocal::install();
                 run(&after_forced).expect("P+1 forced")
             };
-            assert_eq!(response.total_hits, 12);
+            assert_eq!(response, healthy, "Q05 P+1 forced full response");
 
             let flag = CancellationFlag::new();
             flag.cancel();
@@ -14917,7 +14969,7 @@ mod c2_tests {
             assert!(matches!(result, Err(SearchError::Cancelled)));
 
             let recovered = run(&NeverCancel).expect("final recovery");
-            assert_eq!(recovered.total_hits, 12);
+            assert_eq!(recovered, healthy, "Q05 final recovery full response");
             if demand == QueryDemand::NoScores {
                 assert!(recovered.hits.iter().all(|hit| hit.score.is_none()));
             } else {
@@ -15719,10 +15771,20 @@ mod c2_tests {
             UnifiedRequest::new(Query::MatchAll, TopK::new(3).expect("top-k"));
         empty_no_scores.demand = QueryDemand::NoScores;
         for request in [UnifiedRequest::count_only(Query::MatchAll), empty_no_scores] {
+            crate::search::score::perf07d_observation::reset();
+            crate::search::score::idf_observation::reset();
+            crate::search::score::c3_score_observation::reset();
             let response = run_ineligible(&empty, &request).expect("empty snapshot");
             assert_eq!(response.total_hits, 0);
             assert!(response.hits.is_empty());
             assert!(response.next_cursor.is_none());
+            assert_eq!(response.aggregation, None);
+            assert_eq!(response.generation, empty.snapshot.generation());
+            assert_eq!(response.view_ordinal, empty.snapshot.view_ordinal());
+            assert_eq!(
+                crate::search::score::perf07d_observation::score_activity(),
+                (0, 0, 0, 0, 0, 0, 0)
+            );
         }
 
         let singleton = Fixture::new(&[documents(1)]);
@@ -15733,6 +15795,16 @@ mod c2_tests {
         let response = run_ineligible(&singleton, &sorted).expect("singleton match");
         assert_eq!(response.total_hits, 1);
         assert_eq!(keys(&response), vec![bounded_key(0)]);
+        assert_eq!(
+            response.hits[0].fields,
+            vec![(
+                "doc_id".to_owned(),
+                FieldValues::Single(FieldValue::Keyword(bounded_key(0))),
+            )]
+        );
+        assert_eq!(response.generation, Some(1));
+        assert_eq!(response.view_ordinal, 0);
+        assert_eq!(response.aggregation, None);
         assert_eq!(response.hits[0].score, None);
         assert!(response.next_cursor.is_none());
         let response = run_ineligible(&singleton, &UnifiedRequest::count_only(term_common()))
@@ -15800,11 +15872,31 @@ mod c2_tests {
                     .search(&request, &Budgets::new(), &NeverCancel)
                     .expect("worker no scores");
                 assert_eq!(no_scores.total_hits, 20);
-                assert!(no_scores.hits.iter().all(|hit| hit.score.is_none()));
+                assert_eq!(no_scores.generation, Some(1));
+                assert_eq!(no_scores.view_ordinal, 0);
+                assert_eq!(no_scores.aggregation, None);
+                assert_eq!(keys(&no_scores), vec![bounded_key(0), bounded_key(1), bounded_key(2)]);
+                for (index, hit) in no_scores.hits.iter().enumerate() {
+                    assert_eq!(hit.score, None);
+                    assert_eq!(
+                        hit.fields,
+                        vec![(
+                            "doc_id".to_owned(),
+                            FieldValues::Single(FieldValue::Keyword(bounded_key(index))),
+                        )]
+                    );
+                }
+                let token = no_scores.next_cursor.as_ref().expect("worker cursor");
+                assert_eq!(token.snapshot_binding(), snapshot.binding_id());
+                assert_eq!(token.last_key().as_str(), bounded_key(2));
+                assert_eq!(token.last_score(), None);
                 assert_eq!(
                     crate::search::score::perf07d_observation::score_activity(),
                     (0, 0, 0, 0, 0, 0, 0)
                 );
+                crate::search::score::perf07d_observation::reset();
+                crate::search::score::idf_observation::reset();
+                crate::search::score::c3_score_observation::reset();
                 let count = searcher
                     .search(
                         &UnifiedRequest::count_only(term_common()),
@@ -15814,14 +15906,25 @@ mod c2_tests {
                     .expect("worker count");
                 assert_eq!(count.total_hits, 20);
                 assert!(count.hits.is_empty());
+                assert!(count.next_cursor.is_none());
+                assert_eq!(count.aggregation, None);
+                assert_eq!(count.generation, Some(1));
+                assert_eq!(count.view_ordinal, 0);
                 assert_eq!(
                     crate::search::score::perf07d_observation::score_activity(),
                     (0, 0, 0, 0, 0, 0, 0)
                 );
+                (no_scores, count)
             }));
         }
+        let mut reference: Option<(UnifiedResponse, UnifiedResponse)> = None;
         for worker in workers {
-            worker.join().expect("worker");
+            let response_pair = worker.join().expect("worker");
+            if let Some(expected) = &reference {
+                assert_eq!(&response_pair, expected, "independent worker response equality");
+            } else {
+                reference = Some(response_pair);
+            }
         }
 
         let _parent_scope = crate::search::score::perf07d_observation::Scope::new();
@@ -15830,7 +15933,12 @@ mod c2_tests {
         crate::search::score::c3_score_observation::reset();
         let parent = run_ineligible(&shared, &request_asc(term_common(), 3)).expect("parent");
         assert_eq!(parent.total_hits, 20);
+        assert_eq!(parent.generation, Some(1));
+        assert_eq!(parent.view_ordinal, 0);
+        assert_eq!(parent.aggregation, None);
+        assert_eq!(keys(&parent), vec![bounded_key(0), bounded_key(1), bounded_key(2)]);
         assert!(parent.hits.iter().all(|hit| hit.score.is_some()));
+        assert!(parent.next_cursor.is_some());
         assert!(
             crate::search::score::perf07d_observation::counts().stats_calls > 0,
             "parent Legacy request performs real statistics work"
