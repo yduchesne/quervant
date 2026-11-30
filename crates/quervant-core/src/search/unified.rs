@@ -14403,6 +14403,15 @@ mod c2_tests {
             ..Aggregation::default()
         };
         let aggregations = [("count", count), ("sum", sum), ("group", grouped)];
+        let alpha_score = perf07d_bm25(1, 10, 20, 2, 2.0);
+        let assert_count_shape = |response: &UnifiedResponse, total: u64, gen: Option<u64>| {
+            assert_eq!(response.total_hits, total);
+            assert_eq!(response.generation, gen);
+            assert_eq!(response.view_ordinal, 0);
+            assert_eq!(response.aggregation, None);
+            assert!(response.hits.is_empty());
+            assert!(response.next_cursor.is_none());
+        };
 
         for (label, aggregation) in &aggregations {
             for demand in [
@@ -14436,6 +14445,23 @@ mod c2_tests {
                         keys(&response),
                         vec![bounded_key(10), bounded_key(12), bounded_key(14)]
                     );
+                    for (hit, i) in response.hits.iter().zip([10usize, 12, 14]) {
+                        assert_eq!(hit.fields, perf07d_expected_fields(i));
+                        if demand == QueryDemand::Legacy {
+                            assert_eq!(
+                                hit.score.expect("Legacy aggregate BM25").to_bits(),
+                                alpha_score.to_bits()
+                            );
+                        }
+                    }
+                    let cursor = response.next_cursor.as_ref().expect("aggregation continuation");
+                    assert_eq!(cursor.snapshot_binding(), fixture.snapshot.binding_id());
+                    assert_eq!(cursor.last_key().as_str(), bounded_key(14));
+                    assert_eq!(
+                        cursor.last_sort_values(),
+                        &[SortValue::Value(FieldValue::Keyword(bounded_key(14)))]
+                    );
+                    assert_eq!(cursor.last_score(), None);
                     if demand == QueryDemand::NoScores {
                         assert!(response.hits.iter().all(|hit| hit.score.is_none()));
                         assert_eq!(
@@ -14450,7 +14476,9 @@ mod c2_tests {
                 match *label {
                     "count" => {
                         assert_eq!(result.groups.len(), 1);
+                        assert_eq!(result.groups[0].key, vec![0]);
                         assert!(result.groups[0].components.is_empty());
+                        assert!(result.groups[0].frequencies.is_none());
                         assert_eq!(
                             result.groups[0].metrics,
                             vec![AggregationMetricValue::Count(5)]
@@ -14458,6 +14486,9 @@ mod c2_tests {
                     }
                     "sum" => {
                         assert_eq!(result.groups.len(), 1);
+                        assert_eq!(result.groups[0].key, vec![0]);
+                        assert!(result.groups[0].components.is_empty());
+                        assert!(result.groups[0].frequencies.is_none());
                         assert_eq!(
                             result.groups[0].metrics,
                             vec![AggregationMetricValue::Sum(NumericAggregate::Signed(70))]
@@ -14472,6 +14503,12 @@ mod c2_tests {
                             else {
                                 panic!("group component");
                             };
+                            assert_eq!(
+                                group.key,
+                                vec![1, 4, 2, *n as u8, 0, 0, 0, 0, 0, 0, 0],
+                                "independent literal I64 group-key encoding"
+                            );
+                            assert!(group.frequencies.is_none());
                             assert_eq!(
                                 group.metrics,
                                 vec![
@@ -14494,17 +14531,15 @@ mod c2_tests {
         let empty = Fixture::new(&[Vec::new()]);
         let response = run_ineligible(&empty, &UnifiedRequest::count_only(Query::MatchAll))
             .expect("empty count");
-        assert_eq!(response.total_hits, 0);
-        assert!(response.hits.is_empty());
-        assert!(response.next_cursor.is_none());
+        assert_count_shape(&response, 0, Some(1));
 
         let singleton = Fixture::new(&[documents(1)]);
         let response = run_ineligible(&singleton, &UnifiedRequest::count_only(term_common()))
             .expect("singleton count");
-        assert_eq!(response.total_hits, 1);
+        assert_count_shape(&response, 1, Some(1));
         let response = run_ineligible(&singleton, &UnifiedRequest::count_only(term_absent()))
             .expect("singleton absent count");
-        assert_eq!(response.total_hits, 0);
+        assert_count_shape(&response, 0, Some(1));
 
         let new_snapshot = {
             let mut writer = singleton.writer();
@@ -14524,7 +14559,7 @@ mod c2_tests {
         };
         let response = run_ineligible(&deleted, &UnifiedRequest::count_only(term_common()))
             .expect("deleted count");
-        assert_eq!(response.total_hits, 0);
+        assert_count_shape(&response, 0, Some(2));
 
         // Held old PIT versus a same-key upsert on a fresh snapshot.
         let singleton = Fixture::new(&[documents(1)]);
@@ -14556,29 +14591,18 @@ mod c2_tests {
             &updated.registry,
             SearchLimits::default(),
         );
-        assert_eq!(
-            run_ineligible(&updated, &UnifiedRequest::count_only(Query::MatchAll))
-                .expect("new all")
-                .total_hits,
-            1
-        );
-        assert_eq!(
-            run_ineligible(&updated, &UnifiedRequest::count_only(term_common()))
-                .expect("new common")
-                .total_hits,
-            0
-        );
-        assert_eq!(
-            old_searcher
-                .search(
-                    &UnifiedRequest::count_only(term_common()),
-                    &Budgets::new(),
-                    &NeverCancel,
-                )
-                .expect("old common")
-                .total_hits,
-            1
-        );
+        let new_all = run_ineligible(&updated, &UnifiedRequest::count_only(Query::MatchAll))
+            .expect("new all");
+        assert_count_shape(&new_all, 1, Some(2));
+        let new_common = run_ineligible(&updated, &UnifiedRequest::count_only(term_common()))
+            .expect("new common");
+        assert_count_shape(&new_common, 0, Some(2));
+        let old_common = old_searcher.search(
+            &UnifiedRequest::count_only(term_common()),
+            &Budgets::new(),
+            &NeverCancel,
+        ).expect("old common");
+        assert_count_shape(&old_common, 1, Some(1));
 
         // Lazy doc-key corruption: CountOnly needs no keys; NoScores demanding
         // the selected key surfaces the real segment error.
@@ -14593,14 +14617,24 @@ mod c2_tests {
         let rebuilt = copied.rebuild();
         u12_probe_doc_keys(&rebuilt);
         let corrupt_snapshot = c2_f1_snapshot("perf07d-q04", &copied, rebuilt);
+        crate::segment::reader::test_observation::reset();
+        crate::search::score::perf07d_observation::reset();
         let count = c2_f1_run_snapshot(
             &pristine,
             &corrupt_snapshot,
             &UnifiedRequest::count_only(Query::MatchAll),
         )
         .expect("count needs no keys");
-        assert_eq!(count.total_hits, 32);
-        assert!(count.hits.is_empty());
+        assert_count_shape(&count, 32, None);
+        assert_eq!(
+            crate::segment::reader::test_observation::selected_keys_owned(),
+            0,
+            "CountOnly never reads the corrupted key"
+        );
+        assert_eq!(
+            crate::search::score::perf07d_observation::score_activity(),
+            (0, 0, 0, 0, 0, 0, 0)
+        );
         let mut request = UnifiedRequest::new(Query::MatchAll, TopK::new(3).expect("top-k"));
         request.sort = doc_id_sort(SortDirection::Asc, MissingValuePosition::Last);
         request.projection = perf07d_projection();
