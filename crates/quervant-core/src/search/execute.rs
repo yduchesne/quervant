@@ -4080,6 +4080,9 @@ mod c2_physical_tests {
         crate::search::score::perf07d_observation::reset();
         crate::search::score::idf_observation::reset();
         c3_score_observation::reset();
+        test_observation::reset_scorer_calls();
+        test_observation::reset_postings_handoff();
+        c2_observation::reset();
         let mut budget = make_budget();
         let mut meter = make_meter();
         let mut callbacks = 0usize;
@@ -4101,16 +4104,29 @@ mod c2_physical_tests {
         )
         .expect("zero-match unscored");
         assert_eq!(callbacks, 0);
+        assert_eq!(meter.total_used(), 16, "zero-live validated postings");
         assert_eq!(
             crate::search::score::perf07d_observation::score_activity(),
             (0, 0, 0, 0, 0, 0, 0)
         );
+        assert_eq!(test_observation::generic_scorer_calls(), 0);
+        assert_eq!(test_observation::single_term_scorer_calls(), 0);
+        assert_eq!(budget.segment_entries, 0);
+        assert_eq!(budget.segment_bytes, 0);
+        assert_eq!(budget.global_bytes, 0);
 
         // Three matches: ascending callbacks, matched_count 3, no deferred payload.
         let live = Rc::new(vec![true, true, true, false, false, false, false, false]);
         let inputs = strict_inputs(&readers, &live);
         let views = vec![LiveDocsView::from_test_flags(Rc::clone(&live))];
         let summary = prepare_live_summary(&views).expect("summary");
+        assert_eq!(live.as_slice(), &[true, true, true, false, false, false, false, false]);
+        test_observation::reset_postings_handoff();
+        test_observation::reset_scorer_calls();
+        c2_observation::reset();
+        crate::search::score::perf07d_observation::reset();
+        crate::search::score::idf_observation::reset();
+        c3_score_observation::reset();
         let mut budget = make_budget();
         let mut meter = make_meter();
         let mut ids = Vec::new();
@@ -4133,6 +4149,20 @@ mod c2_physical_tests {
         )
         .expect("three-match unscored");
         assert_eq!(ids, vec![0, 1, 2]);
+        assert_eq!(meter.total_used(), 19, "three-live strict work");
+        assert_eq!(test_observation::postings_moves(), 1, "one posting Vec handoff");
+        assert_eq!(test_observation::postings_rejection_fallbacks(), 0);
+        assert_eq!(c2_observation::strict_membership_observations(), 3);
+        assert_eq!(c2_observation::converted_rows(), 0);
+        assert_eq!(test_observation::generic_scorer_calls(), 0);
+        assert_eq!(test_observation::single_term_scorer_calls(), 0);
+        assert_eq!(
+            crate::search::score::perf07d_observation::score_activity(),
+            (0, 0, 0, 0, 0, 0, 0)
+        );
+        assert_eq!(budget.segment_entries, 0);
+        assert_eq!(budget.segment_bytes, 0);
+        assert_eq!(budget.global_bytes, 0);
 
         // Late corrupt frequency: the decoder wins before any callback.
         let rebuilt = rebuild_with(&pristine, SectionKind::Postings, |mut body| {
@@ -4191,11 +4221,22 @@ mod c2_physical_tests {
         assert_eq!(budget.segment_entries, 0);
         assert_eq!(budget.segment_bytes, 0);
         assert_eq!(budget.global_bytes, 0);
+        // Reuse this exact late-failure budget after decoder cleanup.
+        {
+            let mut ledger = SegmentCandidateLedger::new(&mut budget).expect("reusable budget");
+            ledger.reserve(1, 16).expect("reserve");
+            ledger.release(1, 16).expect("release");
+            ledger.finish().expect("finish");
+        }
+        assert_eq!(budget.segment_entries, 0);
+        assert_eq!(budget.segment_bytes, 0);
+        assert_eq!(budget.global_bytes, 0);
 
         // Runtime shape failures use the existing typed corruption, not a panic.
         let mut leaves = inputs.leaves.clone();
         leaves.push(leaves[0].clone());
         let mut budget = make_budget();
+        let mut meter = make_meter();
         let error = visit_strict_term_unscored_with(
             reader,
             &leaves,
@@ -4214,7 +4255,12 @@ mod c2_physical_tests {
             matches!(error, SearchError::CorruptIndex { ref detail } if detail == "single-term postings eligibility mismatch"),
             "{error:?}"
         );
+        assert_eq!(meter.total_used(), 32, "two-leaf validation work");
+        assert_eq!(budget.segment_entries, 0);
+        assert_eq!(budget.segment_bytes, 0);
+        assert_eq!(budget.global_bytes, 0);
         let mut budget = make_budget();
+        let mut meter = make_meter();
         let error = visit_strict_term_unscored_with(
             reader,
             &inputs.leaves,
@@ -4229,11 +4275,19 @@ mod c2_physical_tests {
             |_, _, _| panic!("no callback on a shape mismatch"),
         )
         .expect_err("empty positive set");
-        assert!(matches!(error, SearchError::CorruptIndex { .. }));
+        assert!(
+            matches!(error, SearchError::CorruptIndex { ref detail } if detail == "single-term postings eligibility mismatch"),
+            "{error:?}"
+        );
+        assert_eq!(meter.total_used(), 16, "empty-positive validation work");
+        assert_eq!(budget.segment_entries, 0);
+        assert_eq!(budget.segment_bytes, 0);
+        assert_eq!(budget.global_bytes, 0);
 
         // Summary lookup failures happen at the accepted position.
         let empty_summary = prepare_live_summary(&[]).expect("empty summary");
         let mut budget = make_budget();
+        let mut meter = make_meter();
         let error = visit_strict_term_unscored_with(
             reader,
             &inputs.leaves,
@@ -4252,9 +4306,14 @@ mod c2_physical_tests {
             matches!(error, SearchError::CorruptIndex { ref detail } if detail == "snapshot live summary segment index is missing"),
             "{error:?}"
         );
+        assert_eq!(meter.total_used(), 16, "missing-summary validation work");
+        assert_eq!(budget.segment_entries, 0);
+        assert_eq!(budget.segment_bytes, 0);
+        assert_eq!(budget.global_bytes, 0);
         let short_view = vec![LiveDocsView::from_test_flags(Rc::new(vec![true]))];
         let short_summary = prepare_live_summary(&short_view).expect("short summary");
         let mut budget = make_budget();
+        let mut meter = make_meter();
         let error = visit_strict_term_unscored_with(
             reader,
             &inputs.leaves,
@@ -4273,6 +4332,10 @@ mod c2_physical_tests {
             matches!(error, SearchError::CorruptIndex { ref detail } if detail == "snapshot live summary slot count mismatch"),
             "{error:?}"
         );
+        assert_eq!(meter.total_used(), 16, "short-summary validation work");
+        assert_eq!(budget.segment_entries, 0);
+        assert_eq!(budget.segment_bytes, 0);
+        assert_eq!(budget.global_bytes, 0);
 
         // Valid generic unscored execution on the same three-live/8-physical owner.
         // It uses the exact prescribed candidate cap and proves the posting move.
