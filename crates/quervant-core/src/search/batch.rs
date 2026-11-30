@@ -750,8 +750,7 @@ mod tests {
     fn perf07d_batch_verify(response: &BatchQueryResponse, response_limit: u64, r: u64) {
         assert!(response.slot(5).is_none(), "exactly five slots");
         // Independent f64 scalar oracle, rounded only at the public f32 boundary.
-        let scalar = (1.0_f64 + (20.0 - 10.0 + 0.5) / (10.0 + 0.5)).ln()
-            * (1.0 * (1.2 + 1.0))
+        let scalar = (1.0_f64 + (20.0 - 10.0 + 0.5) / (10.0 + 0.5)).ln() * (1.0 * (1.2 + 1.0))
             / (1.0 + 1.2 * (1.0 - 0.75 + 0.75 * 2.0 / 2.0));
         assert_eq!((scalar as f32).to_bits(), 0x3f31_7218);
         match response.slot(0).expect("slot 0") {
@@ -892,7 +891,9 @@ mod tests {
         let per_scored_slot = 797 + 9 * f;
         assert_eq!(per_scored_slot, 3 * per_hit + 32);
         assert_eq!(r, 2 * per_scored_slot + 121 + 32);
-        eprintln!("PERF07D B01 F={f} per_hit={per_hit} slot_bytes={per_scored_slot} count_aggregate_bytes=121 R={r}");
+        eprintln!(
+            "PERF07D B01 F={f} per_hit={per_hit} slot_bytes={per_scored_slot} count_aggregate_bytes=121 R={r}"
+        );
         let control = perf07d_batch_run(&index, perf07d_batch_requests(), high);
         perf07d_batch_verify(&control, high, r);
         let exact = perf07d_batch_run(&index, perf07d_batch_requests(), r);
@@ -901,7 +902,10 @@ mod tests {
         perf07d_batch_verify(&below, r - 1, r);
         let recovered = perf07d_batch_run(&index, perf07d_batch_requests(), high);
         perf07d_batch_verify(&recovered, high, r);
-        eprintln!("PERF07D B01 public_batches=4 slots_per_batch=5 response_limits=[high,{r},{},high] expected_slot4=[ok,ok,budget,ok]", r - 1);
+        eprintln!(
+            "PERF07D B01 public_batches=4 slots_per_batch=5 response_limits=[high,{r},{},high] expected_slot4=[ok,ok,budget,ok]",
+            r - 1
+        );
 
         let schema = perf07d_batch_schema();
         let registry = AnalyzerRegistry::builtin();
@@ -943,7 +947,10 @@ mod tests {
                 None,
             )
             .expect("private successful slot");
-            assert_eq!(retained, expected_retained, "{label}: independent byte oracle");
+            assert_eq!(
+                retained, expected_retained,
+                "{label}: independent byte oracle"
+            );
             assert_eq!(meter.memory.current() - before, expected_retained);
             assert_eq!(response_bytes(&response).expect("size"), expected_retained);
             assert_eq!(
@@ -955,7 +962,11 @@ mod tests {
             match label {
                 "no-scores" => {
                     assert_eq!(
-                        response.hits.iter().map(|hit| hit.key.as_str()).collect::<Vec<_>>(),
+                        response
+                            .hits
+                            .iter()
+                            .map(|hit| hit.key.as_str())
+                            .collect::<Vec<_>>(),
                         vec!["doc000000", "doc000002", "doc000004"]
                     );
                     for (rank, hit) in response.hits.iter().enumerate() {
@@ -963,9 +974,18 @@ mod tests {
                         assert_eq!(
                             hit.fields,
                             vec![
-                                ("doc_id".to_owned(), FieldValues::Single(FieldValue::Keyword(key.to_owned()))),
-                                ("body".to_owned(), FieldValues::Single(FieldValue::Text("alpha beta".to_owned()))),
-                                ("n".to_owned(), FieldValues::Single(FieldValue::I64([0i64, 2, 4][rank]))),
+                                (
+                                    "doc_id".to_owned(),
+                                    FieldValues::Single(FieldValue::Keyword(key.to_owned()))
+                                ),
+                                (
+                                    "body".to_owned(),
+                                    FieldValues::Single(FieldValue::Text("alpha beta".to_owned()))
+                                ),
+                                (
+                                    "n".to_owned(),
+                                    FieldValues::Single(FieldValue::I64([0i64, 2, 4][rank]))
+                                ),
                             ]
                         );
                         assert_eq!(hit.score, None);
@@ -982,7 +1002,9 @@ mod tests {
                     assert!(aggregation.groups[0].components.is_empty());
                     assert_eq!(
                         aggregation.groups[0].metrics,
-                        vec![crate::contract::aggregation::AggregationMetricValue::Count(10)]
+                        vec![crate::contract::aggregation::AggregationMetricValue::Count(
+                            10
+                        )]
                     );
                     assert!(aggregation.groups[0].frequencies.is_none());
                 }
@@ -1009,7 +1031,10 @@ mod tests {
             Err(SearchError::Query(QueryError::InvalidQuery(
                 InvalidQueryReason::InvalidDemandCombination { reason },
             ))) => {
-                assert_eq!(reason, "no-scores requires an explicit sort for positive lexical queries");
+                assert_eq!(
+                    reason,
+                    "no-scores requires an explicit sort for positive lexical queries"
+                );
             }
             other => panic!("private invalid-demand error: {other:?}"),
         }
