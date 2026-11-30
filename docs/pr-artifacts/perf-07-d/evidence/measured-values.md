@@ -1,7 +1,7 @@
 # PERF-07-D measured values
 
-All values come from final `-f2`/`qa*` receipts on TESTED_D
-`1c7e0ddb2942432c37eccb6c11d057320a313837`.
+All values come from final `-f4`/`qa*-f4` receipts on TESTED_D
+`5f86bcc27f7705b5ef48d309a2b1e92899c6989a`.
 
 ## Inventories
 
@@ -23,7 +23,7 @@ All values come from final `-f2`/`qa*` receipts on TESTED_D
 The test measures P per mode at runtime and sweeps `1..=P` in normal and
 forced-C-local regimes, then `P+1` success, two pre-cancelled attempts and one
 final recovery. P is asserted in `1..=4096`; exact measured P values are in the
-`d-serial-f2`/`d-parallel-f2` output only when the test prints them (it does not
+`d-serial-f4`/`d-parallel-f4` output only when the test prints them (it does not
 print P by design). Attempts are exactly `34 + 2*(P_NoScores + P_CountOnly)`.
 
 ## B01 response bytes
@@ -58,8 +58,7 @@ normalize a stale lockfile. Reproduced on BASE_D with `cargo metadata --locked`
 
 ## Superseded receipts
 
-`inventory-*`, `d-serial`, `d-parallel`, `b-regression`, `c-regression`,
-`physical`, `rustfs-d` and `rustfs-regression` without the `-f2` suffix are
-superseded by the `-f2` receipts after the final RF01 test-source change.
-The failed first `rustfs-d` receipt is retained and classified as an introduced
-test-schedule defect fixed before TESTED_D.
+All pre-`-f4` receipts are superseded after the final R01 byte-freeze repair and
+the RF01 repeat-phase fix. The failed first `rustfs-d` receipt is retained and
+classified as an introduced test-schedule defect fixed before the final
+TESTED_D. R01 now hashes identically at RED_D and TESTED_D (`40b91f50…b0947`).

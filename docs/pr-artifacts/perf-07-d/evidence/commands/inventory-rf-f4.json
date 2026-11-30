@@ -1,0 +1,45 @@
+{
+  "after": {
+    "head": "5e12971c31274518300c1dc116ddc8e4111fcd7b",
+    "tracked_status": "",
+    "tree": "c396523eaf8df7d95af9e477a33dbbb7c34ce5c9",
+    "unexpected_untracked": [],
+    "untracked_paths": [
+      "docs/pr-artifacts/perf-06-b/evidence/f2-ci-status.txt"
+    ]
+  },
+  "argv": [
+    "cargo",
+    "+1.98.1",
+    "test",
+    "-p",
+    "quervant-core",
+    "--all-features",
+    "--test",
+    "pr15g_b_rustfs",
+    "--",
+    "--list"
+  ],
+  "before": {
+    "head": "5e12971c31274518300c1dc116ddc8e4111fcd7b",
+    "tracked_status": "",
+    "tree": "c396523eaf8df7d95af9e477a33dbbb7c34ce5c9",
+    "unexpected_untracked": [],
+    "untracked_paths": [
+      "docs/pr-artifacts/perf-06-b/evidence/f2-ci-status.txt"
+    ]
+  },
+  "command_executed": true,
+  "command_returncode": 0,
+  "cwd": "/home/yduchesne/Dev/Github/yduchesne/quervant",
+  "error": null,
+  "finished_utc": "2026-11-30T03:09:16.248634+00:00",
+  "immutable_source_verified": true,
+  "label": "inventory-rf-f4",
+  "raw_bytes": 574,
+  "raw_file": "inventory-rf-f4.raw",
+  "raw_sha256": "0ccdd3c3526946d98f2d08afa355c38081ba5898556c87c3295cc34dbdcff66e",
+  "recorder_sha256": "987e0330a3840c4567176668d4d96c805409ac8b21a762669115870429ff80a7",
+  "started_utc": "2026-11-30T03:09:13.675608+00:00",
+  "wrapper_exit": 0
+}

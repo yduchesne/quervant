@@ -1,0 +1,20 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.10s
+     Running tests/pr15g_b_rustfs.rs (target/debug/deps/pr15g_b_rustfs-b501f185edb07da9)
+
+running 5 tests
+test gb_r01_real_rustfs_cold_bootstrap_selected_access ... ok
+test perf07a_rf01_real_rustfs_multi_hit_cold_and_warm_projection ... PERF07-A F1 RF01 pair=0 direction=Asc K=10 full_response_equal=true
+PERF07-A F1 RF01 pair=1 direction=Asc K=100 full_response_equal=true
+PERF07-A F1 RF01 pair=2 direction=Desc K=10 full_response_equal=true
+PERF07-A F1 RF01 pair=3 direction=Desc K=100 full_response_equal=true
+PERF07-A RF01 checks=440 segment-docs=1100 requests=8 parity_pairs=4 provider_before=1 provider_after=1
+ok
+test perf07b_rf01_real_rustfs_lexical_cold_and_warm ... PERF07B RF01 requests=28 pairs=14 per-hit=242 provider_before=1 provider_after=1
+ok
+test perf07c_rf01_real_rustfs_effective_live_pit_mutations ... PERF07C RF01 phases=8 requests=20 per-hit-checks=24 cursor-checks=4 provider-pairs=3 provider-old=1->1 provider-new=2->2 provider-compacted=1->1 stale-cursor=1
+ok
+test perf07d_rf01_real_rustfs_demand_cold_and_pit ... PERF07D RF01 no_scores=20 count=16 legacy=3 total=39 per_hit=27 cursors=5 provider-old=1->1 provider-new=2->2 provider-compacted=1->1 stale=1
+ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.14s
+

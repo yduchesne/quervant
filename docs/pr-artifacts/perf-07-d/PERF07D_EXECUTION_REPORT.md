@@ -6,8 +6,8 @@
   `ac373d52af6b2794aca0509e25c41ccbf355c845`, PR #137 merge)
 - **RED_D:** `742b8905ce96de4c2b8362ede3a1fc94e0d5bb62` (tree
   `7e88b3e6fb432f2b3757c7cc95caeaea14445437`)
-- **TESTED_D:** `1c7e0ddb2942432c37eccb6c11d057320a313837` (tree
-  `e4a0ae85adab2edc83555b706babbd77b9a54260`)
+- **TESTED_D:** `5f86bcc27f7705b5ef48d309a2b1e92899c6989a` (tree
+  `eac5a5309ee4c32ec11a31e7c77b8eb588605253`)
 - **H_D:** docs/evidence-only commit after TESTED_D; its hash is recorded in the
   terminal receipt and PR body.
 - **Terminal status:** `PERF07_D_BLOCKED` — every D-introduced local gate passes,
@@ -42,24 +42,24 @@ assertion `left == right` failed: PERF07D R01 no-score warm preparation
 ```
 
 The raw receipt, commit object, full-index patch, identities and frozen R01
-source are under `evidence/red/`. R01 passes unchanged on TESTED_D with the full
+source are under `evidence/red/`. R01 is byte-identical to RED_D (SHA-256 `40b91f50…b0947`) and passes unchanged on TESTED_D with the full
 seven-element score activity `(0,0,0,0,0,0,0)` and one strict-cardinality proof.
 
 ## Correctness and focused acceptance
 
 | Gate | Result | Actual observation |
 |---|---|---|
-| `inventory-lib-f2` | PASS | 1284 listed; exactly 16 `perf07d_` names |
-| `inventory-lib-all-f2` | PASS | 1326 listed; same 16 names |
-| `inventory-fs-f2` | PASS | 18 physical bodies including I01 |
-| `inventory-rf-f2` | PASS | 5 RustFS bodies including RF01 |
-| `d-serial-f2` | PASS | 16 selected / 16 passed |
-| `d-parallel-f2` | PASS | 16 selected / 16 passed at 8 threads |
-| `b-regression-f2` | PASS | existing 20 selected / passed |
-| `c-regression-f2` | PASS | existing 14 selected / passed |
-| `physical-f2` | PASS | 18/18 passed |
-| `rustfs-d-f2` | PASS | 5/5 real RustFS bodies, 0 ignored |
-| `rustfs-regression-f2` | PASS | existing `perf06_b1_rustfs` 1/1 |
+| `inventory-lib-f4` | PASS | 1284 listed; exactly 16 `perf07d_` names |
+| `inventory-lib-all-f4` | PASS | 1326 listed; same 16 names |
+| `inventory-fs-f4` | PASS | 18 physical bodies including I01 |
+| `inventory-rf-f4` | PASS | 5 RustFS bodies including RF01 |
+| `d-serial-f4` | PASS | 16 selected / 16 passed |
+| `d-parallel-f4` | PASS | 16 selected / 16 passed at 8 threads |
+| `b-regression-f4` | PASS | existing 20 selected / passed |
+| `c-regression-f4` | PASS | existing 14 selected / passed |
+| `physical-f4` | PASS | 18/18 passed |
+| `rustfs-d-f4` | PASS | 5/5 real RustFS bodies, 0 ignored |
+| `rustfs-regression-f4` | PASS | existing `perf06_b1_rustfs` 1/1 |
 
 Baseline before D: library 1268 listed (1267 passed + 1 ignored), physical 17.
 Final: library 1284 (1283 passed + 1 ignored), all-feature 1326, physical 18,
@@ -75,7 +75,7 @@ Real-boundary schedules printed by the passing tests:
 
 | Gate | Command | Result |
 |---|---|---|
-| QA01 | `cargo +1.98.1 fmt --all -- --check` | PASS |
+| QA01 (f4) | `cargo +1.98.1 fmt --all -- --check` | PASS |
 | QA02 | `cargo +1.85.0 fmt --all -- --check` | PASS |
 | QA03 | `cargo +1.98.1 clippy --workspace --all-targets -- -D warnings` | PASS |
 | QA04 | `cargo +1.98.1 clippy --workspace --all-targets --all-features -- -D warnings` | PASS |
