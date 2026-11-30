@@ -3363,6 +3363,8 @@ struct D01Ctx<'a> {
     schema: &'a Schema,
     registry: &'a AnalyzerRegistry,
     mutated: bool,
+    generation: Option<u64>,
+    view: u64,
 }
 
 #[derive(Default)]
@@ -3401,11 +3403,12 @@ fn d01_walk(
     label: &str,
     counters: &mut D01Counters,
 ) {
+    let page_count = expected_keys.len().div_ceil(3).max(1);
     let mut after = None;
     let mut collected = Vec::new();
-    let mut pages = 0usize;
-    loop {
-        assert!(pages < 20, "{label}: page bound");
+    for page in 0..page_count {
+        let start = page * 3;
+        let end = (start + 3).min(expected_keys.len());
         let mut request = request(
             query.clone(),
             3,
@@ -3421,19 +3424,16 @@ fn d01_walk(
             SearchLimits::default(),
         )
         .search(&request, &Budgets::new(), &NeverCancel)
-        .unwrap_or_else(|error| panic!("{label}: page {}: {error:?}", pages + 1));
+        .unwrap_or_else(|error| panic!("{label}: page {}: {error:?}", page + 1));
         assert_eq!(response.total_hits, total, "{label}: total");
-        assert_eq!(
-            response.generation,
-            ctx.snapshot.generation(),
-            "{label}: generation"
-        );
-        assert_eq!(
-            response.view_ordinal,
-            ctx.snapshot.view_ordinal(),
-            "{label}: view"
-        );
+        assert_eq!(response.generation, ctx.generation, "{label}: generation");
+        assert_eq!(response.view_ordinal, ctx.view, "{label}: view");
         assert_eq!(response.aggregation, None, "{label}: aggregation");
+        assert_eq!(
+            response.hits.len(),
+            end - start,
+            "{label}: page {page} length"
+        );
         for hit in &response.hits {
             assert_eq!(hit.score, None, "{label}: no score");
             assert_eq!(
@@ -3444,25 +3444,33 @@ fn d01_walk(
             counters.hits += 1;
         }
         collected.extend(response.hits.iter().map(|hit| hit.key.as_str().to_owned()));
+        assert_eq!(
+            &collected[start..end],
+            &expected_keys[start..end],
+            "{label}: page {page} keys"
+        );
+        let more = page + 1 < page_count;
+        assert_eq!(
+            response.next_cursor.is_some(),
+            more,
+            "{label}: cursor presence"
+        );
         if let Some(cursor) = &response.next_cursor {
             use quervant_core::search::SortValue;
-            let last = collected.last().unwrap();
+            let last = expected_keys[end - 1];
             assert_eq!(cursor.snapshot_binding(), ctx.snapshot.binding_id());
-            assert_eq!(cursor.last_key().as_str(), last.as_str());
+            assert_eq!(cursor.last_key().as_str(), last);
             assert_eq!(
                 cursor.last_sort_values(),
-                &[SortValue::Value(FieldValue::Keyword(last.clone()))]
+                &[SortValue::Value(FieldValue::Keyword(last.to_owned()))]
             );
             assert_eq!(cursor.last_score(), None);
             counters.cursors += 1;
         }
         after = response.next_cursor.clone();
         counters.responses.push(response);
-        pages += 1;
-        if after.is_none() {
-            break;
-        }
     }
+    assert!(after.is_none(), "{label}: final cursor");
     assert_eq!(collected, expected_keys, "{label}: literal sequence");
 }
 
@@ -3521,6 +3529,9 @@ fn d01_legacy_control(
     )
     .unwrap_or_else(|error| panic!("{label}: {error:?}"));
     assert_eq!(response.total_hits, total, "{label}: total");
+    assert_eq!(response.generation, ctx.generation, "{label}: generation");
+    assert_eq!(response.view_ordinal, ctx.view, "{label}: view");
+    assert_eq!(response.aggregation, None, "{label}: aggregation");
     let keys: Vec<&str> = response.hits.iter().map(|hit| hit.key.as_str()).collect();
     assert_eq!(keys, expected, "{label}: keys");
     for (rank, hit) in response.hits.iter().enumerate() {
@@ -3571,6 +3582,8 @@ fn perf07d_i01_real_fs_demand_mutations_pit_compaction() {
         schema: &schema,
         registry: &registry,
         mutated: false,
+        generation: Some(2),
+        view: 0,
     };
     let mut c = D01Counters::default();
     let mut no_scores = 0usize;
@@ -3672,6 +3685,8 @@ fn perf07d_i01_real_fs_demand_mutations_pit_compaction() {
         schema: &schema,
         registry: &registry,
         mutated: true,
+        generation: Some(3),
+        view: 0,
     };
 
     // Phase 3: mutated first read.
@@ -3795,8 +3810,16 @@ fn perf07d_i01_real_fs_demand_mutations_pit_compaction() {
     // Phase 6: real compaction and genuinely cold filesystem reopen.
     {
         let mut writer = index.writer().expect("writer");
-        writer.compact().expect("compact");
-        writer.commit().expect("commit compact");
+        let merged = writer.compact().expect("compact");
+        assert!(!merged.no_op, "I01 compaction executes");
+        assert_eq!(merged.generation, 4);
+        assert_eq!(merged.documents, 7);
+        assert_eq!(merged.segments_merged, 3);
+        let published = writer.commit().expect("commit compact");
+        assert!(published.no_op, "mutation-free local commit is a no-op");
+        assert_eq!(published.generation, 4);
+        assert_eq!(published.documents, 0);
+        assert_eq!(published.segments_added, 0);
     }
     let reopened = Index::open_with_limits(
         Arc::new(FsDirectory::open(temp.path()).expect("fs")),
@@ -3812,6 +3835,8 @@ fn perf07d_i01_real_fs_demand_mutations_pit_compaction() {
         schema: &schema,
         registry: &registry,
         mutated: true,
+        generation: Some(4),
+        view: 0,
     };
     let start = c.responses.len();
     d01_walk(
@@ -3938,4 +3963,13 @@ fn perf07d_i01_real_fs_demand_mutations_pit_compaction() {
         c.hits,
         c.cursors
     );
+    drop(c);
+    drop(old);
+    drop(new_snapshot);
+    drop(compacted);
+    drop(reopened);
+    drop(old_pit);
+    drop(index);
+    std::fs::remove_dir_all(temp.path())
+        .unwrap_or_else(|error| panic!("remove I01 workspace {}: {error}", temp.path().display()));
 }

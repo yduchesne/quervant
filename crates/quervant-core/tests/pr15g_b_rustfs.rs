@@ -1353,6 +1353,8 @@ fn perf07d_rf01_count(snapshot: &quervant_core::index::ReaderSnapshot, query: Qu
     assert!(response.hits.is_empty());
     assert!(response.next_cursor.is_none());
     assert!(response.aggregation.is_none());
+    assert_eq!(response.generation, snapshot.generation());
+    assert_eq!(response.view_ordinal, snapshot.view_ordinal());
 }
 #[test]
 #[ignore = "requires a running pinned RustFS instance"]
@@ -1468,14 +1470,23 @@ fn perf07d_rf01_real_rustfs_demand_cold_and_pit() {
             request
         });
         assert_eq!(control.total_hits, 2);
+        assert_eq!(control.generation, Some(1));
+        assert_eq!(control.view_ordinal, 0);
+        assert!(control.aggregation.is_none());
         assert_eq!(control.hits[0].key.as_str(), "a");
+        assert_eq!(control.hits[0].fields, perf07c_rf01_fields("alpha", 1));
         assert_eq!(
             control.hits[0].score.expect("legacy").to_bits(),
             old_alpha_expect[0].3.to_bits()
         );
-        if control.next_cursor.is_some() {
-            cursors += 1;
-        }
+        let token = control.next_cursor.as_ref().expect("old legacy token");
+        assert_eq!(token.last_key().as_str(), "a");
+        assert_eq!(
+            token.last_sort_values(),
+            &[quervant_core::search::SortValue::Value(FieldValue::I64(1))]
+        );
+        assert_eq!(token.last_score(), None);
+        cursors += 1;
         per_hit += control.hits.len();
         legacy += 1;
         let provider_p1 = reopened.transfer_stats().requests();
@@ -1571,10 +1582,19 @@ fn perf07d_rf01_real_rustfs_demand_cold_and_pit() {
             request
         });
         assert_eq!(control.total_hits, 1);
+        assert_eq!(control.generation, Some(2));
+        assert_eq!(control.view_ordinal, 0);
+        assert!(control.aggregation.is_none());
+        assert_eq!(control.hits[0].key.as_str(), "d");
+        assert_eq!(
+            control.hits[0].fields,
+            perf07c_rf01_fields("alpha alpha alpha", 4)
+        );
         assert_eq!(
             control.hits[0].score.expect("legacy").to_bits(),
             new_alpha_expect[0].3.to_bits()
         );
+        assert!(control.next_cursor.is_none());
         per_hit += control.hits.len();
         legacy += 1;
         let provider_p3 = g2.transfer_stats().requests();
@@ -1729,10 +1749,19 @@ fn perf07d_rf01_real_rustfs_demand_cold_and_pit() {
             request
         });
         assert_eq!(control.total_hits, 1);
+        assert_eq!(control.generation, Some(4));
+        assert_eq!(control.view_ordinal, 0);
+        assert!(control.aggregation.is_none());
+        assert_eq!(control.hits[0].key.as_str(), "d");
+        assert_eq!(
+            control.hits[0].fields,
+            perf07c_rf01_fields("alpha alpha alpha", 4)
+        );
         assert_eq!(
             control.hits[0].score.expect("legacy").to_bits(),
             new_alpha_expect[0].3.to_bits()
         );
+        assert!(control.next_cursor.is_none());
         per_hit += control.hits.len();
         legacy += 1;
         let provider_p6 = compacted.transfer_stats().requests();
