@@ -14101,6 +14101,7 @@ mod c2_tests {
             SortValue::Value(FieldValue::Keyword("z".to_owned()))
         );
         let projection = Projection::Fields(vec!["doc_id".to_owned(), "n".to_owned()]);
+        let common_score = perf07d_bm25(1, 8, 8, 1, 1.0);
         let mut rank_asc = SortField::new("rank", SortDirection::Asc);
         rank_asc.missing = MissingValuePosition::Last;
         let mut rank_desc = SortField::new("rank", SortDirection::Desc);
@@ -14144,6 +14145,9 @@ mod c2_tests {
                     request.projection = projection.clone();
                     request.demand = demand;
                     request.after = cursor.clone();
+                    crate::search::score::perf07d_observation::reset();
+                    crate::search::score::idf_observation::reset();
+                    crate::search::score::c3_score_observation::reset();
                     let response = run_with(
                         &fixture,
                         &request,
@@ -14152,6 +14156,9 @@ mod c2_tests {
                     )
                     .expect("sorted page");
                     assert_eq!(response.total_hits, 8, "sort {sort_index} page {page}");
+                    assert_eq!(response.generation, Some(2));
+                    assert_eq!(response.view_ordinal, 0);
+                    assert_eq!(response.aggregation, None);
                     assert_eq!(response.hits.len(), 2);
                     let expected = &order[page * 2..page * 2 + 2];
                     assert_eq!(
@@ -14179,14 +14186,22 @@ mod c2_tests {
                         if demand == QueryDemand::NoScores {
                             assert_eq!(hit.score, None);
                         } else {
-                            assert!(hit.score.is_some());
+                            assert_eq!(hit.score.expect("Legacy BM25").to_bits(), common_score.to_bits());
                         }
                         hits += 1;
+                    }
+                    if demand == QueryDemand::NoScores {
+                        assert_eq!(
+                            crate::search::score::perf07d_observation::score_activity(),
+                            (0, 0, 0, 0, 0, 0, 0),
+                            "sort {sort_index} page {page}: no scoring"
+                        );
                     }
                     requests += 1;
                     if page < 3 {
                         let next = response.next_cursor.as_ref().expect("continuation");
                         assert_eq!(next.last_key().as_str(), bounded_key(expected[1]));
+                        assert_eq!(next.snapshot_binding(), fixture.snapshot.binding_id());
                         assert_eq!(next.last_score(), None);
                         assert_eq!(
                             next.last_sort_values(),
@@ -14254,6 +14269,17 @@ mod c2_tests {
             )
             .expect("json sort");
             assert_eq!(response.total_hits, 8);
+            assert_eq!(response.hits.len(), 3);
+            for (i, hit) in response.hits.iter().enumerate() {
+                assert_eq!(
+                    hit.fields,
+                    vec![
+                        ("doc_id".to_owned(), FieldValues::Single(FieldValue::Keyword(bounded_key(i)))),
+                        ("n".to_owned(), FieldValues::Single(FieldValue::I64(i as i64))),
+                    ]
+                );
+                assert_eq!(hit.score, None, "MatchAll does not score");
+            }
             assert_eq!(
                 keys(&response),
                 vec![bounded_key(0), bounded_key(1), bounded_key(2)]
@@ -14262,6 +14288,7 @@ mod c2_tests {
             assert_eq!(response.view_ordinal, 0);
             assert_eq!(response.aggregation, None);
             let cursor = response.next_cursor.expect("json cursor");
+            assert_eq!(cursor.snapshot_binding(), fixture.snapshot.binding_id());
             assert_eq!(cursor.last_key().as_str(), bounded_key(2));
             assert_eq!(
                 cursor.last_sort_values(),
@@ -14292,11 +14319,26 @@ mod c2_tests {
             )
             .expect("geo sort");
             assert_eq!(response.total_hits, 8);
+            assert_eq!(response.generation, Some(2));
+            assert_eq!(response.view_ordinal, 0);
+            assert_eq!(response.aggregation, None);
+            assert_eq!(response.hits.len(), 3);
+            for (i, hit) in response.hits.iter().enumerate() {
+                assert_eq!(
+                    hit.fields,
+                    vec![
+                        ("doc_id".to_owned(), FieldValues::Single(FieldValue::Keyword(bounded_key(i)))),
+                        ("n".to_owned(), FieldValues::Single(FieldValue::I64(i as i64))),
+                    ]
+                );
+                assert_eq!(hit.score, None, "MatchAll does not score");
+            }
             assert_eq!(
                 keys(&response),
                 vec![bounded_key(0), bounded_key(1), bounded_key(2)]
             );
             let cursor = response.next_cursor.expect("geo cursor");
+            assert_eq!(cursor.snapshot_binding(), fixture.snapshot.binding_id());
             assert_eq!(cursor.last_key().as_str(), bounded_key(2));
             let [SortValue::Value(FieldValue::F64(distance))] = cursor.last_sort_values() else {
                 panic!("geo cursor tuple");
@@ -14306,7 +14348,9 @@ mod c2_tests {
             if demand == QueryDemand::NoScores {
                 assert!(response.hits.iter().all(|hit| hit.score.is_none()));
             }
-        }
+        }        assert_eq!(requests + 2 + 4, 54, "Q03 exact requests");
+        assert_eq!(hits + 12, 108, "Q03 checked hits");
+        assert_eq!(continuations + 4, 40, "Q03 continuation count");
     }
 
     fn perf07d_q04_run_aggregation(
