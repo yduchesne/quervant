@@ -4337,6 +4337,45 @@ mod c2_physical_tests {
         assert_eq!(budget.segment_bytes, 0);
         assert_eq!(budget.global_bytes, 0);
 
+        // A separately observed scored reference uses the same three-live
+        // prepared statistics and an independent scalar BM25 expression.
+        let expected = (1.0_f64 + (3.0 - 3.0 + 0.5) / (3.0 + 0.5)).ln()
+            * (1.0 * (1.2 + 1.0))
+            / (1.0 + 1.2 * (1.0 - 0.75 + 0.75 * 1.0 / 1.0));
+        crate::search::score::perf07d_observation::reset();
+        crate::search::score::idf_observation::reset();
+        c3_score_observation::reset();
+        let mut scored_budget = make_budget();
+        let mut scored_meter = make_meter();
+        let mut scored_ids = Vec::new();
+        visit_strict_term_scored_with(
+            reader,
+            &inputs.leaves,
+            &inputs.expansion,
+            &inputs.stats,
+            &inputs.positive,
+            0,
+            &live,
+            &mut scored_budget,
+            &mut scored_meter,
+            &NeverCancel,
+            |doc_id, score, _, _| {
+                assert_eq!(score.to_bits(), expected.to_bits(), "scored scalar oracle");
+                scored_ids.push(doc_id);
+                Ok(())
+            },
+        )
+        .expect("independent scored control");
+        assert_eq!(scored_ids, vec![0, 1, 2]);
+        assert_eq!(
+            crate::search::score::perf07d_observation::score_activity(),
+            (0, 0, 0, 0, 3, 0, 3),
+            "direct scored observation"
+        );
+        assert_eq!(scored_budget.segment_entries, 0);
+        assert_eq!(scored_budget.segment_bytes, 0);
+        assert_eq!(scored_budget.global_bytes, 0);
+
         // Valid generic unscored execution on the same three-live/8-physical owner.
         // It uses the exact prescribed candidate cap and proves the posting move.
         let exact_limits = SearchLimits::default()
@@ -4348,6 +4387,8 @@ mod c2_physical_tests {
         crate::search::score::idf_observation::reset();
         c3_score_observation::reset();
         test_observation::reset_scorer_calls();
+        test_observation::reset_postings_handoff();
+        c2_observation::reset();
         let mut budget = CandidateBudget::new(&exact_limits);
         let mut meter = make_meter();
         let rows = evaluate_lexical_unscored_with(
@@ -4381,6 +4422,7 @@ mod c2_physical_tests {
             (0, 0, 0, 0, 0, 0, 0)
         );
         assert_eq!(test_observation::single_term_scorer_calls(), 0);
+        assert_eq!(test_observation::generic_scorer_calls(), 0);
         assert_eq!(budget.segment_entries, 0);
         assert_eq!(budget.segment_bytes, 0);
         assert_eq!(budget.global_bytes, 0);
@@ -4424,6 +4466,12 @@ mod c2_physical_tests {
             "moved Vec retains capacity"
         );
         assert_eq!(taken, vec![(0, 1), (1, 1), (2, 1)]);
+        match &leaf_ptr[..] {
+            [LeafData::Term { terms, .. }] => {
+                assert!(terms[0].postings.is_empty(), "source postings Vec was taken");
+            }
+            _ => unreachable!(),
+        }
         drop(taken);
         drop(leaf_ptr);
         ledger_ptr
