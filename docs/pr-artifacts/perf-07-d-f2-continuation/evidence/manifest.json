@@ -1,0 +1,64 @@
+{
+  "schema_version": 1,
+  "source": {
+    "commit": "52256a96070d7d81563d3b2ad4875261d98db18c",
+    "tree": "ebda92b1aa8c49273f4f3e44067ee311d5c9ba47"
+  },
+  "files": [
+    {
+      "path": "PERF07D_F2_CONTINUATION_PLAN.md.b64",
+      "bytes": 177044,
+      "sha256": "7291df2d22b7cc4422af68ae9b13676169f15b1d1e44678a452db6bbf33da34d"
+    },
+    {
+      "path": "PERF07D_F2_CONTINUATION_REPORT.md",
+      "bytes": 2000,
+      "sha256": "24ea30f1eefefefd4bea601e4fea0cdbaafe34636fb2be696e39f327bca98696"
+    },
+    {
+      "path": "evidence/correctness-worksheet.md",
+      "bytes": 729,
+      "sha256": "60d59b62018429b9fc4eb1d6562a7f10500190ad853c5eeda011f44f7f04a55a"
+    },
+    {
+      "path": "evidence/decision-register.md",
+      "bytes": 664,
+      "sha256": "fb9aad90af8e1283065579c85a930c8767d8ba2f50b6fd1160ec71cf4b06ceb3"
+    },
+    {
+      "path": "evidence/encoding.json",
+      "bytes": 276,
+      "sha256": "353808a45409a01b8f66eb4dc5837a0a66922bc52f4c20e0e227efff04c1c966"
+    },
+    {
+      "path": "evidence/f1-corrections.md",
+      "bytes": 449,
+      "sha256": "d59893afb27d84f0e40f581a70ac663c591eb3ad32db3b96c7a0b56ccd4c8297"
+    },
+    {
+      "path": "evidence/measured-values.md",
+      "bytes": 756,
+      "sha256": "f6c2d6a45fe5bcdc9903c83b4958652aabba7689cfa5b5373f0381fa4a923f75"
+    },
+    {
+      "path": "evidence/scripts/read_coverage_totals.py",
+      "bytes": 1748,
+      "sha256": "be237e29d92d5333b46d7955a764604b3d9c4b9984a072d55d3be37a0d35df99"
+    },
+    {
+      "path": "evidence/scripts/record_command.py",
+      "bytes": 4853,
+      "sha256": "987e0330a3840c4567176668d4d96c805409ac8b21a762669115870429ff80a7"
+    },
+    {
+      "path": "evidence/source-freeze.tsv",
+      "bytes": 235,
+      "sha256": "5151eb14a891dd50873487bb7000a7c498fadcc6cb03eb8358109d1ef7a19b69"
+    },
+    {
+      "path": "evidence/source-identities.tsv",
+      "bytes": 211,
+      "sha256": "decd0716701d112c426b7ecba57bf250df39727df592da16c8aa66581f84695e"
+    }
+  ]
+}

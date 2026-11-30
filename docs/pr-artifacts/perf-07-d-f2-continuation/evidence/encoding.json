@@ -1,0 +1,11 @@
+{
+  "policy": "lossless Base64",
+  "entries": [
+    {
+      "encoded_path": "PERF07D_F2_CONTINUATION_PLAN.md.b64",
+      "decoded_bytes": 131056,
+      "sha256": "c0a7fdd1d6b0733922fc60e446e8449fa5edda63bb5c0962057496d40ee14614",
+      "round_trip_verified": true
+    }
+  ]
+}
