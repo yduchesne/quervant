@@ -6,19 +6,14 @@
   },
   "files": [
     {
-      "path": "PERF07D_F2_DETAILED_FIX_PLAN.md",
-      "bytes": 134402,
-      "sha256": "bcc80a10c22704eb6adfba4043322100a5fdd86315dd505aedd3447968c9c05a"
+      "path": "PERF07D_F2_DETAILED_FIX_PLAN.md.b64",
+      "bytes": 181562,
+      "sha256": "dc4b788aa2cfec47abc5c32e2308d7816ea01033472fe005795687c11d8049a9"
     },
     {
       "path": "PERF07D_F2_EXECUTION_REPORT.md",
       "bytes": 1290,
       "sha256": "f8047ff0d68dcf4c848436cdc978b9b5b2bbb520de7e7a6b171ada94cf415849"
-    },
-    {
-      "path": "evidence/ci-baseline/rustfs-d-named-line.txt",
-      "bytes": 1355,
-      "sha256": "6f3a27309a02f97d2b68994d3788c94169e713bcbfdfaafaaf041cc75eaf05d2"
     },
     {
       "path": "evidence/commands/b-regression.json",
@@ -142,8 +137,8 @@
     },
     {
       "path": "evidence/encoding.json",
-      "bytes": 3132,
-      "sha256": "80984710da358dafbb2cd3ab39c94f5db9a40f385821ec4edf303a03558a627f"
+      "bytes": 3413,
+      "sha256": "26a3d22c09be3597b02f1df768c4de544f0d39417726e9221523cf1264be710b"
     },
     {
       "path": "evidence/f1-corrections.md",

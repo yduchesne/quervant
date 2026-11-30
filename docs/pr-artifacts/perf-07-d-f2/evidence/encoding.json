@@ -77,6 +77,13 @@
       "decoded_bytes": 448,
       "sha256": "5b90c2922385ad70234882584bce74c57aaef8f421fd12c8586ec23c85c23876",
       "round_trip_verified": true
+    },
+    {
+      "original_path": "PERF07D_F2_DETAILED_FIX_PLAN.md",
+      "encoded_path": "PERF07D_F2_DETAILED_FIX_PLAN.md.b64",
+      "decoded_bytes": 134402,
+      "sha256": "bcc80a10c22704eb6adfba4043322100a5fdd86315dd505aedd3447968c9c05a",
+      "round_trip_verified": true
     }
   ]
 }
