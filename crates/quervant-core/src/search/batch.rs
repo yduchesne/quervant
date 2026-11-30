@@ -759,8 +759,7 @@ mod tests {
         let df = document_frequency as f64;
         let frequency = tf as f64;
         let length = document_length as f64;
-        let scalar = (1.0_f64 + (n - df + 0.5) / (df + 0.5)).ln()
-            * (frequency * (1.2 + 1.0))
+        let scalar = (1.0_f64 + (n - df + 0.5) / (df + 0.5)).ln() * (frequency * (1.2 + 1.0))
             / (frequency + 1.2 * (1.0 - 0.75 + 0.75 * length / avg_length));
         assert_eq!((scalar as f32).to_bits(), 0x3f31_7218);
         match response.slot(0).expect("slot 0") {
