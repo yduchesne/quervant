@@ -1,0 +1,11 @@
+{
+  "status": "pending_at_documentation_closeout",
+  "required_jobs": [
+    "rust",
+    "msrv",
+    "rustfs",
+    "python-benchmark-framework",
+    "benchmark-adapter-contract"
+  ],
+  "note": "Current-head hosted observation is recorded in PERF07D_TERMINAL_RECEIPT.md in task evidence; PR body is updated in place without changing the tested head."
+}
