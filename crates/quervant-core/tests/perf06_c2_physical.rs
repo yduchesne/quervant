@@ -3362,6 +3362,7 @@ struct D01Ctx<'a> {
     snapshot: &'a ReaderSnapshot,
     schema: &'a Schema,
     registry: &'a AnalyzerRegistry,
+    mutated: bool,
 }
 
 #[derive(Default)]
@@ -3369,6 +3370,27 @@ struct D01Counters {
     responses: Vec<UnifiedResponse>,
     hits: usize,
     cursors: usize,
+}
+
+fn d01_body_for(key: &str, mutated: bool) -> String {
+    if mutated && key == "s0003" {
+        "beta beta".to_owned()
+    } else {
+        scoring_body(i01_index_of(key))
+    }
+}
+
+fn d01_fields(key: &str, mutated: bool) -> Vec<(String, FieldValues)> {
+    vec![
+        (
+            "doc_id".to_owned(),
+            FieldValues::Single(FieldValue::Keyword(key.to_owned())),
+        ),
+        (
+            "body".to_owned(),
+            FieldValues::Single(FieldValue::Text(d01_body_for(key, mutated))),
+        ),
+    ]
 }
 
 fn d01_walk(
@@ -3414,15 +3436,23 @@ fn d01_walk(
         assert_eq!(response.aggregation, None, "{label}: aggregation");
         for hit in &response.hits {
             assert_eq!(hit.score, None, "{label}: no score");
-            assert_eq!(hit.fields.len(), 2, "{label}: projection");
-            assert_eq!(hit.fields[0].0, "doc_id");
-            assert_eq!(hit.fields[1].0, "body");
+            assert_eq!(
+                hit.fields,
+                d01_fields(hit.key.as_str(), ctx.mutated),
+                "{label}: projection"
+            );
             counters.hits += 1;
         }
         collected.extend(response.hits.iter().map(|hit| hit.key.as_str().to_owned()));
         if let Some(cursor) = &response.next_cursor {
+            use quervant_core::search::SortValue;
+            let last = collected.last().unwrap();
             assert_eq!(cursor.snapshot_binding(), ctx.snapshot.binding_id());
-            assert_eq!(cursor.last_key().as_str(), *collected.last().unwrap());
+            assert_eq!(cursor.last_key().as_str(), last.as_str());
+            assert_eq!(
+                cursor.last_sort_values(),
+                &[SortValue::Value(FieldValue::Keyword(last.clone()))]
+            );
             assert_eq!(cursor.last_score(), None);
             counters.cursors += 1;
         }
@@ -3496,12 +3526,24 @@ fn d01_legacy_control(
     for (rank, hit) in response.hits.iter().enumerate() {
         let index = i01_index_of(hit.key.as_str());
         assert_eq!(
+            hit.fields,
+            d01_fields(hit.key.as_str(), ctx.mutated),
+            "{label}: rank {rank} projection"
+        );
+        assert_eq!(
             hit.score.expect("legacy score").to_bits(),
             oracle(index).to_bits(),
             "{label}: rank {rank} score bits"
         );
     }
     if let Some(cursor) = &response.next_cursor {
+        use quervant_core::search::SortValue;
+        let last = *expected.last().unwrap();
+        assert_eq!(cursor.last_key().as_str(), last);
+        assert_eq!(
+            cursor.last_sort_values(),
+            &[SortValue::Value(FieldValue::Keyword(last.to_owned()))]
+        );
         assert_eq!(cursor.last_score(), None);
         counters.cursors += 1;
     }
@@ -3528,6 +3570,7 @@ fn perf07d_i01_real_fs_demand_mutations_pit_compaction() {
         snapshot: &old,
         schema: &schema,
         registry: &registry,
+        mutated: false,
     };
     let mut c = D01Counters::default();
     let mut no_scores = 0usize;
@@ -3628,6 +3671,7 @@ fn perf07d_i01_real_fs_demand_mutations_pit_compaction() {
         snapshot: &new_snapshot,
         schema: &schema,
         registry: &registry,
+        mutated: true,
     };
 
     // Phase 3: mutated first read.
@@ -3767,6 +3811,7 @@ fn perf07d_i01_real_fs_demand_mutations_pit_compaction() {
         snapshot: &compacted,
         schema: &schema,
         registry: &registry,
+        mutated: true,
     };
     let start = c.responses.len();
     d01_walk(

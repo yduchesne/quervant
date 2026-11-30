@@ -1187,48 +1187,138 @@ mod tests {
             other => panic!("unexpected slot mismatch: {other:?}"),
         }
 
-        // Private numeric proof boundary: a declared dictionary df above the
-        // effective-live count makes the proof unusable; df == live is accepted.
-        let views = vec![LiveDocsView::from_test_flags(Rc::new(vec![true, true]))];
-        let short = SnapshotLiveSummary {
-            n: 1,
-            segments: vec![SegmentLiveSummary {
-                slot_count: 2,
-                live_count: 1,
-            }],
+        // Real invalid dictionary df: ordinary reader admission succeeds; the
+        // exact helper declines the proof and the postings open exposes the
+        // authoritative mismatch.
+        use crate::segment::dictionary::{DictionaryReader, encode_dictionary};
+        use crate::segment::{
+            ContainerBuilder, ContainerKind, SectionKind, SegmentError, parse_container,
         };
+        let view = parse_container(LEGACY, &SegmentLimits::default()).expect("container");
+        let mut sections: Vec<(SectionKind, u16, u64, Vec<u8>)> = view
+            .sections()
+            .iter()
+            .map(|entry| {
+                (
+                    entry.kind,
+                    entry.flags,
+                    entry.aux,
+                    view.body(entry.kind).expect("body").to_vec(),
+                )
+            })
+            .collect();
+        let doc_count = view.doc_count();
+        let required = view.required_features().to_vec();
+        let optional = view.optional_features().to_vec();
+        let dictionary_body = view.body(SectionKind::Dictionary).expect("dictionary body");
+        let dictionary =
+            DictionaryReader::new(dictionary_body, &SegmentLimits::default()).expect("dictionary");
+        let mut fields = dictionary.fields().to_vec();
+        let (_, entries) = fields
+            .iter_mut()
+            .find(|(id, entries)| {
+                *id == field_id && entries.iter().any(|entry| entry.term == "hello")
+            })
+            .expect("title/hello field");
+        let entry = entries
+            .iter_mut()
+            .find(|entry| entry.term == "hello")
+            .expect("hello entry");
+        assert_eq!(entry.doc_freq, 2, "original dictionary df");
+        let original_offset = entry.postings_offset;
+        let original_length = entry.postings_length;
+        entry.doc_freq = 3;
+        let encoded = encode_dictionary(&fields, &SegmentLimits::default()).expect("encode");
+        for section in &mut sections {
+            if section.0 == SectionKind::Dictionary {
+                section.3 = encoded.clone();
+            }
+        }
+        let mut builder = ContainerBuilder::new(ContainerKind::Segment, doc_count);
+        for (id, version) in &required {
+            builder.require_feature(*id, *version);
+        }
+        for (id, version) in &optional {
+            builder.optional_feature(*id, *version);
+        }
+        for (kind, flags, aux, body) in sections {
+            builder.section(kind, flags, aux, body);
+        }
+        let rebuilt = builder.build().expect("rebuilt container");
+        let mutated = SegmentReader::open(rebuilt, SegmentLimits::default())
+            .expect("ordinary admission accepts dictionary df mismatch");
+        assert_eq!(mutated.doc_count(), 2);
+        let mutated_entry = mutated
+            .dictionary()
+            .expect("dictionary")
+            .lookup(field_id, "hello")
+            .expect("hello");
+        assert_eq!(mutated_entry.doc_freq, 3, "mutated declared df");
+        assert_eq!(mutated_entry.postings_offset, original_offset);
+        assert_eq!(mutated_entry.postings_length, original_length);
+        let views = vec![LiveDocsView::from_test_flags(Rc::new(vec![true, true]))];
+        let summary = prepare_live_summary(&views).expect("real summary");
+        assert_eq!(summary.n, 2);
+        assert_eq!(
+            summary
+                .verified_segment_live_count(0, 2)
+                .expect("two live slots"),
+            2
+        );
+        perf07d_observation::reset();
+        idf_observation::reset();
+        c3_score_observation::reset();
         let mut work = SearchWork::new(limits.max_total_work_units(), &NeverCancel);
         let declined = exact_term_doc_frequency(
-            &[&legacy],
+            &[&mutated],
             &views,
-            &short,
+            &summary,
             field_id,
             "hello",
             &limits,
             &mut work,
             &NeverCancel,
         )
-        .expect("declined proof");
+        .expect("real mutated proof");
         assert_eq!(declined, None);
-        let exact = SnapshotLiveSummary {
-            n: 2,
-            segments: vec![SegmentLiveSummary {
-                slot_count: 2,
-                live_count: 2,
-            }],
-        };
+        assert_eq!(
+            perf07d_observation::counts().strict_df_calls,
+            1,
+            "one real cardinality attempt"
+        );
+        assert_eq!(
+            perf07d_observation::score_activity(),
+            (0, 0, 0, 0, 0, 0, 0),
+            "no BM25 work in the proof"
+        );
+        let probe = mutated
+            .postings(field_id, "hello")
+            .expect_err("postings open rejects the df mismatch");
+        assert!(
+            matches!(
+                probe,
+                SegmentError::Corrupt {
+                    context: "postings",
+                    ref detail
+                } if detail == "dictionary doc_freq does not match posting count"
+            ),
+            "{probe:?}"
+        );
+
+        let views = vec![LiveDocsView::from_test_flags(Rc::new(vec![true, true]))];
+        let valid_summary = prepare_live_summary(&views).expect("valid summary");
         let mut work = SearchWork::new(limits.max_total_work_units(), &NeverCancel);
         let accepted = exact_term_doc_frequency(
             &[&legacy],
             &views,
-            &exact,
+            &valid_summary,
             field_id,
             "hello",
             &limits,
             &mut work,
             &NeverCancel,
         )
-        .expect("accepted proof");
+        .expect("valid proof");
         assert_eq!(accepted, Some(2));
     }
 

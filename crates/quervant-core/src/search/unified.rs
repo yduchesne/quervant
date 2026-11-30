@@ -13480,15 +13480,17 @@ mod c2_tests {
                         assert_eq!(no_scores.next_cursor, None, "{label} no cursor");
                     }
 
-                    let count_only =
-                        run_ineligible(&fixture, &UnifiedRequest::count_only(query.clone()))
-                            .expect("count only");
-                    assert_eq!(count_only.total_hits, total, "{label}");
-                    assert!(count_only.hits.is_empty(), "{label}");
-                    assert_eq!(count_only.next_cursor, None, "{label}");
-                    assert_eq!(count_only.generation, Some(2), "{label}");
-                    assert_eq!(count_only.view_ordinal, 0, "{label}");
-                    assert_eq!(count_only.aggregation, None, "{label}");
+                    if direction == SortDirection::Asc {
+                        let count_only =
+                            run_ineligible(&fixture, &UnifiedRequest::count_only(query.clone()))
+                                .expect("count only");
+                        assert_eq!(count_only.total_hits, total, "{label}");
+                        assert!(count_only.hits.is_empty(), "{label}");
+                        assert_eq!(count_only.next_cursor, None, "{label}");
+                        assert_eq!(count_only.generation, Some(2), "{label}");
+                        assert_eq!(count_only.view_ordinal, 0, "{label}");
+                        assert_eq!(count_only.aggregation, None, "{label}");
+                    }
                 }
             }
         }
@@ -13676,6 +13678,157 @@ mod c2_tests {
         assert_eq!(c2_observation::strict_routes(), 1);
         assert_eq!(keys(&healthy), keys(&forced));
         assert!(healthy.hits.iter().all(|hit| hit.score.is_none()));
+
+        // B forced validation: prime the real owner, then compare forced reads
+        // with the certified warm repeat.
+        let b_fixture = Fixture::new(&[documents(12)]);
+        {
+            let guard = b_fixture.snapshot.open_segment_reader(0).expect("guard");
+            let reader = guard.reader();
+            let field = reader.schema().field_id("grp").expect("grp");
+            let mut postings = reader
+                .postings(field, "common")
+                .expect("postings")
+                .expect("present")
+                .into_doc_freq();
+            while postings.next_with(&NeverCancel).expect("decode").is_some() {}
+        }
+        perf07b_observation::reset();
+        let b_forced = {
+            let _guard = crate::segment::postings::perf07b_observation::ForceValidationGuard::arm();
+            run_with(
+                &b_fixture,
+                &perf07d_request(term_common(), QueryDemand::NoScores, SortDirection::Asc),
+                SearchLimits::default(),
+                config,
+            )
+            .expect("B forced")
+        };
+        let b_forced_counts = perf07b_observation::counts();
+        assert_eq!(b_forced_counts.position_varints, 60);
+        assert_eq!(b_forced_counts.position_bytes, 60);
+        perf07b_observation::reset();
+        let b_warm = run_with(
+            &b_fixture,
+            &perf07d_request(term_common(), QueryDemand::NoScores, SortDirection::Asc),
+            SearchLimits::default(),
+            config,
+        )
+        .expect("B warm");
+        let b_warm_counts = perf07b_observation::counts();
+        assert_eq!(b_warm_counts.position_varints, 0);
+        assert_eq!(b_warm_counts.position_bytes, 0);
+        assert_eq!(b_warm_counts.cache_hits, 1);
+        assert_eq!(b_forced, b_warm);
+
+        // C forced-local: prepared live flags remain correct; only the physical
+        // decode/intersection work changes.
+        let c_fixture = Fixture::new(&[documents(12)]);
+        {
+            let guard = c_fixture.snapshot.open_segment_reader(0).expect("guard");
+            c_fixture
+                .snapshot
+                .prepared_effective_live_docs(0, &guard)
+                .expect("prepared live");
+        }
+        crate::segment::live_docs::reset_work_counts();
+        let c_forced = {
+            let _forced = crate::segment::live_docs::ForceCLocal::install();
+            run_with(
+                &c_fixture,
+                &perf07d_request(term_common(), QueryDemand::NoScores, SortDirection::Asc),
+                SearchLimits::default(),
+                config,
+            )
+            .expect("C forced")
+        };
+        let forced_counts = crate::segment::live_docs::capture_work_counts();
+        assert_eq!(
+            (
+                forced_counts.decode_flags,
+                forced_counts.intersection_flags,
+                forced_counts.summary_scan_flags
+            ),
+            (12, 12, 0)
+        );
+        crate::segment::live_docs::reset_work_counts();
+        let c_warm = run_with(
+            &c_fixture,
+            &perf07d_request(term_common(), QueryDemand::NoScores, SortDirection::Asc),
+            SearchLimits::default(),
+            config,
+        )
+        .expect("C warm");
+        let warm_counts = crate::segment::live_docs::capture_work_counts();
+        assert_eq!(
+            (
+                warm_counts.decode_flags,
+                warm_counts.intersection_flags,
+                warm_counts.summary_scan_flags
+            ),
+            (0, 0, 0)
+        );
+        assert_eq!(c_forced, c_warm);
+
+        // B3 allocation refusal: the real one-shot probe forces the owned-key
+        // fallback; the sticky owner and a fresh owner are compared.
+        use crate::segment::reader::{
+            B3Probe, B3ProbeOutcome, b3_build_attempts, b3_directory_builds,
+            b3_preflight_fallbacks, clear_b3_probe, reset_b3_counters, set_b3_probe,
+        };
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let b3_fixture = Fixture::new(&[documents(12)]);
+        let probe = B3ProbeReset::new();
+        clear_b3_probe();
+        reset_b3_counters();
+        b3_observation::reset();
+        reset_witnesses();
+        let fired = Rc::new(Cell::new(0usize));
+        let fired_cb = Rc::clone(&fired);
+        set_b3_probe(B3Probe::BeforeHashAllocation, move || {
+            fired_cb.set(fired_cb.get() + 1);
+            Ok(B3ProbeOutcome::RefuseAllocation)
+        });
+        let b3_refused = run_with(
+            &b3_fixture,
+            &perf07d_request(term_common(), QueryDemand::NoScores, SortDirection::Asc),
+            SearchLimits::default(),
+            linear_config(),
+        )
+        .expect("B3 refusal search");
+        assert_eq!(fired.get(), 1);
+        assert_eq!(b3_build_attempts(), 1);
+        assert_eq!(b3_directory_builds(), 0);
+        assert_eq!(b3_preflight_fallbacks(), 1);
+        assert_eq!(c2_observation::owned_key_fallback_segments(), vec![0]);
+        assert_eq!(c2_observation::strict_routes(), 1);
+        assert_eq!(physical::strict_evaluator_calls(), 1);
+        assert_eq!(physical::callbacks(), 12);
+        assert_eq!(
+            keys(&b3_refused),
+            (0..3).map(bounded_key).collect::<Vec<_>>()
+        );
+        assert!(b3_refused.hits.iter().all(|hit| hit.score.is_none()));
+        drop(probe);
+        clear_b3_probe();
+
+        let healthy_fixture = Fixture::new(&[documents(12)]);
+        reset_b3_counters();
+        b3_observation::reset();
+        reset_witnesses();
+        let b3_healthy = run_with(
+            &healthy_fixture,
+            &perf07d_request(term_common(), QueryDemand::NoScores, SortDirection::Asc),
+            SearchLimits::default(),
+            linear_config(),
+        )
+        .expect("B3 healthy");
+        assert_eq!(b3_build_attempts(), 1);
+        assert_eq!(b3_directory_builds(), 1);
+        assert_eq!(b3_preflight_fallbacks(), 0);
+        assert_eq!(keys(&b3_healthy), keys(&b3_refused));
+        assert!(b3_healthy.hits.iter().all(|hit| hit.score.is_none()));
     }
 
     fn perf07d_q03_document(index: usize) -> Document {
@@ -13719,6 +13872,41 @@ mod c2_tests {
         };
         doc.insert("tag", tag).expect("tag");
         doc
+    }
+
+    fn perf07d_q03_sort_value(sort_index: usize, index: usize) -> SortValue {
+        let keyword = |value: &str| SortValue::Value(FieldValue::Keyword(value.to_owned()));
+        let rank = match index {
+            0 => keyword("b"),
+            1 | 2 => keyword("a"),
+            3 | 7 => SortValue::Missing,
+            4 => SortValue::Null,
+            5 => keyword("é"),
+            6 => keyword("z"),
+            _ => unreachable!(),
+        };
+        match sort_index {
+            0..=3 => rank,
+            4 => match index {
+                0 | 1 | 2 => keyword("a"),
+                3 | 5 => SortValue::Missing,
+                4 => SortValue::Null,
+                6 => keyword("é"),
+                7 => keyword("b"),
+                _ => unreachable!(),
+            },
+            5 => match index {
+                0 => keyword("b"),
+                1 => keyword("a"),
+                2 => keyword("a"),
+                3 | 5 => SortValue::Missing,
+                4 => SortValue::Null,
+                6 => keyword("é"),
+                7 => keyword("b"),
+                _ => unreachable!(),
+            },
+            _ => unreachable!(),
+        }
     }
 
     #[test]
@@ -13814,7 +14002,10 @@ mod c2_tests {
                         let next = response.next_cursor.as_ref().expect("continuation");
                         assert_eq!(next.last_key().as_str(), bounded_key(expected[1]));
                         assert_eq!(next.last_score(), None);
-                        assert_eq!(next.last_sort_values().len(), 1);
+                        assert_eq!(
+                            next.last_sort_values(),
+                            &[perf07d_q03_sort_value(sort_index, expected[1])]
+                        );
                         continuations += 1;
                         cursor = Some(next.clone());
                         if sort_index == 0 && page == 0 {
@@ -14006,6 +14197,10 @@ mod c2_tests {
                 if demand == QueryDemand::CountOnly {
                     assert!(response.hits.is_empty());
                     assert!(response.next_cursor.is_none());
+                    assert_eq!(
+                        crate::search::score::perf07d_observation::score_activity(),
+                        (0, 0, 0, 0, 0, 0, 0)
+                    );
                 } else {
                     assert_eq!(
                         keys(&response),
@@ -14542,6 +14737,49 @@ mod c2_tests {
         .expect("absent count");
         assert_eq!(absent_count.total_hits, 0);
 
+        // Occurrence cap before the late positional fault.
+        let cap_limits = perf07d_q05_limits(1_000_000, 1_000_000, 5);
+        for request in [&no_scores, &count_only] {
+            reset_witnesses();
+            crate::search::score::perf07d_observation::reset();
+            crate::segment::postings::perf07b_observation::reset();
+            let result = fixture
+                .searcher(cap_limits, TopKDuplicateConfig::default())
+                .search(request, &Budgets::new(), &NeverCancel);
+            assert!(matches!(
+                result,
+                Err(SearchError::ResourceLimit {
+                    limit: 5,
+                    requested: 6
+                })
+            ));
+            let _counts = crate::segment::postings::perf07b_observation::counts();
+            assert_eq!(
+                crate::search::score::perf07d_observation::score_activity(),
+                (0, 0, 0, 0, 0, 0, 0)
+            );
+            let recovery =
+                c2_f1_run_snapshot(&fixture, &fixture.snapshot, request).expect("cap recovery");
+            assert_eq!(recovery.total_hits, 30);
+        }
+
+        // Every competing primary has one full high-limit recovery per mode.
+        for request in [&no_scores, &count_only] {
+            let malformed_recovery = c2_f1_run_snapshot(&fixture, &fixture.snapshot, request)
+                .expect("malformed recovery");
+            assert_eq!(malformed_recovery.total_hits, 30);
+            let absent_recovery =
+                c2_f1_run_snapshot(&fixture, &fixture.snapshot, &absent).expect("absent recovery");
+            assert_eq!(absent_recovery.total_hits, 0);
+            let absent_count_recovery = c2_f1_run_snapshot(
+                &fixture,
+                &fixture.snapshot,
+                &UnifiedRequest::count_only(term_absent()),
+            )
+            .expect("absent count recovery");
+            assert_eq!(absent_count_recovery.total_hits, 0);
+        }
+
         // A valid phrase still performs real positional work in NoScores.
         let phrase_fixture = Fixture::new(&[documents(6)]);
         let mut phrase = UnifiedRequest::new(
@@ -14776,10 +15014,10 @@ mod c2_tests {
     #[test]
     fn perf07d_q08_empty_singleton_and_concurrent_owners() {
         let empty = Fixture::new(&[Vec::new()]);
-        for request in [
-            UnifiedRequest::count_only(Query::MatchAll),
-            UnifiedRequest::new(Query::MatchAll, TopK::new(3).expect("top-k")),
-        ] {
+        let mut empty_no_scores =
+            UnifiedRequest::new(Query::MatchAll, TopK::new(3).expect("top-k"));
+        empty_no_scores.demand = QueryDemand::NoScores;
+        for request in [UnifiedRequest::count_only(Query::MatchAll), empty_no_scores] {
             let response = run_ineligible(&empty, &request).expect("empty snapshot");
             assert_eq!(response.total_hits, 0);
             assert!(response.hits.is_empty());

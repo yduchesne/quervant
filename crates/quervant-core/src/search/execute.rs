@@ -4060,6 +4060,16 @@ mod c2_physical_tests {
         let (_index, snapshot) = index(8);
         let guard = snapshot.open_segment_reader(0).expect("guard");
         let reader = guard.reader();
+        let pristine = reader.bytes().to_vec();
+        let grp_field = reader.schema().field_id("grp").expect("grp field");
+        let entry = reader
+            .dictionary()
+            .expect("dictionary")
+            .lookup(grp_field, "common")
+            .expect("grp/common");
+        assert_eq!(entry.doc_freq, 8);
+        let postings_offset = entry.postings_offset;
+        let postings_length = entry.postings_length;
         let readers = [reader];
 
         // Zero matches: no callbacks, no scorer/IDF/length work.
@@ -4123,6 +4133,64 @@ mod c2_physical_tests {
         )
         .expect("three-match unscored");
         assert_eq!(ids, vec![0, 1, 2]);
+
+        // Late corrupt frequency: the decoder wins before any callback.
+        let rebuilt = rebuild_with(&pristine, SectionKind::Postings, |mut body| {
+            let start = usize::try_from(postings_offset).expect("offset");
+            let end = start
+                .checked_add(usize::try_from(postings_length).expect("len"))
+                .expect("end");
+            assert_eq!(postings_length, 63);
+            assert_eq!(&body[start..start + 7], &[7, 1, 8, 8, 8, 8, 40]);
+            assert_eq!(&body[start + 7..start + 15], &[0, 1, 1, 1, 1, 1, 1, 1]);
+            assert_eq!(&body[start + 15..start + 23], &[1; 8]);
+            assert_eq!(end, start + 63);
+            body[start + 22] = 0;
+            body
+        });
+        let corrupt = SegmentReader::open(rebuilt, crate::segment::SegmentLimits::default())
+            .expect("ordinary admission");
+        let live = Rc::new(vec![true; 8]);
+        let views = vec![LiveDocsView::from_test_flags(Rc::clone(&live))];
+        let summary = prepare_live_summary(&views).expect("summary");
+        test_observation::reset_postings_handoff();
+        test_observation::reset_scorer_calls();
+        c2_observation::reset();
+        let mut budget = make_budget();
+        let mut meter = make_meter();
+        let mut late_callbacks = 0usize;
+        let late_error = visit_strict_term_unscored_with(
+            &corrupt,
+            &inputs.leaves,
+            &inputs.expansion,
+            &summary,
+            &inputs.positive,
+            0,
+            &live,
+            &mut budget,
+            &mut meter,
+            &NeverCancel,
+            |_, _, _| {
+                late_callbacks += 1;
+                Err(SearchError::CorruptIndex {
+                    detail: "X01 callback must not win".to_owned(),
+                })
+            },
+        )
+        .expect_err("late corruption must fail");
+        assert!(
+            matches!(
+                late_error,
+                SearchError::Segment(crate::segment::SegmentError::ZeroFrequency { doc_id: 7 })
+            ),
+            "{late_error:?}"
+        );
+        assert_eq!(late_callbacks, 0, "no callback before validation");
+        assert_eq!(meter.total_used(), 14, "late work charge");
+        assert_eq!(test_observation::postings_moves(), 0);
+        assert_eq!(budget.segment_entries, 0);
+        assert_eq!(budget.segment_bytes, 0);
+        assert_eq!(budget.global_bytes, 0);
 
         // Runtime shape failures use the existing typed corruption, not a panic.
         let mut leaves = inputs.leaves.clone();
@@ -4256,6 +4324,9 @@ mod c2_physical_tests {
         });
         assert_eq!(unscored_ids, scored_ids);
         assert_eq!(test_observation::single_term_scorer_calls(), 0);
+        assert_eq!(budget.segment_entries, 0);
+        assert_eq!(budget.segment_bytes, 0);
+        assert_eq!(budget.global_bytes, 0);
     }
 }
 

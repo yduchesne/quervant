@@ -758,7 +758,32 @@ mod tests {
                         .collect::<Vec<_>>(),
                     vec!["doc000000", "doc000002", "doc000004"]
                 );
-                assert!(hit.hits.iter().all(|hit| hit.score.is_some()));
+                for (rank, expected) in ["doc000000", "doc000002", "doc000004"].iter().enumerate() {
+                    let item = &hit.hits[rank];
+                    assert_eq!(item.key.as_str(), *expected);
+                    assert_eq!(
+                        item.fields,
+                        vec![
+                            (
+                                "doc_id".to_owned(),
+                                FieldValues::Single(FieldValue::Keyword((*expected).to_owned()))
+                            ),
+                            (
+                                "body".to_owned(),
+                                FieldValues::Single(FieldValue::Text("alpha beta".to_owned()))
+                            ),
+                            (
+                                "n".to_owned(),
+                                FieldValues::Single(FieldValue::I64([0i64, 2, 4][rank]))
+                            ),
+                        ]
+                    );
+                    assert_eq!(
+                        item.score.expect("legacy score").to_bits(),
+                        0x3f31_7218,
+                        "legacy public f32 score"
+                    );
+                }
                 assert!(hit.next_cursor.is_none());
             }
             other => panic!("slot 0: {other:?}"),
@@ -1013,7 +1038,7 @@ mod tests {
                 &registry,
                 &policy,
                 count_with_token,
-                Some(legacy_token)
+                Some(legacy_token.clone())
             )
             .slot(0),
             Some(PerQueryOutcome::Failure(QueryError::InvalidQuery(
@@ -1066,5 +1091,24 @@ mod tests {
                 other => panic!("fresh: {other:?}"),
             };
         assert_eq!(fresh, 8);
+
+        // Old first-page token against the fresh PIT: the shared PIT mismatch
+        // wins before cursor shape validation.
+        let mut old_token_request = request.clone();
+        old_token_request.demand = QueryDemand::NoScores;
+        assert!(matches!(
+            perf07d_pinned(
+                &fresh_pit,
+                &schema,
+                &registry,
+                &policy,
+                old_token_request,
+                Some(legacy_token)
+            )
+            .slot(0),
+            Some(PerQueryOutcome::Failure(QueryError::InvalidQuery(
+                InvalidQueryReason::CursorPitMismatch
+            )))
+        ));
     }
 }
