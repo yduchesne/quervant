@@ -119,6 +119,9 @@ pub enum InvalidQueryReason {
     InvalidSortField {
         field: String,
     },
+    InvalidDemandCombination {
+        reason: &'static str,
+    },
     UnstoredProjection {
         field: String,
     },

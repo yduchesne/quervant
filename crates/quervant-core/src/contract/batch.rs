@@ -10,7 +10,7 @@ use super::document::DocumentKey;
 use super::document::FieldValues;
 use super::error::{InvalidBatchReason, InvalidQueryReason, QueryError};
 use super::query::Query;
-use super::result::{Cursor, PitId, Projection, Sort, TopK};
+use super::result::{Cursor, PitId, Projection, QueryDemand, Sort, TopK};
 use super::schema::Schema;
 #[cfg(test)]
 use super::value::FieldValue;
@@ -27,6 +27,8 @@ pub struct QueryRequest {
     pub capabilities: CapabilityRequest,
     pub pit: Option<PitId>,
     pub cursor: Option<Cursor>,
+    /// Requested score/result work. Defaults to [`QueryDemand::Legacy`].
+    pub demand: QueryDemand,
 }
 
 impl QueryRequest {
@@ -42,6 +44,24 @@ impl QueryRequest {
             capabilities: CapabilityRequest::new(),
             pit: None,
             cursor: None,
+            demand: QueryDemand::Legacy,
+        }
+    }
+
+    /// Canonical count-only request: no hits, no sort, empty projection, no cursor.
+    #[must_use]
+    pub fn count_only(query: Query) -> Self {
+        Self {
+            query,
+            sort: Sort::default(),
+            top_k: TopK { limit: 0 },
+            aggregation: None,
+            projection: Projection::Fields(Vec::new()),
+            budgets: Budgets::new(),
+            capabilities: CapabilityRequest::new(),
+            pit: None,
+            cursor: None,
+            demand: QueryDemand::CountOnly,
         }
     }
 
@@ -80,6 +100,13 @@ impl QueryRequest {
         self.sort.validate(schema)?;
         self.top_k.validate(&self.budgets)?;
         self.projection.validate(schema)?;
+        self.demand.validate(
+            &self.query,
+            &self.sort,
+            self.top_k,
+            &self.projection,
+            self.cursor.is_some(),
+        )?;
         if let Some(aggregation) = &self.aggregation {
             aggregation.validate(schema, &self.budgets)?;
         }

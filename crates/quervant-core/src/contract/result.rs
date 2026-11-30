@@ -5,9 +5,107 @@ use std::fmt;
 use super::budget::{BudgetKind, Budgets};
 use super::document::DocumentKey;
 use super::error::{InvalidQueryReason, QueryError};
-use super::query::JsonPathExpr;
+use super::query::{JsonPathExpr, Query};
 use super::schema::Schema;
 use super::value::{GeoPoint, Timestamp};
+
+/// How much score/result work a request asks the unified executor to perform.
+///
+/// `Legacy` is the compatibility default. `NoScores` preserves exact membership,
+/// ordering, projection and demand-bound cursors while omitting BM25 work.
+/// `CountOnly` returns an exact all-match total (and any requested aggregation)
+/// without hits or a continuation cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QueryDemand {
+    #[default]
+    Legacy,
+    NoScores,
+    CountOnly,
+}
+
+impl QueryDemand {
+    /// Pure request-shape validation for the explicit demand modes.
+    ///
+    /// The caller has already validated the query, sort, top-K budget and
+    /// projection; only demand-specific combinations are checked here, in the
+    /// fixed order documented by the public contract.
+    pub(crate) fn validate(
+        self,
+        query: &Query,
+        sort: &Sort,
+        top_k: TopK,
+        projection: &Projection,
+        cursor_present: bool,
+    ) -> Result<(), QueryError> {
+        match self {
+            Self::Legacy => Ok(()),
+            Self::NoScores => {
+                if top_k.limit == 0 {
+                    return Err(InvalidQueryReason::InvalidDemandCombination {
+                        reason: "no-scores requires a positive result window",
+                    }
+                    .into());
+                }
+                if has_positive_lexical(query) && sort.fields.is_empty() {
+                    return Err(InvalidQueryReason::InvalidDemandCombination {
+                        reason: "no-scores requires an explicit sort for positive lexical queries",
+                    }
+                    .into());
+                }
+                Ok(())
+            }
+            Self::CountOnly => {
+                if top_k.limit != 0 {
+                    return Err(InvalidQueryReason::InvalidDemandCombination {
+                        reason: "count-only requires a zero result window",
+                    }
+                    .into());
+                }
+                if !sort.fields.is_empty() {
+                    return Err(InvalidQueryReason::InvalidDemandCombination {
+                        reason: "count-only requires an empty sort",
+                    }
+                    .into());
+                }
+                if projection != &Projection::Fields(Vec::new()) {
+                    return Err(InvalidQueryReason::InvalidDemandCombination {
+                        reason: "count-only requires an empty field projection",
+                    }
+                    .into());
+                }
+                if cursor_present {
+                    return Err(InvalidQueryReason::InvalidDemandCombination {
+                        reason: "count-only does not accept a cursor",
+                    }
+                    .into());
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Whether the AST has a lexical leaf reachable through an even number of `Not`
+/// nodes (the PR 7 positive-scoring eligibility rule), computed without
+/// compilation so demand/cursor validation can precede plan building.
+pub(crate) fn has_positive_lexical(query: &Query) -> bool {
+    fn walk(query: &Query, negated: bool) -> bool {
+        match query {
+            Query::Term { .. }
+            | Query::Phrase { .. }
+            | Query::Prefix { .. }
+            | Query::Glob { .. }
+            | Query::Regex { .. }
+            | Query::Fuzzy { .. } => !negated,
+            Query::And(children) | Query::Or(children) => {
+                children.iter().any(|child| walk(child, negated))
+            }
+            Query::Not(inner) => walk(inner, !negated),
+            _ => false,
+        }
+    }
+    walk(query, false)
+}
 
 /// Sort direction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

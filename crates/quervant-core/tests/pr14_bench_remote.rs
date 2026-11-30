@@ -184,6 +184,7 @@ fn request(query: Query, top_k: usize, projection: Projection, sort: Sort) -> Un
         top_k: TopK::new(top_k).unwrap(),
         projection,
         after: None,
+        demand: quervant_core::contract::result::QueryDemand::Legacy,
     }
 }
 

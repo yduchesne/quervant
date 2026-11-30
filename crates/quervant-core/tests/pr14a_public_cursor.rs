@@ -1517,6 +1517,7 @@ fn direct_unified(pit: &PitHandle, query: Query, sort: Sort, top_k: usize) -> Ve
         top_k: TopK::new(top_k).unwrap(),
         projection: Projection::Source,
         after: None,
+        demand: quervant_core::contract::result::QueryDemand::Legacy,
     };
     let response = quervant_core::search::UnifiedSearcher::new(
         pit.snapshot().as_ref(),
@@ -1635,6 +1636,7 @@ fn j05_json_wildcard_min_max_and_selector_requirement() {
         top_k: TopK::new(5).unwrap(),
         projection: Projection::Source,
         after: None,
+        demand: quervant_core::contract::result::QueryDemand::Legacy,
     };
     assert!(
         quervant_core::search::UnifiedSearcher::new(

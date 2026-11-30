@@ -192,6 +192,7 @@ fn unified(snapshot: &Arc<ReaderSnapshot>) -> UnifiedResponse {
                 top_k: TopK::new(10).unwrap(),
                 projection: quervant_core::contract::result::Projection::Source,
                 after: None,
+                demand: quervant_core::contract::result::QueryDemand::Legacy,
             },
             &Budgets::new(),
             &CancellationFlag::new(),

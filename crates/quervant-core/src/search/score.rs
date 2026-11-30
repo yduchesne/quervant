@@ -239,6 +239,111 @@ pub(crate) mod c3_score_observation {
     fn _stats_shape(_: &FieldStats<'_>) {}
 }
 
+/// PERF-07-D: test-only observation of the actual BM25/statistics work performed
+/// on this thread. It is compiled out of every non-test build and increments only
+/// at the real operation sites, never from a request mode or an expected result.
+#[cfg(test)]
+pub(crate) mod perf07d_observation {
+    use std::cell::Cell;
+
+    /// One attempt's actual operation counts.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub(crate) struct Counts {
+        pub(crate) stats_calls: u64,
+        pub(crate) field_preparations: u64,
+        pub(crate) persisted_norm_sources: u64,
+        pub(crate) legacy_reconstructions: u64,
+        pub(crate) length_lookups: u64,
+        pub(crate) strict_df_calls: u64,
+    }
+
+    thread_local! {
+        static COUNTS: Cell<Counts> = const { Cell::new(Counts {
+            stats_calls: 0,
+            field_preparations: 0,
+            persisted_norm_sources: 0,
+            legacy_reconstructions: 0,
+            length_lookups: 0,
+            strict_df_calls: 0,
+        }) };
+    }
+
+    /// Scoped observation owner. Nested guards restore the previous counts on
+    /// drop, including during unwinding.
+    pub(crate) struct Scope {
+        previous: Counts,
+    }
+
+    impl Scope {
+        pub(crate) fn new() -> Self {
+            let previous = COUNTS.with(Cell::get);
+            Self { previous }
+        }
+    }
+
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            COUNTS.with(|value| value.set(self.previous));
+        }
+    }
+
+    pub(crate) fn reset() {
+        COUNTS.with(|value| value.set(Counts::default()));
+    }
+
+    pub(crate) fn counts() -> Counts {
+        COUNTS.with(Cell::get)
+    }
+
+    fn update(update: impl FnOnce(&mut Counts)) {
+        COUNTS.with(|value| {
+            let mut counts = value.get();
+            update(&mut counts);
+            value.set(counts);
+        });
+    }
+
+    pub(crate) fn note_stats_call() {
+        update(|counts| counts.stats_calls = counts.stats_calls.saturating_add(1));
+    }
+
+    pub(crate) fn note_field_preparation() {
+        update(|counts| {
+            counts.field_preparations = counts.field_preparations.saturating_add(1);
+        });
+    }
+
+    pub(crate) fn note_persisted_norm_source() {
+        update(|counts| {
+            counts.persisted_norm_sources = counts.persisted_norm_sources.saturating_add(1);
+        });
+    }
+
+    pub(crate) fn note_legacy_reconstruction() {
+        update(|counts| {
+            counts.legacy_reconstructions = counts.legacy_reconstructions.saturating_add(1);
+        });
+    }
+
+    pub(crate) fn note_length_lookup() {
+        update(|counts| counts.length_lookups = counts.length_lookups.saturating_add(1));
+    }
+
+    /// Complete observed score activity in the fixed contract order.
+    pub(crate) fn score_activity() -> (u64, u64, u64, u64, u64, u64, u64) {
+        let counts = counts();
+        (
+            counts.stats_calls,
+            counts.field_preparations,
+            counts.persisted_norm_sources,
+            counts.legacy_reconstructions,
+            counts.length_lookups,
+            super::idf_observation::count(),
+            super::c3_score_observation::calls() as u64,
+        )
+    }
+}
+
 /// How one segment's lengths for one field are sourced.
 pub(crate) enum SegmentLengths<'a> {
     /// Immutable persisted norms (physical-doc order).
@@ -285,6 +390,8 @@ impl std::fmt::Debug for FieldStats<'_> {
 impl FieldStats<'_> {
     /// Field length for a physical doc in a segment (0 if the field is absent).
     pub(crate) fn length(&self, segment: usize, doc_id: u64) -> u64 {
+        #[cfg(test)]
+        perf07d_observation::note_length_lookup();
         match self.lengths.get(segment) {
             Some(SegmentLengths::Persisted(lengths)) => {
                 lengths.get(doc_id as usize).copied().unwrap_or(0)
@@ -555,6 +662,8 @@ pub(crate) fn compute_stats<'a>(
     work: &mut SearchWork<'_>,
     cancel: &dyn Cancellation,
 ) -> SearchResult<SnapshotStats<'a>> {
+    #[cfg(test)]
+    perf07d_observation::note_stats_call();
     // PERF-07-C: this remains the single initial per-bitmap pass, but now copies
     // the exact count prepared alongside complete live data instead of recounting
     // every flag. The query-local numeric summary and checked global sum remain.
@@ -583,6 +692,8 @@ pub(crate) fn compute_stats<'a>(
     let mut fields: BTreeMap<u32, FieldStats<'a>> = BTreeMap::new();
 
     for field_id in scoring_field_ids {
+        #[cfg(test)]
+        perf07d_observation::note_field_preparation();
         let mut stats = FieldStats {
             n,
             avgdl: 0.0,
@@ -615,6 +726,8 @@ pub(crate) fn compute_stats<'a>(
                 .and_then(|norms| norms.field(*field_id));
             match persisted {
                 Some(norms) => {
+                    #[cfg(test)]
+                    perf07d_observation::note_persisted_norm_source();
                     let segment_live = &live[segment_index];
                     let all_live = segment_live.all_live();
                     if all_live {
@@ -702,6 +815,8 @@ pub(crate) fn compute_stats<'a>(
                         .push(SegmentLengths::Persisted(norms.lengths()));
                 }
                 None => {
+                    #[cfg(test)]
+                    perf07d_observation::note_legacy_reconstruction();
                     // Legacy segment: reconstruct this field's lengths and totals
                     // from all of its postings, with the same bounds as before.
                     let segment_live = &live[segment_index];

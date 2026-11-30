@@ -84,6 +84,7 @@ fn main() -> Result<(), String> {
         top_k: TopK::new(k).map_err(|e| e.to_string())?,
         projection: Projection::Fields(vec!["doc_id".to_owned(), "body".to_owned(), "payload".to_owned()]),
         after: None,
+        demand: quervant_core::contract::result::QueryDemand::Legacy,
     };
     let probe_schema = schema();
     let registry = AnalyzerRegistry::builtin();

@@ -414,6 +414,7 @@ fn execute_slot(
         top_k: query.top_k,
         projection: query.projection.clone(),
         after,
+        demand: query.demand,
     };
     let (response, retained) = searcher.search_with_batch_aggregation_retained(
         &request,

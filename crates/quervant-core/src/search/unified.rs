@@ -25,7 +25,7 @@ use crate::contract::budget::Budgets;
 use crate::contract::document::{Cardinality, DocumentKey, FieldValues};
 use crate::contract::error::{InvalidQueryReason, QueryError};
 use crate::contract::query::Query;
-use crate::contract::result::{Projection, Sort, TopK};
+use crate::contract::result::{Projection, QueryDemand, Sort, TopK, has_positive_lexical};
 use crate::contract::schema::Schema;
 use crate::contract::value::{FieldType, FieldValue};
 use crate::index::{
@@ -100,6 +100,8 @@ pub struct UnifiedRequest {
     pub projection: Projection,
     /// Snapshot-bound continuation token from a previous page.
     pub after: Option<UnifiedCursor>,
+    /// Requested score/result work. Defaults to [`QueryDemand::Legacy`].
+    pub demand: QueryDemand,
 }
 
 impl UnifiedRequest {
@@ -111,6 +113,20 @@ impl UnifiedRequest {
             top_k,
             projection: Projection::Source,
             after: None,
+            demand: QueryDemand::Legacy,
+        }
+    }
+
+    /// Canonical count-only request: no hits, no sort, empty projection, no cursor.
+    #[must_use]
+    pub fn count_only(query: Query) -> Self {
+        Self {
+            query,
+            sort: Sort::default(),
+            top_k: TopK { limit: 0 },
+            projection: Projection::Fields(Vec::new()),
+            after: None,
+            demand: QueryDemand::CountOnly,
         }
     }
 }
@@ -489,6 +505,13 @@ impl<'a> UnifiedSearcher<'a> {
         request.sort.validate(self.schema)?;
         request.top_k.validate(budgets)?;
         request.projection.validate(self.schema)?;
+        request.demand.validate(
+            &request.query,
+            &request.sort,
+            request.top_k,
+            &request.projection,
+            request.after.is_some(),
+        )?;
         let projection = ProjectionPlan::compile(&request.projection, self.schema)?;
         let mut ledger = ProjectionLedger::new(self.limits.max_total_candidate_bytes());
         self.execute_unified(
@@ -520,7 +543,7 @@ impl<'a> UnifiedSearcher<'a> {
         let bindings =
             crate::analysis::SchemaAnalyzerBindings::resolve(self.schema, self.registry)?;
         let codec = crate::segment::CodecSchema::from_contract(self.schema, &bindings)?;
-        let scoring = has_positive_lexical(&request.query);
+        let scoring = request.demand == QueryDemand::Legacy && has_positive_lexical(&request.query);
         let fingerprint = unified_cursor::fingerprint(&request.query, &codec, &request.sort);
         if let Some(cursor) = &request.after {
             validate_cursor(
@@ -1744,28 +1767,6 @@ struct SelectedHit {
     key: DocumentKey,
     score: Option<f64>,
     sort_tuple: Vec<SortValue>,
-}
-
-/// Whether the AST has a lexical leaf reachable through an even number of `Not`
-/// nodes (the PR 7 positive-scoring eligibility rule), computed without
-/// compilation so cursor validation can precede plan building.
-fn has_positive_lexical(query: &Query) -> bool {
-    fn walk(query: &Query, negated: bool) -> bool {
-        match query {
-            Query::Term { .. }
-            | Query::Phrase { .. }
-            | Query::Prefix { .. }
-            | Query::Glob { .. }
-            | Query::Regex { .. }
-            | Query::Fuzzy { .. } => !negated,
-            Query::And(children) | Query::Or(children) => {
-                children.iter().any(|child| walk(child, negated))
-            }
-            Query::Not(inner) => walk(inner, !negated),
-            _ => false,
-        }
-    }
-    walk(query, false)
 }
 
 fn default_relevance_cmp(a: &SelectedHit, b: &SelectedHit) -> Ordering {
@@ -4272,7 +4273,7 @@ mod tests {
     }
 
     fn c3_alpha_request(top_k: usize) -> UnifiedRequest {
-        use crate::contract::result::{Projection, Sort, TopK};
+        use crate::contract::result::{Projection, QueryDemand, Sort, TopK};
         use crate::contract::value::FieldValue;
         UnifiedRequest {
             query: Query::Term {
@@ -4283,6 +4284,7 @@ mod tests {
             top_k: TopK::new(top_k).unwrap(),
             projection: Projection::Source,
             after: None,
+            demand: QueryDemand::Legacy,
         }
     }
     #[test]
@@ -4689,7 +4691,7 @@ mod tests {
         use crate::analysis::NeverCancel;
         use crate::contract::budget::{BudgetKind, Budgets};
         use crate::contract::error::QueryError;
-        use crate::contract::result::{Projection, Sort, TopK};
+        use crate::contract::result::{Projection, QueryDemand, Sort, TopK};
         use crate::contract::value::FieldValue;
 
         let (schema, registry, index) = c3_build_index();
@@ -4703,6 +4705,7 @@ mod tests {
             top_k: TopK::new(2).unwrap(),
             projection: Projection::Source,
             after: None,
+            demand: QueryDemand::Legacy,
         };
         let standalone =
             UnifiedSearcher::new(&snapshot, &schema, &registry, SearchLimits::default())
@@ -5094,6 +5097,7 @@ mod tests {
             top_k: TopK::new(top_k).unwrap(),
             projection: Projection::Source,
             after: None,
+            demand: QueryDemand::Legacy,
         }
     }
 
@@ -5561,6 +5565,7 @@ mod tests {
             top_k: TopK::new(top_k).unwrap(),
             projection: Projection::Source,
             after: None,
+            demand: QueryDemand::Legacy,
         }
     }
 
@@ -12952,6 +12957,91 @@ mod c2_tests {
         (0..count)
             .map(|index| document_with_body(index, 1 + index % 4, index % 5))
             .collect()
+    }
+
+    #[test]
+    fn perf07d_r01_no_score_omits_bm25_preparation() {
+        use crate::search::score::{c3_score_observation, idf_observation, perf07d_observation};
+
+        let fixture = Fixture::new(&[body_documents(12)]);
+        let mut request = request_asc(term_body(), 3);
+        let legacy = run_with(
+            &fixture,
+            &request,
+            SearchLimits::default(),
+            exact_set_config_threshold_one(),
+        )
+        .expect("legacy search");
+        assert_eq!(legacy.total_hits, 12);
+        assert_eq!(keys(&legacy), vec!["doc000000", "doc000001", "doc000002"]);
+        assert_eq!(
+            bits(&legacy),
+            vec![0x3fad3912aebff795, 0x3fae19f47670934a, 0x3fae67f34f37ac9f,]
+        );
+
+        request.demand = QueryDemand::NoScores;
+        let _scope = perf07d_observation::Scope::new();
+        perf07d_observation::reset();
+        idf_observation::reset();
+        c3_score_observation::reset();
+        reset_witnesses();
+        let response = run_with(
+            &fixture,
+            &request,
+            SearchLimits::default(),
+            exact_set_config_threshold_one(),
+        )
+        .expect("no-score search");
+        let observed = perf07d_observation::counts();
+        assert_eq!(
+            (
+                observed.field_preparations,
+                idf_observation::count(),
+                c3_score_observation::calls(),
+            ),
+            (0, 0, 0),
+            "PERF07D R01 no-score warm preparation"
+        );
+
+        assert_eq!(response.total_hits, 12);
+        assert_eq!(keys(&response), vec!["doc000000", "doc000001", "doc000002"]);
+        for (hit, index) in response.hits.iter().zip(0..3usize) {
+            assert_eq!(hit.score, None, "no-score hit {index}");
+            assert_eq!(
+                hit.fields,
+                vec![(
+                    "doc_id".to_owned(),
+                    FieldValues::Single(FieldValue::Keyword(bounded_key(index))),
+                )]
+            );
+        }
+        assert_eq!(response.generation, Some(1));
+        assert_eq!(response.view_ordinal, 0);
+        assert_eq!(response.aggregation, None);
+        let cursor = response.next_cursor.as_ref().expect("continuation");
+        assert_eq!(cursor.snapshot_binding(), fixture.snapshot.binding_id());
+        assert_eq!(cursor.last_key().as_str(), "doc000002");
+        assert_eq!(
+            cursor.last_sort_values(),
+            &[SortValue::Value(FieldValue::Keyword(
+                "doc000002".to_owned()
+            ))]
+        );
+        assert_eq!(cursor.last_score(), None);
+        assert_eq!(observed.stats_calls, 0, "stats calls");
+        assert_eq!(observed.persisted_norm_sources, 0, "persisted norm sources");
+        assert_eq!(observed.legacy_reconstructions, 0, "legacy reconstructions");
+        assert_eq!(observed.length_lookups, 0, "length lookups");
+        assert_eq!(
+            perf07d_observation::score_activity(),
+            (0, 0, 0, 0, 0, 0, 0),
+            "complete no-score activity"
+        );
+        assert_eq!(observed.strict_df_calls, 1, "strict df helper calls");
+        assert_eq!(c2_observation::strict_routes(), 1, "strict route");
+        assert_eq!(physical::strict_evaluator_calls(), 1, "strict evaluator");
+        assert_eq!(c3_observation::deferred_routes(), 0, "no deferred route");
+        assert_eq!(c3_score_observation::calls(), 0, "no scorer calls");
     }
 
     #[test]
