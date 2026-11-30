@@ -750,8 +750,18 @@ mod tests {
     fn perf07d_batch_verify(response: &BatchQueryResponse, response_limit: u64, r: u64) {
         assert!(response.slot(5).is_none(), "exactly five slots");
         // Independent f64 scalar oracle, rounded only at the public f32 boundary.
-        let scalar = (1.0_f64 + (20.0 - 10.0 + 0.5) / (10.0 + 0.5)).ln() * (1.0 * (1.2 + 1.0))
-            / (1.0 + 1.2 * (1.0 - 0.75 + 0.75 * 2.0 / 2.0));
+        let live_docs = 20u64;
+        let document_frequency = 10u64;
+        let tf = 1u64;
+        let document_length = 2u64;
+        let avg_length = 2.0_f64;
+        let n = live_docs as f64;
+        let df = document_frequency as f64;
+        let frequency = tf as f64;
+        let length = document_length as f64;
+        let scalar = (1.0_f64 + (n - df + 0.5) / (df + 0.5)).ln()
+            * (frequency * (1.2 + 1.0))
+            / (frequency + 1.2 * (1.0 - 0.75 + 0.75 * length / avg_length));
         assert_eq!((scalar as f32).to_bits(), 0x3f31_7218);
         match response.slot(0).expect("slot 0") {
             PerQueryOutcome::Success(hit) => {
