@@ -13397,11 +13397,8 @@ mod c2_tests {
 
         let mut legacy_cursor: Option<UnifiedCursor> = None;
         let mut no_scores_cursor: Option<UnifiedCursor> = None;
-        let mut first_responses: Vec<(
-            UnifiedResponse,
-            UnifiedResponse,
-            Option<UnifiedResponse>,
-        )> = Vec::new();
+        let mut first_responses: Vec<(UnifiedResponse, UnifiedResponse, Option<UnifiedResponse>)> =
+            Vec::new();
         let mut response_row = 0usize;
         let mut request_count = 0usize;
         for repeat in 0..2 {
@@ -13461,9 +13458,9 @@ mod c2_tests {
                         assert_eq!(cursor.snapshot_binding(), fixture.snapshot.binding_id());
                         assert_eq!(
                             cursor.last_sort_values(),
-                            &[SortValue::Value(FieldValue::Keyword(
-                                bounded_key(*page.last().unwrap())
-                            ))]
+                            &[SortValue::Value(FieldValue::Keyword(bounded_key(
+                                *page.last().unwrap()
+                            )))]
                         );
                         assert_eq!(cursor.last_score(), None, "{label} legacy cursor score");
                     } else {
@@ -13506,9 +13503,9 @@ mod c2_tests {
                         assert_eq!(cursor.snapshot_binding(), fixture.snapshot.binding_id());
                         assert_eq!(
                             cursor.last_sort_values(),
-                            &[SortValue::Value(FieldValue::Keyword(
-                                bounded_key(*page.last().unwrap())
-                            ))]
+                            &[SortValue::Value(FieldValue::Keyword(bounded_key(
+                                *page.last().unwrap()
+                            )))]
                         );
                         assert_eq!(cursor.last_score(), None);
                         if repeat == 0 && direction == SortDirection::Asc && legacy_cursor.is_none()
@@ -13550,7 +13547,10 @@ mod c2_tests {
                         } else {
                             let expected = &first_responses[response_row];
                             assert_eq!(legacy, expected.0, "{label}: repeated Legacy response");
-                            assert_eq!(no_scores, expected.1, "{label}: repeated NoScores response");
+                            assert_eq!(
+                                no_scores, expected.1,
+                                "{label}: repeated NoScores response"
+                            );
                             assert_eq!(
                                 Some(count_only),
                                 expected.2,
@@ -13569,7 +13569,11 @@ mod c2_tests {
                 }
             }
             if repeat == 0 {
-                assert_eq!(first_responses.len(), 20, "ten query shapes times two directions");
+                assert_eq!(
+                    first_responses.len(),
+                    20,
+                    "ten query shapes times two directions"
+                );
                 response_row = 0;
             }
         }
@@ -14186,7 +14190,10 @@ mod c2_tests {
                         if demand == QueryDemand::NoScores {
                             assert_eq!(hit.score, None);
                         } else {
-                            assert_eq!(hit.score.expect("Legacy BM25").to_bits(), common_score.to_bits());
+                            assert_eq!(
+                                hit.score.expect("Legacy BM25").to_bits(),
+                                common_score.to_bits()
+                            );
                         }
                         hits += 1;
                     }
@@ -14274,8 +14281,14 @@ mod c2_tests {
                 assert_eq!(
                     hit.fields,
                     vec![
-                        ("doc_id".to_owned(), FieldValues::Single(FieldValue::Keyword(bounded_key(i)))),
-                        ("n".to_owned(), FieldValues::Single(FieldValue::I64(i as i64))),
+                        (
+                            "doc_id".to_owned(),
+                            FieldValues::Single(FieldValue::Keyword(bounded_key(i)))
+                        ),
+                        (
+                            "n".to_owned(),
+                            FieldValues::Single(FieldValue::I64(i as i64))
+                        ),
                     ]
                 );
                 assert_eq!(hit.score, None, "MatchAll does not score");
@@ -14327,8 +14340,14 @@ mod c2_tests {
                 assert_eq!(
                     hit.fields,
                     vec![
-                        ("doc_id".to_owned(), FieldValues::Single(FieldValue::Keyword(bounded_key(i)))),
-                        ("n".to_owned(), FieldValues::Single(FieldValue::I64(i as i64))),
+                        (
+                            "doc_id".to_owned(),
+                            FieldValues::Single(FieldValue::Keyword(bounded_key(i)))
+                        ),
+                        (
+                            "n".to_owned(),
+                            FieldValues::Single(FieldValue::I64(i as i64))
+                        ),
                     ]
                 );
                 assert_eq!(hit.score, None, "MatchAll does not score");
@@ -14348,7 +14367,8 @@ mod c2_tests {
             if demand == QueryDemand::NoScores {
                 assert!(response.hits.iter().all(|hit| hit.score.is_none()));
             }
-        }        assert_eq!(requests + 2 + 4, 54, "Q03 exact requests");
+        }
+        assert_eq!(requests + 2 + 4, 54, "Q03 exact requests");
         assert_eq!(hits + 12, 108, "Q03 checked hits");
         assert_eq!(continuations + 4, 40, "Q03 continuation count");
     }
@@ -14404,14 +14424,15 @@ mod c2_tests {
         };
         let aggregations = [("count", count), ("sum", sum), ("group", grouped)];
         let alpha_score = perf07d_bm25(1, 10, 20, 2, 2.0);
-        let assert_count_shape = |response: &UnifiedResponse, total: u64, generation: Option<u64>| {
-            assert_eq!(response.total_hits, total);
-            assert_eq!(response.generation, generation);
-            assert_eq!(response.view_ordinal, 0);
-            assert_eq!(response.aggregation, None);
-            assert!(response.hits.is_empty());
-            assert!(response.next_cursor.is_none());
-        };
+        let assert_count_shape =
+            |response: &UnifiedResponse, total: u64, generation: Option<u64>| {
+                assert_eq!(response.total_hits, total);
+                assert_eq!(response.generation, generation);
+                assert_eq!(response.view_ordinal, 0);
+                assert_eq!(response.aggregation, None);
+                assert!(response.hits.is_empty());
+                assert!(response.next_cursor.is_none());
+            };
 
         for (label, aggregation) in &aggregations {
             for demand in [
@@ -14454,7 +14475,10 @@ mod c2_tests {
                             );
                         }
                     }
-                    let cursor = response.next_cursor.as_ref().expect("aggregation continuation");
+                    let cursor = response
+                        .next_cursor
+                        .as_ref()
+                        .expect("aggregation continuation");
                     assert_eq!(cursor.snapshot_binding(), fixture.snapshot.binding_id());
                     assert_eq!(cursor.last_key().as_str(), bounded_key(14));
                     assert_eq!(
@@ -14597,11 +14621,13 @@ mod c2_tests {
         let new_common = run_ineligible(&updated, &UnifiedRequest::count_only(term_common()))
             .expect("new common");
         assert_count_shape(&new_common, 0, Some(2));
-        let old_common = old_searcher.search(
-            &UnifiedRequest::count_only(term_common()),
-            &Budgets::new(),
-            &NeverCancel,
-        ).expect("old common");
+        let old_common = old_searcher
+            .search(
+                &UnifiedRequest::count_only(term_common()),
+                &Budgets::new(),
+                &NeverCancel,
+            )
+            .expect("old common");
         assert_count_shape(&old_common, 1, Some(1));
 
         // Lazy doc-key corruption: CountOnly needs no keys; NoScores demanding
@@ -14913,7 +14939,10 @@ mod c2_tests {
                 p,
                 "{demand:?} forced P"
             );
-            assert_eq!(forced_response, healthy, "Q05 forced-C full response parity");
+            assert_eq!(
+                forced_response, healthy,
+                "Q05 forced-C full response parity"
+            );
 
             for cancel_at in 1..=p {
                 let normal = CancelAfter {
@@ -15026,17 +15055,23 @@ mod c2_tests {
             let reader = crate::segment::SegmentReader::open(
                 bytes,
                 crate::segment::SegmentLimits::default(),
-            ).expect("position-corrupt ordinary admission");
+            )
+            .expect("position-corrupt ordinary admission");
             let field = reader.schema().field_id("grp").expect("grp field");
-            let mut postings = reader.postings(field, "common")
-                .expect("ordinary lookup").expect("ordinary postings");
+            let mut postings = reader
+                .postings(field, "common")
+                .expect("ordinary lookup")
+                .expect("ordinary postings");
             for doc_id in 0..29u64 {
-                let posting = postings.next_with(&NeverCancel)
-                    .expect("healthy prefix").expect("posting exists");
+                let posting = postings
+                    .next_with(&NeverCancel)
+                    .expect("healthy prefix")
+                    .expect("posting exists");
                 assert_eq!(posting.doc_id, doc_id);
                 assert_eq!(posting.freq, 1);
             }
-            let error = postings.next_with(&NeverCancel)
+            let error = postings
+                .next_with(&NeverCancel)
                 .expect_err("late positional fault");
             assert!(
                 matches!(
@@ -15446,11 +15481,16 @@ mod c2_tests {
         // return the complete successful public response without score work.
         use crate::search::score::c3_score_observation::{StatFault, StatFaultArm};
         for fault in [StatFault::DfAboveN, StatFault::MissingIdf] {
-            for demand in [QueryDemand::Legacy, QueryDemand::NoScores, QueryDemand::CountOnly] {
+            for demand in [
+                QueryDemand::Legacy,
+                QueryDemand::NoScores,
+                QueryDemand::CountOnly,
+            ] {
                 let request = if demand == QueryDemand::CountOnly {
                     UnifiedRequest::count_only(term_common())
                 } else {
-                    let mut request = UnifiedRequest::new(term_common(), TopK::new(3).expect("top-k"));
+                    let mut request =
+                        UnifiedRequest::new(term_common(), TopK::new(3).expect("top-k"));
                     request.sort = doc_id_sort(SortDirection::Asc, MissingValuePosition::Last);
                     request.demand = demand;
                     request
@@ -15465,7 +15505,10 @@ mod c2_tests {
                 if demand == QueryDemand::Legacy {
                     match (fault, result) {
                         (StatFault::DfAboveN, Err(SearchError::InvalidScore { detail })) => {
-                            assert_eq!(detail, "document frequency exceeds the live-document count");
+                            assert_eq!(
+                                detail,
+                                "document frequency exceeds the live-document count"
+                            );
                         }
                         (StatFault::MissingIdf, Err(SearchError::CorruptIndex { detail })) => {
                             assert_eq!(detail, "prepared BM25 IDF missing for valid term");
@@ -15487,7 +15530,10 @@ mod c2_tests {
                         assert!(response.hits.is_empty());
                         assert!(response.next_cursor.is_none());
                     } else {
-                        assert_eq!(keys(&response), vec![bounded_key(0), bounded_key(1), bounded_key(2)]);
+                        assert_eq!(
+                            keys(&response),
+                            vec![bounded_key(0), bounded_key(1), bounded_key(2)]
+                        );
                         assert!(response.hits.iter().all(|hit| hit.score.is_none()));
                         let cursor = response.next_cursor.expect("scoreless page continues");
                         assert_eq!(cursor.snapshot_binding(), native.snapshot.binding_id());
@@ -15557,20 +15603,25 @@ mod c2_tests {
         // An independent ordinary decoder must see the genuine late fault;
         // query owners below do not inherit its cursor/certificate state.
         let ordinary = SegmentReader::open(
-            u12_rebuilt.clone(), crate::segment::SegmentLimits::default(),
-        ).expect("normless ordinary admission");
+            u12_rebuilt.clone(),
+            crate::segment::SegmentLimits::default(),
+        )
+        .expect("normless ordinary admission");
         assert!(ordinary.field_norms().is_none());
         drop(ordinary);
         u12_probe_final_posting(&u12_rebuilt);
         let u12_snapshot = c2_f1_snapshot(
-            "perf07d-q07-normless-legacy", &u12_copy, u12_rebuilt.clone()
+            "perf07d-q07-normless-legacy",
+            &u12_copy,
+            u12_rebuilt.clone(),
         );
         let u12_noscores_snapshot = c2_f1_snapshot(
-            "perf07d-q07-normless-noscores", &u12_copy, u12_rebuilt.clone()
+            "perf07d-q07-normless-noscores",
+            &u12_copy,
+            u12_rebuilt.clone(),
         );
-        let u12_count_snapshot = c2_f1_snapshot(
-            "perf07d-q07-normless-count", &u12_copy, u12_rebuilt
-        );
+        let u12_count_snapshot =
+            c2_f1_snapshot("perf07d-q07-normless-count", &u12_copy, u12_rebuilt);
         assert_eq!(u12_snapshot.generation(), None);
         assert_eq!(u12_snapshot.view_ordinal(), 0);
 
@@ -15596,10 +15647,9 @@ mod c2_tests {
         let mut no_scores_other = request_asc(other.clone(), 3);
         no_scores_other.projection = perf07d_projection();
         no_scores_other.demand = QueryDemand::NoScores;
-        let no_scores_response = c2_f1_run_snapshot(
-            &u12_fixture, &u12_noscores_snapshot, &no_scores_other
-        )
-            .expect("no-scores normless");
+        let no_scores_response =
+            c2_f1_run_snapshot(&u12_fixture, &u12_noscores_snapshot, &no_scores_other)
+                .expect("no-scores normless");
         assert_eq!(no_scores_response.total_hits, 2);
         assert_eq!(no_scores_response.generation, None);
         assert_eq!(no_scores_response.view_ordinal, 0);
@@ -15875,7 +15925,10 @@ mod c2_tests {
                 assert_eq!(no_scores.generation, Some(1));
                 assert_eq!(no_scores.view_ordinal, 0);
                 assert_eq!(no_scores.aggregation, None);
-                assert_eq!(keys(&no_scores), vec![bounded_key(0), bounded_key(1), bounded_key(2)]);
+                assert_eq!(
+                    keys(&no_scores),
+                    vec![bounded_key(0), bounded_key(1), bounded_key(2)]
+                );
                 for (index, hit) in no_scores.hits.iter().enumerate() {
                     assert_eq!(hit.score, None);
                     assert_eq!(
@@ -15921,7 +15974,10 @@ mod c2_tests {
         for worker in workers {
             let response_pair = worker.join().expect("worker");
             if let Some(expected) = &reference {
-                assert_eq!(&response_pair, expected, "independent worker response equality");
+                assert_eq!(
+                    &response_pair, expected,
+                    "independent worker response equality"
+                );
             } else {
                 reference = Some(response_pair);
             }
@@ -15936,7 +15992,10 @@ mod c2_tests {
         assert_eq!(parent.generation, Some(1));
         assert_eq!(parent.view_ordinal, 0);
         assert_eq!(parent.aggregation, None);
-        assert_eq!(keys(&parent), vec![bounded_key(0), bounded_key(1), bounded_key(2)]);
+        assert_eq!(
+            keys(&parent),
+            vec![bounded_key(0), bounded_key(1), bounded_key(2)]
+        );
         assert!(parent.hits.iter().all(|hit| hit.score.is_some()));
         assert!(parent.next_cursor.is_some());
         assert!(
