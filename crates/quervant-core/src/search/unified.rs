@@ -13888,7 +13888,7 @@ mod c2_tests {
         match sort_index {
             0..=3 => rank,
             4 => match index {
-                0 | 1 | 2 => keyword("a"),
+                0..=2 => keyword("a"),
                 3 | 5 => SortValue::Missing,
                 4 => SortValue::Null,
                 6 => keyword("é"),
