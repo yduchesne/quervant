@@ -1,0 +1,47 @@
+{
+  "after": {
+    "head": "69d56ecf7dbc3fc50d0195cd8e8a616f5d439aac",
+    "tracked_status": "",
+    "tree": "4f3edd2f2456074868af40cc7aacef9d1e72f8d5",
+    "unexpected_untracked": [],
+    "untracked_paths": [
+      "docs/pr-artifacts/perf-06-b/evidence/f2-ci-status.txt",
+      "docs/pr-artifacts/perf-07-d-f2/PERF07D_F2_DETAILED_FIX_PLAN.md",
+      "docs/pr-artifacts/perf-07-d-f2/evidence/scripts/read_coverage_totals.py",
+      "docs/pr-artifacts/perf-07-d-f2/evidence/scripts/record_command.py"
+    ]
+  },
+  "argv": [
+    "cargo",
+    "+1.98.1",
+    "check",
+    "--locked",
+    "--manifest-path",
+    "benchmarks/pr15i_b/selected_probe/Cargo.toml"
+  ],
+  "before": {
+    "head": "69d56ecf7dbc3fc50d0195cd8e8a616f5d439aac",
+    "tracked_status": "",
+    "tree": "4f3edd2f2456074868af40cc7aacef9d1e72f8d5",
+    "unexpected_untracked": [],
+    "untracked_paths": [
+      "docs/pr-artifacts/perf-06-b/evidence/f2-ci-status.txt",
+      "docs/pr-artifacts/perf-07-d-f2/PERF07D_F2_DETAILED_FIX_PLAN.md",
+      "docs/pr-artifacts/perf-07-d-f2/evidence/scripts/read_coverage_totals.py",
+      "docs/pr-artifacts/perf-07-d-f2/evidence/scripts/record_command.py"
+    ]
+  },
+  "command_executed": true,
+  "command_returncode": 0,
+  "cwd": "/home/yduchesne/Dev/Github/yduchesne/quervant",
+  "error": null,
+  "finished_utc": "2026-11-30T19:11:57.999566+00:00",
+  "immutable_source_verified": true,
+  "label": "qa18",
+  "raw_bytes": 300,
+  "raw_file": "qa18.raw",
+  "raw_sha256": "0597a5ec5314f2256c8ce5c99fdb0d9a2cdc312d4dd848a0583d0d43daaa261c",
+  "recorder_sha256": "987e0330a3840c4567176668d4d96c805409ac8b21a762669115870429ff80a7",
+  "started_utc": "2026-11-30T19:11:56.725075+00:00",
+  "wrapper_exit": 0
+}
