@@ -347,7 +347,6 @@ fn perf07e_m06_empty_deleted_and_noop_generations() {
         assert_eq!(alpha_count(held_snapshot, &schema), 1);
         assert_eq!(segment_bytes(held_snapshot), original_bytes);
         assert_ne!(current_bytes(directory.as_ref()), original_current);
-        drop(held_snapshot);
         drop(reopened_snapshot);
         drop(pit);
 
