@@ -84,6 +84,13 @@ pub const FEATURE_ADAPTIVE_POSTINGS: u16 = 0x000F;
 /// `JsonPaths = 0x0010` section kind.
 pub const FEATURE_KEYWORD_ORDINALS: u16 = 0x0010;
 
+/// PERF-07-E: the segment's canonical schema uses descriptor v2 and its
+/// dictionary payloads use the extended adaptive postings family, including the
+/// true document-ID-only framing (markers 8/9/10). The feature is required if
+/// and only if the segment's schema declares explicitly reduced postings detail,
+/// and it is mutually exclusive with the older split/adaptive family features.
+pub const FEATURE_FIELD_POSTINGS_DETAIL: u16 = 0x0011;
+
 /// Features this reader supports (id, version). Unknown *required* features fail.
 pub const SUPPORTED_FEATURES: &[(u16, u16)] = &[
     (FEATURE_BASELINE, 1),
@@ -102,6 +109,7 @@ pub const SUPPORTED_FEATURES: &[(u16, u16)] = &[
     (FEATURE_SPLIT_POSTINGS, 1),
     (FEATURE_ADAPTIVE_POSTINGS, 1),
     (FEATURE_KEYWORD_ORDINALS, 1),
+    (FEATURE_FIELD_POSTINGS_DETAIL, 1),
 ];
 
 /// Section kind identifiers.

@@ -36,11 +36,14 @@ use super::column::{
 use super::decode_budget::DecodeBudget;
 use super::dictionary::{DictionaryEntry, DictionaryReader};
 use super::error::{SegmentError, SegmentResult};
+use crate::contract::schema::PostingsDetail;
+
+use super::docs_postings::{DocIdPostingsDecoder, is_doc_id_marker};
 use super::format::{
     ByteReader, ContainerKind, ContainerView, FEATURE_ADAPTIVE_POSTINGS, FEATURE_COLUMNS,
-    FEATURE_FIELD_NORMS, FEATURE_JSON_PATHS, FEATURE_KEYWORD_ORDINALS, FEATURE_SPATIAL_POINTS,
-    FEATURE_SPLIT_POSTINGS, FEATURE_STORED_BLOCKS, SectionEntry, SectionKind, parse_container,
-    reserve_exact_vec,
+    FEATURE_FIELD_NORMS, FEATURE_FIELD_POSTINGS_DETAIL, FEATURE_JSON_PATHS,
+    FEATURE_KEYWORD_ORDINALS, FEATURE_POSITIONAL, FEATURE_SPATIAL_POINTS, FEATURE_SPLIT_POSTINGS,
+    FEATURE_STORED_BLOCKS, SectionEntry, SectionKind, parse_container, reserve_exact_vec,
 };
 use super::json_paths::{JsonDocOffset, JsonPathDirectory, JsonPathsReader};
 use super::limits::SegmentLimits;
@@ -50,7 +53,7 @@ use super::metadata::{
     element_bytes,
 };
 use super::norms::{FieldNorms, FieldNormsReader};
-use super::postings::{PostingsReader, PostingsValidationCache};
+use super::postings::{DocIdPostingsReader, PostingsReader, PostingsValidationCache};
 use super::remap::DocRemap;
 use super::schema::{CodecField, CodecSchema};
 use super::spatial::{SpatialField, SpatialIndex, SpatialNode};
@@ -785,6 +788,13 @@ pub struct SegmentReader {
 }
 
 impl VerifiedSegmentState {
+    /// Whether this verified owner declared the extended postings-detail family.
+    ///
+    /// Only such a segment may interpret the true document-only markers.
+    pub(crate) fn has_postings_detail(&self) -> bool {
+        self.required.contains(&(FEATURE_FIELD_POSTINGS_DETAIL, 1))
+    }
+
     /// Validate `bytes` and build the shared state without metadata accounting.
     fn validate(bytes: Arc<Vec<u8>>, limits: SegmentLimits) -> SegmentResult<Arc<Self>> {
         let file_len = bytes.len() as u64;
@@ -1369,6 +1379,13 @@ impl SegmentReader {
     #[must_use]
     pub fn doc_count(&self) -> u64 {
         self.shared.doc_count
+    }
+
+    /// Whether this verified owner declared the extended postings-detail family.
+    ///
+    /// Only such a segment may interpret the true document-only markers.
+    pub(crate) fn has_postings_detail(&self) -> bool {
+        self.shared.has_postings_detail()
     }
 
     /// Canonical schema.
@@ -2038,14 +2055,78 @@ impl SegmentReader {
     }
 
     /// Open a bounded postings reader for `(field, term)`.
+    ///
+    /// A field whose declared capability is `Docs` never had a frequency, so this
+    /// full-detail accessor rejects it with the typed capability error **before**
+    /// any term lookup: the rejection is independent of term existence, corpus
+    /// size and the dictionary being absent.
     pub fn postings(&self, field_id: u32, term: &str) -> SegmentResult<Option<PostingsReader<'_>>> {
+        if let Some(field) = self.shared.schema.field(field_id) {
+            if field.postings_detail == PostingsDetail::Docs {
+                return Err(SegmentError::PostingsCapabilityUnavailable {
+                    required: PostingsDetail::DocsAndFreqs,
+                    available: PostingsDetail::Docs,
+                });
+            }
+        }
         let Some(dictionary) = &self.shared.dictionary else {
             return Ok(None);
         };
         let Some(entry) = dictionary.lookup(field_id, term) else {
             return Ok(None);
         };
-        Ok(Some(self.postings_for_entry(entry)?))
+        Ok(Some(self.open_postings_entry(entry)?))
+    }
+
+    /// Open a bounded document-ID reader for `(field, term)`.
+    ///
+    /// Every declared detail is supported. Absent terms and a segment with no
+    /// dictionary or no postings resolve to `None`.
+    pub fn doc_ids(
+        &self,
+        field_id: u32,
+        term: &str,
+    ) -> SegmentResult<Option<DocIdPostingsReader<'_>>> {
+        let Some(dictionary) = &self.shared.dictionary else {
+            return Ok(None);
+        };
+        let Some(entry) = dictionary.lookup(field_id, term) else {
+            return Ok(None);
+        };
+        Ok(Some(self.doc_ids_for_entry(entry)?))
+    }
+
+    /// Open a bounded document-ID reader for an already-resolved dictionary
+    /// entry, without scanning the dictionary again.
+    ///
+    /// The verified segment family is dispatched first: only an E-family segment
+    /// may interpret the document-only markers, so a forged entry in a legacy,
+    /// split or adaptive segment still reaches that family's own parser and its
+    /// unchanged error.
+    pub fn doc_ids_for_entry(
+        &self,
+        entry: &DictionaryEntry,
+    ) -> SegmentResult<DocIdPostingsReader<'_>> {
+        if self.shared.has_postings_detail() {
+            let slice = self.postings_extent(entry)?;
+            if slice
+                .first()
+                .is_some_and(|marker| is_doc_id_marker(*marker))
+            {
+                let decoder =
+                    DocIdPostingsDecoder::new(slice, self.shared.doc_count, &self.shared.limits)?;
+                if decoder.posting_doc_count() != entry.doc_freq {
+                    return Err(SegmentError::Corrupt {
+                        context: "postings",
+                        detail: "dictionary doc_freq does not match posting count".to_owned(),
+                    });
+                }
+                return Ok(DocIdPostingsReader::from_docs(decoder));
+            }
+        }
+        Ok(DocIdPostingsReader::from_full(
+            self.open_postings_entry(entry)?,
+        ))
     }
 
     /// Open a bounded postings reader for an already-resolved dictionary entry.
@@ -2055,6 +2136,24 @@ impl SegmentReader {
     /// document-frequency preparation). It is a read-only accessor; the posting
     /// encoding is unchanged.
     pub fn postings_for_entry(&self, entry: &DictionaryEntry) -> SegmentResult<PostingsReader<'_>> {
+        let slice = self.postings_extent(entry)?;
+        // Inside the E family a true document-only payload has no frequency to
+        // expose. Older families keep their own unchanged malformed-marker error.
+        if self.shared.has_postings_detail()
+            && slice
+                .first()
+                .is_some_and(|marker| is_doc_id_marker(*marker))
+        {
+            return Err(SegmentError::PostingsCapabilityUnavailable {
+                required: PostingsDetail::DocsAndFreqs,
+                available: PostingsDetail::Docs,
+            });
+        }
+        self.open_postings_entry(entry)
+    }
+
+    /// Checked exact extent of one dictionary entry inside the POSTINGS body.
+    fn postings_extent<'s>(&'s self, entry: &DictionaryEntry) -> SegmentResult<&'s [u8]> {
         let body = self
             .body(SectionKind::Postings)
             .ok_or(SegmentError::MissingSection {
@@ -2067,17 +2166,23 @@ impl SegmentReader {
                 context: "postings",
                 detail: "posting extent overflow".to_owned(),
             })?;
-        let slice = body.get(start..end).ok_or_else(|| SegmentError::Corrupt {
+        body.get(start..end).ok_or_else(|| SegmentError::Corrupt {
             context: "postings",
             detail: "posting extent out of range".to_owned(),
-        })?;
+        })
+    }
+
+    /// Parse one already-checked extent with the verified family's parser.
+    fn open_postings_entry(&self, entry: &DictionaryEntry) -> SegmentResult<PostingsReader<'_>> {
+        let slice = self.postings_extent(entry)?;
         // Payload version is selected by the verified required-feature set, never
         // by sniffing the first byte. Each constructor rejects the other
         // version's markers without any fallback.
-        let reader = if self
-            .shared
-            .required
-            .contains(&(FEATURE_ADAPTIVE_POSTINGS, 1))
+        let reader = if self.shared.has_postings_detail()
+            || self
+                .shared
+                .required
+                .contains(&(FEATURE_ADAPTIVE_POSTINGS, 1))
         {
             PostingsReader::new_adaptive(slice, self.shared.doc_count, &self.shared.limits)?
         } else if self.shared.required.contains(&(FEATURE_SPLIT_POSTINGS, 1)) {
@@ -2409,6 +2514,86 @@ fn decode_metadata(
             detail: "split postings feature requires dictionary and postings".to_owned(),
         });
     }
+    // PERF-07-E: canonical schema capability, required feature and actual per-field
+    // payload markers must agree before any verified owner is published. The
+    // feature is required if and only if the schema uses descriptor v2, and it
+    // selects the extended adaptive family exclusively.
+    let has_postings_detail = required.contains(&(FEATURE_FIELD_POSTINGS_DETAIL, 1));
+    if has_postings_detail != schema.has_reduced_postings_detail() {
+        return Err(SegmentError::Corrupt {
+            context: "field postings detail",
+            detail: "schema/feature presence mismatch".to_owned(),
+        });
+    }
+    if has_postings_detail {
+        if has_split_postings || has_adaptive_postings {
+            return Err(SegmentError::Corrupt {
+                context: "field postings detail",
+                detail: "conflicting postings features".to_owned(),
+            });
+        }
+        // Every E segment requires the unchanged persisted norms, including a
+        // segment with no terms and no documents.
+        if norms.is_none() {
+            return Err(SegmentError::Corrupt {
+                context: "field postings detail",
+                detail: "reduced-detail segment requires field norms".to_owned(),
+            });
+        }
+        let postings_body = view.body(SectionKind::Postings);
+        let mut has_positional_extent = false;
+        if let (Some(dictionary), Some(postings_body)) = (dictionary.as_ref(), postings_body) {
+            for (field_id, entries) in dictionary.fields() {
+                let field = schema
+                    .field(*field_id)
+                    .ok_or(SegmentError::UnknownFieldId {
+                        field_id: *field_id,
+                    })?;
+                if !field.options.indexed || !field.is_lexical() {
+                    return Err(SegmentError::Corrupt {
+                        context: "field postings detail",
+                        detail: "dictionary field is not indexed text or keyword".to_owned(),
+                    });
+                }
+                if !entries.is_empty() && field.postings_detail.has_positions() {
+                    has_positional_extent = true;
+                }
+                for entry in entries {
+                    // A zero-length extent is rejected earlier by the dictionary
+                    // decoder; retain that precedence.
+                    let start = entry.postings_offset as usize;
+                    let marker =
+                        postings_body
+                            .get(start)
+                            .copied()
+                            .ok_or_else(|| SegmentError::Corrupt {
+                                context: "field postings detail",
+                                detail: "posting marker does not match field detail".to_owned(),
+                            })?;
+                    let matches_detail = match field.postings_detail {
+                        PostingsDetail::Docs => is_doc_id_marker(marker),
+                        PostingsDetail::DocsAndFreqs => {
+                            matches!(marker, 2 | 4 | 6)
+                        }
+                        PostingsDetail::Positions => matches!(marker, 3 | 5 | 7),
+                    };
+                    if !matches_detail {
+                        return Err(SegmentError::Corrupt {
+                            context: "field postings detail",
+                            detail: "posting marker does not match field detail".to_owned(),
+                        });
+                    }
+                }
+            }
+        }
+        if has_positional_extent != required.contains(&(FEATURE_POSITIONAL, 1)) {
+            return Err(SegmentError::Corrupt {
+                context: "field postings detail",
+                detail: "positional feature does not match field detail".to_owned(),
+            });
+        }
+    }
+
     // Eager structural validation: column geometry is checked at open while
     // individual column values remain lazily decoded. A budget-admitted
     // candidate retains the already validated per-field table; the unmetered

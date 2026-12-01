@@ -26,7 +26,7 @@ use crate::contract::document::{Cardinality, DocumentKey, FieldValues};
 use crate::contract::error::{InvalidQueryReason, QueryError};
 use crate::contract::query::Query;
 use crate::contract::result::{Projection, QueryDemand, Sort, TopK, has_positive_lexical};
-use crate::contract::schema::Schema;
+use crate::contract::schema::{PostingsDetail, Schema};
 use crate::contract::value::{FieldType, FieldValue};
 use crate::index::{
     KeywordOrdinalPreparation, ReaderSnapshot, SegmentOrdinalMap, SnapshotKeywordOrdinals,
@@ -190,7 +190,18 @@ fn single_term_postings_eligible(
         return false;
     }
     match &plan.lexical_leaves[0] {
-        CompiledLeaf::Term { terms, .. } if terms.len() == 1 => {}
+        CompiledLeaf::Term { field_id, terms } if terms.len() == 1 => {
+            // PERF-07-E: a document-only field has no frequency to hand to either
+            // pair-based route, so it declines both the older shortcut and the
+            // newer strict route. It uses generic scoreless membership execution.
+            if plan
+                .codec
+                .field(*field_id)
+                .is_some_and(|field| field.postings_detail == PostingsDetail::Docs)
+            {
+                return false;
+            }
+        }
         _ => return false,
     }
     if !plan.typed_leaves.is_empty() {
@@ -354,6 +365,13 @@ impl<'a> UnifiedSearcher<'a> {
             &AnalysisLimits::default(),
             cancel,
         )?;
+        // Query-mutation selection is membership-only: it never scores.
+        super::plan::validate_postings_requirements(
+            &plan.lexical_leaves,
+            &plan.positive_lexical,
+            &plan.codec,
+            false,
+        )?;
         let mut guards = Vec::new();
         guards
             .try_reserve_exact(self.snapshot.segment_count())
@@ -393,12 +411,27 @@ impl<'a> UnifiedSearcher<'a> {
         // FD-04: retained intentionally. Statistics computation also advances the
         // shared work/cancellation meter; removing it from the membership path
         // requires separate measured evidence and approval.
+        //
+        // PERF-07-E: a document-only field has no frequency to collect statistics
+        // from. Only those ids are dropped from the requested scoring-field list;
+        // every other field keeps the unchanged statistics and cancellation work.
+        let scoring_field_ids: Vec<u32> = plan
+            .scoring_field_ids
+            .iter()
+            .copied()
+            .filter(|field_id| {
+                !plan
+                    .codec
+                    .field(*field_id)
+                    .is_some_and(|field| field.postings_detail == PostingsDetail::Docs)
+            })
+            .collect();
         let _stats = {
             let mut work = SearchWork::shared(&mut meter);
             compute_stats(
                 &readers,
                 &live,
-                &plan.scoring_field_ids,
+                &scoring_field_ids,
                 expansion.positive_terms(),
                 &self.limits,
                 &mut work,
@@ -591,6 +624,14 @@ impl<'a> UnifiedSearcher<'a> {
             &self.limits,
             &AnalysisLimits::default(),
             cancel,
+        )?;
+        // Only the legacy demand consumes positive BM25 contributions; explicit
+        // NoScores and CountOnly requests need membership only.
+        super::plan::validate_postings_requirements(
+            &plan.lexical_leaves,
+            &plan.positive_lexical,
+            &plan.codec,
+            request.demand == QueryDemand::Legacy,
         )?;
         let (page, total_hits, next_cursor, aggregation_result) = self.collect_mixed(
             &plan,

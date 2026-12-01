@@ -26,6 +26,7 @@ use crate::analysis::Cancellation;
 use crate::analysis::limits::CANCELLATION_POLL_INTERVAL;
 use crate::contract::document::DocumentKey;
 use crate::contract::result::TopK;
+use crate::contract::schema::PostingsDetail;
 use crate::index::ReaderSnapshot;
 use crate::segment::live_docs::LiveDocsView;
 use crate::segment::{Occurrence, SegmentReader};
@@ -901,10 +902,40 @@ pub(crate) enum LeafData {
         field_id: u32,
         terms: Vec<TermPostings>,
     },
+    /// True document-ID-only membership for a `Docs`-detail field.
+    ///
+    /// This representation physically cannot carry a frequency or an occurrence,
+    /// so no downstream consumer can score from it or verify a phrase against it.
+    DocsOnly {
+        /// Leaf field identity, retained for representation symmetry with
+        /// [`LeafData::Term`]. E's membership path needs no field lookup because
+        /// the segment decoder already selected the payload family.
+        ///
+        /// `field_id` is never read, so it is explicitly marked as such: it is part
+        /// of the frozen leaf-shape contract, not dead weight.
+        #[allow(dead_code)]
+        field_id: u32,
+        terms: Vec<DocTermPostings>,
+    },
     Phrase {
         field_id: u32,
         matches: Vec<PhraseMatch>,
     },
+}
+
+/// One term's document-ID-only membership for one segment.
+pub(crate) struct DocTermPostings {
+    /// Analyzed term identity, retained so a document-only leaf keeps the same
+    /// term-keyed shape as [`TermPostings`] for equality/reuse tests. Membership
+    /// only needs the document ids, so this field is deliberately unread in
+    /// production.
+    #[allow(dead_code)]
+    term: String,
+    /// Decoded document ids in strictly ascending order.
+    ///
+    /// The order comes from the document-only decoder, which rejects
+    /// non-increasing deltas; this vector is never re-sorted.
+    doc_ids: Vec<u64>,
 }
 
 pub(crate) struct TermPostings {
@@ -937,6 +968,11 @@ impl LeafData {
                         .is_ok()
                 })
             }
+            // Document-only membership is a binary search over the same strictly
+            // ascending decoded order.
+            Self::DocsOnly { terms, .. } => terms
+                .iter()
+                .any(|term| term.doc_ids.binary_search(&doc_id).is_ok()),
             // Phrase membership is unchanged: phrase verification already produced
             // the matching doc ids, so a linear membership scan is retained.
             Self::Phrase { matches, .. } => matches.iter().any(|matched| matched.doc_id == doc_id),
@@ -950,6 +986,10 @@ impl LeafData {
                 .iter()
                 .map(|term| term.postings.len() as u64)
                 .fold(0u64, |acc, value| acc.saturating_add(value)),
+            Self::DocsOnly { terms, .. } => terms
+                .iter()
+                .map(|term| term.doc_ids.len() as u64)
+                .fold(0u64, |acc, value| acc.saturating_add(value)),
             Self::Phrase { matches, .. } => matches.len() as u64,
         }
     }
@@ -960,6 +1000,13 @@ impl LeafData {
             Self::Term { terms, .. } => {
                 for term in terms {
                     for (doc_id, _) in &term.postings {
+                        set.insert(*doc_id);
+                    }
+                }
+            }
+            Self::DocsOnly { terms, .. } => {
+                for term in terms {
+                    for doc_id in &term.doc_ids {
                         set.insert(*doc_id);
                     }
                 }
@@ -1273,6 +1320,57 @@ fn build_leaf_data(
         work.check_cancelled()?;
         match leaf {
             CompiledLeaf::Term { field_id, terms } => {
+                if reader
+                    .schema()
+                    .field(*field_id)
+                    .is_some_and(|field| field.postings_detail == PostingsDetail::Docs)
+                {
+                    let mut collected: Vec<DocTermPostings> = Vec::new();
+                    collected.try_reserve_exact(terms.len()).map_err(|_| {
+                        SearchError::ResourceLimit {
+                            limit: u64::MAX,
+                            requested: terms.len() as u64,
+                        }
+                    })?;
+                    for term in terms {
+                        let mut doc_ids: Vec<u64> = Vec::new();
+                        if let Some(mut postings) = reader.doc_ids(*field_id, term)? {
+                            while let Some(posting) = postings.next_with(cancel)? {
+                                // One stored document-term presence record.
+                                work.charge_scanned(1)?;
+                                let is_live = *live
+                                    .get(usize::try_from(posting.doc_id).unwrap_or(usize::MAX))
+                                    .ok_or_else(|| SearchError::CorruptIndex {
+                                        detail: "posting doc id is out of range".to_owned(),
+                                    })?;
+                                if is_live {
+                                    ledger.reserve_with_memory(
+                                        1,
+                                        TERM_POSTING_BYTES,
+                                        memory.as_deref_mut(),
+                                    )?;
+                                    charges = charges.add(1, TERM_POSTING_BYTES)?;
+                                    doc_ids.try_reserve(1).map_err(|_| {
+                                        SearchError::ResourceLimit {
+                                            limit: u64::MAX,
+                                            requested: u64::MAX,
+                                        }
+                                    })?;
+                                    doc_ids.push(posting.doc_id);
+                                }
+                            }
+                        }
+                        collected.push(DocTermPostings {
+                            term: term.clone(),
+                            doc_ids,
+                        });
+                    }
+                    data.push(LeafData::DocsOnly {
+                        field_id: *field_id,
+                        terms: collected,
+                    });
+                    continue;
+                }
                 let mut collected = Vec::new();
                 for term in terms {
                     let mut postings_list = Vec::new();
@@ -1315,6 +1413,60 @@ fn build_leaf_data(
                 let entries = reader
                     .dictionary()
                     .and_then(|dictionary| dictionary.field(*field_id));
+                if reader
+                    .schema()
+                    .field(*field_id)
+                    .is_some_and(|field| field.postings_detail == PostingsDetail::Docs)
+                {
+                    let mut collected: Vec<DocTermPostings> = Vec::new();
+                    collected.try_reserve_exact(terms.len()).map_err(|_| {
+                        SearchError::ResourceLimit {
+                            limit: u64::MAX,
+                            requested: terms.len() as u64,
+                        }
+                    })?;
+                    for term_id in terms {
+                        let term = expansion.term(*term_id);
+                        let entry =
+                            entries.and_then(|entries| super::expand::lookup_entry(entries, term));
+                        let mut doc_ids: Vec<u64> = Vec::new();
+                        if let Some(entry) = entry {
+                            let mut postings = reader.doc_ids_for_entry(entry)?;
+                            while let Some(posting) = postings.next_with(cancel)? {
+                                work.charge_scanned(1)?;
+                                let is_live = *live
+                                    .get(usize::try_from(posting.doc_id).unwrap_or(usize::MAX))
+                                    .ok_or_else(|| SearchError::CorruptIndex {
+                                        detail: "posting doc id is out of range".to_owned(),
+                                    })?;
+                                if is_live {
+                                    ledger.reserve_with_memory(
+                                        1,
+                                        TERM_POSTING_BYTES,
+                                        memory.as_deref_mut(),
+                                    )?;
+                                    charges = charges.add(1, TERM_POSTING_BYTES)?;
+                                    doc_ids.try_reserve(1).map_err(|_| {
+                                        SearchError::ResourceLimit {
+                                            limit: u64::MAX,
+                                            requested: u64::MAX,
+                                        }
+                                    })?;
+                                    doc_ids.push(posting.doc_id);
+                                }
+                            }
+                        }
+                        collected.push(DocTermPostings {
+                            term: term.to_owned(),
+                            doc_ids,
+                        });
+                    }
+                    data.push(LeafData::DocsOnly {
+                        field_id: *field_id,
+                        terms: collected,
+                    });
+                    continue;
+                }
                 let mut collected = Vec::new();
                 collected.try_reserve_exact(terms.len()).map_err(|_| {
                     SearchError::ResourceLimit {
@@ -1742,6 +1894,14 @@ fn score_segment<'a>(
                         }
                     }
                 }
+            }
+            // Public preflight rejects every scored positive `Docs` leaf before any
+            // segment is opened. This arm is a private invariant tripwire, never a
+            // zero-scoring fallback.
+            LeafData::DocsOnly { .. } => {
+                return Err(SearchError::CorruptIndex {
+                    detail: "document-only leaf reached scoring".to_owned(),
+                });
             }
             LeafData::Phrase { field_id, matches } => {
                 let Some(field_stats) = stats.field(*field_id) else {

@@ -49,5 +49,5 @@ pub use result::{
     Cursor, MissingValuePosition, MultiValueSelector, PitId, Projection, QueryDemand, Sort,
     SortDirection, SortField, TopK,
 };
-pub use schema::{FieldDefinition, FieldOptions, Schema};
+pub use schema::{FieldDefinition, FieldOptions, PostingsDetail, Schema};
 pub use value::{FieldType, FieldValue, GeoPoint, IpNetwork, JsonNumber, JsonValue, Timestamp};

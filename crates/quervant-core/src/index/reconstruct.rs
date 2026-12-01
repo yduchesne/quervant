@@ -170,6 +170,7 @@ pub(crate) fn reconstruct_from_segment(
         if definition.field_type != field.field_type
             || definition.cardinality != field.cardinality
             || definition.options != field.options
+            || definition.postings_detail != field.postings_detail
         {
             return Err(reconstruction_unavailable(
                 expected_key.clone(),

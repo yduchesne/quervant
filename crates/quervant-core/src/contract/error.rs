@@ -4,6 +4,7 @@ use std::fmt;
 
 use super::budget::BudgetKind;
 use super::capability::Capability;
+use super::schema::PostingsDetail;
 use super::value::FieldType;
 
 /// A low-level value-construction error, mapped to a contextual error by the
@@ -26,12 +27,30 @@ pub enum ValueError {
 /// Schema definition errors (A05).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SchemaError {
-    DuplicateField { field: String },
-    UselessField { field: String },
-    AnalyzerTypeMismatch { field: String },
-    NormalizerTypeMismatch { field: String },
-    InvalidPrimaryTimestamp { field: String },
-    ColumnarTypeUnsupported { field: String },
+    DuplicateField {
+        field: String,
+    },
+    UselessField {
+        field: String,
+    },
+    AnalyzerTypeMismatch {
+        field: String,
+    },
+    NormalizerTypeMismatch {
+        field: String,
+    },
+    InvalidPrimaryTimestamp {
+        field: String,
+    },
+    ColumnarTypeUnsupported {
+        field: String,
+    },
+    /// Reduced postings detail was declared for a field that cannot retain it
+    /// (not indexed, or not Text/Keyword).
+    InvalidPostingsDetail {
+        field: String,
+        detail: PostingsDetail,
+    },
 }
 
 /// Document validation errors (A01/A03/A04/A07/A13).
@@ -135,6 +154,12 @@ pub enum InvalidQueryReason {
         kind: BudgetKind,
         requested: u64,
         ceiling: u64,
+    },
+    /// A lexical request requires more postings detail than the field retains.
+    UnsupportedPostingsDetail {
+        field: String,
+        required: PostingsDetail,
+        available: PostingsDetail,
     },
 }
 

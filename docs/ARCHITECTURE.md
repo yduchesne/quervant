@@ -973,6 +973,143 @@ writer-throughput result. Full-corpus index-size figures in the A5 report are
 source-model projections; PERF-06-A6 owns actual benchmark-corpus sizes and warm
 qualification.
 
+## PERF-07-E explicit per-field postings detail (implemented)
+
+**Problem.** Before E, every indexed Text/Keyword field retained a full positional
+occurrence stream even when an application only needed membership or true term
+frequencies. E adds an explicit, persisted per-field capability so that data an
+application deliberately does not require is physically absent from the index.
+
+**Public contract.** `PostingsDetail { Docs, DocsAndFreqs, Positions }` (default
+`Positions`) is a field of `FieldDefinition`, set with
+`with_postings_detail`. The existing three-argument `FieldOptions::new` and every
+constructor default are unchanged, so an unmodified schema keeps the historical
+behavior and canonical bytes. Reduced detail is legal only for an indexed
+Text/Keyword field; anything else is rejected by `Schema::new` with
+`SchemaError::InvalidPostingsDetail { field, detail }` after the pre-existing
+option/type validations, preserving their precedence. `Positions` on a
+non-lexical or non-indexed field remains the inert historical default.
+
+| Operation | `Docs` | `DocsAndFreqs` | `Positions` |
+| --- | --- | --- | --- |
+| Lexical membership | yes | yes | yes |
+| Exact count over membership | yes | yes | yes |
+| True per-document term frequency | **no** | yes | yes |
+| Positive lexical BM25 | typed rejection | yes | yes |
+| Phrase on a Text field | typed rejection | typed rejection | yes |
+
+**Schema bytes and feature.** Canonical descriptor `u16=1` (exactly the old
+bytes) is emitted iff every field is `Positions`; otherwise `u16=2` is emitted
+with one `u8` detail tag (`0=Docs`, `1=DocsAndFreqs`, `2=Positions`) immediately
+after each field's options byte and before its analyzer-presence byte. Decoding
+v1 assigns `Positions` to every field; a capability is never inferred from a
+historical payload marker. Re-encoding always reproduces the canonical encoding,
+so a redundant all-`Positions` v2 schema is rejected
+(`"version 2 requires reduced detail"`). `FEATURE_FIELD_POSTINGS_DETAIL =
+0x0011/1` is a *required* feature present iff the schema uses descriptor v2; it
+selects an extended adaptive postings family and is mutually exclusive with
+`FEATURE_SPLIT_POSTINGS` and `FEATURE_ADAPTIVE_POSTINGS` in one segment. Every E
+segment also requires the unchanged `FIELD_NORMS` feature and section, including
+no-term and zero-document segments, because a `Docs` field's real analyzed token
+length is never falsified. No container version, section id, manifest payload
+version, checksum algorithm or mutation-state format changed.
+
+**True document-only wire format** (`v` = canonical unsigned LEB128,
+`document-only postings` error context):
+
+| Count | Marker | Header before the document stream |
+| --- | ---: | --- |
+| 1 | `8` | `marker:u8, version:u8=1, doc_stream_len:v` |
+| 2–128 | `9` | `marker:u8, version:u8=1, posting_doc_count:v, doc_stream_len:v` |
+| >128 | `10` | 32-byte header: marker, version, `flags:u16=0`, `block_docs:u32=128`, `block_count:u32`, `reserved:u32=0`, `posting_doc_count:u64`, `doc_stream_len:u64` |
+
+A singleton/short list starts with an absolute id then strictly positive deltas.
+A blocked list restarts with an absolute id at each 128-document boundary and
+continues with positive deltas, keeping global order strictly increasing; after
+the document stream follow exactly `block_count` 24-byte directory entries
+`(first_doc_id:u64, first_posting_ordinal:u64, document_stream_offset:u64)`. A
+true Docs payload has **no** frequency total, frequency stream, positional stream
+or occurrence array, so a reader can never fabricate one. `DocsAndFreqs` reuses
+the existing adaptive encoder with genuine frequencies and empty occurrence
+vectors (markers 2/3/4/6 stay frequency-bearing); `Positions` reuses it unchanged
+with all five occurrence values.
+
+**Producers.** Both the ordinary builder and compaction branch once per
+document/field on the declared detail and accumulate through one closed
+`TermPostingsBuffer { Docs(Vec<u64>), WithFreqs(Vec<Posting>) }`. `Docs`
+deduplicates with an ordered set and appends one physical id per term - no
+per-term count and no placeholder frequency; `DocsAndFreqs` groups a checked
+exact count; `Positions` keeps the existing ordered occurrence grouping. Real
+field norms are always computed from the analyzed token count before
+mode-specific grouping. Dictionary `doc_freq` is always the vector's document
+count, never a token sum. Section emission is controlled by the presence of terms;
+`FEATURE_POSITIONAL` (E) and the historical family features are controlled
+separately from actual `Positions` extents. Compaction copies only the available
+detail, remaps live identities, omits a term only when its surviving count is
+zero, and carries persisted norms; a `Docs` field without persisted norms is
+rejected rather than reconstructed from postings.
+
+**Reader admission and access.** Metadata admission rejects, in order: a
+schema/feature presence disagreement, conflicting postings features, a missing
+norms pair (`"reduced-detail segment requires field norms"`), a dictionary field
+that is not an indexed Text/Keyword field, and a per-field payload marker that
+does not match the field's declared detail. `SegmentReader::doc_ids` /
+`doc_ids_for_entry` expose a borrowed `DocIdPostingsReader` for every declared
+detail: only an E-family segment may interpret markers 8/9/10 as true document
+ids, and other families keep their own unchanged malformed-marker errors.
+`postings(field, term)` on a known `Docs` field returns
+`SegmentError::PostingsCapabilityUnavailable { required: DocsAndFreqs,
+available: Docs }` before any term lookup; `DocsAndFreqs` full access remains
+legal and returns real frequencies. The new cursor validates its header,
+directory, per-block offsets and ids, keeps a borrowed (never allocated)
+directory, latches every non-cancellation traversal/limit/terminal error, and
+never publishes a postings-validation certificate (`Docs` and `DocsAndFreqs`
+remain positional-certification-ineligible as before).
+
+**Query planning and execution.** A single shared
+`search::plan::validate_postings_requirements` walks the real compiled leaves in
+their interned order and rejects the first unsupported one with
+`InvalidQueryReason::UnsupportedPostingsDetail { field, required, available }`,
+after full compilation and before any segment is opened. `Term`/`MultiTerm`
+require `DocsAndFreqs` only when scores are required and the leaf occurs
+positively under the existing even-`Not` policy, `Docs` otherwise; `Phrase`
+always requires `Positions`, in every demand and polarity. Because the check is
+capability-based, a scored `Docs` term is rejected even when absent, analyzed to
+no terms, masked by `Or(MatchAll, ...)`, or when every matching document is
+deleted. `Docs` declines both single-term pair routes and executes generic
+scoreless membership with a dedicated `LeafData::DocsOnly` representation; the
+logical charge for a document-only presence record is one unit, never a term
+frequency. Compaction/query-mutation key selection is membership-only, and only
+`Docs` ids are dropped from its statistics field list.
+
+**Cursor identity, manifest and committed admission.** An all-default schema
+keeps the exact historical unified-cursor fingerprint bytes; a reduced schema
+domain-separates the base digest with
+`quervant-unified-cursor-postings-detail-v1`, the base digest, the canonical
+field count and each field's id plus stable detail tag, then applies the existing
+demand-domain wrapper. `Manifest::{encode,decode}` require the schema, both
+manifest feature copies (outer container and embedded payload) and every segment
+reference to agree on E. At committed load, the opened segment's actual E feature
+is compared with its manifest reference first
+(`CorruptCommittedState { detail: "segment postings-detail feature differs from
+manifest reference" }`) and then its schema with the manifest schema
+(`SchemaMismatch { detail: "committed segment schema differs from manifest schema" }`),
+so the masking order is deliberate. `reconstruct_from_segment` treats a differing
+detail as the existing `SourceMismatch`; reconstruction still uses stored/columnar
+originals and never postings. Changing a field's detail in an existing index is
+the existing typed `SchemaMismatch`; there is no migration, no silent capability
+choice and no in-place upgrade - reindex into a new index.
+
+**Explicitly not included.** No bounded-block execution, no elimination of the
+remaining M-sized selected posting vector, no strict/streaming fast path for
+`Docs`, no seek or pruning, no timing/throughput claim, and no remote
+mutation-free compaction-publication change. Schema evolution, live
+detail changes and migration utilities are out of scope. PERF-07-F owns bounded
+execution; G/H own seek and pruning; I owns performance qualification. Because
+the new required feature gates reduced segments, an older binary that does not
+know `0x0011` rejects them with the existing `UnsupportedFeature` - the intended
+fail-closed consequence of the capability.
+
 ## PERF-06-B1 persistent keyword ordinals and snapshot-wide value maps (implemented foundation)
 
 > **Status:** B1 implementation only. Candidate selection, comparator dispatch,

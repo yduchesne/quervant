@@ -102,6 +102,162 @@ pub struct Posting {
     pub occurrences: Vec<Occurrence>,
 }
 
+/// One term's accumulated postings before encoding, selected by the field's
+/// declared capability.
+///
+/// This is a closed representation shared by the segment builder and compaction:
+/// a document-only field never materializes a [`Posting`] (and therefore never a
+/// placeholder frequency or an occurrence vector), while frequency and positional
+/// fields keep the historical representation.
+pub(crate) enum TermPostingsBuffer {
+    /// True document-ID-only accumulation.
+    Docs(Vec<u64>),
+    /// Frequency and (optionally) positional accumulation.
+    WithFreqs(Vec<Posting>),
+}
+
+impl TermPostingsBuffer {
+    /// Number of retained postings (documents), never a token sum.
+    pub(crate) fn doc_count(&self) -> u64 {
+        match self {
+            Self::Docs(doc_ids) => doc_ids.len() as u64,
+            Self::WithFreqs(postings) => postings.len() as u64,
+        }
+    }
+}
+
+/// One validated true document-ID-only posting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DocIdPosting {
+    /// Physical doc id.
+    pub doc_id: u64,
+}
+
+/// A borrowed document-ID cursor over one term's postings.
+///
+/// Every declared capability is supported: a `Docs` field is decoded by the
+/// document-only codec, while `DocsAndFreqs` and `Positions` fields are read
+/// through their existing checked doc/frequency accessor and their real
+/// frequency is discarded. No frequency or position is ever fabricated.
+#[derive(Debug)]
+pub struct DocIdPostingsReader<'a> {
+    inner: DocIdInner<'a>,
+    current: Option<u64>,
+}
+
+#[derive(Debug)]
+enum DocIdInner<'a> {
+    Docs(super::docs_postings::DocIdPostingsDecoder<'a>),
+    Freqs(DocFreqPostingsReader<'a>),
+}
+
+impl<'a> DocIdPostingsReader<'a> {
+    /// Wrap the true document-only decoder.
+    pub(super) fn from_docs(decoder: super::docs_postings::DocIdPostingsDecoder<'a>) -> Self {
+        Self {
+            inner: DocIdInner::Docs(decoder),
+            current: None,
+        }
+    }
+
+    /// Wrap an already-opened full postings cursor through exactly one
+    /// doc/frequency conversion.
+    pub(super) fn from_full(reader: PostingsReader<'a>) -> Self {
+        Self {
+            inner: DocIdInner::Freqs(reader.into_doc_freq()),
+            current: None,
+        }
+    }
+
+    /// Number of documents containing the term.
+    #[must_use]
+    pub const fn posting_doc_count(&self) -> u64 {
+        match &self.inner {
+            DocIdInner::Docs(decoder) => decoder.posting_doc_count(),
+            DocIdInner::Freqs(reader) => reader.posting_doc_count(),
+        }
+    }
+
+    /// Return the next document id in ascending order.
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(&mut self) -> SegmentResult<Option<DocIdPosting>> {
+        self.next_with(&NeverCancel)
+    }
+
+    /// Return the next document id, polling `cancel` at each posting boundary.
+    pub fn next_with(&mut self, cancel: &dyn Cancellation) -> SegmentResult<Option<DocIdPosting>> {
+        let result = match &mut self.inner {
+            DocIdInner::Docs(decoder) => decoder
+                .next_with(cancel)
+                .map(|decoded| decoded.map(|doc_id| DocIdPosting { doc_id })),
+            DocIdInner::Freqs(reader) => reader.next_with(cancel).map(|decoded| {
+                decoded.map(|posting| DocIdPosting {
+                    doc_id: posting.doc_id,
+                })
+            }),
+        };
+        match result {
+            Ok(Some(posting)) => {
+                self.current = Some(posting.doc_id);
+                Ok(Some(posting))
+            }
+            Ok(None) => Ok(None),
+            Err(error) => {
+                // A cached successful id may never escape after a
+                // non-cancellation failure.
+                if !matches!(error, SegmentError::Cancelled) {
+                    self.current = None;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Advance to the first posting with `doc_id >= target`.
+    ///
+    /// Forward-only: a target at or below the cached current id returns that
+    /// posting without an extra poll or decode.
+    pub fn advance(&mut self, target: u64) -> SegmentResult<Option<DocIdPosting>> {
+        self.advance_with(target, &NeverCancel)
+    }
+
+    /// Advance with cooperative cancellation polling.
+    pub fn advance_with(
+        &mut self,
+        target: u64,
+        cancel: &dyn Cancellation,
+    ) -> SegmentResult<Option<DocIdPosting>> {
+        if let Some(current) = self.current {
+            if target <= current {
+                return Ok(Some(DocIdPosting { doc_id: current }));
+            }
+        }
+        let result = self.advance_loop(target, cancel);
+        if let Err(error) = &result {
+            // A cached successful id may never escape after a non-cancellation
+            // failure.
+            if !matches!(error, SegmentError::Cancelled) {
+                self.current = None;
+            }
+        }
+        result
+    }
+
+    fn advance_loop(
+        &mut self,
+        target: u64,
+        cancel: &dyn Cancellation,
+    ) -> SegmentResult<Option<DocIdPosting>> {
+        loop {
+            match self.next_with(cancel)? {
+                Some(posting) if posting.doc_id >= target => return Ok(Some(posting)),
+                Some(_) => continue,
+                None => return Ok(None),
+            }
+        }
+    }
+}
+
 /// An already validated physical posting's identity and frequency.
 ///
 /// Produced by [`DocFreqPostingsReader`] without materializing occurrences.
@@ -150,7 +306,7 @@ struct CompactLengths {
 ///
 /// The `| 1` makes zero one byte wide. This helper only *sizes* a value;
 /// `ByteWriter::varint` remains the sole production emitter.
-fn compact_varint_len(value: u64) -> u64 {
+pub(super) fn compact_varint_len(value: u64) -> u64 {
     #[cfg(test)]
     encode_observation::record_width_call();
     u64::from((u64::BITS - (value | 1).leading_zeros()).div_ceil(7))
@@ -1887,6 +2043,12 @@ fn cancel_result(cancel: &dyn Cancellation) -> SegmentResult<()> {
 }
 
 impl DocFreqPostingsReader<'_> {
+    /// Number of documents containing the term.
+    #[must_use]
+    pub(super) const fn posting_doc_count(&self) -> u64 {
+        self.inner.posting_doc_count
+    }
+
     /// Return the next `(doc_id, freq)` pair without materializing occurrences.
     ///
     /// Ordinary traversal parses and validates all positional fields before

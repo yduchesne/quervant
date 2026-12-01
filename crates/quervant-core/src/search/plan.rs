@@ -10,8 +10,9 @@ use crate::analysis::{
     AnalysisLimits, AnalyzerDefinition, AnalyzerRegistry, AnalyzerRole, Cancellation,
     SchemaAnalyzerBindings,
 };
+use crate::contract::error::{InvalidQueryReason, QueryError};
 use crate::contract::query::Query;
-use crate::contract::schema::Schema;
+use crate::contract::schema::{PostingsDetail, Schema};
 use crate::contract::value::{FieldType, FieldValue};
 use crate::segment::CodecSchema;
 
@@ -189,6 +190,75 @@ pub(crate) fn compile(
         scoring_field_ids,
         codec: compiler.codec,
     })
+}
+
+/// The postings detail one compiled leaf requires from its field.
+///
+/// This is an explicit capability table, never an enum-ordinal comparison.
+fn required_postings_detail(
+    leaf: &CompiledLeaf,
+    positive: bool,
+    needs_scores: bool,
+) -> PostingsDetail {
+    match leaf {
+        // Phrase matching needs real positions in every demand and polarity.
+        CompiledLeaf::Phrase { .. } => PostingsDetail::Positions,
+        // Membership is enough unless this leaf can contribute a positive score.
+        CompiledLeaf::Term { .. } | CompiledLeaf::MultiTerm { .. } => {
+            if needs_scores && positive {
+                PostingsDetail::DocsAndFreqs
+            } else {
+                PostingsDetail::Docs
+            }
+        }
+    }
+}
+
+/// Reject the first compiled leaf whose field cannot satisfy the request.
+///
+/// Leaves are visited in their existing vector order, independently of whether
+/// the Boolean shape could ever match, so a rejection is independent of term
+/// existence, corpus size, a branch's chance of matching, or which physical
+/// documents are deleted. The explicit field id of every leaf is read even when
+/// analysis produced zero terms.
+pub(crate) fn validate_postings_requirements(
+    leaves: &[CompiledLeaf],
+    positive_leaf_indices: &BTreeSet<usize>,
+    codec: &CodecSchema,
+    needs_scores: bool,
+) -> SearchResult<()> {
+    for (index, leaf) in leaves.iter().enumerate() {
+        let field_id = match leaf {
+            CompiledLeaf::Term { field_id, .. }
+            | CompiledLeaf::Phrase { field_id, .. }
+            | CompiledLeaf::MultiTerm { field_id, .. } => *field_id,
+        };
+        let field = codec
+            .field(field_id)
+            .ok_or_else(|| SearchError::CorruptIndex {
+                detail: "compiled leaf references an unknown field".to_owned(),
+            })?;
+        let required =
+            required_postings_detail(leaf, positive_leaf_indices.contains(&index), needs_scores);
+        let available = field.postings_detail;
+        // Explicit capability table: a capability satisfies a requirement only if
+        // it actually retains the required information.
+        let supported = match required {
+            PostingsDetail::Docs => true,
+            PostingsDetail::DocsAndFreqs => available.has_frequencies(),
+            PostingsDetail::Positions => available.has_positions(),
+        };
+        if !supported {
+            return Err(SearchError::Query(QueryError::InvalidQuery(
+                InvalidQueryReason::UnsupportedPostingsDetail {
+                    field: field.name.clone(),
+                    required,
+                    available,
+                },
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Compile exactly one lexical leaf query (Term/Phrase/Prefix/Glob/Regex/Fuzzy)
@@ -760,6 +830,283 @@ fn as_keyword(value: &FieldValue) -> Option<&str> {
     match value {
         FieldValue::Keyword(text) => Some(text),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod perf07e_a02 {
+    //! PERF-07-E A02: compiled-leaves capability requirements are derived from the
+    //! real compiler and the single shared validator.
+
+    use super::*;
+    use crate::analysis::{AnalysisLimits, AnalyzerRegistry, NeverCancel};
+    use crate::contract::document::Cardinality;
+    use crate::contract::schema::{FieldDefinition, FieldOptions, Schema};
+    use crate::contract::value::FieldValue;
+
+    const U_FIELDS: [&str; 3] = ["d", "f", "p"];
+
+    fn unit_schema(analyzer: &str) -> Schema {
+        let details = [
+            PostingsDetail::Docs,
+            PostingsDetail::DocsAndFreqs,
+            PostingsDetail::Positions,
+        ];
+        let fields = U_FIELDS
+            .iter()
+            .zip(details)
+            .map(|(name, detail)| {
+                FieldDefinition::new(
+                    *name,
+                    crate::contract::value::FieldType::Text,
+                    Cardinality::Multi,
+                    FieldOptions::new(true, true, false),
+                )
+                .with_analyzer(analyzer)
+                .with_postings_detail(detail)
+            })
+            .collect();
+        Schema::new(fields, None).expect("unit schema")
+    }
+
+    fn compiled(query: &Query, analyzer: &str) -> CompiledQuery {
+        let schema = unit_schema(analyzer);
+        let registry = AnalyzerRegistry::builtin();
+        compile(
+            query,
+            &schema,
+            &registry,
+            &SearchLimits::default(),
+            &AnalysisLimits::default(),
+            &NeverCancel,
+        )
+        .expect("compile the real query")
+    }
+
+    fn term(field: &str, value: &str) -> Query {
+        Query::Term {
+            field: field.to_owned(),
+            value: FieldValue::Text(value.to_owned()),
+        }
+    }
+
+    fn phrase(field: &str, terms: &[&str]) -> Query {
+        Query::Phrase {
+            field: field.to_owned(),
+            terms: terms.iter().map(|term| (*term).to_string()).collect(),
+        }
+    }
+
+    fn detail_error(
+        query: &Query,
+        needs_scores: bool,
+        analyzer: &str,
+    ) -> (String, PostingsDetail, PostingsDetail) {
+        let compiled = compiled(query, analyzer);
+        match validate_postings_requirements(
+            &compiled.leaves,
+            &compiled.positive_leaf_indices,
+            &compiled.codec,
+            needs_scores,
+        ) {
+            Ok(()) => panic!("expected an unsupported postings-detail rejection"),
+            Err(SearchError::Query(QueryError::InvalidQuery(
+                InvalidQueryReason::UnsupportedPostingsDetail {
+                    field,
+                    required,
+                    available,
+                },
+            ))) => (field, required, available),
+            Err(other) => panic!("unexpected error {other:?}"),
+        }
+    }
+
+    fn assert_supported(query: &Query, needs_scores: bool, analyzer: &str) {
+        let compiled = compiled(query, analyzer);
+        validate_postings_requirements(
+            &compiled.leaves,
+            &compiled.positive_leaf_indices,
+            &compiled.codec,
+            needs_scores,
+        )
+        .expect("supported request");
+    }
+
+    // Legacy needs scores; NoScores and CountOnly do not.
+    const DEMANDS: [(bool, &str); 3] = [
+        (true, "legacy"),
+        (false, "no-scores"),
+        (false, "count-only"),
+    ];
+
+    #[test]
+    fn perf07e_a02_compiled_capability_requirements() {
+        // A positive Docs term needs a frequency only when scores are required.
+        for (needs_scores, demand) in DEMANDS {
+            let query = term("d", "alpha");
+            if needs_scores {
+                assert_eq!(
+                    detail_error(&query, true, "standard_folded"),
+                    (
+                        "d".to_owned(),
+                        PostingsDetail::DocsAndFreqs,
+                        PostingsDetail::Docs
+                    ),
+                    "{demand}"
+                );
+            } else {
+                assert_supported(&query, false, "standard_folded");
+            }
+        }
+
+        // An odd-negative Docs term is membership-only in every demand.
+        for (needs_scores, _demand) in DEMANDS {
+            assert_supported(
+                &Query::Not(Box::new(term("d", "alpha"))),
+                needs_scores,
+                "standard_folded",
+            );
+        }
+
+        // An even double-negative term is positive again.
+        let double = Query::Not(Box::new(Query::Not(Box::new(term("d", "alpha")))));
+        assert_eq!(
+            detail_error(&double, true, "standard_folded"),
+            (
+                "d".to_owned(),
+                PostingsDetail::DocsAndFreqs,
+                PostingsDetail::Docs
+            )
+        );
+        assert_supported(&double, false, "standard_folded");
+
+        // A leaf reached through both polarities stays scoring-eligible once.
+        let mixed = Query::And(vec![
+            term("d", "alpha"),
+            Query::Not(Box::new(term("d", "alpha"))),
+        ]);
+        assert_eq!(
+            detail_error(&mixed, true, "standard_folded").0,
+            "d",
+            "duplicated leaf with both polarities remains scoring-eligible"
+        );
+        assert_supported(&mixed, false, "standard_folded");
+
+        // An always-matching Or sibling does not waive the rejection.
+        let or_match_all = Query::Or(vec![Query::MatchAll, term("d", "absent")]);
+        assert_eq!(
+            detail_error(&or_match_all, true, "standard_folded"),
+            (
+                "d".to_owned(),
+                PostingsDetail::DocsAndFreqs,
+                PostingsDetail::Docs
+            )
+        );
+        assert_supported(&or_match_all, false, "standard_folded");
+
+        // An impossible And sibling does not waive the rejection either.
+        let and_absent = Query::And(vec![term("d", "alpha"), term("p", "absent")]);
+        assert_eq!(
+            detail_error(&and_absent, true, "standard_folded"),
+            (
+                "d".to_owned(),
+                PostingsDetail::DocsAndFreqs,
+                PostingsDetail::Docs
+            )
+        );
+
+        // A phrase needs Positions in every demand and polarity.
+        for (needs_scores, demand) in DEMANDS {
+            for (query, expected_field, expected_available) in [
+                (
+                    phrase("f", &["alpha", "beta"]),
+                    "f",
+                    PostingsDetail::DocsAndFreqs,
+                ),
+                (
+                    Query::Not(Box::new(phrase("f", &["alpha", "beta"]))),
+                    "f",
+                    PostingsDetail::DocsAndFreqs,
+                ),
+                (phrase("d", &["alpha"]), "d", PostingsDetail::Docs),
+            ] {
+                let (field, required, available) =
+                    detail_error(&query, needs_scores, "standard_folded");
+                assert_eq!(required, PostingsDetail::Positions, "{demand}");
+                assert_eq!(available, expected_available, "{demand}");
+                assert_eq!(field, expected_field, "{demand}");
+            }
+        }
+        assert_supported(&phrase("p", &["alpha", "beta"]), true, "standard_folded");
+        assert_supported(&phrase("p", &["alpha"]), false, "standard_folded");
+
+        // First-failing compiled-leaf order follows the interned leaf vector, not
+        // the AST's first branch, so the reported field is the earlier compiled
+        // leaf in both AST orders.
+        let first = Query::And(vec![
+            phrase("d", &["alpha", "beta"]),
+            phrase("f", &["alpha", "beta"]),
+        ]);
+        assert_eq!(detail_error(&first, false, "standard_folded").0, "d");
+        let second = Query::And(vec![
+            phrase("f", &["alpha", "beta"]),
+            phrase("d", &["alpha", "beta"]),
+        ]);
+        assert_eq!(detail_error(&second, false, "standard_folded").0, "f");
+
+        // Zero analyzed tokens retain an empty leaf whose explicit field id still
+        // drives the requirement.
+        for (needs_scores, demand) in DEMANDS {
+            let zero_term = term("d", "the");
+            let zero_term_compiled = compiled(&zero_term, "english");
+            assert!(
+                matches!(
+                    &zero_term_compiled.leaves[0],
+                    CompiledLeaf::Term { terms, .. } if terms.is_empty()
+                ),
+                "the compiler retains an empty analyzed leaf ({demand})"
+            );
+            if needs_scores {
+                assert_eq!(
+                    detail_error(&zero_term, true, "english"),
+                    (
+                        "d".to_owned(),
+                        PostingsDetail::DocsAndFreqs,
+                        PostingsDetail::Docs
+                    ),
+                    "{demand}"
+                );
+            } else {
+                assert_supported(&zero_term, false, "english");
+            }
+            let zero_phrase = phrase("f", &["the"]);
+            let zero_compiled = compiled(&zero_phrase, "english");
+            assert!(matches!(
+                &zero_compiled.leaves[0],
+                CompiledLeaf::Phrase { tokens, .. } if tokens.is_empty()
+            ));
+            assert_eq!(
+                detail_error(&zero_phrase, needs_scores, "english"),
+                (
+                    "f".to_owned(),
+                    PostingsDetail::Positions,
+                    PostingsDetail::DocsAndFreqs
+                ),
+                "{demand}"
+            );
+        }
+
+        // Literal `Phrase { terms: [] }` is an earlier invalid-query case; the
+        // contract-level validator rejects it before compilation, so capability
+        // validation never observes it.
+        let empty_phrase = phrase("p", &[]);
+        let schema = unit_schema("standard_folded");
+        match empty_phrase.validate(&schema, &crate::contract::budget::Budgets::new()) {
+            Err(QueryError::InvalidQuery(InvalidQueryReason::EmptyInValues { field })) => {
+                assert_eq!(field, "p");
+            }
+            other => panic!("expected the earlier EmptyInValues rejection, got {other:?}"),
+        }
     }
 }
 

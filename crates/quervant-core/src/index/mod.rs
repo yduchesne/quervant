@@ -382,6 +382,24 @@ pub(crate) fn load_committed_at(
             });
         }
         let reader = SegmentReader::open(bytes.clone(), *limits.segment_limits())?;
+        // Admission order is significant: the actual postings-detail feature is
+        // checked against this reference's declared copy first, so the mismatch is
+        // observable; a schema comparison first would mask it, because every valid
+        // E segment already binds its feature to its own schema.
+        let reference_declares_detail = reference
+            .required_features
+            .contains(&(crate::segment::format::FEATURE_FIELD_POSTINGS_DETAIL, 1));
+        if reader.has_postings_detail() != reference_declares_detail {
+            return Err(IndexError::CorruptCommittedState {
+                detail: "segment postings-detail feature differs from manifest reference"
+                    .to_owned(),
+            });
+        }
+        if reader.schema() != &manifest.schema {
+            return Err(IndexError::SchemaMismatch {
+                detail: "committed segment schema differs from manifest schema".to_owned(),
+            });
+        }
         let doc_count = reader.doc_count();
         let meta = SegmentMeta::new(
             reference.segment_id.clone(),

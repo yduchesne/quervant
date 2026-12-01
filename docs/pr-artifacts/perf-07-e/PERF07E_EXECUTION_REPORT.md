@@ -1,0 +1,119 @@
+# PERF-07-E execution report
+
+**Status: `PERF07_E_BLOCKED`. `PERF07_E_LOCAL_ACCEPTANCE_PASS_*` is NOT claimed.**
+This report records a verified partial implementation of the PERF-07-E contract.
+It is not acceptance, not a completion claim, and not a performance result.
+
+## 1. Identities
+
+| Fact | Value |
+| --- | --- |
+| Admitted `BASE_E` commit | `d9982633058e30f7a9e8be0a4432e6fb408f69cf` |
+| `BASE_E` tree | `804de447759adac0350ac763564e8564104cbe96` |
+| Accepted PERF-07-D executable source | `5624c039df0181f748652f3f6acf9ecd6064f4ee` (identical non-documentation content) |
+| D documentation head compared | `540f24f37c74900bb3341ed169a179a27090bda4` |
+| Branch | `dev/perf-07-e` |
+| Task worktree | `/home/yduchesne/Dev/Github/yduchesne/quervant-e` (D04 isolation; the user checkout is untouched) |
+| Toolchains used | `cargo 1.98.1 (797e8a9bc 2026-08-05)`, `cargo 1.85.0 (d73d2caf9 2024-12-31)` |
+| `cargo-llvm-cov` | 0.9.1 (present, not exercised for this candidate) |
+
+`TESTED_E` is **not** frozen: `LOCAL_READY` is false because mandatory bodies are
+missing, so no terminal candidate exists. The commit containing this report is a
+working-tree checkpoint, not a tested acceptance identity.
+
+## 2. What is implemented
+
+The production feature is implemented across the whole prescribed surface:
+public `PostingsDetail` with the default `Positions` and `with_postings_detail`;
+`SchemaError::InvalidPostingsDetail`; canonical descriptor v2 with stable wire
+tags and v1 decode defaults; required feature `0x0011/1` exclusive with the older
+postings families; the true document-only wire format (markers 8/9/10, singleton,
+short and blocked framing with a 128-document directory) with a borrowed,
+latching decoder; `TermPostingsBuffer`; mode-directed builder accumulation with
+real norms; metadata admission covering schema/feature/marker/norms/field
+agreement; `DocIdPosting`/`DocIdPostingsReader` with `SegmentReader::doc_ids` and
+`doc_ids_for_entry`; capability rejection from `postings()` before term lookup;
+mode-directed compaction (including the persisted-norms guard and zero-count term
+omission); manifest schema/feature/reference correspondence on both feature
+copies; committed admission ordering (segment feature vs reference, then schema);
+the reconstruction detail predicate; the shared compiled-leaf capability
+validator wired into the legacy lexical API, unified execution and query-mutation
+selection; `LeafData::DocsOnly` generic scoreless membership with a defensive
+scoring tripwire; single-term route decline plus `select_keys` statistics
+filtering; and the reduced-schema cursor fingerprint with unchanged default bytes.
+
+Documentation: `docs/ARCHITECTURE.md` gained the full PERF-07-E contract section
+and `docs/PERF_OPTIMIZATION_ROADMAP.md` a dated IN-PROGRESS status subsection.
+
+## 3. Commands actually executed on this working tree
+
+All rows below were run in `/home/yduchesne/Dev/Github/yduchesne/quervant-e` on
+the working tree that this report is committed with. `BASE_E` is the parent
+commit; the working tree content is the report's `H_E` candidate.
+
+| Command | Result |
+| --- | --- |
+| `cargo +1.98.1 test -p quervant-core --lib perf07e_capture_default_baseline -- --ignored --nocapture --test-threads=1` (acquisition, later removed) | PASS - 1 selected, 1 passed, 0 failed, 0 ignored; `segment_len=1006 schema_len=80` |
+| `cargo +1.98.1 test -p quervant-core --lib perf07e_ -- --test-threads=1` | PASS - **11 selected, 11 passed**, 0 failed, 0 ignored |
+| `cargo +1.98.1 test -p quervant-core --lib` | PASS - 1294 passed, 0 failed, 1 ignored (pre-existing ignored test) |
+| `cargo +1.98.1 test --workspace --all-targets` | PASS - 146 test binaries, every one `ok`; no `FAILED` line |
+| `cargo +1.98.1 clippy --workspace --all-targets -- -D warnings` | PASS |
+| `cargo +1.98.1 clippy --workspace --all-targets --all-features -- -D warnings` | PASS |
+| `cargo +1.85.0 clippy --workspace --all-targets -- -D warnings` | PASS |
+| `cargo +1.98.1 fmt --all` (applied) | Applied; formatting is clean at the reported state |
+| `cargo +1.98.1 doc --workspace --no-deps` | PASS |
+
+Not executed, and therefore not claimed: `cargo test --workspace --all-targets
+--all-features`, the MSRV test/doc runs, `cargo llvm-cov` coverage (both feature
+regimes), `cargo bench --workspace --no-run`, the benchmark adapter/probe/script
+checks, `git diff --check BASE_E..TESTED_E`, T01-T07, and QA01-QA19. The full
+18-command local QA matrix may only be started after `LOCAL_READY`, which is
+false because 16 library bodies and all three real-boundary bodies are missing.
+
+## 4. Test-oracle traceability
+
+| Body | Oracles actually asserted |
+| --- | --- |
+| A01 | 12 valid (mode x type x cardinality) combinations; 8 non-indexed rejections; 18 non-lexical rejections; `InvalidPostingsDetail { field, detail }` literal values; inert `Positions` on non-lexical fields; `UselessField`/`ColumnarTypeUnsupported` precedence; detail-sensitive schema equality; unchanged `FieldOptions::new` |
+| A02 | real compilation for all three demand shapes; positive / odd-negative / even-double-negative; duplicated mixed-polarity leaf; `Or(MatchAll, absent)`; impossible `And` sibling; first-failing compiled-leaf order in both AST orders; zero-analyzed-token Term and Phrase under `english`; literal empty phrase rejected earlier by `Query::validate` |
+| A03 | frozen D default fingerprint hex unchanged; independently assembled extension digest per detail; extension domain separation; demand wrapper separation; canonical field order |
+| F01 | pre-E frozen schema bytes and segment bytes byte-identical; explicit == implicit `Positions`; v2 tags at the prescribed offset; decode/re-encode determinism; declaration-order independence; all-`Positions` v2 rejected; unknown tag rejected |
+| F02 | hand-written `[8,1,1,0]`, `[9,1,2,2,0,2]`, `[6,1,2,4,2,2,0,0,2,3,1]`; decode of those literals; real frequencies from marker 6; all five positional occurrence values |
+| F03 | exact marker and byte length for n in {1,2,127,128,129,255,256,257}; directory entries `(256,128,128)`, `(0,0,0)`, `(512,256,257)`; stream lengths 130/259; full decode plus terminal EOF; empty/duplicate/decreasing/out-of-range/count>N encoder rejections; non-canonical short and blocked counts |
+| F04 | the full prescribed open/traversal/terminal table with exact contexts and details, including flags/reserved/block_docs/block-count/stream-short/overflow/extent/directory rows, traversal offset/first-id rows, zero delta, non-ascending boundary `NonMonotoneDocId { 254, 254 }`, `doc id overflow`, out-of-range id, overlong varint, trailing stream bytes, truncation, and the latched-cursor contract |
+| F05 | `doc_ids` exact ids and `None` for absent; capability rejection for present and absent terms and for a no-term segment; real frequencies/occurrences for the other modes; cursor reuse/exhaustion/forward-only advance; cancellation-before-consumption and resume; latched error ordering; forged marker inside an adaptive family keeping the adaptive error |
+| F06 | E admitted for each reduced detail; E+`POSITIONAL` for an actual Positions extent; no-term E segment; mixed detail in one segment; missing E; v1-with-E; E+adaptive conflict; E without norms (`reduced-detail segment requires field norms`); unchanged default family |
+| F07 | default and reduced manifest roundtrip; encode rejection for schema/feature and reference disagreements; decode outer-copy and embedded-copy disagreements independently; E only in optional features; unknown required version |
+| W01 | identical memberships and real norms `[3,2,3]` across all three modes; real frequencies for DF/Positions; empty occurrence vectors for DF; all occurrence counts for Positions; Docs marker family and absence of frequency/position streams |
+
+## 5. Evidence that is deliberately absent
+
+- **No coverage number.** Coverage was not measured for this candidate, and no
+  floor is claimed.
+- **No real-boundary evidence.** No filesystem lifecycle, legacy-fixture
+  compaction or RustFS session was run: the prescribed bodies do not exist, and
+  running the pinned service without them would produce a false gate.
+- **No hosted CI observation.** The draft PR is opened after this report is
+  committed; CI state at delivery is reported separately and is pending by
+  construction.
+- **No timing, throughput or speedup claim.** PERF-07-I owns performance.
+
+## 6. Open items and blockers
+
+1. Implement the 16 missing library bodies: F08, Q01-Q08, M01-M06, P01.
+2. Create `tests/common/perf07e.rs` and the I01/I02/RF01 bodies with their exact
+   lifecycle schedules and counters.
+3. Freeze `TESTED_E`, then run T01-T07 and QA01-QA19 including both coverage
+   regimes.
+4. Run the pinned RustFS terminal group once RF01 exists.
+5. Confirm the two `D29` judgement calls recorded in the decision register: the
+   `document-only postings` context for encoder structural errors, and the forced
+   byte-layout check order for blocked headers.
+6. Obtain independent review; this report does not self-approve.
+
+## 7. Teardown
+
+The task worktree is retained (it holds the implementation). No service container
+was created. The original user checkout is unmodified apart from the pre-existing
+foreign untracked file. Disk-usage cleanup is evaluated separately per the
+repository maintenance rule.

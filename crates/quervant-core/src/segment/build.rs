@@ -12,24 +12,25 @@ use crate::analysis::{
 };
 use crate::contract::budget::Budgets;
 use crate::contract::document::{Document, FieldValues};
-use crate::contract::schema::Schema;
+use crate::contract::schema::{PostingsDetail, Schema};
 use crate::contract::value::{FieldType, FieldValue};
 
 use super::bounds::{GeoBounds, TimeBounds, presence_of};
 use super::column::{ColumnDocuments, encode_columns_with_ordinals};
 use super::dictionary::{DictionaryEntry, encode_dictionary};
+use super::docs_postings::encode_doc_id_postings_block;
 use super::error::{SegmentError, SegmentResult};
 use super::format::{
     ContainerBuilder, ContainerKind, FEATURE_ADAPTIVE_POSTINGS, FEATURE_BASELINE, FEATURE_BOUNDS,
-    FEATURE_COLUMNS, FEATURE_FIELD_NORMS, FEATURE_JSON_PATHS, FEATURE_KEYWORD_ORDINALS,
-    FEATURE_POSITIONAL, FEATURE_REMAP, FEATURE_SPATIAL_POINTS, FEATURE_STORED,
-    FEATURE_STORED_BLOCKS, SectionKind,
+    FEATURE_COLUMNS, FEATURE_FIELD_NORMS, FEATURE_FIELD_POSTINGS_DETAIL, FEATURE_JSON_PATHS,
+    FEATURE_KEYWORD_ORDINALS, FEATURE_POSITIONAL, FEATURE_REMAP, FEATURE_SPATIAL_POINTS,
+    FEATURE_STORED, FEATURE_STORED_BLOCKS, SectionKind,
 };
 use super::json_paths::{JsonFieldOccurrences, encode_json_paths, extract_field_paths};
 use super::limits::SegmentLimits;
 use super::model::SegmentDocument;
 use super::norms::{encode_field_norms, scoring_field_ids};
-use super::postings::{Occurrence, Posting, encode_adaptive_postings_block};
+use super::postings::{Occurrence, Posting, TermPostingsBuffer, encode_adaptive_postings_block};
 use super::remap::DocRemap;
 use super::schema::CodecSchema;
 use super::stored_blocks::encode_stored_blocks;
@@ -52,6 +53,14 @@ pub enum Layout {
     Insertion,
     /// Sort by primary timestamp ascending, then logical key bytes.
     TimestampSorted,
+}
+
+/// A closed mode conflict: one field must never mix postings representations.
+fn mode_conflict() -> SegmentError {
+    SegmentError::Corrupt {
+        context: "postings",
+        detail: "conflicting postings detail within one field".to_owned(),
+    }
 }
 
 /// A deterministic segment builder over validated documents.
@@ -182,10 +191,13 @@ impl SegmentBuilder {
             lengths.resize(doc_count, 0);
             norms.push((field_id, lengths));
         }
-        let mut postings_map: BTreeMap<(u32, String), Vec<Posting>> = BTreeMap::new();
+        let mut postings_map: BTreeMap<(u32, String), TermPostingsBuffer> = BTreeMap::new();
         for (physical, doc) in ordered.iter().enumerate() {
             let analyzed = self.analyze_document(doc)?;
             for (field_id, tokens) in analyzed {
+                // The norm is the real analyzed token count of the field, computed
+                // before any mode-specific grouping. Omitting a term's frequency
+                // is never permission to falsify a field's length.
                 let token_count = tokens.len() as u64;
                 if let Some((_, lengths)) = norms.iter_mut().find(|(id, _)| *id == field_id) {
                     let slot = lengths.get_mut(physical).ok_or(SegmentError::Corrupt {
@@ -199,28 +211,84 @@ impl SegmentBuilder {
                             requested: u64::MAX,
                         })?;
                 }
-                let mut groups: BTreeMap<String, Vec<Occurrence>> = BTreeMap::new();
-                for token in tokens {
-                    groups
-                        .entry(token.term().to_owned())
-                        .or_default()
-                        .push(Occurrence {
-                            position: u64::from(token.position()),
-                            position_length: u64::from(token.position_length()),
-                            value_index: u64::from(token.value_index()),
-                            start_offset: u64::from(token.start_offset()),
-                            end_offset: u64::from(token.end_offset()),
-                        });
-                }
-                for (term, occurrences) in groups {
-                    postings_map
-                        .entry((field_id, term))
-                        .or_default()
-                        .push(Posting {
-                            doc_id: physical as u64,
-                            freq: occurrences.len() as u64,
-                            occurrences,
-                        });
+                let detail = self
+                    .schema
+                    .field(field_id)
+                    .map(|field| field.postings_detail)
+                    .ok_or(SegmentError::Corrupt {
+                        context: "postings",
+                        detail: "analyzed field is absent from the schema".to_owned(),
+                    })?;
+                match detail {
+                    PostingsDetail::Positions => {
+                        let mut groups: BTreeMap<String, Vec<Occurrence>> = BTreeMap::new();
+                        for token in tokens {
+                            groups
+                                .entry(token.term().to_owned())
+                                .or_default()
+                                .push(Occurrence {
+                                    position: u64::from(token.position()),
+                                    position_length: u64::from(token.position_length()),
+                                    value_index: u64::from(token.value_index()),
+                                    start_offset: u64::from(token.start_offset()),
+                                    end_offset: u64::from(token.end_offset()),
+                                });
+                        }
+                        for (term, occurrences) in groups {
+                            let buffer = postings_map
+                                .entry((field_id, term))
+                                .or_insert_with(|| TermPostingsBuffer::WithFreqs(Vec::new()));
+                            let TermPostingsBuffer::WithFreqs(postings) = buffer else {
+                                return Err(mode_conflict());
+                            };
+                            postings.push(Posting {
+                                doc_id: physical as u64,
+                                freq: occurrences.len() as u64,
+                                occurrences,
+                            });
+                        }
+                    }
+                    PostingsDetail::DocsAndFreqs => {
+                        let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+                        for token in tokens {
+                            let count = counts.entry(token.term().to_owned()).or_insert(0);
+                            *count = count.checked_add(1).ok_or(SegmentError::LimitExceeded {
+                                limit: u64::MAX,
+                                requested: u64::MAX,
+                            })?;
+                        }
+                        for (term, freq) in counts {
+                            let buffer = postings_map
+                                .entry((field_id, term))
+                                .or_insert_with(|| TermPostingsBuffer::WithFreqs(Vec::new()));
+                            let TermPostingsBuffer::WithFreqs(postings) = buffer else {
+                                return Err(mode_conflict());
+                            };
+                            postings.push(Posting {
+                                doc_id: physical as u64,
+                                freq,
+                                occurrences: Vec::new(),
+                            });
+                        }
+                    }
+                    PostingsDetail::Docs => {
+                        // Deduplicate with an ordered set: one physical id per term,
+                        // never a per-term count and never a placeholder frequency.
+                        let mut terms: std::collections::BTreeSet<&str> =
+                            std::collections::BTreeSet::new();
+                        for token in &tokens {
+                            terms.insert(token.term());
+                        }
+                        for term in terms {
+                            let buffer = postings_map
+                                .entry((field_id, term.to_owned()))
+                                .or_insert_with(|| TermPostingsBuffer::Docs(Vec::new()));
+                            let TermPostingsBuffer::Docs(doc_ids) = buffer else {
+                                return Err(mode_conflict());
+                            };
+                            doc_ids.push(physical as u64);
+                        }
+                    }
                 }
             }
         }
@@ -229,7 +297,7 @@ impl SegmentBuilder {
         let mut postings_body = super::format::ByteWriter::new();
         let mut dictionary_fields: Vec<(u32, Vec<DictionaryEntry>)> = Vec::new();
         {
-            let mut by_field: BTreeMap<u32, Vec<(String, Vec<Posting>)>> = BTreeMap::new();
+            let mut by_field: BTreeMap<u32, Vec<(String, TermPostingsBuffer)>> = BTreeMap::new();
             for ((field_id, term), postings) in postings_map {
                 by_field.entry(field_id).or_default().push((term, postings));
             }
@@ -237,13 +305,24 @@ impl SegmentBuilder {
                 let mut entries = Vec::with_capacity(terms.len());
                 for (term, postings) in terms {
                     let offset = postings_body.len() as u64;
-                    let block =
-                        encode_adaptive_postings_block(doc_count as u64, &postings, &self.limits)?;
+                    // A `Docs` payload has no frequency or positional stream at all;
+                    // the other two modes reuse the existing adaptive encoder with
+                    // genuine frequencies and occurrence vectors.
+                    let block = match &postings {
+                        TermPostingsBuffer::Docs(doc_ids) => {
+                            encode_doc_id_postings_block(doc_count as u64, doc_ids, &self.limits)?
+                        }
+                        TermPostingsBuffer::WithFreqs(postings) => encode_adaptive_postings_block(
+                            doc_count as u64,
+                            postings,
+                            &self.limits,
+                        )?,
+                    };
                     let length = block.len() as u64;
                     postings_body.bytes(&block);
                     entries.push(DictionaryEntry {
                         term,
-                        doc_freq: postings.len() as u64,
+                        doc_freq: postings.doc_count(),
                         postings_offset: offset,
                         postings_length: length,
                     });
@@ -251,7 +330,18 @@ impl SegmentBuilder {
                 dictionary_fields.push((field_id, entries));
             }
         }
-        let has_positional_postings = !dictionary_fields.is_empty();
+        // Dictionary/Postings section emission is controlled by the presence of
+        // terms; the positional feature (and, for the historical family, the
+        // adaptive family feature) is controlled separately.
+        let has_postings = !dictionary_fields.is_empty();
+        let reduced_detail = self.schema.has_reduced_postings_detail();
+        let has_positional_postings = dictionary_fields.iter().any(|(field_id, entries)| {
+            !entries.is_empty()
+                && self
+                    .schema
+                    .field(*field_id)
+                    .is_some_and(|field| field.postings_detail.has_positions())
+        });
 
         let stored_bytes =
             encode_stored_blocks(&self.schema, &ordered_docs(&ordered), &self.limits)?;
@@ -361,12 +451,19 @@ impl SegmentBuilder {
         builder.require_feature(FEATURE_BASELINE, 1);
         // New segments always self-describe their BM25 norms as a required feature.
         builder.require_feature(FEATURE_FIELD_NORMS, 1);
-        if has_positional_postings {
-            builder.require_feature(FEATURE_POSITIONAL, 1);
+        if reduced_detail {
+            // The extended family is declared by the schema, independent of
+            // whether any term or document exists.
+            builder.require_feature(FEATURE_FIELD_POSTINGS_DETAIL, 1);
+            if has_positional_postings {
+                builder.require_feature(FEATURE_POSITIONAL, 1);
+            }
+        } else if has_postings {
             // Every dictionary-referenced term in this segment uses the adaptive
             // postings v1 family: compact framing for 1-128 documents and the
             // unchanged split payload beyond that. Readers dispatch on this
             // required feature.
+            builder.require_feature(FEATURE_POSITIONAL, 1);
             builder.require_feature(FEATURE_ADAPTIVE_POSTINGS, 1);
         }
         builder.require_feature(FEATURE_STORED, 1);
@@ -390,7 +487,7 @@ impl SegmentBuilder {
             builder.require_feature(FEATURE_SPATIAL_POINTS, 1);
         }
         builder.section(SectionKind::Schema, 0, 0, self.schema.encode()?);
-        if has_positional_postings {
+        if has_postings {
             builder.section(
                 SectionKind::Dictionary,
                 0,

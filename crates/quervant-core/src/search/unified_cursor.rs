@@ -89,6 +89,23 @@ pub(crate) fn fingerprint(query: &Query, schema: &CodecSchema, sort: &Sort) -> [
     encode_sort(&mut buffer, sort);
     let mut hasher = Sha256::new();
     hasher.update(&buffer);
+    let base: [u8; 32] = hasher.finalize().into();
+    // PERF-07-E: an all-default schema keeps the exact historical fingerprint. A
+    // schema with explicitly reduced postings detail domain-separates its
+    // continuation identity by the canonical field order and stable wire tags.
+    if !schema.has_reduced_postings_detail() {
+        return base;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"quervant-unified-cursor-postings-detail-v1");
+    hasher.update(base);
+    hasher.update((schema.field_count() as u64).to_le_bytes());
+    for field in schema.fields() {
+        hasher.update(field.id.to_le_bytes());
+        hasher.update([crate::segment::schema::postings_detail_tag(
+            field.postings_detail,
+        )]);
+    }
     hasher.finalize().into()
 }
 
@@ -808,6 +825,133 @@ mod tests {
         assert_eq!(
             no_scores,
             fingerprint_for_demand(QueryDemand::NoScores, &query, &codec, &sort)
+        );
+    }
+
+    #[test]
+    fn perf07e_a03_cursor_detail_fingerprint() {
+        use crate::analysis::{AnalyzerRegistry, SchemaAnalyzerBindings};
+        use crate::contract::document::Cardinality;
+        use crate::contract::schema::{FieldDefinition, FieldOptions, PostingsDetail, Schema};
+        use crate::contract::value::FieldType;
+
+        // The frozen default fingerprint is unchanged: an all-Positions schema
+        // returns exactly the historical base digest.
+        let schema = Schema::new(Vec::new(), None).expect("empty schema");
+        let registry = AnalyzerRegistry::builtin();
+        let bindings =
+            SchemaAnalyzerBindings::resolve(&schema, &registry).expect("analyzer bindings");
+        let codec = CodecSchema::from_contract(&schema, &bindings).expect("codec schema");
+        assert_eq!(
+            hex(&fingerprint(&Query::MatchAll, &codec, &Sort::default())),
+            "518ac39c1a7207579dea44f68b2f9c70246b82c82556025dbd7a8d2582220016"
+        );
+
+        // Build otherwise-identical one-field schemas at each detail and
+        // independently assemble the prescribed extension bytes.
+        let one_field = |detail: PostingsDetail| {
+            let schema = Schema::new(
+                vec![
+                    FieldDefinition::new(
+                        "t",
+                        FieldType::Text,
+                        Cardinality::Single,
+                        FieldOptions::new(true, true, false),
+                    )
+                    .with_analyzer("standard_folded")
+                    .with_postings_detail(detail),
+                ],
+                None,
+            )
+            .expect("schema");
+            let bindings = SchemaAnalyzerBindings::resolve(&schema, &registry).expect("bindings");
+            CodecSchema::from_contract(&schema, &bindings).expect("codec")
+        };
+        let query = Query::MatchAll;
+        let sort = Sort::default();
+        for (detail, tag) in [
+            (PostingsDetail::Docs, 0u8),
+            (PostingsDetail::DocsAndFreqs, 1),
+            (PostingsDetail::Positions, 2),
+        ] {
+            let codec = one_field(detail);
+            let base = {
+                let mut buffer = Vec::new();
+                buffer.extend_from_slice(CURSOR_VERSION);
+                encode_query(&mut buffer, &query);
+                encode_schema(&mut buffer, &codec);
+                encode_sort(&mut buffer, &sort);
+                let mut hasher = Sha256::new();
+                hasher.update(&buffer);
+                let digest: [u8; 32] = hasher.finalize().into();
+                digest
+            };
+            let actual = fingerprint(&query, &codec, &sort);
+            if detail == PostingsDetail::Positions {
+                assert_eq!(actual, base, "all-default schema keeps the base digest");
+                continue;
+            }
+            let expected = {
+                let mut hasher = Sha256::new();
+                hasher.update(b"quervant-unified-cursor-postings-detail-v1");
+                hasher.update(base);
+                hasher.update((codec.field_count() as u64).to_le_bytes());
+                for field in codec.fields() {
+                    hasher.update(field.id.to_le_bytes());
+                    hasher.update([tag]);
+                }
+                let digest: [u8; 32] = hasher.finalize().into();
+                digest
+            };
+            assert_eq!(actual, expected, "extension bytes for {detail:?}");
+            assert_ne!(actual, base, "reduced detail domain-separates {detail:?}");
+            // Demand separation still wraps the detail-aware digest.
+            for demand in [QueryDemand::NoScores, QueryDemand::CountOnly] {
+                let with_demand = fingerprint_for_demand(demand, &query, &codec, &sort);
+                assert_ne!(with_demand, actual);
+                assert_eq!(
+                    with_demand,
+                    fingerprint_for_demand(demand, &query, &codec, &sort),
+                    "deterministic under {demand:?}"
+                );
+            }
+            assert_eq!(
+                fingerprint_for_demand(QueryDemand::Legacy, &query, &codec, &sort),
+                actual
+            );
+        }
+
+        // Canonical field order: two reduced fields encode in ascending name order
+        // with their own stable tags, independent of declaration order.
+        let two_fields = |reverse: bool| {
+            let text = FieldDefinition::new(
+                "a",
+                FieldType::Text,
+                Cardinality::Single,
+                FieldOptions::new(true, true, false),
+            )
+            .with_analyzer("standard_folded")
+            .with_postings_detail(PostingsDetail::Docs);
+            let keyword = FieldDefinition::new(
+                "b",
+                FieldType::Keyword,
+                Cardinality::Single,
+                FieldOptions::new(true, true, false),
+            )
+            .with_normalizer("keyword")
+            .with_postings_detail(PostingsDetail::DocsAndFreqs);
+            let mut fields = vec![text, keyword];
+            if reverse {
+                fields.reverse();
+            }
+            let schema = Schema::new(fields, None).expect("schema");
+            let bindings = SchemaAnalyzerBindings::resolve(&schema, &registry).expect("bindings");
+            CodecSchema::from_contract(&schema, &bindings).expect("codec")
+        };
+        assert_eq!(
+            fingerprint(&query, &two_fields(false), &sort),
+            fingerprint(&query, &two_fields(true), &sort),
+            "canonical field order"
         );
     }
 
