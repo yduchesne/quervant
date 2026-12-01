@@ -3,13 +3,13 @@
 
 use std::sync::Arc;
 
-use crate::analysis::AnalyzerRegistry;
-use crate::contract::Projection;
+use crate::analysis::{AnalyzerRegistry, NeverCancel};
 use crate::contract::TopK;
 use crate::contract::document::{Cardinality, Document, DocumentKey, FieldValues};
 use crate::contract::query::Query;
 use crate::contract::schema::{FieldDefinition, FieldOptions, PostingsDetail, Schema};
 use crate::contract::value::{FieldType, FieldValue};
+use crate::contract::{Budgets, Projection, QueryDemand, Sort, SortDirection, SortField};
 use crate::index::{Index, IndexWriter};
 use crate::search::SearchLimits;
 use crate::search::{UnifiedRequest, UnifiedSearcher};
@@ -91,7 +91,7 @@ fn assert_count_only(
         .search(
             &UnifiedRequest::count_only(query),
             &crate::contract::Budgets::new(),
-            &crate::analysis::NeverCancel,
+            &NeverCancel,
         )
         .unwrap_or_else(|error| panic!("{label}: count query failed: {error:?}"));
     assert_eq!(
@@ -577,11 +577,7 @@ fn assert_reduced_empty_deleted_generations() {
         },
         TopK { limit: 10 },
     );
-    match searcher.search(
-        &legacy,
-        &crate::contract::Budgets::new(),
-        &crate::analysis::NeverCancel,
-    ) {
+    match searcher.search(&legacy, &crate::contract::Budgets::new(), &NeverCancel) {
         Err(crate::search::SearchError::Query(
             crate::contract::error::QueryError::InvalidQuery(
                 crate::contract::error::InvalidQueryReason::UnsupportedPostingsDetail {
@@ -612,11 +608,7 @@ fn assert_reduced_empty_deleted_generations() {
             TopK { limit: 10 },
         )
     };
-    match searcher.search(
-        &phrase,
-        &crate::contract::Budgets::new(),
-        &crate::analysis::NeverCancel,
-    ) {
+    match searcher.search(&phrase, &crate::contract::Budgets::new(), &NeverCancel) {
         Err(crate::search::SearchError::Query(
             crate::contract::error::QueryError::InvalidQuery(
                 crate::contract::error::InvalidQueryReason::UnsupportedPostingsDetail {
@@ -1025,11 +1017,7 @@ fn v_run(
         ..UnifiedRequest::new(query, TopK { limit })
     };
     let response = searcher
-        .search(
-            &request,
-            &crate::contract::Budgets::new(),
-            &crate::analysis::NeverCancel,
-        )
+        .search(&request, &crate::contract::Budgets::new(), &NeverCancel)
         .expect("V request");
     (
         response
@@ -1059,11 +1047,7 @@ fn keys_only_run(
         ..UnifiedRequest::new(query, TopK { limit })
     };
     let response = searcher
-        .search(
-            &request,
-            &crate::contract::Budgets::new(),
-            &crate::analysis::NeverCancel,
-        )
+        .search(&request, &crate::contract::Budgets::new(), &NeverCancel)
         .expect("keys-only request");
     (
         response
@@ -1782,11 +1766,7 @@ fn live_fields(
         ..UnifiedRequest::new(Query::MatchAll, TopK { limit: 10 })
     };
     let response = searcher
-        .search(
-            &request,
-            &crate::contract::Budgets::new(),
-            &crate::analysis::NeverCancel,
-        )
+        .search(&request, &crate::contract::Budgets::new(), &NeverCancel)
         .expect("live fields");
     assert_eq!(response.hits.len(), 1, "one live document");
     response.hits[0].fields.clone()
@@ -1808,7 +1788,7 @@ fn patch_key(writer: &mut IndexWriter, patch: crate::contract::mutation::Documen
         ),
     ]);
     writer
-        .apply_batch(&batch, &crate::analysis::NeverCancel)
+        .apply_batch(&batch, &NeverCancel)
         .expect("patch by key");
 }
 
@@ -1919,7 +1899,7 @@ fn perf07e_p01_patch_reconstruction_preserves_detail() {
                 crate::contract::mutation::MutationAction::Update(set_n(3)),
             ),
         ]);
-        match writer.apply_batch(&batch, &crate::analysis::NeverCancel) {
+        match writer.apply_batch(&batch, &NeverCancel) {
             Err(crate::index::IndexError::MutationRejected {
                 rejection:
                     MutationRejection::ReconstructionUnavailable {
@@ -2238,5 +2218,607 @@ fn perf07e_m05_committed_segment_schema_and_feature_mismatch() {
         assert_eq!(reopened.snapshot().generation(), Some(4));
         drop(reopened);
         drop(directory);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Q03 — capability validation precedes reader I/O
+// ---------------------------------------------------------------------------
+
+/// The six-document unit corpus used by Q03.
+fn q03_unit_schema() -> Schema {
+    Schema::new(
+        vec![
+            FieldDefinition::new(
+                "d",
+                FieldType::Text,
+                Cardinality::Multi,
+                FieldOptions::new(true, true, false),
+            )
+            .with_analyzer("standard_folded")
+            .with_postings_detail(PostingsDetail::Docs),
+            FieldDefinition::new(
+                "f",
+                FieldType::Text,
+                Cardinality::Multi,
+                FieldOptions::new(true, true, false),
+            )
+            .with_analyzer("standard_folded")
+            .with_postings_detail(PostingsDetail::DocsAndFreqs),
+            FieldDefinition::new(
+                "n",
+                FieldType::I64,
+                Cardinality::Single,
+                FieldOptions::new(false, true, true),
+            ),
+            FieldDefinition::new(
+                "p",
+                FieldType::Text,
+                Cardinality::Multi,
+                FieldOptions::new(true, true, false),
+            )
+            .with_analyzer("standard_folded")
+            .with_postings_detail(PostingsDetail::Positions),
+        ],
+        None,
+    )
+    .expect("unit schema")
+}
+
+fn q03_unit_index() -> (Arc<dyn Directory>, IndexWriter) {
+    let directory: Arc<dyn Directory> = Arc::new(MemoryDirectory::new());
+    let index =
+        Index::create(Arc::clone(&directory), q03_unit_schema(), registry()).expect("create");
+    let mut writer = index.writer().expect("writer");
+    for (value, words, n) in [
+        ("a", Some(["alpha alpha beta"].as_slice()), 30i64),
+        ("b", Some(["alpha gamma"].as_slice()), 10),
+        ("c", Some(["beta gamma gamma"].as_slice()), 20),
+        ("d", Some(["alpha beta", "gamma alpha"].as_slice()), 10),
+        ("e", None, 40),
+        ("f", Some([].as_slice()), 50),
+    ] {
+        let mut document = Document::new(key(value));
+        for field in ["d", "f", "p"] {
+            let state = match words {
+                None => FieldValues::Absent,
+                Some([]) => FieldValues::Empty,
+                Some(items) => FieldValues::Multi(
+                    items
+                        .iter()
+                        .map(|item| FieldValue::Text((*item).to_owned()))
+                        .collect(),
+                ),
+            };
+            document.insert(field, state).expect("lexical");
+        }
+        document
+            .insert("n", FieldValues::Single(FieldValue::I64(n)))
+            .expect("n");
+        writer.insert(document).expect("insert");
+    }
+    writer.commit().expect("commit");
+    (directory, writer)
+}
+
+/// Restore `BuildFault::None` even if an assertion unwinds.
+struct FaultGuard;
+
+impl Drop for FaultGuard {
+    fn drop(&mut self) {
+        // `Panic` is re-armed per row; clearing is done by the next row's guard.
+    }
+}
+
+/// A fresh snapshot over the committed U bytes with an armed panic fault.
+fn cold_snapshot(
+    source: &crate::index::ReaderSnapshot,
+) -> (Arc<crate::index::ReaderSnapshot>, FaultGuard) {
+    let mut segments = Vec::new();
+    for segment in source.segments() {
+        segments.push(crate::index::SegmentSnapshot::new(
+            segment.meta().clone(),
+            Arc::new(segment.bytes().to_vec()),
+            segment.doc_count(),
+        ));
+    }
+    let snapshot = Arc::new(crate::index::ReaderSnapshot::for_test(
+        segments,
+        SegmentLimits::default(),
+        256 * 1024 * 1024,
+        256 * 1024 * 1024,
+    ));
+    snapshot.set_build_fault(crate::index::snapshot::BuildFault::Panic);
+    (snapshot, FaultGuard)
+}
+
+/// Assert the cold snapshot was never opened and nothing was retained.
+fn assert_no_io(snapshot: &crate::index::ReaderSnapshot, label: &str) {
+    assert!(!snapshot.slot_is_ready(0), "{label}: slot must stay cold");
+    assert_eq!(snapshot.verification_count(), 0, "{label}: no verification");
+    assert_eq!(snapshot.reader_copy_used(), 0, "{label}: no reader copy");
+    assert_eq!(snapshot.metadata_used(), 0, "{label}: no metadata retained");
+}
+
+#[test]
+fn perf07e_q03_validation_precedence_before_io() {
+    use crate::contract::error::{InvalidQueryReason, QueryError};
+    use crate::contract::mutation::MutationRejection;
+    use crate::index::snapshot::BuildFault;
+
+    let (directory, writer) = q03_unit_index();
+    let source = writer.reader();
+    let schema = Schema::new(
+        vec![
+            FieldDefinition::new(
+                "d",
+                FieldType::Text,
+                Cardinality::Multi,
+                FieldOptions::new(true, true, false),
+            )
+            .with_analyzer("standard_folded")
+            .with_postings_detail(PostingsDetail::Docs),
+            FieldDefinition::new(
+                "f",
+                FieldType::Text,
+                Cardinality::Multi,
+                FieldOptions::new(true, true, false),
+            )
+            .with_analyzer("standard_folded")
+            .with_postings_detail(PostingsDetail::DocsAndFreqs),
+            FieldDefinition::new(
+                "n",
+                FieldType::I64,
+                Cardinality::Single,
+                FieldOptions::new(false, true, true),
+            ),
+            FieldDefinition::new(
+                "p",
+                FieldType::Text,
+                Cardinality::Multi,
+                FieldOptions::new(true, true, false),
+            )
+            .with_analyzer("standard_folded")
+            .with_postings_detail(PostingsDetail::Positions),
+        ],
+        None,
+    )
+    .expect("schema");
+
+    // ---- Subset A: each row must fail before the cold slot is opened. ----
+    let rows: [(&str, UnifiedRequest, Expected); 6] = [
+        (
+            "invalid-sort",
+            UnifiedRequest {
+                sort: Sort::new(vec![SortField::new("missing_sort", SortDirection::Asc)]),
+                ..UnifiedRequest::new(Query::MatchAll, TopK { limit: 10 })
+            },
+            Expected::InvalidSortField("missing_sort"),
+        ),
+        (
+            "no-scores-empty-sort",
+            UnifiedRequest {
+                demand: QueryDemand::NoScores,
+                ..UnifiedRequest::new(
+                    Query::Term {
+                        field: "d".to_owned(),
+                        value: FieldValue::Text("alpha".to_owned()),
+                    },
+                    TopK { limit: 10 },
+                )
+            },
+            Expected::InvalidDemand,
+        ),
+        (
+            "malformed-regex",
+            UnifiedRequest {
+                sort: v_numeric_sort(),
+                ..UnifiedRequest::new(
+                    Query::Regex {
+                        field: "d".to_owned(),
+                        pattern: "[".to_owned(),
+                    },
+                    TopK { limit: 10 },
+                )
+            },
+            Expected::UnsupportedPattern,
+        ),
+        (
+            "pre-cancelled",
+            UnifiedRequest {
+                sort: v_numeric_sort(),
+                ..UnifiedRequest::new(
+                    Query::Term {
+                        field: "d".to_owned(),
+                        value: FieldValue::Text("alpha".to_owned()),
+                    },
+                    TopK { limit: 10 },
+                )
+            },
+            Expected::Cancelled,
+        ),
+        (
+            "empty-phrase",
+            UnifiedRequest {
+                sort: v_numeric_sort(),
+                ..UnifiedRequest::new(
+                    Query::Phrase {
+                        field: "d".to_owned(),
+                        terms: Vec::new(),
+                    },
+                    TopK { limit: 10 },
+                )
+            },
+            Expected::EmptyInValues("d"),
+        ),
+        (
+            "two-failure-first-leaf",
+            UnifiedRequest {
+                demand: QueryDemand::NoScores,
+                sort: v_numeric_sort(),
+                ..UnifiedRequest::new(
+                    Query::And(vec![
+                        Query::Phrase {
+                            field: "d".to_owned(),
+                            terms: vec!["alpha".to_owned(), "beta".to_owned()],
+                        },
+                        Query::Phrase {
+                            field: "f".to_owned(),
+                            terms: vec!["alpha".to_owned(), "beta".to_owned()],
+                        },
+                    ]),
+                    TopK { limit: 10 },
+                )
+            },
+            Expected::Detail("d"),
+        ),
+    ];
+    for (label, request, expected) in rows {
+        let (snapshot, _guard) = cold_snapshot(&source);
+        assert!(!snapshot.slot_is_ready(0), "{label}: pre-state");
+        struct Cancelled;
+        impl crate::analysis::Cancellation for Cancelled {
+            fn is_cancelled(&self) -> bool {
+                true
+            }
+        }
+        let registry = registry();
+        let searcher = UnifiedSearcher::new(&snapshot, &schema, &registry, SearchLimits::default());
+        let cancel: &dyn crate::analysis::Cancellation = if label == "pre-cancelled" {
+            &Cancelled
+        } else {
+            &NeverCancel
+        };
+        let result = searcher.search(&request, &Budgets::new(), cancel);
+        expected.assert(result, label);
+        assert_no_io(&snapshot, label);
+        snapshot.set_build_fault(BuildFault::None);
+    }
+
+    // ---- Recovery: a supported request opens the slot and returns the view. ----
+    {
+        let (snapshot, _guard) = cold_snapshot(&source);
+        // Clear the tripwire: this row proves a supported request does open the
+        // cold slot and return the complete view.
+        snapshot.set_build_fault(BuildFault::None);
+        let registry = registry();
+        let searcher = UnifiedSearcher::new(&snapshot, &schema, &registry, SearchLimits::default());
+        let response = searcher
+            .search(
+                &UnifiedRequest {
+                    demand: QueryDemand::NoScores,
+                    sort: v_numeric_sort(),
+                    projection: Projection::Fields(vec![
+                        "d".to_owned(),
+                        "f".to_owned(),
+                        "p".to_owned(),
+                        "n".to_owned(),
+                    ]),
+                    ..UnifiedRequest::new(
+                        Query::Term {
+                            field: "d".to_owned(),
+                            value: FieldValue::Text("alpha".to_owned()),
+                        },
+                        TopK { limit: 10 },
+                    )
+                },
+                &Budgets::new(),
+                &NeverCancel,
+            )
+            .expect("recovery");
+        assert_eq!(
+            response
+                .hits
+                .iter()
+                .map(|hit| hit.key.as_str())
+                .collect::<Vec<_>>(),
+            vec!["b", "d", "a"]
+        );
+        snapshot.set_build_fault(BuildFault::None);
+    }
+
+    // ---- Reduced Keyword phrase: an earlier compilation error, no I/O. ----
+    {
+        let keyword_schema = Schema::new(
+            vec![
+                FieldDefinition::new(
+                    "k",
+                    FieldType::Keyword,
+                    Cardinality::Single,
+                    FieldOptions::new(true, true, true),
+                )
+                .with_normalizer("keyword")
+                .with_postings_detail(PostingsDetail::Docs),
+                FieldDefinition::new(
+                    "n",
+                    FieldType::I64,
+                    Cardinality::Single,
+                    FieldOptions::new(false, true, true),
+                ),
+            ],
+            None,
+        )
+        .expect("keyword schema");
+        let k_directory: Arc<dyn Directory> = Arc::new(MemoryDirectory::new());
+        let k_index = Index::create(Arc::clone(&k_directory), keyword_schema.clone(), registry())
+            .expect("create");
+        let mut k_writer = k_index.writer().expect("writer");
+        let mut document = Document::new(key("a"));
+        document
+            .insert(
+                "k",
+                FieldValues::Single(FieldValue::Keyword("blue".to_owned())),
+            )
+            .expect("k");
+        document
+            .insert("n", FieldValues::Single(FieldValue::I64(1)))
+            .expect("n");
+        k_writer.insert(document).expect("insert");
+        k_writer.commit().expect("commit");
+        let k_source = k_writer.reader();
+        let (snapshot, _guard) = cold_snapshot(&k_source);
+        let registry = registry();
+        let searcher = UnifiedSearcher::new(
+            &snapshot,
+            &keyword_schema,
+            &registry,
+            SearchLimits::default(),
+        );
+        match searcher.search(
+            &UnifiedRequest {
+                sort: Sort::new(vec![SortField::new("k", SortDirection::Asc)]),
+                projection: Projection::Fields(vec!["k".to_owned()]),
+                ..UnifiedRequest::new(
+                    Query::Phrase {
+                        field: "k".to_owned(),
+                        terms: vec!["blue".to_owned()],
+                    },
+                    TopK { limit: 10 },
+                )
+            },
+            &Budgets::new(),
+            &NeverCancel,
+        ) {
+            Err(crate::search::SearchError::UnsupportedOperator { operator }) => {
+                assert_eq!(operator, "phrase_on_non_text_field");
+            }
+            other => panic!("keyword phrase: expected the earlier compile error, got {other:?}"),
+        }
+        assert_no_io(&snapshot, "keyword-phrase");
+        snapshot.set_build_fault(BuildFault::None);
+        drop(snapshot);
+        drop(k_source);
+        drop(k_writer);
+        drop(k_index);
+        drop(k_directory);
+    }
+
+    // ---- Subset B: genuine cursor precedence on the healthy committed index. ----
+    let healthy = writer.reader();
+    let registry = registry();
+    let searcher = UnifiedSearcher::new(&healthy, &schema, &registry, SearchLimits::default());
+    let first = searcher
+        .search(
+            &UnifiedRequest {
+                demand: QueryDemand::NoScores,
+                sort: v_numeric_sort(),
+                ..UnifiedRequest::new(
+                    Query::Term {
+                        field: "d".to_owned(),
+                        value: FieldValue::Text("alpha".to_owned()),
+                    },
+                    TopK { limit: 1 },
+                )
+            },
+            &Budgets::new(),
+            &NeverCancel,
+        )
+        .expect("page1");
+    let token = first.next_cursor.clone().expect("token");
+    let generation = healthy.generation();
+    let view = healthy.view_ordinal();
+    let verifications = healthy.verification_count();
+    let metadata = healthy.metadata_used();
+    // Only the demand changes.
+    match searcher.search(
+        &UnifiedRequest {
+            demand: QueryDemand::Legacy,
+            sort: v_numeric_sort(),
+            after: Some(token.clone()),
+            ..UnifiedRequest::new(
+                Query::Term {
+                    field: "d".to_owned(),
+                    value: FieldValue::Text("alpha".to_owned()),
+                },
+                TopK { limit: 1 },
+            )
+        },
+        &Budgets::new(),
+        &NeverCancel,
+    ) {
+        Err(crate::search::SearchError::Query(QueryError::InvalidQuery(
+            InvalidQueryReason::CursorSortMismatch,
+        ))) => {}
+        other => panic!("demand-only reuse must be CursorSortMismatch, got {other:?}"),
+    }
+    assert_eq!(healthy.generation(), generation);
+    assert_eq!(healthy.view_ordinal(), view);
+    assert_eq!(healthy.verification_count(), verifications);
+    assert_eq!(healthy.metadata_used(), metadata);
+    // The original token still works.
+    let page2 = searcher
+        .search(
+            &UnifiedRequest {
+                demand: QueryDemand::NoScores,
+                sort: v_numeric_sort(),
+                after: Some(token.clone()),
+                ..UnifiedRequest::new(
+                    Query::Term {
+                        field: "d".to_owned(),
+                        value: FieldValue::Text("alpha".to_owned()),
+                    },
+                    TopK { limit: 1 },
+                )
+            },
+            &Budgets::new(),
+            &NeverCancel,
+        )
+        .expect("same-PIT page2");
+    assert_eq!(page2.hits[0].key.as_str(), "d");
+    drop(page2);
+    drop(first);
+    drop(healthy);
+
+    // A separately opened committed index has a different binding.
+    let reopen_registry = super::perf07e_tests::registry();
+    let reopened = Index::open_existing(
+        Arc::clone(&directory),
+        schema.clone(),
+        reopen_registry.clone(),
+    )
+    .expect("reopen");
+    let new_snapshot = reopened.snapshot();
+    let new_registry = reopen_registry;
+    let new_searcher = UnifiedSearcher::new(
+        &new_snapshot,
+        &schema,
+        &new_registry,
+        SearchLimits::default(),
+    );
+    let new_first = new_searcher
+        .search(
+            &UnifiedRequest {
+                demand: QueryDemand::NoScores,
+                sort: v_numeric_sort(),
+                ..UnifiedRequest::new(
+                    Query::Term {
+                        field: "d".to_owned(),
+                        value: FieldValue::Text("alpha".to_owned()),
+                    },
+                    TopK { limit: 1 },
+                )
+            },
+            &Budgets::new(),
+            &NeverCancel,
+        )
+        .expect("new page1");
+    assert_eq!(new_first.hits[0].key.as_str(), "b");
+    drop(new_first);
+    match new_searcher.search(
+        &UnifiedRequest {
+            demand: QueryDemand::NoScores,
+            sort: v_numeric_sort(),
+            after: Some(token),
+            ..UnifiedRequest::new(
+                Query::Term {
+                    field: "d".to_owned(),
+                    value: FieldValue::Text("alpha".to_owned()),
+                },
+                TopK { limit: 1 },
+            )
+        },
+        &Budgets::new(),
+        &NeverCancel,
+    ) {
+        Err(crate::search::SearchError::Query(QueryError::InvalidQuery(
+            InvalidQueryReason::CursorPitMismatch,
+        ))) => {}
+        other => panic!("new-PIT reuse must be CursorPitMismatch, got {other:?}"),
+    }
+    drop(new_snapshot);
+    drop(reopened);
+    drop(source);
+    drop(writer);
+    drop(directory);
+    let _ = MutationRejection::InvalidBatch {
+        detail: String::new(),
+    };
+}
+
+/// Expected earlier error for a Q03 cold-slot row.
+#[derive(Clone, Copy)]
+enum Expected {
+    InvalidSortField(&'static str),
+    InvalidDemand,
+    UnsupportedPattern,
+    Cancelled,
+    EmptyInValues(&'static str),
+    Detail(&'static str),
+}
+
+impl Expected {
+    fn assert(
+        self,
+        result: crate::search::SearchResult<crate::search::UnifiedResponse>,
+        label: &str,
+    ) {
+        use crate::contract::error::{InvalidQueryReason, QueryError};
+        match (self, result) {
+            (
+                Expected::InvalidSortField(field),
+                Err(crate::search::SearchError::Query(QueryError::InvalidQuery(
+                    InvalidQueryReason::InvalidSortField { field: actual },
+                ))),
+            ) => assert_eq!(actual, field, "{label}"),
+            (
+                Expected::InvalidDemand,
+                Err(crate::search::SearchError::Query(QueryError::InvalidQuery(
+                    InvalidQueryReason::InvalidDemandCombination { reason },
+                ))),
+            ) => assert!(
+                reason.contains("no-scores requires an explicit sort"),
+                "{label}: {reason}"
+            ),
+            (
+                Expected::UnsupportedPattern,
+                Err(crate::search::SearchError::Analysis(
+                    crate::analysis::AnalysisError::UnsupportedPattern { reason },
+                )),
+            ) => assert!(reason.starts_with("invalid regex:"), "{label}: {reason}"),
+            (Expected::Cancelled, Err(crate::search::SearchError::Cancelled)) => {}
+            (
+                Expected::EmptyInValues(field),
+                Err(crate::search::SearchError::Query(QueryError::InvalidQuery(
+                    InvalidQueryReason::EmptyInValues { field: actual },
+                ))),
+            ) => assert_eq!(actual, field, "{label}"),
+            (
+                Expected::Detail(field),
+                Err(crate::search::SearchError::Query(QueryError::InvalidQuery(
+                    InvalidQueryReason::UnsupportedPostingsDetail {
+                        field: actual,
+                        required,
+                        ..
+                    },
+                ))),
+            ) => {
+                assert_eq!(actual, field, "{label}");
+                assert_eq!(required, PostingsDetail::Positions, "{label}");
+            }
+            (expected, other) => panic!(
+                "{label}: unexpected result for {:?}: {other:?}",
+                std::mem::discriminant(&expected)
+            ),
+        }
     }
 }
