@@ -1873,9 +1873,11 @@ fn perf07e_rf01_real_rustfs_postings_detail_lifecycle() {
         let workspace = |suffix: &str| {
             std::env::temp_dir().join(format!("quervant-perf07e-rf01-{run_tag}-{suffix}"))
         };
+        // One remote prefix for the whole lifecycle; only the local workspace
+        // differs per reopen, and each must be genuinely absent beforehand.
         let config = |suffix: &str| {
             RemoteConfig::new(
-                RemoteKeyPrefix::parse(format!("{prefix}-{suffix}")).expect("prefix"),
+                RemoteKeyPrefix::parse(prefix.clone()).expect("prefix"),
                 workspace(suffix),
             )
         };
