@@ -1605,6 +1605,76 @@ fn perf07e_w01_writer_omission_norms_and_values() {
         ] {
             let built = build_corpus(corpus.label, corpus.values.clone(), detail);
             let reader = SegmentReader::open(built.bytes, limits).expect("open");
+            // Stored values and both projection views for the six-document corpus.
+            let contract = if corpus.label == "keyword" {
+                keyword_schema(detail)
+            } else {
+                unit_schema_with(detail)
+            };
+            let fields_plan = crate::search::ProjectionPlan::compile(
+                &crate::contract::Projection::Fields(vec![
+                    "d".to_owned(),
+                    "f".to_owned(),
+                    "n".to_owned(),
+                    "p".to_owned(),
+                ]),
+                &contract,
+            )
+            .expect("fields projection");
+            let source_plan = crate::search::ProjectionPlan::compile(
+                &crate::contract::Projection::Source,
+                &contract,
+            )
+            .expect("source projection");
+            let d_id = reader.schema().field_id("d").expect("d");
+            let f_id = reader.schema().field_id("f").expect("f");
+            let n_id = reader.schema().field_id("n").expect("n");
+            let p_id = reader.schema().field_id("p").expect("p");
+            for (index, state) in corpus.values.iter().enumerate() {
+                let record = reader.stored_doc(index as u64).expect("stored record");
+                let expected_key =
+                    DocumentKey::new(format!("{}", (b'a' + index as u8) as char)).expect("key");
+                assert_eq!(record.key, expected_key, "{} stored key", corpus.label);
+                assert_eq!(record.get(d_id), state.clone(), "{} stored d", corpus.label);
+                assert_eq!(record.get(f_id), state.clone(), "{} stored f", corpus.label);
+                assert_eq!(record.get(p_id), state.clone(), "{} stored p", corpus.label);
+                let numeric = FieldValues::Single(FieldValue::I64([30, 10, 20, 10, 40, 50][index]));
+                assert_eq!(record.get(n_id), numeric, "{} stored n", corpus.label);
+                // Whole stored field map: e keeps only n; f keeps Empty entries.
+                let expected_map_len = if state.is_absent() { 1 } else { 4 };
+                assert_eq!(
+                    record.fields.len(),
+                    expected_map_len,
+                    "{} stored map at {index}",
+                    corpus.label
+                );
+                // Complete ordered Fields projection, including Absent entries.
+                let expected_fields = vec![
+                    ("d".to_owned(), state.clone()),
+                    ("f".to_owned(), state.clone()),
+                    ("n".to_owned(), numeric.clone()),
+                    ("p".to_owned(), state.clone()),
+                ];
+                assert_eq!(
+                    fields_plan.project(&record),
+                    expected_fields,
+                    "{} Fields projection at {index}",
+                    corpus.label
+                );
+                // Complete ordered Source projection: only Absent is omitted.
+                let expected_source = if state.is_absent() {
+                    vec![("n".to_owned(), numeric.clone())]
+                } else {
+                    expected_fields
+                };
+                assert_eq!(
+                    source_plan.project(&record),
+                    expected_source,
+                    "{} Source projection at {index}",
+                    corpus.label
+                );
+            }
+
             // Real analyzed norms are identical for every declared detail.
             let norms = reader.field_norms().expect("norms");
             for name in ["d", "f", "p"] {
@@ -1639,17 +1709,6 @@ fn perf07e_w01_writer_omission_norms_and_values() {
                     (Some(declared), _) => declared,
                     (None, _) => detail,
                 };
-                let frequencies = |term: &str| {
-                    let mut cursor = reader
-                        .postings(field_id, term)
-                        .expect("postings")
-                        .expect("term");
-                    let mut seen = Vec::new();
-                    while let Some(posting) = cursor.next().expect("next") {
-                        seen.push((posting.doc_id, posting.freq));
-                    }
-                    seen
-                };
                 match observable {
                     PostingsDetail::Docs => {
                         assert!(matches!(
@@ -1658,9 +1717,27 @@ fn perf07e_w01_writer_omission_norms_and_values() {
                         ));
                     }
                     PostingsDetail::DocsAndFreqs => {
-                        assert_eq!(frequencies("alpha"), vec![(0, 2), (1, 1), (3, 2)]);
-                        assert_eq!(frequencies("beta"), vec![(0, 1), (2, 1), (3, 1)]);
-                        assert_eq!(frequencies("gamma"), vec![(1, 1), (2, 2), (3, 1)]);
+                        for (term, expected) in [
+                            ("alpha", vec![(0u64, 2u64), (1, 1), (3, 2)]),
+                            ("beta", vec![(0, 1), (2, 1), (3, 1)]),
+                            ("gamma", vec![(1, 1), (2, 2), (3, 1)]),
+                        ] {
+                            let mut cursor = reader
+                                .postings(field_id, term)
+                                .expect("postings")
+                                .expect("term");
+                            let mut seen = Vec::new();
+                            while let Some(posting) = cursor.next().expect("next") {
+                                // DF never retains positions.
+                                assert!(
+                                    posting.occurrences.is_empty(),
+                                    "{} {term} DF occurrence",
+                                    corpus.label
+                                );
+                                seen.push((posting.doc_id, posting.freq));
+                            }
+                            assert_eq!(seen, expected, "{} {detail:?} {term}", corpus.label);
+                        }
                     }
                     PostingsDetail::Positions => {
                         for (term, expected) in [
@@ -1696,6 +1773,45 @@ fn perf07e_w01_writer_omission_norms_and_values() {
                     }
                 }
             }
+            // Complete short Docs payloads for every field actually declared Docs.
+            for name in ["d", "f", "p"] {
+                let field_id = reader.schema().field_id(name).expect("field id");
+                if reader
+                    .schema()
+                    .field(field_id)
+                    .map(|field| field.postings_detail)
+                    != Some(PostingsDetail::Docs)
+                {
+                    continue;
+                }
+                for (term, literal) in [
+                    ("alpha", vec![9u8, 1, 3, 3, 0, 1, 2]),
+                    ("beta", vec![9, 1, 3, 3, 0, 2, 1]),
+                    ("gamma", vec![9, 1, 3, 3, 1, 1, 1]),
+                ] {
+                    let entry = reader
+                        .dictionary()
+                        .expect("dictionary")
+                        .lookup(field_id, term)
+                        .expect("entry")
+                        .clone();
+                    assert_eq!(entry.doc_freq, 3, "{} {name} {term}", corpus.label);
+                    let postings_section = reader
+                        .sections()
+                        .iter()
+                        .find(|section| section.kind == SectionKind::Postings)
+                        .expect("postings section");
+                    let start = postings_section.offset as usize + entry.postings_offset as usize;
+                    let end = start + entry.postings_length as usize;
+                    assert_eq!(
+                        &reader.bytes()[start..end],
+                        literal.as_slice(),
+                        "{} {name} {term} complete Docs payload",
+                        corpus.label
+                    );
+                }
+            }
+
             // Physical omission: a Docs payload has no frequency or positional
             // stream, and the full DF payload carries no occurrences.
             let detail_of_d = reader.schema().field(0).expect("d").postings_detail;
@@ -1875,20 +1991,22 @@ fn perf07e_w01_writer_omission_norms_and_values() {
                 expected_fields(index as usize)
             );
             let source = source_plan.project(&record);
-            // Source omits only Absent; ExplicitNull and Empty remain present.
-            let expected_len = if index == 0 { 1 } else { 4 };
-            assert_eq!(source.len(), expected_len, "source omission at b{index}");
-            let numeric = source
-                .iter()
-                .find(|(name, _)| name == "n")
-                .expect("n is always present");
-            assert_eq!(
-                numeric,
-                &(
-                    "n".to_owned(),
-                    FieldValues::Single(FieldValue::I64(index as i64))
-                )
-            );
+            let lexical = states[index as usize].clone();
+            let numeric = FieldValues::Single(FieldValue::I64(index as i64));
+            // Complete ordered Source result: only Absent is omitted; ExplicitNull
+            // and Empty remain distinct and present.
+            let expected_source = if index == 0 {
+                vec![("n".to_owned(), numeric.clone())]
+            } else {
+                vec![
+                    ("d".to_owned(), lexical.clone()),
+                    ("f".to_owned(), lexical.clone()),
+                    ("n".to_owned(), numeric.clone()),
+                    ("p".to_owned(), lexical.clone()),
+                ]
+            };
+            assert_eq!(source, expected_source, "b{index} Source projection");
+            assert_eq!(record.get(2), numeric, "b{index} stored n");
         }
         // Source omits only Absent: compare against the first document.
         let first = reader.stored_doc(0).expect("stored record");
@@ -1963,15 +2081,42 @@ fn perf07e_w01_writer_omission_norms_and_values() {
         }
         if label == "absent-only" {
             let record = reader.stored_doc(0).expect("stored record");
+            assert_eq!(record.key, DocumentKey::new("e").expect("key"));
+            let d_id = reader.schema().field_id("d").expect("d");
+            let f_id = reader.schema().field_id("f").expect("f");
+            let n_id = reader.schema().field_id("n").expect("n");
+            let p_id = reader.schema().field_id("p").expect("p");
+            for field_id in [d_id, f_id, p_id] {
+                assert_eq!(record.get(field_id), FieldValues::Absent);
+            }
+            let numeric = FieldValues::Single(FieldValue::I64(40));
+            assert_eq!(record.get(n_id), numeric);
+            assert_eq!(record.fields.len(), 1, "stored map holds only n");
+            let fields_plan = crate::search::ProjectionPlan::compile(
+                &crate::contract::Projection::Fields(vec![
+                    "d".to_owned(),
+                    "f".to_owned(),
+                    "n".to_owned(),
+                    "p".to_owned(),
+                ]),
+                &schema,
+            )
+            .expect("fields projection");
+            assert_eq!(
+                fields_plan.project(&record),
+                vec![
+                    ("d".to_owned(), FieldValues::Absent),
+                    ("f".to_owned(), FieldValues::Absent),
+                    ("n".to_owned(), numeric.clone()),
+                    ("p".to_owned(), FieldValues::Absent),
+                ]
+            );
             let plan = crate::search::ProjectionPlan::compile(
                 &crate::contract::Projection::Source,
                 &schema,
             )
             .expect("source projection");
-            let source = plan.project(&record);
-            assert_eq!(source.len(), 1, "source omits d/f/p: {source:?}");
-            assert_eq!(source[0].0, "n");
-            assert_eq!(source[0].1, FieldValues::Single(FieldValue::I64(40)));
+            assert_eq!(plan.project(&record), vec![("n".to_owned(), numeric)]);
         }
     }
 }
@@ -2514,9 +2659,21 @@ fn perf07e_f06_segment_detail_metadata_admission() {
             .expect("dictionary")
             .fields()
             .iter()
-            .map(|(field_id, entries)| (*field_id, entries.len()))
+            .map(|(field_id, entries)| {
+                (
+                    *field_id,
+                    entries
+                        .iter()
+                        .map(|entry| (entry.term.clone(), entry.doc_freq))
+                        .collect::<Vec<_>>(),
+                )
+            })
             .collect::<Vec<_>>(),
-        vec![(0, 1), (1, 1), (3, 1)]
+        vec![
+            (0u32, vec![("alpha".to_owned(), 1u64)]),
+            (1, vec![("alpha".to_owned(), 1)]),
+            (3, vec![("alpha".to_owned(), 1)]),
+        ]
     );
     assert_eq!(first_marker(&reader, 0, "alpha"), 8);
     assert_eq!(first_marker(&reader, 1, "alpha"), 4);
@@ -2834,6 +2991,12 @@ fn perf07e_f06_segment_detail_metadata_admission() {
     for (label, documents) in [("empty", Vec::new()), ("absent-only", vec!["a"])] {
         let bytes = build_control_documents(ControlDetail::Reduced, &documents);
         let reader = SegmentReader::open(bytes, limits).expect(label);
+        assert_eq!(schema_descriptor_version(&reader), 2, "{label} descriptor");
+        assert_eq!(
+            reader.doc_count(),
+            if label == "empty" { 0 } else { 1 },
+            "{label} document count"
+        );
         assert!(reader.has_postings_detail(), "{label}");
         assert!(
             reader
@@ -3220,10 +3383,14 @@ fn control_fixture() -> Vec<u8> {
     build_control(ControlDetail::Reduced)
 }
 
+/// Preliminary outer-integrity check, then the ordinary reader. Feature support is
+/// deliberately *not* negotiated here so an unknown required version still reaches
+/// the reader's normal `UnsupportedFeature` path.
 fn open_err_or_reader(
     bytes: Vec<u8>,
     limits: SegmentLimits,
 ) -> Result<(), crate::segment::SegmentError> {
+    crate::segment::format::parse_container(&bytes, &limits).expect("outer integrity");
     SegmentReader::open(bytes, limits).map(|_| ())
 }
 
@@ -3241,45 +3408,58 @@ fn read_u16(bytes: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([bytes[at], bytes[at + 1]])
 }
 
-fn read_u32(bytes: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
-}
-
 fn schema_offsets(reader: &SegmentReader) -> Vec<FieldOffsets> {
+    use crate::segment::format::ByteReader;
     let body = schema_body(reader);
-    assert_eq!(read_u16(body, 0), 2, "control uses descriptor v2");
-    let count = read_u32(body, 2) as usize;
-    let mut at = 6;
-    let mut fields = Vec::with_capacity(count);
-    for _ in 0..count {
-        let _id = read_u32(body, at);
-        at += 4;
-        let name_len = read_u16(body, at) as usize;
-        at += 2;
-        let name = String::from_utf8(body[at..at + name_len].to_vec()).expect("utf8 name");
-        at += name_len;
-        let type_at = at;
-        at += 1; // type
-        at += 1; // cardinality
-        let options_at = at;
-        at += 1;
-        let detail_at = at;
-        at += 1;
-        let analysis_start = at;
-        at += 1; // analyzer/normalizer presence byte
-        if body[analysis_start] == 1 {
-            let id_len = read_u16(body, at) as usize;
-            at += 2 + id_len;
-            let version_len = read_u16(body, at) as usize;
-            at += 2 + version_len;
-            at += 32;
+    let mut at = ByteReader::new(body);
+    assert_eq!(at.u16("schema version").expect("version"), 2);
+    let count = at.u32("schema field count").expect("count");
+    assert_eq!(count, 5, "control C has five fields");
+    // Exact canonical ID/name/detail-byte triples for control C.
+    let expected: [(u32, &str, u8); 5] = [
+        (0, "d", 0),
+        (1, "f", 1),
+        (2, "n", 2),
+        (3, "p", 2),
+        (4, "u", 2),
+    ];
+    let mut fields = Vec::with_capacity(expected.len());
+    for (expected_id, expected_name, expected_detail) in expected {
+        let id = at.u32("field id").expect("field id");
+        assert_eq!(id, expected_id, "canonical field id");
+        let name_bytes = at.len_prefixed_u16("field name").expect("field name");
+        let name = std::str::from_utf8(name_bytes)
+            .expect("utf8 name")
+            .to_owned();
+        assert_eq!(name, expected_name, "canonical field name");
+        let type_at = at.position();
+        at.u8("field type tag").expect("type");
+        at.u8("cardinality").expect("cardinality");
+        let options_at = at.position();
+        at.u8("field options").expect("options");
+        let detail_at = at.position();
+        assert_eq!(
+            at.u8("postings detail").expect("detail"),
+            expected_detail,
+            "canonical detail tag for {name}"
+        );
+        let analysis_start = at.position();
+        let analyzer_present = at.u8("binding presence").expect("binding presence");
+        if analyzer_present == 1 {
+            at.len_prefixed_u16("analyzer id").expect("analyzer id");
+            at.len_prefixed_u16("analyzer version")
+                .expect("analyzer version");
+            at.bytes(32, "analyzer fingerprint")
+                .expect("analyzer fingerprint");
         }
-        let analysis_end = at;
-        at += 1; // second binding presence byte
-        // No normalizer binding is present on these fixtures; assert that so a
-        // future fixture change cannot silently mis-locate fields.
-        assert_eq!(body[at - 1], 0, "control has no normalizer binding");
-        at += 2; // reserved
+        let analysis_end = at.position();
+        // The control fixture has no normalizer binding.
+        assert_eq!(
+            at.u8("binding presence").expect("normalizer presence"),
+            0,
+            "control C has no normalizer binding"
+        );
+        assert_eq!(at.u16("field reserved").expect("reserved"), 0);
         fields.push(FieldOffsets {
             name,
             type_at,
@@ -3288,6 +3468,12 @@ fn schema_offsets(reader: &SegmentReader) -> Vec<FieldOffsets> {
             analyzer_presence_and_binding: (analysis_start, analysis_end),
         });
     }
+    assert_eq!(
+        at.u8("primary timestamp present")
+            .expect("primary timestamp"),
+        0
+    );
+    at.expect_end("schema").expect("exact schema end");
     fields
 }
 
@@ -3422,221 +3608,448 @@ fn frequency_fixture(detail: PostingsDetail) -> Vec<u8> {
     build_single_field(detail, &[("a", "alpha alpha alpha"), ("b", "alpha")]).bytes
 }
 
-fn admitted_reader(
-    bytes: Vec<u8>,
-    limits: SegmentLimits,
-    budget: &std::sync::Arc<crate::segment::metadata::MetadataBudget>,
-) -> SegmentReader {
-    let state = super::reader::VerifiedSegmentState::build_cached(
-        std::sync::Arc::new(bytes),
-        limits,
-        budget,
-    )
-    .expect("cache build")
-    .expect("budget admits the owner");
-    SegmentReader::from_shared(state)
-}
-
-fn drain_doc_ids(reader: &SegmentReader) -> Vec<u64> {
-    let mut cursor = reader.doc_ids(0, "alpha").expect("doc ids").expect("term");
-    let mut ids = Vec::new();
-    while let Some(posting) = cursor.next().expect("next") {
-        ids.push(posting.doc_id);
-    }
-    ids
-}
-
-fn drain_full(reader: &SegmentReader) -> usize {
-    let mut cursor = reader
-        .postings(0, "alpha")
-        .expect("postings")
-        .expect("term");
-    let mut components = 0;
-    while let Some(posting) = cursor.next().expect("next") {
-        components += posting.occurrences.len() * 5;
-    }
-    components
-}
-
 #[test]
 fn perf07e_f08_detail_limits_certificates_and_owners() {
     use crate::segment::metadata::MetadataBudget;
-    use crate::segment::postings::perf07b_observation;
 
     let limits = SegmentLimits::default();
-    let budget = std::sync::Arc::new(MetadataBudget::new(256 * 1024 * 1024));
-    assert_eq!(budget.used(), 0);
+    let capacity = 256 * 1024 * 1024;
 
-    // ---- Docs document-ID view: no frequency, no positions, no B activity. ----
+    // ---- Docs document-ID views on one admitted owner. ----
     {
-        let bytes = frequency_fixture(PostingsDetail::Docs);
-        let reader = admitted_reader(bytes, limits, &budget);
+        let budget = MetadataBudget::new(capacity);
+        assert_eq!(budget.used(), 0);
+        let (reader, _state) = admit(frequency_fixture(PostingsDetail::Docs), limits, &budget);
         for attempt in 0..2 {
-            perf07b_observation::reset();
-            super::docs_postings::perf07e_observation::reset();
-            assert_eq!(drain_doc_ids(&reader), vec![0, 1]);
-            let (varints, frequencies) = super::docs_postings::perf07e_observation::counts();
-            assert_eq!(varints, 2, "Docs attempt {attempt}: two id decodes");
-            assert_eq!(frequencies, 0, "Docs attempt {attempt}: no frequency read");
-            let counts = perf07b_observation::counts();
-            assert_eq!(counts.position_varints, 0);
-            assert_eq!(counts.position_bytes, 0);
-            assert_eq!(counts.cache_hits, 0);
-            assert_eq!(counts.inserted_keys, 0);
-            assert_eq!(counts.cache_admissions, 0);
-            assert_eq!(counts.fully_validated_finishes, 0);
+            reset_observations();
+            let mut cursor = reader.doc_ids(0, "alpha").expect("doc ids").expect("term");
+            assert_eq!(drain_cursor(&mut cursor), vec![0, 1]);
+            assert_eq!(e_observations(), (2, 0), "Docs {attempt}");
+            assert_eq!(b_observations(), (0, 0, 0, 0, 0, 0, 0, 0), "Docs {attempt}");
+            assert_eq!(occurrence_observations(), (0, 0), "Docs {attempt}");
         }
-        // Docs cannot certify a positional extent or another owner's term.
-        assert_eq!(
-            perf07b_observation::counts().cache_admissions,
-            0,
-            "Docs never admits a certificate table"
+        drop(reader);
+        drop(_state);
+    }
+
+    // ---- DocsAndFreqs document-ID views read frequencies only. ----
+    {
+        let budget = MetadataBudget::new(capacity);
+        let (reader, _state) = admit(
+            frequency_fixture(PostingsDetail::DocsAndFreqs),
+            limits,
+            &budget,
         );
-        drop(reader);
-    }
-    assert_eq!(budget.used(), 0, "owner returns its budget");
-
-    // ---- DocsAndFreqs document-ID view: real frequencies, no positions. ----
-    {
-        let bytes = frequency_fixture(PostingsDetail::DocsAndFreqs);
-        let reader = admitted_reader(bytes, limits, &budget);
         for attempt in 0..2 {
-            perf07b_observation::reset();
-            super::docs_postings::perf07e_observation::reset();
-            assert_eq!(drain_doc_ids(&reader), vec![0, 1]);
-            let (varints, frequencies) = super::docs_postings::perf07e_observation::counts();
+            reset_observations();
+            let mut cursor = reader.doc_ids(0, "alpha").expect("doc ids").expect("term");
+            assert_eq!(drain_cursor(&mut cursor), vec![0, 1]);
+            assert_eq!(e_observations(), (0, 2), "DF {attempt}");
             assert_eq!(
-                varints, 0,
-                "DF attempt {attempt}: doc ids come from the shared decoder"
+                b_observations(),
+                (0, 0, 0, 1, 0, 0, 0, 0),
+                "DF {attempt} ordinary finish but no positional fact"
             );
-            assert_eq!(
-                frequencies, 2,
-                "DF attempt {attempt}: two real frequency reads"
-            );
-            let counts = perf07b_observation::counts();
-            assert_eq!(counts.position_varints, 0);
-            assert_eq!(counts.position_bytes, 0);
-            assert_eq!(counts.cache_hits, 0);
-            assert_eq!(counts.inserted_keys, 0);
-            assert_eq!(counts.cache_admissions, 0);
-            // A completed ordinary DF traversal records one clean finish.
-            assert_eq!(counts.fully_validated_finishes, 1);
         }
         drop(reader);
+        drop(_state);
     }
-    assert_eq!(budget.used(), 0);
 
-    // ---- Positions document-ID view: first traversal validates, repeat reuses. ----
+    // ---- Healthy Positions owner: first traversal, warm repeat, full read. ----
     {
+        let budget = MetadataBudget::new(capacity);
+        let (reader, _state) = admit(
+            frequency_fixture(PostingsDetail::Positions),
+            limits,
+            &budget,
+        );
+
+        reset_observations();
+        let mut cursor = reader.doc_ids(0, "alpha").expect("doc ids").expect("term");
+        assert_eq!(drain_cursor(&mut cursor), vec![0, 1]);
+        assert_eq!(e_observations(), (0, 2), "P first frequency validation");
+        assert_eq!(b_observations(), (20, 20, 0, 1, 1, 1, 0, 0), "P first");
+        assert_eq!(
+            occurrence_observations(),
+            (0, 0),
+            "P first allocates no occurrences"
+        );
+
+        reset_observations();
+        let mut cursor = reader.doc_ids(0, "alpha").expect("doc ids").expect("term");
+        assert_eq!(drain_cursor(&mut cursor), vec![0, 1]);
+        assert_eq!(e_observations(), (0, 2), "P repeat keeps frequency work");
+        assert_eq!(b_observations(), (0, 0, 1, 0, 0, 0, 0, 0), "P repeat");
+
+        reset_observations();
+        let mut full = reader
+            .postings(0, "alpha")
+            .expect("postings")
+            .expect("term");
+        let mut components = 0;
+        while let Some(posting) = full.next().expect("next") {
+            components += posting.occurrences.len() * 5;
+        }
+        assert_eq!(components, 20, "full read keeps every position");
+        assert_eq!(e_observations(), (0, 2), "full read frequencies");
+        assert_eq!(b_observations(), (20, 20, 0, 1, 0, 0, 0, 0), "full read");
+        drop(cursor);
+        drop(full);
+        drop(reader);
+        drop(_state);
+    }
+
+    // ---- Partial, no-EOF and cancellation histories, each on a fresh owner. ----
+    let histories: [(&str, History); 3] = [
+        ("partial-drop", History::PartialDrop),
+        ("all-postings-no-eof", History::AllPostingsNoEof),
+        ("cancel-resume", History::CancelResume),
+    ];
+    for (label, history) in histories {
+        let budget = MetadataBudget::new(capacity);
+        let (reader, _state) = admit(
+            frequency_fixture(PostingsDetail::Positions),
+            limits,
+            &budget,
+        );
+        reset_observations();
+        let mut cursor = reader.doc_ids(0, "alpha").expect("doc ids").expect("term");
+        match history {
+            History::PartialDrop => {
+                assert_eq!(cursor.next().expect("first").expect("some").doc_id, 0);
+                assert_eq!(e_observations(), (0, 1), "{label}");
+                assert_eq!(b_observations(), (15, 15, 0, 0, 0, 0, 0, 0), "{label}");
+            }
+            History::AllPostingsNoEof => {
+                assert_eq!(cursor.next().expect("first").expect("some").doc_id, 0);
+                assert_eq!(cursor.next().expect("second").expect("some").doc_id, 1);
+                assert_eq!(e_observations(), (0, 2), "{label}");
+                assert_eq!(b_observations(), (20, 20, 0, 0, 0, 0, 0, 0), "{label}");
+            }
+            History::CancelResume => {
+                assert_eq!(cursor.next().expect("first").expect("some").doc_id, 0);
+                assert!(matches!(
+                    cursor.next_with(&AlwaysCancelled),
+                    Err(crate::segment::SegmentError::Cancelled)
+                ));
+                assert_eq!(e_observations(), (0, 1), "{label} after cancellation");
+                assert_eq!(
+                    b_observations(),
+                    (15, 15, 0, 0, 0, 0, 0, 0),
+                    "{label} after cancellation"
+                );
+                assert_eq!(
+                    cursor
+                        .next_with(&crate::analysis::NeverCancel)
+                        .expect("resume")
+                        .expect("some")
+                        .doc_id,
+                    1
+                );
+                assert!(
+                    cursor
+                        .next_with(&crate::analysis::NeverCancel)
+                        .expect("resumed eof")
+                        .is_none()
+                );
+                // A cancelled cursor never regains clean-finish publication.
+                assert_eq!(e_observations(), (0, 2), "{label} after resumed EOF");
+                assert_eq!(
+                    b_observations(),
+                    (20, 20, 0, 0, 0, 0, 0, 0),
+                    "{label} after resumed EOF"
+                );
+            }
+        }
+        drop(cursor);
+
+        // Fresh cursor on the same owner must revalidate from cold.
+        reset_observations();
+        let mut fresh = reader.doc_ids(0, "alpha").expect("doc ids").expect("term");
+        assert_eq!(drain_cursor(&mut fresh), vec![0, 1]);
+        assert_eq!(e_observations(), (0, 2), "{label} recovery frequencies");
+        assert_eq!(
+            b_observations(),
+            (20, 20, 0, 1, 1, 1, 0, 0),
+            "{label} recovery revalidates and publishes"
+        );
+        assert_eq!(occurrence_observations(), (0, 0), "{label} recovery");
+        drop(fresh);
+        drop(reader);
+        drop(_state);
+    }
+
+    // ---- Real late error on the adaptive Positions payload. ----
+    const P_ALPHA: [u8; 31] = [
+        7, 1, 2, 4, 2, 2, 20, 0, 1, 3, 1, 0, 1, 0, 0, 5, 1, 1, 0, 6, 11, 1, 1, 0, 12, 17, 0, 1, 0,
+        0, 5,
+    ];
+    let pristine = frequency_fixture(PostingsDetail::Positions);
+    let pristine_reader = SegmentReader::open(pristine.clone(), limits).expect("pristine");
+    let entry = pristine_reader
+        .dictionary()
+        .expect("dictionary")
+        .lookup(0, "alpha")
+        .expect("entry")
+        .clone();
+    assert_eq!(entry.doc_freq, 2);
+    assert_eq!(entry.postings_length, 31);
+    let postings_section = pristine_reader
+        .sections()
+        .iter()
+        .find(|section| section.kind == SectionKind::Postings)
+        .copied()
+        .expect("postings section");
+    let alpha_start = postings_section.offset as usize + entry.postings_offset as usize;
+    assert_eq!(
+        &pristine_reader.bytes()[alpha_start..alpha_start + 31],
+        &P_ALPHA,
+        "independent 31-byte Positions payload"
+    );
+    let corrupted = rebuild_preserving(&pristine_reader, |sections| {
+        let postings = postings_body_mut(sections);
+        assert_eq!(postings[entry.postings_offset as usize + 10], 1);
+        postings[entry.postings_offset as usize + 10] = 0;
+    });
+    drop(pristine_reader);
+    crate::segment::format::parse_container(&corrupted, &limits).expect("outer integrity");
+    {
+        let budget = MetadataBudget::new(capacity);
+        let (reader, _state) = admit(corrupted.clone(), limits, &budget);
+        reset_observations();
+        let mut cursor = reader.doc_ids(0, "alpha").expect("doc ids").expect("term");
+        assert_eq!(cursor.next().expect("first").expect("some").doc_id, 0);
+        assert_eq!(e_observations(), (0, 1), "error history first");
+        assert_eq!(b_observations(), (15, 15, 0, 0, 0, 0, 0, 0));
+        match cursor.next() {
+            Err(crate::segment::SegmentError::ZeroFrequency { doc_id }) => {
+                assert_eq!(doc_id, 1);
+            }
+            other => panic!("expected ZeroFrequency(1), got {other:?}"),
+        }
+        assert_eq!(e_observations(), (0, 2), "error history");
+        assert_eq!(b_observations(), (15, 15, 0, 0, 0, 0, 0, 0));
+        assert_eq!(occurrence_observations(), (0, 0));
+        match cursor.next() {
+            Err(crate::segment::SegmentError::Truncated {
+                context,
+                needed,
+                available,
+            }) => {
+                assert_eq!(context, "doc id delta");
+                assert_eq!((needed, available), (1, 0));
+            }
+            other => panic!("expected the truncated doc delta, got {other:?}"),
+        }
+        drop(cursor);
+
+        // A retry on the same corrupted owner repeats the same failure and still
+        // publishes nothing.
+        reset_observations();
+        let mut retry = reader.doc_ids(0, "alpha").expect("doc ids").expect("term");
+        assert_eq!(retry.next().expect("first").expect("some").doc_id, 0);
+        match retry.next() {
+            Err(crate::segment::SegmentError::ZeroFrequency { doc_id }) => {
+                assert_eq!(doc_id, 1);
+            }
+            other => panic!("expected ZeroFrequency(1) on retry, got {other:?}"),
+        }
+        assert_eq!(e_observations(), (0, 2), "retry");
+        assert_eq!(b_observations(), (15, 15, 0, 0, 0, 0, 0, 0), "retry");
+        drop(retry);
+        drop(reader);
+        drop(_state);
+    }
+    {
+        // A separate healthy owner recovers fully.
+        let budget = MetadataBudget::new(capacity);
+        let (reader, _state) = admit(
+            frequency_fixture(PostingsDetail::Positions),
+            limits,
+            &budget,
+        );
+        reset_observations();
+        let mut cursor = reader.doc_ids(0, "alpha").expect("doc ids").expect("term");
+        assert_eq!(drain_cursor(&mut cursor), vec![0, 1]);
+        assert_eq!(e_observations(), (0, 2));
+        assert_eq!(b_observations(), (20, 20, 0, 1, 1, 1, 0, 0));
+        assert_eq!(occurrence_observations(), (0, 0));
+        drop(cursor);
+        drop(reader);
+        drop(_state);
+    }
+
+    // ---- Sibling Fields, independent identical-bytes owner, last-owner release. ----
+    let mixed = mixed_field_fixture();
+    let budget_a = MetadataBudget::new(capacity);
+    let budget_b = MetadataBudget::new(capacity);
+    assert_eq!(budget_a.used(), 0);
+    assert_eq!(budget_b.used(), 0);
+    let (reader_a, state_a) = admit(mixed.clone(), limits, &budget_a);
+    let baseline_a = budget_a.used();
+    assert!(baseline_a > 0);
+    // Docs field never certifies a Positions fact.
+    reset_observations();
+    let mut docs_cursor = reader_a
+        .doc_ids(0, "alpha")
+        .expect("doc ids")
+        .expect("term");
+    assert_eq!(drain_cursor(&mut docs_cursor), vec![0, 1]);
+    assert_eq!(e_observations(), (2, 0), "A.d");
+    assert_eq!(b_observations(), (0, 0, 0, 0, 0, 0, 0, 0), "A.d");
+    assert_eq!(occurrence_observations(), (0, 0));
+    assert_eq!(budget_a.used(), baseline_a, "A.d leaves the baseline");
+    // DF validates frequencies but publishes no positional fact.
+    reset_observations();
+    let mut df_cursor = reader_a
+        .doc_ids(1, "alpha")
+        .expect("doc ids")
+        .expect("term");
+    assert_eq!(drain_cursor(&mut df_cursor), vec![0, 1]);
+    assert_eq!(e_observations(), (0, 2), "A.f");
+    assert_eq!(b_observations(), (0, 0, 0, 1, 0, 0, 0, 0), "A.f");
+    assert_eq!(occurrence_observations(), (0, 0));
+    // Positions field is a different real extent and starts cold.
+    reset_observations();
+    let mut p_cursor = reader_a
+        .doc_ids(3, "alpha")
+        .expect("doc ids")
+        .expect("term");
+    assert_eq!(drain_cursor(&mut p_cursor), vec![0, 1]);
+    assert_eq!(e_observations(), (0, 2), "A.p first");
+    assert_eq!(b_observations(), (20, 20, 0, 1, 1, 1, 0, 0), "A.p first");
+    assert_eq!(occurrence_observations(), (0, 0));
+    // Repeat establishes an actually warm fact.
+    reset_observations();
+    let mut p_repeat = reader_a
+        .doc_ids(3, "alpha")
+        .expect("doc ids")
+        .expect("term");
+    assert_eq!(drain_cursor(&mut p_repeat), vec![0, 1]);
+    assert_eq!(e_observations(), (0, 2), "A.p repeat");
+    assert_eq!(b_observations(), (0, 0, 1, 0, 0, 0, 0, 0), "A.p repeat");
+    // An independently admitted owner from identical bytes cannot borrow the fact.
+    let (reader_b, state_b) = admit(mixed.clone(), limits, &budget_b);
+    reset_observations();
+    let mut b_cursor = reader_b
+        .doc_ids(3, "alpha")
+        .expect("doc ids")
+        .expect("term");
+    assert_eq!(drain_cursor(&mut b_cursor), vec![0, 1]);
+    assert_eq!(e_observations(), (0, 2), "B.p first");
+    assert_eq!(b_observations(), (20, 20, 0, 1, 1, 1, 0, 0), "B.p first");
+    assert_eq!(occurrence_observations(), (0, 0));
+    drop(docs_cursor);
+    drop(df_cursor);
+    drop(p_cursor);
+    drop(p_repeat);
+    drop(b_cursor);
+    drop(reader_a);
+    drop(state_a);
+    assert_eq!(budget_a.used(), 0, "owner A releases while B lives");
+    drop(reader_b);
+    drop(state_b);
+    assert_eq!(budget_b.used(), 0, "owner B releases");
+
+    // ---- Last-owner release with two readers over one retained state. ----
+    {
+        let budget = MetadataBudget::new(capacity);
         let bytes = frequency_fixture(PostingsDetail::Positions);
-        let reader = admitted_reader(bytes, limits, &budget);
-
-        perf07b_observation::reset();
-        super::docs_postings::perf07e_observation::reset();
-        assert_eq!(drain_doc_ids(&reader), vec![0, 1]);
-        let first = perf07b_observation::counts();
+        let state = super::reader::VerifiedSegmentState::build_cached(
+            std::sync::Arc::new(bytes),
+            limits,
+            &budget,
+        )
+        .expect("cache build")
+        .expect("admitted");
+        let first = SegmentReader::from_shared(std::sync::Arc::clone(&state));
+        let second = SegmentReader::from_shared(std::sync::Arc::clone(&state));
+        let admitted_charge = budget.used();
+        assert!(admitted_charge > 0);
+        reset_observations();
+        let mut cursor = first.doc_ids(0, "alpha").expect("doc ids").expect("term");
+        assert_eq!(drain_cursor(&mut cursor), vec![0, 1]);
+        assert_eq!(b_observations(), (20, 20, 0, 1, 1, 1, 0, 0), "first reader");
+        drop(cursor);
+        let with_table = budget.used();
+        assert!(with_table > admitted_charge, "one table admission charged");
+        drop(first);
         assert_eq!(
-            super::docs_postings::perf07e_observation::counts().1,
-            2,
-            "first Positions view reads two frequencies"
+            budget.used(),
+            with_table,
+            "second reader retains the charge"
         );
-        assert_eq!(first.position_varints, 20);
-        assert_eq!(first.position_bytes, 20);
-        assert_eq!(first.fully_validated_finishes, 1);
-        assert_eq!(first.inserted_keys, 1);
-        assert_eq!(first.cache_admissions, 1);
-        assert_eq!(first.cache_hits, 0);
-
-        perf07b_observation::reset();
-        assert_eq!(drain_doc_ids(&reader), vec![0, 1]);
-        let repeat = perf07b_observation::counts();
-        assert_eq!(repeat.position_varints, 0, "repeat reads no positions");
-        assert_eq!(repeat.position_bytes, 0);
+        reset_observations();
+        let mut cursor = second.doc_ids(0, "alpha").expect("doc ids").expect("term");
+        assert_eq!(drain_cursor(&mut cursor), vec![0, 1]);
+        assert_eq!(e_observations(), (0, 2));
         assert_eq!(
-            repeat.cache_hits, 1,
-            "repeat reuses the retained validation"
+            b_observations(),
+            (0, 0, 1, 0, 0, 0, 0, 0),
+            "second reader warm"
         );
-        assert_eq!(repeat.inserted_keys, 0);
-        assert_eq!(repeat.cache_admissions, 0);
-
-        // Full positional traversal still reads every component.
-        perf07b_observation::reset();
-        assert_eq!(drain_full(&reader), 20);
-        let full = perf07b_observation::counts();
-        assert_eq!(full.position_varints, 20);
-        drop(reader);
+        drop(cursor);
+        assert_eq!(budget.used(), with_table);
+        drop(second);
+        drop(state);
+        assert_eq!(budget.used(), 0, "last owner releases everything");
     }
-    assert_eq!(budget.used(), 0);
 
     // ---- Optional-table refusal and its sticky repeat. ----
     {
-        let bytes = frequency_fixture(PostingsDetail::Positions);
-        let reader = admitted_reader(bytes, limits, &budget);
+        let budget = MetadataBudget::new(capacity);
+        let (reader, _state) = admit(
+            frequency_fixture(PostingsDetail::Positions),
+            limits,
+            &budget,
+        );
         {
-            let _guard = perf07b_observation::FaultGuard::refuse_before_table_allocate();
-            perf07b_observation::reset();
-            assert_eq!(drain_doc_ids(&reader), vec![0, 1]);
-            let refused = perf07b_observation::counts();
-            assert_eq!(refused.position_varints, 20);
-            assert_eq!(refused.fully_validated_finishes, 1);
-            assert_eq!(refused.cache_refusals, 1);
-            assert_eq!(refused.inserted_keys, 0);
-            assert_eq!(refused.cache_admissions, 0);
+            let _guard = crate::segment::postings::perf07b_observation::FaultGuard::
+                refuse_before_table_allocate();
+            reset_observations();
+            let mut cursor = reader.doc_ids(0, "alpha").expect("doc ids").expect("term");
+            assert_eq!(drain_cursor(&mut cursor), vec![0, 1]);
+            assert_eq!(e_observations(), (0, 2), "refusal frequencies");
+            assert_eq!(b_observations(), (20, 20, 0, 1, 0, 0, 1, 0), "refusal");
         }
-        perf07b_observation::reset();
-        assert_eq!(drain_doc_ids(&reader), vec![0, 1]);
-        let sticky = perf07b_observation::counts();
-        assert_eq!(sticky.position_varints, 20, "refusal stays ordinary");
-        assert_eq!(sticky.fully_validated_finishes, 1);
-        assert_eq!(sticky.cache_refusals, 0, "refusal is sticky, not repeated");
-        assert_eq!(sticky.inserted_keys, 0);
-        assert_eq!(sticky.cache_admissions, 0);
+        reset_observations();
+        let mut cursor = reader.doc_ids(0, "alpha").expect("doc ids").expect("term");
+        assert_eq!(drain_cursor(&mut cursor), vec![0, 1]);
+        assert_eq!(e_observations(), (0, 2), "sticky frequencies");
+        assert_eq!(b_observations(), (20, 20, 0, 1, 0, 0, 0, 0), "sticky");
+        drop(cursor);
         drop(reader);
+        drop(_state);
     }
-    assert_eq!(budget.used(), 0);
 
-    // ---- Decoded-entry limits on a standalone Docs cursor. ----
-    let docs_payload = encode_doc_id_postings_block(2, &[0, 1], &limits).expect("encode");
-    let ok_limits = limits.with_max_decoded_entries(2);
-    let mut cursor = super::docs_postings::DocIdPostingsDecoder::new(&docs_payload, 2, &ok_limits)
-        .expect("open");
-    assert_eq!(
-        cursor
-            .next_with(&crate::analysis::NeverCancel)
-            .expect("first"),
-        Some(0)
-    );
-    assert_eq!(
-        cursor
-            .next_with(&crate::analysis::NeverCancel)
-            .expect("second"),
-        Some(1)
-    );
-    assert!(
-        cursor
-            .next_with(&crate::analysis::NeverCancel)
-            .expect("eof")
-            .is_none()
-    );
-
-    let tight_limits = limits.with_max_decoded_entries(1);
-    let mut cursor =
-        super::docs_postings::DocIdPostingsDecoder::new(&docs_payload, 2, &tight_limits)
+    // ---- Decoded-entry limits on the public Docs facade. ----
+    let docs_payload = [9u8, 1, 2, 2, 0, 1];
+    {
+        let limits2 = limits.with_max_decoded_entries(2);
+        reset_observations();
+        let decoder = super::docs_postings::DocIdPostingsDecoder::new(&docs_payload, 2, &limits2)
             .expect("open");
-    assert_eq!(
-        cursor
-            .next_with(&crate::analysis::NeverCancel)
-            .expect("first"),
-        Some(0)
-    );
-    match cursor.next_with(&crate::analysis::NeverCancel) {
-        Err(crate::segment::SegmentError::LimitExceeded { limit, requested }) => {
-            assert_eq!((limit, requested), (1, 2));
+        let mut cursor = crate::segment::postings::DocIdPostingsReader::from_docs(decoder);
+        assert_eq!(drain_cursor(&mut cursor), vec![0, 1]);
+        assert_eq!(e_observations(), (2, 0), "limit2");
+    }
+    {
+        let limits1 = limits.with_max_decoded_entries(1);
+        reset_observations();
+        let decoder = super::docs_postings::DocIdPostingsDecoder::new(&docs_payload, 2, &limits1)
+            .expect("open");
+        let mut cursor = crate::segment::postings::DocIdPostingsReader::from_docs(decoder);
+        assert_eq!(cursor.next().expect("first").expect("some").doc_id, 0);
+        match cursor.next() {
+            Err(crate::segment::SegmentError::LimitExceeded { limit, requested }) => {
+                assert_eq!((limit, requested), (1, 2));
+            }
+            other => panic!("expected the decoded-entry limit, got {other:?}"),
         }
-        other => panic!("expected the decoded-entry limit, got {other:?}"),
+        assert_eq!(e_observations(), (1, 0), "limit1 decodes one id varint");
     }
 
-    // ---- Encoder allocation: exact B passes, B-1 fails. ----
+    // ---- Encoder allocation and fixed per-term maximum. ----
     let encoded = encode_doc_id_postings_block(2, &[0, 1], &limits).expect("encode");
     let total = encoded.len() as u64;
     assert_eq!(
@@ -3650,8 +4063,6 @@ fn perf07e_f08_detail_limits_certificates_and_owners() {
         }
         other => panic!("expected the allocation limit, got {other:?}"),
     }
-
-    // ---- A bounded raw count beyond the fixed per-term maximum. ----
     let requested = (1u64 << 32) + 1;
     let payload = raw_blocked(requested, 0, 0, &[], &[], 0, 128, 0);
     match super::docs_postings::DocIdPostingsDecoder::new(&payload, requested, &limits) {
@@ -3665,7 +4076,7 @@ fn perf07e_f08_detail_limits_certificates_and_owners() {
         other => panic!("expected the per-term limit, got {other:?}"),
     }
 
-    // ---- DF/P thin wrappers keep their real preflights (standalone cursors). ----
+    // ---- DF/P preflights through the real facade constructor. ----
     let df_payload = encode_adaptive_postings_block(
         2,
         &[
@@ -3684,15 +4095,19 @@ fn perf07e_f08_detail_limits_certificates_and_owners() {
     )
     .expect("encode df");
     let tight = limits.with_max_decoded_entries(2);
-    let mut lean = crate::segment::postings::PostingsReader::new_adaptive(&df_payload, 2, &tight)
-        .expect("df parse")
-        .into_doc_freq();
-    match lean.next_with(&crate::analysis::NeverCancel) {
+    reset_observations();
+    let full = crate::segment::postings::PostingsReader::new_adaptive(&df_payload, 2, &tight)
+        .expect("df parse");
+    let mut lean = crate::segment::postings::DocIdPostingsReader::from_full(full);
+    match lean.next() {
         Err(crate::segment::SegmentError::LimitExceeded { limit, requested }) => {
             assert_eq!((limit, requested), (2, 3));
         }
         other => panic!("expected the DF frequency preflight, got {other:?}"),
     }
+    assert_eq!(e_observations(), (0, 1), "DF preflight reads one frequency");
+    assert_eq!(b_observations(), (0, 0, 0, 0, 0, 0, 0, 0));
+    assert_eq!(occurrence_observations(), (0, 0));
 
     let positional_payload = encode_adaptive_postings_block(
         1,
@@ -3729,20 +4144,24 @@ fn perf07e_f08_detail_limits_certificates_and_owners() {
     let occurrence_bytes =
         crate::segment::metadata::element_bytes::<Occurrence>(3).expect("occurrence bytes");
     let tight_alloc = limits.with_max_single_allocation(occurrence_bytes - 1);
-    let mut lean = crate::segment::postings::PostingsReader::new_adaptive(
+    reset_observations();
+    let full = crate::segment::postings::PostingsReader::new_adaptive(
         &positional_payload,
         1,
         &tight_alloc,
     )
-    .expect("positional parse")
-    .into_doc_freq();
-    match lean.next_with(&crate::analysis::NeverCancel) {
+    .expect("positional parse");
+    let mut lean = crate::segment::postings::DocIdPostingsReader::from_full(full);
+    match lean.next() {
         Err(crate::segment::SegmentError::LimitExceeded { limit, requested }) => {
             assert_eq!(limit, occurrence_bytes - 1);
             assert_eq!(requested, occurrence_bytes);
         }
         other => panic!("expected the occurrence preflight, got {other:?}"),
     }
+    assert_eq!(e_observations(), (0, 1), "P preflight reads one frequency");
+    assert_eq!(b_observations(), (0, 0, 0, 0, 0, 0, 0, 0));
+    assert_eq!(occurrence_observations(), (0, 0));
 }
 
 // ---------------------------------------------------------------------------
@@ -3763,6 +4182,8 @@ fn build_corpus(
     let mut builder = SegmentBuilder::new(schema, AnalyzerRegistry::builtin())
         .expect("builder")
         .with_layout(Layout::Insertion);
+    // Fixed numeric values for keys a..f, shared by both lexical corpora.
+    const NUMERIC: [i64; 6] = [30, 10, 20, 10, 40, 50];
     for (index, state) in values.into_iter().enumerate() {
         let mut document = SegmentDocument::new(
             DocumentKey::new(format!("{}", (b'a' + index as u8) as char)).expect("key"),
@@ -3770,6 +4191,9 @@ fn build_corpus(
         for field in ["d", "f", "p"] {
             document.insert(field, state.clone()).expect("insert state");
         }
+        document
+            .insert("n", FieldValues::Single(FieldValue::I64(NUMERIC[index])))
+            .expect("insert n");
         builder.add_document(document).expect("add");
     }
     builder.build().expect("build")
@@ -3857,7 +4281,7 @@ fn keyword_schema(detail: PostingsDetail) -> Schema {
     } else {
         [detail, detail, detail]
     };
-    let fields = ["d", "f", "p"]
+    let mut fields: Vec<FieldDefinition> = ["d", "f", "p"]
         .iter()
         .zip(details)
         .map(|(name, detail)| {
@@ -3871,6 +4295,14 @@ fn keyword_schema(detail: PostingsDetail) -> Schema {
             .with_postings_detail(detail)
         })
         .collect();
+    // The same numeric column as the Text schema, so both corpora share the
+    // canonical ids d0/f1/n2/p3 and one projection oracle.
+    fields.push(FieldDefinition::new(
+        "n",
+        FieldType::I64,
+        Cardinality::Single,
+        FieldOptions::new(false, true, true),
+    ));
     Schema::new(fields, None).expect("keyword schema")
 }
 
@@ -3907,4 +4339,101 @@ fn boundary_schema(detail: PostingsDetail) -> Schema {
         FieldOptions::new(false, true, true),
     ));
     Schema::new(fields, None).expect("boundary schema")
+}
+
+// ---------------------------------------------------------------------------
+// F08 measurement helpers
+// ---------------------------------------------------------------------------
+
+/// One interrupted-traversal history.
+#[derive(Clone, Copy)]
+enum History {
+    PartialDrop,
+    AllPostingsNoEof,
+    CancelResume,
+}
+
+fn reset_observations() {
+    crate::segment::postings::perf07b_observation::reset();
+    super::docs_postings::perf07e_observation::reset();
+    crate::segment::postings::decode_observation::reset();
+}
+
+/// `(document_id_varints, frequency_calls)`.
+fn e_observations() -> (u64, u64) {
+    super::docs_postings::perf07e_observation::counts()
+}
+
+/// The frozen PERF-07-B counters in declaration order.
+#[allow(clippy::type_complexity)]
+fn b_observations() -> (u64, u64, u64, u64, u64, u64, u64, u64) {
+    let counts = crate::segment::postings::perf07b_observation::counts();
+    (
+        counts.position_varints,
+        counts.position_bytes,
+        counts.cache_hits,
+        counts.fully_validated_finishes,
+        counts.inserted_keys,
+        counts.cache_admissions,
+        counts.cache_refusals,
+        counts.cache_evictions,
+    )
+}
+
+/// `(positional_vector_reserves, cached_posting_clones)`.
+fn occurrence_observations() -> (u64, u64) {
+    crate::segment::postings::decode_observation::counts()
+}
+
+/// Admit a real owner and keep both its reader and retained shared state so a row
+/// can control drop order and observe the metadata charge.
+fn admit(
+    bytes: Vec<u8>,
+    limits: SegmentLimits,
+    budget: &std::sync::Arc<crate::segment::metadata::MetadataBudget>,
+) -> (
+    SegmentReader,
+    std::sync::Arc<super::reader::VerifiedSegmentState>,
+) {
+    let state = super::reader::VerifiedSegmentState::build_cached(
+        std::sync::Arc::new(bytes),
+        limits,
+        budget,
+    )
+    .expect("cache build")
+    .expect("budget admits the owner");
+    let reader = SegmentReader::from_shared(std::sync::Arc::clone(&state));
+    (reader, state)
+}
+
+/// Drain a document-ID cursor to terminal EOF.
+fn drain_cursor(cursor: &mut crate::segment::postings::DocIdPostingsReader<'_>) -> Vec<u64> {
+    let mut ids = Vec::new();
+    while let Some(posting) = cursor.next().expect("next") {
+        ids.push(posting.doc_id);
+    }
+    ids
+}
+
+/// Two documents in d(Docs 0), f(DF 1) and p(Positions 3) with the same text.
+fn mixed_field_fixture() -> Vec<u8> {
+    let mut builder = SegmentBuilder::new(
+        control_schema(ControlDetail::Reduced),
+        AnalyzerRegistry::builtin(),
+    )
+    .expect("builder")
+    .with_layout(Layout::Insertion);
+    for (key, text) in [("a", "alpha alpha alpha"), ("b", "alpha")] {
+        let mut document = SegmentDocument::new(DocumentKey::new(key).expect("key"));
+        for field in ["d", "f", "p"] {
+            document
+                .insert(
+                    field,
+                    FieldValues::Single(FieldValue::Text(text.to_owned())),
+                )
+                .expect("insert");
+        }
+        builder.add_document(document).expect("add");
+    }
+    builder.build().expect("build").bytes
 }
