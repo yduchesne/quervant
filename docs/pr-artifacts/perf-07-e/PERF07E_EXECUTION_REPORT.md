@@ -45,11 +45,18 @@ filtering; and the reduced-schema cursor fingerprint with unchanged default byte
 Documentation: `docs/ARCHITECTURE.md` gained the full PERF-07-E contract section
 and `docs/PERF_OPTIMIZATION_ROADMAP.md` a dated IN-PROGRESS status subsection.
 
-## 3. Commands actually executed on this working tree
+## 3. Historical pre-amendment command results (source `cb0c8ce`)
 
-All rows below were run in `/home/yduchesne/Dev/Github/yduchesne/quervant-e` on
-the working tree that this report is committed with. `BASE_E` is the parent
-commit; the working tree content is the report's `H_E` candidate.
+**These rows are historical evidence for `cb0c8ce4837f6938ced87a0fd97753a59e518e69`
+only.** They are not current-amendment execution and not final E qualification.
+
+All rows below were run in `/home/yduchesne/Dev/Github/yduchesne/quervant-e` on the
+`cb0c8ce` working tree, before the repair-and-completion amendment existed. They
+are retained as historical observations. The current executable checkpoint is
+`0aa94cd0dfba32f0e0892d60d7a5d42ddc584399` (tree
+`5f72dea3ec4658779635a5f9f0a9b93c7c02926d`), followed by documentation-only
+`e6541c27766ae9823138755a8e1e11f365edf89f`; see §5a and §5b for the amendment's
+own results.
 
 | Command | Result |
 | --- | --- |
@@ -60,8 +67,8 @@ commit; the working tree content is the report's `H_E` candidate.
 | `cargo +1.98.1 clippy --workspace --all-targets -- -D warnings` | PASS |
 | `cargo +1.98.1 clippy --workspace --all-targets --all-features -- -D warnings` | PASS |
 | `cargo +1.85.0 clippy --workspace --all-targets -- -D warnings` | PASS |
-| `cargo +1.98.1 fmt --all` (applied) | Applied; formatting is clean at the reported state |
-| `cargo +1.98.1 doc --workspace --no-deps` | PASS |
+| `cargo +1.98.1 fmt --all` (applied) | Applied on `cb0c8ce`; `fmt --all -- --check` was verified clean again on the amendment checkpoint (§5b) |
+| `cargo +1.98.1 doc --workspace --no-deps` | PASS on `cb0c8ce` (historical). `doc` was re-run on `0aa94cd` and passed (§5b) |
 
 Not executed, and therefore not claimed: `cargo test --workspace --all-targets
 --all-features`, the MSRV test/doc runs, `cargo llvm-cov` coverage (both feature
@@ -78,9 +85,9 @@ false because 16 library bodies and all three real-boundary bodies are missing.
 | A02 | real compilation for all three demand shapes; positive / odd-negative / even-double-negative; duplicated mixed-polarity leaf; `Or(MatchAll, absent)`; impossible `And` sibling; first-failing compiled-leaf order in both AST orders; zero-analyzed-token Term and Phrase under `english`; literal empty phrase rejected earlier by `Query::validate` |
 | A03 | frozen D default fingerprint hex unchanged; independently assembled extension digest per detail; extension domain separation; demand wrapper separation; canonical field order |
 | F01 | pre-E frozen schema bytes and segment bytes byte-identical; explicit == implicit `Positions`; v2 tags at the prescribed offset; decode/re-encode determinism; declaration-order independence; all-`Positions` v2 rejected; unknown tag rejected |
-| F02 | hand-written `[8,1,1,0]`, `[9,1,2,2,0,2]`, `[6,1,2,4,2,2,0,0,2,3,1]`; decode of those literals; real frequencies from marker 6; all five positional occurrence values |
+| F02 (historical, superseded by §5b) | hand-written `[8,1,1,0]`, `[9,1,2,2,0,2]`, `[6,1,2,4,2,2,0,0,2,3,1]`; the pre-amendment body decoded encoder output first and read the DF literal only through the lean view |
 | F03 | exact marker and byte length for n in {1,2,127,128,129,255,256,257}; directory entries `(256,128,128)`, `(0,0,0)`, `(512,256,257)`; stream lengths 130/259; full decode plus terminal EOF; empty/duplicate/decreasing/out-of-range/count>N encoder rejections; non-canonical short and blocked counts |
-| F04 | the full prescribed open/traversal/terminal table with exact contexts and details, including flags/reserved/block_docs/block-count/stream-short/overflow/extent/directory rows, traversal offset/first-id rows, zero delta, non-ascending boundary `NonMonotoneDocId { 254, 254 }`, `doc id overflow`, out-of-range id, overlong varint, trailing stream bytes, truncation, and the latched-cursor contract |
+| F04 (historical, superseded by §5b) | the pre-amendment body stopped the advance-triggered schedule, used weaker PF04/PF06/PF07 inputs, and routed eight traversal fixtures through the private decoder. Its 254/254 directory mutation was **not** the prescribed 256/256 stream control |
 | F05 | `doc_ids` exact ids and `None` for absent; capability rejection for present and absent terms and for a no-term segment; real frequencies/occurrences for the other modes; cursor reuse/exhaustion/forward-only advance; cancellation-before-consumption and resume; latched error ordering; forged marker inside an adaptive family keeping the adaptive error |
 | F06 | E admitted for each reduced detail; E+`POSITIONAL` for an actual Positions extent; no-term E segment; mixed detail in one segment; missing E; v1-with-E; E+adaptive conflict; E without norms (`reduced-detail segment requires field norms`); unchanged default family |
 | F07 | default and reduced manifest roundtrip; encode rejection for schema/feature and reference disagreements; decode outer-copy and embedded-copy disagreements independently; E only in optional features; unknown required version |
@@ -93,9 +100,10 @@ false because 16 library bodies and all three real-boundary bodies are missing.
 - **No real-boundary evidence.** No filesystem lifecycle, legacy-fixture
   compaction or RustFS session was run: the prescribed bodies do not exist, and
   running the pinned service without them would produce a false gate.
-- **No hosted CI observation.** The draft PR is opened after this report is
-  committed; CI state at delivery is reported separately and is pending by
-  construction.
+- **No hosted CI observation (historical note).** At `cb0c8ce` the PR had just
+  been opened, so CI was pending by construction. That statement is historical;
+  current hosted observations are reported separately in §5b and are not
+  evidence of completed E acceptance.
 - **No timing, throughput or speedup claim.** PERF-07-I owns performance.
 
 ## 5a. Repair-and-completion amendment progress (2026-12-01)
@@ -147,11 +155,29 @@ Not re-run in this amendment: the full `--workspace --all-targets` suite, the
 all-features regimes, coverage, docs, benchmarks, T01–T07 and QA01–QA19.
 `LOCAL_READY` is false, so the terminal matrix was correctly not started.
 
+### S1 checkpoint-review corrections (RV1–RV5)
+
+The checkpoint review reopened F02, F04 and F05 as PARTIAL. All four assertion
+gaps are now closed on the current source and executed:
+
+| Finding | Correction | Focused result |
+| --- | --- | --- |
+| RV1 | Literal paired-fault inputs restored: PF04 `raw_blocked(129,0,0,&[],&[],1,64,1)`, PF06 `…(0,64,0)`, PF07 `…(1,u64::MAX,…)`, PF09 `…(2,u64::MAX,…)` at N129; the earlier single-fault controls are retained | `perf07e_f04_…` 1 selected / 1 passed |
+| RV2 | Post-error assertions factored into `assert_post_error_schedule` and executed on **both** the `next`-triggered and `advance`-triggered cursors; all eight retained traversal fixtures now run through the public facade with literal prefixes/targets; `Expect::InvalidVarint` added; the private `traversal_err` helper was removed | `perf07e_f04_…` 1 selected / 1 passed |
+| RV3 | F02 decodes the DF literal through the full `PostingsReader` as complete `Posting` values with empty occurrence vectors and EOF, keeping the lean view as a sibling; the two non-substantiating trivia assertions were dropped | `perf07e_f02_…` 1 selected / 1 passed |
+| RV4 | F05 asserts both entry accessors for each forged extent in all three modes (`usize::MAX as u64` restored), full adaptive recovery (doc 8 / freq 1 / `(0,1,0,0,5)`), both complete four-phase cancellation sequences on the original two cursors including after-EOF, the pinned pristine `[9,1,2,2,0,2]`, and the complete real-entry post-error schedule | `perf07e_f05_…` 1 selected / 1 passed |
+| RV5 | Record corrections: historical vs current provenance separated, `D29` closed, superseded 254/254 and weaker-body claims labelled historical, the QA command count corrected, and implemented vs locally-accepted headings distinguished | this report, `acceptance-inventory.md` §7, `decision-register.md` |
+
+Zero-prefix note: no required traversal row fails before its first valid id, so no
+zero-prefix failure was executed; the helper's `unwrap_or(0)` fallback is
+unreachable for the required rows.
+
 ### Remaining delta (exact, in amendment phase order)
 
 1. **Phase 2 remainder:** F06 S01–S21 real-container mutations plus the 12
    marker-family pairs and legal no-term controls; F08 quantitative
-   owner/cache/limit rows.
+   owner/cache/limit rows. (F02/F04/F05 corrections are closed by §5b-S1 and are
+   no longer part of the remaining delta.)
 2. **Phase 3:** complete W01 (U six-document corpus, Keyword counterpart,
    five-state boundary, full occurrence tables, no-document and absent-only
    controls) and the three M06-PD partial-deletion fixtures that prove R1.
@@ -167,9 +193,9 @@ all-features regimes, coverage, docs, benchmarks, T01–T07 and QA01–QA19.
 3. Freeze `TESTED_E`, then run T01-T07 and QA01-QA19 including both coverage
    regimes.
 4. Run the pinned RustFS terminal group once RF01 exists.
-5. Confirm the two `D29` judgement calls recorded in the decision register: the
-   `document-only postings` context for encoder structural errors, and the forced
-   byte-layout check order for blocked headers.
+5. ~~Confirm the two `D29` judgement calls~~ — **superseded/closed**: the repair
+   amendment §6.1/C10 fixes the `document-only postings` context and the semantic
+   validation order, and both are implemented. No confirmation is requested.
 6. Obtain independent review; this report does not self-approve.
 
 See §5a for the repair-and-completion progress, the exact remaining delta, and

@@ -399,6 +399,41 @@ fn perf07e_f02_literal_docs_and_frequency_bytes() {
             .is_none()
     );
 
+    // The same literal through the FULL posting view: complete `Posting` values
+    // with empty occurrence vectors, then terminal EOF. The lean traversal above
+    // remains as the independent sibling accessor check.
+    let mut full_reader =
+        crate::segment::postings::PostingsReader::new_adaptive(&DF_SHORT, 3, &limits)
+            .expect("df full literal");
+    let mut full_values = Vec::new();
+    while let Some(posting) = full_reader
+        .next_with(&crate::analysis::NeverCancel)
+        .expect("df full next")
+    {
+        full_values.push(posting);
+    }
+    assert_eq!(
+        full_values,
+        vec![
+            Posting {
+                doc_id: 0,
+                freq: 3,
+                occurrences: Vec::new(),
+            },
+            Posting {
+                doc_id: 2,
+                freq: 1,
+                occurrences: Vec::new(),
+            },
+        ]
+    );
+    assert!(
+        full_reader
+            .next_with(&crate::analysis::NeverCancel)
+            .expect("df full eof")
+            .is_none()
+    );
+
     // Genuine source values encode exactly to those literals.
     assert_eq!(
         encode_doc_id_postings_block(1, &[0], &limits).expect("singleton encode"),
@@ -463,10 +498,6 @@ fn perf07e_f02_literal_docs_and_frequency_bytes() {
         encode_adaptive_postings_block(1, &positional_pair, &limits).expect("pos pair"),
         POSITIONAL_PAIR.to_vec()
     );
-
-    // A document-only payload never carries a synthesized frequency.
-    assert!(!DOCS_SINGLETON.contains(&3));
-    assert_eq!(DOCS_SHORT.len(), 6);
 }
 
 // ---------------------------------------------------------------------------
@@ -745,22 +776,6 @@ fn decode_err(
     }
 }
 
-fn traversal_err(
-    bytes: &[u8],
-    segment_docs: u64,
-    limits: &SegmentLimits,
-) -> crate::segment::SegmentError {
-    let mut decoder = super::docs_postings::DocIdPostingsDecoder::new(bytes, segment_docs, limits)
-        .expect("payload opens");
-    loop {
-        match decoder.next_with(&crate::analysis::NeverCancel) {
-            Ok(Some(_)) => continue,
-            Ok(None) => panic!("expected a traversal error, got a clean terminal EOF"),
-            Err(error) => return error,
-        }
-    }
-}
-
 #[test]
 fn perf07e_f04_docs_corruption_and_terminal_validation() {
     let limits = SegmentLimits::default();
@@ -917,45 +932,52 @@ fn perf07e_f04_docs_corruption_and_terminal_validation() {
         "block doc offset out of range",
     );
 
-    // Traversal-phase checks: the directory validates, the actual stream does not.
+    // Traversal-phase checks: the directory validates, the actual stream does
+    // not. Every row runs through the real public document-ID facade so the
+    // first error, the cleared current id and the latch schedule are all pinned
+    // on the accessor a caller actually uses.
+    let step2_prefix = ids_prefix_step2(128);
     let mut mismatched_offset = blocked.clone();
     mismatched_offset[directory_start + 24 + 16..directory_start + 24 + 24]
         .copy_from_slice(&129u64.to_le_bytes());
-    assert_corrupt(
-        traversal_err(&mismatched_offset, 258, &limits),
-        DOCS_CONTEXT,
-        "block doc offset mismatch",
+    assert_facade_latch(
+        &mismatched_offset,
+        258,
+        &limits,
+        &step2_prefix,
+        Expect::Corrupt("block doc offset mismatch"),
+        255,
     );
     let mut mismatched_first = blocked.clone();
     mismatched_first[directory_start + 24..directory_start + 32]
         .copy_from_slice(&257u64.to_le_bytes());
-    assert_corrupt(
-        traversal_err(&mismatched_first, 258, &limits),
-        DOCS_CONTEXT,
-        "block first doc id mismatch",
+    assert_facade_latch(
+        &mismatched_first,
+        258,
+        &limits,
+        &step2_prefix,
+        Expect::Corrupt("block first doc id mismatch"),
+        255,
     );
 
     // Zero delta inside a block.
     let mut zero_delta = good.clone();
     zero_delta[5] = 0;
-    match traversal_err(&zero_delta, 3, &limits) {
-        crate::segment::SegmentError::NonMonotoneDocId { previous, next } => {
-            assert_eq!((previous, next), (0, 0));
-        }
-        other => panic!("expected NonMonotoneDocId, got {other:?}"),
-    }
+    assert_facade_latch(&zero_delta, 3, &limits, &[0], Expect::NonMonotone(0, 0), 1);
     // Non-ascending block boundary.
     let mut descending_boundary = blocked.clone();
     descending_boundary[160] = 0xfe; // block1 absolute 256 -> 254 at the same width
     descending_boundary[161] = 0x01;
     descending_boundary[directory_start + 24..directory_start + 32]
         .copy_from_slice(&254u64.to_le_bytes());
-    match traversal_err(&descending_boundary, 258, &limits) {
-        crate::segment::SegmentError::NonMonotoneDocId { previous, next } => {
-            assert_eq!((previous, next), (254, 254));
-        }
-        other => panic!("expected NonMonotoneDocId, got {other:?}"),
-    }
+    assert_facade_latch(
+        &descending_boundary,
+        258,
+        &limits,
+        &step2_prefix,
+        Expect::NonMonotone(254, 254),
+        255,
+    );
     // Checked doc-id overflow.
     let overflow_stream = {
         let mut stream = Vec::new();
@@ -973,16 +995,22 @@ fn perf07e_f04_docs_corruption_and_terminal_validation() {
         stream
     };
     let payload = raw_short(2, overflow_stream.len() as u64, &overflow_stream);
-    assert_corrupt(
-        traversal_err(&payload, u64::MAX, &limits),
-        DOCS_CONTEXT,
-        "doc id overflow",
+    assert_facade_latch(
+        &payload,
+        u64::MAX,
+        &limits,
+        &[u64::MAX - 1],
+        Expect::Corrupt("doc id overflow"),
+        u64::MAX,
     );
     // Decoded id outside the segment document count.
-    assert_corrupt(
-        traversal_err(&good, 2, &limits),
-        DOCS_CONTEXT,
-        "doc id out of range",
+    assert_facade_latch(
+        &good,
+        2,
+        &limits,
+        &[0],
+        Expect::Corrupt("doc id out of range"),
+        1,
     );
     // Overlong varint.
     let overlong = raw_short(
@@ -992,18 +1020,23 @@ fn perf07e_f04_docs_corruption_and_terminal_validation() {
             0, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00,
         ],
     );
-    match traversal_err(&overlong, 1024, &limits) {
-        crate::segment::SegmentError::InvalidVarint { context } => {
-            assert_eq!(context, "document-only doc id");
-        }
-        other => panic!("expected InvalidVarint, got {other:?}"),
-    }
+    assert_facade_latch(
+        &overlong,
+        1024,
+        &limits,
+        &[0],
+        Expect::InvalidVarint("document-only doc id"),
+        1,
+    );
     // Extra document-stream byte after the declared count fails at terminal EOF.
     let trailing = raw_short(2, 3, &[0, 2, 9]);
-    assert_corrupt(
-        traversal_err(&trailing, 1024, &limits),
-        DOCS_CONTEXT,
-        "doc stream trailing bytes",
+    assert_facade_latch(
+        &trailing,
+        1024,
+        &limits,
+        &[0, 2],
+        Expect::Corrupt("doc stream trailing bytes"),
+        3,
     );
     // Truncated primitive reads keep the existing variant and bounded context.
     match decode_err(&[9, 1], 4, &limits) {
@@ -1040,7 +1073,7 @@ fn perf07e_f04_docs_corruption_and_terminal_validation() {
             "posting count exceeds segment doc count",
         ),
         (129, 0, 64, 0, 1, 0, 129, "reserved field nonzero"),
-        (129, 0, 128, 1, 0, 0, 129, "block count mismatch"),
+        (129, 0, 128, 1, 0, u64::MAX, 129, "block count mismatch"),
     ];
     for (count, flags, block_docs, block_count, reserved, stream_len, n, detail) in paired {
         let payload = raw_blocked(
@@ -1068,8 +1101,9 @@ fn perf07e_f04_docs_corruption_and_terminal_validation() {
         }
         other => panic!("PF02: expected LimitExceeded, got {other:?}"),
     }
-    // Nonzero flags are reported only after count, maximum and segment count pass.
-    let payload = raw_blocked(129, 2, 130, blocked_stream, blocked_directory, 1, 128, 0);
+    // PF04: nonzero flags paired with nonzero reserved and invalid block_docs; the
+    // semantic order must report flags first even though the extent is absent.
+    let payload = raw_blocked(129, 0, 0, &[], &[], 1, 64, 1);
     match decode_err(&payload, 129, &limits) {
         crate::segment::SegmentError::UnknownFlags { context, flags } => {
             assert_eq!(context, DOCS_CONTEXT);
@@ -1077,7 +1111,33 @@ fn perf07e_f04_docs_corruption_and_terminal_validation() {
         }
         other => panic!("PF04: expected UnknownFlags, got {other:?}"),
     }
-    // Wrong block_docs after flags/reserved pass.
+    // PF06: valid flags/reserved with an invalid block_docs and block_count 0, so
+    // a validator that checked block count first would not pass this row.
+    let payload = raw_blocked(129, 0, 0, &[], &[], 0, 64, 0);
+    assert_corrupt(
+        decode_err(&payload, 129, &limits),
+        DOCS_CONTEXT,
+        "invalid block_docs",
+    );
+    // PF09: block count is correct but the declared stream length would overflow
+    // the checked total, so the arithmetic check must precede the minimum-stream
+    // comparison.
+    let payload = raw_blocked(129, 2, u64::MAX, &[], &[], 0, 128, 0);
+    assert_corrupt(
+        decode_err(&payload, 129, &limits),
+        DOCS_CONTEXT,
+        "length overflow",
+    );
+    // Paired single-fault siblings preserved: a populated payload with only bad
+    // flags, and one with only a wrong block_docs.
+    let payload = raw_blocked(129, 2, 130, blocked_stream, blocked_directory, 1, 128, 0);
+    match decode_err(&payload, 129, &limits) {
+        crate::segment::SegmentError::UnknownFlags { context, flags } => {
+            assert_eq!(context, DOCS_CONTEXT);
+            assert_eq!(flags, 1);
+        }
+        other => panic!("flags-only control: expected UnknownFlags, got {other:?}"),
+    }
     let payload = raw_blocked(129, 2, 130, blocked_stream, blocked_directory, 0, 64, 0);
     assert_corrupt(
         decode_err(&payload, 129, &limits),
@@ -1706,6 +1766,8 @@ fn perf07e_f05_reader_capabilities_and_cursor_states() {
         (&df_reader, &df_entry),
         (&positions_reader, &positions_entry),
     ] {
+        // Malformed extents are rejected by BOTH entry accessors before any Docs
+        // capability rejection can mask them.
         let mut range_entry = entry.clone();
         range_entry.postings_offset = postings_body_len(reader);
         range_entry.postings_length = 1;
@@ -1714,11 +1776,21 @@ fn perf07e_f05_reader_capabilities_and_cursor_states() {
             "postings",
             "posting extent out of range",
         );
+        assert_corrupt(
+            reader.postings_for_entry(&range_entry).unwrap_err(),
+            "postings",
+            "posting extent out of range",
+        );
         let mut overflow_entry = entry.clone();
-        overflow_entry.postings_offset = u64::MAX;
+        overflow_entry.postings_offset = usize::MAX as u64;
         overflow_entry.postings_length = 1;
         assert_corrupt(
             reader.doc_ids_for_entry(&overflow_entry).unwrap_err(),
+            "postings",
+            "posting extent overflow",
+        );
+        assert_corrupt(
+            reader.postings_for_entry(&overflow_entry).unwrap_err(),
             "postings",
             "posting extent overflow",
         );
@@ -1828,6 +1900,24 @@ fn perf07e_f05_reader_capabilities_and_cursor_states() {
         let mut cursor = reader.doc_ids_for_entry(&entry).expect("entry view");
         assert_eq!(cursor.next().expect("next").expect("some").doc_id, 8);
         assert!(cursor.next().expect("eof").is_none());
+        // Normal FULL access on the unchanged original entry: real frequency and
+        // the complete occurrence, independent of the ID-only view.
+        let mut full = reader.postings_for_entry(&entry).expect("full entry view");
+        let posting = full.next().expect("full next").expect("some posting");
+        assert_eq!((posting.doc_id, posting.freq), (8, 1));
+        assert_eq!(posting.occurrences.len(), 1);
+        let occurrence = posting.occurrences[0];
+        assert_eq!(
+            (
+                occurrence.position,
+                occurrence.position_length,
+                occurrence.value_index,
+                occurrence.start_offset,
+                occurrence.end_offset
+            ),
+            (0, 1, 0, 0, 5)
+        );
+        assert!(full.next().expect("full eof").is_none());
     }
 
     // ---- Cancellation at all four cursor phases. ----
@@ -1918,31 +2008,25 @@ fn perf07e_f05_reader_capabilities_and_cursor_states() {
             .expect("resume eof")
             .is_none()
     );
-    // After terminal EOF (a fresh exhausted cursor).
-    let mut exhausted = docs_reader
-        .doc_ids(0, "alpha")
-        .expect("doc ids")
-        .expect("term");
-    while exhausted.next().expect("drain").is_some() {}
-    assert!(exhausted.next().expect("eof").is_none());
+    // After terminal EOF, on the SAME two cursors whose earlier phases ran above.
     let once = CancelOnce::new();
     assert!(matches!(
-        exhausted.next_with(&once),
+        next_cursor.next_with(&once),
         Err(crate::segment::SegmentError::Cancelled)
     ));
     assert!(
-        exhausted
+        next_cursor
             .next_with(&crate::analysis::NeverCancel)
             .expect("post-eof resume")
             .is_none()
     );
     let once = CancelOnce::new();
     assert!(matches!(
-        exhausted.advance_with(3, &once),
+        advance_cursor.advance_with(3, &once),
         Err(crate::segment::SegmentError::Cancelled)
     ));
     assert!(
-        exhausted
+        advance_cursor
             .advance_with(3, &crate::analysis::NeverCancel)
             .expect("post-eof resume")
             .is_none()
@@ -1982,6 +2066,11 @@ fn perf07e_f05_reader_capabilities_and_cursor_states() {
         .copied()
         .expect("postings section");
     let start = section.offset as usize + entry.postings_offset as usize;
+    // The pristine alpha payload is pinned before the single-condition mutation.
+    assert_eq!(
+        &reader.bytes()[start..start + entry.postings_length as usize],
+        &[9, 1, 2, 2, 0, 2]
+    );
     let corrupted = rebuild_preserving(&reader, |sections| {
         let postings = sections
             .iter_mut()
@@ -2002,12 +2091,10 @@ fn perf07e_f05_reader_capabilities_and_cursor_states() {
         }
         other => panic!("expected NonMonotoneDocId, got {other:?}"),
     }
-    latch_error(cursor.advance(0).expect_err("advance after failure"));
-    latch_error(cursor.next().expect_err("next after failure"));
-    assert!(matches!(
-        cursor.next_with(&AlwaysCancelled),
-        Err(crate::segment::SegmentError::Cancelled)
-    ));
+    // Full post-error schedule on this same real-entry cursor: the cleared
+    // current id cannot bypass cancellation, and cancellation cannot clear the
+    // latch.
+    assert_post_error_schedule(&mut cursor, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -2215,6 +2302,7 @@ enum Expect {
     Corrupt(&'static str),
     NonMonotone(u64, u64),
     LimitExceeded(u64, u64),
+    InvalidVarint(&'static str),
 }
 
 fn ids_prefix_step2(count: usize) -> Vec<u64> {
@@ -2251,6 +2339,14 @@ fn assert_expected_error(error: crate::segment::SegmentError, expect: Expect) {
         ) => {
             assert_eq!((actual_limit, actual_requested), (limit, requested));
         }
+        (
+            Expect::InvalidVarint(context),
+            crate::segment::SegmentError::InvalidVarint {
+                context: actual_context,
+            },
+        ) => {
+            assert_eq!(actual_context, context);
+        }
         (expect, other) => panic!(
             "expected {:?}, got {other:?}",
             match expect {
@@ -2261,6 +2357,7 @@ fn assert_expected_error(error: crate::segment::SegmentError, expect: Expect) {
                 Expect::LimitExceeded(limit, requested) => {
                     format!("LimitExceeded({limit},{requested})")
                 }
+                Expect::InvalidVarint(context) => format!("InvalidVarint({context})"),
             }
         ),
     }
@@ -2307,9 +2404,41 @@ fn assert_facade_latch(
     }
     // First error on `next`.
     assert_expected_error(cursor.next().expect_err("next must fail"), expect);
+    assert_post_error_schedule(&mut cursor, current.unwrap_or(0));
 
-    let old = current.unwrap_or(0);
-    // A backward/cached target may not return a formerly successful id.
+    // Second fresh cursor: the same first error through `advance`, followed by the
+    // identical post-error schedule on that same cursor.
+    let decoder = super::docs_postings::DocIdPostingsDecoder::new(bytes, segment_docs, limits)
+        .expect("facade fixture reopens");
+    let mut cursor = DocIdPostingsReader::from_docs(decoder);
+    let mut last = 0;
+    for expected in prefix {
+        assert_eq!(
+            cursor
+                .advance(*expected)
+                .expect("prefix advance")
+                .expect("some")
+                .doc_id,
+            *expected
+        );
+        last = *expected;
+    }
+    assert_expected_error(
+        cursor
+            .advance(advance_target)
+            .expect_err("advance must fail"),
+        expect,
+    );
+    assert_post_error_schedule(&mut cursor, last);
+}
+
+/// The prescribed post-error contract on the exact cursor that already failed:
+/// a formerly successful id may never escape, cancellation is polled first and
+/// cannot clear the latch, and the latch persists afterwards.
+fn assert_post_error_schedule(
+    cursor: &mut crate::segment::postings::DocIdPostingsReader<'_>,
+    old: u64,
+) {
     latch_error(
         cursor
             .advance(old)
@@ -2333,27 +2462,6 @@ fn assert_facade_latch(
         cursor
             .advance(old)
             .expect_err("still latched after advance"),
-    );
-
-    // Second fresh cursor: the same first error through `advance`.
-    let decoder = super::docs_postings::DocIdPostingsDecoder::new(bytes, segment_docs, limits)
-        .expect("facade fixture reopens");
-    let mut cursor = DocIdPostingsReader::from_docs(decoder);
-    for expected in prefix {
-        assert_eq!(
-            cursor
-                .advance(*expected)
-                .expect("prefix advance")
-                .expect("some")
-                .doc_id,
-            *expected
-        );
-    }
-    assert_expected_error(
-        cursor
-            .advance(advance_target)
-            .expect_err("advance must fail"),
-        expect,
     );
 }
 

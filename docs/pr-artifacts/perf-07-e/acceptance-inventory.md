@@ -19,7 +19,9 @@ Legend:
 | `REVIEWED_E` | `cb0c8ce4837f6938ced87a0fd97753a59e518e69` (tree `b8ce1eeb740a508d88a82ad385b546c1b6ccc2ba`) |
 | `START_E` | `cb0c8ce4837f6938ced87a0fd97753a59e518e69` (remote E head and local branch agreed; clean tree) |
 | Repair checkpoint 1 | `21119f8` (compaction liveness, encoder ordering, decoder precedence) |
-| Repair checkpoint 2 | `0aa94cd` (F02–F05 subrows) |
+| Repair checkpoint 2 | `0aa94cd` (F02–F05 subrows, tree `5f72dea3ec4658779635a5f9f0a9b93c7c02926d`) |
+| `CHECKPOINT_E` | `e6541c27766ae9823138755a8e1e11f365edf89f` (tree `6f92b585c971e632db9226cfdda1855409bf93a9`; documentation only after `0aa94cd`) |
+| Continuation start | `CHECKPOINT_E`; continuation file `PERF07E_CHECKPOINT_REVIEW_AND_CONTINUATION.md` copied into this directory |
 | Frozen fixtures | `default-text.segment` 1006 B `d448d8b2…8af234`; `default-text.schema` 80 B `47393ac1…59e79` (unchanged, re-verified) |
 
 `TESTED_E` is **not frozen**: `LOCAL_READY` is false because required bodies and
@@ -31,8 +33,8 @@ subrows are still missing. No current commit is an acceptance identity.
 | --- | --- | --- | --- | --- | --- |
 | R1 compaction retains only live terms and emits no empty dictionary fields | `index::merge::compact` (one temporary per source term, merge after terminal EOF, `if entries.is_empty() { continue }`, `has_postings` from filtered fields, DF uses `into_doc_freq`, Positions moves occurrences) | M06-PD rows (NOT STARTED); W01 full corpus (PARTIAL) | PRESENT | NOT RUN (no E body exercises all-dead lexical compaction yet) | NOT MET |
 | R2 global encoder ordering at every block restart | `segment::docs_postings::encode_doc_id_postings_block` (strict-order guard before width selection) | F03 ordinals 128/256 equal+lower → `NonMonotoneDocId{127,127}`, `{127,126}`, `{255,255}`, `{255,254}` | PRESENT | PASS (F03 focused, 1 selected/1 passed) | PASS for R2 |
-| R3 malformed payloads return the prescribed first semantic error | `DocIdPostingsDecoder::new` (wire-order reads, semantic-order checks, extent before minimum stream) | F04 PF01–PF11 + 7 truncation rows + 3 stream controls | PRESENT | PASS (F04 focused) | PASS for R3 |
-| R4 a failed public Docs cursor cannot return a formerly cached id | `DocIdPostingsReader::{next_with, advance_with}` clearing + latch; `DocIdPostingsDecoder::next_with` latch order | F04 `assert_facade_latch` (next and advance entry, latch on `advance(old)`, Cancelled first, latch after cancel, target 0 for pre-first rows); F05 real-segment late corruption | PRESENT | PASS (F04, F05 focused) | PASS for R4 |
+| R3 malformed payloads return the prescribed first semantic error | `DocIdPostingsDecoder::new` (wire-order reads, semantic-order checks, extent before minimum stream) | F04 literal PF01–PF11 paired/single-fault rows + 7 truncation rows + 3 exact stream controls (§1a) | PRESENT | PASS (F04 focused, `perf07e_f04_docs_corruption_and_terminal_validation`) | PASS for R3 |
+| R4 a failed public Docs cursor cannot return a formerly cached id | `DocIdPostingsReader::{next_with, advance_with}` clearing + latch; `DocIdPostingsDecoder::next_with` latch order | F04 `assert_facade_latch` → `assert_post_error_schedule` executed on **both** the `next`-triggered and `advance`-triggered cursors, and on all eight retained traversal fixtures; F05 real-entry cursor reuses the same schedule | PRESENT | PASS (F04, F05 focused) | PASS for R4 |
 
 R1 is implemented but **not proven by a required body**: the M06-PD subrows and
 the complete W01 corpus are still missing, so its acceptance cell stays open.
@@ -45,10 +47,10 @@ the complete W01 corpus are still missing, so its acceptance cell stays open.
 | A02 | `perf07e_a02_compiled_capability_requirements` | PRESENT | complete | PASS | PASS |
 | A03 | `perf07e_a03_cursor_detail_fingerprint` | PRESENT | complete | PASS | PASS |
 | F01 | `perf07e_f01_schema_versions_and_default_bytes` | PRESENT | complete | PASS | PASS |
-| F02 | `perf07e_f02_literal_docs_and_frequency_bytes` | PRESENT | complete (5 literal payloads decoded first, then encoder equality) | PASS | PASS |
+| F02 | `perf07e_f02_literal_docs_and_frequency_bytes` | PRESENT | complete: 5 independent literals decoded first, full DF `Posting` values with empty occurrences + EOF, lean sibling, encoder equality (RV3 closed) | PASS | PASS |
 | F03 | `perf07e_f03_docs_framing_boundaries` | PRESENT | complete (size table + 4 restart-order rows + canonical counts + bounded overflow) | PASS | PASS |
-| F04 | `perf07e_f04_docs_corruption_and_terminal_validation` | PRESENT | complete (single-fault table, PF01–PF11, 7 truncations, C-block-order 256/256, C-block-first, C-block-offset, facade latch) | PASS | PASS |
-| F05 | `perf07e_f05_reader_capabilities_and_cursor_states` | PRESENT | complete (3-doc access, forged entries, forged-adaptive byte 8, 4 cancellation phases, cached-current zero poll, real-segment failed current) | PASS | PASS |
+| F04 | `perf07e_f04_docs_corruption_and_terminal_validation` | PRESENT | complete: literal PF04/PF06/PF07/PF09 paired inputs, 7 truncations, C-block-order 256/256 + C-block-first + C-block-offset, and every opened-cursor error routed through the public facade with the full post-error schedule on both the `next` and `advance` trigger paths (RV1/RV2 closed) | PASS | PASS |
+| F05 | `perf07e_f05_reader_capabilities_and_cursor_states` | PRESENT | complete: 3-doc access, both entry accessors for each forged extent in all three modes, forged-adaptive byte 8 with full-accessor recovery, 4-phase cancellation on the original two cursors, cached-current zero poll, pinned pristine payload and complete real-entry post-error schedule (RV4 closed) | PASS | PASS |
 | F06 | `perf07e_f06_segment_detail_metadata_admission` | PARTIAL | missing S01–S21 real-container mutations and the 12 marker-family pairs; current body has only builder-level controls | PASS (partial body only) | NOT MET |
 | F07 | `perf07e_f07_manifest_feature_correspondence` | PRESENT | audited against the original copy table (schema vs outer/embedded both directions, reference, optional-only E, unknown version, zero-segment reduced) | PASS | PASS |
 | F08 | `perf07e_f08_detail_limits_certificates_and_owners` | NOT STARTED | — | NOT RUN | NOT MET |
@@ -69,14 +71,16 @@ the complete W01 corpus are still missing, so its acceptance cell stays open.
 | M06 | `perf07e_m06_empty_deleted_and_noop_generations` | NOT STARTED | includes the 3 required M06-PD partial-deletion fixtures (none written) | NOT RUN | NOT MET |
 | P01 | `perf07e_p01_patch_reconstruction_preserves_detail` | NOT STARTED | — | NOT RUN | NOT MET |
 
-Count: 9 PASS, 2 PARTIAL (F06, W01), 16 NOT STARTED.
+Count after the S1 corrections: 10 PASS, 1 PARTIAL (F06), 16 NOT STARTED.
+F02/F04/F05 were reopened as PARTIAL by the checkpoint review and are PASS again
+only because the exact missing subrows now exist and executed (§1a).
 
 ### 2.1 Implementation-state summary
 
 | State | Count |
 | --- | ---: |
-| Bodies present and assertion-complete | 9 |
-| Bodies present but incomplete | 2 |
+| Bodies present and assertion-complete | 10 |
+| Bodies present but incomplete | 1 (F06) |
 | Bodies absent | 16 |
 
 ## 3. Real boundaries (3 required)
@@ -124,3 +128,35 @@ Count: 9 PASS, 2 PARTIAL (F06, W01), 16 NOT STARTED.
 - Frozen pre-E fixtures: byte-identical, re-verified by hash.
 - No production visibility widening, no new public API, no workflow/lock/
   toolchain change.
+
+## 7. S1 correction rows (checkpoint review RV1–RV5)
+
+Each row records the fixed contract, the actual source assertion, the plausible
+wrong behavior it rejects, implementation state, execution and acceptance.
+
+| Row | Fixed contract | Source assertion | Distinguishing wrong behavior | impl | exec | accept |
+| --- | --- | --- | --- | --- | --- | --- |
+| F04/PF04 | `raw_blocked(129,0,0,&[],&[],1,64,1)`, N129 → `UnknownFlags{context:"document-only postings", flags:1}` | `perf07e_f04_…` paired block | Validating `reserved`/`block_docs` before `flags` | PRESENT | PASS | PASS |
+| F04/PF06 | `raw_blocked(129,0,0,&[],&[],0,64,0)`, N129 → `Corrupt("document-only postings","invalid block_docs")` | same | Checking `block_count` (0) before `block_docs` | PRESENT | PASS | PASS |
+| F04/PF07 | `raw_blocked(129,1,u64::MAX,&[],&[],0,128,0)`, N129 → `Corrupt("…","block count mismatch")` | same | Reporting length overflow before block count | PRESENT | PASS | PASS |
+| F04/PF09 | `raw_blocked(129,2,u64::MAX,&[],&[],0,128,0)`, N129 → `Corrupt("…","length overflow")` | same (F04; F03 keeps its own copy) | Minimum-stream check before checked arithmetic | PRESENT | PASS | PASS |
+| F04/trigger-next | prefix + first error through `next`, then full post-error schedule | `assert_facade_latch` first cursor → `assert_post_error_schedule` | Cached id escaping after failure | PRESENT | PASS | PASS |
+| F04/trigger-advance | prefix via `advance`, first error via `advance`, then the same schedule | `assert_facade_latch` second cursor → `assert_post_error_schedule` | Stopping after the first advance error (the previous gap) | PRESENT | PASS | PASS |
+| F04/mismatched_offset | prefix 128 IDs 0…254 step 2, `block doc offset mismatch`, target 255 | `assert_facade_latch` | Private-decoder-only evidence | PRESENT | PASS | PASS |
+| F04/mismatched_first | same prefix, `block first doc id mismatch`, target 255 | `assert_facade_latch` | ditto | PRESENT | PASS | PASS |
+| F04/zero_delta | prefix `[0]`, `NonMonotoneDocId{0,0}`, target 1 | `assert_facade_latch` | ditto | PRESENT | PASS | PASS |
+| F04/descending_boundary | prefix 128 IDs, `NonMonotoneDocId{254,254}`, target 255 | `assert_facade_latch` | ditto | PRESENT | PASS | PASS |
+| F04/doc-id-overflow | prefix `[u64::MAX-1]`, `doc id overflow`, target `u64::MAX` | `assert_facade_latch` | ditto | PRESENT | PASS | PASS |
+| F04/id-out-of-range | prefix `[0]`, `doc id out of range` at N2, target 1 | `assert_facade_latch` | ditto | PRESENT | PASS | PASS |
+| F04/overlong-varint | prefix `[0]`, `InvalidVarint{context:"document-only doc id"}`, target 1 | `assert_facade_latch` + `Expect::InvalidVarint` | ditto | PRESENT | PASS | PASS |
+| F04/trailing-byte | prefix `[0,2]`, `doc stream trailing bytes`, target 3 | `assert_facade_latch` | ditto | PRESENT | PASS | PASS |
+| F02/full-df | literal `[6,1,2,4,2,2,0,0,2,3,1]` as full `Posting` values `(0,3,[])`,`(2,1,[])`, then EOF | `perf07e_f02_…` full-reader block | ID/frequency-only view cannot prove empty occurrence vectors | PRESENT | PASS | PASS |
+| F05/extents | both `doc_ids_for_entry` and `postings_for_entry` for X-range and X-overflow in all three modes | forged-entry loop | Full accessor masked by capability rejection | PRESENT | PASS | PASS |
+| F05/adaptive-recovery | full access on the unchanged entry: doc 8/freq 1/`(0,1,0,0,5)`/EOF | `perf07e_f05_…` recovery | ID-only recovery | PRESENT | PASS | PASS |
+| F05/cancel-next | four phases on one `next` cursor, after-EOF included | cancellation schedule | Fresh-cursor substitution | PRESENT | PASS | PASS |
+| F05/cancel-advance | four phases on one `advance` cursor, after-EOF included | cancellation schedule | ditto | PRESENT | PASS | PASS |
+| F05/real-entry-latch | pinned pristine `[9,1,2,2,0,2]`, `NonMonotone{0,0}`, then complete schedule incl. `advance_with` Cancelled | real-segment row | Partial schedule; implicit mutation | PRESENT | PASS | PASS |
+
+Zero-prefix note: no required traversal row fails before its first valid id, so
+no zero-prefix failure was executed. `assert_facade_latch` retains a
+`current.unwrap_or(0)` fallback that no required row reaches.
