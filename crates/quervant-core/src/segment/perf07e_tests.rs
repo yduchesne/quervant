@@ -1,7 +1,5 @@
 //! PERF-07-E segment codec, writer and reader witnesses (F/W bodies).
 
-use std::collections::BTreeMap;
-
 use crate::analysis::AnalyzerRegistry;
 use crate::contract::document::{Cardinality, DocumentKey, FieldValues};
 use crate::contract::schema::{FieldDefinition, FieldOptions, PostingsDetail, Schema};
@@ -48,13 +46,6 @@ fn build_single_field(
         builder.add_document(text_document(key, text)).expect("add");
     }
     builder.build().expect("build")
-}
-
-fn open_err(bytes: Vec<u8>, limits: SegmentLimits, label: &str) -> crate::segment::SegmentError {
-    match SegmentReader::open(bytes, limits) {
-        Ok(_) => panic!("expected the segment to be rejected: {label}"),
-        Err(error) => error,
-    }
 }
 
 fn assert_corrupt(error: crate::segment::SegmentError, context: &str, detail: &str) {
@@ -2104,196 +2095,414 @@ fn perf07e_f05_reader_capabilities_and_cursor_states() {
 #[test]
 fn perf07e_f06_segment_detail_metadata_admission() {
     let limits = SegmentLimits::default();
+    let control = control_fixture();
+    let reader = SegmentReader::open(control.clone(), limits).expect("control opens");
 
-    // A reduced segment admits normally: schema v2, E feature, POSITIONAL only
-    // when a Positions field actually has an extent.
-    for detail in [PostingsDetail::Docs, PostingsDetail::DocsAndFreqs] {
-        let built = build_single_field(detail, &[("a", "alpha beta")]);
-        let reader = SegmentReader::open(built.bytes.clone(), limits).expect("open");
-        assert!(reader.has_postings_detail());
-        let features = reader.required_features();
-        assert!(features.contains(&(crate::segment::format::FEATURE_FIELD_POSTINGS_DETAIL, 1)));
-        assert!(!features.contains(&(crate::segment::format::FEATURE_POSITIONAL, 1)));
-        assert!(!features.contains(&(crate::segment::format::FEATURE_ADAPTIVE_POSTINGS, 1)));
-        assert!(!features.contains(&(crate::segment::format::FEATURE_SPLIT_POSTINGS, 1)));
-    }
-    // A reduced schema whose one field is Positions still declares E, and needs
-    // POSITIONAL because an actual Positions extent exists.
-    let positional_reduced = {
-        let schema = Schema::new(
-            vec![
-                FieldDefinition::new(
-                    "t",
-                    FieldType::Text,
-                    Cardinality::Single,
-                    FieldOptions::new(true, true, false),
-                )
-                .with_analyzer("standard_folded")
-                .with_postings_detail(PostingsDetail::Positions),
-                FieldDefinition::new(
-                    "k",
-                    FieldType::Text,
-                    Cardinality::Single,
-                    FieldOptions::new(true, true, false),
-                )
-                .with_analyzer("standard_folded")
-                .with_postings_detail(PostingsDetail::Docs),
-            ],
-            None,
-        )
-        .expect("schema");
-        let mut builder =
-            SegmentBuilder::new(schema, AnalyzerRegistry::builtin()).expect("builder");
-        let mut document = SegmentDocument::new(DocumentKey::new("a").expect("key"));
-        document
-            .insert(
-                "t",
-                FieldValues::Single(FieldValue::Text("alpha beta".to_owned())),
-            )
-            .expect("insert t");
-        document
-            .insert(
-                "k",
-                FieldValues::Single(FieldValue::Text("alpha gamma".to_owned())),
-            )
-            .expect("insert k");
-        builder.add_document(document).expect("add");
-        builder.build().expect("build")
-    };
-    let positional_reader =
-        SegmentReader::open(positional_reduced.bytes, limits).expect("open mixed detail");
-    assert!(positional_reader.has_postings_detail());
-    assert!(
-        positional_reader
-            .required_features()
-            .contains(&(crate::segment::format::FEATURE_POSITIONAL, 1))
-    );
-    // Mixed detail inside one segment is legal: two distinct field capabilities.
-    let docs_field = positional_reader.schema().field_id("k").expect("k");
-    let positions_field = positional_reader.schema().field_id("t").expect("t");
+    // ---- Healthy control assertions (schema C). ----
     assert_eq!(
-        positional_reader
+        reader
             .schema()
-            .field(docs_field)
-            .expect("k")
-            .postings_detail,
-        PostingsDetail::Docs
-    );
-    assert_eq!(
-        positional_reader
-            .schema()
-            .field(positions_field)
-            .expect("t")
-            .postings_detail,
-        PostingsDetail::Positions
-    );
-
-    // A no-term reduced segment stays legal and keeps the E family plus norms.
-    let empty = {
-        let builder = SegmentBuilder::new(
-            text_schema("t", PostingsDetail::Docs),
-            AnalyzerRegistry::builtin(),
-        )
-        .expect("builder");
-        builder.build().expect("build")
-    };
-    let empty_reader = SegmentReader::open(empty.bytes, limits).expect("open");
-    assert!(empty_reader.has_postings_detail());
-    assert!(empty_reader.field_norms().is_some());
-    assert!(
-        empty_reader
-            .sections()
+            .fields()
             .iter()
-            .all(|section| section.kind != SectionKind::Dictionary
-                && section.kind != SectionKind::Postings)
+            .map(|field| field.postings_detail)
+            .collect::<Vec<_>>(),
+        vec![
+            PostingsDetail::Docs,
+            PostingsDetail::DocsAndFreqs,
+            PostingsDetail::Positions,
+            PostingsDetail::Positions,
+            PostingsDetail::Positions,
+        ]
+    );
+    let features = reader.required_features();
+    for feature in [
+        crate::segment::format::FEATURE_FIELD_POSTINGS_DETAIL,
+        crate::segment::format::FEATURE_FIELD_NORMS,
+        crate::segment::format::FEATURE_POSITIONAL,
+    ] {
+        assert!(features.contains(&(feature, 1)), "required {feature:#06x}");
+    }
+    for feature in [
+        crate::segment::format::FEATURE_ADAPTIVE_POSTINGS,
+        crate::segment::format::FEATURE_SPLIT_POSTINGS,
+    ] {
+        assert!(!features.contains(&(feature, 1)), "absent {feature:#06x}");
+    }
+    assert_eq!(
+        reader
+            .dictionary()
+            .expect("dictionary")
+            .fields()
+            .iter()
+            .map(|(field_id, entries)| (*field_id, entries.len()))
+            .collect::<Vec<_>>(),
+        vec![(0, 1), (1, 1), (3, 1)]
+    );
+    assert_eq!(first_marker(&reader, 0, "alpha"), 8);
+    assert_eq!(first_marker(&reader, 1, "alpha"), 4);
+    assert_eq!(first_marker(&reader, 3, "alpha"), 5);
+    let norms = reader.field_norms().expect("norms");
+    for field_id in [0u32, 1, 3] {
+        assert_eq!(norms.field(field_id).expect("field norms").lengths(), &[1]);
+    }
+    for (field_id, term) in [(0u32, "alpha"), (1, "alpha"), (3, "alpha")] {
+        let mut cursor = reader
+            .doc_ids(field_id, term)
+            .expect("doc ids")
+            .expect("term");
+        assert_eq!(cursor.next().expect("next").expect("some").doc_id, 0);
+        assert!(cursor.next().expect("eof").is_none());
+    }
+    // Restore every row from this pristine owner.
+    let reopen = |bytes: Vec<u8>| open_err_or_reader(bytes, limits);
+
+    // ---- S01..S21 exact negative rows. ----
+    let offsets = schema_offsets(&reader);
+    let detail_field = |name: &str| {
+        offsets
+            .iter()
+            .find(|field| field.name == name)
+            .unwrap_or_else(|| panic!("field {name}"))
+    };
+
+    // S01: d detail tag 0 -> 3.
+    let mutated = rebuild_preserving(&reader, |sections| {
+        let schema = schema_body_mut(sections);
+        schema[detail_field("d").detail_at] = 3;
+    });
+    assert_corrupt(
+        reopen(mutated).expect_err("S01"),
+        "schema postings detail",
+        "unknown detail tag",
     );
 
-    // A v2 schema whose container lacks the required E feature is rejected.
-    let built = build_single_field(PostingsDetail::Docs, &[("a", "alpha")]);
-    let rebuilt = rebuild_without_feature(&built.schema, false, false, true);
+    // S02: d options 0b011 -> 0b010 (stored only, not indexed).
+    let mutated = rebuild_preserving(&reader, |sections| {
+        let schema = schema_body_mut(sections);
+        schema[detail_field("d").options_at] = 0b010;
+    });
     assert_corrupt(
-        open_err(rebuilt, limits, "missing E"),
+        reopen(mutated).expect_err("S02"),
+        "schema postings detail",
+        "reduced detail requires indexed text or keyword",
+    );
+
+    // S03: d becomes U64 and loses its analyzer binding; reduced detail remains.
+    let mutated = rebuild_preserving(&reader, |sections| {
+        let schema = schema_body_mut(sections);
+        let field = detail_field("d");
+        schema[field.type_at] = super::schema::field_type_tag(FieldType::U64);
+        // Replace the analyzer presence with 0 and remove only its binding bytes,
+        // so both presence slots and the reserved field stay aligned.
+        let (presence, binding_end) = field.analyzer_presence_and_binding;
+        assert_eq!(schema[presence], 1, "control d has an analyzer binding");
+        schema[presence] = 0;
+        schema.drain(presence + 1..binding_end);
+    });
+    assert_corrupt(
+        reopen(mutated).expect_err("S03"),
+        "schema postings detail",
+        "reduced detail requires indexed text or keyword",
+    );
+
+    // S04: d/f both Positions while the descriptor stays v2.
+    let mutated = rebuild_preserving(&reader, |sections| {
+        let schema = schema_body_mut(sections);
+        let d = detail_field("d").detail_at;
+        let f = detail_field("f").detail_at;
+        schema[d] = 2;
+        schema[f] = 2;
+    });
+    assert_corrupt(
+        reopen(mutated).expect_err("S04"),
+        "schema postings detail",
+        "version 2 requires reduced detail",
+    );
+
+    // S05: remove required E.
+    let mutated = rebuild_preserving(&reader, |sections| {
+        let _ = sections;
+    });
+    let mutated = with_required_features(&mutated, |features| {
+        features.retain(|(id, _)| *id != crate::segment::format::FEATURE_FIELD_POSTINGS_DETAIL);
+    });
+    assert_corrupt(
+        reopen(mutated).expect_err("S05"),
         "field postings detail",
         "schema/feature presence mismatch",
     );
 
-    // A v1 (all-Positions) schema carrying the E feature is rejected.
-    let default_built = build_single_field(PostingsDetail::Positions, &[("a", "alpha")]);
-    let rebuilt = rebuild_without_feature(&default_built.schema, true, false, true);
+    // S06: a real all-Positions counterpart with v1 descriptor, E replacing the
+    // adaptive feature.
+    let default_control = build_control(ControlDetail::DefaultPositions);
+    let mutated = with_required_features(&default_control, |features| {
+        features.retain(|(id, _)| *id != crate::segment::format::FEATURE_ADAPTIVE_POSTINGS);
+        features.push((crate::segment::format::FEATURE_FIELD_POSTINGS_DETAIL, 1));
+    });
     assert_corrupt(
-        open_err(rebuilt, limits, "extra E"),
+        reopen(mutated).expect_err("S06"),
         "field postings detail",
         "schema/feature presence mismatch",
     );
 
-    // E together with the historical adaptive feature is rejected.
-    let rebuilt = rebuild_without_feature(&built.schema, true, true, true);
+    // S07: E declared only as an optional feature.
+    let mutated = without_required(
+        &control,
+        crate::segment::format::FEATURE_FIELD_POSTINGS_DETAIL,
+    );
+    let mutated = with_optional_features(&mutated, |features| {
+        features.push((crate::segment::format::FEATURE_FIELD_POSTINGS_DETAIL, 1));
+    });
     assert_corrupt(
-        open_err(rebuilt, limits, "conflicting"),
+        reopen(mutated).expect_err("S07"),
         "field postings detail",
-        "conflicting postings features",
+        "schema/feature presence mismatch",
     );
 
-    // A reduced segment without the norms pair is rejected with the E-specific
-    // detail; a one-sided mismatch keeps the existing norms detail.
-    let rebuilt = rebuild_without_feature(&built.schema, true, false, false);
+    // S08: unknown required E version.
+    let mutated = with_required_features(&control, |features| {
+        for feature in features.iter_mut() {
+            if feature.0 == crate::segment::format::FEATURE_FIELD_POSTINGS_DETAIL {
+                feature.1 = 2;
+            }
+        }
+    });
+    match reopen(mutated).expect_err("S08") {
+        crate::segment::SegmentError::UnsupportedFeature {
+            feature_id,
+            version,
+        } => {
+            assert_eq!(
+                feature_id,
+                crate::segment::format::FEATURE_FIELD_POSTINGS_DETAIL
+            );
+            assert_eq!(version, 2);
+        }
+        other => panic!("S08: expected UnsupportedFeature, got {other:?}"),
+    }
+
+    // S09/S10: E together with the older adaptive/split family features.
+    for feature in [
+        crate::segment::format::FEATURE_ADAPTIVE_POSTINGS,
+        crate::segment::format::FEATURE_SPLIT_POSTINGS,
+    ] {
+        let mutated = with_required_features(&control, |features| features.push((feature, 1)));
+        assert_corrupt(
+            reopen(mutated).expect_err("E plus old family"),
+            "field postings detail",
+            "conflicting postings features",
+        );
+    }
+
+    // S11/S12/S13: dictionary field-id disagreements.
+    for (from, to, expected) in [
+        (0u32, 5u32, None),
+        (
+            0,
+            2,
+            Some("dictionary field is not indexed text or keyword"),
+        ),
+        (
+            0,
+            4,
+            Some("dictionary field is not indexed text or keyword"),
+        ),
+    ] {
+        let mutated = rebuild_preserving(&reader, |sections| {
+            let dictionary = dictionary_body_mut(sections);
+            let mut fields = crate::segment::DictionaryReader::new(dictionary, &limits)
+                .expect("dictionary")
+                .fields()
+                .to_vec();
+            for (field_id, _) in fields.iter_mut() {
+                if *field_id == from {
+                    *field_id = to;
+                }
+            }
+            fields.sort_by_key(|(field_id, _)| *field_id);
+            let body = crate::segment::dictionary::encode_dictionary(&fields, &limits)
+                .expect("encode dictionary");
+            *dictionary = body;
+        });
+        let error = reopen(mutated).expect_err("dictionary field disagreement");
+        match expected {
+            None => match error {
+                crate::segment::SegmentError::UnknownFieldId { field_id } => {
+                    assert_eq!(field_id, to)
+                }
+                other => panic!("S11: expected UnknownFieldId, got {other:?}"),
+            },
+            Some(detail) => assert_corrupt(error, "field postings detail", detail),
+        }
+    }
+
+    // S14: d/alpha postings_length 4 -> 0, no payload bytes changed.
+    let dictionary_offset = reader
+        .sections()
+        .iter()
+        .find(|section| section.kind == SectionKind::Dictionary)
+        .map(|section| section.offset)
+        .expect("dictionary section");
+    let mut length_bytes = [0u8; 8];
+    let entry = reader
+        .dictionary()
+        .expect("dictionary")
+        .lookup(0, "alpha")
+        .expect("entry")
+        .clone();
+    assert_eq!(entry.postings_length, 4);
+    length_bytes.copy_from_slice(
+        &control[dictionary_offset as usize + 41..dictionary_offset as usize + 49],
+    );
+    assert_eq!(u64::from_le_bytes(length_bytes), 4);
+    let mutated = rebuild_preserving(&reader, |sections| {
+        let dictionary = dictionary_body_mut(sections);
+        dictionary[41..49].copy_from_slice(&0u64.to_le_bytes());
+    });
     assert_corrupt(
-        open_err(rebuilt, limits, "no norms"),
+        reopen(mutated).expect_err("S14"),
+        "dictionary",
+        "zero doc_freq or posting length",
+    );
+
+    // S15/S16/S17: norms section/feature disagreement.
+    let mutated = rebuild_preserving(&reader, |sections| {
+        sections.retain(|(kind, _, _, _)| *kind != SectionKind::FieldNorms);
+    });
+    assert_corrupt(
+        reopen(mutated).expect_err("S15"),
+        "field norms",
+        "section/feature presence mismatch",
+    );
+    let mutated = without_required(&control, crate::segment::format::FEATURE_FIELD_NORMS);
+    assert_corrupt(
+        reopen(mutated).expect_err("S16"),
+        "field norms",
+        "section/feature presence mismatch",
+    );
+    let mutated = rebuild_preserving(&reader, |sections| {
+        sections.retain(|(kind, _, _, _)| *kind != SectionKind::FieldNorms);
+    });
+    let mutated = without_required(&mutated, crate::segment::format::FEATURE_FIELD_NORMS);
+    assert_corrupt(
+        reopen(mutated).expect_err("S17"),
         "field postings detail",
         "reduced-detail segment requires field norms",
     );
 
-    // A Positions in a non-E family keeps the historical positional decision.
-    let default_reader = SegmentReader::open(default_built.bytes, limits).expect("open");
+    // S18: positional feature removed while p keeps its extent.
+    let mutated = without_required(&control, crate::segment::format::FEATURE_POSITIONAL);
+    assert_corrupt(
+        reopen(mutated).expect_err("S18"),
+        "field postings detail",
+        "positional feature does not match field detail",
+    );
+
+    // S19: a one-field Docs segment with an extra required positional feature.
+    let docs_only = build_single_field(PostingsDetail::Docs, &[("a", "alpha")]);
+    let mutated = with_required_features(&docs_only.bytes, |features| {
+        features.push((crate::segment::format::FEATURE_POSITIONAL, 1));
+    });
+    assert_corrupt(
+        reopen(mutated).expect_err("S19"),
+        "field postings detail",
+        "positional feature does not match field detail",
+    );
+
+    // S20/S21: one-sided dictionary/postings removal.
+    for kind in [SectionKind::Dictionary, SectionKind::Postings] {
+        let mutated = rebuild_preserving(&reader, |sections| {
+            sections.retain(|(section_kind, _, _, _)| *section_kind != kind);
+        });
+        match reopen(mutated).expect_err("one-sided pair") {
+            crate::segment::SegmentError::MissingSection { kind: actual } => {
+                assert_eq!(actual, kind as u16)
+            }
+            other => panic!("expected MissingSection({kind:?}), got {other:?}"),
+        }
+    }
+
+    // ---- All twelve marker-family rejections. ----
+    let marker_rows: [(&str, u8, [u8; 4]); 3] = [
+        ("d", 8, [4, 5, 0, 1]),
+        ("f", 4, [8, 5, 0, 1]),
+        ("p", 5, [8, 4, 0, 1]),
+    ];
+    for (name, original, replacements) in marker_rows {
+        let field_id = reader.schema().field_id(name).expect("field id");
+        assert_eq!(first_marker(&reader, field_id, "alpha"), original, "{name}");
+        for replacement in replacements {
+            let mutated = rebuild_preserving(&reader, |sections| {
+                let entry = reader
+                    .dictionary()
+                    .expect("dictionary")
+                    .lookup(field_id, "alpha")
+                    .expect("entry")
+                    .clone();
+                let postings = postings_body_mut(sections);
+                postings[entry.postings_offset as usize] = replacement;
+            });
+            assert_corrupt(
+                reopen(mutated).expect_err("marker family"),
+                "field postings detail",
+                "posting marker does not match field detail",
+            );
+        }
+    }
+
+    // ---- Legal no-term controls on schema C. ----
+    for (label, documents) in [("empty", Vec::new()), ("absent-only", vec!["a"])] {
+        let bytes = build_control_documents(ControlDetail::Reduced, &documents);
+        let reader = SegmentReader::open(bytes, limits).expect(label);
+        assert!(reader.has_postings_detail(), "{label}");
+        assert!(
+            reader
+                .required_features()
+                .contains(&(crate::segment::format::FEATURE_FIELD_POSTINGS_DETAIL, 1)),
+            "{label}"
+        );
+        assert!(
+            reader
+                .required_features()
+                .contains(&(crate::segment::format::FEATURE_FIELD_NORMS, 1)),
+            "{label}"
+        );
+        assert!(
+            !reader
+                .required_features()
+                .contains(&(crate::segment::format::FEATURE_POSITIONAL, 1)),
+            "{label}"
+        );
+        assert!(
+            reader
+                .sections()
+                .iter()
+                .all(|section| section.kind != SectionKind::Dictionary
+                    && section.kind != SectionKind::Postings),
+            "{label}"
+        );
+        let norms = reader.field_norms().expect("norms");
+        let expected: &[u64] = if label == "empty" { &[] } else { &[0] };
+        for field_id in [0u32, 1, 3] {
+            assert_eq!(
+                norms.field(field_id).expect("field norms").lengths(),
+                expected,
+                "{label} field {field_id}"
+            );
+        }
+    }
+    // The historical default control keeps descriptor v1 and no E feature.
+    let default_reader =
+        SegmentReader::open(build_control(ControlDetail::DefaultPositions), limits)
+            .expect("default control");
     assert!(!default_reader.has_postings_detail());
     assert!(
         default_reader
             .required_features()
             .contains(&(crate::segment::format::FEATURE_ADAPTIVE_POSTINGS, 1))
     );
-}
-
-/// Rebuild a real E segment container with a substituted required-feature set,
-/// recomputing only the outer integrity so the semantic admission checks run.
-fn rebuild_without_feature(
-    schema: &crate::segment::CodecSchema,
-    include_e: bool,
-    include_adaptive: bool,
-    include_norms: bool,
-) -> Vec<u8> {
-    let built = build_single_field(PostingsDetail::Docs, &[("a", "alpha")]);
-    let reader = SegmentReader::open(built.bytes, SegmentLimits::default()).expect("open");
-    let doc_count = reader.doc_count();
-    let mut sections: BTreeMap<SectionKind, Vec<u8>> = BTreeMap::new();
-    for entry in reader.sections().iter() {
-        if entry.kind == SectionKind::Schema {
-            sections.insert(entry.kind, schema.encode().expect("encode"));
-        } else {
-            let start = entry.offset as usize;
-            let end = start + entry.length as usize;
-            sections.insert(entry.kind, reader.bytes()[start..end].to_vec());
-        }
-    }
-    let mut builder = ContainerBuilder::new(ContainerKind::Segment, doc_count);
-    builder.require_feature(crate::segment::format::FEATURE_BASELINE, 1);
-    if include_norms {
-        builder.require_feature(crate::segment::format::FEATURE_FIELD_NORMS, 1);
-    }
-    builder.require_feature(crate::segment::format::FEATURE_STORED, 1);
-    builder.require_feature(crate::segment::format::FEATURE_STORED_BLOCKS, 1);
-    if include_e {
-        builder.require_feature(crate::segment::format::FEATURE_FIELD_POSTINGS_DETAIL, 1);
-    }
-    if include_adaptive {
-        builder.require_feature(crate::segment::format::FEATURE_ADAPTIVE_POSTINGS, 1);
-    }
-    for (kind, body) in sections {
-        if kind == SectionKind::FieldNorms && !include_norms {
-            continue;
-        }
-        builder.section(kind, 0, 0, body);
-    }
-    builder.build().expect("build")
+    assert_eq!(schema_descriptor_version(&default_reader), 1);
+    assert_eq!(schema_descriptor_version(&reader), 2);
 }
 
 /// Expected first cursor error for the public-facade latch schedule.
@@ -2533,4 +2742,625 @@ fn rebuild_preserving(
         builder.section(kind, flags, aux, body);
     }
     builder.build().expect("rebuild")
+}
+
+// ---------------------------------------------------------------------------
+// F06 control fixture, schema locator and integrity-preserving mutations
+// ---------------------------------------------------------------------------
+
+/// Which capability mix the five-field control fixture uses.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ControlDetail {
+    /// d=Docs, f=DocsAndFreqs, p=Positions (descriptor v2 + required E).
+    Reduced,
+    /// All lexical fields Positions (descriptor v1 + adaptive family).
+    DefaultPositions,
+}
+
+fn control_schema(detail: ControlDetail) -> Schema {
+    let (d, f) = match detail {
+        ControlDetail::Reduced => (PostingsDetail::Docs, PostingsDetail::DocsAndFreqs),
+        ControlDetail::DefaultPositions => (PostingsDetail::Positions, PostingsDetail::Positions),
+    };
+    let text = |name: &str, options: FieldOptions, detail: PostingsDetail| {
+        FieldDefinition::new(name, FieldType::Text, Cardinality::Single, options)
+            .with_analyzer("standard_folded")
+            .with_postings_detail(detail)
+    };
+    Schema::new(
+        vec![
+            text("d", FieldOptions::new(true, true, false), d),
+            text("f", FieldOptions::new(true, true, false), f),
+            FieldDefinition::new(
+                "n",
+                FieldType::U64,
+                Cardinality::Single,
+                FieldOptions::new(false, true, false),
+            ),
+            text(
+                "p",
+                FieldOptions::new(true, true, false),
+                PostingsDetail::Positions,
+            ),
+            FieldDefinition::new(
+                "u",
+                FieldType::Text,
+                Cardinality::Single,
+                FieldOptions::new(false, true, false),
+            ),
+        ],
+        None,
+    )
+    .expect("control schema")
+}
+
+fn control_document() -> SegmentDocument {
+    let mut document = SegmentDocument::new(DocumentKey::new("a").expect("key"));
+    for field in ["d", "f", "p"] {
+        document
+            .insert(
+                field,
+                FieldValues::Single(FieldValue::Text("alpha".to_owned())),
+            )
+            .expect("insert text");
+    }
+    document
+        .insert("n", FieldValues::Single(FieldValue::U64(7)))
+        .expect("insert n");
+    document
+        .insert(
+            "u",
+            FieldValues::Single(FieldValue::Text("omega".to_owned())),
+        )
+        .expect("insert u");
+    document
+}
+
+fn build_control(detail: ControlDetail) -> Vec<u8> {
+    let mut builder = SegmentBuilder::new(control_schema(detail), AnalyzerRegistry::builtin())
+        .expect("builder")
+        .with_layout(Layout::Insertion);
+    builder.add_document(control_document()).expect("add");
+    builder.build().expect("build").bytes
+}
+
+fn build_control_documents(detail: ControlDetail, keys: &[&str]) -> Vec<u8> {
+    let mut builder = SegmentBuilder::new(control_schema(detail), AnalyzerRegistry::builtin())
+        .expect("builder")
+        .with_layout(Layout::Insertion);
+    for key in keys {
+        builder
+            .add_document(SegmentDocument::new(DocumentKey::new(*key).expect("key")))
+            .expect("add");
+    }
+    builder.build().expect("build").bytes
+}
+
+fn control_fixture() -> Vec<u8> {
+    build_control(ControlDetail::Reduced)
+}
+
+fn open_err_or_reader(
+    bytes: Vec<u8>,
+    limits: SegmentLimits,
+) -> Result<(), crate::segment::SegmentError> {
+    SegmentReader::open(bytes, limits).map(|_| ())
+}
+
+/// Locate the fields of a canonical descriptor-v2 schema body without searching
+/// for byte values.
+struct FieldOffsets {
+    name: String,
+    type_at: usize,
+    options_at: usize,
+    detail_at: usize,
+    analyzer_presence_and_binding: (usize, usize),
+}
+
+fn read_u16(bytes: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([bytes[at], bytes[at + 1]])
+}
+
+fn read_u32(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+}
+
+fn schema_offsets(reader: &SegmentReader) -> Vec<FieldOffsets> {
+    let body = schema_body(reader);
+    assert_eq!(read_u16(body, 0), 2, "control uses descriptor v2");
+    let count = read_u32(body, 2) as usize;
+    let mut at = 6;
+    let mut fields = Vec::with_capacity(count);
+    for _ in 0..count {
+        let _id = read_u32(body, at);
+        at += 4;
+        let name_len = read_u16(body, at) as usize;
+        at += 2;
+        let name = String::from_utf8(body[at..at + name_len].to_vec()).expect("utf8 name");
+        at += name_len;
+        let type_at = at;
+        at += 1; // type
+        at += 1; // cardinality
+        let options_at = at;
+        at += 1;
+        let detail_at = at;
+        at += 1;
+        let analysis_start = at;
+        at += 1; // analyzer/normalizer presence byte
+        if body[analysis_start] == 1 {
+            let id_len = read_u16(body, at) as usize;
+            at += 2 + id_len;
+            let version_len = read_u16(body, at) as usize;
+            at += 2 + version_len;
+            at += 32;
+        }
+        let analysis_end = at;
+        at += 1; // second binding presence byte
+        // No normalizer binding is present on these fixtures; assert that so a
+        // future fixture change cannot silently mis-locate fields.
+        assert_eq!(body[at - 1], 0, "control has no normalizer binding");
+        at += 2; // reserved
+        fields.push(FieldOffsets {
+            name,
+            type_at,
+            options_at,
+            detail_at,
+            analyzer_presence_and_binding: (analysis_start, analysis_end),
+        });
+    }
+    fields
+}
+
+fn schema_body(reader: &SegmentReader) -> &[u8] {
+    let entry = reader
+        .sections()
+        .iter()
+        .find(|section| section.kind == SectionKind::Schema)
+        .expect("schema section");
+    let start = entry.offset as usize;
+    &reader.bytes()[start..start + entry.length as usize]
+}
+
+fn schema_descriptor_version(reader: &SegmentReader) -> u16 {
+    read_u16(schema_body(reader), 0)
+}
+
+fn section_body_mut(
+    sections: &mut [(SectionKind, u16, u64, Vec<u8>)],
+    kind: SectionKind,
+) -> &mut Vec<u8> {
+    &mut sections
+        .iter_mut()
+        .find(|(section_kind, _, _, _)| *section_kind == kind)
+        .unwrap_or_else(|| panic!("missing {kind:?} section"))
+        .3
+}
+
+fn schema_body_mut(sections: &mut [(SectionKind, u16, u64, Vec<u8>)]) -> &mut Vec<u8> {
+    section_body_mut(sections, SectionKind::Schema)
+}
+
+fn dictionary_body_mut(sections: &mut [(SectionKind, u16, u64, Vec<u8>)]) -> &mut Vec<u8> {
+    section_body_mut(sections, SectionKind::Dictionary)
+}
+
+fn postings_body_mut(sections: &mut [(SectionKind, u16, u64, Vec<u8>)]) -> &mut Vec<u8> {
+    section_body_mut(sections, SectionKind::Postings)
+}
+
+fn first_marker(reader: &SegmentReader, field_id: u32, term: &str) -> u8 {
+    let entry = reader
+        .dictionary()
+        .expect("dictionary")
+        .lookup(field_id, term)
+        .expect("entry");
+    let postings = reader
+        .sections()
+        .iter()
+        .find(|section| section.kind == SectionKind::Postings)
+        .expect("postings section");
+    reader.bytes()[postings.offset as usize + entry.postings_offset as usize]
+}
+
+/// Full container parts, parsed without feature-support negotiation so a row may
+/// deliberately declare an unsupported required version.
+#[allow(clippy::type_complexity)]
+fn container_parts(
+    bytes: &[u8],
+) -> (
+    u64,
+    Vec<(u16, u16)>,
+    Vec<(u16, u16)>,
+    Vec<(SectionKind, u16, u64, Vec<u8>)>,
+) {
+    let limits = SegmentLimits::default();
+    let view = crate::segment::format::parse_container(bytes, &limits).expect("parse container");
+    let sections = view
+        .sections()
+        .iter()
+        .map(|section| {
+            let start = section.offset as usize;
+            let end = start + section.length as usize;
+            (
+                section.kind,
+                section.flags,
+                section.aux,
+                bytes[start..end].to_vec(),
+            )
+        })
+        .collect();
+    (
+        view.doc_count(),
+        view.required_features().to_vec(),
+        view.optional_features().to_vec(),
+        sections,
+    )
+}
+
+fn rebuild_container(
+    doc_count: u64,
+    required: &[(u16, u16)],
+    optional: &[(u16, u16)],
+    sections: Vec<(SectionKind, u16, u64, Vec<u8>)>,
+) -> Vec<u8> {
+    let mut builder = ContainerBuilder::new(ContainerKind::Segment, doc_count);
+    for (id, version) in required {
+        builder.require_feature(*id, *version);
+    }
+    for (id, version) in optional {
+        builder.optional_feature(*id, *version);
+    }
+    for (kind, flags, aux, body) in sections {
+        builder.section(kind, flags, aux, body);
+    }
+    builder.build().expect("rebuild container")
+}
+
+fn with_required_features(bytes: &[u8], mutate: impl FnOnce(&mut Vec<(u16, u16)>)) -> Vec<u8> {
+    let (doc_count, mut required, optional, sections) = container_parts(bytes);
+    mutate(&mut required);
+    rebuild_container(doc_count, &required, &optional, sections)
+}
+
+fn without_required(bytes: &[u8], feature: u16) -> Vec<u8> {
+    with_required_features(bytes, |required| required.retain(|(id, _)| *id != feature))
+}
+
+fn with_optional_features(bytes: &[u8], mutate: impl FnOnce(&mut Vec<(u16, u16)>)) -> Vec<u8> {
+    let (doc_count, required, mut optional, sections) = container_parts(bytes);
+    mutate(&mut optional);
+    rebuild_container(doc_count, &required, &optional, sections)
+}
+
+// ---------------------------------------------------------------------------
+// F08 — quantitative reader, resource and cache closure
+// ---------------------------------------------------------------------------
+
+/// Two documents with genuine frequencies 3 and 1 for `alpha`, giving 4
+/// occurrences and therefore exactly 20 positional components.
+fn frequency_fixture(detail: PostingsDetail) -> Vec<u8> {
+    build_single_field(detail, &[("a", "alpha alpha alpha"), ("b", "alpha")]).bytes
+}
+
+fn admitted_reader(
+    bytes: Vec<u8>,
+    limits: SegmentLimits,
+    budget: &std::sync::Arc<crate::segment::metadata::MetadataBudget>,
+) -> SegmentReader {
+    let state = super::reader::VerifiedSegmentState::build_cached(
+        std::sync::Arc::new(bytes),
+        limits,
+        budget,
+    )
+    .expect("cache build")
+    .expect("budget admits the owner");
+    SegmentReader::from_shared(state)
+}
+
+fn drain_doc_ids(reader: &SegmentReader) -> Vec<u64> {
+    let mut cursor = reader.doc_ids(0, "alpha").expect("doc ids").expect("term");
+    let mut ids = Vec::new();
+    while let Some(posting) = cursor.next().expect("next") {
+        ids.push(posting.doc_id);
+    }
+    ids
+}
+
+fn drain_full(reader: &SegmentReader) -> usize {
+    let mut cursor = reader
+        .postings(0, "alpha")
+        .expect("postings")
+        .expect("term");
+    let mut components = 0;
+    while let Some(posting) = cursor.next().expect("next") {
+        components += posting.occurrences.len() * 5;
+    }
+    components
+}
+
+#[test]
+fn perf07e_f08_detail_limits_certificates_and_owners() {
+    use crate::segment::metadata::MetadataBudget;
+    use crate::segment::postings::perf07b_observation;
+
+    let limits = SegmentLimits::default();
+    let budget = std::sync::Arc::new(MetadataBudget::new(256 * 1024 * 1024));
+    assert_eq!(budget.used(), 0);
+
+    // ---- Docs document-ID view: no frequency, no positions, no B activity. ----
+    {
+        let bytes = frequency_fixture(PostingsDetail::Docs);
+        let reader = admitted_reader(bytes, limits, &budget);
+        for attempt in 0..2 {
+            perf07b_observation::reset();
+            super::docs_postings::perf07e_observation::reset();
+            assert_eq!(drain_doc_ids(&reader), vec![0, 1]);
+            let (varints, frequencies) = super::docs_postings::perf07e_observation::counts();
+            assert_eq!(varints, 2, "Docs attempt {attempt}: two id decodes");
+            assert_eq!(frequencies, 0, "Docs attempt {attempt}: no frequency read");
+            let counts = perf07b_observation::counts();
+            assert_eq!(counts.position_varints, 0);
+            assert_eq!(counts.position_bytes, 0);
+            assert_eq!(counts.cache_hits, 0);
+            assert_eq!(counts.inserted_keys, 0);
+            assert_eq!(counts.cache_admissions, 0);
+            assert_eq!(counts.fully_validated_finishes, 0);
+        }
+        // Docs cannot certify a positional extent or another owner's term.
+        assert_eq!(
+            perf07b_observation::counts().cache_admissions,
+            0,
+            "Docs never admits a certificate table"
+        );
+        drop(reader);
+    }
+    assert_eq!(budget.used(), 0, "owner returns its budget");
+
+    // ---- DocsAndFreqs document-ID view: real frequencies, no positions. ----
+    {
+        let bytes = frequency_fixture(PostingsDetail::DocsAndFreqs);
+        let reader = admitted_reader(bytes, limits, &budget);
+        for attempt in 0..2 {
+            perf07b_observation::reset();
+            super::docs_postings::perf07e_observation::reset();
+            assert_eq!(drain_doc_ids(&reader), vec![0, 1]);
+            let (varints, frequencies) = super::docs_postings::perf07e_observation::counts();
+            assert_eq!(
+                varints, 0,
+                "DF attempt {attempt}: doc ids come from the shared decoder"
+            );
+            assert_eq!(
+                frequencies, 2,
+                "DF attempt {attempt}: two real frequency reads"
+            );
+            let counts = perf07b_observation::counts();
+            assert_eq!(counts.position_varints, 0);
+            assert_eq!(counts.position_bytes, 0);
+            assert_eq!(counts.cache_hits, 0);
+            assert_eq!(counts.inserted_keys, 0);
+            assert_eq!(counts.cache_admissions, 0);
+            // A completed ordinary DF traversal records one clean finish.
+            assert_eq!(counts.fully_validated_finishes, 1);
+        }
+        drop(reader);
+    }
+    assert_eq!(budget.used(), 0);
+
+    // ---- Positions document-ID view: first traversal validates, repeat reuses. ----
+    {
+        let bytes = frequency_fixture(PostingsDetail::Positions);
+        let reader = admitted_reader(bytes, limits, &budget);
+
+        perf07b_observation::reset();
+        super::docs_postings::perf07e_observation::reset();
+        assert_eq!(drain_doc_ids(&reader), vec![0, 1]);
+        let first = perf07b_observation::counts();
+        assert_eq!(
+            super::docs_postings::perf07e_observation::counts().1,
+            2,
+            "first Positions view reads two frequencies"
+        );
+        assert_eq!(first.position_varints, 20);
+        assert_eq!(first.position_bytes, 20);
+        assert_eq!(first.fully_validated_finishes, 1);
+        assert_eq!(first.inserted_keys, 1);
+        assert_eq!(first.cache_admissions, 1);
+        assert_eq!(first.cache_hits, 0);
+
+        perf07b_observation::reset();
+        assert_eq!(drain_doc_ids(&reader), vec![0, 1]);
+        let repeat = perf07b_observation::counts();
+        assert_eq!(repeat.position_varints, 0, "repeat reads no positions");
+        assert_eq!(repeat.position_bytes, 0);
+        assert_eq!(
+            repeat.cache_hits, 1,
+            "repeat reuses the retained validation"
+        );
+        assert_eq!(repeat.inserted_keys, 0);
+        assert_eq!(repeat.cache_admissions, 0);
+
+        // Full positional traversal still reads every component.
+        perf07b_observation::reset();
+        assert_eq!(drain_full(&reader), 20);
+        let full = perf07b_observation::counts();
+        assert_eq!(full.position_varints, 20);
+        drop(reader);
+    }
+    assert_eq!(budget.used(), 0);
+
+    // ---- Optional-table refusal and its sticky repeat. ----
+    {
+        let bytes = frequency_fixture(PostingsDetail::Positions);
+        let reader = admitted_reader(bytes, limits, &budget);
+        {
+            let _guard = perf07b_observation::FaultGuard::refuse_before_table_allocate();
+            perf07b_observation::reset();
+            assert_eq!(drain_doc_ids(&reader), vec![0, 1]);
+            let refused = perf07b_observation::counts();
+            assert_eq!(refused.position_varints, 20);
+            assert_eq!(refused.fully_validated_finishes, 1);
+            assert_eq!(refused.cache_refusals, 1);
+            assert_eq!(refused.inserted_keys, 0);
+            assert_eq!(refused.cache_admissions, 0);
+        }
+        perf07b_observation::reset();
+        assert_eq!(drain_doc_ids(&reader), vec![0, 1]);
+        let sticky = perf07b_observation::counts();
+        assert_eq!(sticky.position_varints, 20, "refusal stays ordinary");
+        assert_eq!(sticky.fully_validated_finishes, 1);
+        assert_eq!(sticky.cache_refusals, 0, "refusal is sticky, not repeated");
+        assert_eq!(sticky.inserted_keys, 0);
+        assert_eq!(sticky.cache_admissions, 0);
+        drop(reader);
+    }
+    assert_eq!(budget.used(), 0);
+
+    // ---- Decoded-entry limits on a standalone Docs cursor. ----
+    let docs_payload = encode_doc_id_postings_block(2, &[0, 1], &limits).expect("encode");
+    let ok_limits = limits.with_max_decoded_entries(2);
+    let mut cursor = super::docs_postings::DocIdPostingsDecoder::new(&docs_payload, 2, &ok_limits)
+        .expect("open");
+    assert_eq!(
+        cursor
+            .next_with(&crate::analysis::NeverCancel)
+            .expect("first"),
+        Some(0)
+    );
+    assert_eq!(
+        cursor
+            .next_with(&crate::analysis::NeverCancel)
+            .expect("second"),
+        Some(1)
+    );
+    assert!(
+        cursor
+            .next_with(&crate::analysis::NeverCancel)
+            .expect("eof")
+            .is_none()
+    );
+
+    let tight_limits = limits.with_max_decoded_entries(1);
+    let mut cursor =
+        super::docs_postings::DocIdPostingsDecoder::new(&docs_payload, 2, &tight_limits)
+            .expect("open");
+    assert_eq!(
+        cursor
+            .next_with(&crate::analysis::NeverCancel)
+            .expect("first"),
+        Some(0)
+    );
+    match cursor.next_with(&crate::analysis::NeverCancel) {
+        Err(crate::segment::SegmentError::LimitExceeded { limit, requested }) => {
+            assert_eq!((limit, requested), (1, 2));
+        }
+        other => panic!("expected the decoded-entry limit, got {other:?}"),
+    }
+
+    // ---- Encoder allocation: exact B passes, B-1 fails. ----
+    let encoded = encode_doc_id_postings_block(2, &[0, 1], &limits).expect("encode");
+    let total = encoded.len() as u64;
+    assert_eq!(
+        encode_doc_id_postings_block(2, &[0, 1], &limits.with_max_single_allocation(total))
+            .expect("exact allocation"),
+        encoded
+    );
+    match encode_doc_id_postings_block(2, &[0, 1], &limits.with_max_single_allocation(total - 1)) {
+        Err(crate::segment::SegmentError::LimitExceeded { limit, requested }) => {
+            assert_eq!((limit, requested), (total - 1, total));
+        }
+        other => panic!("expected the allocation limit, got {other:?}"),
+    }
+
+    // ---- A bounded raw count beyond the fixed per-term maximum. ----
+    let requested = (1u64 << 32) + 1;
+    let payload = raw_blocked(requested, 0, 0, &[], &[], 0, 128, 0);
+    match super::docs_postings::DocIdPostingsDecoder::new(&payload, requested, &limits) {
+        Err(crate::segment::SegmentError::LimitExceeded {
+            limit,
+            requested: got,
+        }) => {
+            assert_eq!(limit, 1u64 << 32);
+            assert_eq!(got, requested);
+        }
+        other => panic!("expected the per-term limit, got {other:?}"),
+    }
+
+    // ---- DF/P thin wrappers keep their real preflights (standalone cursors). ----
+    let df_payload = encode_adaptive_postings_block(
+        2,
+        &[
+            Posting {
+                doc_id: 0,
+                freq: 3,
+                occurrences: Vec::new(),
+            },
+            Posting {
+                doc_id: 1,
+                freq: 1,
+                occurrences: Vec::new(),
+            },
+        ],
+        &limits,
+    )
+    .expect("encode df");
+    let tight = limits.with_max_decoded_entries(2);
+    let mut lean = crate::segment::postings::PostingsReader::new_adaptive(&df_payload, 2, &tight)
+        .expect("df parse")
+        .into_doc_freq();
+    match lean.next_with(&crate::analysis::NeverCancel) {
+        Err(crate::segment::SegmentError::LimitExceeded { limit, requested }) => {
+            assert_eq!((limit, requested), (2, 3));
+        }
+        other => panic!("expected the DF frequency preflight, got {other:?}"),
+    }
+
+    let positional_payload = encode_adaptive_postings_block(
+        1,
+        &[Posting {
+            doc_id: 0,
+            freq: 3,
+            occurrences: vec![
+                Occurrence {
+                    position: 0,
+                    position_length: 1,
+                    value_index: 0,
+                    start_offset: 0,
+                    end_offset: 5,
+                },
+                Occurrence {
+                    position: 1,
+                    position_length: 1,
+                    value_index: 0,
+                    start_offset: 6,
+                    end_offset: 11,
+                },
+                Occurrence {
+                    position: 2,
+                    position_length: 1,
+                    value_index: 0,
+                    start_offset: 12,
+                    end_offset: 17,
+                },
+            ],
+        }],
+        &limits,
+    )
+    .expect("encode positional");
+    let occurrence_bytes =
+        crate::segment::metadata::element_bytes::<Occurrence>(3).expect("occurrence bytes");
+    let tight_alloc = limits.with_max_single_allocation(occurrence_bytes - 1);
+    let mut lean = crate::segment::postings::PostingsReader::new_adaptive(
+        &positional_payload,
+        1,
+        &tight_alloc,
+    )
+    .expect("positional parse")
+    .into_doc_freq();
+    match lean.next_with(&crate::analysis::NeverCancel) {
+        Err(crate::segment::SegmentError::LimitExceeded { limit, requested }) => {
+            assert_eq!(limit, occurrence_bytes - 1);
+            assert_eq!(requested, occurrence_bytes);
+        }
+        other => panic!("expected the occurrence preflight, got {other:?}"),
+    }
 }

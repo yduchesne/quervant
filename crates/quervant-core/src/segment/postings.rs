@@ -1926,6 +1926,8 @@ impl<'a> PostingsReader<'a> {
 
     /// Read the next term frequency from the active payload.
     fn read_frequency(&mut self) -> SegmentResult<u64> {
+        #[cfg(test)]
+        super::docs_postings::perf07e_observation::record_frequency_call();
         match &mut self.streams {
             PostingStreams::Legacy(reader) => reader.varint("frequency"),
             PostingStreams::Split(split) => split.freqs.varint("frequency"),

@@ -529,6 +529,8 @@ impl<'a> DocIdPostingsDecoder<'a> {
             if actual != expected {
                 return Err(docs_corrupt("block doc offset mismatch"));
             }
+            #[cfg(test)]
+            perf07e_observation::record_doc_id_varint();
             let absolute = self.docs.varint("document-only doc id")?;
             if absolute != entry.first_doc_id {
                 return Err(docs_corrupt("block first doc id mismatch"));
@@ -543,6 +545,8 @@ impl<'a> DocIdPostingsDecoder<'a> {
             }
             absolute
         } else {
+            #[cfg(test)]
+            perf07e_observation::record_doc_id_varint();
             let delta = self.docs.varint("document-only doc id")?;
             match self.previous_doc {
                 None => delta,
@@ -582,5 +586,43 @@ impl<'a> DocIdPostingsDecoder<'a> {
         }
         self.finished = true;
         Ok(())
+    }
+}
+
+/// Test-only witnesses at the two new document-only decode sites and at the
+/// existing shared frequency read.
+///
+/// These count actual operation entries so the F08 quantitative rows can prove,
+/// for example, that a document-ID view performs no frequency read. There is no
+/// production counter, metric or tracing hook; the frozen PERF-07-B `Counts`
+/// struct is unchanged.
+#[cfg(test)]
+pub(crate) mod perf07e_observation {
+    use std::cell::Cell;
+
+    thread_local! {
+        static DOC_ID_VARINTS: Cell<u64> = const { Cell::new(0) };
+        static FREQUENCY_CALLS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn reset() {
+        DOC_ID_VARINTS.with(|cell| cell.set(0));
+        FREQUENCY_CALLS.with(|cell| cell.set(0));
+    }
+
+    /// `(document_id_varints, frequency_calls)` for the current thread.
+    pub(crate) fn counts() -> (u64, u64) {
+        (
+            DOC_ID_VARINTS.with(Cell::get),
+            FREQUENCY_CALLS.with(Cell::get),
+        )
+    }
+
+    pub(crate) fn record_doc_id_varint() {
+        DOC_ID_VARINTS.with(|cell| cell.set(cell.get() + 1));
+    }
+
+    pub(crate) fn record_frequency_call() {
+        FREQUENCY_CALLS.with(|cell| cell.set(cell.get() + 1));
     }
 }
