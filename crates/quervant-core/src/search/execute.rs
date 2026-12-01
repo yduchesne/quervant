@@ -7213,3 +7213,647 @@ mod budget_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod perf07e_q04 {
+    //! PERF-07-E Q04: the generic document-only membership path's exact work,
+    //! candidate, limit, corruption and cancellation contract.
+
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::rc::Rc;
+
+    use super::*;
+    use crate::analysis::{AnalysisLimits, AnalyzerRegistry, NeverCancel};
+    use crate::contract::document::{Cardinality, DocumentKey, FieldValues};
+    use crate::contract::schema::{FieldDefinition, FieldOptions, PostingsDetail, Schema};
+    use crate::contract::value::{FieldType, FieldValue};
+    use crate::search::limits::SearchLimits;
+    use crate::search::score::compute_stats;
+    use crate::search::work::MixedWorkMeter;
+    use crate::segment::build::{Layout, SegmentBuilder};
+    use crate::segment::live_docs::LiveDocsView;
+    use crate::segment::model::SegmentDocument;
+    use crate::segment::{SegmentLimits, SegmentReader};
+
+    const DOC_COUNT: usize = 6;
+
+    fn fixture_schema() -> Schema {
+        Schema::new(
+            vec![
+                FieldDefinition::new(
+                    "d",
+                    FieldType::Text,
+                    Cardinality::Single,
+                    FieldOptions::new(true, true, false),
+                )
+                .with_analyzer("standard_folded")
+                .with_postings_detail(PostingsDetail::Docs),
+            ],
+            None,
+        )
+        .expect("schema")
+    }
+
+    /// Six documents; `alpha` occurs at physical ids 0, 1 and 3.
+    fn fixture_bytes() -> Vec<u8> {
+        let mut builder = SegmentBuilder::new(fixture_schema(), AnalyzerRegistry::builtin())
+            .expect("builder")
+            .with_layout(Layout::Insertion);
+        for (index, text) in ["alpha", "alpha", "beta", "alpha", "beta", "gamma"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut document =
+                SegmentDocument::new(DocumentKey::new(format!("k{index:02}")).expect("key"));
+            document
+                .insert("d", FieldValues::Single(FieldValue::Text(text.to_owned())))
+                .expect("d");
+            builder.add_document(document).expect("add");
+        }
+        builder.build().expect("build").bytes
+    }
+
+    fn live_view(flags: Vec<bool>) -> LiveDocsView<'static> {
+        let flags = Rc::new(flags);
+        // The fixture view is leaked so the borrow can outlive this helper; it is a
+        // bounded test fixture, not production state.
+        let leaked: &'static Rc<Vec<bool>> = Box::leak(Box::new(flags));
+        LiveDocsView::from_test_flags(Rc::clone(leaked))
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Mode {
+        Generic,
+        Count,
+    }
+
+    #[test]
+    fn perf07e_q04_docs_executor_limits_cancel_and_corruption() {
+        let limits = SearchLimits::default();
+        let reader = SegmentReader::open(fixture_bytes(), SegmentLimits::default()).expect("open");
+        assert_eq!(reader.doc_count(), DOC_COUNT as u64);
+        let schema = fixture_schema();
+        let registry = AnalyzerRegistry::builtin();
+        let compiled = crate::search::plan::compile(
+            &crate::contract::query::Query::Term {
+                field: "d".to_owned(),
+                value: FieldValue::Text("alpha".to_owned()),
+            },
+            &schema,
+            &registry,
+            &limits,
+            &AnalysisLimits::default(),
+            &NeverCancel,
+        )
+        .expect("compile");
+        assert_eq!(compiled.leaves.len(), 1);
+        assert!(compiled.positive_leaf_indices.contains(&0));
+
+        // Compilation and expansion happen before the measured meter.
+        let expansion = {
+            let mut setup_meter = MixedWorkMeter::new(
+                limits.max_total_work_units(),
+                limits.max_typed_work_units(),
+                limits.max_scanned_posting_occurrences(),
+                &NeverCancel,
+            );
+            let mut work = SearchWork::shared(&mut setup_meter);
+            crate::search::expand::expand_query(
+                &[&reader],
+                &compiled,
+                &limits,
+                &mut work,
+                &NeverCancel,
+            )
+            .expect("expand")
+        };
+        // A document-only field contributes no BM25 statistics: production filters
+        // it out of the scoring-field list before this point.
+        let query_terms: BTreeMap<u32, BTreeSet<String>> = BTreeMap::new();
+        let all_live_view = live_view(vec![true; DOC_COUNT]);
+        let readers: [&SegmentReader; 1] = [&reader];
+        let stats = {
+            let mut setup_meter = MixedWorkMeter::new(
+                limits.max_total_work_units(),
+                limits.max_typed_work_units(),
+                limits.max_scanned_posting_occurrences(),
+                &NeverCancel,
+            );
+            let mut work = SearchWork::shared(&mut setup_meter);
+            compute_stats(
+                &readers,
+                std::slice::from_ref(&all_live_view),
+                &[],
+                &query_terms,
+                &limits,
+                &mut work,
+                &NeverCancel,
+            )
+            .expect("stats")
+        };
+
+        let run = |mode: Mode, live: &[bool], entry_cap: Option<u64>, byte_cap: Option<u64>| {
+            let mut row_limits = limits;
+            if let Some(cap) = entry_cap {
+                row_limits = row_limits
+                    .with_max_segment_candidate_entries(cap)
+                    .expect("admissible entry cap");
+            }
+            if let Some(cap) = byte_cap {
+                row_limits = row_limits
+                    .with_max_total_candidate_bytes(cap)
+                    .expect("admissible byte cap");
+            }
+            let mut meter = MixedWorkMeter::new(
+                row_limits.max_total_work_units(),
+                row_limits.max_typed_work_units(),
+                row_limits.max_scanned_posting_occurrences(),
+                &NeverCancel,
+            );
+            let mut budget = CandidateBudget::new(&row_limits);
+            let mut ids = Vec::new();
+            let mut count = 0u64;
+            let mut memory: Option<&mut (dyn MemoryCharge + '_)> = None;
+            let view = live_view(live.to_vec());
+            let stats_for_row = {
+                let mut setup_meter = MixedWorkMeter::new(
+                    row_limits.max_total_work_units(),
+                    row_limits.max_typed_work_units(),
+                    row_limits.max_scanned_posting_occurrences(),
+                    &NeverCancel,
+                );
+                let mut work = SearchWork::shared(&mut setup_meter);
+                compute_stats(
+                    &readers,
+                    std::slice::from_ref(&view),
+                    &[],
+                    &query_terms,
+                    &row_limits,
+                    &mut work,
+                    &NeverCancel,
+                )
+                .expect("row stats")
+            };
+            let result = (|| -> SearchResult<(u64, u64)> {
+                match mode {
+                    Mode::Generic => {
+                        let positive = compiled.positive_leaf_indices.clone();
+                        let matched = evaluate_lexical_unscored_with(
+                            &reader,
+                            &compiled.leaves,
+                            &expansion,
+                            stats_for_row.live_summary(),
+                            &positive,
+                            0,
+                            live,
+                            &mut budget,
+                            &mut meter,
+                            &mut memory,
+                            false,
+                            false,
+                            &NeverCancel,
+                            |doc_id, leaf_data, _meter, _memory| Ok(leaf_data[0].matches(doc_id)),
+                        )?;
+                        ids.extend(matched.iter().map(|(doc_id, _)| *doc_id));
+                        Ok((budget.segment_entries, budget.segment_bytes))
+                    }
+                    Mode::Count => {
+                        visit_lexical_membership_with(
+                            &reader,
+                            &compiled.leaves,
+                            &expansion,
+                            0,
+                            live,
+                            &mut budget,
+                            &mut meter,
+                            &mut memory,
+                            false,
+                            &NeverCancel,
+                            |doc_id, leaf_data, _meter, _memory| Ok(leaf_data[0].matches(doc_id)),
+                            |_doc_id, _budget| {
+                                count += 1;
+                                Ok(VisitControl::Continue)
+                            },
+                        )?;
+                        Ok((budget.segment_entries, budget.segment_bytes))
+                    }
+                }
+            })();
+            (result, ids, count, meter.total_used())
+        };
+
+        drop(stats);
+
+        // The reservation is released before the evaluator returns, so the exact
+        // peak is pinned through the typed one-under cap pair: a cap equal to the
+        // peak passes and one entry/byte less rejects with `requested` = peak.
+        let assert_peak = |mode: Mode, live: &[bool], entries: u64, bytes: u64, label: &str| {
+            assert!(
+                run(mode, live, Some(entries), Some(bytes)).0.is_ok(),
+                "{label}: exact cap must pass"
+            );
+            match run(mode, live, Some(entries - 1), Some(bytes)).0 {
+                Err(SearchError::ResourceLimit { limit, requested }) => assert_eq!(
+                    (limit, requested),
+                    (entries - 1, entries),
+                    "{label}: entry peak"
+                ),
+                other => panic!("{label}: entry one-under must reject, got {other:?}"),
+            }
+            match run(mode, live, Some(entries), Some(bytes - 1)).0 {
+                Err(SearchError::ResourceLimit { limit, requested }) => {
+                    assert_eq!((limit, requested), (bytes - 1, bytes), "{label}: byte peak")
+                }
+                other => panic!("{label}: byte one-under must reject, got {other:?}"),
+            }
+        };
+
+        // Generic NoScores, all live.
+        let (result, ids, _, work) = run(Mode::Generic, &[true; DOC_COUNT], None, None);
+        assert!(result.is_ok(), "generic all-live");
+        assert_eq!(ids, vec![0, 1, 3]);
+        assert_eq!(work, 12, "generic work");
+        assert_peak(
+            Mode::Generic,
+            &[true; DOC_COUNT],
+            9,
+            384,
+            "generic all-live",
+        );
+        // Count visitor, all live.
+        let (result, _, count, work) = run(Mode::Count, &[true; DOC_COUNT], None, None);
+        assert!(result.is_ok(), "count all-live");
+        assert_eq!(count, 3);
+        assert_eq!(work, 12, "count work");
+        assert_peak(Mode::Count, &[true; DOC_COUNT], 3, 48, "count all-live");
+        // Generic NoScores with doc 1 masked.
+        let mut masked = [true; DOC_COUNT];
+        masked[1] = false;
+        let (result, ids, _, work) = run(Mode::Generic, &masked, None, None);
+        assert!(result.is_ok(), "generic masked");
+        assert_eq!(ids, vec![0, 3]);
+        assert_eq!(work, 11, "masked generic work");
+        assert_peak(Mode::Generic, &masked, 6, 256, "generic masked");
+        // Count visitor with doc 1 masked.
+        let (result, _, count, work) = run(Mode::Count, &masked, None, None);
+        assert!(result.is_ok(), "count masked");
+        assert_eq!(count, 2);
+        assert_eq!(work, 11, "masked count work");
+        assert_peak(Mode::Count, &masked, 2, 32, "count masked");
+
+        // Scanned limit: 3 passes, 2 rejects before any callback.
+        {
+            let scanned_limits = limits
+                .with_max_scanned_posting_occurrences(2)
+                .expect("admissible scanned cap");
+            let mut meter = MixedWorkMeter::new(
+                scanned_limits.max_total_work_units(),
+                scanned_limits.max_typed_work_units(),
+                scanned_limits.max_scanned_posting_occurrences(),
+                &NeverCancel,
+            );
+            let mut budget = CandidateBudget::new(&scanned_limits);
+            let view = live_view(vec![true; DOC_COUNT]);
+            let stats_for_row = {
+                let mut setup_meter = MixedWorkMeter::new(
+                    limits.max_total_work_units(),
+                    limits.max_typed_work_units(),
+                    limits.max_scanned_posting_occurrences(),
+                    &NeverCancel,
+                );
+                let mut work = SearchWork::shared(&mut setup_meter);
+                compute_stats(
+                    &readers,
+                    std::slice::from_ref(&view),
+                    &[],
+                    &query_terms,
+                    &limits,
+                    &mut work,
+                    &NeverCancel,
+                )
+                .expect("scanned stats")
+            };
+            let mut memory: Option<&mut (dyn MemoryCharge + '_)> = None;
+            let mut callbacks = 0u64;
+            let positive = compiled.positive_leaf_indices.clone();
+            let result = evaluate_lexical_unscored_with(
+                &reader,
+                &compiled.leaves,
+                &expansion,
+                stats_for_row.live_summary(),
+                &positive,
+                0,
+                &[true; DOC_COUNT],
+                &mut budget,
+                &mut meter,
+                &mut memory,
+                false,
+                false,
+                &NeverCancel,
+                |doc_id, leaf_data, _meter, _memory| {
+                    callbacks += 1;
+                    Ok(leaf_data[0].matches(doc_id))
+                },
+            );
+            match result {
+                Err(SearchError::ResourceLimit { limit, requested }) => {
+                    assert_eq!((limit, requested), (2, 3));
+                }
+                other => panic!("scanned 2 must reject 3, got {other:?}"),
+            }
+            assert_eq!(callbacks, 0, "no candidate callback before the limit");
+        }
+
+        // ---- Corruption rows: each fails before any candidate callback. ----
+        let generic =
+            |reader: &SegmentReader, callback_count: &mut u64| -> SearchResult<Vec<u64>> {
+                let mut meter = MixedWorkMeter::new(
+                    limits.max_total_work_units(),
+                    limits.max_typed_work_units(),
+                    limits.max_scanned_posting_occurrences(),
+                    &NeverCancel,
+                );
+                let mut budget = CandidateBudget::new(&limits);
+                let view = live_view(vec![true; DOC_COUNT]);
+                let readers: [&SegmentReader; 1] = [reader];
+                let stats_for_row = {
+                    let mut setup_meter = MixedWorkMeter::new(
+                        limits.max_total_work_units(),
+                        limits.max_typed_work_units(),
+                        limits.max_scanned_posting_occurrences(),
+                        &NeverCancel,
+                    );
+                    let mut work = SearchWork::shared(&mut setup_meter);
+                    compute_stats(
+                        &readers,
+                        std::slice::from_ref(&view),
+                        &[],
+                        &BTreeMap::new(),
+                        &limits,
+                        &mut work,
+                        &NeverCancel,
+                    )
+                    .expect("corruption stats")
+                };
+                let positive = compiled.positive_leaf_indices.clone();
+                let mut memory: Option<&mut (dyn MemoryCharge + '_)> = None;
+                let ids = evaluate_lexical_unscored_with(
+                    reader,
+                    &compiled.leaves,
+                    &expansion,
+                    stats_for_row.live_summary(),
+                    &positive,
+                    0,
+                    &[true; DOC_COUNT],
+                    &mut budget,
+                    &mut meter,
+                    &mut memory,
+                    false,
+                    false,
+                    &NeverCancel,
+                    |doc_id, leaf_data, _meter, _memory| {
+                        *callback_count += 1;
+                        Ok(leaf_data[0].matches(doc_id))
+                    },
+                )?
+                .into_iter()
+                .map(|(doc_id, _)| doc_id)
+                .collect();
+                assert_eq!(
+                    (budget.segment_entries, budget.segment_bytes),
+                    (0, 0),
+                    "no outstanding candidate reservation"
+                );
+                Ok(ids)
+            };
+
+        let payload = crate::segment::docs_postings::encode_doc_id_postings_block(
+            6,
+            &[0, 1, 3],
+            &SegmentLimits::default(),
+        )
+        .expect("encode docs payload");
+        assert_eq!(payload, vec![9, 1, 3, 3, 0, 1, 2]);
+        for (label, replacement, expect_error) in [
+            (
+                "nonmonotone",
+                vec![9, 1, 3, 3, 0, 1, 0],
+                ExpectError::NonMonotone(1, 1),
+            ),
+            (
+                "out-of-range",
+                vec![9, 1, 3, 3, 0, 1, 5],
+                ExpectError::OutOfRange,
+            ),
+            (
+                "trailing",
+                vec![9, 1, 3, 4, 0, 1, 2, 9],
+                ExpectError::Trailing,
+            ),
+        ] {
+            let bytes = corrupt_fixture(&reader, &replacement);
+            let corrupted = SegmentReader::open(bytes, SegmentLimits::default())
+                .expect("late corruption is not admission");
+            let mut callbacks = 0u64;
+            let result = generic(&corrupted, &mut callbacks);
+            expect_error.assert(result.err(), label);
+            assert_eq!(callbacks, 0, "{label}: no callback before the error");
+            // A healthy fresh owner still works after the failure.
+            let mut healthy_callbacks = 0u64;
+            let healthy = generic(&reader, &mut healthy_callbacks);
+            assert_eq!(healthy.expect("healthy recovery"), vec![0, 1, 3]);
+        }
+
+        // ---- Cancellation: measure the healthy callback count P, then schedule. ----
+        struct CountingCancel {
+            polls: std::cell::Cell<u64>,
+            cancel_at: Option<u64>,
+        }
+        impl crate::analysis::Cancellation for CountingCancel {
+            fn is_cancelled(&self) -> bool {
+                let poll = self.polls.get() + 1;
+                self.polls.set(poll);
+                matches!(self.cancel_at, Some(at) if poll >= at)
+            }
+        }
+        let count_polls = |cancel_at: Option<u64>| -> (SearchResult<Vec<u64>>, u64) {
+            let cancel = CountingCancel {
+                polls: std::cell::Cell::new(0),
+                cancel_at,
+            };
+            let mut meter = MixedWorkMeter::new(
+                limits.max_total_work_units(),
+                limits.max_typed_work_units(),
+                limits.max_scanned_posting_occurrences(),
+                &cancel,
+            );
+            let mut budget = CandidateBudget::new(&limits);
+            let view = live_view(vec![true; DOC_COUNT]);
+            let readers: [&SegmentReader; 1] = [&reader];
+            let stats_for_row = {
+                let mut setup_meter = MixedWorkMeter::new(
+                    limits.max_total_work_units(),
+                    limits.max_typed_work_units(),
+                    limits.max_scanned_posting_occurrences(),
+                    &NeverCancel,
+                );
+                let mut work = SearchWork::shared(&mut setup_meter);
+                compute_stats(
+                    &readers,
+                    std::slice::from_ref(&view),
+                    &[],
+                    &BTreeMap::new(),
+                    &limits,
+                    &mut work,
+                    &NeverCancel,
+                )
+                .expect("cancel stats")
+            };
+            let positive = compiled.positive_leaf_indices.clone();
+            let mut memory: Option<&mut (dyn MemoryCharge + '_)> = None;
+            let result = evaluate_lexical_unscored_with(
+                &reader,
+                &compiled.leaves,
+                &expansion,
+                stats_for_row.live_summary(),
+                &positive,
+                0,
+                &[true; DOC_COUNT],
+                &mut budget,
+                &mut meter,
+                &mut memory,
+                false,
+                false,
+                &cancel,
+                |doc_id, leaf_data, _meter, _memory| Ok(leaf_data[0].matches(doc_id)),
+            )
+            .map(|matched| matched.into_iter().map(|(doc_id, _)| doc_id).collect());
+            (result, cancel.polls.get())
+        };
+        let (healthy, polls) = count_polls(None);
+        assert_eq!(healthy.expect("healthy schedule"), vec![0, 1, 3]);
+        let p = polls;
+        assert!(
+            p > 0 && p <= 256,
+            "measured cancellation callback count {p}"
+        );
+        for ordinal in 1..=p {
+            let (result, _) = count_polls(Some(ordinal));
+            assert!(
+                matches!(result, Err(SearchError::Cancelled)),
+                "ordinal {ordinal} of {p} must cancel"
+            );
+        }
+        // A fresh healthy attempt succeeds after every interruption.
+        assert_eq!(count_polls(None).0.expect("final recovery"), vec![0, 1, 3]);
+    }
+
+    /// Rebuild the fixture container with a replacement document-only payload.
+    ///
+    /// The fixture has one dictionary field with one term, so the replacement is
+    /// installed at offset 0 and the single dictionary entry is re-encoded with
+    /// the new length.
+    fn corrupt_fixture(reader: &SegmentReader, payload: &[u8]) -> Vec<u8> {
+        use crate::segment::dictionary::{DictionaryEntry, encode_dictionary};
+        use crate::segment::format::{
+            ContainerBuilder, ContainerKind, SectionKind, parse_container,
+        };
+        let limits = SegmentLimits::default();
+        let view = parse_container(reader.bytes(), &limits).expect("parse");
+        let mut sections: Vec<(SectionKind, u16, u64, Vec<u8>)> = view
+            .sections()
+            .iter()
+            .map(|section| {
+                let start = section.offset as usize;
+                let end = start + section.length as usize;
+                (
+                    section.kind,
+                    section.flags,
+                    section.aux,
+                    reader.bytes()[start..end].to_vec(),
+                )
+            })
+            .collect();
+        for (kind, _, _, body) in sections.iter_mut() {
+            match kind {
+                SectionKind::Postings => *body = payload.to_vec(),
+                SectionKind::Dictionary => {
+                    let fields = crate::segment::DictionaryReader::new(body, &limits)
+                        .expect("dictionary")
+                        .fields()
+                        .to_vec();
+                    let mut reencoded = Vec::new();
+                    for (field_id, entries) in fields {
+                        let entries: Vec<DictionaryEntry> = entries
+                            .into_iter()
+                            .map(|mut entry| {
+                                entry.postings_offset = 0;
+                                entry.postings_length = payload.len() as u64;
+                                entry
+                            })
+                            .collect();
+                        reencoded.push((field_id, entries));
+                    }
+                    *body = encode_dictionary(&reencoded, &limits).expect("encode dictionary");
+                }
+                _ => {}
+            }
+        }
+        let mut builder = ContainerBuilder::new(ContainerKind::Segment, reader.doc_count());
+        for (id, version) in reader.required_features() {
+            builder.require_feature(*id, *version);
+        }
+        for (id, version) in reader.optional_features() {
+            builder.optional_feature(*id, *version);
+        }
+        for (kind, flags, aux, body) in sections {
+            builder.section(kind, flags, aux, body);
+        }
+        builder.build().expect("rebuild corrupted fixture")
+    }
+
+    enum ExpectError {
+        NonMonotone(u64, u64),
+        OutOfRange,
+        Trailing,
+    }
+
+    impl ExpectError {
+        fn assert(&self, result: Option<SearchError>, label: &str) {
+            let error = result.unwrap_or_else(|| panic!("{label}: expected an error"));
+            match (self, error) {
+                (
+                    Self::NonMonotone(previous, next),
+                    SearchError::Segment(crate::segment::SegmentError::NonMonotoneDocId {
+                        previous: actual_previous,
+                        next: actual_next,
+                    }),
+                ) => assert_eq!(
+                    (actual_previous, actual_next),
+                    (*previous, *next),
+                    "{label}"
+                ),
+                (
+                    Self::OutOfRange,
+                    SearchError::Segment(crate::segment::SegmentError::Corrupt { detail, .. }),
+                ) => {
+                    assert_eq!(detail, "doc id out of range", "{label}")
+                }
+                (
+                    Self::Trailing,
+                    SearchError::Segment(crate::segment::SegmentError::Corrupt { detail, .. }),
+                ) => {
+                    assert_eq!(detail, "doc stream trailing bytes", "{label}")
+                }
+                (expected, other) => panic!(
+                    "{label}: unexpected error for {}: {other:?}",
+                    match expected {
+                        Self::NonMonotone(_, _) => "NonMonotone",
+                        Self::OutOfRange => "OutOfRange",
+                        Self::Trailing => "Trailing",
+                    }
+                ),
+            }
+        }
+    }
+}
