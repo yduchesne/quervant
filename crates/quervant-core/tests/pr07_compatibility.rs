@@ -1064,3 +1064,383 @@ fn a5_i06_legacy_adaptive_commit_reopen_and_compact() {
         assert_eq!(&after, before, "{relative} must stay byte-identical");
     }
 }
+
+// ---------------------------------------------------------------------------
+// PERF-07-E I02 — genuine legacy fixture plus current-default compaction
+// ---------------------------------------------------------------------------
+
+mod perf07e_i02 {
+    use super::*;
+    use quervant_core::contract::result::{
+        Projection, QueryDemand, Sort, SortDirection, SortField,
+    };
+    use quervant_core::contract::schema::PostingsDetail;
+    use quervant_core::search::{UnifiedRequest, UnifiedSearcher};
+    use quervant_core::segment::format::FEATURE_FIELD_POSTINGS_DETAIL;
+
+    struct Counts {
+        successes: u64,
+        hit_checks: u64,
+        cursors: u64,
+    }
+
+    fn run(
+        snapshot: &quervant_core::index::ReaderSnapshot,
+        query: Query,
+        demand: QueryDemand,
+        sort: Sort,
+        counts: &mut Counts,
+        expected_total: u64,
+        expected_keys: &[(&str, Option<f64>)],
+    ) {
+        let registry = pr07_registry();
+        let schema = pr07_schema();
+        let searcher = UnifiedSearcher::new(snapshot, &schema, &registry, SearchLimits::default());
+        let request = UnifiedRequest {
+            demand,
+            sort,
+            projection: Projection::Fields(vec![
+                "title".to_owned(),
+                "body".to_owned(),
+                "n".to_owned(),
+            ]),
+            ..UnifiedRequest::new(query, TopK { limit: 100 })
+        };
+        let response = searcher
+            .search(&request, &Budgets::new(), &NeverCancel)
+            .expect("oracle row");
+        counts.successes += 1;
+        assert_eq!(response.total_hits, expected_total, "row total");
+        assert!(response.next_cursor.is_none(), "K100 has no continuation");
+        assert!(response.aggregation.is_none());
+        assert_eq!(response.generation, snapshot.generation());
+        assert_eq!(response.view_ordinal, snapshot.view_ordinal());
+        assert_eq!(response.hits.len(), expected_keys.len(), "row hits");
+        for (hit, (expected_key, expected_score)) in response.hits.iter().zip(expected_keys.iter())
+        {
+            assert_eq!(hit.key.as_str(), *expected_key, "row order");
+            match expected_score {
+                None => assert_eq!(hit.score, None, "row score absence"),
+                Some(expected) => {
+                    assert_eq!(
+                        hit.score.expect("scored").to_bits(),
+                        expected.to_bits(),
+                        "row score bits for {expected_key}"
+                    );
+                }
+            }
+            // Complete projection: title, body, n in request order.
+            let title = LEGACY_DOCS
+                .iter()
+                .chain(APPENDED_DOCS.iter())
+                .find(|(key, _, _)| key == expected_key)
+                .expect("corpus row");
+            assert_eq!(hit.fields[0].0, "title");
+            assert!(matches!(
+                hit.fields[0].1,
+                FieldValues::Single(FieldValue::Text(_))
+            ));
+            assert_eq!(hit.fields[1].0, "body");
+            assert_eq!(hit.fields[2].0, "n");
+            assert_eq!(
+                hit.fields[2].1,
+                FieldValues::Single(FieldValue::I64(expected_n(expected_key))),
+                "row n for {expected_key} ({})",
+                title.0
+            );
+            counts.hit_checks += 1;
+        }
+        counts.successes += 0;
+        let _ = counts.cursors;
+    }
+
+    /// The frozen literal `n` value of one fixture document.
+    fn expected_n(key: &str) -> i64 {
+        match key {
+            "d1" => 1,
+            "d2" => 2,
+            "d3" => 3,
+            "d4" => 4,
+            "d5" => 5,
+            "d6" => 6,
+            "d7" => 7,
+            "d8" => 8,
+            "n1" | "n2" => 0,
+            other => panic!("unknown key {other}"),
+        }
+    }
+
+    fn numeric_sort() -> Sort {
+        Sort::new(vec![SortField::new("n", SortDirection::Asc)])
+    }
+
+    /// One canonical CountOnly row: total only, no hits or cursor.
+    fn count_row(
+        snapshot: &quervant_core::index::ReaderSnapshot,
+        query: Query,
+        expected_total: u64,
+        counts: &mut Counts,
+    ) {
+        let registry = pr07_registry();
+        let schema = pr07_schema();
+        let searcher = UnifiedSearcher::new(snapshot, &schema, &registry, SearchLimits::default());
+        let response = searcher
+            .search(
+                &UnifiedRequest::count_only(query),
+                &Budgets::new(),
+                &NeverCancel,
+            )
+            .expect("count row");
+        assert!(response.hits.is_empty(), "CountOnly has no hits");
+        assert!(response.next_cursor.is_none(), "CountOnly has no cursor");
+        assert_eq!(response.total_hits, expected_total, "count total");
+        assert_eq!(response.generation, snapshot.generation());
+        assert_eq!(response.view_ordinal, snapshot.view_ordinal());
+        counts.successes += 1;
+    }
+
+    fn oracle_bundle(snapshot: &quervant_core::index::ReaderSnapshot, counts: &mut Counts) {
+        let all: Vec<DocSpec> = LEGACY_DOCS
+            .iter()
+            .chain(APPENDED_DOCS.iter())
+            .copied()
+            .collect();
+        // L1/L2: title rust NoScores and CountOnly.
+        let title_keys = ["n1", "n2", "d1", "d2", "d5", "d6"];
+        let title_rows: Vec<(&str, Option<f64>)> =
+            title_keys.iter().map(|key| (*key, None)).collect();
+        run(
+            snapshot,
+            Query::Term {
+                field: "title".to_owned(),
+                value: FieldValue::Text("rust".to_owned()),
+            },
+            QueryDemand::NoScores,
+            numeric_sort(),
+            counts,
+            6,
+            &title_rows,
+        );
+        count_row(
+            snapshot,
+            Query::Term {
+                field: "title".to_owned(),
+                value: FieldValue::Text("rust".to_owned()),
+            },
+            6,
+            counts,
+        );
+        // L3/L4: body rust NoScores.
+        let body_keys = ["n1", "n2", "d1", "d2", "d4", "d5", "d6", "d7"];
+        let body_rows: Vec<(&str, Option<f64>)> =
+            body_keys.iter().map(|key| (*key, None)).collect();
+        run(
+            snapshot,
+            Query::Term {
+                field: "body".to_owned(),
+                value: FieldValue::Text("rust".to_owned()),
+            },
+            QueryDemand::NoScores,
+            numeric_sort(),
+            counts,
+            8,
+            &body_rows,
+        );
+        count_row(
+            snapshot,
+            Query::Term {
+                field: "body".to_owned(),
+                value: FieldValue::Text("rust".to_owned()),
+            },
+            8,
+            counts,
+        );
+        // L5/L6: legacy relevance order from the independent oracle.
+        for (field, len_fn, tf_fn) in [
+            (
+                "title",
+                title_len as fn(&str) -> u64,
+                title_rust_tf as fn(&str) -> u64,
+            ),
+            (
+                "body",
+                body_len as fn(&str) -> u64,
+                body_rust_tf as fn(&str) -> u64,
+            ),
+        ] {
+            let expected = expected_rust_scores(&all, len_fn, tf_fn);
+            let rows: Vec<(&str, Option<f64>)> = expected
+                .iter()
+                .map(|(key, score)| (key.as_str(), Some(*score)))
+                .collect();
+            run(
+                snapshot,
+                Query::Term {
+                    field: field.to_owned(),
+                    value: FieldValue::Text("rust".to_owned()),
+                },
+                QueryDemand::Legacy,
+                Sort::default(),
+                counts,
+                expected.len() as u64,
+                &rows,
+            );
+        }
+        // L7: body phrase membership.
+        run(
+            snapshot,
+            Query::Phrase {
+                field: "body".to_owned(),
+                terms: vec!["memory".to_owned(), "safety".to_owned()],
+            },
+            QueryDemand::NoScores,
+            numeric_sort(),
+            counts,
+            1,
+            &[("d1", None)],
+        );
+    }
+
+    #[test]
+    fn perf07e_i02_legacy_mixed_default_capabilities_compact() {
+        let temp = stage_fixture("perf07e-i02");
+        // 1. The frozen fixture bytes are unchanged before any mutation.
+        for (relative, length, digest) in FIXTURE_OBJECTS {
+            let path = temp.path().join(relative);
+            let bytes = std::fs::read(&path).expect("fixture object");
+            assert_eq!(bytes.len() as u64, length, "{relative} length");
+            assert_eq!(sha256(&bytes), digest, "{relative} digest");
+        }
+        let immutable: Vec<(String, Vec<u8>)> = [MANIFEST_REL, SEGMENT_1_REL, SEGMENT_2_REL]
+            .iter()
+            .map(|relative| {
+                (
+                    (*relative).to_owned(),
+                    std::fs::read(temp.path().join(relative)).expect("immutable object"),
+                )
+            })
+            .collect();
+        // 2. g2 has three segments: two genuine legacy plus one modern default.
+        let index = append_and_reopen(temp.path());
+        assert_eq!(index.generation(), Some(2));
+        let g2_snapshot = index.snapshot();
+        assert_eq!(g2_snapshot.segment_count(), 3);
+        assert_eq!(g2_snapshot.document_count(), 10);
+        for segment in 0..g2_snapshot.segment_count() {
+            let guard = g2_snapshot.open_segment_reader(segment).expect("reader");
+            for field in guard.reader().schema().fields() {
+                assert_eq!(
+                    field.postings_detail,
+                    PostingsDetail::Positions,
+                    "legacy/default fields normalise to Positions"
+                );
+            }
+            assert!(
+                !guard
+                    .reader()
+                    .required_features()
+                    .iter()
+                    .any(|(id, _)| *id == FEATURE_FIELD_POSTINGS_DETAIL),
+                "no segment requires the reduced-detail feature"
+            );
+        }
+        // 3. Three oracle views over the same committed state.
+        let mut counts = Counts {
+            successes: 0,
+            hit_checks: 0,
+            cursors: 0,
+        };
+        oracle_bundle(&g2_snapshot, &mut counts);
+        assert_eq!(
+            (counts.successes, counts.hit_checks, counts.cursors),
+            (7, 29, 0)
+        );
+
+        // 4. Real compaction to one current-default segment.
+        let mut writer = index.writer().expect("writer");
+        let merged = writer.compact().expect("compact");
+        assert_eq!(
+            (
+                merged.generation,
+                merged.documents,
+                merged.segments_merged,
+                merged.no_op
+            ),
+            (3, 10, 3, false)
+        );
+        let noop = writer.commit().expect("no-op commit");
+        assert_eq!(
+            (
+                noop.generation,
+                noop.documents,
+                noop.segments_added,
+                noop.no_op
+            ),
+            (3, 0, 0, true)
+        );
+        // The held g2 snapshot is replayed after compaction and must be unchanged.
+        let mut held_counts = Counts {
+            successes: 0,
+            hit_checks: 0,
+            cursors: 0,
+        };
+        oracle_bundle(&g2_snapshot, &mut held_counts);
+        assert_eq!((held_counts.successes, held_counts.hit_checks), (7, 29));
+        drop(g2_snapshot);
+        drop(writer);
+        drop(index);
+        let compacted = open_fixture(temp.path());
+        assert_eq!(compacted.generation(), Some(3));
+        let compacted_snapshot = compacted.snapshot();
+        assert_eq!(compacted_snapshot.segment_count(), 1);
+        assert_eq!(compacted_snapshot.document_count(), 10);
+        {
+            let guard = compacted_snapshot.open_segment_reader(0).expect("reader");
+            let reader = guard.reader();
+            assert!(
+                !reader
+                    .required_features()
+                    .iter()
+                    .any(|(id, _)| *id == FEATURE_FIELD_POSTINGS_DETAIL),
+                "no reduced-detail feature"
+            );
+            assert!(reader.field_norms().is_some(), "persisted norms");
+            for field in reader.schema().fields() {
+                assert_eq!(field.postings_detail, PostingsDetail::Positions);
+            }
+        }
+        let mut compacted_counts = Counts {
+            successes: 0,
+            hit_checks: 0,
+            cursors: 0,
+        };
+        oracle_bundle(&compacted_snapshot, &mut compacted_counts);
+        assert_eq!(
+            (compacted_counts.successes, compacted_counts.hit_checks),
+            (7, 29)
+        );
+        drop(compacted_snapshot);
+
+        // 5. The original immutable fixture objects are byte-identical.
+        for (relative, bytes) in &immutable {
+            assert_eq!(
+                std::fs::read(temp.path().join(relative)).expect("object"),
+                *bytes,
+                "{relative} unchanged"
+            );
+        }
+        drop(compacted);
+        drop(temp);
+        let total_successes = counts.successes + held_counts.successes + compacted_counts.successes;
+        let total_hits = counts.hit_checks + held_counts.hit_checks + compacted_counts.hit_checks;
+        let total_cursors = counts.cursors + held_counts.cursors + compacted_counts.cursors;
+        assert_eq!(
+            (total_successes, total_hits, total_cursors),
+            (21, 87, 0),
+            "I02 fixed counters across three views"
+        );
+        println!(
+            "PERF07E_I02_PASS requests={total_successes} hit_checks={total_hits} cursors={total_cursors}"
+        );
+    }
+}
