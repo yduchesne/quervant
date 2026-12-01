@@ -973,7 +973,7 @@ writer-throughput result. Full-corpus index-size figures in the A5 report are
 source-model projections; PERF-06-A6 owns actual benchmark-corpus sizes and warm
 qualification.
 
-## PERF-07-E explicit per-field postings detail (implemented)
+## PERF-07-E explicit per-field postings detail (implemented; local acceptance NOT complete)
 
 **Problem.** Before E, every indexed Text/Keyword field retained a full positional
 occurrence stream even when an application only needed membership or true term
@@ -1099,6 +1099,21 @@ detail as the existing `SourceMismatch`; reconstruction still uses stored/column
 originals and never postings. Changing a field's detail in an existing index is
 the existing typed `SchemaMismatch`; there is no migration, no silent capability
 choice and no in-place upgrade - reindex into a new index.
+
+**Repair amendments (2026-12-01).** Three reviewed defects were fixed without
+changing the wire format: (a) compaction now accumulates one temporary buffer per
+source term and merges it only after the source cursor reached terminal `Ok(None)`,
+so a destination term exists only when a live mapped posting survived, empty
+dictionary fields are never emitted, `DocsAndFreqs` uses exactly one
+`into_doc_freq()` conversion and `Positions` moves its occurrence vectors;
+(b) the document-only encoder enforces global strict ordering before selecting the
+encoding width, so a 128-document restart can no longer encode a non-increasing
+id; (c) the decoder reads blocked header fields in wire order but validates them
+in a fixed semantic order — canonical count, per-term maximum, segment count,
+`flags`, `reserved`, `block_docs`, block count, checked geometry, exact extent,
+minimum stream length — so a paired-fault payload returns its prescribed first
+error. A failed public document-ID cursor is additionally proven to clear its
+cached id, latch, and keep cancellation first.
 
 **Explicitly not included.** No bounded-block execution, no elimination of the
 remaining M-sized selected posting vector, no strict/streaming fast path for

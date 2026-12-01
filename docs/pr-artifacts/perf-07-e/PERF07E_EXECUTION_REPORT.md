@@ -67,7 +67,7 @@ Not executed, and therefore not claimed: `cargo test --workspace --all-targets
 --all-features`, the MSRV test/doc runs, `cargo llvm-cov` coverage (both feature
 regimes), `cargo bench --workspace --no-run`, the benchmark adapter/probe/script
 checks, `git diff --check BASE_E..TESTED_E`, T01-T07, and QA01-QA19. The full
-18-command local QA matrix may only be started after `LOCAL_READY`, which is
+QA01–QA19 (nineteen-command) local QA matrix may only be started after `LOCAL_READY`, which is
 false because 16 library bodies and all three real-boundary bodies are missing.
 
 ## 4. Test-oracle traceability
@@ -98,6 +98,67 @@ false because 16 library bodies and all three real-boundary bodies are missing.
   construction.
 - **No timing, throughput or speedup claim.** PERF-07-I owns performance.
 
+## 5a. Repair-and-completion amendment progress (2026-12-01)
+
+The amendment `PERF07E_REPAIR_AND_COMPLETION_PLAN.md` was executed from
+`START_E = cb0c8ce4837f6938ced87a0fd97753a59e518e69` (remote E head and local
+branch agreed, clean tree; `main` still `BASE_E`). The work period ended before
+all mandatory bodies were finished, so this is an **interrupted continuation, not
+an architectural blocker and not waived acceptance work** (C15).
+
+### Production repairs
+
+| Finding | Change | Distinguishing proof | Result |
+| --- | --- | --- | --- |
+| R1 | `index::merge::compact` now builds one temporary buffer per source term and merges it into the destination only after terminal `Ok(None)`; a zero-count temporary is skipped after the full traversal; empty dictionary fields are not emitted; the DF branch uses exactly one `into_doc_freq()`; Positions moves its occurrences | M06-PD (NOT STARTED) | implemented, not yet acceptance-proven |
+| R2 | `encode_doc_id_postings_block` enforces global strict ordering before choosing the encoding width, so a block restart cannot encode a non-increasing id | F03 ordinals 128/256 equal+lower | PASS |
+| R3 | `DocIdPostingsDecoder::new` reads blocked header fields in wire order and validates in the fixed semantic order; the minimum-stream check now follows exact extent admission | F04 PF01–PF11, 7 truncations | PASS |
+
+Checkpoints: `21119f8` (repairs), `0aa94cd` (F02–F05 subrows).
+
+### Bodies completed in this amendment
+
+| Body | Newly added assertions |
+| --- | --- |
+| F02 | Five independent literal payloads decoded **before** the encoder comparison (`[8,1,1,0]`, `[9,1,2,2,0,2]`, `[6,1,2,4,2,2,0,0,2,3,1]`, `[5,1,1,1,1,5,0,1,0,1,0,0,1]`, `[5,1,2,1,1,10,0,2,0,1,0,0,5,1,2,0,6,11]`), then exact encoder equality for each |
+| F03 | Block-restart ordering rows at ordinals 128/256 (equal and lower), bounded checked-size-overflow raw header, marker-9 count 1 and 129 canonicality, `[9,1,1,0]` at N=0, overlong-count varint |
+| F04 | Bounded paired-fault precedence (PF01–PF11), seven truncation contexts, original `C-block-order` 256/256 stream mutation, `C-block-first`, `C-block-offset` (N=512), and a public `DocIdPostingsReader` prefix/first-error/latch/current/Cancelled schedule for `next` and `advance` entries |
+| F05 | Three-document access fixture for all modes, forged extent/count/Docs-capability rows, real forged-adaptive byte-8 feature-first control, cancellation at all four phases on `next` and `advance`, cached-current advance with zero cancellation polls, and a real-segment late-corruption failed-current control |
+
+The former F04 healthy-facade/private-decoder sequence was removed; the required
+latch evidence now comes from the failing public facade itself.
+
+### Commands actually executed on the checkpoint source
+
+| Command | Result |
+| --- | --- |
+| `cargo +1.98.1 test -p quervant-core --lib perf07e_f02 -- --nocapture` | 1 selected / 1 passed |
+| `cargo +1.98.1 test -p quervant-core --lib perf07e_f03 -- --nocapture` | 1 selected / 1 passed |
+| `cargo +1.98.1 test -p quervant-core --lib perf07e_f04 -- --nocapture` | 1 selected / 1 passed |
+| `cargo +1.98.1 test -p quervant-core --lib perf07e_f05 -- --nocapture` | 1 selected / 1 passed |
+| `cargo +1.98.1 test -p quervant-core --lib perf07e_ -- --test-threads=1` | 11 selected / 11 passed |
+| `cargo +1.98.1 test -p quervant-core --lib perf07e_ -- --test-threads=8` | 11 selected / 11 passed |
+| `cargo +1.98.1 test -p quervant-core --lib` | 1294 passed / 0 failed / 1 ignored |
+| `cargo +1.98.1 clippy -p quervant-core --all-targets -- -D warnings` | PASS |
+| `cargo +1.85.0 clippy --workspace --all-targets -- -D warnings` | PASS |
+| `cargo +1.98.1 fmt --all` | applied |
+
+Not re-run in this amendment: the full `--workspace --all-targets` suite, the
+all-features regimes, coverage, docs, benchmarks, T01–T07 and QA01–QA19.
+`LOCAL_READY` is false, so the terminal matrix was correctly not started.
+
+### Remaining delta (exact, in amendment phase order)
+
+1. **Phase 2 remainder:** F06 S01–S21 real-container mutations plus the 12
+   marker-family pairs and legal no-term controls; F08 quantitative
+   owner/cache/limit rows.
+2. **Phase 3:** complete W01 (U six-document corpus, Keyword counterpart,
+   five-state boundary, full occurrence tables, no-document and absent-only
+   controls) and the three M06-PD partial-deletion fixtures that prove R1.
+3. **Phase 4:** Q01–Q08, M01–M06, P01.
+4. **Phase 5:** `tests/common/perf07e.rs`, I01, I02, RF01.
+5. **Phases 6–8:** `TESTED_E` freeze, T01–T07, QA01–QA19, records, delivery.
+
 ## 6. Open items and blockers
 
 1. Implement the 16 missing library bodies: F08, Q01-Q08, M01-M06, P01.
@@ -110,6 +171,9 @@ false because 16 library bodies and all three real-boundary bodies are missing.
    `document-only postings` context for encoder structural errors, and the forced
    byte-layout check order for blocked headers.
 6. Obtain independent review; this report does not self-approve.
+
+See §5a for the repair-and-completion progress, the exact remaining delta, and
+the commands executed on the checkpoint source.
 
 ## 7. Teardown
 

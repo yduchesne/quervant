@@ -919,7 +919,7 @@ unmeasured. Standalone remote `compact()` followed by a mutation-free
 `commit()` is still a separately deferred lifecycle issue. See
 [PERF07C_F1_EXECUTION_REPORT.md](pr-artifacts/perf-07-c-f1/PERF07C_F1_EXECUTION_REPORT.md).
 
-### PERF-07-E status — explicit per-field postings detail (2026-11-30, IN PROGRESS)
+### PERF-07-E status — explicit per-field postings detail (2026-12-01, IMPLEMENTED; LOCAL ACCEPTANCE NOT COMPLETE)
 
 **Work in progress on `dev/perf-07-e`. Local acceptance is NOT complete.**
 `PostingsDetail::{Docs, DocsAndFreqs, Positions}` is implemented end-to-end
@@ -931,8 +931,11 @@ points, the `LeafData::DocsOnly` generic membership path, route decline,
 query-mutation selection, and the reduced-schema cursor fingerprint. The frozen
 pre-E default segment/schema byte witness is captured and asserted byte-identical.
 
-Eleven of the required 27 library bodies exist and pass (A01, A02, A03, F01,
-F02, F03, F04, F05, F06, F07, W01). The remaining inventory - F08, Q01-Q08,
+Eleven of the required 27 library bodies exist; nine are assertion-complete and
+pass (A01, A02, A03, F01, F02, F03, F04, F05, F07) while F06 and W01 are still
+partial. The repair-and-completion amendment additionally fixed three production
+defects (compaction liveness/empty output, encoder restart ordering, decoder
+semantic precedence) and completed the F02–F05 subrows. The remaining inventory - F08, Q01-Q08,
 M01-M06, P01 and the three real-boundary bodies I01, I02, RF01 - plus the
 terminal T01-T07 and QA01-QA19 matrix is **not implemented**, so the terminal
 readiness gate is closed and no acceptance, coverage or performance claim is
