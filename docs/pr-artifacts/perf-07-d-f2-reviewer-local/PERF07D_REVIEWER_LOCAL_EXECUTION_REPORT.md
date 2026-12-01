@@ -14,3 +14,11 @@ Reviewer-head Rust CI `46533087011` all five jobs PASS; Comparative Adapters `46
 
 ## Status
 `PERF07_D_REVIEWER_LOCAL_ACCEPTANCE_PASS`.
+
+## Focused evidence completion
+
+Seven focused receipts were newly captured at TESTED `5624c039…` in a clean detached worktree because no reviewer-source pairs existed in the committed archive: `d-serial`, `d-parallel`, `b-regression`, `c-regression`, `physical`, `rustfs-d`, `rustfs-regression`. All JSON receipts prove tested source/tree, exact argv, exit0 and clean source; all raw outputs are losslessly archived as `.raw.b64` with matching bytes/SHA.
+
+Real RustFS used the pinned image `rustfs/rustfs@sha256:1803faef…` on `127.0.0.1:19007`; the accepted run used a lowercase unique bucket. The task-owned container was stopped and removed. One earlier invalid-uppercase-bucket attempt is retained only as uncommitted diagnostics and is not acceptance evidence.
+
+The traceability worksheet now maps all 13 acceptance bodies to exact source paths/lines, literal oracles, adversarial cases and committed focused receipts. The manifest enumerates all 67 artifacts and the encoding inventory round-trips every archived raw file. Existing QA01–QA18 and coverage receipts were reused, not rerun.

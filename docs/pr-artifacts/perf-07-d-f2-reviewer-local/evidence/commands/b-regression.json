@@ -1,0 +1,40 @@
+{
+  "after": {
+    "head": "5624c039df0181f748652f3f6acf9ecd6064f4ee",
+    "tracked_status": "",
+    "tree": "a07f06cda385ee9510843e20725f852c9aea7047",
+    "unexpected_untracked": [],
+    "untracked_paths": []
+  },
+  "argv": [
+    "cargo",
+    "+1.98.1",
+    "test",
+    "-p",
+    "quervant-core",
+    "--lib",
+    "perf07b_",
+    "--",
+    "--test-threads=8"
+  ],
+  "before": {
+    "head": "5624c039df0181f748652f3f6acf9ecd6064f4ee",
+    "tracked_status": "",
+    "tree": "a07f06cda385ee9510843e20725f852c9aea7047",
+    "unexpected_untracked": [],
+    "untracked_paths": []
+  },
+  "command_executed": true,
+  "command_returncode": 0,
+  "cwd": "/home/yduchesne/Dev/Github/yduchesne/quervant/target/perf07d-src-focused",
+  "error": null,
+  "finished_utc": "2026-12-01T03:19:40.313005+00:00",
+  "immutable_source_verified": true,
+  "label": "b-regression",
+  "raw_bytes": 2054,
+  "raw_file": "b-regression.raw",
+  "raw_sha256": "c81389177e89f94bc955c71dac6aae530e10710d5e89df11989e64eb6c456b7f",
+  "recorder_sha256": "987e0330a3840c4567176668d4d96c805409ac8b21a762669115870429ff80a7",
+  "started_utc": "2026-12-01T03:19:38.663346+00:00",
+  "wrapper_exit": 0
+}

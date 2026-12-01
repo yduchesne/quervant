@@ -12,13 +12,63 @@
     },
     {
       "path": "PERF07D_REVIEWER_LOCAL_EXECUTION_REPORT.md",
-      "bytes": 677,
-      "sha256": "d5c716b5a0a28b3dd4f801e37484a54e8e41e3d4c9fddea0cb8b7d1fe462651e"
+      "bytes": 1777,
+      "sha256": "8432c200ee20c6ce8af50645c3ecd8562cb4e28aa261f0d2d49303601c9db5dc"
+    },
+    {
+      "path": "evidence/commands/b-regression.json",
+      "bytes": 1159,
+      "sha256": "3681ca66f95ff53627e55cc6710cc332b4a8adc10b29737391d3e4c716b898e0"
+    },
+    {
+      "path": "evidence/commands/b-regression.raw.b64",
+      "bytes": 2741,
+      "sha256": "c1c82b2038ea5cf77ecf5fb15a2d253844662337e411c241c7e219b70f58d568"
+    },
+    {
+      "path": "evidence/commands/c-regression.json",
+      "bytes": 1159,
+      "sha256": "14b8e0c36d8dc7e97a06c36c68066870dab98deec31b9424148286c996e2e8f5"
+    },
+    {
+      "path": "evidence/commands/c-regression.raw.b64",
+      "bytes": 2113,
+      "sha256": "67125f83b96ba471135f4cfa272a8fb03235c209ba8630f77c385bf305ade7e6"
     },
     {
       "path": "evidence/commands/coverage-summary.raw.b64",
       "bytes": 1212,
       "sha256": "0d0b05d68381e0cc12de68efe71cc3551577eee0badcda840dd67d0b99e5f946"
+    },
+    {
+      "path": "evidence/commands/d-parallel.json",
+      "bytes": 1174,
+      "sha256": "e3ad64cec0b48fcc3a3c042a3ba9524e0e39cec5f1a94cfaf15c6838a931211d"
+    },
+    {
+      "path": "evidence/commands/d-parallel.raw.b64",
+      "bytes": 2817,
+      "sha256": "be208d1a3b92d7ced900b7b9113257705ddd0c3f29d7ccab86aca1661a6e5b6f"
+    },
+    {
+      "path": "evidence/commands/d-serial.json",
+      "bytes": 1170,
+      "sha256": "bb7bf8538adbe5d6ab8584d31a3f39e7ba2b0a76e742dbdda6b4b2dcf399dad0"
+    },
+    {
+      "path": "evidence/commands/d-serial.raw.b64",
+      "bytes": 3185,
+      "sha256": "7082bad154a8c0cf8063c2baf30a3ea8e84bc5032f1896c25cbca145f438efd8"
+    },
+    {
+      "path": "evidence/commands/physical.json",
+      "bytes": 1181,
+      "sha256": "ca03d12278d94b9ba1215ddf942d83244e38f3e3ca51549893432ebe297c1baa"
+    },
+    {
+      "path": "evidence/commands/physical.raw.b64",
+      "bytes": 4349,
+      "sha256": "0118269dffc6cfdda05509ab4d7875e7d37f5f7e45f77964fc17ede9cdd103e9"
     },
     {
       "path": "evidence/commands/probe-msrv.json",
@@ -211,9 +261,29 @@
       "sha256": "374eb29f80e258b18f28236ea7e4eba6b4bf9a38a275f7548817a47fe0d473ed"
     },
     {
+      "path": "evidence/commands/rustfs-d.json",
+      "bytes": 1216,
+      "sha256": "f36f85c1c8854cb14c60caf63d1dec7f1ca988ae044517344394afe3a7885e2a"
+    },
+    {
+      "path": "evidence/commands/rustfs-d.raw.b64",
+      "bytes": 1809,
+      "sha256": "fbfd6a192e00f4e7e6e716207ba2c6e0b9f4993e3098fa3a11608325ff114d2f"
+    },
+    {
+      "path": "evidence/commands/rustfs-regression.json",
+      "bytes": 1235,
+      "sha256": "f12557cf01d94ab87014a6bb2c1d1ae62e11bba1bd7790a4dcf13a5a2691b7d2"
+    },
+    {
+      "path": "evidence/commands/rustfs-regression.raw.b64",
+      "bytes": 461,
+      "sha256": "03ff191038317aa394c87d3a2154504da72385ce9d8f442f2a1f089b366b581c"
+    },
+    {
       "path": "evidence/correctness-worksheet.md",
-      "bytes": 3957,
-      "sha256": "e3af861bc8860b2a75dd02492583eebb1ac2036507393341986b9a9b926582a7"
+      "bytes": 5024,
+      "sha256": "5c025edeb41804d80d3985940a4f0b1653bdee06a3b6b53a9ccad604cfd267d4"
     },
     {
       "path": "evidence/decision-register.md",
@@ -222,18 +292,28 @@
     },
     {
       "path": "evidence/encoding.json",
-      "bytes": 5783,
-      "sha256": "a228fd13026d1629602edab51c8114877b618cadf34d57fa45adaf8e7b8eac87"
+      "bytes": 7759,
+      "sha256": "3a0a92f5905c29ac462a3509e248031e5ca81b24bf7c6388619e8b3fc934f64e"
     },
     {
       "path": "evidence/evidence-provenance.md",
-      "bytes": 625,
-      "sha256": "71147c9af40e29f2424e7bbc2f112df4ac507e5c0075f7808b6fd76344ea69a5"
+      "bytes": 1831,
+      "sha256": "9689228f55dd8dcac97b186615af6aac78a45dd55d36d209d1f8f3231be7d204"
+    },
+    {
+      "path": "evidence/focused-receipt-audit.md",
+      "bytes": 1143,
+      "sha256": "ff37690df6e85eb8938f8200c111a2f5bdd16421fa2193d464fb899ac0764b07"
     },
     {
       "path": "evidence/measured-values.md",
       "bytes": 358,
       "sha256": "b37278db874b1e1dbff4564b50a98759f35fb6c78e552219b41adaa5493a5555"
+    },
+    {
+      "path": "evidence/rustfs-topology.md",
+      "bytes": 985,
+      "sha256": "2de9a5d1ca4e451e9461e9a25279680467dffbeb035f25ab92b42b66da766f09"
     },
     {
       "path": "evidence/scripts/read_coverage_totals.py",
@@ -247,8 +327,8 @@
     },
     {
       "path": "evidence/source-and-coverage-provenance.md",
-      "bytes": 831,
-      "sha256": "459994047b71def406c86794d818b75d6d764e83530ae0e24eea5278af18b798"
+      "bytes": 1077,
+      "sha256": "8111a83507ba4862004e04cece5946594273b8b2abb251b077f20d3729094b8f"
     },
     {
       "path": "evidence/source-freeze.tsv",
