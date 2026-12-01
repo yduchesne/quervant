@@ -60,6 +60,14 @@ fn empty_document(value: &str) -> Document {
     Document::new(key(value))
 }
 
+/// Compact with a fresh cancellation flag. The public `compact()` helper shares a
+/// process-wide `static` flag that the test stage hook permanently sets, so the E
+/// bodies always pass their own flag.
+fn compact_now(writer: &mut IndexWriter) -> crate::index::IndexResult<super::merge::MergeOutcome> {
+    let flag = std::sync::atomic::AtomicBool::new(false);
+    writer.compact_with_cancel(&flag)
+}
+
 fn memory_writer(schema: Schema) -> (Arc<dyn Directory>, IndexWriter) {
     let directory: Arc<dyn Directory> = Arc::new(MemoryDirectory::new());
     let index = Index::create(Arc::clone(&directory), schema, registry()).expect("create index");
@@ -442,7 +450,7 @@ fn assert_reduced_empty_deleted_generations() {
             .clone()
     );
 
-    let first_merge = writer.compact().expect("first compact");
+    let first_merge = compact_now(&mut writer).expect("first compact");
     assert_eq!(
         (
             first_merge.generation,
@@ -501,7 +509,7 @@ fn assert_reduced_empty_deleted_generations() {
     assert_persisted_manifest(directory.as_ref(), &schema, 3, 2, 2, true);
 
     // g4: compact to zero segments.
-    let merged = writer.compact().expect("compact all deleted");
+    let merged = compact_now(&mut writer).expect("compact all deleted");
     assert_eq!(
         (
             merged.generation,
@@ -519,7 +527,7 @@ fn assert_reduced_empty_deleted_generations() {
     let manifest = assert_persisted_manifest(directory.as_ref(), &schema, 4, 0, 2, true);
     assert!(manifest.segments.is_empty());
     let g4_current = current_bytes(directory.as_ref());
-    let repeated = writer.compact().expect("repeat compact");
+    let repeated = compact_now(&mut writer).expect("repeat compact");
     assert_eq!(
         (
             repeated.generation,
@@ -688,7 +696,7 @@ fn perf07e_m06_empty_deleted_and_noop_generations() {
         drop(snapshot);
 
         // PD3: compact to one segment holding only the absent-title document.
-        let merged = writer.compact().expect("compact");
+        let merged = compact_now(&mut writer).expect("compact");
         assert_eq!(
             (
                 merged.generation,
@@ -766,7 +774,7 @@ fn perf07e_m06_empty_deleted_and_noop_generations() {
         let compacted_current = current_bytes(directory.as_ref());
 
         // PD4: a repeated compact is a typed no-op with no new generation.
-        let repeated = writer.compact().expect("repeat compact");
+        let repeated = compact_now(&mut writer).expect("repeat compact");
         assert_eq!(
             (
                 repeated.generation,
@@ -919,4 +927,1316 @@ fn perf07e_m04_existing_index_detail_change_rejected() {
     )
     .expect("default schema still opens");
     assert_eq!(reopened.snapshot().generation(), Some(1));
+}
+
+// ---------------------------------------------------------------------------
+// M01 — compaction preserves detail, norms and occurrences (lifecycle V)
+// ---------------------------------------------------------------------------
+
+/// Lifecycle fixture V: d/f/p Single Text indexed+stored with Docs/DF/Positions,
+/// and a stored+columnar `n` used for explicit numeric ordering.
+fn v_schema() -> Schema {
+    Schema::new(
+        vec![
+            FieldDefinition::new(
+                "d",
+                FieldType::Text,
+                Cardinality::Single,
+                FieldOptions::new(true, true, false),
+            )
+            .with_analyzer("standard_folded")
+            .with_postings_detail(PostingsDetail::Docs),
+            FieldDefinition::new(
+                "f",
+                FieldType::Text,
+                Cardinality::Single,
+                FieldOptions::new(true, true, false),
+            )
+            .with_analyzer("standard_folded")
+            .with_postings_detail(PostingsDetail::DocsAndFreqs),
+            FieldDefinition::new(
+                "p",
+                FieldType::Text,
+                Cardinality::Single,
+                FieldOptions::new(true, true, false),
+            )
+            .with_analyzer("standard_folded")
+            .with_postings_detail(PostingsDetail::Positions),
+            FieldDefinition::new(
+                "n",
+                FieldType::I64,
+                Cardinality::Single,
+                FieldOptions::new(false, true, true),
+            ),
+        ],
+        None,
+    )
+    .expect("V schema")
+}
+
+/// One fixture-V document with identical text in d/f/p and a numeric value.
+fn v_document(key_value: &str, text: &str, n: i64) -> Document {
+    let mut document = Document::new(key(key_value));
+    for field in ["d", "f", "p"] {
+        document
+            .insert(
+                field,
+                FieldValues::Single(FieldValue::Text(text.to_owned())),
+            )
+            .expect("lexical");
+    }
+    document
+        .insert("n", FieldValues::Single(FieldValue::I64(n)))
+        .expect("n");
+    document
+}
+
+fn v_numeric_sort() -> crate::contract::Sort {
+    crate::contract::Sort::new(vec![crate::contract::SortField::new(
+        "n",
+        crate::contract::SortDirection::Asc,
+    )])
+}
+
+/// Ordered `(key, score)` pairs for one lexical request with the fixed projection.
+#[allow(clippy::type_complexity)]
+fn v_run(
+    snapshot: &crate::index::ReaderSnapshot,
+    schema: &Schema,
+    query: Query,
+    demand: crate::contract::QueryDemand,
+    limit: usize,
+) -> (
+    Vec<(String, Option<f64>)>,
+    u64,
+    Vec<Vec<(String, FieldValues)>>,
+) {
+    let registry = registry();
+    let searcher = UnifiedSearcher::new(snapshot, schema, &registry, SearchLimits::default());
+    let request = UnifiedRequest {
+        demand,
+        sort: v_numeric_sort(),
+        projection: Projection::Fields(vec![
+            "d".to_owned(),
+            "f".to_owned(),
+            "p".to_owned(),
+            "n".to_owned(),
+        ]),
+        ..UnifiedRequest::new(query, TopK { limit })
+    };
+    let response = searcher
+        .search(
+            &request,
+            &crate::contract::Budgets::new(),
+            &crate::analysis::NeverCancel,
+        )
+        .expect("V request");
+    (
+        response
+            .hits
+            .iter()
+            .map(|hit| (hit.key.as_str().to_owned(), hit.score))
+            .collect(),
+        response.total_hits,
+        response.hits.iter().map(|hit| hit.fields.clone()).collect(),
+    )
+}
+
+/// Ordered keys only, for schemas whose lexical fields are not stored.
+fn keys_only_run(
+    snapshot: &crate::index::ReaderSnapshot,
+    schema: &Schema,
+    query: Query,
+    demand: crate::contract::QueryDemand,
+    limit: usize,
+) -> (Vec<String>, u64) {
+    let registry = registry();
+    let searcher = UnifiedSearcher::new(snapshot, schema, &registry, SearchLimits::default());
+    let request = UnifiedRequest {
+        demand,
+        sort: v_numeric_sort(),
+        projection: Projection::Source,
+        ..UnifiedRequest::new(query, TopK { limit })
+    };
+    let response = searcher
+        .search(
+            &request,
+            &crate::contract::Budgets::new(),
+            &crate::analysis::NeverCancel,
+        )
+        .expect("keys-only request");
+    (
+        response
+            .hits
+            .iter()
+            .map(|hit| hit.key.as_str().to_owned())
+            .collect(),
+        response.total_hits,
+    )
+}
+
+fn v_term(field: &str, value: &str) -> Query {
+    Query::Term {
+        field: field.to_owned(),
+        value: FieldValue::Text(value.to_owned()),
+    }
+}
+
+/// The frozen per-view oracle for lifecycle V.
+fn assert_v_view(snapshot: &crate::index::ReaderSnapshot, schema: &Schema, case: VCase) {
+    use crate::contract::QueryDemand;
+    let (expected_alpha, expected_beta, _expected_total, expected_df) = match case {
+        VCase::G1 => (vec!["a", "b"], vec!["a", "c"], 3u64, 2u64),
+        VCase::EffectiveG2 => (vec!["d"], vec!["b", "d", "c"], 3, 1),
+    };
+    // NoScores membership in explicit numeric order.
+    let (alpha, total, _) = v_run(
+        snapshot,
+        schema,
+        v_term("d", "alpha"),
+        QueryDemand::NoScores,
+        10,
+    );
+    assert_eq!(
+        alpha
+            .iter()
+            .map(|(key, _)| key.as_str())
+            .collect::<Vec<_>>(),
+        expected_alpha,
+        "{case:?} alpha"
+    );
+    assert!(alpha.iter().all(|(_, score)| score.is_none()));
+    assert_eq!(total, expected_alpha.len() as u64, "{case:?} alpha total");
+    let (beta, total, _) = v_run(
+        snapshot,
+        schema,
+        v_term("d", "beta"),
+        QueryDemand::NoScores,
+        10,
+    );
+    assert_eq!(
+        beta.iter().map(|(key, _)| key.as_str()).collect::<Vec<_>>(),
+        expected_beta,
+        "{case:?} beta"
+    );
+    assert_eq!(total, expected_beta.len() as u64, "{case:?} beta total");
+    // CountOnly totals.
+    assert_count_only(
+        snapshot,
+        schema,
+        v_term("d", "alpha"),
+        snapshot.generation().expect("generation"),
+        expected_alpha.len() as u64,
+        "V alpha count",
+    );
+    // Positions phrase membership.
+    let (phrase, total, _) = v_run(
+        snapshot,
+        schema,
+        Query::Phrase {
+            field: "p".to_owned(),
+            terms: vec!["alpha".to_owned(), "beta".to_owned()],
+        },
+        QueryDemand::NoScores,
+        10,
+    );
+    let phrase_keys = if case == VCase::G1 {
+        vec!["a"]
+    } else {
+        vec!["d"]
+    };
+    assert_eq!(
+        phrase
+            .iter()
+            .map(|(key, _)| key.as_str())
+            .collect::<Vec<_>>(),
+        phrase_keys,
+        "{case:?} phrase"
+    );
+    assert_eq!(total, 1, "{case:?} phrase total");
+    // Document frequency is asserted on a single-segment view only; a two-segment
+    // generation would report per-segment extents, not the global count.
+    if snapshot.segment_count() == 1 {
+        let guard = snapshot.open_segment_reader(0).expect("guard");
+        let reader = guard.reader();
+        let alpha_entry_df = reader
+            .dictionary()
+            .and_then(|dictionary| {
+                dictionary.lookup(reader.schema().field_id("d").expect("d"), "alpha")
+            })
+            .map(|entry| entry.doc_freq);
+        assert_eq!(
+            alpha_entry_df,
+            Some(expected_df),
+            "{case:?} single-segment alpha document frequency"
+        );
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum VCase {
+    G1,
+    EffectiveG2,
+}
+
+#[test]
+fn perf07e_m01_compact_detail_and_norms() {
+    let schema = v_schema();
+    let (directory, mut writer) = memory_writer(schema.clone());
+
+    // g1: three documents in one commit.
+    for (value, text, n) in [
+        ("a", "alpha beta", 10),
+        ("b", "alpha alpha", 20),
+        ("c", "beta gamma", 30),
+    ] {
+        writer.insert(v_document(value, text, n)).expect("insert");
+    }
+    let g1 = writer.commit().expect("commit g1");
+    assert_eq!(
+        (g1.generation, g1.documents, g1.segments_added, g1.no_op),
+        (1, 3, 1, false)
+    );
+    let snapshot = writer.reader();
+    assert_eq!(visibility(&snapshot), (1, 3, 3));
+    assert_eq!(v_norms(&snapshot, 0), vec![2, 2, 2]);
+    assert_v_view(&snapshot, &schema, VCase::G1);
+    let g1_meta = snapshot.segments()[0].meta().clone();
+    let g1_bytes = snapshot.segments()[0].bytes().to_vec();
+    let g1_pit = writer.pin().expect("pin g1");
+    drop(snapshot);
+
+    // g2: upsert b, delete a, insert d in one commit.
+    writer
+        .apply(crate::contract::MutationRequest::upsert(v_document(
+            "b",
+            "gamma beta",
+            5,
+        )))
+        .expect("upsert b");
+    writer
+        .delete_keys_for_retention(&[key("a")], "perf07e-m01")
+        .expect("delete a");
+    writer
+        .insert(v_document("d", "alpha beta alpha", 15))
+        .expect("insert d");
+    let g2 = writer.commit().expect("commit g2");
+    assert_eq!(
+        (g2.generation, g2.documents, g2.segments_added, g2.no_op),
+        (2, 2, 1, false)
+    );
+    let snapshot = writer.reader();
+    assert_eq!(visibility(&snapshot), (2, 5, 3), "two physical segments");
+    assert_v_view(&snapshot, &schema, VCase::EffectiveG2);
+    // Compact to one output segment with three live documents.
+    let merged = compact_now(&mut writer).expect("compact");
+    assert_eq!(
+        (
+            merged.generation,
+            merged.documents,
+            merged.segments_merged,
+            merged.no_op
+        ),
+        (3, 3, 2, false)
+    );
+    let snapshot = writer.reader();
+    assert_eq!(visibility(&snapshot), (1, 3, 3), "one compacted segment");
+    assert_v_view(&snapshot, &schema, VCase::EffectiveG2);
+    // Real norms are carried per surviving logical key.
+    {
+        let guard = snapshot.open_segment_reader(0).expect("guard");
+        let reader = guard.reader();
+        let p_id = reader.schema().field_id("p").expect("p");
+        let lengths = reader
+            .field_norms()
+            .expect("norms")
+            .field(p_id)
+            .expect("p norms")
+            .lengths()
+            .to_vec();
+        let mut by_key: Vec<(String, u64)> = (0..reader.doc_count())
+            .map(|doc| {
+                (
+                    reader.doc_key(doc).expect("key").as_str().to_owned(),
+                    lengths[doc as usize],
+                )
+            })
+            .collect();
+        by_key.sort();
+        assert_eq!(
+            by_key,
+            vec![
+                ("b".to_owned(), 2u64),
+                ("c".to_owned(), 2),
+                ("d".to_owned(), 3)
+            ],
+            "compacted norms by key"
+        );
+        assert_eq!(lengths.iter().sum::<u64>(), 7, "effective p length total");
+    }
+    // Occurrences are remapped by logical key, with the original tuples.
+    let guard = snapshot.open_segment_reader(0).expect("guard");
+    let reader = guard.reader();
+    let p_id = reader.schema().field_id("p").expect("p");
+    let mut tuples = Vec::new();
+    let mut cursor = reader
+        .postings(p_id, "alpha")
+        .expect("postings")
+        .expect("term");
+    while let Some(posting) = cursor.next().expect("next") {
+        let key_value = reader.doc_key(posting.doc_id).expect("key");
+        tuples.push((
+            key_value.as_str().to_owned(),
+            posting.freq,
+            posting
+                .occurrences
+                .iter()
+                .map(|occurrence| {
+                    (
+                        occurrence.position,
+                        occurrence.position_length,
+                        occurrence.value_index,
+                        occurrence.start_offset,
+                        occurrence.end_offset,
+                    )
+                })
+                .collect::<Vec<_>>(),
+        ));
+    }
+    assert_eq!(
+        tuples,
+        vec![("d".to_owned(), 2, vec![(0, 1, 0, 0, 5), (2, 1, 0, 11, 16)])],
+        "remapped alpha occurrences"
+    );
+    // Full ordered projection and values for the numeric order.
+    let (_, _, fields) = v_run(
+        &snapshot,
+        &schema,
+        v_term("d", "alpha"),
+        crate::contract::QueryDemand::NoScores,
+        10,
+    );
+    assert_eq!(
+        fields,
+        vec![vec![
+            (
+                "d".to_owned(),
+                FieldValues::Single(FieldValue::Text("alpha beta alpha".to_owned()))
+            ),
+            (
+                "f".to_owned(),
+                FieldValues::Single(FieldValue::Text("alpha beta alpha".to_owned()))
+            ),
+            (
+                "p".to_owned(),
+                FieldValues::Single(FieldValue::Text("alpha beta alpha".to_owned()))
+            ),
+            ("n".to_owned(), FieldValues::Single(FieldValue::I64(15))),
+        ]]
+    );
+    drop(guard);
+    drop(snapshot);
+
+    // The original g1 objects are immutable and the old PIT still answers.
+    let held = g1_pit.snapshot();
+    assert_eq!(held.generation(), Some(1));
+    assert_eq!(held.segments()[0].meta(), &g1_meta);
+    assert_eq!(held.segments()[0].bytes(), g1_bytes);
+    assert_v_view(held, &schema, VCase::G1);
+    drop(g1_pit);
+    drop(writer);
+    drop(directory);
+}
+
+/// The `p`-field norm vector of the single-segment snapshot.
+fn v_norms(snapshot: &crate::index::ReaderSnapshot, segment: usize) -> Vec<u64> {
+    let guard = snapshot.open_segment_reader(segment).expect("guard");
+    let reader = guard.reader();
+    let p_id = reader.schema().field_id("p").expect("p");
+    reader
+        .field_norms()
+        .expect("norms")
+        .field(p_id)
+        .expect("p norms")
+        .lengths()
+        .to_vec()
+}
+
+// ---------------------------------------------------------------------------
+// M02 — compaction of indexed-only lexical values (no STORED source)
+// ---------------------------------------------------------------------------
+
+/// Indexed-but-not-stored lexical schema; only `n` is stored/columnar.
+fn indexed_only_schema() -> Schema {
+    Schema::new(
+        vec![
+            FieldDefinition::new(
+                "d",
+                FieldType::Text,
+                Cardinality::Multi,
+                FieldOptions::new(true, false, false),
+            )
+            .with_analyzer("standard_folded")
+            .with_postings_detail(PostingsDetail::Docs),
+            FieldDefinition::new(
+                "f",
+                FieldType::Text,
+                Cardinality::Multi,
+                FieldOptions::new(true, false, false),
+            )
+            .with_analyzer("standard_folded")
+            .with_postings_detail(PostingsDetail::DocsAndFreqs),
+            FieldDefinition::new(
+                "p",
+                FieldType::Text,
+                Cardinality::Multi,
+                FieldOptions::new(true, false, false),
+            )
+            .with_analyzer("standard_folded")
+            .with_postings_detail(PostingsDetail::Positions),
+            FieldDefinition::new(
+                "n",
+                FieldType::I64,
+                Cardinality::Single,
+                FieldOptions::new(false, true, true),
+            ),
+        ],
+        None,
+    )
+    .expect("indexed-only schema")
+}
+
+fn multi_document(key_value: &str, values: &[&str], n: i64) -> Document {
+    let mut document = Document::new(key(key_value));
+    for field in ["d", "f", "p"] {
+        document
+            .insert(
+                field,
+                FieldValues::Multi(
+                    values
+                        .iter()
+                        .map(|value| FieldValue::Text((*value).to_owned()))
+                        .collect(),
+                ),
+            )
+            .expect("lexical");
+    }
+    document
+        .insert("n", FieldValues::Single(FieldValue::I64(n)))
+        .expect("n");
+    document
+}
+
+/// `(key, freq, occurrence tuples)` rows for one term on one field.
+#[allow(clippy::type_complexity)]
+fn posting_rows(
+    snapshot: &crate::index::ReaderSnapshot,
+    segment: usize,
+    field: &str,
+    term: &str,
+) -> Vec<(String, u64, Vec<(u64, u64, u64, u64, u64)>)> {
+    let guard = snapshot.open_segment_reader(segment).expect("guard");
+    let reader = guard.reader();
+    let field_id = reader.schema().field_id(field).expect("field id");
+    let mut rows = Vec::new();
+    let Some(mut cursor) = reader.postings(field_id, term).expect("postings") else {
+        return rows;
+    };
+    while let Some(posting) = cursor.next().expect("next") {
+        rows.push((
+            reader
+                .doc_key(posting.doc_id)
+                .expect("key")
+                .as_str()
+                .to_owned(),
+            posting.freq,
+            posting
+                .occurrences
+                .iter()
+                .map(|occurrence| {
+                    (
+                        occurrence.position,
+                        occurrence.position_length,
+                        occurrence.value_index,
+                        occurrence.start_offset,
+                        occurrence.end_offset,
+                    )
+                })
+                .collect(),
+        ));
+    }
+    rows
+}
+
+#[test]
+fn perf07e_m02_compact_without_stored_lexical_values() {
+    let schema = indexed_only_schema();
+    let (directory, mut writer) = memory_writer(schema.clone());
+
+    writer
+        .insert(multi_document("a", &["alpha alpha", "beta"], 2))
+        .expect("insert a");
+    let first = writer.commit().expect("commit a");
+    assert_eq!((first.generation, first.documents), (1, 1));
+    writer
+        .insert(multi_document("b", &["alpha beta"], 1))
+        .expect("insert b");
+    let second = writer.commit().expect("commit b");
+    assert_eq!((second.generation, second.documents), (2, 1));
+
+    let before = writer.reader();
+    assert_eq!(visibility(&before), (2, 2, 2), "two committed segments");
+    // Indexed-only means neither stored nor columnar for d/f/p.
+    {
+        let guard = before.open_segment_reader(0).expect("guard");
+        let reader = guard.reader();
+        for name in ["d", "f", "p"] {
+            let field_id = reader.schema().field_id(name).expect("field id");
+            let field = reader.schema().field(field_id).expect("field");
+            assert!(!field.is_stored(), "{name} is indexed-only");
+            assert!(!field.is_columnar(), "{name} is indexed-only");
+        }
+    }
+    // Pre-compaction oracle, per segment.
+    let a_alpha = posting_rows(&before, 0, "p", "alpha");
+    let a_beta = posting_rows(&before, 0, "p", "beta");
+    let b_alpha = posting_rows(&before, 1, "p", "alpha");
+    let b_beta = posting_rows(&before, 1, "p", "beta");
+    assert_eq!(
+        a_alpha,
+        vec![("a".to_owned(), 2, vec![(0, 1, 0, 0, 5), (1, 1, 0, 6, 11)])]
+    );
+    assert_eq!(a_beta, vec![("a".to_owned(), 1, vec![(101, 1, 1, 0, 4)])]);
+    assert_eq!(b_alpha, vec![("b".to_owned(), 1, vec![(0, 1, 0, 0, 5)])]);
+    assert_eq!(b_beta, vec![("b".to_owned(), 1, vec![(1, 1, 0, 6, 10)])]);
+    // The phrase never spans two values, so `a` does not match.
+    let (phrase, total) = keys_only_run(
+        &before,
+        &schema,
+        Query::Phrase {
+            field: "p".to_owned(),
+            terms: vec!["alpha".to_owned(), "beta".to_owned()],
+        },
+        crate::contract::QueryDemand::NoScores,
+        10,
+    );
+    assert_eq!(phrase, vec!["b".to_owned()]);
+    assert_eq!(total, 1);
+    drop(before);
+
+    let merged = compact_now(&mut writer).expect("compact");
+    assert_eq!(
+        (
+            merged.generation,
+            merged.documents,
+            merged.segments_merged,
+            merged.no_op
+        ),
+        (3, 2, 2, false)
+    );
+    let after = writer.reader();
+    assert_eq!(visibility(&after), (1, 2, 2));
+    // Frequencies survive from the encoded index rather than reanalysed STORED.
+    let rows = |field: &str, term: &str| posting_rows(&after, 0, field, term);
+    assert_eq!(
+        rows("f", "alpha")
+            .iter()
+            .map(|(k, f, _)| (k.clone(), *f))
+            .collect::<Vec<_>>(),
+        vec![("a".to_owned(), 2), ("b".to_owned(), 1)]
+    );
+    assert_eq!(
+        rows("f", "beta")
+            .iter()
+            .map(|(k, f, _)| (k.clone(), *f))
+            .collect::<Vec<_>>(),
+        vec![("a".to_owned(), 1), ("b".to_owned(), 1)]
+    );
+    assert_eq!(
+        rows("p", "alpha"),
+        vec![
+            ("a".to_owned(), 2, vec![(0, 1, 0, 0, 5), (1, 1, 0, 6, 11)]),
+            ("b".to_owned(), 1, vec![(0, 1, 0, 0, 5)]),
+        ]
+    );
+    assert_eq!(
+        rows("p", "beta"),
+        vec![
+            ("a".to_owned(), 1, vec![(101, 1, 1, 0, 4)]),
+            ("b".to_owned(), 1, vec![(1, 1, 0, 6, 10)]),
+        ]
+    );
+    // Norms are carried per key.
+    {
+        let guard = after.open_segment_reader(0).expect("guard");
+        let reader = guard.reader();
+        let p_id = reader.schema().field_id("p").expect("p");
+        let lengths = reader
+            .field_norms()
+            .expect("norms")
+            .field(p_id)
+            .expect("p norms")
+            .lengths()
+            .to_vec();
+        let mut by_key: Vec<(String, u64)> = (0..reader.doc_count())
+            .map(|doc| {
+                (
+                    reader.doc_key(doc).expect("key").as_str().to_owned(),
+                    lengths[doc as usize],
+                )
+            })
+            .collect();
+        by_key.sort();
+        assert_eq!(
+            by_key,
+            vec![("a".to_owned(), 3u64), ("b".to_owned(), 2)],
+            "norms a3/b2"
+        );
+    }
+    // Numeric order b/a and the phrase matches b only.
+    let (order, total) = keys_only_run(
+        &after,
+        &schema,
+        v_term("d", "alpha"),
+        crate::contract::QueryDemand::NoScores,
+        10,
+    );
+    assert_eq!(order, vec!["b".to_owned(), "a".to_owned()]);
+    assert_eq!(total, 2);
+    let (phrase, total) = keys_only_run(
+        &after,
+        &schema,
+        Query::Phrase {
+            field: "p".to_owned(),
+            terms: vec!["alpha".to_owned(), "beta".to_owned()],
+        },
+        crate::contract::QueryDemand::NoScores,
+        10,
+    );
+    assert_eq!(phrase, vec!["b".to_owned()]);
+    assert_eq!(total, 1);
+    drop(after);
+    drop(writer);
+    drop(directory);
+}
+
+// ---------------------------------------------------------------------------
+// M03 — compaction cancellation preserves the committed generation
+// ---------------------------------------------------------------------------
+
+/// Restore the merge cancellation hooks even if an assertion unwinds.
+struct MergeHookGuard;
+
+impl MergeHookGuard {
+    fn arm(stage: super::merge::MergeStage, occurrence: u64) -> Self {
+        super::merge::set_stage_hook(stage, occurrence);
+        Self
+    }
+}
+
+impl Drop for MergeHookGuard {
+    fn drop(&mut self) {
+        super::merge::clear_cancel_hooks();
+    }
+}
+
+fn two_segment_writer(schema: Schema) -> (Arc<dyn Directory>, IndexWriter) {
+    let (directory, mut writer) = memory_writer(schema);
+    writer
+        .insert(text_document("a", "alpha beta"))
+        .expect("insert a");
+    let first = writer.commit().expect("commit a");
+    assert_eq!(first.generation, 1);
+    writer
+        .insert(text_document("b", "beta gamma"))
+        .expect("insert b");
+    let second = writer.commit().expect("commit b");
+    assert_eq!(second.generation, 2);
+    (directory, writer)
+}
+
+#[test]
+fn perf07e_m03_compaction_cancel_and_retry() {
+    let stages = [
+        super::merge::MergeStage::DuringPostings,
+        super::merge::MergeStage::BeforeEncode,
+        super::merge::MergeStage::BeforePublish,
+    ];
+    for stage in stages {
+        let schema = title_schema(PostingsDetail::Positions);
+        let (directory, mut writer) = two_segment_writer(schema.clone());
+        let snapshot = writer.reader();
+        assert_eq!(visibility(&snapshot), (2, 2, 2));
+        match_all_count_at(&snapshot, &schema, 2, 2, "M03 precondition");
+        let before_current = current_bytes(directory.as_ref());
+        let before_generation = snapshot.generation();
+        let pit = writer.pin().expect("pin");
+        drop(snapshot);
+
+        {
+            let _hook = MergeHookGuard::arm(stage, 1);
+            let flag = std::sync::atomic::AtomicBool::new(false);
+            match writer.compact_with_cancel(&flag) {
+                Err(crate::index::IndexError::Cancelled) => {}
+                other => panic!("{stage:?}: expected Cancelled, got {other:?}"),
+            }
+        }
+
+        // Nothing is published and the old view still answers.
+        assert_eq!(current_bytes(directory.as_ref()), before_current);
+        let snapshot = writer.reader();
+        assert_eq!(snapshot.generation(), before_generation);
+        assert_eq!(visibility(&snapshot), (2, 2, 2));
+        match_all_count_at(&snapshot, &schema, 2, 2, "M03 after cancel");
+        drop(snapshot);
+        let held = pit.snapshot();
+        assert_eq!(held.generation(), before_generation);
+        match_all_count_at(held, &schema, 2, 2, "M03 held PIT");
+
+        // One ordinary retry with the hook cleared succeeds.
+        let merged = compact_now(&mut writer).expect("retry compact");
+        assert_eq!(
+            (
+                merged.generation,
+                merged.documents,
+                merged.segments_merged,
+                merged.no_op
+            ),
+            (3, 2, 2, false),
+            "{stage:?} retry"
+        );
+        let snapshot = writer.reader();
+        assert_eq!(
+            visibility(&snapshot),
+            (1, 2, 2),
+            "{stage:?} retry visibility"
+        );
+        match_all_count_at(&snapshot, &schema, 3, 2, "M03 retry");
+        drop(snapshot);
+        drop(pit);
+        drop(writer);
+        drop(directory);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// P01 — patches and reconstruction preserve the declared detail
+// ---------------------------------------------------------------------------
+
+fn patch_schema(stored: bool, detail: PostingsDetail) -> Schema {
+    Schema::new(
+        vec![
+            FieldDefinition::new(
+                "text",
+                FieldType::Text,
+                Cardinality::Single,
+                FieldOptions::new(true, stored, false),
+            )
+            .with_analyzer("standard_folded")
+            .with_postings_detail(detail),
+            FieldDefinition::new(
+                "n",
+                FieldType::I64,
+                Cardinality::Single,
+                FieldOptions::new(false, true, true),
+            ),
+        ],
+        None,
+    )
+    .expect("patch schema")
+}
+
+fn patch_document(text_value: &str, n: i64) -> Document {
+    let mut document = Document::new(key("a"));
+    document
+        .insert(
+            "text",
+            FieldValues::Single(FieldValue::Text(text_value.to_owned())),
+        )
+        .expect("text");
+    document
+        .insert("n", FieldValues::Single(FieldValue::I64(n)))
+        .expect("n");
+    document
+}
+
+fn set_n(value: i64) -> crate::contract::mutation::DocumentPatch {
+    crate::contract::mutation::DocumentPatch {
+        operations: vec![crate::contract::mutation::PatchOperation::Set {
+            field: "n".to_owned(),
+            values: FieldValues::Single(FieldValue::I64(value)),
+        }],
+    }
+}
+
+/// Source-projected fields of the single live document, read through the public
+/// search path so a patched document in a newer segment is observed correctly.
+fn live_fields(
+    snapshot: &crate::index::ReaderSnapshot,
+    schema: &Schema,
+) -> Vec<(String, FieldValues)> {
+    let registry = registry();
+    let searcher = UnifiedSearcher::new(snapshot, schema, &registry, SearchLimits::default());
+    let request = UnifiedRequest {
+        projection: Projection::Source,
+        ..UnifiedRequest::new(Query::MatchAll, TopK { limit: 10 })
+    };
+    let response = searcher
+        .search(
+            &request,
+            &crate::contract::Budgets::new(),
+            &crate::analysis::NeverCancel,
+        )
+        .expect("live fields");
+    assert_eq!(response.hits.len(), 1, "one live document");
+    response.hits[0].fields.clone()
+}
+
+fn field_of<'a>(fields: &'a [(String, FieldValues)], name: &str) -> &'a FieldValues {
+    &fields
+        .iter()
+        .find(|(field, _)| field == name)
+        .unwrap_or_else(|| panic!("missing field {name}"))
+        .1
+}
+
+fn patch_key(writer: &mut IndexWriter, patch: crate::contract::mutation::DocumentPatch) {
+    let batch = crate::contract::mutation::MutationBatch::new(vec![
+        crate::contract::mutation::MutationCommand::new(
+            crate::contract::mutation::MutationTarget::Key(key("a")),
+            crate::contract::mutation::MutationAction::Update(patch),
+        ),
+    ]);
+    writer
+        .apply_batch(&batch, &crate::analysis::NeverCancel)
+        .expect("patch by key");
+}
+
+#[test]
+fn perf07e_p01_patch_reconstruction_preserves_detail() {
+    use crate::contract::mutation::MutationRejection;
+
+    for detail in [PostingsDetail::Docs, PostingsDetail::DocsAndFreqs] {
+        // Stored text: the original value and detail survive a numeric patch.
+        let schema = patch_schema(true, detail);
+        let (directory, mut writer) = memory_writer(schema.clone());
+        writer
+            .insert(patch_document("alpha alpha beta", 1))
+            .expect("insert");
+        let first = writer.commit().expect("commit");
+        assert_eq!(first.generation, 1);
+        patch_key(&mut writer, set_n(2));
+        let second = writer.commit().expect("commit patch");
+        assert_eq!(second.generation, 2);
+        {
+            let snapshot = writer.reader();
+            let guard = snapshot.open_segment_reader(0).expect("guard");
+            let reader = guard.reader();
+            let text_id = reader.schema().field_id("text").expect("text");
+            assert_eq!(
+                reader
+                    .schema()
+                    .field(text_id)
+                    .expect("text")
+                    .postings_detail,
+                detail
+            );
+            drop(guard);
+            let fields = live_fields(&snapshot, &schema);
+            assert_eq!(
+                field_of(&fields, "text"),
+                &FieldValues::Single(FieldValue::Text("alpha alpha beta".to_owned())),
+                "{detail:?} original text preserved"
+            );
+            assert_eq!(
+                field_of(&fields, "n"),
+                &FieldValues::Single(FieldValue::I64(2)),
+                "{detail:?} patched n"
+            );
+        }
+        let reopened = Index::open_existing(Arc::clone(&directory), schema.clone(), registry())
+            .expect("reopen");
+        let snapshot = reopened.snapshot();
+        assert_eq!(snapshot.generation(), Some(2));
+        {
+            let guard = snapshot.open_segment_reader(0).expect("guard");
+            let reader = guard.reader();
+            let text_id = reader.schema().field_id("text").expect("text");
+            assert_eq!(
+                reader
+                    .schema()
+                    .field(text_id)
+                    .expect("text")
+                    .postings_detail,
+                detail
+            );
+            assert_eq!(
+                reader.stored_doc(0).expect("stored").get(text_id),
+                FieldValues::Single(FieldValue::Text("alpha alpha beta".to_owned()))
+            );
+        }
+        drop(snapshot);
+        drop(reopened);
+        drop(writer);
+        drop(directory);
+
+        // Indexed-only text: the pending document can be patched, but once it is
+        // committed the original value is unrecoverable from the index alone.
+        let schema = patch_schema(false, detail);
+        let (directory, mut writer) = memory_writer(schema.clone());
+        writer
+            .insert(patch_document("alpha alpha beta", 1))
+            .expect("insert");
+        patch_key(&mut writer, set_n(2));
+        let committed = writer.commit().expect("commit pending patch");
+        assert_eq!(committed.generation, 1);
+        {
+            let snapshot = writer.reader();
+            let guard = snapshot.open_segment_reader(0).expect("guard");
+            let reader = guard.reader();
+            let text_id = reader.schema().field_id("text").expect("text");
+            assert_eq!(
+                reader
+                    .schema()
+                    .field(text_id)
+                    .expect("text")
+                    .postings_detail,
+                detail
+            );
+            drop(guard);
+            let fields = live_fields(&snapshot, &schema);
+            assert_eq!(
+                field_of(&fields, "n"),
+                &FieldValues::Single(FieldValue::I64(2)),
+                "{detail:?} pending patch applied"
+            );
+        }
+        let before_generation = writer.reader().generation();
+        let before_current = current_bytes(directory.as_ref());
+        let batch = crate::contract::mutation::MutationBatch::new(vec![
+            crate::contract::mutation::MutationCommand::new(
+                crate::contract::mutation::MutationTarget::Key(key("a")),
+                crate::contract::mutation::MutationAction::Update(set_n(3)),
+            ),
+        ]);
+        match writer.apply_batch(&batch, &crate::analysis::NeverCancel) {
+            Err(crate::index::IndexError::MutationRejected {
+                rejection:
+                    MutationRejection::ReconstructionUnavailable {
+                        key: rejected,
+                        field,
+                        reason,
+                    },
+            }) => {
+                assert_eq!(rejected, key("a"));
+                assert_eq!(field.as_deref(), Some("text"));
+                assert_eq!(
+                    reason,
+                    crate::contract::ReconstructionFailure::UnrecoverableField
+                );
+            }
+            other => panic!("{detail:?}: expected UnrecoverableField, got {other:?}"),
+        }
+        // Atomic: nothing changed.
+        assert_eq!(current_bytes(directory.as_ref()), before_current);
+        assert_eq!(writer.reader().generation(), before_generation);
+        {
+            let snapshot = writer.reader();
+            let fields = live_fields(&snapshot, &schema);
+            assert_eq!(
+                field_of(&fields, "n"),
+                &FieldValues::Single(FieldValue::I64(2)),
+                "{detail:?} n stays 2"
+            );
+            let guard = snapshot.open_segment_reader(0).expect("guard");
+            let text_id = guard.reader().schema().field_id("text").expect("text");
+            assert_eq!(
+                guard
+                    .reader()
+                    .schema()
+                    .field(text_id)
+                    .expect("text")
+                    .postings_detail,
+                detail
+            );
+        }
+        drop(writer);
+        drop(directory);
+    }
+
+    // A contract schema differing only in detail is a SourceMismatch before any
+    // unrecoverable-field check.
+    let schema = patch_schema(false, PostingsDetail::Docs);
+    let (directory, mut writer) = memory_writer(schema.clone());
+    writer
+        .insert(patch_document("alpha alpha beta", 1))
+        .expect("insert");
+    writer.commit().expect("commit");
+    let snapshot = writer.reader();
+    let guard = snapshot.open_segment_reader(0).expect("guard");
+    let mismatched = patch_schema(false, PostingsDetail::DocsAndFreqs);
+    match super::reconstruct::reconstruct_from_segment(
+        guard.reader(),
+        &mismatched,
+        0,
+        &key("a"),
+        &crate::contract::Budgets::new(),
+    ) {
+        Err(crate::index::IndexError::MutationRejected {
+            rejection:
+                MutationRejection::ReconstructionUnavailable {
+                    key: rejected,
+                    field,
+                    reason,
+                },
+        }) => {
+            assert_eq!(rejected, key("a"));
+            assert_eq!(field, None);
+            assert_eq!(
+                reason,
+                crate::contract::ReconstructionFailure::SourceMismatch
+            );
+        }
+        other => panic!("expected SourceMismatch, got {other:?}"),
+    }
+    drop(guard);
+    drop(snapshot);
+    drop(writer);
+    drop(directory);
+}
+
+// ---------------------------------------------------------------------------
+// M05 — committed segment/schema/feature disagreements
+// ---------------------------------------------------------------------------
+
+/// Read the persisted manifest bytes of the current generation.
+fn persisted_manifest_bytes(directory: &dyn Directory) -> Vec<u8> {
+    let limits = crate::index::IndexLimits::default();
+    let pointer = super::support::read_current(directory)
+        .expect("read CURRENT")
+        .expect("committed CURRENT");
+    super::support::read_verified(
+        directory,
+        pointer.manifest_key(),
+        quervant_objectstore::ContentDescriptor::new(
+            pointer.manifest_length(),
+            pointer.manifest_digest(),
+        ),
+        limits.max_manifest_bytes(),
+    )
+    .expect("verified manifest bytes")
+}
+
+/// The single committed segment bytes of a fresh one-document index.
+fn single_segment_bytes(detail: PostingsDetail) -> Vec<u8> {
+    let (_directory, mut writer) = memory_writer(title_schema(detail));
+    writer
+        .insert(text_document("a", "alpha beta"))
+        .expect("insert");
+    writer.commit().expect("commit");
+    let snapshot = writer.reader();
+    assert_eq!(snapshot.segment_count(), 1);
+    snapshot.segments()[0].bytes().to_vec()
+}
+
+/// Publish a replacement manifest (and CURRENT) that references `bytes`.
+fn publish_manifest_referencing(
+    directory: &dyn Directory,
+    schema: &Schema,
+    base: &crate::segment::Manifest,
+    bytes: &[u8],
+    force_detail_feature: bool,
+) -> crate::segment::CodecSchema {
+    let limits = SegmentLimits::default();
+    let mut reference = base
+        .segments
+        .first()
+        .expect("base manifest has one reference")
+        .clone();
+    // Point the reference at the replacement bytes.
+    let digest = quervant_objectstore::ContentDigest::sha256_v1(bytes);
+    reference.object_key = format!("segments/replacement-{}.qseg", digest.to_hex());
+    reference.content_length = bytes.len() as u64;
+    reference.content_digest = *digest.as_bytes();
+    reference.time_bounds = None;
+    if force_detail_feature
+        && !reference
+            .required_features
+            .contains(&(crate::segment::format::FEATURE_FIELD_POSTINGS_DETAIL, 1))
+    {
+        reference
+            .required_features
+            .push((crate::segment::format::FEATURE_FIELD_POSTINGS_DETAIL, 1));
+        reference.required_features.sort_unstable();
+    }
+    // Install the replacement segment under its content-addressed key.
+    let key = StorageKey::parse(&reference.object_key).expect("replacement key");
+    super::support::install_immutable(directory, &key, bytes).expect("install replacement");
+    let manifest = crate::segment::Manifest {
+        schema: base.schema.clone(),
+        segments: vec![reference],
+        required_features: base.required_features.clone(),
+        optional_features: base.optional_features.clone(),
+        mutation_state: base.mutation_state.clone(),
+    };
+    let encoded = manifest.encode().expect("encode replacement manifest");
+    // The replacement must itself be a valid manifest container.
+    crate::segment::Manifest::decode(&encoded, &limits).expect("replacement decodes");
+    let pointer = super::support::read_current(directory)
+        .expect("read CURRENT")
+        .expect("committed CURRENT");
+    let next = crate::index::CurrentPointer::new(
+        pointer.generation() + 1,
+        encoded.len() as u64,
+        quervant_objectstore::ContentDigest::sha256_v1(&encoded),
+    )
+    .expect("pointer");
+    // The generation-derived manifest key is authoritative.
+    super::support::install_immutable(directory, next.manifest_key(), &encoded)
+        .expect("install manifest");
+    let current_key = StorageKey::parse(crate::index::CURRENT_KEY).expect("current key");
+    directory
+        .atomic_write(&current_key, &next.encode().expect("pointer bytes"))
+        .expect("write CURRENT");
+    directory.sync().expect("sync directory");
+    super::support::expected_codec_schema(schema, &registry()).expect("canonical schema")
+}
+
+#[test]
+fn perf07e_m05_committed_segment_schema_and_feature_mismatch() {
+    // Case 1: a valid reduced (E) manifest references a valid reduced segment of a
+    // different detail, so both carry E and the schema comparison is reached.
+    {
+        let (directory, mut writer) = memory_writer(title_schema(PostingsDetail::Docs));
+        writer
+            .insert(text_document("a", "alpha beta"))
+            .expect("insert");
+        writer.commit().expect("commit");
+        let snapshot = writer.reader();
+        let base_bytes = snapshot.segments()[0].bytes().to_vec();
+        let base_meta = snapshot.segments()[0].meta().clone();
+        drop(snapshot);
+        let manifest_bytes = persisted_manifest_bytes(directory.as_ref());
+        let base = crate::segment::Manifest::decode(&manifest_bytes, &SegmentLimits::default())
+            .expect("base manifest");
+        assert!(base.schema.has_reduced_postings_detail());
+        let replacement = single_segment_bytes(PostingsDetail::DocsAndFreqs);
+        assert_ne!(replacement, base_bytes);
+        publish_manifest_referencing(
+            directory.as_ref(),
+            &title_schema(PostingsDetail::Docs),
+            &base,
+            &replacement,
+            false,
+        );
+        match Index::open_existing(
+            Arc::clone(&directory),
+            title_schema(PostingsDetail::Docs),
+            registry(),
+        ) {
+            Err(crate::index::IndexError::SchemaMismatch { detail }) => {
+                assert_eq!(
+                    detail,
+                    "committed segment schema differs from manifest schema"
+                );
+            }
+            other => panic!("case 1: expected SchemaMismatch, got {other:?}"),
+        }
+        // Corrected fixture recovers: re-publish the original manifest bytes under a
+        // fresh generation-derived key and point CURRENT at them.
+        let pointer = crate::index::CurrentPointer::new(
+            4,
+            manifest_bytes.len() as u64,
+            quervant_objectstore::ContentDigest::sha256_v1(&manifest_bytes),
+        )
+        .expect("pointer");
+        super::support::install_immutable(
+            directory.as_ref(),
+            pointer.manifest_key(),
+            &manifest_bytes,
+        )
+        .expect("restore manifest");
+        let current_key = StorageKey::parse(crate::index::CURRENT_KEY).expect("current key");
+        directory
+            .atomic_write(&current_key, &pointer.encode().expect("pointer"))
+            .expect("restore CURRENT");
+        directory.sync().expect("sync");
+        let reopened = Index::open_existing(
+            Arc::clone(&directory),
+            title_schema(PostingsDetail::Docs),
+            registry(),
+        )
+        .expect("corrected fixture opens");
+        let snapshot = reopened.snapshot();
+        assert_eq!(snapshot.segments()[0].meta(), &base_meta);
+        drop(snapshot);
+        drop(reopened);
+        drop(writer);
+        drop(directory);
+    }
+
+    // Case 2: a valid reduced manifest reference (carrying E) points at a valid
+    // non-E default segment, so the feature comparison fails first.
+    {
+        let (directory, mut writer) = memory_writer(title_schema(PostingsDetail::DocsAndFreqs));
+        writer
+            .insert(text_document("a", "alpha beta"))
+            .expect("insert");
+        writer.commit().expect("commit");
+        drop(writer.reader());
+        let manifest_bytes = persisted_manifest_bytes(directory.as_ref());
+        let base = crate::segment::Manifest::decode(&manifest_bytes, &SegmentLimits::default())
+            .expect("base manifest");
+        assert!(base.schema.has_reduced_postings_detail());
+        let replacement = single_segment_bytes(PostingsDetail::Positions);
+        // The reference must *claim* E so the manifest itself encodes; the actual
+        // segment declares no E.
+        publish_manifest_referencing(
+            directory.as_ref(),
+            &title_schema(PostingsDetail::DocsAndFreqs),
+            &base,
+            &replacement,
+            true,
+        );
+        match Index::open_existing(
+            Arc::clone(&directory),
+            title_schema(PostingsDetail::DocsAndFreqs),
+            registry(),
+        ) {
+            Err(crate::index::IndexError::CorruptCommittedState { detail }) => {
+                assert_eq!(
+                    detail,
+                    "segment postings-detail feature differs from manifest reference"
+                );
+            }
+            other => panic!("case 2: expected CorruptCommittedState, got {other:?}"),
+        }
+        // Corrected fixture recovers.
+        let pointer = crate::index::CurrentPointer::new(
+            4,
+            manifest_bytes.len() as u64,
+            quervant_objectstore::ContentDigest::sha256_v1(&manifest_bytes),
+        )
+        .expect("pointer");
+        super::support::install_immutable(
+            directory.as_ref(),
+            pointer.manifest_key(),
+            &manifest_bytes,
+        )
+        .expect("restore manifest");
+        let current_key = StorageKey::parse(crate::index::CURRENT_KEY).expect("current key");
+        directory
+            .atomic_write(&current_key, &pointer.encode().expect("pointer"))
+            .expect("restore CURRENT");
+        directory.sync().expect("sync");
+        let reopened = Index::open_existing(
+            Arc::clone(&directory),
+            title_schema(PostingsDetail::DocsAndFreqs),
+            registry(),
+        )
+        .expect("corrected fixture opens");
+        assert_eq!(reopened.snapshot().generation(), Some(4));
+        drop(reopened);
+        drop(directory);
+    }
 }
