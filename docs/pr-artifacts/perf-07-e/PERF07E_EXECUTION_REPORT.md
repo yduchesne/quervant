@@ -185,6 +185,61 @@ unreachable for the required rows.
 4. **Phase 5:** `tests/common/perf07e.rs`, I01, I02, RF01.
 5. **Phases 6–8:** `TESTED_E` freeze, T01–T07, QA01–QA19, records, delivery.
 
+## 5c. S1–S3 continuation results (2026-12-01)
+
+Resumed from `CHECKPOINT_E` = `e6541c27766ae9823138755a8e1e11f365edf89f`
+(tree `6f92b585c971e632db9226cfdda1855409bf93a9`), which was documentation-only
+after the executable checkpoint `0aa94cd0dfba32f0e0892d60d7a5d42ddc584399`
+(tree `5f72dea3ec4658779635a5f9f0a9b93c7c02926d`). `main` remained `BASE_E`.
+The frozen fixtures were re-verified byte-identical and were not reacquired.
+
+| Stage | Work | Commit |
+| --- | --- | --- |
+| S1 | RV1–RV5 corrections (literal paired faults, public-facade schedule on both trigger paths, full DF values, all F05 siblings, record provenance) | `2d382a9` |
+| S2 | F06 full real-container mutation table S01–S21 + 12 marker pairs + no-term controls; F08 quantitative rows with scoped observations at the real decode sites | `dba317a` |
+| S3 | W01 complete corpora and controls; M06 original schedule plus the three M06-PD partial-deletion fixtures with the producer differential | `eb06dd8`, `88d5dd0` |
+
+**R1 is now acceptance-proven** by
+`perf07e_m06_empty_deleted_and_noop_generations`: for each of `Positions`,
+`Docs` and `DocsAndFreqs`, one physical segment holds two documents, the only
+term-bearing document is deleted, compaction produces one segment holding solely
+the absent-`title` document, and the output is asserted to have no dictionary or
+postings object, the exact required-feature list, descriptor version 1/2, real
+`[0]` norms, the exact section-kind list, an empty optional list, the expected
+capability behaviour with no dictionary left, a byte-for-byte match against an
+ordinary-builder rebuild, an unchanged held g1 PIT, an unchanged `CURRENT`
+across a repeated no-op compaction, and an equal fresh-reopen output.
+
+### Commands executed on the reported source
+
+| Command | Result |
+| --- | --- |
+| `cargo +1.98.1 test -p quervant-core --lib perf07e_f02_literal_docs_and_frequency_bytes -- --nocapture --test-threads=1` | 1 selected / 1 passed |
+| `cargo +1.98.1 test -p quervant-core --lib perf07e_f04_docs_corruption_and_terminal_validation -- --nocapture --test-threads=1` | 1 selected / 1 passed |
+| `cargo +1.98.1 test -p quervant-core --lib perf07e_f05_reader_capabilities_and_cursor_states -- --nocapture --test-threads=1` | 1 selected / 1 passed |
+| `cargo +1.98.1 test -p quervant-core --lib perf07e_f06 -- --test-threads=1` | 1 selected / 1 passed |
+| `cargo +1.98.1 test -p quervant-core --lib perf07e_f08 -- --test-threads=1` | 1 selected / 1 passed |
+| `cargo +1.98.1 test -p quervant-core --lib perf07e_w01 -- --test-threads=1` | 1 selected / 1 passed |
+| `cargo +1.98.1 test -p quervant-core --lib perf07e_m06 -- --test-threads=1` | 2 selected / 2 passed |
+| `cargo +1.98.1 test -p quervant-core --lib perf07e_ -- --test-threads=1` | **14 selected / 14 passed** |
+| `cargo +1.98.1 test -p quervant-core --lib` | 1297 passed / 0 failed / 1 ignored |
+| `cargo +1.98.1 clippy -p quervant-core --all-targets -- -D warnings` | PASS |
+| `cargo +1.85.0 clippy --workspace --all-targets -- -D warnings` | PASS |
+| `cargo +1.98.1 fmt --all` | applied (`--check` clean at the reported state) |
+
+`LOCAL_READY` is still false, so the terminal matrix, coverage, benchmarks and
+the service group were correctly not started.
+
+### Remaining delta (exact)
+
+1. Q01–Q08 in `src/search/perf07e_tests.rs` and the private `execute`/`batch`
+   E submodules.
+2. M01–M05 and P01 in `src/index/perf07e_tests.rs`.
+3. `tests/common/perf07e.rs` and the I01/I02/RF01 bodies with their fixed
+   schedules and counters.
+4. `TESTED_E` freeze, T01–T07, QA01–QA19 (both `Lines` regimes ≥ 85%), records,
+   delivery.
+
 ## 6. Open items and blockers
 
 1. Implement the 16 missing library bodies: F08, Q01-Q08, M01-M06, P01.

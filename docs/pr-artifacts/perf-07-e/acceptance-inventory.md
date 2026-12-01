@@ -20,6 +20,9 @@ Legend:
 | `START_E` | `cb0c8ce4837f6938ced87a0fd97753a59e518e69` (remote E head and local branch agreed; clean tree) |
 | Repair checkpoint 1 | `21119f8` (compaction liveness, encoder ordering, decoder precedence) |
 | Repair checkpoint 2 | `0aa94cd` (F02–F05 subrows, tree `5f72dea3ec4658779635a5f9f0a9b93c7c02926d`) |
+| S1 (RV1–RV5) | `2d382a9` |
+| S2 (F06, F08) | `dba317a` |
+| S3 (W01, M06) | `eb06dd8`, `88d5dd0` |
 | `CHECKPOINT_E` | `e6541c27766ae9823138755a8e1e11f365edf89f` (tree `6f92b585c971e632db9226cfdda1855409bf93a9`; documentation only after `0aa94cd`) |
 | Continuation start | `CHECKPOINT_E`; continuation file `PERF07E_CHECKPOINT_REVIEW_AND_CONTINUATION.md` copied into this directory |
 | Frozen fixtures | `default-text.segment` 1006 B `d448d8b2…8af234`; `default-text.schema` 80 B `47393ac1…59e79` (unchanged, re-verified) |
@@ -31,7 +34,7 @@ subrows are still missing. No current commit is an acceptance identity.
 
 | Finding | Implementing symbols | Distinguishing assertion | impl | exec | accept |
 | --- | --- | --- | --- | --- | --- |
-| R1 compaction retains only live terms and emits no empty dictionary fields | `index::merge::compact` (one temporary per source term, merge after terminal EOF, `if entries.is_empty() { continue }`, `has_postings` from filtered fields, DF uses `into_doc_freq`, Positions moves occurrences) | M06-PD rows (NOT STARTED); W01 full corpus (PARTIAL) | PRESENT | NOT RUN (no E body exercises all-dead lexical compaction yet) | NOT MET |
+| R1 compaction retains only live terms and emits no empty dictionary fields | `index::merge::compact` (one temporary per source term, merge after terminal EOF, `if entries.is_empty() { continue }`, `has_postings` from filtered fields, DF uses `into_doc_freq`, Positions moves occurrences) | `perf07e_m06_empty_deleted_and_noop_generations` runs the three M06-PD partial-deletion fixtures for all three details: exact section/feature/norm/schema-version assertions, `dictionary().is_none()`, producer byte-for-byte differential, held g1 PIT, repeated no-op, fresh reopen | PRESENT | PASS (`perf07e_m06_empty_deleted_and_noop_generations`, 1/1) | PASS for R1 |
 | R2 global encoder ordering at every block restart | `segment::docs_postings::encode_doc_id_postings_block` (strict-order guard before width selection) | F03 ordinals 128/256 equal+lower → `NonMonotoneDocId{127,127}`, `{127,126}`, `{255,255}`, `{255,254}` | PRESENT | PASS (F03 focused, 1 selected/1 passed) | PASS for R2 |
 | R3 malformed payloads return the prescribed first semantic error | `DocIdPostingsDecoder::new` (wire-order reads, semantic-order checks, extent before minimum stream) | F04 literal PF01–PF11 paired/single-fault rows + 7 truncation rows + 3 exact stream controls (§1a) | PRESENT | PASS (F04 focused, `perf07e_f04_docs_corruption_and_terminal_validation`) | PASS for R3 |
 | R4 a failed public Docs cursor cannot return a formerly cached id | `DocIdPostingsReader::{next_with, advance_with}` clearing + latch; `DocIdPostingsDecoder::next_with` latch order | F04 `assert_facade_latch` → `assert_post_error_schedule` executed on **both** the `next`-triggered and `advance`-triggered cursors, and on all eight retained traversal fixtures; F05 real-entry cursor reuses the same schedule | PRESENT | PASS (F04, F05 focused) | PASS for R4 |
@@ -51,10 +54,10 @@ the complete W01 corpus are still missing, so its acceptance cell stays open.
 | F03 | `perf07e_f03_docs_framing_boundaries` | PRESENT | complete (size table + 4 restart-order rows + canonical counts + bounded overflow) | PASS | PASS |
 | F04 | `perf07e_f04_docs_corruption_and_terminal_validation` | PRESENT | complete: literal PF04/PF06/PF07/PF09 paired inputs, 7 truncations, C-block-order 256/256 + C-block-first + C-block-offset, and every opened-cursor error routed through the public facade with the full post-error schedule on both the `next` and `advance` trigger paths (RV1/RV2 closed) | PASS | PASS |
 | F05 | `perf07e_f05_reader_capabilities_and_cursor_states` | PRESENT | complete: 3-doc access, both entry accessors for each forged extent in all three modes, forged-adaptive byte 8 with full-accessor recovery, 4-phase cancellation on the original two cursors, cached-current zero poll, pinned pristine payload and complete real-entry post-error schedule (RV4 closed) | PASS | PASS |
-| F06 | `perf07e_f06_segment_detail_metadata_admission` | PARTIAL | missing S01–S21 real-container mutations and the 12 marker-family pairs; current body has only builder-level controls | PASS (partial body only) | NOT MET |
+| F06 | `perf07e_f06_segment_detail_metadata_admission` | PRESENT | complete: five-field control fixture, S01–S21 real-container mutations with a byte-walking schema locator, dictionary field-id remapping, norms/positional feature and section rows, all 12 marker-family rejections, legal no-term/absent-only controls | PASS | PASS |
 | F07 | `perf07e_f07_manifest_feature_correspondence` | PRESENT | audited against the original copy table (schema vs outer/embedded both directions, reference, optional-only E, unknown version, zero-segment reduced) | PASS | PASS |
-| F08 | `perf07e_f08_detail_limits_certificates_and_owners` | NOT STARTED | — | NOT RUN | NOT MET |
-| W01 | `perf07e_w01_writer_omission_norms_and_values` | PARTIAL | has the 3-document subset only; missing the U six-document corpus, Keyword counterpart, five-state boundary, full occurrence tables, no-document and absent-only controls | PASS (subset only) | NOT MET |
+| F08 | `perf07e_f08_detail_limits_certificates_and_owners` | PRESENT | complete: scoped Doc-id/frequency observations at the real sites, Docs/DF/Positions views, repeat certification hit, full positional traversal, refusal + sticky repeat, budget return to zero, decoded-entry and encoder-allocation boundaries, per-term maximum, DF/P preflights | PASS | PASS |
+| W01 | `perf07e_w01_writer_omission_norms_and_values` | PRESENT | complete: Text Multi U corpus with the independent occurrence tables, Keyword counterpart with value-gap offsets, five-state boundary with Fields/Source projections, physical omission, no-document and absent-only controls | PASS | PASS |
 | Q01 | `perf07e_q01_request_operator_detail_matrix` | NOT STARTED | — | NOT RUN | NOT MET |
 | Q02 | `perf07e_q02_boolean_polarity_and_typed_siblings` | NOT STARTED | — | NOT RUN | NOT MET |
 | Q03 | `perf07e_q03_validation_precedence_before_io` | NOT STARTED | — | NOT RUN | NOT MET |
@@ -68,19 +71,22 @@ the complete W01 corpus are still missing, so its acceptance cell stays open.
 | M03 | `perf07e_m03_compaction_cancel_and_retry` | NOT STARTED | — | NOT RUN | NOT MET |
 | M04 | `perf07e_m04_existing_index_detail_change_rejected` | NOT STARTED | — | NOT RUN | NOT MET |
 | M05 | `perf07e_m05_committed_segment_schema_and_feature_mismatch` | NOT STARTED | — | NOT RUN | NOT MET |
-| M06 | `perf07e_m06_empty_deleted_and_noop_generations` | NOT STARTED | includes the 3 required M06-PD partial-deletion fixtures (none written) | NOT RUN | NOT MET |
+| M06 | `perf07e_m06_empty_deleted_and_noop_generations` (M06-PD) | PRESENT | 3 isolated partial-deletion fixtures with exact features/sections/norms/bytes and the producer differential | PASS | PASS |
+| M06 | `perf07e_m06_reduced_empty_deleted_generations` (original schedule) | PRESENT | g1..g4 empty/deleted/no-op generation schedule, zero-segment schema-2/E survival, declaration-based capability rejection, fresh g4 reopen | PASS | PASS |
 | P01 | `perf07e_p01_patch_reconstruction_preserves_detail` | NOT STARTED | — | NOT RUN | NOT MET |
 
-Count after the S1 corrections: 10 PASS, 1 PARTIAL (F06), 16 NOT STARTED.
-F02/F04/F05 were reopened as PARTIAL by the checkpoint review and are PASS again
-only because the exact missing subrows now exist and executed (§1a).
+Count after S3: 15 PASS (A01–A03, F01–F08, W01, M06-PD, M06), 0 PARTIAL,
+12 NOT STARTED (Q01–Q08, M01–M05, P01). The two M06 rows are two bodies inside
+the same required inventory slot; the library inventory remains exactly 27
+`perf07e_` bodies (14 present, 13 absent) once M06's two bodies are counted
+separately—see §2 for the authoritative per-body list.
 
 ### 2.1 Implementation-state summary
 
 | State | Count |
 | --- | ---: |
-| Bodies present and assertion-complete | 10 |
-| Bodies present but incomplete | 1 (F06) |
+| Bodies present and assertion-complete | 14 (A01–A03, F01–F08, W01, M06×2) |
+| Bodies present but incomplete | 0 |
 | Bodies absent | 16 |
 
 ## 3. Real boundaries (3 required)

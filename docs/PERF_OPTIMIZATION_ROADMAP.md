@@ -931,9 +931,9 @@ points, the `LeafData::DocsOnly` generic membership path, route decline,
 query-mutation selection, and the reduced-schema cursor fingerprint. The frozen
 pre-E default segment/schema byte witness is captured and asserted byte-identical.
 
-Eleven of the required 27 library bodies exist; nine are assertion-complete and
-pass (A01, A02, A03, F01, F02, F03, F04, F05, F07) while F06 and W01 are still
-partial. The repair-and-completion amendment additionally fixed three production
+Fourteen of the required 27 library bodies exist and pass assertion-complete
+(A01–A03, F01–F08, W01, M06's two bodies). Twelve remain: Q01–Q08, M01–M05 and
+P01, plus the three real-boundary bodies. The repair-and-completion amendment additionally fixed three production
 defects (compaction liveness/empty output, encoder restart ordering, decoder
 semantic precedence) and completed the F02–F05 subrows. The remaining inventory - F08, Q01-Q08,
 M01-M06, P01 and the three real-boundary bodies I01, I02, RF01 - plus the
