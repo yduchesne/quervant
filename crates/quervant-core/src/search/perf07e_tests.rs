@@ -116,16 +116,21 @@ fn fields_projection() -> Projection {
     ])
 }
 
-/// The independent BM25 contribution for (tf, dl) with N=6, df=3, total=12.
-fn bm25(tf: u64, dl: u64) -> f64 {
-    let n = 6.0_f64;
-    let df = 3.0_f64;
-    let total_length = 12.0_f64;
+/// The independent BM25 contribution for explicit corpus statistics.
+fn bm25_with(tf: u64, dl: u64, n: u64, df: u64, total_length: u64) -> f64 {
+    let n = n as f64;
+    let df = df as f64;
+    let total_length = total_length as f64;
     let avgdl = total_length / n;
     let idf = (1.0_f64 + (n - df + 0.5) / (df + 0.5)).ln();
     let tf = tf as f64;
     let dl = dl as f64;
     0.0_f64 + (idf * (tf * (1.2 + 1.0)) / (tf + 1.2 * (1.0 - 0.75 + 0.75 * dl / avgdl)))
+}
+
+/// The independent BM25 contribution for the six-document unit corpus.
+fn bm25(tf: u64, dl: u64) -> f64 {
+    bm25_with(tf, dl, 6, 3, 12)
 }
 
 fn search(
@@ -1543,4 +1548,332 @@ fn perf07e_q05_query_mutation_selection() {
     drop(fresh_directory);
     drop(writer);
     drop(directory);
+}
+
+// ---------------------------------------------------------------------------
+// Q08 — legacy lexical API and route preservation
+// ---------------------------------------------------------------------------
+
+/// Twenty-four single-term documents with a distinct sortable keyword per key.
+fn route_fixture() -> (Arc<dyn Directory>, IndexWriter) {
+    let schema = Schema::new(
+        vec![
+            FieldDefinition::new(
+                "d",
+                FieldType::Text,
+                Cardinality::Single,
+                FieldOptions::new(true, true, false),
+            )
+            .with_analyzer("standard_folded")
+            .with_postings_detail(PostingsDetail::Docs),
+            FieldDefinition::new(
+                "f",
+                FieldType::Text,
+                Cardinality::Single,
+                FieldOptions::new(true, true, false),
+            )
+            .with_analyzer("standard_folded")
+            .with_postings_detail(PostingsDetail::DocsAndFreqs),
+            FieldDefinition::new(
+                "p",
+                FieldType::Text,
+                Cardinality::Single,
+                FieldOptions::new(true, true, false),
+            )
+            .with_analyzer("standard_folded")
+            .with_postings_detail(PostingsDetail::Positions),
+            FieldDefinition::new(
+                "s",
+                FieldType::Keyword,
+                Cardinality::Single,
+                FieldOptions::new(false, true, true),
+            )
+            .with_normalizer("keyword"),
+        ],
+        None,
+    )
+    .expect("route schema");
+    let directory: Arc<dyn Directory> = Arc::new(MemoryDirectory::new());
+    let index = Index::create(Arc::clone(&directory), schema, registry()).expect("create");
+    let mut writer = index.writer().expect("writer");
+    for ordinal in 0..24u32 {
+        let key_value = format!("k{ordinal:02}");
+        let mut document = Document::new(key(&key_value));
+        for field in ["d", "f", "p"] {
+            document
+                .insert(
+                    field,
+                    FieldValues::Single(FieldValue::Text("alpha".to_owned())),
+                )
+                .expect("lexical");
+        }
+        document
+            .insert(
+                "s",
+                FieldValues::Single(FieldValue::Keyword(key_value.clone())),
+            )
+            .expect("s");
+        writer.insert(document).expect("insert");
+    }
+    writer.commit().expect("commit");
+    (directory, writer)
+}
+
+fn route_schema() -> Schema {
+    Schema::new(
+        vec![
+            FieldDefinition::new(
+                "d",
+                FieldType::Text,
+                Cardinality::Single,
+                FieldOptions::new(true, true, false),
+            )
+            .with_analyzer("standard_folded")
+            .with_postings_detail(PostingsDetail::Docs),
+            FieldDefinition::new(
+                "f",
+                FieldType::Text,
+                Cardinality::Single,
+                FieldOptions::new(true, true, false),
+            )
+            .with_analyzer("standard_folded")
+            .with_postings_detail(PostingsDetail::DocsAndFreqs),
+            FieldDefinition::new(
+                "p",
+                FieldType::Text,
+                Cardinality::Single,
+                FieldOptions::new(true, true, false),
+            )
+            .with_analyzer("standard_folded")
+            .with_postings_detail(PostingsDetail::Positions),
+            FieldDefinition::new(
+                "s",
+                FieldType::Keyword,
+                Cardinality::Single,
+                FieldOptions::new(false, true, true),
+            )
+            .with_normalizer("keyword"),
+        ],
+        None,
+    )
+    .expect("route schema")
+}
+
+#[test]
+fn perf07e_q08_lexical_api_and_route_preservation() {
+    use crate::search::execute::test_observation;
+    use crate::search::unified::{c2_observation, c3_observation};
+
+    // ---- Direct legacy LexicalSearcher behaviour. ----
+    let (directory, writer) = unit_index();
+    let snapshot = writer.reader();
+    let legacy_schema = unit_schema();
+    let legacy_registry = registry();
+    let legacy = crate::search::LexicalSearcher::new(
+        &snapshot,
+        &legacy_schema,
+        &legacy_registry,
+        SearchLimits::default(),
+    );
+    // Positive Docs term rejects.
+    match legacy.search(
+        &term("d", "alpha"),
+        TopK { limit: 10 },
+        &Budgets::new(),
+        &NeverCancel,
+    ) {
+        Err(crate::search::SearchError::Query(
+            crate::contract::error::QueryError::InvalidQuery(
+                crate::contract::error::InvalidQueryReason::UnsupportedPostingsDetail {
+                    field,
+                    required,
+                    available,
+                },
+            ),
+        )) => {
+            assert_eq!(field, "d");
+            assert_eq!(required, PostingsDetail::DocsAndFreqs);
+            assert_eq!(available, PostingsDetail::Docs);
+        }
+        other => panic!("legacy Docs term must reject, got {other:?}"),
+    }
+    // Odd-negative Docs membership keeps the numeric zero convention.
+    let negated = Query::Not(Box::new(term("d", "alpha")));
+    let response = legacy
+        .search(&negated, TopK { limit: 10 }, &Budgets::new(), &NeverCancel)
+        .expect("legacy negation");
+    assert_eq!(
+        response
+            .hits
+            .iter()
+            .map(|hit| hit.key.as_str())
+            .collect::<Vec<_>>()
+            .len(),
+        3,
+        "c/e/f"
+    );
+    assert!(response.hits.iter().all(|hit| hit.score == 0.0));
+    // Frequency and positional fields score from the independent oracle.
+    for (field, expected) in [
+        ("f", [bm25(2, 3), bm25(2, 4), bm25(1, 2)]),
+        ("p", [bm25(2, 3), bm25(2, 4), bm25(1, 2)]),
+    ] {
+        let scored = legacy
+            .search(
+                &term(field, "alpha"),
+                TopK { limit: 10 },
+                &Budgets::new(),
+                &NeverCancel,
+            )
+            .expect("legacy scored");
+        assert_eq!(
+            scored
+                .hits
+                .iter()
+                .map(|hit| hit.key.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "d", "b"],
+            "legacy relevance order"
+        );
+        for (hit, expected) in scored.hits.iter().zip(expected) {
+            assert_eq!(hit.score.to_bits(), expected.to_bits(), "{field}");
+        }
+    }
+    // Reduced phrase rejects.
+    assert!(matches!(
+        legacy.search(
+            &Query::Phrase {
+                field: "f".to_owned(),
+                terms: vec!["alpha".to_owned(), "beta".to_owned()],
+            },
+            TopK { limit: 10 },
+            &Budgets::new(),
+            &NeverCancel,
+        ),
+        Err(crate::search::SearchError::Query(
+            crate::contract::error::QueryError::InvalidQuery(
+                crate::contract::error::InvalidQueryReason::UnsupportedPostingsDetail { .. }
+            )
+        ))
+    ));
+    drop(snapshot);
+    drop(writer);
+    drop(directory);
+
+    // ---- Route preservation on the 24-document keyword-sort fixture. ----
+    let (route_directory, route_writer) = route_fixture();
+    let route_snapshot = route_writer.reader();
+    let schema = route_schema();
+    let registry = registry();
+    let searcher =
+        UnifiedSearcher::new(&route_snapshot, &schema, &registry, SearchLimits::default());
+    let sort = Sort::new(vec![SortField::new("s", SortDirection::Asc)]);
+    let projection = Projection::Fields(vec![
+        "d".to_owned(),
+        "f".to_owned(),
+        "p".to_owned(),
+        "s".to_owned(),
+    ]);
+    let run = |field: &str, demand: QueryDemand| {
+        test_observation::reset();
+        test_observation::reset_predicate_calls();
+        test_observation::reset_scorer_calls();
+        test_observation::reset_postings_handoff();
+        c2_observation::reset();
+        c3_observation::reset();
+        let response = searcher
+            .search(
+                &UnifiedRequest {
+                    demand,
+                    sort: sort.clone(),
+                    projection: projection.clone(),
+                    ..UnifiedRequest::new(term(field, "alpha"), TopK { limit: 2 })
+                },
+                &Budgets::new(),
+                &NeverCancel,
+            )
+            .expect("route request");
+        assert_eq!(response.total_hits, 24);
+        assert_eq!(hit_keys(&response), vec!["k00", "k01"]);
+        // Every hit keeps its complete projection.
+        for (index, hit) in response.hits.iter().enumerate() {
+            let key_value = format!("k{index:02}");
+            assert_eq!(hit.key.as_str(), key_value);
+            let expected = vec![
+                (
+                    "d".to_owned(),
+                    FieldValues::Single(FieldValue::Text("alpha".to_owned())),
+                ),
+                (
+                    "f".to_owned(),
+                    FieldValues::Single(FieldValue::Text("alpha".to_owned())),
+                ),
+                (
+                    "p".to_owned(),
+                    FieldValues::Single(FieldValue::Text("alpha".to_owned())),
+                ),
+                (
+                    "s".to_owned(),
+                    FieldValues::Single(FieldValue::Keyword(key_value)),
+                ),
+            ];
+            assert_eq!(hit.fields, expected, "{field}/{demand:?}");
+        }
+        let token = response.next_cursor.clone().expect("continuation token");
+        assert_eq!(token.snapshot_binding(), route_snapshot.binding_id());
+        assert_eq!(token.last_key().as_str(), "k01");
+        assert_eq!(
+            token.last_sort_values(),
+            &[crate::search::SortValue::Value(FieldValue::Keyword(
+                "k01".to_owned()
+            ))]
+        );
+        assert_eq!(token.last_score(), None);
+        response
+    };
+    // DF/Positions Legacy: strict single-term route with two final scores.
+    for field in ["f", "p"] {
+        let response = run(field, QueryDemand::Legacy);
+        assert_eq!(c2_observation::strict_routes(), 1, "{field} Legacy strict");
+        assert_eq!(
+            c3_observation::final_scores().len(),
+            2,
+            "{field} final scores"
+        );
+        for hit in &response.hits {
+            assert_eq!(
+                hit.score.expect("scored").to_bits(),
+                bm25_with(1, 1, 24, 24, 24).to_bits(),
+                "{field} score"
+            );
+        }
+    }
+    // DF/Positions NoScores: strict membership with no score activity.
+    for field in ["f", "p"] {
+        let response = run(field, QueryDemand::NoScores);
+        assert_eq!(
+            c2_observation::strict_routes(),
+            1,
+            "{field} NoScores strict"
+        );
+        assert_eq!(test_observation::generic_scorer_calls(), 0);
+        assert_eq!(test_observation::single_term_scorer_calls(), 0);
+        assert!(response.hits.iter().all(|hit| hit.score.is_none()));
+    }
+    // Docs NoScores: generic membership, no strict route, no postings move.
+    {
+        let response = run("d", QueryDemand::NoScores);
+        assert_eq!(c2_observation::strict_routes(), 0, "Docs declines strict");
+        assert_eq!(
+            c2_observation::legacy_routes(),
+            1,
+            "Docs uses the legacy route"
+        );
+        assert_eq!(test_observation::postings_moves(), 0, "no pair-vector move");
+        assert_eq!(test_observation::generic_scorer_calls(), 0);
+        assert!(response.hits.iter().all(|hit| hit.score.is_none()));
+    }
+    drop(route_snapshot);
+    drop(route_writer);
+    drop(route_directory);
 }
