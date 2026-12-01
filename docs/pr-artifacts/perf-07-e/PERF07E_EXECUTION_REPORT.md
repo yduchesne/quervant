@@ -405,6 +405,34 @@ absence.
 Branch coverage is reported as measured (llvm-cov reported a branch column).
 No timing, throughput or speedup claim is made.
 
+## 5h. Hosted observation and final disposition (2026-12-01)
+
+The delivered head `bd1d50a88ff184f73e04da48dfcb336739488fb8` adds only
+`README.md` and `docs/**`; `git diff --name-only 6773eb5..bd1d50a` lists exactly
+those six paths and `git diff --name-only 6773eb5..bd1d50a -- . ':!docs/**'
+':!README.md'` is empty, so the qualified `TESTED_E` source and every
+verification input are unchanged.
+
+Hosted observation on that head: run `46769799353` (`pull_request`, Rust CI),
+conclusion `success`, all five jobs green — `rust` 18m18s,
+`msrv` 7m37s, `rustfs` 2m25s, `benchmark-adapter-contract` 1m42s,
+`python-benchmark-framework` 4m21s.
+
+### Disposition
+
+`PERF07_E_LOCAL_ACCEPTANCE_PASS_CI_PASS`
+
+- Every required local gate and every real-service gate passed on `TESTED_E`.
+- All required hosted checks are green for the delivered merge-integration run.
+- Independent review is still pending; the agent does not self-approve and the PR
+  stays draft and unmerged.
+
+### Teardown
+
+The service-session trap removed the exact captured task container and confirmed
+its absence; no task-owned workspace directories remain; the implementation
+worktree is retained and the foreign untracked PERF-06-B artifact is untouched.
+
 ## 6. Open items and blockers
 
 **Resolved:** the complete implementation and acceptance inventory now passes.
