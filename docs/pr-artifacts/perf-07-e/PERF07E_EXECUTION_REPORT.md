@@ -314,6 +314,37 @@ names; the library inventory target is 27, so Q02–Q08 remain absent.
 2. `tests/common/perf07e.rs` and I01/I02/RF01.
 3. `TESTED_E`, T01–T07, QA01–QA19 and both coverage regimes.
 
+## 5f. Continuation: Q01–Q03, Q05, Q07, Q08 (2026-12-01)
+
+Bodies added after `5e`: Q02 (`716632c`), Q05 and Q07 (same commit), Q08
+(`d747fcb`) and Q03 (`c4725b7`). The library inventory is now **25 of 27**
+named bodies; the two absent ones are Q04 (executor limits/cancellation/ledger)
+and Q06 (batch retained-amount accounting), and all three integration bodies
+remain absent.
+
+Findings handled strictly inside the fixed contract:
+
+- The legacy `LexicalSearcher` returns relevance order (`a, d, b`), not numeric
+  order, for the scored frequency/positional rows; the independent oracle now
+  matches that documented ordering.
+- The 24-document route fixture needs its own BM25 statistics (N=24, df=24,
+  total=24); a parameterised oracle was added and the six-document rows keep the
+  original helper.
+- The execute-module scorer/handoff counters are thread-local and accumulate, so
+  every route row resets them before its request.
+- A capability error from query-mutation selection surfaces as
+  `IndexError::Contract(QueryError::InvalidQuery(UnsupportedPostingsDetail))`,
+  not as a `MutationRejected` variant.
+- Q03's recovery row must clear the injected panic before its supported request;
+  the other rows keep it armed to prove no reader I/O happened.
+
+### Remaining delta
+
+1. Q04 and Q06 (private `execute`/`batch` E submodules with the exact ledger
+   constants and cancellation schedule).
+2. `tests/common/perf07e.rs` and I01/I02/RF01.
+3. `TESTED_E`, T01–T07, QA01–QA19 and both coverage regimes.
+
 ## 6. Open items and blockers
 
 1. Implement the 16 missing library bodies: F08, Q01-Q08, M01-M06, P01.

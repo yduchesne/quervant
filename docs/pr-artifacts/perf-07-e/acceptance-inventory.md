@@ -63,13 +63,13 @@ the complete W01 corpus are still missing, so its acceptance cell stays open.
 | F08 | `perf07e_f08_detail_limits_certificates_and_owners` | PRESENT | complete: prescribed measurement vocabulary with independent resets, partial/no-EOF/cancel-resume histories and their exact E/B tuples, real 31-byte Positions error fixture, same-owner retry, sibling fields, identical-bytes independent owner, two-reader last-owner release, refusal/sticky, decoded-entry and allocation boundaries, facade-wrapped DF/P preflights | PASS | PASS |
 | W01 | `perf07e_w01_writer_omission_norms_and_values` | PRESENT | complete: both corpora with the literal n table, canonical ids d0/f1/n2/p3, whole stored maps plus Fields/Source projections, DF empty occurrences, P (doc_id,freq) pairs, complete Docs payload literals, five-state Source vectors, absent-only stored/Fields/Source | PASS | PASS |
 | Q01 | `perf07e_q01_request_operator_detail_matrix` | PRESENT | complete: the 45-case operator x field x demand matrix with literal memberships/projections and independent f64 scores, absent terms, populated phrases with independent per-key contributions, the empty snapshot, zero-analyzed-token rows on an english schema, and the all-alpha-deleted subrow | PASS | PASS |
-| Q02 | `perf07e_q02_boolean_polarity_and_typed_siblings` | NOT STARTED | — | NOT RUN | NOT MET |
-| Q03 | `perf07e_q03_validation_precedence_before_io` | NOT STARTED | — | NOT RUN | NOT MET |
+| Q02 | `perf07e_q02_boolean_polarity_and_typed_siblings` | PRESENT | six Boolean shapes x three demands with exact Legacy scores/absence, declaration-based rejections, TypedSearcher range, and the Keyword fixture (In/NotIn, per-value counts, lexical Legacy rejection/NoScores) | PASS | PASS |
+| Q03 | `perf07e_q03_validation_precedence_before_io` | PRESENT | six cold-slot tripwire rows with no activation/verification/reader copy/metadata, supported recovery, Keyword-phrase compile precedence, and the cursor precedence subset | PASS | PASS |
 | Q04 | `perf07e_q04_docs_executor_limits_cancel_and_corruption` | NOT STARTED | — | NOT RUN | NOT MET |
-| Q05 | `perf07e_q05_query_mutation_selection` | NOT STARTED | — | NOT RUN | NOT MET |
+| Q05 | `perf07e_q05_query_mutation_selection` | PRESENT | atomic limit/phrase rejections, supported a/b/d update with exact metadata and revisions, preserved originals/held snapshot, reopen persistence, idempotent replay | PASS | PASS |
 | Q06 | `perf07e_q06_batch_detail_errors_and_aggregation` | NOT STARTED | — | NOT RUN | NOT MET |
-| Q07 | `perf07e_q07_detail_pagination_and_binding` | NOT STARTED | — | NOT RUN | NOT MET |
-| Q08 | `perf07e_q08_lexical_api_and_route_preservation` | NOT STARTED | — | NOT RUN | NOT MET |
+| Q07 | `perf07e_q07_detail_pagination_and_binding` | PRESENT | three K1 pages with token binding/key/sort/score, wrong-demand and alternate-capability CursorSortMismatch, same-PIT recovery, new-PIT token | PASS | PASS |
+| Q08 | `perf07e_q08_lexical_api_and_route_preservation` | PRESENT | legacy API positive reject / negation zero / independent f64 scores / reduced phrase, plus the 24-doc keyword-sort route fixture with strict/final-score counters and the Docs generic route | PASS | PASS |
 | M01 | `perf07e_m01_compact_detail_and_norms` | NOT STARTED | — | NOT RUN | NOT MET |
 | M02 | `perf07e_m02_compact_without_stored_lexical_values` | NOT STARTED | — | NOT RUN | NOT MET |
 | M03 | `perf07e_m03_compaction_cancel_and_retry` | NOT STARTED | — | NOT RUN | NOT MET |
@@ -79,16 +79,16 @@ the complete W01 corpus are still missing, so its acceptance cell stays open.
 | M04 | `perf07e_m04_existing_index_detail_change_rejected` | PRESENT | six ordered detail transitions plus default-legacy→reduced: exact `SchemaMismatch`, untouched CURRENT, original-schema recovery | PASS | PASS |
 | P01 | `perf07e_p01_patch_reconstruction_preserves_detail` | NOT STARTED | — | NOT RUN | NOT MET |
 
-Count after the S3 review corrections and the continuation: **20 present, 7 absent**.
-Present: A01–A03, F01–F08, W01, M01–M06 (one canonical M06), P01 and Q01.
-Absent: Q02, Q03, Q04, Q05, Q06, Q07, Q08.
+Count now: **25 present, 2 absent**.
+Present: A01–A03, F01–F08, W01, M01–M06 (one canonical M06), P01, Q01–Q03, Q05, Q07, Q08.
+Absent: Q04 (executor limits/cancellation) and Q06 (batch), plus the three real-boundary bodies.
 The 27-body inventory is unchanged; M06 is one registration.
 
 ### 2.1 Implementation-state summary
 
 | State | Count |
 | --- | ---: |
-| Bodies present and assertion-complete | 20 |
+| Bodies present and assertion-complete | 25 |
 | Bodies present but incomplete | 0 |
 | Bodies absent | 16 |
 
