@@ -711,3 +711,836 @@ fn assert_deleted_matches_matrix() {
     drop(writer);
     drop(directory);
 }
+
+// ---------------------------------------------------------------------------
+// Q02 — Boolean polarity and typed siblings
+// ---------------------------------------------------------------------------
+
+fn term(field: &str, value: &str) -> Query {
+    Query::Term {
+        field: field.to_owned(),
+        value: FieldValue::Text(value.to_owned()),
+    }
+}
+
+fn keyword_term(field: &str, value: &str) -> Query {
+    Query::Term {
+        field: field.to_owned(),
+        value: FieldValue::Keyword(value.to_owned()),
+    }
+}
+
+/// Every live document's `n` value, ordered by key.
+fn all_numeric(snapshot: &crate::index::ReaderSnapshot) -> Vec<(String, i64)> {
+    let registry = registry();
+    let schema = unit_schema();
+    let searcher = UnifiedSearcher::new(snapshot, &schema, &registry, SearchLimits::default());
+    let request = UnifiedRequest {
+        projection: Projection::Fields(vec!["n".to_owned()]),
+        ..UnifiedRequest::new(Query::MatchAll, TopK { limit: 100 })
+    };
+    let response = searcher
+        .search(&request, &Budgets::new(), &NeverCancel)
+        .expect("numeric view");
+    let mut rows: Vec<(String, i64)> = response
+        .hits
+        .iter()
+        .map(|hit| match &hit.fields[0].1 {
+            FieldValues::Single(FieldValue::I64(value)) => (hit.key.as_str().to_owned(), *value),
+            other => panic!("unexpected n state {other:?}"),
+        })
+        .collect();
+    rows.sort();
+    rows
+}
+
+fn field_of<'a>(fields: &'a [(String, FieldValues)], name: &str) -> &'a FieldValues {
+    &fields
+        .iter()
+        .find(|(field, _)| field == name)
+        .unwrap_or_else(|| panic!("missing field {name}"))
+        .1
+}
+
+fn run_matrix(
+    snapshot: &crate::index::ReaderSnapshot,
+    query: Query,
+) -> (
+    crate::search::SearchResult<UnifiedResponse>,
+    crate::search::SearchResult<UnifiedResponse>,
+    crate::search::SearchResult<UnifiedResponse>,
+) {
+    let legacy = search(
+        snapshot,
+        UnifiedRequest {
+            sort: numeric_sort(),
+            projection: fields_projection(),
+            ..UnifiedRequest::new(query.clone(), TopK { limit: 10 })
+        },
+    );
+    let no_scores = search(
+        snapshot,
+        UnifiedRequest {
+            demand: QueryDemand::NoScores,
+            sort: numeric_sort(),
+            projection: fields_projection(),
+            ..UnifiedRequest::new(query.clone(), TopK { limit: 10 })
+        },
+    );
+    let count = search(snapshot, UnifiedRequest::count_only(query));
+    (legacy, no_scores, count)
+}
+
+fn expect_detail_rejection(
+    result: crate::search::SearchResult<UnifiedResponse>,
+    field: &str,
+    required: PostingsDetail,
+    available: PostingsDetail,
+) {
+    match result {
+        Err(crate::search::SearchError::Query(
+            crate::contract::error::QueryError::InvalidQuery(
+                crate::contract::error::InvalidQueryReason::UnsupportedPostingsDetail {
+                    field: rejected,
+                    required: actual_required,
+                    available: actual_available,
+                },
+            ),
+        )) => {
+            assert_eq!(rejected, field);
+            assert_eq!(actual_required, required);
+            assert_eq!(actual_available, available);
+        }
+        other => panic!("{field}: expected a capability rejection, got {other:?}"),
+    }
+}
+
+#[test]
+fn perf07e_q02_boolean_polarity_and_typed_siblings() {
+    let (_directory, writer) = unit_index();
+    let snapshot = writer.reader();
+
+    // And(f:alpha, Not(d:gamma)) => a; Legacy scores only f's contribution.
+    {
+        let query = Query::And(vec![
+            term("f", "alpha"),
+            Query::Not(Box::new(term("d", "gamma"))),
+        ]);
+        let (legacy, no_scores, count) = run_matrix(&snapshot, query);
+        let legacy = legacy.expect("legacy And");
+        assert_eq!(hit_keys(&legacy), vec!["a"]);
+        assert_eq!(
+            legacy.hits[0].score.expect("scored").to_bits(),
+            bm25(2, 3).to_bits()
+        );
+        let no_scores = no_scores.expect("no-scores And");
+        assert_eq!(hit_keys(&no_scores), vec!["a"]);
+        assert!(no_scores.hits.iter().all(|hit| hit.score.is_none()));
+        assert_eq!(count.expect("count").total_hits, 1);
+    }
+    // Not(d:alpha) => c,e,f with the unified score-absence convention.
+    {
+        let query = Query::Not(Box::new(term("d", "alpha")));
+        let (legacy, no_scores, count) = run_matrix(&snapshot, query);
+        let legacy = legacy.expect("legacy Not");
+        assert_eq!(hit_keys(&legacy), vec!["c", "e", "f"]);
+        assert!(
+            legacy.hits.iter().all(|hit| hit.score.is_none()),
+            "no positive lexical leaf scores"
+        );
+        let no_scores = no_scores.expect("no-scores Not");
+        assert_eq!(hit_keys(&no_scores), vec!["c", "e", "f"]);
+        assert_eq!(count.expect("count").total_hits, 3);
+    }
+    // Or(p:beta, Not(d:alpha)) => d,c,a,e,f with p scoring d/c/a only.
+    {
+        let query = Query::Or(vec![
+            term("p", "beta"),
+            Query::Not(Box::new(term("d", "alpha"))),
+        ]);
+        let (legacy, no_scores, count) = run_matrix(&snapshot, query);
+        let legacy = legacy.expect("legacy Or");
+        assert_eq!(hit_keys(&legacy), vec!["d", "c", "a", "e", "f"]);
+        assert_eq!(
+            legacy.hits[0].score.expect("scored").to_bits(),
+            bm25(1, 4).to_bits()
+        );
+        assert_eq!(
+            legacy.hits[1].score.expect("scored").to_bits(),
+            bm25(1, 3).to_bits()
+        );
+        assert_eq!(
+            legacy.hits[2].score.expect("scored").to_bits(),
+            bm25(1, 3).to_bits()
+        );
+        assert_eq!(
+            legacy.hits[3].score.expect("zero").to_bits(),
+            0.0_f64.to_bits()
+        );
+        assert_eq!(
+            legacy.hits[4].score.expect("zero").to_bits(),
+            0.0_f64.to_bits()
+        );
+        let no_scores = no_scores.expect("no-scores Or");
+        assert_eq!(hit_keys(&no_scores), vec!["d", "c", "a", "e", "f"]);
+        assert_eq!(count.expect("count").total_hits, 5);
+    }
+    // Not(Not(d:alpha)) => b,d,a; Legacy needs a frequency.
+    {
+        let query = Query::Not(Box::new(Query::Not(Box::new(term("d", "alpha")))));
+        let (legacy, no_scores, count) = run_matrix(&snapshot, query);
+        expect_detail_rejection(
+            legacy,
+            "d",
+            PostingsDetail::DocsAndFreqs,
+            PostingsDetail::Docs,
+        );
+        let no_scores = no_scores.expect("no-scores double Not");
+        assert_eq!(hit_keys(&no_scores), vec!["b", "d", "a"]);
+        assert_eq!(count.expect("count").total_hits, 3);
+    }
+    // Or(MatchAll, d:absent) still rejects a scored Docs leaf.
+    {
+        let query = Query::Or(vec![Query::MatchAll, term("d", "absent")]);
+        let (legacy, no_scores, count) = run_matrix(&snapshot, query);
+        expect_detail_rejection(
+            legacy,
+            "d",
+            PostingsDetail::DocsAndFreqs,
+            PostingsDetail::Docs,
+        );
+        let no_scores = no_scores.expect("no-scores MatchAll Or");
+        assert_eq!(hit_keys(&no_scores), vec!["b", "d", "c", "a", "e", "f"]);
+        assert_eq!(count.expect("count").total_hits, 6);
+    }
+    // And(d:alpha, n in [10,20]) => b,d.
+    {
+        let query = Query::And(vec![
+            term("d", "alpha"),
+            Query::In {
+                field: "n".to_owned(),
+                values: vec![FieldValue::I64(10), FieldValue::I64(20)],
+            },
+        ]);
+        let (legacy, no_scores, count) = run_matrix(&snapshot, query);
+        expect_detail_rejection(
+            legacy,
+            "d",
+            PostingsDetail::DocsAndFreqs,
+            PostingsDetail::Docs,
+        );
+        let no_scores = no_scores.expect("no-scores And typed");
+        assert_eq!(hit_keys(&no_scores), vec!["b", "d"]);
+        assert_eq!(count.expect("count").total_hits, 2);
+    }
+
+    // Direct TypedSearcher numeric range keeps its own order.
+    {
+        let typed_schema = unit_schema();
+        let typed =
+            crate::search::TypedSearcher::new(&snapshot, &typed_schema, SearchLimits::default());
+        let request = crate::search::TypedSearchRequest {
+            query: Query::Range {
+                field: "n".to_owned(),
+                lower: crate::contract::Bound::Included(FieldValue::I64(10)),
+                upper: crate::contract::Bound::Included(FieldValue::I64(20)),
+            },
+            sort: numeric_sort(),
+            top_k: TopK { limit: 10 },
+            after: None,
+            primary_time_field: None,
+        };
+        let response = typed
+            .search(&request, &Budgets::new(), &NeverCancel)
+            .expect("typed range");
+        assert_eq!(
+            response
+                .hits
+                .iter()
+                .map(|hit| hit.key.as_str())
+                .collect::<Vec<_>>(),
+            vec!["b", "d", "c"]
+        );
+    }
+    drop(snapshot);
+    drop(writer);
+
+    // ---- Typed Keyword siblings on their own three-document fixture. ----
+    let keyword_schema = Schema::new(
+        vec![
+            FieldDefinition::new(
+                "k",
+                FieldType::Keyword,
+                Cardinality::Single,
+                FieldOptions::new(true, true, true),
+            )
+            .with_normalizer("keyword")
+            .with_postings_detail(PostingsDetail::Docs),
+            FieldDefinition::new(
+                "n",
+                FieldType::I64,
+                Cardinality::Single,
+                FieldOptions::new(false, true, true),
+            ),
+        ],
+        None,
+    )
+    .expect("keyword schema");
+    let directory: Arc<dyn Directory> = Arc::new(MemoryDirectory::new());
+    let index =
+        Index::create(Arc::clone(&directory), keyword_schema.clone(), registry()).expect("create");
+    let mut writer = index.writer().expect("writer");
+    for (value, keyword) in [("a", "blue"), ("b", "red"), ("c", "blue")] {
+        let mut document = Document::new(key(value));
+        document
+            .insert(
+                "k",
+                FieldValues::Single(FieldValue::Keyword(keyword.to_owned())),
+            )
+            .expect("k");
+        document
+            .insert("n", FieldValues::Single(FieldValue::I64(1)))
+            .expect("n");
+        writer.insert(document).expect("insert");
+    }
+    writer.commit().expect("commit");
+    let snapshot = writer.reader();
+    let registry = registry();
+    let searcher = UnifiedSearcher::new(
+        &snapshot,
+        &keyword_schema,
+        &registry,
+        SearchLimits::default(),
+    );
+    let keyword_sort = Sort::new(vec![SortField::new("k", SortDirection::Asc)]);
+    let keyword_projection = Projection::Fields(vec!["k".to_owned(), "n".to_owned()]);
+    let run = |query: Query, demand: QueryDemand| {
+        searcher
+            .search(
+                &UnifiedRequest {
+                    demand,
+                    sort: keyword_sort.clone(),
+                    projection: keyword_projection.clone(),
+                    ..UnifiedRequest::new(query, TopK { limit: 10 })
+                },
+                &Budgets::new(),
+                &NeverCancel,
+            )
+            .expect("keyword request")
+    };
+    let in_blue = run(
+        Query::In {
+            field: "k".to_owned(),
+            values: vec![FieldValue::Keyword("blue".to_owned())],
+        },
+        QueryDemand::NoScores,
+    );
+    assert_eq!(hit_keys(&in_blue), vec!["a", "c"]);
+    assert_eq!(
+        in_blue.hits[0].fields[0].1,
+        FieldValues::Single(FieldValue::Keyword("blue".to_owned()))
+    );
+    let not_in_blue = run(
+        Query::NotIn {
+            field: "k".to_owned(),
+            values: vec![FieldValue::Keyword("blue".to_owned())],
+        },
+        QueryDemand::NoScores,
+    );
+    assert_eq!(hit_keys(&not_in_blue), vec!["b"]);
+    assert_eq!(
+        not_in_blue.hits[0].fields[0].1,
+        FieldValues::Single(FieldValue::Keyword("red".to_owned()))
+    );
+    // Per-value counts: blue 2 / red 1. The grouped-aggregation form is covered by
+    // Q06, which owns the aggregation-bearing batch path.
+    for (value, expected) in [("blue", 2u64), ("red", 1)] {
+        let counted = searcher
+            .search(
+                &UnifiedRequest::count_only(Query::In {
+                    field: "k".to_owned(),
+                    values: vec![FieldValue::Keyword(value.to_owned())],
+                }),
+                &Budgets::new(),
+                &NeverCancel,
+            )
+            .expect("typed value count");
+        assert_eq!(counted.total_hits, expected, "typed {value} count");
+    }
+    // Lexical Keyword term: Legacy rejects (Docs), NoScores returns a/c.
+    expect_detail_rejection(
+        searcher.search(
+            &UnifiedRequest {
+                sort: keyword_sort.clone(),
+                projection: keyword_projection.clone(),
+                ..UnifiedRequest::new(keyword_term("k", "blue"), TopK { limit: 10 })
+            },
+            &Budgets::new(),
+            &NeverCancel,
+        ),
+        "k",
+        PostingsDetail::DocsAndFreqs,
+        PostingsDetail::Docs,
+    );
+    let lexical = run(keyword_term("k", "blue"), QueryDemand::NoScores);
+    assert_eq!(hit_keys(&lexical), vec!["a", "c"]);
+    assert!(lexical.hits.iter().all(|hit| hit.score.is_none()));
+    let lexical_count = searcher
+        .search(
+            &UnifiedRequest::count_only(keyword_term("k", "blue")),
+            &Budgets::new(),
+            &NeverCancel,
+        )
+        .expect("keyword count");
+    assert_eq!(lexical_count.total_hits, 2);
+    drop(snapshot);
+    drop(writer);
+    drop(directory);
+}
+
+// ---------------------------------------------------------------------------
+// Q07 — detail pagination and snapshot binding
+// ---------------------------------------------------------------------------
+
+#[test]
+fn perf07e_q07_detail_pagination_and_binding() {
+    let (directory, writer) = unit_index();
+    let snapshot = writer.reader();
+    let page = |after: Option<crate::search::UnifiedCursor>, demand: QueryDemand| UnifiedRequest {
+        demand,
+        sort: numeric_sort(),
+        projection: fields_projection(),
+        after,
+        ..UnifiedRequest::new(term("d", "alpha"), TopK { limit: 1 })
+    };
+
+    // Three K1 pages: b, d, a.
+    let first = search(&snapshot, page(None, QueryDemand::NoScores)).expect("page1");
+    assert_eq!(hit_keys(&first), vec!["b"]);
+    assert_eq!(first.total_hits, 3);
+    assert_eq!(first.generation, Some(1));
+    assert_eq!(first.view_ordinal, 0);
+    let token1 = first.next_cursor.clone().expect("page1 token");
+    assert_eq!(token1.snapshot_binding(), snapshot.binding_id());
+    assert_eq!(token1.last_key().as_str(), "b");
+    assert_eq!(
+        token1.last_sort_values(),
+        &[crate::search::SortValue::Value(FieldValue::I64(10))]
+    );
+    assert_eq!(token1.last_score(), None);
+
+    let second =
+        search(&snapshot, page(Some(token1.clone()), QueryDemand::NoScores)).expect("page2");
+    assert_eq!(hit_keys(&second), vec!["d"]);
+    assert_eq!(second.total_hits, 3);
+    let token2 = second.next_cursor.clone().expect("page2 token");
+    assert_eq!(token2.last_key().as_str(), "d");
+    assert_eq!(
+        token2.last_sort_values(),
+        &[crate::search::SortValue::Value(FieldValue::I64(10))]
+    );
+    assert_eq!(token2.last_score(), None);
+
+    let third = search(&snapshot, page(Some(token2), QueryDemand::NoScores)).expect("page3");
+    assert_eq!(hit_keys(&third), vec!["a"]);
+    assert_eq!(third.total_hits, 3);
+    assert!(third.next_cursor.is_none(), "final page has no token");
+
+    // Wrong demand keeps sort/K/projection valid but changes the identity.
+    match search(&snapshot, page(Some(token1.clone()), QueryDemand::Legacy)) {
+        Err(crate::search::SearchError::Query(
+            crate::contract::error::QueryError::InvalidQuery(
+                crate::contract::error::InvalidQueryReason::CursorSortMismatch,
+            ),
+        )) => {}
+        other => panic!("wrong demand must be CursorSortMismatch, got {other:?}"),
+    }
+    // Same-PIT token still resolves.
+    assert_eq!(
+        hit_keys(
+            &search(&snapshot, page(Some(token1.clone()), QueryDemand::NoScores))
+                .expect("same-PIT token")
+        ),
+        vec!["d"]
+    );
+
+    // Alternate capability on the same PIT: only d's declared detail changes.
+    let alternate = Schema::new(
+        vec![
+            FieldDefinition::new(
+                "d",
+                FieldType::Text,
+                Cardinality::Multi,
+                FieldOptions::new(true, true, false),
+            )
+            .with_analyzer("standard_folded")
+            .with_postings_detail(PostingsDetail::DocsAndFreqs),
+            FieldDefinition::new(
+                "f",
+                FieldType::Text,
+                Cardinality::Multi,
+                FieldOptions::new(true, true, false),
+            )
+            .with_analyzer("standard_folded")
+            .with_postings_detail(PostingsDetail::DocsAndFreqs),
+            FieldDefinition::new(
+                "n",
+                FieldType::I64,
+                Cardinality::Single,
+                FieldOptions::new(false, true, true),
+            ),
+            FieldDefinition::new(
+                "p",
+                FieldType::Text,
+                Cardinality::Multi,
+                FieldOptions::new(true, true, false),
+            )
+            .with_analyzer("standard_folded")
+            .with_postings_detail(PostingsDetail::Positions),
+        ],
+        None,
+    )
+    .expect("alternate schema");
+    let alternate_registry = registry();
+    let alternate_searcher = UnifiedSearcher::new(
+        &snapshot,
+        &alternate,
+        &alternate_registry,
+        SearchLimits::default(),
+    );
+    match alternate_searcher.search(
+        &UnifiedRequest {
+            demand: QueryDemand::NoScores,
+            sort: numeric_sort(),
+            projection: fields_projection(),
+            after: Some(token1),
+            ..UnifiedRequest::new(term("d", "alpha"), TopK { limit: 1 })
+        },
+        &Budgets::new(),
+        &NeverCancel,
+    ) {
+        Err(crate::search::SearchError::Query(
+            crate::contract::error::QueryError::InvalidQuery(
+                crate::contract::error::InvalidQueryReason::CursorSortMismatch,
+            ),
+        )) => {}
+        other => panic!("alternate capability must be CursorSortMismatch, got {other:?}"),
+    }
+    drop(snapshot);
+    drop(writer);
+
+    // New PIT: a fresh snapshot has its own binding; its own token works.
+    let reopened =
+        Index::open_existing(Arc::clone(&directory), unit_schema(), registry()).expect("reopen");
+    let new_snapshot = reopened.snapshot();
+    let new_first = search(
+        &new_snapshot,
+        UnifiedRequest {
+            demand: QueryDemand::NoScores,
+            sort: numeric_sort(),
+            projection: fields_projection(),
+            ..UnifiedRequest::new(term("d", "alpha"), TopK { limit: 1 })
+        },
+    )
+    .expect("new snapshot page1");
+    assert_eq!(hit_keys(&new_first), vec!["b"]);
+    let new_token = new_first.next_cursor.clone().expect("new token");
+    assert_eq!(new_token.snapshot_binding(), new_snapshot.binding_id());
+    assert_eq!(
+        hit_keys(
+            &search(
+                &new_snapshot,
+                UnifiedRequest {
+                    demand: QueryDemand::NoScores,
+                    sort: numeric_sort(),
+                    projection: fields_projection(),
+                    after: Some(new_token),
+                    ..UnifiedRequest::new(term("d", "alpha"), TopK { limit: 1 })
+                }
+            )
+            .expect("new-PIT token")
+        ),
+        vec!["d"]
+    );
+    drop(new_snapshot);
+    drop(reopened);
+    drop(directory);
+}
+
+// ---------------------------------------------------------------------------
+// Q05 — query-mutation selection
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+enum SelectorRejection {
+    Limit(u64, u64),
+    Detail {
+        field: &'static str,
+        required: PostingsDetail,
+        available: PostingsDetail,
+    },
+}
+
+fn expect_selector_rejection(
+    result: crate::index::IndexResult<crate::contract::mutation::MutationBatchResponse>,
+    expected: SelectorRejection,
+) {
+    match (expected, result) {
+        (
+            SelectorRejection::Limit(limit, matched),
+            Err(crate::index::IndexError::MutationRejected {
+                rejection:
+                    crate::contract::mutation::MutationRejection::MatchLimitExceeded {
+                        limit: actual_limit,
+                        matched: actual_matched,
+                    },
+            }),
+        ) => assert_eq!((actual_limit, actual_matched), (limit, matched)),
+        (
+            SelectorRejection::Detail {
+                field,
+                required,
+                available,
+            },
+            Err(crate::index::IndexError::Contract(
+                crate::contract::error::QueryError::InvalidQuery(
+                    crate::contract::error::InvalidQueryReason::UnsupportedPostingsDetail {
+                        field: actual_field,
+                        required: actual_required,
+                        available: actual_available,
+                    },
+                ),
+            )),
+        ) => {
+            assert_eq!(actual_field, field);
+            assert_eq!(actual_required, required);
+            assert_eq!(actual_available, available);
+        }
+        (expected, other) => panic!("expected {expected:?}, got {other:?}"),
+    }
+}
+
+#[test]
+fn perf07e_q05_query_mutation_selection() {
+    use crate::contract::mutation::{
+        DocumentPatch, MutationAction, MutationBatch, MutationCommand, MutationTarget,
+        PatchOperation, QueryMutationSelector,
+    };
+
+    let (directory, mut writer) = unit_index();
+    let before = writer.reader();
+    let patch = DocumentPatch {
+        operations: vec![PatchOperation::Set {
+            field: "n".to_owned(),
+            values: FieldValues::Single(FieldValue::I64(7)),
+        }],
+    };
+    let alpha = term("d", "alpha");
+    let phrase_d = Query::Phrase {
+        field: "d".to_owned(),
+        terms: vec!["alpha".to_owned(), "beta".to_owned()],
+    };
+    let phrase_f = Query::Phrase {
+        field: "f".to_owned(),
+        terms: vec!["alpha".to_owned(), "beta".to_owned()],
+    };
+    let rejections = [
+        (alpha.clone(), 2u64, SelectorRejection::Limit(2, 3)),
+        (
+            phrase_d,
+            3,
+            SelectorRejection::Detail {
+                field: "d",
+                required: PostingsDetail::Positions,
+                available: PostingsDetail::Docs,
+            },
+        ),
+        (
+            phrase_f,
+            3,
+            SelectorRejection::Detail {
+                field: "f",
+                required: PostingsDetail::Positions,
+                available: PostingsDetail::DocsAndFreqs,
+            },
+        ),
+    ];
+    for (query, max_matches, expected) in rejections {
+        let batch = MutationBatch::new(vec![MutationCommand::new(
+            MutationTarget::Query(QueryMutationSelector {
+                query,
+                max_matches,
+                expected_generation: Some(1),
+            }),
+            MutationAction::Update(patch.clone()),
+        )]);
+        let result = writer.apply_batch(&batch, &NeverCancel);
+        expect_selector_rejection(result, expected);
+        // Rejected: generation, view and every value are unchanged.
+        let current = writer.reader();
+        assert_eq!(current.generation(), Some(1), "{expected:?}");
+        assert_eq!(current.view_ordinal(), before.view_ordinal());
+        assert_eq!(all_numeric(&current), all_numeric(&before), "{expected:?}");
+        drop(current);
+    }
+
+    // The supported update matches a, b and d by ascending key.
+    let response = writer
+        .update_by_query(
+            QueryMutationSelector {
+                query: alpha,
+                max_matches: 3,
+                expected_generation: Some(1),
+            },
+            patch.clone(),
+            &NeverCancel,
+        )
+        .expect("update by query");
+    assert_eq!(response.outcomes.len(), 1);
+    let outcome = &response.outcomes[0];
+    assert_eq!(outcome.command_index, 0);
+    assert_eq!(outcome.matched, 3);
+    assert_eq!(
+        outcome
+            .keys
+            .iter()
+            .map(|key| key.key.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a", "b", "d"]
+    );
+    for key in &outcome.keys {
+        assert_eq!(key.intent, crate::contract::MutationIntent::Upsert);
+        assert_eq!(key.revision, Some(2));
+        assert!(!key.replayed);
+    }
+    assert!(!response.replayed);
+    let committed = writer.commit().expect("commit update");
+    assert_eq!(committed.generation, 2);
+    let updated = writer.reader();
+    let numeric = all_numeric(&updated);
+    let value_of = |key_value: &str| {
+        numeric
+            .iter()
+            .find(|(key, _)| key == key_value)
+            .unwrap_or_else(|| panic!("missing {key_value}"))
+            .1
+    };
+    for value in ["a", "b", "d"] {
+        assert_eq!(value_of(value), 7, "{value} patched");
+    }
+    for (value, n) in [("c", 20i64), ("e", 40), ("f", 50)] {
+        assert_eq!(value_of(value), n, "{value} unchanged");
+    }
+    // Lexical originals are preserved.
+    let request = UnifiedRequest {
+        sort: numeric_sort(),
+        projection: fields_projection(),
+        ..UnifiedRequest::new(Query::MatchAll, TopK { limit: 10 })
+    };
+    let all = search(&updated, request).expect("all docs");
+    let a_fields = all
+        .hits
+        .iter()
+        .find(|hit| hit.key.as_str() == "a")
+        .expect("a")
+        .fields
+        .clone();
+    assert_eq!(
+        field_of(&a_fields, "d"),
+        &FieldValues::Multi(vec![FieldValue::Text("alpha alpha beta".to_owned())]),
+        "lexical originals preserved"
+    );
+    // The held pre-update snapshot keeps the original value.
+    let held_numeric = all_numeric(&before);
+    assert_eq!(
+        held_numeric
+            .iter()
+            .find(|(key, _)| key == "a")
+            .expect("a")
+            .1,
+        30,
+        "old snapshot keeps the original"
+    );
+    drop(updated);
+    drop(before);
+
+    // Reopen: the patched values and declared capability persist.
+    let reopened =
+        Index::open_existing(Arc::clone(&directory), unit_schema(), registry()).expect("reopen");
+    let reopened_snapshot = reopened.snapshot();
+    assert_eq!(reopened_snapshot.generation(), Some(2));
+    {
+        let guard = reopened_snapshot.open_segment_reader(0).expect("guard");
+        let reader = guard.reader();
+        let d_id = reader.schema().field_id("d").expect("d");
+        assert_eq!(
+            reader.schema().field(d_id).expect("d").postings_detail,
+            PostingsDetail::Docs
+        );
+    }
+    assert_eq!(
+        all_numeric(&reopened_snapshot)
+            .iter()
+            .find(|(key, _)| key == "a")
+            .expect("a")
+            .1,
+        7,
+        "patched value persists"
+    );
+    drop(reopened_snapshot);
+    drop(reopened);
+
+    // A fresh index: idempotency-keyed batch plus an exact replay.
+    let fresh_directory: Arc<dyn Directory> = Arc::new(MemoryDirectory::new());
+    let fresh =
+        Index::create(Arc::clone(&fresh_directory), unit_schema(), registry()).expect("create");
+    let mut fresh_writer = fresh.writer().expect("writer");
+    for document in [
+        unit_document("a", Some(&["alpha alpha beta"]), 30),
+        unit_document("b", Some(&["alpha gamma"]), 10),
+        unit_document("c", Some(&["beta gamma gamma"]), 20),
+        unit_document("d", Some(&["alpha beta", "gamma alpha"]), 10),
+        unit_document("e", None, 40),
+        unit_document("f", Some(&[]), 50),
+    ] {
+        fresh_writer.insert(document).expect("insert");
+    }
+    fresh_writer.commit().expect("commit fresh");
+    let token = crate::contract::IdempotencyKey::new("perf07e-q05-replay").expect("token");
+    let batch = MutationBatch::new(vec![MutationCommand::new(
+        MutationTarget::Query(QueryMutationSelector {
+            query: term("d", "alpha"),
+            max_matches: 3,
+            expected_generation: Some(1),
+        }),
+        MutationAction::Update(patch),
+    )])
+    .with_idempotency_key(token);
+    let first_run = fresh_writer
+        .apply_batch(&batch, &NeverCancel)
+        .expect("idempotent batch");
+    assert!(!first_run.replayed);
+    let first_revisions: Vec<Option<u64>> = first_run.outcomes[0]
+        .keys
+        .iter()
+        .map(|key| key.revision)
+        .collect();
+    let replay = fresh_writer
+        .apply_batch(&batch, &NeverCancel)
+        .expect("replayed batch");
+    assert!(replay.replayed, "the identical request is a replay");
+    assert_eq!(
+        replay.outcomes[0]
+            .keys
+            .iter()
+            .map(|key| key.revision)
+            .collect::<Vec<_>>(),
+        first_revisions,
+        "replay allocates no new revision"
+    );
+    drop(fresh_writer);
+    drop(fresh);
+    drop(fresh_directory);
+    drop(writer);
+    drop(directory);
+}
