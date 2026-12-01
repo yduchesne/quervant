@@ -418,18 +418,11 @@ pub(crate) fn compact(
                 })?;
             for entry in entries {
                 cancel.step(1)?;
-                let buffer = terms
-                    .entry(*field_id)
-                    .or_default()
-                    .entry(entry.term.clone())
-                    .or_insert_with(|| match detail {
-                        PostingsDetail::Docs => TermPostingsBuffer::Docs(Vec::new()),
-                        PostingsDetail::DocsAndFreqs | PostingsDetail::Positions => {
-                            TermPostingsBuffer::WithFreqs(Vec::new())
-                        }
-                    });
-                match (detail, buffer) {
-                    (PostingsDetail::Docs, TermPostingsBuffer::Docs(doc_ids)) => {
+                // Build one temporary buffer for this source term, then merge it
+                // only after the complete source traversal reached terminal EOF.
+                let collected = match detail {
+                    PostingsDetail::Docs => {
+                        let mut doc_ids: Vec<u64> = Vec::new();
                         let mut cursor = reader.doc_ids_for_entry(entry)?;
                         while let Some(posting) = cursor.next_with(&NeverCancel)? {
                             cancel.step(1)?;
@@ -440,11 +433,29 @@ pub(crate) fn compact(
                             };
                             doc_ids.push(*new_doc_id);
                         }
+                        TermPostingsBuffer::Docs(doc_ids)
                     }
-                    (
-                        PostingsDetail::DocsAndFreqs | PostingsDetail::Positions,
-                        TermPostingsBuffer::WithFreqs(collected),
-                    ) => {
+                    PostingsDetail::DocsAndFreqs => {
+                        let mut collected: Vec<Posting> = Vec::new();
+                        let mut postings = reader.postings_for_entry(entry)?.into_doc_freq();
+                        while let Some(posting) = postings.next_with(&NeverCancel)? {
+                            cancel.step(1)?;
+                            let Some(Some(new_doc_id)) =
+                                mappings[source_index].get(posting.doc_id as usize)
+                            else {
+                                continue;
+                            };
+                            // The frequency is genuinely retained; positions never were.
+                            collected.push(Posting {
+                                doc_id: *new_doc_id,
+                                freq: posting.freq,
+                                occurrences: Vec::new(),
+                            });
+                        }
+                        TermPostingsBuffer::WithFreqs(collected)
+                    }
+                    PostingsDetail::Positions => {
+                        let mut collected: Vec<Posting> = Vec::new();
                         let mut postings = reader.postings_for_entry(entry)?;
                         while let Some(posting) = postings.next_with(&NeverCancel)? {
                             cancel.step(1)?;
@@ -453,27 +464,48 @@ pub(crate) fn compact(
                             else {
                                 continue;
                             };
-                            if detail == PostingsDetail::DocsAndFreqs {
-                                // Frequency is genuinely retained; positions never were.
-                                collected.push(Posting {
-                                    doc_id: *new_doc_id,
-                                    freq: posting.freq,
-                                    occurrences: Vec::new(),
-                                });
-                            } else {
-                                collected.push(Posting {
-                                    doc_id: *new_doc_id,
-                                    freq: posting.freq,
-                                    occurrences: posting.occurrences,
-                                });
-                            }
+                            collected.push(Posting {
+                                doc_id: *new_doc_id,
+                                freq: posting.freq,
+                                occurrences: posting.occurrences,
+                            });
                         }
+                        TermPostingsBuffer::WithFreqs(collected)
                     }
-                    _ => {
-                        return Err(IndexError::CorruptCommittedState {
-                            detail: "conflicting postings detail within one field".to_owned(),
-                        });
+                };
+                // The only liveness-dependent skip in accumulation, after the
+                // whole source term was decoded and validated.
+                if collected.doc_count() == 0 {
+                    continue;
+                }
+                use std::collections::btree_map::Entry;
+                match terms
+                    .entry(*field_id)
+                    .or_default()
+                    .entry(entry.term.clone())
+                {
+                    Entry::Vacant(slot) => {
+                        slot.insert(collected);
                     }
+                    Entry::Occupied(mut slot) => match (slot.get_mut(), collected) {
+                        (
+                            TermPostingsBuffer::Docs(destination),
+                            TermPostingsBuffer::Docs(mut source),
+                        ) => {
+                            destination.append(&mut source);
+                        }
+                        (
+                            TermPostingsBuffer::WithFreqs(destination),
+                            TermPostingsBuffer::WithFreqs(mut source),
+                        ) => {
+                            destination.append(&mut source);
+                        }
+                        _ => {
+                            return Err(IndexError::CorruptCommittedState {
+                                detail: "conflicting postings detail within one field".to_owned(),
+                            });
+                        }
+                    },
                 }
             }
         }
@@ -510,6 +542,9 @@ pub(crate) fn compact(
                 postings_offset: offset,
                 postings_length: length,
             });
+        }
+        if entries.is_empty() {
+            continue;
         }
         dictionary_fields.push((*field_id, entries));
     }

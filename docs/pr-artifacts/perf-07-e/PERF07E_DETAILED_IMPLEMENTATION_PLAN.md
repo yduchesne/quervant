@@ -2,10 +2,10 @@
 
 **Execution contract for a coding agent.** This document fixes the design; it does not delegate format, query, compatibility, or test-oracle decisions to the implementer.
 
-**Planning date:** 2026-11-30, America/Los_Angeles.  
-**Repository:** `yduchesne/quervant`.  
-**Prerequisite assumption supplied by the user:** PERF-07-D is merged and accepted.  
-**Proposed implementation branch:** `dev/perf-07-e`.  
+**Planning date:** 2026-11-30, America/Los_Angeles.
+**Repository:** `yduchesne/quervant`.
+**Prerequisite assumption supplied by the user:** PERF-07-D is merged and accepted.
+**Proposed implementation branch:** `dev/perf-07-e`.
 **Proposed draft PR title:** `PERF-07-E: explicit per-field postings detail`.
 
 ## 0. Read this execution contract first

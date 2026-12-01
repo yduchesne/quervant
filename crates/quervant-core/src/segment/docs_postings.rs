@@ -102,21 +102,25 @@ pub(crate) fn encode_doc_id_postings_block(
         if doc_id >= segment_doc_count {
             return Err(docs_corrupt("doc id out of range"));
         }
-        let at_block_start = blocked && (index as u64) % DOCS_BLOCK_DOCS_U64 == 0;
-        let width = match (at_block_start, previous) {
-            (true, _) | (false, None) => doc_id,
-            (false, Some(previous)) => {
-                if doc_id <= previous {
-                    return Err(SegmentError::NonMonotoneDocId {
-                        previous,
-                        next: doc_id,
-                    });
-                }
-                doc_id - previous
+        // Global strict ordering is independent of the encoding width. A block
+        // restart re-encodes an absolute id but must still be strictly greater
+        // than its predecessor, so the guard applies at every non-first ordinal.
+        if let Some(previous) = previous {
+            if doc_id <= previous {
+                return Err(SegmentError::NonMonotoneDocId {
+                    previous,
+                    next: doc_id,
+                });
             }
+        }
+        let at_block_start = blocked && (index as u64) % DOCS_BLOCK_DOCS_U64 == 0;
+        let encoded_value = match previous {
+            None => doc_id,
+            Some(_) if at_block_start => doc_id,
+            Some(previous) => doc_id - previous,
         };
         doc_stream_len = doc_stream_len
-            .checked_add(compact_varint_len(width))
+            .checked_add(compact_varint_len(encoded_value))
             .ok_or_else(|| docs_corrupt("length overflow"))?;
         previous = Some(doc_id);
     }
@@ -273,7 +277,14 @@ impl<'a> DocIdPostingsDecoder<'a> {
             return Err(docs_corrupt("unsupported payload version"));
         }
         let blocked = marker == DOCS_BLOCKED;
+        // The byte layout decides when a field can be read; the semantic checks on
+        // the values already in locals follow the documented capability order:
+        // canonical count, fixed per-term maximum, segment count, then the blocked
+        // header fields, then geometry, extent and minimum stream length.
         let mut block_count = 0u32;
+        let mut flags = 0u16;
+        let mut block_docs = 0u32;
+        let mut reserved = 0u32;
         let posting_doc_count = match marker {
             DOCS_SINGLETON => 1,
             DOCS_SHORT => {
@@ -284,23 +295,11 @@ impl<'a> DocIdPostingsDecoder<'a> {
                 declared
             }
             _ => {
-                let flags = reader.u16("document-only header")?;
-                let block_docs = reader.u32("document-only header")?;
+                flags = reader.u16("document-only header")?;
+                block_docs = reader.u32("document-only header")?;
                 let declared_blocks = reader.u32("document-only header")?;
-                let reserved = reader.u32("document-only header")?;
+                reserved = reader.u32("document-only header")?;
                 let declared = reader.u64("document-only count")?;
-                if flags != 0 {
-                    return Err(SegmentError::UnknownFlags {
-                        context: DOCS_CONTEXT,
-                        flags: u64::from(flags),
-                    });
-                }
-                if reserved != 0 {
-                    return Err(docs_corrupt("reserved field nonzero"));
-                }
-                if block_docs != DOCS_BLOCK_DOCS {
-                    return Err(docs_corrupt("invalid block_docs"));
-                }
                 if declared <= DOCS_SHORT_MAX {
                     return Err(docs_corrupt("noncanonical blocked posting count"));
                 }
@@ -318,6 +317,18 @@ impl<'a> DocIdPostingsDecoder<'a> {
             return Err(docs_corrupt("posting count exceeds segment doc count"));
         }
         if blocked {
+            if flags != 0 {
+                return Err(SegmentError::UnknownFlags {
+                    context: DOCS_CONTEXT,
+                    flags: u64::from(flags),
+                });
+            }
+            if reserved != 0 {
+                return Err(docs_corrupt("reserved field nonzero"));
+            }
+            if block_docs != DOCS_BLOCK_DOCS {
+                return Err(docs_corrupt("invalid block_docs"));
+            }
             let expected_blocks = posting_doc_count.div_ceil(DOCS_BLOCK_DOCS_U64);
             if u64::from(block_count) != expected_blocks {
                 return Err(docs_corrupt("block count mismatch"));
@@ -328,9 +339,6 @@ impl<'a> DocIdPostingsDecoder<'a> {
         } else {
             reader.varint("document-only stream length")?
         };
-        if doc_stream_len < posting_doc_count {
-            return Err(docs_corrupt("doc stream too short"));
-        }
         let header_end =
             u64::try_from(reader.position()).map_err(|_| docs_corrupt("length overflow"))?;
         let directory_len = u64::from(block_count)
@@ -359,6 +367,11 @@ impl<'a> DocIdPostingsDecoder<'a> {
             .ok_or_else(|| docs_corrupt("length overflow"))?;
         if directory_end != bytes.len() {
             return Err(docs_corrupt("extent length mismatch"));
+        }
+        // Minimum one encoded byte per posting; reached only once the declared
+        // extent exactly matches the supplied slice.
+        if doc_stream_len < posting_doc_count {
+            return Err(docs_corrupt("doc stream too short"));
         }
         let directory = &bytes[stream_end..directory_end];
         let decoder = Self {
