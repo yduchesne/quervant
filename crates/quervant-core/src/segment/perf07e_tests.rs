@@ -5,7 +5,7 @@ use crate::contract::document::{Cardinality, DocumentKey, FieldValues};
 use crate::contract::schema::{FieldDefinition, FieldOptions, PostingsDetail, Schema};
 use crate::contract::value::{FieldType, FieldValue};
 use crate::segment::build::{Layout, SegmentBuilder};
-use crate::segment::docs_postings::{encode_doc_id_postings_block, is_doc_id_marker};
+use crate::segment::docs_postings::encode_doc_id_postings_block;
 use crate::segment::format::{ContainerBuilder, ContainerKind, SectionKind};
 use crate::segment::limits::SegmentLimits;
 use crate::segment::model::SegmentDocument;
@@ -1514,84 +1514,464 @@ fn perf07e_f07_manifest_feature_correspondence() {
 
 #[test]
 fn perf07e_w01_writer_omission_norms_and_values() {
+    let limits = SegmentLimits::default();
+
+    // ---- Text Multi corpus U. ----
+    /// `(doc_id, occurrence tuples)`.
+    type OccurrenceRows = Vec<(u64, Vec<(u64, u64, u64, u64, u64)>)>;
+    struct Corpus {
+        label: &'static str,
+        values: Vec<FieldValues>,
+        alpha_occurrences: OccurrenceRows,
+        beta_occurrences: OccurrenceRows,
+        gamma_occurrences: OccurrenceRows,
+    }
+    let text_corpus = Corpus {
+        label: "text",
+        values: vec![
+            FieldValues::Multi(vec![FieldValue::Text("alpha alpha beta".to_owned())]),
+            FieldValues::Multi(vec![FieldValue::Text("alpha gamma".to_owned())]),
+            FieldValues::Multi(vec![FieldValue::Text("beta gamma gamma".to_owned())]),
+            FieldValues::Multi(vec![
+                FieldValue::Text("alpha beta".to_owned()),
+                FieldValue::Text("gamma alpha".to_owned()),
+            ]),
+            FieldValues::Absent,
+            FieldValues::Empty,
+        ],
+        alpha_occurrences: vec![
+            (0, vec![(0, 1, 0, 0, 5), (1, 1, 0, 6, 11)]),
+            (1, vec![(0, 1, 0, 0, 5)]),
+            (3, vec![(0, 1, 0, 0, 5), (102, 1, 1, 6, 11)]),
+        ],
+        beta_occurrences: vec![
+            (0, vec![(2, 1, 0, 12, 16)]),
+            (2, vec![(0, 1, 0, 0, 4)]),
+            (3, vec![(1, 1, 0, 6, 10)]),
+        ],
+        gamma_occurrences: vec![
+            (1, vec![(1, 1, 0, 6, 11)]),
+            (2, vec![(1, 1, 0, 5, 10), (2, 1, 0, 11, 16)]),
+            (3, vec![(101, 1, 1, 0, 5)]),
+        ],
+    };
+    let keyword_corpus = Corpus {
+        label: "keyword",
+        values: vec![
+            FieldValues::Multi(vec![
+                FieldValue::Keyword("alpha".to_owned()),
+                FieldValue::Keyword("alpha".to_owned()),
+                FieldValue::Keyword("beta".to_owned()),
+            ]),
+            FieldValues::Multi(vec![
+                FieldValue::Keyword("alpha".to_owned()),
+                FieldValue::Keyword("gamma".to_owned()),
+            ]),
+            FieldValues::Multi(vec![
+                FieldValue::Keyword("beta".to_owned()),
+                FieldValue::Keyword("gamma".to_owned()),
+                FieldValue::Keyword("gamma".to_owned()),
+            ]),
+            FieldValues::Multi(vec![
+                FieldValue::Keyword("alpha".to_owned()),
+                FieldValue::Keyword("beta".to_owned()),
+                FieldValue::Keyword("gamma".to_owned()),
+                FieldValue::Keyword("alpha".to_owned()),
+            ]),
+            FieldValues::Absent,
+            FieldValues::Empty,
+        ],
+        alpha_occurrences: vec![
+            (0, vec![(0, 1, 0, 0, 5), (100, 1, 1, 0, 5)]),
+            (1, vec![(0, 1, 0, 0, 5)]),
+            (3, vec![(0, 1, 0, 0, 5), (300, 1, 3, 0, 5)]),
+        ],
+        beta_occurrences: vec![
+            (0, vec![(200, 1, 2, 0, 4)]),
+            (2, vec![(0, 1, 0, 0, 4)]),
+            (3, vec![(100, 1, 1, 0, 4)]),
+        ],
+        gamma_occurrences: vec![
+            (1, vec![(100, 1, 1, 0, 5)]),
+            (2, vec![(100, 1, 1, 0, 5), (200, 1, 2, 0, 5)]),
+            (3, vec![(200, 1, 2, 0, 5)]),
+        ],
+    };
+    for corpus in [&text_corpus, &keyword_corpus] {
+        for detail in [
+            PostingsDetail::Docs,
+            PostingsDetail::DocsAndFreqs,
+            PostingsDetail::Positions,
+        ] {
+            let built = build_corpus(corpus.label, corpus.values.clone(), detail);
+            let reader = SegmentReader::open(built.bytes, limits).expect("open");
+            // Real analyzed norms are identical for every declared detail.
+            let norms = reader.field_norms().expect("norms");
+            for name in ["d", "f", "p"] {
+                let field_id = reader.schema().field_id(name).expect("field id");
+                assert_eq!(
+                    norms.field(field_id).expect("field norms").lengths(),
+                    &[3, 2, 3, 4, 0, 0],
+                    "{} {detail:?} field {name}",
+                    corpus.label
+                );
+            }
+            // Membership is identical for every detail.
+            for (term, expected) in [
+                ("alpha", vec![0u64, 1, 3]),
+                ("beta", vec![0, 2, 3]),
+                ("gamma", vec![1, 2, 3]),
+            ] {
+                let mut cursor = reader.doc_ids(0, term).expect("doc ids").expect("term");
+                let mut ids = Vec::new();
+                while let Some(posting) = cursor.next().expect("next") {
+                    ids.push(posting.doc_id);
+                }
+                assert_eq!(ids, expected, "{} {detail:?} {term}", corpus.label);
+            }
+            // Frequency is present only for the frequency-capable details.
+            for name in ["d", "f", "p"] {
+                let field_id = reader.schema().field_id(name).expect("field id");
+                let observable = match (
+                    reader.schema().field(field_id).map(|f| f.postings_detail),
+                    detail,
+                ) {
+                    (Some(declared), _) => declared,
+                    (None, _) => detail,
+                };
+                let frequencies = |term: &str| {
+                    let mut cursor = reader
+                        .postings(field_id, term)
+                        .expect("postings")
+                        .expect("term");
+                    let mut seen = Vec::new();
+                    while let Some(posting) = cursor.next().expect("next") {
+                        seen.push((posting.doc_id, posting.freq));
+                    }
+                    seen
+                };
+                match observable {
+                    PostingsDetail::Docs => {
+                        assert!(matches!(
+                            reader.postings(field_id, "alpha"),
+                            Err(crate::segment::SegmentError::PostingsCapabilityUnavailable { .. })
+                        ));
+                    }
+                    PostingsDetail::DocsAndFreqs => {
+                        assert_eq!(frequencies("alpha"), vec![(0, 2), (1, 1), (3, 2)]);
+                        assert_eq!(frequencies("beta"), vec![(0, 1), (2, 1), (3, 1)]);
+                        assert_eq!(frequencies("gamma"), vec![(1, 1), (2, 2), (3, 1)]);
+                    }
+                    PostingsDetail::Positions => {
+                        for (term, expected) in [
+                            ("alpha", &corpus.alpha_occurrences),
+                            ("beta", &corpus.beta_occurrences),
+                            ("gamma", &corpus.gamma_occurrences),
+                        ] {
+                            let mut cursor = reader
+                                .postings(field_id, term)
+                                .expect("postings")
+                                .expect("term");
+                            let mut seen = Vec::new();
+                            while let Some(posting) = cursor.next().expect("next") {
+                                seen.push((
+                                    posting.doc_id,
+                                    posting
+                                        .occurrences
+                                        .iter()
+                                        .map(|occurrence| {
+                                            (
+                                                occurrence.position,
+                                                occurrence.position_length,
+                                                occurrence.value_index,
+                                                occurrence.start_offset,
+                                                occurrence.end_offset,
+                                            )
+                                        })
+                                        .collect::<Vec<_>>(),
+                                ));
+                            }
+                            assert_eq!(&seen, expected, "{} {detail:?} {term}", corpus.label);
+                        }
+                    }
+                }
+            }
+            // Physical omission: a Docs payload has no frequency or positional
+            // stream, and the full DF payload carries no occurrences.
+            let detail_of_d = reader.schema().field(0).expect("d").postings_detail;
+            let marker = first_marker(&reader, 0, "alpha");
+            if detail_of_d == PostingsDetail::Docs {
+                assert!(
+                    (8..=10).contains(&marker),
+                    "{} Docs marker {marker}",
+                    corpus.label
+                );
+                let entry = reader
+                    .dictionary()
+                    .expect("dictionary")
+                    .lookup(0, "alpha")
+                    .expect("entry");
+                // A true Docs payload is only the bounded header plus one encoded
+                // id per posting: 4 + doc_freq bytes for the short framing.
+                assert!(entry.doc_freq <= 128, "fixture uses short framing");
+                assert_eq!(
+                    entry.postings_length,
+                    4 + entry.doc_freq,
+                    "{} Docs payload carries no frequency or positional stream",
+                    corpus.label
+                );
+            } else if detail_of_d == PostingsDetail::DocsAndFreqs {
+                assert!(
+                    matches!(marker, 4 | 6),
+                    "{} DF marker {marker}",
+                    corpus.label
+                );
+            } else {
+                assert!(
+                    matches!(marker, 5 | 7),
+                    "{} P marker {marker}",
+                    corpus.label
+                );
+            }
+        }
+    }
+
+    // ---- Five-state boundary fixture. ----
+    let states = [
+        FieldValues::Absent,
+        FieldValues::ExplicitNull,
+        FieldValues::Empty,
+        FieldValues::Single(FieldValue::Text("alpha".to_owned())),
+        FieldValues::Multi(vec![
+            FieldValue::Text("alpha".to_owned()),
+            FieldValue::Text("beta".to_owned()),
+        ]),
+    ];
     for detail in [
         PostingsDetail::Docs,
         PostingsDetail::DocsAndFreqs,
         PostingsDetail::Positions,
     ] {
-        let built = build_single_field(
-            detail,
-            &[
-                ("a", "alpha alpha beta"),
-                ("b", "alpha gamma"),
-                ("c", "beta gamma gamma"),
-            ],
-        );
-        let reader =
-            SegmentReader::open(built.bytes.clone(), SegmentLimits::default()).expect("open");
-        assert_eq!(reader.schema(), &built.schema);
-        // Real analyzed norms are unchanged by the retained detail.
+        let schema = boundary_schema(detail);
+        let mut builder = SegmentBuilder::new(schema.clone(), AnalyzerRegistry::builtin())
+            .expect("builder")
+            .with_layout(Layout::Insertion);
+        for (index, state) in states.iter().enumerate() {
+            let mut document =
+                SegmentDocument::new(DocumentKey::new(format!("b{index}")).expect("key"));
+            for field in ["d", "f", "p"] {
+                document.insert(field, state.clone()).expect("insert state");
+            }
+            document
+                .insert("n", FieldValues::Single(FieldValue::I64(index as i64)))
+                .expect("insert n");
+            builder.add_document(document).expect("add");
+        }
+        let built = builder.build().expect("build");
+        let reader = SegmentReader::open(built.bytes, limits).expect("open");
         let norms = reader.field_norms().expect("norms");
-        let lengths = norms.field(0).expect("field norms").lengths();
-        assert_eq!(lengths, &[3, 2, 3], "true norms for {detail:?}");
-
-        // Membership is identical for every detail.
-        let mut ids = Vec::new();
-        let mut cursor = reader.doc_ids(0, "alpha").expect("doc ids").expect("term");
-        while let Some(posting) = cursor.next().expect("next") {
-            ids.push(posting.doc_id);
+        for name in ["d", "f", "p"] {
+            let field_id = reader.schema().field_id(name).expect("field id");
+            assert_eq!(
+                norms.field(field_id).expect("field norms").lengths(),
+                &[0, 0, 0, 1, 2],
+                "{detail:?} field {name}"
+            );
         }
-        assert_eq!(ids, vec![0, 1], "alpha membership for {detail:?}");
-
-        // Doc-frequency access exposes real frequencies only where retained.
-        match detail {
-            PostingsDetail::Docs => {
-                assert!(matches!(
-                    reader.postings(0, "alpha"),
-                    Err(
-                        crate::segment::SegmentError::PostingsCapabilityUnavailable {
-                            required: PostingsDetail::DocsAndFreqs,
-                            available: PostingsDetail::Docs,
-                        }
-                    )
-                ));
-            }
-            PostingsDetail::DocsAndFreqs | PostingsDetail::Positions => {
-                let mut reader_full = reader
-                    .postings(0, "alpha")
-                    .expect("postings")
-                    .expect("term");
-                let mut seen = Vec::new();
-                while let Some(posting) = reader_full.next().expect("next") {
-                    seen.push((posting.doc_id, posting.freq, posting.occurrences.len()));
-                }
-                if detail == PostingsDetail::DocsAndFreqs {
-                    assert_eq!(seen, vec![(0, 2, 0), (1, 1, 0)]);
-                } else {
-                    assert_eq!(seen, vec![(0, 2, 2), (1, 1, 1)]);
-                }
-            }
+        let mut alpha = reader.doc_ids(0, "alpha").expect("doc ids").expect("alpha");
+        let mut alpha_ids = Vec::new();
+        while let Some(posting) = alpha.next().expect("next") {
+            alpha_ids.push(posting.doc_id);
         }
+        assert_eq!(alpha_ids, vec![3, 4], "{detail:?}");
+        let mut beta = reader.doc_ids(0, "beta").expect("doc ids").expect("beta");
+        let mut beta_ids = Vec::new();
+        while let Some(posting) = beta.next().expect("next") {
+            beta_ids.push(posting.doc_id);
+        }
+        assert_eq!(beta_ids, vec![4], "{detail:?}");
 
-        // A document-only dictionary payload contains no frequency or positional
-        // stream at all: its marker belongs to the document-only family.
-        let entry = reader
-            .dictionary()
-            .expect("dictionary")
-            .lookup(0, "alpha")
-            .expect("entry");
-        let postings_section = reader
-            .sections()
-            .iter()
-            .find(|section| section.kind == SectionKind::Postings)
-            .expect("postings section");
-        let marker =
-            reader.bytes()[postings_section.offset as usize + entry.postings_offset as usize];
-        if detail == PostingsDetail::Docs {
-            assert!(is_doc_id_marker(marker), "Docs marker {marker}");
-            assert!(entry.postings_length < 16, "no frequency/position stream");
-        } else {
-            assert!(!is_doc_id_marker(marker), "frequency marker {marker}");
+        // Stored states and both projection views.
+        let fields_plan = crate::search::ProjectionPlan::compile(
+            &crate::contract::Projection::Fields(vec![
+                "d".to_owned(),
+                "f".to_owned(),
+                "n".to_owned(),
+                "p".to_owned(),
+            ]),
+            &schema,
+        )
+        .expect("fields projection");
+        let source_plan =
+            crate::search::ProjectionPlan::compile(&crate::contract::Projection::Source, &schema)
+                .expect("source projection");
+        let expected_fields = |index: usize| match index {
+            0 => vec![
+                ("d".to_owned(), FieldValues::Absent),
+                ("f".to_owned(), FieldValues::Absent),
+                ("n".to_owned(), FieldValues::Single(FieldValue::I64(0))),
+                ("p".to_owned(), FieldValues::Absent),
+            ],
+            1 => vec![
+                ("d".to_owned(), FieldValues::ExplicitNull),
+                ("f".to_owned(), FieldValues::ExplicitNull),
+                ("n".to_owned(), FieldValues::Single(FieldValue::I64(1))),
+                ("p".to_owned(), FieldValues::ExplicitNull),
+            ],
+            2 => vec![
+                ("d".to_owned(), FieldValues::Empty),
+                ("f".to_owned(), FieldValues::Empty),
+                ("n".to_owned(), FieldValues::Single(FieldValue::I64(2))),
+                ("p".to_owned(), FieldValues::Empty),
+            ],
+            3 => vec![
+                (
+                    "d".to_owned(),
+                    FieldValues::Single(FieldValue::Text("alpha".to_owned())),
+                ),
+                (
+                    "f".to_owned(),
+                    FieldValues::Single(FieldValue::Text("alpha".to_owned())),
+                ),
+                ("n".to_owned(), FieldValues::Single(FieldValue::I64(3))),
+                (
+                    "p".to_owned(),
+                    FieldValues::Single(FieldValue::Text("alpha".to_owned())),
+                ),
+            ],
+            _ => vec![
+                (
+                    "d".to_owned(),
+                    FieldValues::Multi(vec![
+                        FieldValue::Text("alpha".to_owned()),
+                        FieldValue::Text("beta".to_owned()),
+                    ]),
+                ),
+                (
+                    "f".to_owned(),
+                    FieldValues::Multi(vec![
+                        FieldValue::Text("alpha".to_owned()),
+                        FieldValue::Text("beta".to_owned()),
+                    ]),
+                ),
+                ("n".to_owned(), FieldValues::Single(FieldValue::I64(4))),
+                (
+                    "p".to_owned(),
+                    FieldValues::Multi(vec![
+                        FieldValue::Text("alpha".to_owned()),
+                        FieldValue::Text("beta".to_owned()),
+                    ]),
+                ),
+            ],
+        };
+        for index in 0..5u64 {
+            let record = reader.stored_doc(index).expect("stored record");
+            assert_eq!(
+                record.key,
+                DocumentKey::new(format!("b{index}")).expect("key")
+            );
+            assert_eq!(
+                fields_plan.project(&record),
+                expected_fields(index as usize)
+            );
+            let source = source_plan.project(&record);
+            // Source omits only Absent; ExplicitNull and Empty remain present.
+            let expected_len = if index == 0 { 1 } else { 4 };
+            assert_eq!(source.len(), expected_len, "source omission at b{index}");
+            let numeric = source
+                .iter()
+                .find(|(name, _)| name == "n")
+                .expect("n is always present");
+            assert_eq!(
+                numeric,
+                &(
+                    "n".to_owned(),
+                    FieldValues::Single(FieldValue::I64(index as i64))
+                )
+            );
+        }
+        // Source omits only Absent: compare against the first document.
+        let first = reader.stored_doc(0).expect("stored record");
+        assert!(
+            source_plan
+                .project(&first)
+                .iter()
+                .all(|(name, values)| name == "n" || !values.is_absent())
+        );
+    }
+
+    // ---- No-document and absent-only controls on the mixed U schema. ----
+    for (label, documents) in [("no-documents", Vec::new()), ("absent-only", vec!["e"])] {
+        let schema = unit_schema();
+        let mut builder = SegmentBuilder::new(schema.clone(), AnalyzerRegistry::builtin())
+            .expect("builder")
+            .with_layout(Layout::Insertion);
+        for key in documents {
+            let mut document = SegmentDocument::new(DocumentKey::new(key).expect("key"));
+            if label == "absent-only" {
+                document
+                    .insert("n", FieldValues::Single(FieldValue::I64(40)))
+                    .expect("insert n");
+            }
+            builder.add_document(document).expect("add");
+        }
+        let built = builder.build().expect("build");
+        let reader = SegmentReader::open(built.bytes, limits).expect(label);
+        assert_eq!(
+            reader.doc_count(),
+            if label == "no-documents" { 0 } else { 1 }
+        );
+        assert!(reader.has_postings_detail());
+        assert!(
+            reader
+                .required_features()
+                .contains(&(crate::segment::format::FEATURE_FIELD_POSTINGS_DETAIL, 1))
+        );
+        assert!(
+            reader
+                .required_features()
+                .contains(&(crate::segment::format::FEATURE_FIELD_NORMS, 1))
+        );
+        for feature in [
+            crate::segment::format::FEATURE_POSITIONAL,
+            crate::segment::format::FEATURE_ADAPTIVE_POSTINGS,
+            crate::segment::format::FEATURE_SPLIT_POSTINGS,
+        ] {
+            assert!(
+                !reader.required_features().contains(&(feature, 1)),
+                "{label} {feature:#06x}"
+            );
+        }
+        assert!(reader.sections().iter().all(|section| {
+            section.kind != SectionKind::Dictionary && section.kind != SectionKind::Postings
+        }));
+        let expected: &[u64] = if label == "no-documents" { &[] } else { &[0] };
+        let norms = reader.field_norms().expect("norms");
+        for name in ["d", "f", "p"] {
+            let field_id = reader.schema().field_id(name).expect("field id");
+            assert_eq!(
+                norms.field(field_id).expect("field norms").lengths(),
+                expected,
+                "{label} {name}"
+            );
+            assert!(
+                reader
+                    .doc_ids(field_id, "alpha")
+                    .expect("doc ids")
+                    .is_none()
+            );
+        }
+        if label == "absent-only" {
+            let record = reader.stored_doc(0).expect("stored record");
+            let plan = crate::search::ProjectionPlan::compile(
+                &crate::contract::Projection::Source,
+                &schema,
+            )
+            .expect("source projection");
+            let source = plan.project(&record);
+            assert_eq!(source.len(), 1, "source omits d/f/p: {source:?}");
+            assert_eq!(source[0].0, "n");
+            assert_eq!(source[0].1, FieldValues::Single(FieldValue::I64(40)));
         }
     }
 }
@@ -3363,4 +3743,168 @@ fn perf07e_f08_detail_limits_certificates_and_owners() {
         }
         other => panic!("expected the occurrence preflight, got {other:?}"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// W01 fixtures: corpus builders and the mixed reduced U schema
+// ---------------------------------------------------------------------------
+
+/// Build the six-document corpus for one lexical family.
+fn build_corpus(
+    label: &str,
+    values: Vec<FieldValues>,
+    detail: PostingsDetail,
+) -> crate::segment::build::BuiltSegment {
+    let schema = if label == "keyword" {
+        keyword_schema(detail)
+    } else {
+        unit_schema_with(detail)
+    };
+    let mut builder = SegmentBuilder::new(schema, AnalyzerRegistry::builtin())
+        .expect("builder")
+        .with_layout(Layout::Insertion);
+    for (index, state) in values.into_iter().enumerate() {
+        let mut document = SegmentDocument::new(
+            DocumentKey::new(format!("{}", (b'a' + index as u8) as char)).expect("key"),
+        );
+        for field in ["d", "f", "p"] {
+            document.insert(field, state.clone()).expect("insert state");
+        }
+        builder.add_document(document).expect("add");
+    }
+    builder.build().expect("build")
+}
+
+/// d/f/p Text Multi with the selected detail and the unit `n` columnar field.
+fn unit_schema_with(detail: PostingsDetail) -> Schema {
+    let details = if detail == PostingsDetail::Positions {
+        [
+            PostingsDetail::Docs,
+            PostingsDetail::DocsAndFreqs,
+            PostingsDetail::Positions,
+        ]
+    } else {
+        [detail, detail, detail]
+    };
+    let mut fields: Vec<FieldDefinition> = ["d", "f", "p"]
+        .iter()
+        .zip(details)
+        .map(|(name, detail)| {
+            FieldDefinition::new(
+                *name,
+                FieldType::Text,
+                Cardinality::Multi,
+                FieldOptions::new(true, true, false),
+            )
+            .with_analyzer("standard_folded")
+            .with_postings_detail(detail)
+        })
+        .collect();
+    fields.push(FieldDefinition::new(
+        "n",
+        FieldType::I64,
+        Cardinality::Single,
+        FieldOptions::new(false, true, true),
+    ));
+    Schema::new(fields, None).expect("unit schema")
+}
+
+/// The prescribed mixed reduced U schema: d Docs, f DocsAndFreqs, p Positions.
+fn unit_schema() -> Schema {
+    let fields = vec![
+        FieldDefinition::new(
+            "d",
+            FieldType::Text,
+            Cardinality::Multi,
+            FieldOptions::new(true, true, false),
+        )
+        .with_analyzer("standard_folded")
+        .with_postings_detail(PostingsDetail::Docs),
+        FieldDefinition::new(
+            "f",
+            FieldType::Text,
+            Cardinality::Multi,
+            FieldOptions::new(true, true, false),
+        )
+        .with_analyzer("standard_folded")
+        .with_postings_detail(PostingsDetail::DocsAndFreqs),
+        FieldDefinition::new(
+            "p",
+            FieldType::Text,
+            Cardinality::Multi,
+            FieldOptions::new(true, true, false),
+        )
+        .with_analyzer("standard_folded")
+        .with_postings_detail(PostingsDetail::Positions),
+        FieldDefinition::new(
+            "n",
+            FieldType::I64,
+            Cardinality::Single,
+            FieldOptions::new(false, true, true),
+        ),
+    ];
+    Schema::new(fields, None).expect("U schema")
+}
+
+/// Keyword counterpart of the U corpus.
+fn keyword_schema(detail: PostingsDetail) -> Schema {
+    let details = if detail == PostingsDetail::Positions {
+        [
+            PostingsDetail::Docs,
+            PostingsDetail::DocsAndFreqs,
+            PostingsDetail::Positions,
+        ]
+    } else {
+        [detail, detail, detail]
+    };
+    let fields = ["d", "f", "p"]
+        .iter()
+        .zip(details)
+        .map(|(name, detail)| {
+            FieldDefinition::new(
+                *name,
+                FieldType::Keyword,
+                Cardinality::Multi,
+                FieldOptions::new(true, true, false),
+            )
+            .with_normalizer("keyword")
+            .with_postings_detail(detail)
+        })
+        .collect();
+    Schema::new(fields, None).expect("keyword schema")
+}
+
+/// Five-state boundary schema: d/f/p Multi Text (all five states are valid
+/// under the existing Multi contract) with the selected detail.
+fn boundary_schema(detail: PostingsDetail) -> Schema {
+    let details = if detail == PostingsDetail::Positions {
+        [
+            PostingsDetail::Docs,
+            PostingsDetail::DocsAndFreqs,
+            PostingsDetail::Positions,
+        ]
+    } else {
+        [detail, detail, detail]
+    };
+    let mut fields: Vec<FieldDefinition> = ["d", "f", "p"]
+        .iter()
+        .zip(details)
+        .map(|(name, detail)| {
+            FieldDefinition::new(
+                *name,
+                FieldType::Text,
+                Cardinality::Multi,
+                FieldOptions::new(true, true, false),
+            )
+            .with_analyzer("standard_folded")
+            .with_postings_detail(detail)
+        })
+        .collect();
+    fields.push(FieldDefinition::new(
+        "n",
+        FieldType::I64,
+        Cardinality::Single,
+        FieldOptions::new(false, true, true),
+    ));
+    Schema::new(fields, None).expect("boundary schema")
 }

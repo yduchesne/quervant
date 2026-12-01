@@ -508,3 +508,6 @@ fn synthesize_legacy_state(
     }
     Ok(MutationStateV1::from_parts(rows, BTreeMap::new()))
 }
+
+#[cfg(test)]
+mod perf07e_tests;
