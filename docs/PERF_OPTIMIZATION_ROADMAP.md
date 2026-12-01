@@ -919,7 +919,7 @@ unmeasured. Standalone remote `compact()` followed by a mutation-free
 `commit()` is still a separately deferred lifecycle issue. See
 [PERF07C_F1_EXECUTION_REPORT.md](pr-artifacts/perf-07-c-f1/PERF07C_F1_EXECUTION_REPORT.md).
 
-### PERF-07-E status — explicit per-field postings detail (2026-12-01, IMPLEMENTED; LOCAL ACCEPTANCE NOT COMPLETE)
+### PERF-07-E status — explicit per-field postings detail (2026-12-01, LOCALLY ACCEPTED; CI/REVIEW PENDING)
 
 **Work in progress on `dev/perf-07-e`. Local acceptance is NOT complete.**
 `PostingsDetail::{Docs, DocsAndFreqs, Positions}` is implemented end-to-end
@@ -931,9 +931,14 @@ points, the `LeafData::DocsOnly` generic membership path, route decline,
 query-mutation selection, and the reduced-schema cursor fingerprint. The frozen
 pre-E default segment/schema byte witness is captured and asserted byte-identical.
 
-Fourteen of the required 27 library bodies exist and pass assertion-complete
-(A01–A03, F01–F08, W01, M06's two bodies). Twelve remain: Q01–Q08, M01–M05 and
-P01, plus the three real-boundary bodies. The repair-and-completion amendment additionally fixed three production
+All **27** required library bodies and all three real-boundary bodies
+(I01, I02, RF01) exist and pass. `TESTED_E` =
+`6773eb583d1a8d74ef7a58d50775520f301a27d6` (tree
+`b92f903cb090dc6245bacacb68f0686118d000bc`). T01–T07 and QA01–QA19 pass on that
+source, including the pinned RustFS group (RF01 30/26/3/12/1 with provider pairs
+1→1, 2→2, 1→1) and workspace line coverage 94.50% default / 94.23%
+all-features (branches 88.77% / 88.60%). Hosted CI and independent review are
+pending; no performance claim is made. The repair-and-completion amendment additionally fixed three production
 defects (compaction liveness/empty output, encoder restart ordering, decoder
 semantic precedence) and completed the F02–F05 subrows. The remaining inventory - F08, Q01-Q08,
 M01-M06, P01 and the three real-boundary bodies I01, I02, RF01 - plus the

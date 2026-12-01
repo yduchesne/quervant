@@ -973,7 +973,7 @@ writer-throughput result. Full-corpus index-size figures in the A5 report are
 source-model projections; PERF-06-A6 owns actual benchmark-corpus sizes and warm
 qualification.
 
-## PERF-07-E explicit per-field postings detail (implemented; local acceptance NOT complete)
+## PERF-07-E explicit per-field postings detail (implemented; locally accepted, CI/review pending)
 
 **Problem.** Before E, every indexed Text/Keyword field retained a full positional
 occurrence stream even when an application only needed membership or true term

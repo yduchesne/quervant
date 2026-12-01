@@ -345,7 +345,72 @@ Findings handled strictly inside the fixed contract:
 2. `tests/common/perf07e.rs` and I01/I02/RF01.
 3. `TESTED_E`, T01–T07, QA01–QA19 and both coverage regimes.
 
+## 5g. Completion: all 27 library bodies and the three real boundaries (2026-12-01)
+
+`TESTED_E` = `6773eb583d1a8d74ef7a58d50775520f301a27d6`, tree
+`b92f903cb090dc6245bacacb68f0686118d000bc`. The library inventory is the full
+**27** prescribed bodies and the three integration bodies exist at file scope
+with their exact prescribed names.
+
+### Bodies added in this stage
+
+| Body | Scope |
+| --- | --- |
+| Q04 | real unscored generic evaluator + count visitor on a Docs fixture; exact work (12/12 all-live, 11/11 masked), exact candidate peaks via typed one-under cap pairs (9/384, 3/48, 6/256, 2/32), scanned-limit rejection before any callback, three real corruption variants with zero callbacks and healthy recovery, and the measured cancellation schedule 1..=P (0<P<=256) |
+| Q06 | one public six-slot batch with ordered outcomes, local capability failures, the slot-4 group `[0]`/`Sum(Signed(50))`, plus six real `execute_slot` retained-amount checks (`1103+12F`, `137`, `3446+36F`) each released to zero |
+| I01 | real `FsDirectory` lifecycle with fresh reopens, held g1 PIT, real compaction and the explicit no-op commit, byte-identical original objects — **30/26/3/12/1** |
+| I02 | genuine pre-norms fixture unchanged, mixed g2 generation, three oracle views, real compaction to one current-default segment — **21/87/0**, immutable originals verified |
+| RF01 | real pinned RustFS with four absent workspaces, cold bootstraps, compact→absent-key-tombstone publication to g4, cold g4 reopen — **30/26/3/12/1** and provider pairs **1→1, 2→2, 1→1** |
+
+Findings handled inside the fixed contract: the public batch needs an explicit
+`BudgetPolicy` with batch aggregate ceilings; a Docs field must be excluded from
+the statistics field list (masked statistics would otherwise read postings); the
+evaluator releases its reservations before returning, so the exact peak is pinned
+through the one-under cap pair's `requested` value; and RF01 must reuse one remote
+key prefix across all four workspace suffixes.
+
+### Terminal gates on `TESTED_E` (all PASS)
+
+| Gate | Command | Result |
+| --- | --- | --- |
+| T01 | `cargo +1.98.1 test -p quervant-core --lib perf07e_ -- --nocapture --test-threads=1` | 27 selected / 27 passed / 0 failed / 0 ignored |
+| T02 | same with `--test-threads=8` | 27 selected / 27 passed |
+| T03 | `cargo +1.98.1 test -p quervant-core --test perf06_c2_physical perf07e_i01_real_fs_postings_detail_lifecycle -- --exact --nocapture --test-threads=1` | 1 passed; 30/26/3/12/1 |
+| T04 | `cargo +1.98.1 test -p quervant-core --test pr07_compatibility perf07e_i02_legacy_mixed_default_capabilities_compact -- --exact --nocapture --test-threads=1` | 1 passed; 21/87/0 |
+| T05 | `cargo +1.98.1 test -p quervant-core --all-features --test pr15g_b_rustfs -- --ignored --nocapture --test-threads=1` | **6 passed** including RF01 with its exact counters and provider pairs |
+| T06 | `cargo +1.98.1 test -p quervant-core --all-features --test perf06_b1_rustfs -- --ignored --nocapture --test-threads=1` | 1 passed |
+| T07 | `cargo +1.98.1 test -p quervant-core --all-features --test pr13_remote_proxy -- --ignored --nocapture --test-threads=1` | 7 passed |
+
+Service topology: runtime `podman`, image
+`rustfs/rustfs@sha256:1803faef57627e2d9c2e7d89d655d712ddded5389040054987163043fecb6a3c`,
+container `ffd15ae384f74da36badeb0ed957a6ca1748193ac98194201f43e17fbc036c46`,
+endpoint `http://127.0.0.1:19007`, region `us-east-1`, task-unique bucket, health
+probe 1. The session trap removed the exact captured container and confirmed its
+absence.
+
+| QA | Command | Result |
+| --- | --- | --- |
+| QA01/QA02 | `fmt --all -- --check` on 1.98.1 / 1.85.0 | PASS |
+| QA03/QA04 | `clippy --workspace --all-targets [--all-features] -D warnings` on 1.98.1 | PASS |
+| QA05/QA06 | same on 1.85.0 | PASS |
+| QA07–QA10 | `test --workspace --all-targets [--all-features]` on 1.98.1 / 1.85.0 | PASS, no failed binaries |
+| QA11 | `llvm-cov --workspace --all-targets --fail-under-lines 85` | PASS, **Lines 94.50%** (branches 88.77%) |
+| QA12 | same with `--all-features` | PASS, **Lines 94.23%** (branches 88.60%) |
+| QA13/QA14 | `doc --workspace [--all-features] --no-deps` | PASS |
+| QA15 | `bench --workspace --no-run` | PASS (compilation only) |
+| QA16 | `test --locked --manifest-path benchmarks/pr15d/adapters/quervant/Cargo.toml` | PASS |
+| QA17 | `bash benchmarks/scripts/test-scripts.sh` | PASS |
+| QA18/QA19 | `check --locked --manifest-path benchmarks/pr15i_b/selected_probe/Cargo.toml` on 1.98.1 / 1.85.0 | PASS |
+
+Branch coverage is reported as measured (llvm-cov reported a branch column).
+No timing, throughput or speedup claim is made.
+
 ## 6. Open items and blockers
+
+**Resolved:** the complete implementation and acceptance inventory now passes.
+Remaining non-local items only: hosted CI observation and independent review.
+
+_Legacy list retained for provenance:_
 
 1. Implement the 16 missing library bodies: F08, Q01-Q08, M01-M06, P01.
 2. Create `tests/common/perf07e.rs` and the I01/I02/RF01 bodies with their exact

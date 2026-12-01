@@ -355,3 +355,17 @@ C-F1 also corrects the earlier coverage-label misreading: the original
   continuation checks, provider pairs 1→1, 2→2, 1→1.
 - **No performance claim:** D performs no benchmark or timing campaign and
   PERF-07-I remains the qualification owner.
+
+## PERF-07-E test harness (per-field postings detail)
+
+The E acceptance inventory is `docs/pr-artifacts/perf-07-e/acceptance-inventory.md`;
+the binding plans are the two `PERF07E_*` documents in the same directory. The 27
+library bodies live in `contract/schema.rs`, `search/plan.rs`,
+`search/unified_cursor.rs`, `segment/perf07e_tests.rs`, `search/perf07e_tests.rs`,
+`index/perf07e_tests.rs` and the private `execute`/`batch` E submodules. The
+real-boundary bodies are `perf07e_i01_real_fs_postings_detail_lifecycle`,
+`perf07e_i02_legacy_mixed_default_capabilities_compact` and
+`perf07e_rf01_real_rustfs_postings_detail_lifecycle`, sharing
+`tests/common/perf07e.rs` (fixture V plus the literal oracle). `RF01` is ignored
+by default and runs only against the pinned RustFS image through the documented
+service script.
