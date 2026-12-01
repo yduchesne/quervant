@@ -3981,303 +3981,299 @@ fn perf07d_i01_real_fs_demand_mutations_pit_compaction() {
 #[path = "common/perf07e.rs"]
 mod perf07e;
 
-mod perf07e_i01 {
-    use super::perf07e::{self, Counts, ViewCase};
-    use super::*;
-    use quervant_core::index::IndexWriter;
+use perf07e::{Counts, ViewCase};
+use quervant_core::index::IndexWriter;
 
-    fn commit_docs(writer: &mut IndexWriter, documents: &[(&str, &str, i64)]) {
-        for (key_value, text, n) in documents {
-            writer
-                .insert(perf07e::document(key_value, text, *n))
-                .expect("insert");
-        }
-    }
-
-    fn segment_objects(index: &Index) -> Vec<(String, Vec<u8>)> {
-        let snapshot = index.snapshot();
-        snapshot
-            .segments()
-            .iter()
-            .map(|segment| {
-                (
-                    segment.meta().object_key().to_owned(),
-                    segment.bytes().to_vec(),
-                )
-            })
-            .collect()
-    }
-
-    /// Response equality excluding the process-local snapshot binding, which is
-    /// expected to differ between two independently opened snapshots.
-    fn assert_response_equivalent(left: &UnifiedResponse, right: &UnifiedResponse) {
-        assert_eq!(left.hits, right.hits, "held PIT hits");
-        assert_eq!(left.total_hits, right.total_hits, "held PIT total");
-        assert_eq!(left.generation, right.generation, "held PIT generation");
-        assert_eq!(left.view_ordinal, right.view_ordinal, "held PIT view");
-        assert_eq!(left.aggregation, right.aggregation, "held PIT aggregation");
-        match (&left.next_cursor, &right.next_cursor) {
-            (None, None) => {}
-            (Some(held), Some(original)) => {
-                assert_eq!(held.last_key(), original.last_key(), "held PIT cursor key");
-                assert_eq!(
-                    held.last_sort_values(),
-                    original.last_sort_values(),
-                    "held PIT cursor sort"
-                );
-                assert_eq!(
-                    held.last_score(),
-                    original.last_score(),
-                    "held PIT cursor score"
-                );
-            }
-            (held, original) => {
-                panic!("held PIT cursor presence differs: {held:?} vs {original:?}")
-            }
-        }
-    }
-
-    #[test]
-    fn perf07e_i01_real_fs_postings_detail_lifecycle() {
-        let temp = TempDir::new("perf07e-i01");
-        let schema = perf07e::schema();
-        let registry = AnalyzerRegistry::builtin();
-        let mut counts = Counts::default();
-
-        let directory = temp.directory();
-        let index = Index::create(Arc::clone(&directory), schema.clone(), registry.clone())
-            .expect("create");
-        let mut writer = index.writer().expect("writer");
-        commit_docs(
-            &mut writer,
-            &[
-                ("a", "alpha beta", 10),
-                ("b", "alpha alpha", 20),
-                ("c", "beta gamma", 30),
-            ],
-        );
-        let g1 = writer.commit().expect("commit g1");
-        assert_eq!(
-            (g1.generation, g1.documents, g1.segments_added, g1.no_op),
-            (1, 3, 1, false)
-        );
-        let g1_objects = segment_objects(&index);
-        // Phase 1: drop the creator and reopen from the real directory.
-        drop(writer);
-        drop(index);
-        let reopen = |tag: &str| {
-            let directory = Arc::new(FsDirectory::open(temp.path()).expect(tag));
-            Index::open_existing(directory, schema.clone(), registry.clone())
-                .unwrap_or_else(|error| panic!("{tag}: {error:?}"))
-        };
-        let g1_index = reopen("g1");
-        let g1_snapshot = g1_index.snapshot();
-        let g1_responses =
-            perf07e::verify_view(&g1_snapshot, &schema, ViewCase::G1, 1, &mut counts);
-        assert_eq!(
-            (
-                counts.successful_searches,
-                counts.per_hit_checks,
-                counts.cursor_checks,
-                counts.capability_errors
-            ),
-            (7, 7, 1, 3),
-            "G1 bundle"
-        );
-        // Phase 2: repeat only the complete two-page Docs walk on the held snapshot.
-        let repeat = perf07e::walk_docs_alpha(&g1_snapshot, &schema, ViewCase::G1, &mut counts);
-        assert_eq!(repeat.len(), 2);
-        assert_eq!(repeat[0], g1_responses[0]);
-        assert_eq!(repeat[1], g1_responses[1]);
-        let saved_token = g1_responses[0].next_cursor.clone().expect("saved token");
-        let pit = g1_index.pin().expect("pin g1");
-
-        // Phase 3: apply the g2 mutations and commit.
-        drop(g1_snapshot);
-        let mut writer = g1_index.writer().expect("writer");
+fn perf07e_i01_commit_docs(writer: &mut IndexWriter, documents: &[(&str, &str, i64)]) {
+    for (key_value, text, n) in documents {
         writer
-            .apply(MutationRequest::upsert(perf07e::document(
-                "b",
-                "gamma beta",
-                5,
-            )))
-            .expect("upsert b");
-        writer
-            .delete_keys_for_retention(&[DocumentKey::new("a").expect("key")], "perf07e-i01")
-            .expect("delete a");
-        writer
-            .insert(perf07e::document("d", "alpha beta alpha", 15))
-            .expect("insert d");
-        let g2 = writer.commit().expect("commit g2");
-        assert_eq!(
-            (g2.generation, g2.documents, g2.segments_added, g2.no_op),
-            (2, 2, 1, false)
-        );
-        drop(writer);
-        drop(g1_index);
-        let g2_index = reopen("g2");
-        let g2_snapshot = g2_index.snapshot();
-        assert_eq!(g2_snapshot.segment_count(), 2, "two physical segments");
-        let _g2_responses =
-            perf07e::verify_view(&g2_snapshot, &schema, ViewCase::EffectiveG2, 2, &mut counts);
-        assert_eq!(
-            (
-                counts.successful_searches,
-                counts.per_hit_checks,
-                counts.cursor_checks,
-                counts.capability_errors
-            ),
-            (15, 13, 2, 6),
-            "G2 bundle (includes the phase-2 repeat)"
-        );
-        // Phase 4: repeat the single Docs page and reject the stale g1 token.
-        let repeat =
-            perf07e::walk_docs_alpha(&g2_snapshot, &schema, ViewCase::EffectiveG2, &mut counts);
-        assert_eq!(repeat.len(), 1);
-        assert_eq!(repeat[0].hits[0].key.as_str(), "d");
-        let registry_for_stale = AnalyzerRegistry::builtin();
-        let searcher = UnifiedSearcher::new(
-            &g2_snapshot,
-            &schema,
-            &registry_for_stale,
-            SearchLimits::default(),
-        );
-        match searcher.search(
-            &UnifiedRequest {
-                demand: QueryDemand::NoScores,
-                sort: Sort::new(vec![SortField::new("n", SortDirection::Asc)]),
-                after: Some(saved_token),
-                ..UnifiedRequest::new(
-                    Query::Term {
-                        field: "d".to_owned(),
-                        value: FieldValue::Text("alpha".to_owned()),
-                    },
-                    TopK { limit: 1 },
-                )
-            },
-            &Budgets::new(),
-            &NeverCancel,
-        ) {
-            Err(SearchError::Query(quervant_core::contract::error::QueryError::InvalidQuery(
-                quervant_core::contract::error::InvalidQueryReason::CursorPitMismatch,
-            ))) => counts.stale_errors += 1,
-            other => panic!("stale token must be CursorPitMismatch, got {other:?}"),
-        }
-        drop(g2_snapshot);
-        drop(g2_index);
+            .insert(perf07e::document(key_value, text, *n))
+            .expect("insert");
+    }
+}
 
-        // Phase 5: real compaction, then an explicit no-op local commit.
-        let directory: Arc<dyn Directory> =
-            Arc::new(FsDirectory::open(temp.path()).expect("compact directory"));
-        let compact_index =
-            Index::open_existing(Arc::clone(&directory), schema.clone(), registry.clone())
-                .expect("reopen");
-        let mut writer = compact_index.writer().expect("writer");
-        let merged = writer.compact().expect("compact");
-        assert_eq!(
+fn perf07e_i01_segment_objects(index: &Index) -> Vec<(String, Vec<u8>)> {
+    let snapshot = index.snapshot();
+    snapshot
+        .segments()
+        .iter()
+        .map(|segment| {
             (
-                merged.generation,
-                merged.documents,
-                merged.segments_merged,
-                merged.no_op
-            ),
-            (3, 3, 2, false)
-        );
-        let noop = writer.commit().expect("no-op commit after compact");
-        assert_eq!(
-            (
-                noop.generation,
-                noop.documents,
-                noop.segments_added,
-                noop.no_op
-            ),
-            (3, 0, 0, true)
-        );
-        drop(writer);
-        drop(compact_index);
-        let compacted = reopen("compacted");
-        let compacted_snapshot = compacted.snapshot();
-        assert_eq!(compacted_snapshot.segment_count(), 1);
-        assert_eq!(compacted_snapshot.document_count(), 3);
-        perf07e::verify_view(
-            &compacted_snapshot,
-            &schema,
-            ViewCase::EffectiveG2,
-            3,
-            &mut counts,
-        );
-        // Phase 6: repeat the single Docs page on the compacted snapshot.
-        let repeat = perf07e::walk_docs_alpha(
-            &compacted_snapshot,
-            &schema,
-            ViewCase::EffectiveG2,
-            &mut counts,
-        );
-        assert_eq!(repeat[0].hits[0].key.as_str(), "d");
-        drop(compacted_snapshot);
-        drop(compacted);
+                segment.meta().object_key().to_owned(),
+                segment.bytes().to_vec(),
+            )
+        })
+        .collect()
+}
 
-        // Original immutable objects are unchanged by compaction.
-        for (object_key, bytes) in &g1_objects {
-            let key = quervant_core::storage::StorageKey::parse(object_key).expect("key");
-            let handle = directory.open_read(&key).expect("open original object");
-            let mut buffer = vec![0u8; handle.len() as usize];
-            let mut read = 0usize;
-            while read < buffer.len() {
-                let step = handle
-                    .read_at(read as u64, &mut buffer[read..])
-                    .expect("read");
-                if step == 0 {
-                    break;
-                }
-                read += step;
-            }
+/// Response equality excluding the process-local snapshot binding, which is
+/// expected to differ between two independently opened snapshots.
+fn perf07e_i01_assert_response_equivalent(left: &UnifiedResponse, right: &UnifiedResponse) {
+    assert_eq!(left.hits, right.hits, "held PIT hits");
+    assert_eq!(left.total_hits, right.total_hits, "held PIT total");
+    assert_eq!(left.generation, right.generation, "held PIT generation");
+    assert_eq!(left.view_ordinal, right.view_ordinal, "held PIT view");
+    assert_eq!(left.aggregation, right.aggregation, "held PIT aggregation");
+    match (&left.next_cursor, &right.next_cursor) {
+        (None, None) => {}
+        (Some(held), Some(original)) => {
+            assert_eq!(held.last_key(), original.last_key(), "held PIT cursor key");
             assert_eq!(
-                &buffer[..read],
-                bytes.as_slice(),
-                "original {object_key} unchanged"
+                held.last_sort_values(),
+                original.last_sort_values(),
+                "held PIT cursor sort"
+            );
+            assert_eq!(
+                held.last_score(),
+                original.last_score(),
+                "held PIT cursor score"
             );
         }
-
-        // Phase 7: the held g1 PIT still answers exactly as in phase 1.
-        let held = pit.snapshot();
-        let mut replay = Counts::default();
-        let mut held_responses = perf07e::verify_view(held, &schema, ViewCase::G1, 1, &mut replay);
-        for (replayed, original) in held_responses.iter_mut().zip(g1_responses.iter()) {
-            assert_response_equivalent(replayed, original);
+        (held, original) => {
+            panic!("held PIT cursor presence differs: {held:?} vs {original:?}")
         }
-        assert_eq!(replay.successful_searches, 7);
-        counts.successful_searches += replay.successful_searches;
-        counts.per_hit_checks += replay.per_hit_checks;
-        counts.cursor_checks += replay.cursor_checks;
-        counts.capability_errors += replay.capability_errors;
-        drop(pit);
+    }
+}
 
+#[test]
+fn perf07e_i01_real_fs_postings_detail_lifecycle() {
+    let temp = TempDir::new("perf07e-i01");
+    let schema = perf07e::schema();
+    let registry = AnalyzerRegistry::builtin();
+    let mut counts = Counts::default();
+
+    let directory = temp.directory();
+    let index =
+        Index::create(Arc::clone(&directory), schema.clone(), registry.clone()).expect("create");
+    let mut writer = index.writer().expect("writer");
+    perf07e_i01_commit_docs(
+        &mut writer,
+        &[
+            ("a", "alpha beta", 10),
+            ("b", "alpha alpha", 20),
+            ("c", "beta gamma", 30),
+        ],
+    );
+    let g1 = writer.commit().expect("commit g1");
+    assert_eq!(
+        (g1.generation, g1.documents, g1.segments_added, g1.no_op),
+        (1, 3, 1, false)
+    );
+    let g1_objects = perf07e_i01_segment_objects(&index);
+    // Phase 1: drop the creator and reopen from the real directory.
+    drop(writer);
+    drop(index);
+    let reopen = |tag: &str| {
+        let directory = Arc::new(FsDirectory::open(temp.path()).expect(tag));
+        Index::open_existing(directory, schema.clone(), registry.clone())
+            .unwrap_or_else(|error| panic!("{tag}: {error:?}"))
+    };
+    let g1_index = reopen("g1");
+    let g1_snapshot = g1_index.snapshot();
+    let g1_responses = perf07e::verify_view(&g1_snapshot, &schema, ViewCase::G1, 1, &mut counts);
+    assert_eq!(
+        (
+            counts.successful_searches,
+            counts.per_hit_checks,
+            counts.cursor_checks,
+            counts.capability_errors
+        ),
+        (7, 7, 1, 3),
+        "G1 bundle"
+    );
+    // Phase 2: repeat only the complete two-page Docs walk on the held snapshot.
+    let repeat = perf07e::walk_docs_alpha(&g1_snapshot, &schema, ViewCase::G1, &mut counts);
+    assert_eq!(repeat.len(), 2);
+    assert_eq!(repeat[0], g1_responses[0]);
+    assert_eq!(repeat[1], g1_responses[1]);
+    let saved_token = g1_responses[0].next_cursor.clone().expect("saved token");
+    let pit = g1_index.pin().expect("pin g1");
+
+    // Phase 3: apply the g2 mutations and commit.
+    drop(g1_snapshot);
+    let mut writer = g1_index.writer().expect("writer");
+    writer
+        .apply(MutationRequest::upsert(perf07e::document(
+            "b",
+            "gamma beta",
+            5,
+        )))
+        .expect("upsert b");
+    writer
+        .delete_keys_for_retention(&[DocumentKey::new("a").expect("key")], "perf07e-i01")
+        .expect("delete a");
+    writer
+        .insert(perf07e::document("d", "alpha beta alpha", 15))
+        .expect("insert d");
+    let g2 = writer.commit().expect("commit g2");
+    assert_eq!(
+        (g2.generation, g2.documents, g2.segments_added, g2.no_op),
+        (2, 2, 1, false)
+    );
+    drop(writer);
+    drop(g1_index);
+    let g2_index = reopen("g2");
+    let g2_snapshot = g2_index.snapshot();
+    assert_eq!(g2_snapshot.segment_count(), 2, "two physical segments");
+    let _g2_responses =
+        perf07e::verify_view(&g2_snapshot, &schema, ViewCase::EffectiveG2, 2, &mut counts);
+    assert_eq!(
+        (
+            counts.successful_searches,
+            counts.per_hit_checks,
+            counts.cursor_checks,
+            counts.capability_errors
+        ),
+        (15, 13, 2, 6),
+        "G2 bundle (includes the phase-2 repeat)"
+    );
+    // Phase 4: repeat the single Docs page and reject the stale g1 token.
+    let repeat =
+        perf07e::walk_docs_alpha(&g2_snapshot, &schema, ViewCase::EffectiveG2, &mut counts);
+    assert_eq!(repeat.len(), 1);
+    assert_eq!(repeat[0].hits[0].key.as_str(), "d");
+    let registry_for_stale = AnalyzerRegistry::builtin();
+    let searcher = UnifiedSearcher::new(
+        &g2_snapshot,
+        &schema,
+        &registry_for_stale,
+        SearchLimits::default(),
+    );
+    match searcher.search(
+        &UnifiedRequest {
+            demand: QueryDemand::NoScores,
+            sort: Sort::new(vec![SortField::new("n", SortDirection::Asc)]),
+            after: Some(saved_token),
+            ..UnifiedRequest::new(
+                Query::Term {
+                    field: "d".to_owned(),
+                    value: FieldValue::Text("alpha".to_owned()),
+                },
+                TopK { limit: 1 },
+            )
+        },
+        &Budgets::new(),
+        &NeverCancel,
+    ) {
+        Err(SearchError::Query(quervant_core::contract::error::QueryError::InvalidQuery(
+            quervant_core::contract::error::InvalidQueryReason::CursorPitMismatch,
+        ))) => counts.stale_errors += 1,
+        other => panic!("stale token must be CursorPitMismatch, got {other:?}"),
+    }
+    drop(g2_snapshot);
+    drop(g2_index);
+
+    // Phase 5: real compaction, then an explicit no-op local commit.
+    let directory: Arc<dyn Directory> =
+        Arc::new(FsDirectory::open(temp.path()).expect("compact directory"));
+    let compact_index =
+        Index::open_existing(Arc::clone(&directory), schema.clone(), registry.clone())
+            .expect("reopen");
+    let mut writer = compact_index.writer().expect("writer");
+    let merged = writer.compact().expect("compact");
+    assert_eq!(
+        (
+            merged.generation,
+            merged.documents,
+            merged.segments_merged,
+            merged.no_op
+        ),
+        (3, 3, 2, false)
+    );
+    let noop = writer.commit().expect("no-op commit after compact");
+    assert_eq!(
+        (
+            noop.generation,
+            noop.documents,
+            noop.segments_added,
+            noop.no_op
+        ),
+        (3, 0, 0, true)
+    );
+    drop(writer);
+    drop(compact_index);
+    let compacted = reopen("compacted");
+    let compacted_snapshot = compacted.snapshot();
+    assert_eq!(compacted_snapshot.segment_count(), 1);
+    assert_eq!(compacted_snapshot.document_count(), 3);
+    perf07e::verify_view(
+        &compacted_snapshot,
+        &schema,
+        ViewCase::EffectiveG2,
+        3,
+        &mut counts,
+    );
+    // Phase 6: repeat the single Docs page on the compacted snapshot.
+    let repeat = perf07e::walk_docs_alpha(
+        &compacted_snapshot,
+        &schema,
+        ViewCase::EffectiveG2,
+        &mut counts,
+    );
+    assert_eq!(repeat[0].hits[0].key.as_str(), "d");
+    drop(compacted_snapshot);
+    drop(compacted);
+
+    // Original immutable objects are unchanged by compaction.
+    for (object_key, bytes) in &g1_objects {
+        let key = quervant_core::storage::StorageKey::parse(object_key).expect("key");
+        let handle = directory.open_read(&key).expect("open original object");
+        let mut buffer = vec![0u8; handle.len() as usize];
+        let mut read = 0usize;
+        while read < buffer.len() {
+            let step = handle
+                .read_at(read as u64, &mut buffer[read..])
+                .expect("read");
+            if step == 0 {
+                break;
+            }
+            read += step;
+        }
         assert_eq!(
-            (
-                counts.successful_searches,
-                counts.per_hit_checks,
-                counts.cursor_checks,
-                counts.capability_errors,
-                counts.stale_errors
-            ),
-            (30, 26, 3, 12, 1),
-            "I01 fixed lifecycle counters"
+            &buffer[..read],
+            bytes.as_slice(),
+            "original {object_key} unchanged"
         );
-        drop(directory);
-        drop(temp);
-        assert!(
-            !std::path::Path::new(&std::env::temp_dir())
-                .join("unused")
-                .exists()
-        );
-        println!(
-            "PERF07E_I01_PASS successes={} hit_checks={} cursor_checks={} capability_errors={} stale_errors={}",
+    }
+
+    // Phase 7: the held g1 PIT still answers exactly as in phase 1.
+    let held = pit.snapshot();
+    let mut replay = Counts::default();
+    let mut held_responses = perf07e::verify_view(held, &schema, ViewCase::G1, 1, &mut replay);
+    for (replayed, original) in held_responses.iter_mut().zip(g1_responses.iter()) {
+        perf07e_i01_assert_response_equivalent(replayed, original);
+    }
+    assert_eq!(replay.successful_searches, 7);
+    counts.successful_searches += replay.successful_searches;
+    counts.per_hit_checks += replay.per_hit_checks;
+    counts.cursor_checks += replay.cursor_checks;
+    counts.capability_errors += replay.capability_errors;
+    drop(pit);
+
+    assert_eq!(
+        (
             counts.successful_searches,
             counts.per_hit_checks,
             counts.cursor_checks,
             counts.capability_errors,
             counts.stale_errors
-        );
-    }
+        ),
+        (30, 26, 3, 12, 1),
+        "I01 fixed lifecycle counters"
+    );
+    drop(directory);
+    drop(temp);
+    assert!(
+        !std::path::Path::new(&std::env::temp_dir())
+            .join("unused")
+            .exists()
+    );
+    println!(
+        "PERF07E_I01_PASS successes={} hit_checks={} cursor_checks={} capability_errors={} stale_errors={}",
+        counts.successful_searches,
+        counts.per_hit_checks,
+        counts.cursor_checks,
+        counts.capability_errors,
+        counts.stale_errors
+    );
 }
