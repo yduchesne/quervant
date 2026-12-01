@@ -1,0 +1,40 @@
+{
+  "after": {
+    "head": "5624c039df0181f748652f3f6acf9ecd6064f4ee",
+    "tracked_status": "",
+    "tree": "a07f06cda385ee9510843e20725f852c9aea7047",
+    "unexpected_untracked": [],
+    "untracked_paths": [
+      "docs/pr-artifacts/perf-06-b/evidence/f2-ci-status.txt"
+    ]
+  },
+  "argv": [
+    "cargo",
+    "+1.98.1",
+    "bench",
+    "--workspace",
+    "--no-run"
+  ],
+  "before": {
+    "head": "5624c039df0181f748652f3f6acf9ecd6064f4ee",
+    "tracked_status": "",
+    "tree": "a07f06cda385ee9510843e20725f852c9aea7047",
+    "unexpected_untracked": [],
+    "untracked_paths": [
+      "docs/pr-artifacts/perf-06-b/evidence/f2-ci-status.txt"
+    ]
+  },
+  "command_executed": true,
+  "command_returncode": 0,
+  "cwd": "/home/yduchesne/Dev/Github/yduchesne/quervant",
+  "error": null,
+  "finished_utc": "2026-12-01T01:48:21.873704+00:00",
+  "immutable_source_verified": true,
+  "label": "qa15",
+  "raw_bytes": 1382,
+  "raw_file": "qa15.raw",
+  "raw_sha256": "4a953c6305f64762764a88fdf2e120864fe06ce407bf2b0c3ce23b20846fcf0d",
+  "recorder_sha256": "987e0330a3840c4567176668d4d96c805409ac8b21a762669115870429ff80a7",
+  "started_utc": "2026-12-01T01:47:31.727914+00:00",
+  "wrapper_exit": 0
+}
