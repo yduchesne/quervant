@@ -24,7 +24,9 @@ Legend:
 | S2 (F06, F08) | `dba317a` |
 | S3 (W01, M06) | `eb06dd8`, `88d5dd0` |
 | S3 review corrections (§3–§6) | `0d98180` |
-| M04 | this checkpoint |
+| M04 | `be0f59c` |
+| M01/M02/M03/M05/P01 | `24128f9` |
+| Q01 | this checkpoint |
 | `CHECKPOINT_E` | `e6541c27766ae9823138755a8e1e11f365edf89f` (tree `6f92b585c971e632db9226cfdda1855409bf93a9`; documentation only after `0aa94cd`) |
 | Continuation start | `CHECKPOINT_E`; continuation file `PERF07E_CHECKPOINT_REVIEW_AND_CONTINUATION.md` copied into this directory |
 | Frozen fixtures | `default-text.segment` 1006 B `d448d8b2…8af234`; `default-text.schema` 80 B `47393ac1…59e79` (unchanged, re-verified) |
@@ -60,7 +62,7 @@ the complete W01 corpus are still missing, so its acceptance cell stays open.
 | F07 | `perf07e_f07_manifest_feature_correspondence` | PRESENT | audited against the original copy table (schema vs outer/embedded both directions, reference, optional-only E, unknown version, zero-segment reduced) | PASS | PASS |
 | F08 | `perf07e_f08_detail_limits_certificates_and_owners` | PRESENT | complete: prescribed measurement vocabulary with independent resets, partial/no-EOF/cancel-resume histories and their exact E/B tuples, real 31-byte Positions error fixture, same-owner retry, sibling fields, identical-bytes independent owner, two-reader last-owner release, refusal/sticky, decoded-entry and allocation boundaries, facade-wrapped DF/P preflights | PASS | PASS |
 | W01 | `perf07e_w01_writer_omission_norms_and_values` | PRESENT | complete: both corpora with the literal n table, canonical ids d0/f1/n2/p3, whole stored maps plus Fields/Source projections, DF empty occurrences, P (doc_id,freq) pairs, complete Docs payload literals, five-state Source vectors, absent-only stored/Fields/Source | PASS | PASS |
-| Q01 | `perf07e_q01_request_operator_detail_matrix` | NOT STARTED | — | NOT RUN | NOT MET |
+| Q01 | `perf07e_q01_request_operator_detail_matrix` | PRESENT | complete: the 45-case operator x field x demand matrix with literal memberships/projections and independent f64 scores, absent terms, populated phrases with independent per-key contributions, the empty snapshot, zero-analyzed-token rows on an english schema, and the all-alpha-deleted subrow | PASS | PASS |
 | Q02 | `perf07e_q02_boolean_polarity_and_typed_siblings` | NOT STARTED | — | NOT RUN | NOT MET |
 | Q03 | `perf07e_q03_validation_precedence_before_io` | NOT STARTED | — | NOT RUN | NOT MET |
 | Q04 | `perf07e_q04_docs_executor_limits_cancel_and_corruption` | NOT STARTED | — | NOT RUN | NOT MET |
@@ -77,16 +79,16 @@ the complete W01 corpus are still missing, so its acceptance cell stays open.
 | M04 | `perf07e_m04_existing_index_detail_change_rejected` | PRESENT | six ordered detail transitions plus default-legacy→reduced: exact `SchemaMismatch`, untouched CURRENT, original-schema recovery | PASS | PASS |
 | P01 | `perf07e_p01_patch_reconstruction_preserves_detail` | NOT STARTED | — | NOT RUN | NOT MET |
 
-Count after the S3 review corrections: **14 present, 13 absent**.
-Present: A01–A03, F01–F08, W01, M06 (one canonical body) and M04.
-Absent: Q01–Q08, M01–M03, M05, P01.
+Count after the S3 review corrections and the continuation: **20 present, 7 absent**.
+Present: A01–A03, F01–F08, W01, M01–M06 (one canonical M06), P01 and Q01.
+Absent: Q02, Q03, Q04, Q05, Q06, Q07, Q08.
 The 27-body inventory is unchanged; M06 is one registration.
 
 ### 2.1 Implementation-state summary
 
 | State | Count |
 | --- | ---: |
-| Bodies present and assertion-complete | 14 (A01–A03, F01–F08, W01, M06, M04) |
+| Bodies present and assertion-complete | 20 |
 | Bodies present but incomplete | 0 |
 | Bodies absent | 16 |
 

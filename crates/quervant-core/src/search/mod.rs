@@ -250,3 +250,6 @@ mod tests {
         assert_eq!(response.view_ordinal, 0);
     }
 }
+
+#[cfg(test)]
+mod perf07e_tests;

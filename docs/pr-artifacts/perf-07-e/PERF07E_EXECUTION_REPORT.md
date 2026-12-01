@@ -288,6 +288,32 @@ M01–M03, M05 and P01.
 `LOCAL_READY`/`REMOTE_READY` remain false; no coverage figure, service topology
 or performance claim is reported.
 
+## 5e. Continuation: M/P bodies and Q01 (2026-12-01)
+
+After the S3 review corrections the remaining order was continued. Commits
+`24128f9` (M01/M02/M03/M05/P01) and this checkpoint (Q01) add six bodies:
+
+| Body | Result |
+| --- | --- |
+| M01 | lifecycle V g1 (3 docs, one segment) → g2 (upsert/delete/insert → 2 segments, 5 physical, 3 live) → real compact (1 segment) with all three details, per-key norms `b2/c2/d3`, remapped `alpha` occurrences `(0,1,0,0,5),(2,1,0,11,16)`, complete projection and an unchanged held g1 PIT |
+| M02 | two committed indexed-only (not stored) segments → compact; frequencies `a2/b1`, `1/1`, norms `a3/b2`, numeric order b/a, phrase matches b only; STORED is never consulted |
+| M03 | `DuringPostings`/`BeforeEncode`/`BeforePublish` cancellation at occurrence 1 with a Drop-reset hook: exact `Cancelled`, unchanged CURRENT/generation/visibility/PIT, one retry to the correct output. E bodies now compact through a per-call flag because the public helper's process-wide static is permanently set by the test hook |
+| M05 | E Docs manifest/reference → valid E DF segment reaches the schema comparison (`SchemaMismatch`, exact detail); E DF reference claiming E → non-E default segment fails the feature comparison first (`CorruptCommittedState`, exact detail); both recover after republishing the original manifest |
+| P01 | stored and indexed-only patch semantics for both reduced modes, `UnrecoverableField` with atomic preservation, and `SourceMismatch`/`field=None` precedence in `reconstruct_from_segment` |
+| Q01 | the 45-case operator × field × demand matrix (Term/Prefix/Glob/Regex/Fuzzy), absent terms, four populated phrases with independent per-key BM25 contributions, the empty snapshot, zero-analyzed-token rows on an english schema, and the all-alpha-deleted subrow |
+
+`cargo +1.98.1 test -p quervant-core --lib perf07e_ --list` now reports **20**
+names; the library inventory target is 27, so Q02–Q08 remain absent.
+
+### Remaining delta
+
+1. Q02–Q08: Boolean/typed siblings, validation precedence (index module),
+   executor limits/cancellation (private `execute` submodule), query-mutation
+   selection, batch (private `batch` submodule), pagination/binding, and legacy
+   API/route preservation.
+2. `tests/common/perf07e.rs` and I01/I02/RF01.
+3. `TESTED_E`, T01–T07, QA01–QA19 and both coverage regimes.
+
 ## 6. Open items and blockers
 
 1. Implement the 16 missing library bodies: F08, Q01-Q08, M01-M06, P01.
