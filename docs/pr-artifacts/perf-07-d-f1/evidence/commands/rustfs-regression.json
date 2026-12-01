@@ -1,0 +1,59 @@
+{
+  "after": {
+    "head": "62a98dab550436fcc97bf4827f58c48c2c76a75b",
+    "tracked_status": "",
+    "tree": "ff2f797cdb34393eac94af5417c95ff9af1e69bd",
+    "unexpected_untracked": [],
+    "untracked_paths": [
+      "docs/pr-artifacts/perf-06-b/evidence/f2-ci-status.txt",
+      "docs/pr-artifacts/perf-07-d-f1/PERF07D_F1_DETAILED_FIX_PLAN.md",
+      "docs/pr-artifacts/perf-07-d-f1/evidence/scripts/read_coverage_totals.py",
+      "docs/pr-artifacts/perf-07-d-f1/evidence/scripts/record_command.py"
+    ]
+  },
+  "argv": [
+    "env",
+    "QUERVANT_RUSTFS_ENDPOINT=http://127.0.0.1:19007",
+    "QUERVANT_RUSTFS_REGION=us-east-1",
+    "QUERVANT_RUSTFS_BUCKET=quervant-perf07df1-1796060310-2629646",
+    "QUERVANT_RUSTFS_ACCESS_KEY=quervanttest",
+    "QUERVANT_RUSTFS_SECRET_KEY=quervantsecret",
+    "cargo",
+    "+1.98.1",
+    "test",
+    "-p",
+    "quervant-core",
+    "--all-features",
+    "--test",
+    "perf06_b1_rustfs",
+    "--",
+    "--ignored",
+    "--nocapture",
+    "--test-threads=1"
+  ],
+  "before": {
+    "head": "62a98dab550436fcc97bf4827f58c48c2c76a75b",
+    "tracked_status": "",
+    "tree": "ff2f797cdb34393eac94af5417c95ff9af1e69bd",
+    "unexpected_untracked": [],
+    "untracked_paths": [
+      "docs/pr-artifacts/perf-06-b/evidence/f2-ci-status.txt",
+      "docs/pr-artifacts/perf-07-d-f1/PERF07D_F1_DETAILED_FIX_PLAN.md",
+      "docs/pr-artifacts/perf-07-d-f1/evidence/scripts/read_coverage_totals.py",
+      "docs/pr-artifacts/perf-07-d-f1/evidence/scripts/record_command.py"
+    ]
+  },
+  "command_executed": true,
+  "command_returncode": 0,
+  "cwd": "/home/yduchesne/Dev/Github/yduchesne/quervant",
+  "error": null,
+  "finished_utc": "2026-11-30T17:39:48.674063+00:00",
+  "immutable_source_verified": true,
+  "label": "rustfs-regression",
+  "raw_bytes": 448,
+  "raw_file": "rustfs-regression.raw",
+  "raw_sha256": "2ba7d58dd0a91395e51b400cf5c5b8f8a5e7158fd4f0cdcb67897c541dcbc5a8",
+  "recorder_sha256": "987e0330a3840c4567176668d4d96c805409ac8b21a762669115870429ff80a7",
+  "started_utc": "2026-11-30T17:39:45.616468+00:00",
+  "wrapper_exit": 0
+}

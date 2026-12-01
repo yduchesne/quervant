@@ -1,0 +1,8 @@
+runtime: podman 4.9.3
+image: rustfs/rustfs@sha256:1803faef57627e2d9c2e7d89d655d712ddded5389040054987163043fecb6a3c
+endpoint: http://127.0.0.1:19007
+region: us-east-1
+health: GET /health, first attempt success
+credentials: disposable quervanttest / quervantsecret (existing CI pattern)
+container: per-run task-owned name quervant-perf07d-<utc>-<pid>
+bucket: per-run task-owned name quervant-perf07d-<utc>-<pid>

@@ -885,6 +885,7 @@ fn b13e_batch_and_standalone_parity() {
                     top_k: request.top_k,
                     projection: request.projection,
                     after: None,
+                    demand: quervant_core::contract::result::QueryDemand::Legacy,
                 },
                 &Budgets::new(),
                 &CancellationFlag::new(),

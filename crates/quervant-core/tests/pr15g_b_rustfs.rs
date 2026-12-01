@@ -11,6 +11,7 @@ use quervant_core::analysis::{AnalyzerRegistry, CancellationFlag};
 use quervant_core::contract::budget::Budgets;
 use quervant_core::contract::document::{Cardinality, Document, DocumentKey, FieldValues};
 use quervant_core::contract::query::Query;
+use quervant_core::contract::result::QueryDemand;
 use quervant_core::contract::result::{Projection, Sort, SortDirection, SortField, TopK};
 use quervant_core::contract::schema::{FieldDefinition, FieldOptions, Schema};
 use quervant_core::contract::value::{FieldType, FieldValue};
@@ -1285,5 +1286,565 @@ fn perf07c_rf01_real_rustfs_effective_live_pit_mutations() {
                 compacted_workspace.display()
             )
         });
+    });
+}
+
+fn perf07d_rf01_walk(
+    snapshot: &quervant_core::index::ReaderSnapshot,
+    query: Query,
+    top_k: usize,
+    expected: &[(&str, &str, i64, f64)],
+    cursors: &mut usize,
+    responses: &mut Vec<UnifiedResponse>,
+    hits: &mut usize,
+) {
+    use quervant_core::search::SortValue;
+    let pages = expected.len().div_ceil(top_k).max(1);
+    let mut after = None;
+    for page in 0..pages {
+        let start = page * top_k;
+        let end = (start + top_k).min(expected.len());
+        let mut request = request(query.clone(), perf07b_n_sort(SortDirection::Asc), top_k);
+        request.demand = QueryDemand::NoScores;
+        request.after = after;
+        let response = search(snapshot, &request);
+        assert_eq!(response.total_hits, expected.len() as u64);
+        assert_eq!(response.generation, snapshot.generation());
+        assert_eq!(response.view_ordinal, snapshot.view_ordinal());
+        assert!(response.aggregation.is_none());
+        assert_eq!(
+            response
+                .hits
+                .iter()
+                .map(|hit| hit.key.as_str())
+                .collect::<Vec<_>>(),
+            expected[start..end]
+                .iter()
+                .map(|(key, _, _, _)| *key)
+                .collect::<Vec<_>>()
+        );
+        for (rank, hit) in (start..).zip(response.hits.iter()) {
+            let (key, title, n, _) = expected[rank];
+            assert_eq!(hit.key.as_str(), key);
+            assert_eq!(hit.fields, perf07c_rf01_fields(title, n));
+            assert_eq!(hit.score, None, "RF01 NoScores {key}");
+            *hits += 1;
+        }
+        if let Some(cursor) = &response.next_cursor {
+            let (last_key, _, last_n, _) = expected[end - 1];
+            assert_eq!(cursor.snapshot_binding(), snapshot.binding_id());
+            assert_eq!(cursor.last_key().as_str(), last_key);
+            assert_eq!(
+                cursor.last_sort_values(),
+                &[SortValue::Value(FieldValue::I64(last_n))]
+            );
+            assert_eq!(cursor.last_score(), None);
+            *cursors += 1;
+        }
+        after = response.next_cursor.clone();
+        responses.push(response);
+    }
+    assert!(after.is_none());
+}
+
+fn perf07d_rf01_count(snapshot: &quervant_core::index::ReaderSnapshot, query: Query, total: u64) {
+    let response = search(snapshot, &UnifiedRequest::count_only(query));
+    assert_eq!(response.total_hits, total);
+    assert!(response.hits.is_empty());
+    assert!(response.next_cursor.is_none());
+    assert!(response.aggregation.is_none());
+    assert_eq!(response.generation, snapshot.generation());
+    assert_eq!(response.view_ordinal, snapshot.view_ordinal());
+}
+#[test]
+#[ignore = "requires a running pinned RustFS instance"]
+fn perf07d_rf01_real_rustfs_demand_cold_and_pit() {
+    run(async {
+        use quervant_core::contract::document::{MutationIntent, MutationRequest};
+        use quervant_core::contract::error::{InvalidQueryReason, QueryError};
+        use quervant_core::search::SearchError;
+
+        let (endpoint, bucket, access, secret, region) = require_env();
+        let store = Arc::new(
+            S3ObjectStore::new(S3Config::rustfs(endpoint, region, bucket, access, secret))
+                .expect("config"),
+        );
+        store.create_bucket_if_absent().await.expect("bucket");
+        let run = run_id();
+        let prefix = format!("perf07d/rf01-{}-{}", std::process::id(), run);
+        let workspace_for = |suffix: &str| {
+            std::env::temp_dir().join(format!(
+                "quervant-perf07d-rf01-{}-{run}-{suffix}",
+                std::process::id()
+            ))
+        };
+        let config_for = |suffix: &str| {
+            RemoteConfig::new(
+                RemoteKeyPrefix::parse(prefix.clone()).expect("prefix"),
+                workspace_for(suffix),
+            )
+        };
+        {
+            let config = config_for("initial");
+            let workspace = config.workspace_root().to_path_buf();
+            let index = RemoteIndex::create(
+                Arc::clone(&store),
+                config.clone(),
+                schema(),
+                registry(),
+                IndexLimits::default(),
+            )
+            .await
+            .expect("create");
+            {
+                let mut writer = index.writer().await.expect("writer");
+                writer.insert(document("a", "alpha", 1)).expect("a");
+                writer.insert(document("b", "alpha alpha", 2)).expect("b");
+                writer.insert(document("c", "beta", 3)).expect("c");
+                assert_eq!(writer.commit().await.expect("commit").generation, 1);
+            }
+            drop(index);
+            std::fs::remove_dir_all(&workspace).expect("remove initial workspace");
+        }
+        let g1_config = config_for("g1");
+        let g1_workspace = g1_config.workspace_root().to_path_buf();
+        let reopened = RemoteIndex::open_existing(
+            Arc::clone(&store),
+            g1_config,
+            schema(),
+            registry(),
+            IndexLimits::default(),
+        )
+        .await
+        .expect("cold reopen g1");
+        assert_eq!(reopened.generation(), Some(1));
+        let old_pit = reopened.pin().expect("old PIT");
+        let old = Arc::clone(old_pit.snapshot());
+        let alpha = || Query::Term {
+            field: "title".into(),
+            value: FieldValue::Text("alpha".into()),
+        };
+        let beta = || Query::Term {
+            field: "title".into(),
+            value: FieldValue::Text("beta".into()),
+        };
+        let old_alpha_expect = [
+            ("a", "alpha", 1, perf07b_oracle(1, 1, 2, 3, 4)),
+            ("b", "alpha alpha", 2, perf07b_oracle(2, 2, 2, 3, 4)),
+        ];
+        let old_beta_expect = [("c", "beta", 3, perf07b_oracle(1, 1, 1, 3, 4))];
+
+        let mut no_scores = 0usize;
+        let mut count = 0usize;
+        let mut legacy = 0usize;
+        let mut per_hit = 0usize;
+        let mut cursors = 0usize;
+        let mut old_alpha = Vec::new();
+        perf07d_rf01_walk(
+            &old,
+            alpha(),
+            1,
+            &old_alpha_expect,
+            &mut cursors,
+            &mut old_alpha,
+            &mut per_hit,
+        );
+        no_scores += old_alpha.len();
+        let mut old_beta = Vec::new();
+        perf07d_rf01_walk(
+            &old,
+            beta(),
+            3,
+            &old_beta_expect,
+            &mut cursors,
+            &mut old_beta,
+            &mut per_hit,
+        );
+        no_scores += old_beta.len();
+        perf07d_rf01_count(&old, alpha(), 2);
+        perf07d_rf01_count(&old, beta(), 1);
+        count += 2;
+        let control = search(&old, &{
+            let mut request = request(alpha(), perf07b_n_sort(SortDirection::Asc), 1);
+            request.demand = QueryDemand::Legacy;
+            request
+        });
+        assert_eq!(control.total_hits, 2);
+        assert_eq!(control.generation, Some(1));
+        assert_eq!(control.view_ordinal, 0);
+        assert!(control.aggregation.is_none());
+        assert_eq!(control.hits[0].key.as_str(), "a");
+        assert_eq!(control.hits[0].fields, perf07c_rf01_fields("alpha", 1));
+        assert_eq!(
+            control.hits[0].score.expect("legacy").to_bits(),
+            old_alpha_expect[0].3.to_bits()
+        );
+        let token = control.next_cursor.as_ref().expect("old legacy token");
+        assert_eq!(token.last_key().as_str(), "a");
+        assert_eq!(
+            token.last_sort_values(),
+            &[quervant_core::search::SortValue::Value(FieldValue::I64(1))]
+        );
+        assert_eq!(token.last_score(), None);
+        cursors += 1;
+        per_hit += control.hits.len();
+        legacy += 1;
+        let provider_p1 = reopened.transfer_stats().requests();
+
+        let mut old_alpha_repeat = Vec::new();
+        perf07d_rf01_walk(
+            &old,
+            alpha(),
+            1,
+            &old_alpha_expect,
+            &mut cursors,
+            &mut old_alpha_repeat,
+            &mut per_hit,
+        );
+        no_scores += old_alpha_repeat.len();
+        let mut old_beta_repeat = Vec::new();
+        perf07d_rf01_walk(
+            &old,
+            beta(),
+            3,
+            &old_beta_expect,
+            &mut cursors,
+            &mut old_beta_repeat,
+            &mut per_hit,
+        );
+        no_scores += old_beta_repeat.len();
+        assert_eq!(old_alpha_repeat, old_alpha);
+        assert_eq!(old_beta_repeat, old_beta);
+        perf07d_rf01_count(&old, alpha(), 2);
+        perf07d_rf01_count(&old, beta(), 1);
+        count += 2;
+        let provider_p2 = reopened.transfer_stats().requests();
+        assert_eq!(provider_p2, provider_p1);
+
+        {
+            let mut writer = reopened.writer().await.expect("writer");
+            writer
+                .apply(MutationRequest::upsert(document("a", "beta beta", 1)))
+                .expect("upsert a");
+            writer
+                .apply(MutationRequest::delete(DocumentKey::new("b").expect("key")))
+                .expect("delete b");
+            writer
+                .insert(document("d", "alpha alpha alpha", 4))
+                .expect("d");
+            assert_eq!(writer.commit().await.expect("commit g2").generation, 2);
+        }
+        let g2_config = config_for("g2");
+        let g2_workspace = g2_config.workspace_root().to_path_buf();
+        let g2 = RemoteIndex::open_existing(
+            Arc::clone(&store),
+            g2_config,
+            schema(),
+            registry(),
+            IndexLimits::default(),
+        )
+        .await
+        .expect("cold reopen g2");
+        let new_snapshot = g2.snapshot();
+        let new_alpha_expect = [("d", "alpha alpha alpha", 4, perf07b_oracle(3, 3, 1, 3, 6))];
+        let new_beta_expect = [
+            ("a", "beta beta", 1, perf07b_oracle(2, 2, 2, 3, 6)),
+            ("c", "beta", 3, perf07b_oracle(1, 1, 2, 3, 6)),
+        ];
+        let mut new_alpha = Vec::new();
+        perf07d_rf01_walk(
+            &new_snapshot,
+            alpha(),
+            1,
+            &new_alpha_expect,
+            &mut cursors,
+            &mut new_alpha,
+            &mut per_hit,
+        );
+        no_scores += new_alpha.len();
+        let mut new_beta = Vec::new();
+        perf07d_rf01_walk(
+            &new_snapshot,
+            beta(),
+            3,
+            &new_beta_expect,
+            &mut cursors,
+            &mut new_beta,
+            &mut per_hit,
+        );
+        no_scores += new_beta.len();
+        perf07d_rf01_count(&new_snapshot, alpha(), 1);
+        perf07d_rf01_count(&new_snapshot, beta(), 2);
+        count += 2;
+        let control = search(&new_snapshot, &{
+            let mut request = request(alpha(), perf07b_n_sort(SortDirection::Asc), 1);
+            request.demand = QueryDemand::Legacy;
+            request
+        });
+        assert_eq!(control.total_hits, 1);
+        assert_eq!(control.generation, Some(2));
+        assert_eq!(control.view_ordinal, 0);
+        assert!(control.aggregation.is_none());
+        assert_eq!(control.hits[0].key.as_str(), "d");
+        assert_eq!(
+            control.hits[0].fields,
+            perf07c_rf01_fields("alpha alpha alpha", 4)
+        );
+        assert_eq!(
+            control.hits[0].score.expect("legacy").to_bits(),
+            new_alpha_expect[0].3.to_bits()
+        );
+        assert!(control.next_cursor.is_none());
+        per_hit += control.hits.len();
+        legacy += 1;
+        let provider_p3 = g2.transfer_stats().requests();
+
+        let mut new_alpha_repeat = Vec::new();
+        perf07d_rf01_walk(
+            &new_snapshot,
+            alpha(),
+            1,
+            &new_alpha_expect,
+            &mut cursors,
+            &mut new_alpha_repeat,
+            &mut per_hit,
+        );
+        no_scores += new_alpha_repeat.len();
+        let mut new_beta_repeat = Vec::new();
+        perf07d_rf01_walk(
+            &new_snapshot,
+            beta(),
+            3,
+            &new_beta_expect,
+            &mut cursors,
+            &mut new_beta_repeat,
+            &mut per_hit,
+        );
+        no_scores += new_beta_repeat.len();
+        assert_eq!(new_alpha_repeat, new_alpha);
+        assert_eq!(new_beta_repeat, new_beta);
+        perf07d_rf01_count(&new_snapshot, alpha(), 1);
+        perf07d_rf01_count(&new_snapshot, beta(), 2);
+        count += 2;
+        let provider_p4 = g2.transfer_stats().requests();
+        assert_eq!(provider_p4, provider_p3);
+
+        let mut held_alpha = Vec::new();
+        perf07d_rf01_walk(
+            &old,
+            alpha(),
+            1,
+            &old_alpha_expect,
+            &mut cursors,
+            &mut held_alpha,
+            &mut per_hit,
+        );
+        no_scores += held_alpha.len();
+        assert_eq!(held_alpha, old_alpha);
+        let mut held_beta = Vec::new();
+        perf07d_rf01_walk(
+            &old,
+            beta(),
+            3,
+            &old_beta_expect,
+            &mut cursors,
+            &mut held_beta,
+            &mut per_hit,
+        );
+        no_scores += held_beta.len();
+        assert_eq!(held_beta, old_beta);
+        perf07d_rf01_count(&old, alpha(), 2);
+        perf07d_rf01_count(&old, beta(), 1);
+        count += 2;
+
+        let old_cursor = old_alpha[0].next_cursor.clone().expect("old token");
+        let mut stale = request(alpha(), perf07b_n_sort(SortDirection::Asc), 1);
+        stale.demand = QueryDemand::NoScores;
+        stale.after = Some(old_cursor);
+        let error = UnifiedSearcher::new(
+            &new_snapshot,
+            &schema(),
+            &registry(),
+            SearchLimits::default(),
+        )
+        .search(&stale, &Budgets::new(), &CancellationFlag::new())
+        .expect_err("stale cursor");
+        assert!(matches!(
+            error,
+            SearchError::Query(QueryError::InvalidQuery(
+                InvalidQueryReason::CursorPitMismatch
+            ))
+        ));
+
+        {
+            let mut writer = g2.writer().await.expect("compaction writer");
+            assert_eq!(writer.generation(), Some(2));
+            let merged = writer.compact().expect("real local compaction");
+            assert!(!merged.no_op);
+            assert_eq!(merged.generation, 3);
+            assert_eq!(merged.documents, 3);
+            assert_eq!(merged.segments_merged, 2);
+            assert_eq!(writer.reader().segment_count(), 1);
+            let sentinel = DocumentKey::new("perf07d-rf01-absent-publish").expect("sentinel");
+            let deleted = writer
+                .apply(MutationRequest::delete(sentinel.clone()))
+                .expect("tombstone");
+            assert_eq!(deleted.key, sentinel);
+            assert_eq!(deleted.intent, MutationIntent::Delete);
+            assert_eq!(deleted.revision, Some(1));
+            assert!(!deleted.replayed);
+            let published = writer.commit().await.expect("publish compacted");
+            assert!(!published.no_op);
+            assert_eq!(published.generation, 4);
+            assert_eq!(published.documents, 0);
+            assert_eq!(published.segments_added, 0);
+            assert_eq!(writer.reader().segment_count(), 1);
+            assert_eq!(writer.reader().document_count(), 3);
+        }
+        let compacted_config = config_for("compacted");
+        let compacted_workspace = compacted_config.workspace_root().to_path_buf();
+        assert!(!compacted_workspace.exists());
+        let compacted = RemoteIndex::open_existing(
+            Arc::clone(&store),
+            compacted_config,
+            schema(),
+            registry(),
+            IndexLimits::default(),
+        )
+        .await
+        .expect("cold reopen compacted");
+        assert_eq!(compacted.generation(), Some(4));
+        let compacted_snapshot = compacted.snapshot();
+        assert_eq!(compacted_snapshot.segment_count(), 1);
+        assert_eq!(compacted_snapshot.document_count(), 3);
+
+        let mut compacted_alpha = Vec::new();
+        perf07d_rf01_walk(
+            &compacted_snapshot,
+            alpha(),
+            1,
+            &new_alpha_expect,
+            &mut cursors,
+            &mut compacted_alpha,
+            &mut per_hit,
+        );
+        no_scores += compacted_alpha.len();
+        let mut compacted_beta = Vec::new();
+        perf07d_rf01_walk(
+            &compacted_snapshot,
+            beta(),
+            3,
+            &new_beta_expect,
+            &mut cursors,
+            &mut compacted_beta,
+            &mut per_hit,
+        );
+        no_scores += compacted_beta.len();
+        perf07d_rf01_count(&compacted_snapshot, alpha(), 1);
+        perf07d_rf01_count(&compacted_snapshot, beta(), 2);
+        count += 2;
+        let control = search(&compacted_snapshot, &{
+            let mut request = request(alpha(), perf07b_n_sort(SortDirection::Asc), 1);
+            request.demand = QueryDemand::Legacy;
+            request
+        });
+        assert_eq!(control.total_hits, 1);
+        assert_eq!(control.generation, Some(4));
+        assert_eq!(control.view_ordinal, 0);
+        assert!(control.aggregation.is_none());
+        assert_eq!(control.hits[0].key.as_str(), "d");
+        assert_eq!(
+            control.hits[0].fields,
+            perf07c_rf01_fields("alpha alpha alpha", 4)
+        );
+        assert_eq!(
+            control.hits[0].score.expect("legacy").to_bits(),
+            new_alpha_expect[0].3.to_bits()
+        );
+        assert!(control.next_cursor.is_none());
+        per_hit += control.hits.len();
+        legacy += 1;
+        let provider_p6 = compacted.transfer_stats().requests();
+
+        let mut compacted_alpha_repeat = Vec::new();
+        perf07d_rf01_walk(
+            &compacted_snapshot,
+            alpha(),
+            1,
+            &new_alpha_expect,
+            &mut cursors,
+            &mut compacted_alpha_repeat,
+            &mut per_hit,
+        );
+        no_scores += compacted_alpha_repeat.len();
+        let mut compacted_beta_repeat = Vec::new();
+        perf07d_rf01_walk(
+            &compacted_snapshot,
+            beta(),
+            3,
+            &new_beta_expect,
+            &mut cursors,
+            &mut compacted_beta_repeat,
+            &mut per_hit,
+        );
+        no_scores += compacted_beta_repeat.len();
+        assert_eq!(compacted_alpha_repeat, compacted_alpha);
+        assert_eq!(compacted_beta_repeat, compacted_beta);
+        perf07d_rf01_count(&compacted_snapshot, alpha(), 1);
+        perf07d_rf01_count(&compacted_snapshot, beta(), 2);
+        count += 2;
+        let provider_p7 = compacted.transfer_stats().requests();
+        assert_eq!(provider_p7, provider_p6);
+
+        let mut old_after = Vec::new();
+        perf07d_rf01_walk(
+            &old,
+            alpha(),
+            1,
+            &old_alpha_expect,
+            &mut cursors,
+            &mut old_after,
+            &mut per_hit,
+        );
+        no_scores += old_after.len();
+        assert_eq!(old_after, old_alpha);
+        let mut old_after_beta = Vec::new();
+        perf07d_rf01_walk(
+            &old,
+            beta(),
+            3,
+            &old_beta_expect,
+            &mut cursors,
+            &mut old_after_beta,
+            &mut per_hit,
+        );
+        no_scores += old_after_beta.len();
+        assert_eq!(old_after_beta, old_beta);
+        perf07d_rf01_count(&old, alpha(), 2);
+        perf07d_rf01_count(&old, beta(), 1);
+        count += 2;
+
+        assert_eq!(no_scores, 20, "RF01 NoScores searches");
+        assert_eq!(count, 16, "RF01 CountOnly searches");
+        assert_eq!(legacy, 3, "RF01 Legacy controls");
+        assert_eq!(per_hit, 27, "RF01 per-hit checks");
+        assert_eq!(cursors, 5, "RF01 continuation checks");
+        eprintln!(
+            "PERF07D RF01 no_scores={no_scores} count={count} legacy={legacy} total={} per_hit={per_hit} cursors={cursors} provider-old={provider_p1}->{provider_p2} provider-new={provider_p3}->{provider_p4} provider-compacted={provider_p6}->{provider_p7} stale=1",
+            no_scores + count + legacy
+        );
+        drop(old);
+        drop(old_pit);
+        drop(reopened);
+        drop(new_snapshot);
+        drop(g2);
+        drop(compacted_snapshot);
+        drop(compacted);
+        drop(store);
+        for workspace in [g1_workspace, g2_workspace, compacted_workspace] {
+            std::fs::remove_dir_all(&workspace).unwrap_or_else(|error| {
+                panic!("remove workspace {}: {error}", workspace.display())
+            });
+        }
     });
 }

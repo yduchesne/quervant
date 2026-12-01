@@ -1120,3 +1120,45 @@ only; PERF-06-B4 owns any performance qualification.
 The [PERF-06-C physical execution contract](architecture/PERF06C_PHYSICAL_EXECUTION_CONTRACT.md) defines the proposed narrow standalone strict-term / keyword-sort Top-K physical operator on the **accepted A+B source**, its exact-count and eager-score requirements, the nonnegotiable error/budget/PIT/fallback semantics, and C3's formal winner-only scoring proof boundary. The [C1 source reconciliation](pr-artifacts/perf-06-c/PERF06C1_SOURCE_AUDIT.md) explains the difference from the current PERF-05/B1–B3 collector and historical rejected physical-operator approaches.
 
 **C1 is documentation only**; no physical operator or runtime dispatch is implemented by this architectural section. C2, C3 and C4 require separate review, implementation, tests and qualification.
+
+## Explicit query demand and scoreless execution (PERF-07-D)
+
+Unified requests now carry an explicit `QueryDemand`:
+
+- `Legacy` (default) preserves the complete existing BM25, ordering, error and
+  cursor behavior, including explicit field-sort responses that still return
+  scores.
+- `NoScores` keeps exact membership, total, explicit field order/ties,
+  projection, batch demand propagation and demand-bound cursors, but omits
+  search-side BM25 preparation, norm consumption, IDF/avgdl and scorer calls.
+  Every returned hit has `score = None`. A positive lexical query requires an
+  explicit sort; the mode never silently changes ranking policy.
+- `CountOnly` uses the existing non-scoring membership visitor over the same
+  effective-live universe and returns an exact total (plus any requested
+  aggregation) with no hits, no projection and no cursor. It does not build a
+  top-K heap or perform key/sort/candidate work.
+
+`UnifiedRequest::count_only` and `QueryRequest::count_only` construct the
+canonical count shape (`K = 0`, empty sort, empty field projection, no cursor).
+`NoScores` is selected by assigning the demand field. Existing constructors
+default to `Legacy`; complete Rust struct literals require the mechanical new
+field.
+
+The request-local `SnapshotLiveSummary` copies C's prepared effective-live
+counts and owns no bitmap bytes. Scored requests keep the existing complete
+`SnapshotStats`; explicit demand modes use only the live summary. An eligible
+NoScores strict ordinal request obtains an independent exact effective-live
+term cardinality proof (dictionary count only for an all-live segment, otherwise
+queried-postings traversal), preserving the existing static shape, B1 readiness
+and `M > K+1` admission rules. Invalid or unavailable proofs fall back to
+generic NoScores execution.
+
+CountOnly reuses `visit_lexical_membership_with`; queried postings/phrase
+validation, reader admission, cancellation, work accounting and aggregation
+remain real. New modes intentionally omit only work they do not request, such
+as unrelated legacy posting reads used solely for BM25 length reconstruction.
+Ordinary segment-open integrity validation and format support are unchanged.
+No persistence, codec, provider, cache or publication contract changes here;
+full-leaf materialization and current postings formats remain. E/F/G/H own
+storage modes, bounded blocks and pruning; I owns timing. D makes no speedup
+claim.

@@ -54,6 +54,7 @@ mod unified_cursor;
 mod unified_plan;
 mod work;
 
+pub use crate::contract::result::QueryDemand;
 pub use analytics::{
     AggregateGroup, AggregateMetric, AggregateRequest, AggregateResponse, FrequencyTopK,
     GroupValue, MAX_GROUP_FIELDS, MetricValue, NumericAggregate, TimeBucket,

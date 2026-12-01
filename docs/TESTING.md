@@ -321,3 +321,37 @@ C-F1 also corrects the earlier coverage-label misreading: the original
 94.32%/88.84% figures were regions/functions, the measured **line** values were
 94.01% and 93.64%, and branch coverage was not measured. The C-F1 report and
 `evidence/coverage/` carry the header-aware extraction of the final logs.
+
+## PERF-07-D explicit-demand acceptance
+
+- **Library filter:** `perf07d_` selects exactly sixteen bodies: A01–A03,
+  S01, R01, X01, Q01–Q08 and B01/B02. The default library inventory is
+  1284 (1283 normal passes plus the one existing ignored body); all-feature is
+  1326. The physical target is 18 bodies and the real RustFS target is 5.
+- **RED witness:** R01 was committed as RED_D with API scaffolding only; the
+  first no-score request failed at the prescribed complete-preparation mismatch
+  `(1,1,3)` versus `(0,0,0)`. R01 is byte-frozen through the final tested source
+  and passes with zero seven-element `score_activity` and one strict cardinality
+  proof.
+- **Observations:** private `cfg(test)` thread-local counters record actual
+  stats calls, field preparations, norm-source/reconstruction branches, length
+  lookups, strict-cardinality helper calls, IDF evaluations and BM25 calls.
+  They are scoped/reset per attempt and are not timing or allocation claims.
+- **Correctness matrix:** A01/A02 cover the demand/error/default matrix; A03
+  pins independent cursor digests; S01 covers live summaries, masks and the
+  strict proof boundary; X01 exercises private evaluator validation/ledger
+  failures; Q01–Q08 cover membership/score differentials, masks, sorting,
+  projection, aggregation, resource/cancellation boundaries, real-byte
+  corruption precedence, legacy norms and concurrent owners; B01/B02 cover
+  batch demand propagation, response-byte retention and pinned cursors.
+- **Real boundaries:** `perf06_c2_physical::perf07d_i01_real_fs_demand_mutations_pit_compaction`
+  drives a real filesystem writer, mutations, held PIT, compaction and cold
+  reopen. `pr15g_b_rustfs::perf07d_rf01_real_rustfs_demand_cold_and_pit`
+  drives real pinned RustFS with cold bootstrap, mutations, held PIT, real local
+  compaction and tombstone publication. Literal schedules: I01 47 successful
+  searches (28 NoScores, 16 CountOnly, 3 Legacy controls), 73 per-hit checks,
+  12 NoScores + 3 Legacy continuation checks, one stale rejection; RF01 39
+  successful searches (20/16/3), 27 per-hit checks, 4 NoScores + 1 Legacy
+  continuation checks, provider pairs 1→1, 2→2, 1→1.
+- **No performance claim:** D performs no benchmark or timing campaign and
+  PERF-07-I remains the qualification owner.

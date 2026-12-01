@@ -308,6 +308,7 @@ fn search(
         top_k: TopK::new(k).map_err(|error| AdapterError::new("request", error.to_string()))?,
         projection: Projection::Fields(vec!["doc_id".to_owned()]),
         after: None,
+        demand: quervant_core::contract::result::QueryDemand::Legacy,
     };
     let adapter_schema = schema();
     let adapter_registry = registry();

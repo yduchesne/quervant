@@ -239,6 +239,115 @@ pub(crate) mod c3_score_observation {
     fn _stats_shape(_: &FieldStats<'_>) {}
 }
 
+/// PERF-07-D: test-only observation of the actual BM25/statistics work performed
+/// on this thread. It is compiled out of every non-test build and increments only
+/// at the real operation sites, never from a request mode or an expected result.
+#[cfg(test)]
+pub(crate) mod perf07d_observation {
+    use std::cell::Cell;
+
+    /// One attempt's actual operation counts.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub(crate) struct Counts {
+        pub(crate) stats_calls: u64,
+        pub(crate) field_preparations: u64,
+        pub(crate) persisted_norm_sources: u64,
+        pub(crate) legacy_reconstructions: u64,
+        pub(crate) length_lookups: u64,
+        pub(crate) strict_df_calls: u64,
+    }
+
+    thread_local! {
+        static COUNTS: Cell<Counts> = const { Cell::new(Counts {
+            stats_calls: 0,
+            field_preparations: 0,
+            persisted_norm_sources: 0,
+            legacy_reconstructions: 0,
+            length_lookups: 0,
+            strict_df_calls: 0,
+        }) };
+    }
+
+    /// Scoped observation owner. Nested guards restore the previous counts on
+    /// drop, including during unwinding.
+    pub(crate) struct Scope {
+        previous: Counts,
+    }
+
+    impl Scope {
+        pub(crate) fn new() -> Self {
+            let previous = COUNTS.with(Cell::get);
+            Self { previous }
+        }
+    }
+
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            COUNTS.with(|value| value.set(self.previous));
+        }
+    }
+
+    pub(crate) fn reset() {
+        COUNTS.with(|value| value.set(Counts::default()));
+    }
+
+    pub(crate) fn counts() -> Counts {
+        COUNTS.with(Cell::get)
+    }
+
+    fn update(update: impl FnOnce(&mut Counts)) {
+        COUNTS.with(|value| {
+            let mut counts = value.get();
+            update(&mut counts);
+            value.set(counts);
+        });
+    }
+
+    pub(crate) fn note_stats_call() {
+        update(|counts| counts.stats_calls = counts.stats_calls.saturating_add(1));
+    }
+
+    pub(crate) fn note_field_preparation() {
+        update(|counts| {
+            counts.field_preparations = counts.field_preparations.saturating_add(1);
+        });
+    }
+
+    pub(crate) fn note_persisted_norm_source() {
+        update(|counts| {
+            counts.persisted_norm_sources = counts.persisted_norm_sources.saturating_add(1);
+        });
+    }
+
+    pub(crate) fn note_legacy_reconstruction() {
+        update(|counts| {
+            counts.legacy_reconstructions = counts.legacy_reconstructions.saturating_add(1);
+        });
+    }
+
+    pub(crate) fn note_length_lookup() {
+        update(|counts| counts.length_lookups = counts.length_lookups.saturating_add(1));
+    }
+
+    pub(crate) fn note_strict_df_call() {
+        update(|counts| counts.strict_df_calls = counts.strict_df_calls.saturating_add(1));
+    }
+
+    /// Complete observed score activity in the fixed contract order.
+    pub(crate) fn score_activity() -> (u64, u64, u64, u64, u64, u64, u64) {
+        let counts = counts();
+        (
+            counts.stats_calls,
+            counts.field_preparations,
+            counts.persisted_norm_sources,
+            counts.legacy_reconstructions,
+            counts.length_lookups,
+            super::idf_observation::count(),
+            super::c3_score_observation::calls() as u64,
+        )
+    }
+}
+
 /// How one segment's lengths for one field are sourced.
 pub(crate) enum SegmentLengths<'a> {
     /// Immutable persisted norms (physical-doc order).
@@ -285,6 +394,8 @@ impl std::fmt::Debug for FieldStats<'_> {
 impl FieldStats<'_> {
     /// Field length for a physical doc in a segment (0 if the field is absent).
     pub(crate) fn length(&self, segment: usize, doc_id: u64) -> u64 {
+        #[cfg(test)]
+        perf07d_observation::note_length_lookup();
         match self.lengths.get(segment) {
             Some(SegmentLengths::Persisted(lengths)) => {
                 lengths.get(doc_id as usize).copied().unwrap_or(0)
@@ -419,18 +530,15 @@ struct SegmentLiveSummary {
     live_count: u64,
 }
 
-/// Snapshot-wide statistics for every scoring field.
+/// Request-local numeric live summary copied from the already-prepared C live
+/// views. It owns no bitmap bytes and performs no scan or validation itself.
 #[derive(Debug)]
-pub(crate) struct SnapshotStats<'a> {
-    pub(crate) fields: BTreeMap<u32, FieldStats<'a>>,
-    segment_live: Vec<SegmentLiveSummary>,
+pub(crate) struct SnapshotLiveSummary {
+    n: u64,
+    segments: Vec<SegmentLiveSummary>,
 }
 
-impl<'a> SnapshotStats<'a> {
-    pub(crate) fn field(&self, field_id: u32) -> Option<&FieldStats<'a>> {
-        self.fields.get(&field_id)
-    }
-
+impl SnapshotLiveSummary {
     /// Checked, constant-time read of the query-local effective-live count for one
     /// segment. No recount, allocation, work charge or segment re-open.
     pub(crate) fn verified_segment_live_count(
@@ -438,7 +546,7 @@ impl<'a> SnapshotStats<'a> {
         segment_index: usize,
         bitmap_slots: usize,
     ) -> SearchResult<u64> {
-        let Some(summary) = self.segment_live.get(segment_index) else {
+        let Some(summary) = self.segments.get(segment_index) else {
             return Err(SearchError::CorruptIndex {
                 detail: "snapshot live summary segment index is missing".to_owned(),
             });
@@ -449,6 +557,145 @@ impl<'a> SnapshotStats<'a> {
             });
         }
         Ok(summary.live_count)
+    }
+}
+
+/// Copy the exact effective-live counts prepared by PERF-07-C into one
+/// request-local numeric summary. This is the initial `compute_stats` loop,
+/// mechanically extracted; it performs no bitmap flag scan, reader reopen,
+/// validation, cancellation or work charge.
+pub(crate) fn prepare_live_summary(live: &[LiveDocsView<'_>]) -> SearchResult<SnapshotLiveSummary> {
+    let mut summaries: Vec<SegmentLiveSummary> = Vec::new();
+    summaries
+        .try_reserve_exact(live.len())
+        .map_err(|_| SearchError::ResourceLimit {
+            limit: u64::MAX,
+            requested: live.len() as u64,
+        })?;
+    let mut n = 0u64;
+    for bitmap in live {
+        let count = bitmap.live_count();
+        n = n.checked_add(count).ok_or(SearchError::ResourceLimit {
+            limit: u64::MAX,
+            requested: u64::MAX,
+        })?;
+        summaries.push(SegmentLiveSummary {
+            slot_count: bitmap.slot_count(),
+            live_count: count,
+        });
+    }
+    Ok(SnapshotLiveSummary {
+        n,
+        segments: summaries,
+    })
+}
+
+/// Exact effective-live document frequency for one analyzed term on one field,
+/// without BM25 statistics.
+///
+/// `Some(df)` is usable only when every segment's count is a sound effective-live
+/// cardinality. `None` means the ordinary generic NoScores route must be used;
+/// complete queried-postings validation still determines real corruption.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn exact_term_doc_frequency(
+    readers: &[&SegmentReader],
+    live: &[LiveDocsView<'_>],
+    live_summary: &SnapshotLiveSummary,
+    field_id: u32,
+    term: &str,
+    limits: &SearchLimits,
+    work: &mut SearchWork<'_>,
+    cancel: &dyn Cancellation,
+) -> SearchResult<Option<u64>> {
+    #[cfg(test)]
+    perf07d_observation::note_strict_df_call();
+    let mut document_frequency = 0u64;
+    let mut usable = true;
+    let mut dictionary_terms = 0u64;
+    for (segment_index, reader) in readers.iter().enumerate() {
+        work.check_cancelled()?;
+        if reader.doc_count() != live[segment_index].len() as u64 {
+            return Err(SearchError::CorruptIndex {
+                detail: "segment live bitmap length does not match doc count".to_owned(),
+            });
+        }
+        let live_view = &live[segment_index];
+        let segment_live =
+            live_summary.verified_segment_live_count(segment_index, live_view.len())?;
+        if live_view.all_live() {
+            let entries = reader.dictionary().and_then(|dict| dict.field(field_id));
+            if let Some(entries) = entries {
+                if let Some(entry) =
+                    lookup_term(entries, term, &mut dictionary_terms, limits, work)?
+                {
+                    if entry.doc_freq > segment_live {
+                        usable = false;
+                    }
+                    document_frequency = document_frequency.checked_add(entry.doc_freq).ok_or(
+                        SearchError::ResourceLimit {
+                            limit: live_summary.n,
+                            requested: u64::MAX,
+                        },
+                    )?;
+                }
+            }
+        } else {
+            let Some(postings) = reader.postings(field_id, term)? else {
+                continue;
+            };
+            let mut postings = postings.into_doc_freq();
+            while let Some(posting) = postings.next_with(cancel)? {
+                work.charge_scanned(posting.freq)?;
+                let is_live = *live_view
+                    .get(usize::try_from(posting.doc_id).unwrap_or(usize::MAX))
+                    .ok_or_else(|| SearchError::CorruptIndex {
+                        detail: "posting doc id is out of range".to_owned(),
+                    })?;
+                if !is_live {
+                    continue;
+                }
+                document_frequency =
+                    document_frequency
+                        .checked_add(1)
+                        .ok_or(SearchError::ResourceLimit {
+                            limit: live_summary.n,
+                            requested: u64::MAX,
+                        })?;
+            }
+        }
+    }
+    if document_frequency > live_summary.n {
+        usable = false;
+    }
+    Ok(usable.then_some(document_frequency))
+}
+
+/// Snapshot-wide statistics for every scoring field.
+#[derive(Debug)]
+pub(crate) struct SnapshotStats<'a> {
+    pub(crate) fields: BTreeMap<u32, FieldStats<'a>>,
+    live: SnapshotLiveSummary,
+}
+
+impl<'a> SnapshotStats<'a> {
+    pub(crate) fn field(&self, field_id: u32) -> Option<&FieldStats<'a>> {
+        self.fields.get(&field_id)
+    }
+
+    /// Borrow the request-local live summary owned by these statistics.
+    pub(crate) fn live_summary(&self) -> &SnapshotLiveSummary {
+        &self.live
+    }
+
+    /// Forwarding accessor retained for existing tests.
+    #[cfg(test)]
+    pub(crate) fn verified_segment_live_count(
+        &self,
+        segment_index: usize,
+        bitmap_slots: usize,
+    ) -> SearchResult<u64> {
+        self.live
+            .verified_segment_live_count(segment_index, bitmap_slots)
     }
 }
 
@@ -555,34 +802,21 @@ pub(crate) fn compute_stats<'a>(
     work: &mut SearchWork<'_>,
     cancel: &dyn Cancellation,
 ) -> SearchResult<SnapshotStats<'a>> {
-    // PERF-07-C: this remains the single initial per-bitmap pass, but now copies
-    // the exact count prepared alongside complete live data instead of recounting
-    // every flag. The query-local numeric summary and checked global sum remain.
-    let mut live_summaries: Vec<SegmentLiveSummary> = Vec::new();
-    live_summaries
-        .try_reserve_exact(live.len())
-        .map_err(|_| SearchError::ResourceLimit {
-            limit: u64::MAX,
-            requested: live.len() as u64,
-        })?;
-    let mut n = 0u64;
-    for bitmap in live {
-        let count = bitmap.live_count();
-        n = n.checked_add(count).ok_or(SearchError::ResourceLimit {
-            limit: u64::MAX,
-            requested: u64::MAX,
-        })?;
-        live_summaries.push(SegmentLiveSummary {
-            slot_count: bitmap.slot_count(),
-            live_count: count,
-        });
-    }
+    #[cfg(test)]
+    perf07d_observation::note_stats_call();
+    // PERF-07-C: the single initial per-bitmap count pass is mechanically
+    // extracted into the independent live-summary owner. The query-local numeric
+    // summary and checked global sum remain unchanged.
+    let live_summary = prepare_live_summary(live)?;
+    let n = live_summary.n;
     let mut length_entries: u64 = 0;
     let mut length_bytes: u64 = 0;
     let mut dictionary_terms: u64 = 0;
     let mut fields: BTreeMap<u32, FieldStats<'a>> = BTreeMap::new();
 
     for field_id in scoring_field_ids {
+        #[cfg(test)]
+        perf07d_observation::note_field_preparation();
         let mut stats = FieldStats {
             n,
             avgdl: 0.0,
@@ -615,6 +849,8 @@ pub(crate) fn compute_stats<'a>(
                 .and_then(|norms| norms.field(*field_id));
             match persisted {
                 Some(norms) => {
+                    #[cfg(test)]
+                    perf07d_observation::note_persisted_norm_source();
                     let segment_live = &live[segment_index];
                     let all_live = segment_live.all_live();
                     if all_live {
@@ -702,6 +938,8 @@ pub(crate) fn compute_stats<'a>(
                         .push(SegmentLengths::Persisted(norms.lengths()));
                 }
                 None => {
+                    #[cfg(test)]
+                    perf07d_observation::note_legacy_reconstruction();
                     // Legacy segment: reconstruct this field's lengths and totals
                     // from all of its postings, with the same bounds as before.
                     let segment_live = &live[segment_index];
@@ -787,7 +1025,7 @@ pub(crate) fn compute_stats<'a>(
     }
     Ok(SnapshotStats {
         fields,
-        segment_live: live_summaries,
+        live: live_summary,
     })
 }
 
@@ -838,6 +1076,251 @@ mod tests {
     // PERF-07-C: keep the historical Rc-based statistics fixtures verbatim by
     // routing them through the test-only compatibility adapter.
     use crate::search::score::compute_stats_from_flags as compute_stats;
+
+    #[test]
+    fn perf07d_s01_live_summary_and_strict_cardinality() {
+        use crate::analysis::NeverCancel;
+        use crate::segment::SegmentLimits;
+        use crate::segment::live_docs::LiveDocsView;
+
+        const LEGACY: &[u8] = include_bytes!("../../tests/fixtures/segment/golden.seg");
+        const NORMS: &[u8] = include_bytes!("../../tests/fixtures/segment/golden_norms.seg");
+        let legacy =
+            SegmentReader::open(LEGACY.to_vec(), SegmentLimits::default()).expect("legacy golden");
+        let norms =
+            SegmentReader::open(NORMS.to_vec(), SegmentLimits::default()).expect("norms golden");
+        let field_id = legacy.schema().field_id("title").expect("title");
+        let limits = SearchLimits::default();
+
+        let _scope = perf07d_observation::Scope::new();
+        for (reader, masks) in [
+            (
+                &legacy,
+                vec![
+                    (vec![true, true], 2u64, 2u64),
+                    (vec![true, false], 1, 1),
+                    (vec![false, true], 1, 1),
+                    (vec![false, false], 0, 0),
+                ],
+            ),
+            (
+                &norms,
+                vec![
+                    (vec![true, true], 2u64, 2u64),
+                    (vec![true, false], 1, 1),
+                    (vec![false, true], 1, 1),
+                    (vec![false, false], 0, 0),
+                ],
+            ),
+        ] {
+            for (flags, expected_n, expected_df) in masks {
+                let views = vec![LiveDocsView::from_test_flags(Rc::new(flags))];
+                let summary = prepare_live_summary(&views).expect("summary");
+                assert_eq!(
+                    summary.verified_segment_live_count(0, 2).expect("count"),
+                    expected_n
+                );
+                perf07d_observation::reset();
+                idf_observation::reset();
+                c3_score_observation::reset();
+                let mut work = SearchWork::new(limits.max_total_work_units(), &NeverCancel);
+                let df = exact_term_doc_frequency(
+                    &[reader],
+                    &views,
+                    &summary,
+                    field_id,
+                    "hello",
+                    &limits,
+                    &mut work,
+                    &NeverCancel,
+                )
+                .expect("exact df");
+                assert_eq!(df, Some(expected_df));
+                assert_eq!(perf07d_observation::score_activity(), (0, 0, 0, 0, 0, 0, 0));
+
+                let mut work = SearchWork::new(limits.max_total_work_units(), &NeverCancel);
+                let absent = exact_term_doc_frequency(
+                    &[reader],
+                    &views,
+                    &summary,
+                    field_id,
+                    "absent",
+                    &limits,
+                    &mut work,
+                    &NeverCancel,
+                )
+                .expect("absent df");
+                assert_eq!(absent, Some(0));
+            }
+        }
+
+        let views = vec![
+            LiveDocsView::from_test_flags(Rc::new(vec![true, true])),
+            LiveDocsView::from_test_flags(Rc::new(vec![false, true])),
+        ];
+        let summary = prepare_live_summary(&views).expect("mixed summary");
+        assert_eq!(summary.n, 3);
+        let mut work = SearchWork::new(limits.max_total_work_units(), &NeverCancel);
+        let df = exact_term_doc_frequency(
+            &[&legacy, &norms],
+            &views,
+            &summary,
+            field_id,
+            "hello",
+            &limits,
+            &mut work,
+            &NeverCancel,
+        )
+        .expect("mixed df");
+        assert_eq!(df, Some(3));
+
+        match summary.verified_segment_live_count(2, 2) {
+            Err(SearchError::CorruptIndex { detail }) => {
+                assert_eq!(detail, "snapshot live summary segment index is missing");
+            }
+            other => panic!("unexpected missing summary: {other:?}"),
+        }
+        match summary.verified_segment_live_count(0, 3) {
+            Err(SearchError::CorruptIndex { detail }) => {
+                assert_eq!(detail, "snapshot live summary slot count mismatch");
+            }
+            other => panic!("unexpected slot mismatch: {other:?}"),
+        }
+
+        // Real invalid dictionary df: ordinary reader admission succeeds; the
+        // exact helper declines the proof and the postings open exposes the
+        // authoritative mismatch.
+        use crate::segment::dictionary::{DictionaryReader, encode_dictionary};
+        use crate::segment::{
+            ContainerBuilder, ContainerKind, SectionKind, SegmentError, parse_container,
+        };
+        let view = parse_container(LEGACY, &SegmentLimits::default()).expect("container");
+        let mut sections: Vec<(SectionKind, u16, u64, Vec<u8>)> = view
+            .sections()
+            .iter()
+            .map(|entry| {
+                (
+                    entry.kind,
+                    entry.flags,
+                    entry.aux,
+                    view.body(entry.kind).expect("body").to_vec(),
+                )
+            })
+            .collect();
+        let doc_count = view.doc_count();
+        let required = view.required_features().to_vec();
+        let optional = view.optional_features().to_vec();
+        let dictionary_body = view.body(SectionKind::Dictionary).expect("dictionary body");
+        let dictionary =
+            DictionaryReader::new(dictionary_body, &SegmentLimits::default()).expect("dictionary");
+        let mut fields = dictionary.fields().to_vec();
+        let (_, entries) = fields
+            .iter_mut()
+            .find(|(id, entries)| {
+                *id == field_id && entries.iter().any(|entry| entry.term == "hello")
+            })
+            .expect("title/hello field");
+        let entry = entries
+            .iter_mut()
+            .find(|entry| entry.term == "hello")
+            .expect("hello entry");
+        assert_eq!(entry.doc_freq, 2, "original dictionary df");
+        let original_offset = entry.postings_offset;
+        let original_length = entry.postings_length;
+        entry.doc_freq = 3;
+        let encoded = encode_dictionary(&fields, &SegmentLimits::default()).expect("encode");
+        for section in &mut sections {
+            if section.0 == SectionKind::Dictionary {
+                section.3 = encoded.clone();
+            }
+        }
+        let mut builder = ContainerBuilder::new(ContainerKind::Segment, doc_count);
+        for (id, version) in &required {
+            builder.require_feature(*id, *version);
+        }
+        for (id, version) in &optional {
+            builder.optional_feature(*id, *version);
+        }
+        for (kind, flags, aux, body) in sections {
+            builder.section(kind, flags, aux, body);
+        }
+        let rebuilt = builder.build().expect("rebuilt container");
+        let mutated = SegmentReader::open(rebuilt, SegmentLimits::default())
+            .expect("ordinary admission accepts dictionary df mismatch");
+        assert_eq!(mutated.doc_count(), 2);
+        let mutated_entry = mutated
+            .dictionary()
+            .expect("dictionary")
+            .lookup(field_id, "hello")
+            .expect("hello");
+        assert_eq!(mutated_entry.doc_freq, 3, "mutated declared df");
+        assert_eq!(mutated_entry.postings_offset, original_offset);
+        assert_eq!(mutated_entry.postings_length, original_length);
+        let views = vec![LiveDocsView::from_test_flags(Rc::new(vec![true, true]))];
+        let summary = prepare_live_summary(&views).expect("real summary");
+        assert_eq!(summary.n, 2);
+        assert_eq!(
+            summary
+                .verified_segment_live_count(0, 2)
+                .expect("two live slots"),
+            2
+        );
+        perf07d_observation::reset();
+        idf_observation::reset();
+        c3_score_observation::reset();
+        let mut work = SearchWork::new(limits.max_total_work_units(), &NeverCancel);
+        let declined = exact_term_doc_frequency(
+            &[&mutated],
+            &views,
+            &summary,
+            field_id,
+            "hello",
+            &limits,
+            &mut work,
+            &NeverCancel,
+        )
+        .expect("real mutated proof");
+        assert_eq!(declined, None);
+        assert_eq!(
+            perf07d_observation::counts().strict_df_calls,
+            1,
+            "one real cardinality attempt"
+        );
+        assert_eq!(
+            perf07d_observation::score_activity(),
+            (0, 0, 0, 0, 0, 0, 0),
+            "no BM25 work in the proof"
+        );
+        let probe = mutated
+            .postings(field_id, "hello")
+            .expect_err("postings open rejects the df mismatch");
+        assert!(
+            matches!(
+                probe,
+                SegmentError::Corrupt {
+                    context: "postings",
+                    ref detail
+                } if detail == "dictionary doc_freq does not match posting count"
+            ),
+            "{probe:?}"
+        );
+
+        let views = vec![LiveDocsView::from_test_flags(Rc::new(vec![true, true]))];
+        let valid_summary = prepare_live_summary(&views).expect("valid summary");
+        let mut work = SearchWork::new(limits.max_total_work_units(), &NeverCancel);
+        let accepted = exact_term_doc_frequency(
+            &[&legacy],
+            &views,
+            &valid_summary,
+            field_id,
+            "hello",
+            &limits,
+            &mut work,
+            &NeverCancel,
+        )
+        .expect("valid proof");
+        assert_eq!(accepted, Some(2));
+    }
 
     #[test]
     fn bm25_golden_values() {

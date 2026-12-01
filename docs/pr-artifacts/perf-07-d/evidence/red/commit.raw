@@ -1,0 +1,6 @@
+tree 7e88b3e6fb432f2b3757c7cc95caeaea14445437
+parent 7918c9cffa46ad3d753f913ccd9d97daf6b3750a
+author Yanick Duchesne <yanickduchesne@gmail.com> 1796003837 -0800
+committer Yanick Duchesne <yanickduchesne@gmail.com> 1796003837 -0800
+
+PERF-07-D: add query demand API scaffolding and RED witness

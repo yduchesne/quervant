@@ -25,7 +25,7 @@ use crate::contract::budget::Budgets;
 use crate::contract::document::{Cardinality, DocumentKey, FieldValues};
 use crate::contract::error::{InvalidQueryReason, QueryError};
 use crate::contract::query::Query;
-use crate::contract::result::{Projection, Sort, TopK};
+use crate::contract::result::{Projection, QueryDemand, Sort, TopK, has_positive_lexical};
 use crate::contract::schema::Schema;
 use crate::contract::value::{FieldType, FieldValue};
 use crate::index::{
@@ -48,7 +48,10 @@ use super::plan::CompiledLeaf;
 use super::projection::{
     ProjectionLedger, ProjectionPlan, projected_field_bytes, projected_hit_bytes,
 };
-use super::score::{DeferredBm25, SnapshotStats, compute_stats};
+use super::score::{
+    DeferredBm25, SnapshotLiveSummary, SnapshotStats, compute_stats, exact_term_doc_frequency,
+    prepare_live_summary,
+};
 use super::typed::{self, ScanGuard, TypedPlan};
 use super::typed_compare::{
     ColumnAccess, OrdinalSortKey, SortValue, compare_borrowed_keyword_to_owned, compare_candidates,
@@ -100,6 +103,8 @@ pub struct UnifiedRequest {
     pub projection: Projection,
     /// Snapshot-bound continuation token from a previous page.
     pub after: Option<UnifiedCursor>,
+    /// Requested score/result work. Defaults to [`QueryDemand::Legacy`].
+    pub demand: QueryDemand,
 }
 
 impl UnifiedRequest {
@@ -111,6 +116,42 @@ impl UnifiedRequest {
             top_k,
             projection: Projection::Source,
             after: None,
+            demand: QueryDemand::Legacy,
+        }
+    }
+
+    /// Canonical count-only request: no hits, no sort, empty projection, no cursor.
+    #[must_use]
+    pub fn count_only(query: Query) -> Self {
+        Self {
+            query,
+            sort: Sort::default(),
+            top_k: TopK { limit: 0 },
+            projection: Projection::Fields(Vec::new()),
+            after: None,
+            demand: QueryDemand::CountOnly,
+        }
+    }
+}
+
+/// Request-local statistics owner selected exactly once per request.
+enum PreparedExecutionStats<'a> {
+    Scored(SnapshotStats<'a>),
+    Unscored(SnapshotLiveSummary),
+}
+
+impl<'a> PreparedExecutionStats<'a> {
+    fn live_summary(&self) -> &SnapshotLiveSummary {
+        match self {
+            Self::Scored(stats) => stats.live_summary(),
+            Self::Unscored(summary) => summary,
+        }
+    }
+
+    fn scored(&self) -> Option<&SnapshotStats<'a>> {
+        match self {
+            Self::Scored(stats) => Some(stats),
+            Self::Unscored(_) => None,
         }
     }
 }
@@ -489,6 +530,13 @@ impl<'a> UnifiedSearcher<'a> {
         request.sort.validate(self.schema)?;
         request.top_k.validate(budgets)?;
         request.projection.validate(self.schema)?;
+        request.demand.validate(
+            &request.query,
+            &request.sort,
+            request.top_k,
+            &request.projection,
+            request.after.is_some(),
+        )?;
         let projection = ProjectionPlan::compile(&request.projection, self.schema)?;
         let mut ledger = ProjectionLedger::new(self.limits.max_total_candidate_bytes());
         self.execute_unified(
@@ -520,8 +568,13 @@ impl<'a> UnifiedSearcher<'a> {
         let bindings =
             crate::analysis::SchemaAnalyzerBindings::resolve(self.schema, self.registry)?;
         let codec = crate::segment::CodecSchema::from_contract(self.schema, &bindings)?;
-        let scoring = has_positive_lexical(&request.query);
-        let fingerprint = unified_cursor::fingerprint(&request.query, &codec, &request.sort);
+        let scoring = request.demand == QueryDemand::Legacy && has_positive_lexical(&request.query);
+        let fingerprint = unified_cursor::fingerprint_for_demand(
+            request.demand,
+            &request.query,
+            &codec,
+            &request.sort,
+        );
         if let Some(cursor) = &request.after {
             validate_cursor(
                 cursor,
@@ -662,53 +715,47 @@ impl<'a> UnifiedSearcher<'a> {
     /// positive term, which `compute_stats` derives from effective-live data; a
     /// segment/format for which that count is not a sound effective-live
     /// cardinality keeps the whole request on Legacy (D11).
-    fn strict_term_dispatch_eligible(
+    fn strict_term_static_target<'p>(
         &self,
-        plan: &UnifiedPlan,
+        plan: &'p UnifiedPlan,
         request: &UnifiedRequest,
         aggregation: Option<&Aggregation>,
         standalone: bool,
-        stats: &SnapshotStats<'_>,
         ordinal_field: u32,
-    ) -> bool {
+    ) -> Option<(u32, &'p str)> {
         if !standalone || aggregation.is_some() || request.after.is_some() {
-            return false;
+            return None;
         }
         if !single_term_postings_eligible(plan, request, aggregation)
             || !self.keyword_ordinal_eligible(plan, request, aggregation, standalone)
         {
-            return false;
+            return None;
         }
         if plan.root != UnifiedNode::Lexical(0)
             || plan.lexical_leaves.len() != 1
             || !plan.typed_leaves.is_empty()
         {
-            return false;
+            return None;
         }
         let field_id = match &plan.lexical_leaves[0] {
             CompiledLeaf::Term { field_id, terms } if terms.len() == 1 => *field_id,
-            _ => return false,
+            _ => return None,
         };
         if plan.positive_lexical.len() != 1 || !plan.positive_lexical.contains(&0) {
-            return false;
+            return None;
         }
         if !plan.scoring_field_ids.contains(&field_id) {
-            return false;
+            return None;
         }
         // The one sortable Keyword field the ordinal map was prepared for must be
         // the same field the compiled leaf scores on this engine's schema.
         if plan.codec.field_id(&request.sort.fields[0].field) != Some(ordinal_field) {
-            return false;
+            return None;
         }
         let CompiledLeaf::Term { terms, .. } = &plan.lexical_leaves[0] else {
-            return false;
+            return None;
         };
-        let term = terms[0].as_str();
-        let Some(field) = stats.field(field_id) else {
-            return false;
-        };
-        let document_frequency = field.doc_freq(term);
-        document_frequency > request.top_k.limit.saturating_add(1) as u64
+        Some((field_id, terms[0].as_str()))
     }
 
     /// PERF-06-C3: issue the request-wide deferred-score certificate for an
@@ -832,39 +879,171 @@ impl<'a> UnifiedSearcher<'a> {
             let mut work = SearchWork::shared(&mut meter);
             expand_query(&readers, &synth, &self.limits, &mut work, cancel)?
         };
-        let stats = {
-            let mut work = SearchWork::shared(&mut meter);
-            compute_stats(
-                &readers,
-                &live,
-                &plan.scoring_field_ids,
-                expansion.positive_terms(),
-                &self.limits,
-                &mut work,
-                cancel,
-            )?
-        };
-        // PERF-06-C3: test-only shared synthetic-statistic seam. Placed before B1
-        // preparation and the route decision so a forced-Legacy comparison receives
-        // exactly the same injected statistic. These `INJECTED_SHARED_STATS` states
-        // cannot arise from a valid persisted index.
-        #[cfg(test)]
-        let stats = {
-            let mut stats = stats;
-            // The nested `match` keeps this lint-clean on the pinned 1.85 MSRV
-            // without a let-chain.
-            let target = match plan.lexical_leaves.as_slice() {
-                [CompiledLeaf::Term { field_id, terms }] => match terms.as_slice() {
-                    [term] => Some((*field_id, term)),
-                    _ => None,
-                },
-                _ => None,
-            };
-            if let Some((field_id, term)) = target {
-                super::score::c3_score_observation::apply_fault(&mut stats, field_id, term);
+        // PERF-07-D: choose the request-local statistics owner exactly once.
+        // Legacy keeps the complete BM25 statistics path; the explicit demand
+        // modes copy only the independent live summary.
+        let prepared = match request.demand {
+            QueryDemand::Legacy => {
+                let stats = {
+                    let mut work = SearchWork::shared(&mut meter);
+                    compute_stats(
+                        &readers,
+                        &live,
+                        &plan.scoring_field_ids,
+                        expansion.positive_terms(),
+                        &self.limits,
+                        &mut work,
+                        cancel,
+                    )?
+                };
+                PreparedExecutionStats::Scored(stats)
             }
-            stats
+            QueryDemand::NoScores | QueryDemand::CountOnly => {
+                PreparedExecutionStats::Unscored(prepare_live_summary(&live)?)
+            }
         };
+        // PERF-06-C3: test-only shared synthetic-statistic seam applies only to
+        // real scored statistics. Placed before B1 preparation and the route
+        // decision so a forced-Legacy comparison receives exactly the same
+        // injected statistic.
+        #[cfg(test)]
+        let prepared = match prepared {
+            PreparedExecutionStats::Scored(mut stats) => {
+                // The nested `match` keeps this lint-clean on the pinned 1.85 MSRV
+                // without a let-chain.
+                let target = match plan.lexical_leaves.as_slice() {
+                    [CompiledLeaf::Term { field_id, terms }] => match terms.as_slice() {
+                        [term] => Some((*field_id, term)),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some((field_id, term)) = target {
+                    super::score::c3_score_observation::apply_fault(&mut stats, field_id, term);
+                }
+                PreparedExecutionStats::Scored(stats)
+            }
+            PreparedExecutionStats::Unscored(summary) => PreparedExecutionStats::Unscored(summary),
+        };
+        let live_summary = prepared.live_summary();
+        let mut budget = CandidateBudget::new(&self.limits);
+        let mut scope = memory.map(SlotMemoryScope::new);
+        if request.demand == QueryDemand::CountOnly {
+            let mut total_hits = 0u64;
+            for (segment_index, reader) in readers.iter().enumerate() {
+                let columns = ColumnAccess::open(reader)?;
+                let json = typed::JsonAccess::open(reader)?;
+                let mut typed_geo: Vec<typed::GeoMembership> = Vec::new();
+                let mut geo_scratches: Vec<typed::GeoScratchBudget> = Vec::new();
+                for typed_leaf in &plan.typed_leaves {
+                    let mut scratch =
+                        typed::GeoScratchBudget::new(self.limits.max_total_candidate_bytes());
+                    let membership = {
+                        let mut typed_charge = TypedCharge::new(&mut meter);
+                        let mut guard = ScanGuard::shared(&mut typed_charge);
+                        let mut geo_memory: Option<&mut (dyn MemoryCharge + '_)> = scope
+                            .as_mut()
+                            .map(|sink| sink as &mut (dyn MemoryCharge + '_));
+                        typed::build_geo_membership_with_memory(
+                            &typed_leaf.geo_leaves,
+                            reader.spatial(),
+                            reader,
+                            &columns,
+                            &mut guard,
+                            &mut scratch,
+                            self.limits.max_segment_candidate_entries(),
+                            geo_memory.as_deref_mut(),
+                        )?
+                    };
+                    typed_geo.push(membership);
+                    geo_scratches.push(scratch);
+                }
+                let mut memory_sink: Option<&mut (dyn MemoryCharge + '_)> = scope
+                    .as_mut()
+                    .map(|sink| sink as &mut (dyn MemoryCharge + '_));
+                execute::visit_lexical_membership_with(
+                    reader,
+                    &plan.lexical_leaves,
+                    &expansion,
+                    segment_index,
+                    &live[segment_index],
+                    &mut budget,
+                    &mut meter,
+                    &mut memory_sink,
+                    !plan.typed_leaves.is_empty(),
+                    cancel,
+                    |doc_id, leaf_data, meter, mut memory| {
+                        let matched = {
+                            let mut typed_charge = TypedCharge::new(&mut *meter);
+                            let mut guard = ScanGuard::shared(&mut typed_charge);
+                            evaluate_unified(
+                                &plan.root,
+                                doc_id,
+                                leaf_data,
+                                &plan.typed_leaves,
+                                &columns,
+                                &json,
+                                &typed_geo,
+                                &mut guard,
+                                memory.as_deref_mut(),
+                            )?
+                        };
+                        if matched {
+                            if let Some(state) = aggregation_state.as_mut() {
+                                let mut agg_charge = TypedCharge::new(&mut *meter);
+                                let mut agg_guard = ScanGuard::shared(&mut agg_charge);
+                                typed::visit_aggregate(
+                                    &mut agg_guard,
+                                    &mut state.engine,
+                                    &state.plan,
+                                    &state.request,
+                                    state.bucket.as_ref(),
+                                    &columns,
+                                    doc_id,
+                                    memory.as_deref_mut(),
+                                )?;
+                            }
+                        }
+                        Ok(matched)
+                    },
+                    |_doc_id, _budget| {
+                        total_hits =
+                            total_hits
+                                .checked_add(1)
+                                .ok_or(SearchError::ResourceLimit {
+                                    limit: u64::MAX,
+                                    requested: u64::MAX,
+                                })?;
+                        Ok(VisitControl::Continue)
+                    },
+                )?;
+                drop(typed_geo);
+                for scratch in &mut geo_scratches {
+                    let mut geo_memory: Option<&mut (dyn MemoryCharge + '_)> = scope
+                        .as_mut()
+                        .map(|sink| sink as &mut (dyn MemoryCharge + '_));
+                    scratch.release_all_with_memory(geo_memory.as_deref_mut())?;
+                }
+                drop(json);
+            }
+            if cancel.is_cancelled() {
+                return Err(SearchError::Cancelled);
+            }
+            let aggregation_result = match aggregation_state {
+                Some(state) => {
+                    let mut agg_memory: Option<&mut (dyn MemoryCharge + '_)> = scope
+                        .as_mut()
+                        .map(|sink| sink as &mut (dyn MemoryCharge + '_));
+                    let groups = state.engine.finish(
+                        state.request.frequency_top_k.as_ref().map(|top| top.limit),
+                        agg_memory.as_deref_mut(),
+                    )?;
+                    Some(super::analytics::to_contract_groups(&groups))
+                }
+                None => None,
+            };
+            return Ok((Vec::new(), total_hits, None, aggregation_result));
+        }
         // PERF-06-B2: one request-wide optional preparation, decided before any
         // candidate is processed. `None` means the whole request uses the
         // existing string/typed path; a B1 error is never a fallback.
@@ -874,6 +1053,29 @@ impl<'a> UnifiedSearcher<'a> {
             #[cfg(test)]
             b2_observation::record_eligible_request();
             plan.codec.field_id(&request.sort.fields[0].field)
+        } else {
+            None
+        };
+        let strict_static_target = ordinal_field_id.and_then(|field_id| {
+            self.strict_term_static_target(plan, request, aggregation, standalone, field_id)
+        });
+        let strict_document_frequency = if request.demand == QueryDemand::NoScores {
+            match strict_static_target {
+                Some((field_id, term)) => {
+                    let mut work = SearchWork::shared(&mut meter);
+                    exact_term_doc_frequency(
+                        &readers,
+                        &live,
+                        live_summary,
+                        field_id,
+                        term,
+                        &self.limits,
+                        &mut work,
+                        cancel,
+                    )?
+                }
+                None => None,
+            }
         } else {
             None
         };
@@ -898,10 +1100,9 @@ impl<'a> UnifiedSearcher<'a> {
         if ordinal_map.is_some() {
             b2_observation::record_ready_use();
         }
-        let mut budget = CandidateBudget::new(&self.limits);
-        let mut scope = memory.map(SlotMemoryScope::new);
         let relevance = request.sort.fields.is_empty();
-        let scoring = !plan.positive_lexical.is_empty();
+        let scoring = request.demand == QueryDemand::Legacy && !plan.positive_lexical.is_empty();
+        let scored_stats = prepared.scored();
         let mut heap: BinaryHeap<MixedEntry<'_>> = BinaryHeap::new();
         let mut ordinal_heap_audit = ordinal_map.as_ref().map(|_| OrdinalHeapAudit::new());
         let mut compact_hash_audit = CompactHashAudit::new();
@@ -920,18 +1121,22 @@ impl<'a> UnifiedSearcher<'a> {
         let physical_ordinal_field = if c2_legacy_forced() {
             None
         } else {
-            match (&ordinal_map, ordinal_field_id) {
-                (Some(_), Some(field_id))
-                    if self.strict_term_dispatch_eligible(
-                        plan,
-                        request,
-                        aggregation,
-                        standalone,
-                        &stats,
-                        field_id,
-                    ) =>
-                {
-                    Some(field_id)
+            match (&ordinal_map, ordinal_field_id, strict_static_target) {
+                (Some(_), Some(field_id), Some((df_field, term))) => {
+                    let document_frequency = match request.demand {
+                        QueryDemand::Legacy => scored_stats
+                            .and_then(|stats| stats.field(df_field))
+                            .map(|field| field.doc_freq(term)),
+                        QueryDemand::NoScores => strict_document_frequency,
+                        QueryDemand::CountOnly => None,
+                    };
+                    if document_frequency
+                        .is_some_and(|df| df > request.top_k.limit.saturating_add(1) as u64)
+                    {
+                        Some(field_id)
+                    } else {
+                        None
+                    }
                 }
                 _ => None,
             }
@@ -943,22 +1148,29 @@ impl<'a> UnifiedSearcher<'a> {
             (Some(field_id), Some(map)) => {
                 #[cfg(test)]
                 c2_observation::record_strict_route();
-                deferred_score = Self::strict_score_certificate(plan, &stats);
+                if request.demand == QueryDemand::Legacy {
+                    deferred_score =
+                        scored_stats.and_then(|stats| Self::strict_score_certificate(plan, stats));
+                }
                 #[cfg(test)]
                 if deferred_score.is_some() {
                     c3_observation::record_deferred_route();
                 } else {
                     c3_observation::record_eager_strict_route();
                 }
+                let stats = (request.demand == QueryDemand::Legacy)
+                    .then_some(scored_stats)
+                    .flatten();
                 if let Some(cert) = deferred_score.as_ref() {
-                    collect_strict_term_ordinal_body::<true>(
+                    collect_strict_term_ordinal_body::<true, true>(
                         plan,
                         request,
                         &readers,
                         &guards,
                         &live,
                         &expansion,
-                        &stats,
+                        stats,
+                        live_summary,
                         map,
                         field_id,
                         keyword_late,
@@ -974,15 +1186,41 @@ impl<'a> UnifiedSearcher<'a> {
                         Some(cert),
                         cancel,
                     )?;
-                } else {
-                    collect_strict_term_ordinal_body::<false>(
+                } else if request.demand == QueryDemand::Legacy {
+                    collect_strict_term_ordinal_body::<true, false>(
                         plan,
                         request,
                         &readers,
                         &guards,
                         &live,
                         &expansion,
-                        &stats,
+                        stats,
+                        live_summary,
+                        map,
+                        field_id,
+                        keyword_late,
+                        &self.limits,
+                        &mut meter,
+                        &mut budget,
+                        &mut scope,
+                        &mut heap,
+                        &mut ordinal_heap_audit,
+                        &mut compact_hash_audit,
+                        &mut experiment,
+                        &mut total_hits,
+                        None,
+                        cancel,
+                    )?;
+                } else {
+                    collect_strict_term_ordinal_body::<false, false>(
+                        plan,
+                        request,
+                        &readers,
+                        &guards,
+                        &live,
+                        &expansion,
+                        None,
+                        live_summary,
                         map,
                         field_id,
                         keyword_late,
@@ -1003,30 +1241,59 @@ impl<'a> UnifiedSearcher<'a> {
             _ => {
                 #[cfg(test)]
                 c2_observation::record_legacy_route();
-                collect_mixed_legacy_body(
-                    plan,
-                    request,
-                    &readers,
-                    &guards,
-                    &live,
-                    &expansion,
-                    &stats,
-                    ordinal_map.as_ref(),
-                    ordinal_field_id,
-                    keyword_late,
-                    aggregation,
-                    &self.limits,
-                    &mut meter,
-                    &mut budget,
-                    &mut scope,
-                    &mut heap,
-                    &mut ordinal_heap_audit,
-                    &mut compact_hash_audit,
-                    &mut experiment,
-                    &mut aggregation_state,
-                    &mut total_hits,
-                    cancel,
-                )?;
+                if request.demand == QueryDemand::Legacy {
+                    collect_mixed_legacy_body::<true>(
+                        plan,
+                        request,
+                        &readers,
+                        &guards,
+                        &live,
+                        &expansion,
+                        scored_stats,
+                        live_summary,
+                        ordinal_map.as_ref(),
+                        ordinal_field_id,
+                        keyword_late,
+                        aggregation,
+                        &self.limits,
+                        &mut meter,
+                        &mut budget,
+                        &mut scope,
+                        &mut heap,
+                        &mut ordinal_heap_audit,
+                        &mut compact_hash_audit,
+                        &mut experiment,
+                        &mut aggregation_state,
+                        &mut total_hits,
+                        cancel,
+                    )?;
+                } else {
+                    collect_mixed_legacy_body::<false>(
+                        plan,
+                        request,
+                        &readers,
+                        &guards,
+                        &live,
+                        &expansion,
+                        None,
+                        live_summary,
+                        ordinal_map.as_ref(),
+                        ordinal_field_id,
+                        keyword_late,
+                        aggregation,
+                        &self.limits,
+                        &mut meter,
+                        &mut budget,
+                        &mut scope,
+                        &mut heap,
+                        &mut ordinal_heap_audit,
+                        &mut compact_hash_audit,
+                        &mut experiment,
+                        &mut aggregation_state,
+                        &mut total_hits,
+                        cancel,
+                    )?;
+                }
             }
         }
         let aggregation_result = match aggregation_state {
@@ -1082,14 +1349,15 @@ impl<'a> UnifiedSearcher<'a> {
 /// function, so a low-hit request reaches exactly the accepted code shape.
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::needless_borrow, clippy::needless_option_as_deref)]
-fn collect_mixed_legacy_body<'a>(
+fn collect_mixed_legacy_body<'a, const SCORES: bool>(
     plan: &UnifiedPlan,
     request: &'a UnifiedRequest,
     readers: &[&SegmentReader],
     guards: &[crate::index::GuardedSegmentReader],
     live: &[LiveDocsView<'_>],
     expansion: &super::expand::Expansion,
-    stats: &SnapshotStats<'_>,
+    stats: Option<&SnapshotStats<'_>>,
+    live_summary: &SnapshotLiveSummary,
     ordinal_map: Option<&Arc<SnapshotKeywordOrdinals>>,
     ordinal_field_id: Option<u32>,
     keyword_late: bool,
@@ -1107,7 +1375,7 @@ fn collect_mixed_legacy_body<'a>(
     cancel: &dyn Cancellation,
 ) -> SearchResult<()> {
     let relevance = request.sort.fields.is_empty();
-    let scoring = !plan.positive_lexical.is_empty();
+    let scoring = SCORES && !plan.positive_lexical.is_empty();
     let heap_limit = request.top_k.limit.saturating_add(1);
     for (segment_index, reader) in readers.iter().enumerate() {
         let columns = ColumnAccess::open(reader)?;
@@ -1185,63 +1453,90 @@ fn collect_mixed_legacy_body<'a>(
         // Computed once per query from the compiled plan, not from the query
         // text, so analyzer expansion cannot be mistaken for a single stream.
         let postings_candidate_eligible = single_term_postings_eligible(plan, request, aggregation);
-        let scored = execute::evaluate_lexical_with(
-            reader,
-            &plan.lexical_leaves,
-            &expansion,
-            &stats,
-            &plan.positive_lexical,
-            segment_index,
-            &live[segment_index],
-            &mut budget,
-            &mut meter,
-            &mut memory_sink,
-            !plan.typed_leaves.is_empty(),
-            postings_candidate_eligible,
-            cancel,
-            |doc_id, leaf_data, meter, mut memory| {
-                let matched = {
-                    let mut typed_charge = TypedCharge::new(&mut *meter);
-                    let mut guard = ScanGuard::shared(&mut typed_charge);
-                    if postings_candidate_eligible {
-                        // The strict root-Term eligibility and evaluate_lexical_with's
-                        // one-term/one-postings runtime guard prove every yielded doc_id
-                        // already satisfies UnifiedNode::Lexical(0).  Do not repeat the
-                        // same term's binary search in LeafData::matches.
-                        true
-                    } else {
-                        evaluate_unified(
-                            &plan.root,
-                            doc_id,
-                            leaf_data,
-                            &plan.typed_leaves,
-                            &columns,
-                            &json,
-                            &typed_geo,
-                            &mut guard,
-                            memory.as_deref_mut(),
-                        )?
-                    }
-                };
-                if matched {
-                    if let Some(state) = aggregation_state.as_mut() {
-                        let mut agg_charge = TypedCharge::new(&mut *meter);
-                        let mut agg_guard = ScanGuard::shared(&mut agg_charge);
-                        typed::visit_aggregate(
-                            &mut agg_guard,
-                            &mut state.engine,
-                            &state.plan,
-                            &state.request,
-                            state.bucket.as_ref(),
-                            &columns,
-                            doc_id,
-                            memory.as_deref_mut(),
-                        )?;
-                    }
+        let evaluate = |doc_id: u64,
+                        leaf_data: &[LeafData],
+                        meter: &mut MixedWorkMeter<'_>,
+                        mut memory: Option<&mut (dyn MemoryCharge + '_)>|
+         -> SearchResult<bool> {
+            let matched = {
+                let mut typed_charge = TypedCharge::new(&mut *meter);
+                let mut guard = ScanGuard::shared(&mut typed_charge);
+                if postings_candidate_eligible {
+                    // The strict root-Term eligibility and evaluate_lexical_with's
+                    // one-term/one-postings runtime guard prove every yielded doc_id
+                    // already satisfies UnifiedNode::Lexical(0). Do not repeat the
+                    // same term's binary search in LeafData::matches.
+                    true
+                } else {
+                    evaluate_unified(
+                        &plan.root,
+                        doc_id,
+                        leaf_data,
+                        &plan.typed_leaves,
+                        &columns,
+                        &json,
+                        &typed_geo,
+                        &mut guard,
+                        memory.as_deref_mut(),
+                    )?
                 }
-                Ok(matched)
-            },
-        )?;
+            };
+            if matched {
+                if let Some(state) = aggregation_state.as_mut() {
+                    let mut agg_charge = TypedCharge::new(&mut *meter);
+                    let mut agg_guard = ScanGuard::shared(&mut agg_charge);
+                    typed::visit_aggregate(
+                        &mut agg_guard,
+                        &mut state.engine,
+                        &state.plan,
+                        &state.request,
+                        state.bucket.as_ref(),
+                        &columns,
+                        doc_id,
+                        memory.as_deref_mut(),
+                    )?;
+                }
+            }
+            Ok(matched)
+        };
+        let scored = if SCORES {
+            let stats = stats.ok_or_else(|| SearchError::CorruptIndex {
+                detail: "missing scored statistics".to_owned(),
+            })?;
+            execute::evaluate_lexical_with(
+                reader,
+                &plan.lexical_leaves,
+                &expansion,
+                stats,
+                &plan.positive_lexical,
+                segment_index,
+                &live[segment_index],
+                &mut budget,
+                &mut meter,
+                &mut memory_sink,
+                !plan.typed_leaves.is_empty(),
+                postings_candidate_eligible,
+                cancel,
+                evaluate,
+            )?
+        } else {
+            execute::evaluate_lexical_unscored_with(
+                reader,
+                &plan.lexical_leaves,
+                &expansion,
+                live_summary,
+                &plan.positive_lexical,
+                segment_index,
+                &live[segment_index],
+                &mut budget,
+                &mut meter,
+                &mut memory_sink,
+                !plan.typed_leaves.is_empty(),
+                postings_candidate_eligible,
+                cancel,
+                evaluate,
+            )?
+        };
         // PR 15E Phase 5: a large segment projecting exactly one hit decodes
         // only that one document key; every other shape keeps the full cache.
         let single_hit_segment = scored.len() == 1 && reader.doc_count() >= 1024;
@@ -1382,7 +1677,7 @@ fn collect_mixed_legacy_body<'a>(
                 // A pure typed or negative-only-lexical predicate has no
                 // positive lexical contribution: report no score, matching
                 // the typed executor's contract.
-                score: if plan.positive_lexical.is_empty() {
+                score: if !SCORES || plan.positive_lexical.is_empty() {
                     None
                 } else {
                     Some(score)
@@ -1460,14 +1755,15 @@ fn collect_mixed_legacy_body<'a>(
 /// candidate handlers.
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::needless_option_as_deref)]
-fn collect_strict_term_ordinal_body<'a, const DEFERRED: bool>(
+fn collect_strict_term_ordinal_body<'a, const SCORES: bool, const DEFERRED: bool>(
     plan: &UnifiedPlan,
     request: &'a UnifiedRequest,
     readers: &[&SegmentReader],
     guards: &[crate::index::GuardedSegmentReader],
     live: &[LiveDocsView<'_>],
     expansion: &super::expand::Expansion,
-    stats: &SnapshotStats<'_>,
+    stats: Option<&SnapshotStats<'_>>,
+    live_summary: &SnapshotLiveSummary,
     ordinal_map: &Arc<SnapshotKeywordOrdinals>,
     ordinal_field: u32,
     keyword_late: bool,
@@ -1485,7 +1781,7 @@ fn collect_strict_term_ordinal_body<'a, const DEFERRED: bool>(
 ) -> SearchResult<()> {
     // The const mode and the optional certificate must agree. A disagreement is a
     // private internal inconsistency (never a user-triggered fallback).
-    if DEFERRED != certificate.is_some() {
+    if DEFERRED != certificate.is_some() || (!SCORES && (DEFERRED || certificate.is_some())) {
         return Err(SearchError::CorruptIndex {
             detail: "strict ordinal score certificate mismatch".to_owned(),
         });
@@ -1653,42 +1949,63 @@ fn collect_strict_term_ordinal_body<'a, const DEFERRED: bool>(
                 &mut *experiment,
             )
         };
-        if DEFERRED {
-            let cert = certificate.ok_or_else(|| SearchError::CorruptIndex {
-                detail: "strict ordinal score certificate mismatch".to_owned(),
-            })?;
-            execute::visit_strict_term_deferred_with(
+        if !SCORES {
+            execute::visit_strict_term_unscored_with(
                 reader,
                 &plan.lexical_leaves,
                 expansion,
-                stats,
+                live_summary,
                 &plan.positive_lexical,
                 segment_index,
                 &live[segment_index],
                 budget,
                 meter,
                 cancel,
-                cert,
-                |doc_id, tf, matched_count, budget| {
-                    accept(doc_id, 0.0, false, Some(tf), matched_count, budget)
+                |doc_id, matched_count, budget| {
+                    accept(doc_id, 0.0, false, None, matched_count, budget)
                 },
             )?;
         } else {
-            execute::visit_strict_term_scored_with(
-                reader,
-                &plan.lexical_leaves,
-                expansion,
-                stats,
-                &plan.positive_lexical,
-                segment_index,
-                &live[segment_index],
-                budget,
-                meter,
-                cancel,
-                |doc_id, score, matched_count, budget| {
-                    accept(doc_id, score, true, None, matched_count, budget)
-                },
-            )?;
+            let stats = stats.ok_or_else(|| SearchError::CorruptIndex {
+                detail: "strict ordinal score certificate mismatch".to_owned(),
+            })?;
+            if DEFERRED {
+                let cert = certificate.ok_or_else(|| SearchError::CorruptIndex {
+                    detail: "strict ordinal score certificate mismatch".to_owned(),
+                })?;
+                execute::visit_strict_term_deferred_with(
+                    reader,
+                    &plan.lexical_leaves,
+                    expansion,
+                    stats,
+                    &plan.positive_lexical,
+                    segment_index,
+                    &live[segment_index],
+                    budget,
+                    meter,
+                    cancel,
+                    cert,
+                    |doc_id, tf, matched_count, budget| {
+                        accept(doc_id, 0.0, false, Some(tf), matched_count, budget)
+                    },
+                )?;
+            } else {
+                execute::visit_strict_term_scored_with(
+                    reader,
+                    &plan.lexical_leaves,
+                    expansion,
+                    stats,
+                    &plan.positive_lexical,
+                    segment_index,
+                    &live[segment_index],
+                    budget,
+                    meter,
+                    cancel,
+                    |doc_id, score, matched_count, budget| {
+                        accept(doc_id, score, true, None, matched_count, budget)
+                    },
+                )?;
+            }
         }
         #[cfg(test)]
         c2_observation::record_collected_segment(segment_index, heap.len(), *total_hits);
@@ -1744,28 +2061,6 @@ struct SelectedHit {
     key: DocumentKey,
     score: Option<f64>,
     sort_tuple: Vec<SortValue>,
-}
-
-/// Whether the AST has a lexical leaf reachable through an even number of `Not`
-/// nodes (the PR 7 positive-scoring eligibility rule), computed without
-/// compilation so cursor validation can precede plan building.
-fn has_positive_lexical(query: &Query) -> bool {
-    fn walk(query: &Query, negated: bool) -> bool {
-        match query {
-            Query::Term { .. }
-            | Query::Phrase { .. }
-            | Query::Prefix { .. }
-            | Query::Glob { .. }
-            | Query::Regex { .. }
-            | Query::Fuzzy { .. } => !negated,
-            Query::And(children) | Query::Or(children) => {
-                children.iter().any(|child| walk(child, negated))
-            }
-            Query::Not(inner) => walk(inner, !negated),
-            _ => false,
-        }
-    }
-    walk(query, false)
 }
 
 fn default_relevance_cmp(a: &SelectedHit, b: &SelectedHit) -> Ordering {
@@ -4272,7 +4567,7 @@ mod tests {
     }
 
     fn c3_alpha_request(top_k: usize) -> UnifiedRequest {
-        use crate::contract::result::{Projection, Sort, TopK};
+        use crate::contract::result::{Projection, QueryDemand, Sort, TopK};
         use crate::contract::value::FieldValue;
         UnifiedRequest {
             query: Query::Term {
@@ -4283,6 +4578,7 @@ mod tests {
             top_k: TopK::new(top_k).unwrap(),
             projection: Projection::Source,
             after: None,
+            demand: QueryDemand::Legacy,
         }
     }
     #[test]
@@ -4689,7 +4985,7 @@ mod tests {
         use crate::analysis::NeverCancel;
         use crate::contract::budget::{BudgetKind, Budgets};
         use crate::contract::error::QueryError;
-        use crate::contract::result::{Projection, Sort, TopK};
+        use crate::contract::result::{Projection, QueryDemand, Sort, TopK};
         use crate::contract::value::FieldValue;
 
         let (schema, registry, index) = c3_build_index();
@@ -4703,6 +4999,7 @@ mod tests {
             top_k: TopK::new(2).unwrap(),
             projection: Projection::Source,
             after: None,
+            demand: QueryDemand::Legacy,
         };
         let standalone =
             UnifiedSearcher::new(&snapshot, &schema, &registry, SearchLimits::default())
@@ -5094,6 +5391,7 @@ mod tests {
             top_k: TopK::new(top_k).unwrap(),
             projection: Projection::Source,
             after: None,
+            demand: QueryDemand::Legacy,
         }
     }
 
@@ -5561,6 +5859,7 @@ mod tests {
             top_k: TopK::new(top_k).unwrap(),
             projection: Projection::Source,
             after: None,
+            demand: QueryDemand::Legacy,
         }
     }
 
@@ -11925,11 +12224,11 @@ mod c2_tests {
     // PERF-07-C: historical Rc-based statistics fixtures route through the
     // test-only compatibility adapter.
     use crate::analysis::{Cancellation, CancellationFlag, NeverCancel};
-    use crate::contract::aggregation::Aggregation;
+    use crate::contract::aggregation::{Aggregate, Aggregation, GroupBy, GroupKey};
     use crate::contract::document::{
         Cardinality, Document, DocumentKey, FieldValues, MutationRequest,
     };
-    use crate::contract::query::{Bound, GeoBoundingBox};
+    use crate::contract::query::{Bound, GeoBoundingBox, JsonPathExpr};
     use crate::contract::result::{
         MissingValuePosition, MultiValueSelector, SortDirection, SortField, TopK,
     };
@@ -12266,6 +12565,7 @@ mod c2_tests {
 
     fn reset_witnesses() {
         c2_observation::reset();
+        c3_observation::reset();
         physical::reset();
         execute::test_observation::reset_scorer_calls();
         execute::test_observation::reset_postings_handoff();
@@ -12952,6 +13252,2842 @@ mod c2_tests {
         (0..count)
             .map(|index| document_with_body(index, 1 + index % 4, index % 5))
             .collect()
+    }
+
+    fn perf07d_bm25(tf: u64, df: u64, n: u64, dl: u64, avgdl: f64) -> f64 {
+        if tf == 0 || n == 0 || avgdl <= 0.0 {
+            return 0.0;
+        }
+        let tf = tf as f64;
+        let dl = dl as f64;
+        let df = df as f64;
+        let n = n as f64;
+        let idf = (1.0 + (n - df + 0.5) / (df + 0.5)).ln();
+        let denominator = tf + 1.2 * (1.0 - 0.75 + 0.75 * dl / avgdl);
+        idf * (tf * (1.2 + 1.0)) / denominator
+    }
+
+    fn perf07d_projection() -> Projection {
+        Projection::Fields(vec!["doc_id".to_owned(), "body".to_owned(), "n".to_owned()])
+    }
+
+    fn perf07d_request(
+        query: Query,
+        demand: QueryDemand,
+        direction: SortDirection,
+    ) -> UnifiedRequest {
+        let mut request = UnifiedRequest::new(query, TopK::new(3).expect("top-k"));
+        request.sort = doc_id_sort(direction, MissingValuePosition::Last);
+        request.projection = perf07d_projection();
+        request.demand = demand;
+        request
+    }
+
+    fn perf07d_expected_fields(index: usize) -> Vec<(String, FieldValues)> {
+        vec![
+            (
+                "doc_id".to_owned(),
+                FieldValues::Single(FieldValue::Keyword(bounded_key(index))),
+            ),
+            (
+                "body".to_owned(),
+                FieldValues::Single(FieldValue::Text(if index % 2 == 0 {
+                    "alpha beta".to_owned()
+                } else {
+                    "gamma delta".to_owned()
+                })),
+            ),
+            (
+                "n".to_owned(),
+                FieldValues::Single(FieldValue::I64(index as i64)),
+            ),
+        ]
+    }
+
+    #[test]
+    fn perf07d_q01_query_demand_differential_matrix() {
+        let second: Vec<Document> = (10..20).map(document).collect();
+        let fixture = Fixture::new(&[documents(10), second]);
+        let body_score = perf07d_bm25(1, 10, 20, 2, 2.0);
+        let phrase_score = 2.0 * body_score;
+        let grp_score = perf07d_bm25(1, 20, 20, 1, 1.0);
+        let rows: Vec<(&str, Query, Vec<usize>, Option<f64>)> = vec![
+            (
+                "grp/common",
+                term_common(),
+                (0..20).collect(),
+                Some(grp_score),
+            ),
+            (
+                "body/alpha",
+                term_body(),
+                (0..20).step_by(2).collect(),
+                Some(body_score),
+            ),
+            (
+                "phrase alpha beta",
+                Query::Phrase {
+                    field: "body".to_owned(),
+                    terms: vec!["alpha".to_owned(), "beta".to_owned()],
+                },
+                (0..20).step_by(2).collect(),
+                Some(phrase_score),
+            ),
+            (
+                "phrase beta alpha",
+                Query::Phrase {
+                    field: "body".to_owned(),
+                    terms: vec!["beta".to_owned(), "alpha".to_owned()],
+                },
+                Vec::new(),
+                None,
+            ),
+            (
+                "prefix body/alp",
+                Query::Prefix {
+                    field: "body".to_owned(),
+                    prefix: "alp".to_owned(),
+                },
+                (0..20).step_by(2).collect(),
+                Some(body_score),
+            ),
+            (
+                "or alpha gamma",
+                Query::Or(vec![
+                    term_body(),
+                    Query::Term {
+                        field: "body".to_owned(),
+                        value: FieldValue::Text("gamma".to_owned()),
+                    },
+                ]),
+                (0..20).collect(),
+                Some(body_score),
+            ),
+            (
+                "and alpha n>=10",
+                Query::And(vec![
+                    term_body(),
+                    Query::Range {
+                        field: "n".to_owned(),
+                        lower: Bound::Included(FieldValue::I64(10)),
+                        upper: Bound::Unbounded,
+                    },
+                ]),
+                (10..20).step_by(2).collect(),
+                Some(body_score),
+            ),
+            (
+                "not alpha",
+                Query::Not(Box::new(term_body())),
+                (1..20).step_by(2).collect(),
+                None,
+            ),
+            (
+                "n>=10",
+                Query::Range {
+                    field: "n".to_owned(),
+                    lower: Bound::Included(FieldValue::I64(10)),
+                    upper: Bound::Unbounded,
+                },
+                (10..20).collect(),
+                None,
+            ),
+            ("match all", Query::MatchAll, (0..20).collect(), None),
+        ];
+
+        let mut legacy_cursor: Option<UnifiedCursor> = None;
+        let mut no_scores_cursor: Option<UnifiedCursor> = None;
+        let mut first_responses: Vec<(UnifiedResponse, UnifiedResponse, Option<UnifiedResponse>)> =
+            Vec::new();
+        let mut response_row = 0usize;
+        let mut request_count = 0usize;
+        for repeat in 0..2 {
+            for (label, query, expected_indices, expected_score) in &rows {
+                let total = expected_indices.len() as u64;
+                for direction in [SortDirection::Asc, SortDirection::Desc] {
+                    let mut page = expected_indices.clone();
+                    if direction == SortDirection::Desc {
+                        page.reverse();
+                    }
+                    page.truncate(3);
+                    let label = format!("{label} repeat={repeat} {direction:?}");
+
+                    crate::search::score::perf07d_observation::reset();
+                    crate::search::score::idf_observation::reset();
+                    crate::search::score::c3_score_observation::reset();
+                    let legacy = run_ineligible(
+                        &fixture,
+                        &perf07d_request(query.clone(), QueryDemand::Legacy, direction),
+                    )
+                    .expect("legacy");
+                    request_count += 1;
+                    let legacy_activity =
+                        crate::search::score::perf07d_observation::score_activity();
+                    if expected_score.is_some() {
+                        assert!(legacy_activity.5 > 0, "{label}: legacy IDF work");
+                        assert!(legacy_activity.6 > 0, "{label}: legacy scorer work");
+                    }
+                    assert_eq!(legacy.total_hits, total, "{label}");
+                    assert_eq!(legacy.generation, Some(2), "{label}");
+                    assert_eq!(legacy.view_ordinal, 0, "{label}");
+                    assert_eq!(legacy.aggregation, None, "{label}");
+                    assert_eq!(
+                        keys(&legacy),
+                        page.iter()
+                            .map(|index| bounded_key(*index))
+                            .collect::<Vec<_>>(),
+                        "{label} legacy keys"
+                    );
+                    for (hit, index) in legacy.hits.iter().zip(&page) {
+                        assert_eq!(hit.fields, perf07d_expected_fields(*index), "{label}");
+                        match expected_score {
+                            Some(expected) => assert_eq!(
+                                hit.score.expect("scored").to_bits(),
+                                expected.to_bits(),
+                                "{label} score"
+                            ),
+                            None => assert_eq!(hit.score, None, "{label} no score"),
+                        }
+                    }
+                    if total > 3 {
+                        let cursor = legacy.next_cursor.as_ref().expect("legacy cursor");
+                        assert_eq!(
+                            cursor.last_key().as_str(),
+                            bounded_key(*page.last().unwrap())
+                        );
+                        assert_eq!(cursor.snapshot_binding(), fixture.snapshot.binding_id());
+                        assert_eq!(
+                            cursor.last_sort_values(),
+                            &[SortValue::Value(FieldValue::Keyword(bounded_key(
+                                *page.last().unwrap()
+                            )))]
+                        );
+                        assert_eq!(cursor.last_score(), None, "{label} legacy cursor score");
+                    } else {
+                        assert_eq!(legacy.next_cursor, None, "{label} no cursor");
+                    }
+
+                    crate::search::score::perf07d_observation::reset();
+                    crate::search::score::idf_observation::reset();
+                    crate::search::score::c3_score_observation::reset();
+                    let no_scores = run_ineligible(
+                        &fixture,
+                        &perf07d_request(query.clone(), QueryDemand::NoScores, direction),
+                    )
+                    .expect("no scores");
+                    request_count += 1;
+                    assert_eq!(
+                        crate::search::score::perf07d_observation::score_activity(),
+                        (0, 0, 0, 0, 0, 0, 0),
+                        "{label}: no-score work"
+                    );
+                    assert_eq!(no_scores.total_hits, total, "{label}");
+                    assert_eq!(no_scores.generation, Some(2), "{label}");
+                    assert_eq!(no_scores.view_ordinal, 0, "{label}");
+                    assert_eq!(no_scores.aggregation, None, "{label}");
+                    assert_eq!(
+                        keys(&no_scores),
+                        keys(&legacy),
+                        "{label} no-score keys equal legacy"
+                    );
+                    for (hit, index) in no_scores.hits.iter().zip(&page) {
+                        assert_eq!(hit.fields, perf07d_expected_fields(*index), "{label}");
+                        assert_eq!(hit.score, None, "{label} no-score hit");
+                    }
+                    if total > 3 {
+                        let cursor = no_scores.next_cursor.as_ref().expect("no-score cursor");
+                        assert_eq!(
+                            cursor.last_key().as_str(),
+                            bounded_key(*page.last().unwrap())
+                        );
+                        assert_eq!(cursor.snapshot_binding(), fixture.snapshot.binding_id());
+                        assert_eq!(
+                            cursor.last_sort_values(),
+                            &[SortValue::Value(FieldValue::Keyword(bounded_key(
+                                *page.last().unwrap()
+                            )))]
+                        );
+                        assert_eq!(cursor.last_score(), None);
+                        if repeat == 0 && direction == SortDirection::Asc && legacy_cursor.is_none()
+                        {
+                            legacy_cursor = legacy.next_cursor.clone();
+                            no_scores_cursor = no_scores.next_cursor.clone();
+                        }
+                    } else {
+                        assert_eq!(no_scores.next_cursor, None, "{label} no cursor");
+                    }
+
+                    if direction == SortDirection::Asc {
+                        crate::search::score::perf07d_observation::reset();
+                        crate::search::score::idf_observation::reset();
+                        crate::search::score::c3_score_observation::reset();
+                        let count_only =
+                            run_ineligible(&fixture, &UnifiedRequest::count_only(query.clone()))
+                                .expect("count only");
+                        request_count += 1;
+                        assert_eq!(
+                            crate::search::score::perf07d_observation::score_activity(),
+                            (0, 0, 0, 0, 0, 0, 0),
+                            "{label}: count work"
+                        );
+                        assert_eq!(count_only.total_hits, total, "{label}");
+                        assert!(count_only.hits.is_empty(), "{label}");
+                        assert_eq!(count_only.next_cursor, None, "{label}");
+                        assert_eq!(count_only.generation, Some(2), "{label}");
+                        assert_eq!(count_only.view_ordinal, 0, "{label}");
+                        assert_eq!(count_only.aggregation, None, "{label}");
+                        // Every row is independently compared against the complete
+                        // first-pass result: hits, fields, score bits, tokens and identity.
+                        if repeat == 0 {
+                            first_responses.push((
+                                legacy.clone(),
+                                no_scores.clone(),
+                                Some(count_only),
+                            ));
+                        } else {
+                            let expected = &first_responses[response_row];
+                            assert_eq!(legacy, expected.0, "{label}: repeated Legacy response");
+                            assert_eq!(
+                                no_scores, expected.1,
+                                "{label}: repeated NoScores response"
+                            );
+                            assert_eq!(
+                                Some(count_only),
+                                expected.2,
+                                "{label}: repeated CountOnly response"
+                            );
+                        }
+                    } else if repeat == 0 {
+                        first_responses.push((legacy.clone(), no_scores.clone(), None));
+                    } else {
+                        let expected = &first_responses[response_row];
+                        assert_eq!(legacy, expected.0, "{label}: repeated Legacy response");
+                        assert_eq!(no_scores, expected.1, "{label}: repeated NoScores response");
+                        assert_eq!(expected.2, None, "{label}: no CountOnly in descending row");
+                    }
+                    response_row += 1;
+                }
+            }
+            if repeat == 0 {
+                assert_eq!(
+                    first_responses.len(),
+                    20,
+                    "ten query shapes times two directions"
+                );
+                response_row = 0;
+            }
+        }
+        assert_eq!(request_count, 100, "Q01 exact search invocation count");
+        assert_eq!(response_row, 20, "all first-pass responses compared");
+        let legacy_cursor = legacy_cursor.expect("legacy cursor captured");
+        let no_scores_cursor = no_scores_cursor.expect("no-score cursor captured");
+        assert_eq!(legacy_cursor.last_key(), no_scores_cursor.last_key());
+        assert_eq!(
+            legacy_cursor.last_sort_values(),
+            no_scores_cursor.last_sort_values()
+        );
+        assert_ne!(legacy_cursor.fingerprint, no_scores_cursor.fingerprint);
+    }
+
+    #[test]
+    fn perf07d_q02_strict_routes_masks_and_refusals() {
+        let config = exact_set_config_threshold_one();
+        for matches in [0usize, 1, 3, 4, 5] {
+            let mut docs = documents(matches);
+            docs.extend(other_documents(2, matches));
+            let fixture = Fixture::new(&[docs]);
+            let total = matches as u64;
+            let expected_score = perf07d_bm25(1, total, total + 2, 1, 1.0);
+            let expected_keys: Vec<String> = (0..matches.min(3)).map(bounded_key).collect();
+
+            reset_witnesses();
+            let legacy = run_with(
+                &fixture,
+                &perf07d_request(term_common(), QueryDemand::Legacy, SortDirection::Asc),
+                SearchLimits::default(),
+                config,
+            )
+            .expect("legacy M row");
+            assert_eq!(legacy.total_hits, total, "M={matches} legacy total");
+            assert_eq!(keys(&legacy), expected_keys, "M={matches} legacy keys");
+            for hit in &legacy.hits {
+                assert_eq!(
+                    hit.score.expect("legacy score").to_bits(),
+                    expected_score.to_bits()
+                );
+            }
+            let expected_strict = matches > 4;
+            assert_eq!(
+                c2_observation::strict_routes(),
+                usize::from(expected_strict),
+                "M={matches} legacy route"
+            );
+
+            reset_witnesses();
+            crate::search::score::perf07d_observation::reset();
+            crate::search::score::idf_observation::reset();
+            crate::search::score::c3_score_observation::reset();
+            let no_scores = run_with(
+                &fixture,
+                &perf07d_request(term_common(), QueryDemand::NoScores, SortDirection::Asc),
+                SearchLimits::default(),
+                config,
+            )
+            .expect("no-score M row");
+            assert_eq!(no_scores.total_hits, total, "M={matches} no-score total");
+            assert_eq!(keys(&no_scores), expected_keys, "M={matches} no-score keys");
+            assert!(no_scores.hits.iter().all(|hit| hit.score.is_none()));
+            assert_eq!(
+                c2_observation::strict_routes(),
+                usize::from(expected_strict),
+                "M={matches} no-score route"
+            );
+            assert_eq!(
+                crate::search::score::perf07d_observation::counts().strict_df_calls,
+                1,
+                "M={matches} one cardinality proof"
+            );
+            assert_eq!(
+                crate::search::score::perf07d_observation::score_activity(),
+                (0, 0, 0, 0, 0, 0, 0)
+            );
+            if total > 3 {
+                assert!(no_scores.next_cursor.is_some());
+            } else {
+                assert!(no_scores.next_cursor.is_none());
+            }
+        }
+
+        // Real delete masks: physical dictionary df stays 10 while effective-live
+        // matching documents are 4, so K3 must stay generic.
+        let fixture = Fixture::new(&[documents(10)]);
+        let old_snapshot = Arc::clone(&fixture.snapshot);
+        let new_snapshot = {
+            let mut writer = fixture.writer();
+            for index in 0..6 {
+                writer
+                    .apply(MutationRequest::delete(
+                        DocumentKey::new(bounded_key(index)).expect("key"),
+                    ))
+                    .expect("delete");
+            }
+            writer.commit().expect("commit");
+            writer.refresh().expect("refresh")
+        };
+        assert_eq!(old_snapshot.generation(), Some(1));
+        assert_eq!(new_snapshot.generation(), Some(2));
+
+        let old_searcher = UnifiedSearcher::new(
+            &old_snapshot,
+            &fixture.schema,
+            &fixture.registry,
+            SearchLimits::default(),
+        )
+        .with_topk_duplicate_config(config);
+        let new_fixture = Fixture {
+            schema: fixture.schema.clone(),
+            registry: AnalyzerRegistry::builtin(),
+            index: fixture.index,
+            snapshot: new_snapshot,
+        };
+        let new_searcher = new_fixture.searcher(SearchLimits::default(), config);
+
+        let old_request = perf07d_request(term_common(), QueryDemand::NoScores, SortDirection::Asc);
+        reset_witnesses();
+        let old = old_searcher
+            .search(&old_request, &Budgets::new(), &NeverCancel)
+            .expect("old no-score");
+        assert_eq!(old.total_hits, 10);
+        assert_eq!(old.generation, Some(1));
+        assert_eq!(c2_observation::strict_routes(), 1);
+        assert_eq!(keys(&old), (0..3).map(bounded_key).collect::<Vec<_>>());
+        reset_witnesses();
+        crate::search::score::perf07d_observation::reset();
+        let old_count = old_searcher
+            .search(
+                &UnifiedRequest::count_only(term_common()),
+                &Budgets::new(),
+                &NeverCancel,
+            )
+            .expect("old count");
+        assert_eq!(old_count.total_hits, 10);
+        assert_eq!(c2_observation::strict_routes(), 0);
+        assert_eq!(
+            crate::search::score::perf07d_observation::counts().strict_df_calls,
+            0,
+            "count-only performs no strict cardinality proof"
+        );
+
+        reset_witnesses();
+        let new = new_searcher
+            .search(&old_request, &Budgets::new(), &NeverCancel)
+            .expect("new no-score");
+        assert_eq!(new.total_hits, 4);
+        assert_eq!(new.generation, Some(2));
+        assert_eq!(new.hits.len(), 3);
+        assert_eq!(
+            keys(&new),
+            vec![bounded_key(6), bounded_key(7), bounded_key(8)]
+        );
+        assert_eq!(c2_observation::strict_routes(), 0, "M=4 stays generic");
+        reset_witnesses();
+        crate::search::score::perf07d_observation::reset();
+        let new_count = new_searcher
+            .search(
+                &UnifiedRequest::count_only(term_common()),
+                &Budgets::new(),
+                &NeverCancel,
+            )
+            .expect("new count");
+        assert_eq!(new_count.total_hits, 4);
+        assert_eq!(new_count.generation, Some(2));
+        assert!(new_count.hits.is_empty());
+        assert!(new_count.next_cursor.is_none());
+        assert_eq!(c2_observation::strict_routes(), 0);
+
+        // ForceLegacy control: the same common-term request uses the generic
+        // body, then the healthy repeat on the same snapshot is strict again.
+        let fixture = Fixture::new(&[documents(12)]);
+        let request = perf07d_request(term_common(), QueryDemand::NoScores, SortDirection::Asc);
+        reset_witnesses();
+        let forced = {
+            let _forced = c2_observation::ForceLegacy::apply();
+            run_with(&fixture, &request, SearchLimits::default(), config).expect("forced legacy")
+        };
+        assert_eq!(forced.total_hits, 12);
+        assert_eq!(c2_observation::strict_routes(), 0);
+        assert!(forced.hits.iter().all(|hit| hit.score.is_none()));
+        reset_witnesses();
+        let healthy =
+            run_with(&fixture, &request, SearchLimits::default(), config).expect("healthy");
+        assert_eq!(c2_observation::strict_routes(), 1);
+        assert_eq!(keys(&healthy), keys(&forced));
+        assert!(healthy.hits.iter().all(|hit| hit.score.is_none()));
+
+        // B forced validation: prime the real owner, then compare forced reads
+        // with the certified warm repeat.
+        let b_fixture = Fixture::new(&[documents(12)]);
+        {
+            let guard = b_fixture.snapshot.open_segment_reader(0).expect("guard");
+            let reader = guard.reader();
+            let field = reader.schema().field_id("grp").expect("grp");
+            let mut postings = reader
+                .postings(field, "common")
+                .expect("postings")
+                .expect("present")
+                .into_doc_freq();
+            while postings.next_with(&NeverCancel).expect("decode").is_some() {}
+        }
+        perf07b_observation::reset();
+        let b_forced = {
+            let _guard = crate::segment::postings::perf07b_observation::ForceValidationGuard::arm();
+            run_with(
+                &b_fixture,
+                &perf07d_request(term_common(), QueryDemand::NoScores, SortDirection::Asc),
+                SearchLimits::default(),
+                config,
+            )
+            .expect("B forced")
+        };
+        let b_forced_counts = perf07b_observation::counts();
+        assert_eq!(b_forced_counts.position_varints, 60);
+        assert_eq!(b_forced_counts.position_bytes, 60);
+        perf07b_observation::reset();
+        let b_warm = run_with(
+            &b_fixture,
+            &perf07d_request(term_common(), QueryDemand::NoScores, SortDirection::Asc),
+            SearchLimits::default(),
+            config,
+        )
+        .expect("B warm");
+        let b_warm_counts = perf07b_observation::counts();
+        assert_eq!(b_warm_counts.position_varints, 0);
+        assert_eq!(b_warm_counts.position_bytes, 0);
+        assert_eq!(b_warm_counts.cache_hits, 1);
+        assert_eq!(b_forced, b_warm);
+
+        // C forced-local: prepared live flags remain correct; only the physical
+        // decode/intersection work changes.
+        let c_fixture = Fixture::new(&[documents(12)]);
+        {
+            let guard = c_fixture.snapshot.open_segment_reader(0).expect("guard");
+            c_fixture
+                .snapshot
+                .prepared_effective_live_docs(0, &guard)
+                .expect("prepared live");
+        }
+        crate::segment::live_docs::reset_work_counts();
+        let c_forced = {
+            let _forced = crate::segment::live_docs::ForceCLocal::install();
+            run_with(
+                &c_fixture,
+                &perf07d_request(term_common(), QueryDemand::NoScores, SortDirection::Asc),
+                SearchLimits::default(),
+                config,
+            )
+            .expect("C forced")
+        };
+        let forced_counts = crate::segment::live_docs::capture_work_counts();
+        assert_eq!(
+            (
+                forced_counts.decode_flags,
+                forced_counts.intersection_flags,
+                forced_counts.summary_scan_flags
+            ),
+            (12, 12, 0)
+        );
+        crate::segment::live_docs::reset_work_counts();
+        let c_warm = run_with(
+            &c_fixture,
+            &perf07d_request(term_common(), QueryDemand::NoScores, SortDirection::Asc),
+            SearchLimits::default(),
+            config,
+        )
+        .expect("C warm");
+        let warm_counts = crate::segment::live_docs::capture_work_counts();
+        assert_eq!(
+            (
+                warm_counts.decode_flags,
+                warm_counts.intersection_flags,
+                warm_counts.summary_scan_flags
+            ),
+            (0, 0, 0)
+        );
+        assert_eq!(c_forced, c_warm);
+
+        // B3 allocation refusal: the real one-shot probe forces the owned-key
+        // fallback; the sticky owner and a fresh owner are compared.
+        use crate::segment::reader::{
+            B3Probe, B3ProbeOutcome, b3_build_attempts, b3_directory_builds,
+            b3_preflight_fallbacks, clear_b3_probe, reset_b3_counters, set_b3_probe,
+        };
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let b3_fixture = Fixture::new(&[documents(12)]);
+        let probe = B3ProbeReset::new();
+        clear_b3_probe();
+        reset_b3_counters();
+        b3_observation::reset();
+        reset_witnesses();
+        let fired = Rc::new(Cell::new(0usize));
+        let fired_cb = Rc::clone(&fired);
+        set_b3_probe(B3Probe::BeforeHashAllocation, move || {
+            fired_cb.set(fired_cb.get() + 1);
+            Ok(B3ProbeOutcome::RefuseAllocation)
+        });
+        let b3_refused = run_with(
+            &b3_fixture,
+            &perf07d_request(term_common(), QueryDemand::NoScores, SortDirection::Asc),
+            SearchLimits::default(),
+            linear_config(),
+        )
+        .expect("B3 refusal search");
+        assert_eq!(fired.get(), 1);
+        assert_eq!(b3_build_attempts(), 1);
+        assert_eq!(b3_directory_builds(), 0);
+        assert_eq!(b3_preflight_fallbacks(), 1);
+        assert_eq!(c2_observation::owned_key_fallback_segments(), vec![0]);
+        assert_eq!(c2_observation::strict_routes(), 1);
+        assert_eq!(physical::strict_evaluator_calls(), 1);
+        assert_eq!(physical::callbacks(), 12);
+        assert_eq!(
+            keys(&b3_refused),
+            (0..3).map(bounded_key).collect::<Vec<_>>()
+        );
+        assert!(b3_refused.hits.iter().all(|hit| hit.score.is_none()));
+        drop(probe);
+        clear_b3_probe();
+
+        let healthy_fixture = Fixture::new(&[documents(12)]);
+        reset_b3_counters();
+        b3_observation::reset();
+        reset_witnesses();
+        let b3_healthy = run_with(
+            &healthy_fixture,
+            &perf07d_request(term_common(), QueryDemand::NoScores, SortDirection::Asc),
+            SearchLimits::default(),
+            linear_config(),
+        )
+        .expect("B3 healthy");
+        assert_eq!(b3_build_attempts(), 1);
+        assert_eq!(b3_directory_builds(), 1);
+        assert_eq!(b3_preflight_fallbacks(), 0);
+        assert_eq!(keys(&b3_healthy), keys(&b3_refused));
+        assert!(b3_healthy.hits.iter().all(|hit| hit.score.is_none()));
+        // Actual B1 ResourceBudget refusal on a copied owner, then a healthy
+        // identical owner.
+        use crate::index::KeywordOrdinalUnavailable;
+        use crate::segment::metadata::MetadataMeter;
+        let b1_fixture = Fixture::new(&[documents(12)]);
+        let pristine_bytes = {
+            let guard = b1_fixture.snapshot.open_segment_reader(0).expect("guard");
+            guard.reader().bytes().to_vec()
+        };
+        let copied = CopiedSegment::parse(&pristine_bytes);
+        let rebuilt = copied.rebuild();
+        let refused_snapshot = p07a_snapshot(
+            "perf07d-q02-b1",
+            &copied,
+            rebuilt.clone(),
+            256 * 1024 * 1024,
+        );
+        assert_eq!(refused_snapshot.generation(), None);
+        assert_eq!(refused_snapshot.view_ordinal(), 0);
+        let doc_field = {
+            let guard = refused_snapshot.open_segment_reader(0).expect("guard");
+            let reader = guard.reader();
+            reader.schema().field_id("doc_id").expect("doc_id field")
+        };
+        let guards: Vec<_> = (0..refused_snapshot.segment_count())
+            .map(|index| refused_snapshot.open_segment_reader(index).expect("guard"))
+            .collect();
+        // prepare effective-live once with no query/postings/key/ordinal work.
+        {
+            let _live = refused_snapshot
+                .prepared_effective_live_docs(0, &guards[0])
+                .expect("prepared live");
+        }
+        let budget = refused_snapshot.metadata_budget_handle();
+        let cap = budget.limit();
+        let retained = refused_snapshot.metadata_used();
+        assert!(cap > retained);
+        let pressure =
+            MetadataMeter::reserve(&budget, cap - retained).expect("metadata pressure reservation");
+        assert_eq!(budget.used(), cap, "budget at cap");
+        let first = refused_snapshot
+            .prepare_keyword_ordinals(doc_field, &guards, &NeverCancel)
+            .expect("first refusal call");
+        assert!(matches!(
+            first,
+            crate::index::KeywordOrdinalPreparation::NotAvailable(
+                KeywordOrdinalUnavailable::ResourceBudget
+            )
+        ));
+        drop(pressure);
+        assert_eq!(budget.used(), retained, "pressure released");
+        let second = refused_snapshot
+            .prepare_keyword_ordinals(doc_field, &guards, &NeverCancel)
+            .expect("sticky refusal call");
+        assert!(matches!(
+            second,
+            crate::index::KeywordOrdinalPreparation::NotAvailable(
+                KeywordOrdinalUnavailable::ResourceBudget
+            )
+        ));
+        assert_eq!(budget.used(), retained, "sticky refusal usage");
+        drop(guards);
+        b2_observation::reset();
+        reset_witnesses();
+        crate::search::score::perf07d_observation::reset();
+        crate::search::score::idf_observation::reset();
+        crate::search::score::c3_score_observation::reset();
+        let b1_request = perf07d_request(term_common(), QueryDemand::NoScores, SortDirection::Asc);
+        let b1_primary = c2_f1_run_snapshot(&b1_fixture, &refused_snapshot, &b1_request)
+            .expect("B1 refused primary");
+        assert_eq!(b1_primary.total_hits, 12);
+        assert_eq!(b2_observation::map_preparations(), 1);
+        assert_eq!(b2_observation::optional_fallbacks(), 1);
+        assert_eq!(b2_observation::ready_uses(), 0);
+        assert_eq!(c2_observation::strict_routes(), 0);
+        assert_eq!(c2_observation::legacy_routes(), 1);
+        assert!(b1_primary.hits.iter().all(|hit| hit.score.is_none()));
+
+        // Healthy identical owner: Ready map and strict route.
+        let healthy_copied = CopiedSegment::parse(&pristine_bytes);
+        let healthy_rebuilt = healthy_copied.rebuild();
+        let healthy_snapshot = p07a_snapshot(
+            "perf07d-q02-b1-healthy",
+            &healthy_copied,
+            healthy_rebuilt,
+            256 * 1024 * 1024,
+        );
+        b2_observation::reset();
+        reset_witnesses();
+        let b1_healthy = c2_f1_run_snapshot(&b1_fixture, &healthy_snapshot, &b1_request)
+            .expect("B1 healthy primary");
+        assert_eq!(b1_healthy.total_hits, 12);
+        assert_eq!(b2_observation::map_preparations(), 1);
+        assert_eq!(b2_observation::optional_fallbacks(), 0);
+        assert_eq!(b2_observation::ready_uses(), 1);
+        assert_eq!(c2_observation::strict_routes(), 1);
+        assert!(b1_healthy.hits.iter().all(|hit| hit.score.is_none()));
+        assert_eq!(keys(&b1_healthy), keys(&b1_primary));
+    }
+    fn perf07d_q03_document(index: usize) -> Document {
+        let mut doc = document(index);
+        let rank = match index {
+            0 => Some(FieldValues::Single(FieldValue::Keyword("b".to_owned()))),
+            1 => Some(FieldValues::Single(FieldValue::Keyword("a".to_owned()))),
+            2 => Some(FieldValues::Single(FieldValue::Keyword("a".to_owned()))),
+            3 => None,
+            4 => Some(FieldValues::ExplicitNull),
+            5 => Some(FieldValues::Single(FieldValue::Keyword("é".to_owned()))),
+            6 => Some(FieldValues::Single(FieldValue::Keyword("z".to_owned()))),
+            7 => None,
+            _ => unreachable!(),
+        };
+        if let Some(rank) = rank {
+            doc.insert("rank", rank).expect("rank");
+        }
+        let tag = match index {
+            0 => FieldValues::Multi(vec![
+                FieldValue::Keyword("b".to_owned()),
+                FieldValue::Keyword("a".to_owned()),
+            ]),
+            1 => FieldValues::Multi(vec![
+                FieldValue::Keyword("a".to_owned()),
+                FieldValue::Keyword("z".to_owned()),
+            ]),
+            2 => FieldValues::Single(FieldValue::Keyword("a".to_owned())),
+            3 => FieldValues::Absent,
+            4 => FieldValues::ExplicitNull,
+            5 => FieldValues::Empty,
+            6 => FieldValues::Multi(vec![
+                FieldValue::Keyword("é".to_owned()),
+                FieldValue::Keyword("z".to_owned()),
+            ]),
+            7 => FieldValues::Multi(vec![
+                FieldValue::Keyword("b".to_owned()),
+                FieldValue::Keyword("b".to_owned()),
+            ]),
+            _ => unreachable!(),
+        };
+        doc.insert("tag", tag).expect("tag");
+        doc
+    }
+
+    fn perf07d_q03_sort_value(sort_index: usize, index: usize) -> SortValue {
+        let keyword = |value: &str| SortValue::Value(FieldValue::Keyword(value.to_owned()));
+        let rank = match index {
+            0 => keyword("b"),
+            1 | 2 => keyword("a"),
+            3 | 7 => SortValue::Missing,
+            4 => SortValue::Null,
+            5 => keyword("é"),
+            6 => keyword("z"),
+            _ => unreachable!(),
+        };
+        match sort_index {
+            0..=3 => rank,
+            4 => match index {
+                0..=2 => keyword("a"),
+                3 | 5 => SortValue::Missing,
+                4 => SortValue::Null,
+                6 => keyword("z"),
+                7 => keyword("b"),
+                _ => unreachable!(),
+            },
+            5 => match index {
+                0 => keyword("b"),
+                1 => keyword("z"),
+                2 => keyword("a"),
+                3 | 5 => SortValue::Missing,
+                4 => SortValue::Null,
+                6 => keyword("é"),
+                7 => keyword("b"),
+                _ => unreachable!(),
+            },
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn perf07d_q03_sort_projection_and_cursor_matrix() {
+        let first: Vec<Document> = (0..4).map(perf07d_q03_document).collect();
+        let second: Vec<Document> = (4..8).map(perf07d_q03_document).collect();
+        let fixture = Fixture::new(&[first, second]);
+        assert_eq!(
+            perf07d_q03_sort_value(4, 6),
+            SortValue::Value(FieldValue::Keyword("z".to_owned()))
+        );
+        assert_eq!(
+            perf07d_q03_sort_value(5, 1),
+            SortValue::Value(FieldValue::Keyword("z".to_owned()))
+        );
+        let projection = Projection::Fields(vec!["doc_id".to_owned(), "n".to_owned()]);
+        let common_score = perf07d_bm25(1, 8, 8, 1, 1.0);
+        let mut rank_asc = SortField::new("rank", SortDirection::Asc);
+        rank_asc.missing = MissingValuePosition::Last;
+        let mut rank_desc = SortField::new("rank", SortDirection::Desc);
+        rank_desc.missing = MissingValuePosition::Last;
+        let mut rank_asc_first = SortField::new("rank", SortDirection::Asc);
+        rank_asc_first.missing = MissingValuePosition::First;
+        let mut rank_desc_first = SortField::new("rank", SortDirection::Desc);
+        rank_desc_first.missing = MissingValuePosition::First;
+        let tag_min = SortField::new("tag", SortDirection::Asc).with_multi(MultiValueSelector::Min);
+        let mut tag_max_desc =
+            SortField::new("tag", SortDirection::Desc).with_multi(MultiValueSelector::Max);
+        tag_max_desc.missing = MissingValuePosition::First;
+
+        let rows = [
+            (Sort::new(vec![rank_asc]), vec![1usize, 2, 0, 6, 5, 4, 3, 7]),
+            (Sort::new(vec![rank_desc]), vec![5, 6, 0, 1, 2, 4, 3, 7]),
+            (
+                Sort::new(vec![rank_asc_first]),
+                vec![3, 7, 4, 1, 2, 0, 6, 5],
+            ),
+            (
+                Sort::new(vec![rank_desc_first]),
+                vec![3, 7, 4, 5, 6, 0, 1, 2],
+            ),
+            (Sort::new(vec![tag_min]), vec![0, 1, 2, 7, 6, 4, 3, 5]),
+            (Sort::new(vec![tag_max_desc]), vec![3, 5, 4, 6, 1, 0, 7, 2]),
+        ];
+
+        let mut requests = 0usize;
+        let mut hits = 0usize;
+        let mut continuations = 0usize;
+        let mut first_legacy = None;
+        let mut first_no_scores = None;
+        for (sort_index, (sort, order)) in rows.iter().enumerate() {
+            for demand in [QueryDemand::Legacy, QueryDemand::NoScores] {
+                let mut cursor = None;
+                for page in 0..4usize {
+                    let mut request =
+                        UnifiedRequest::new(term_common(), TopK::new(2).expect("top-k"));
+                    request.sort = sort.clone();
+                    request.projection = projection.clone();
+                    request.demand = demand;
+                    request.after = cursor.clone();
+                    crate::search::score::perf07d_observation::reset();
+                    crate::search::score::idf_observation::reset();
+                    crate::search::score::c3_score_observation::reset();
+                    let response = run_with(
+                        &fixture,
+                        &request,
+                        SearchLimits::default(),
+                        TopKDuplicateConfig::default(),
+                    )
+                    .expect("sorted page");
+                    assert_eq!(response.total_hits, 8, "sort {sort_index} page {page}");
+                    assert_eq!(response.generation, Some(2));
+                    assert_eq!(response.view_ordinal, 0);
+                    assert_eq!(response.aggregation, None);
+                    assert_eq!(response.hits.len(), 2);
+                    let expected = &order[page * 2..page * 2 + 2];
+                    assert_eq!(
+                        keys(&response),
+                        expected
+                            .iter()
+                            .map(|index| bounded_key(*index))
+                            .collect::<Vec<_>>(),
+                        "sort {sort_index} demand {demand:?} page {page}"
+                    );
+                    for (hit, index) in response.hits.iter().zip(expected) {
+                        assert_eq!(
+                            hit.fields,
+                            vec![
+                                (
+                                    "doc_id".to_owned(),
+                                    FieldValues::Single(FieldValue::Keyword(bounded_key(*index))),
+                                ),
+                                (
+                                    "n".to_owned(),
+                                    FieldValues::Single(FieldValue::I64(*index as i64)),
+                                ),
+                            ]
+                        );
+                        if demand == QueryDemand::NoScores {
+                            assert_eq!(hit.score, None);
+                        } else {
+                            assert_eq!(
+                                hit.score.expect("Legacy BM25").to_bits(),
+                                common_score.to_bits()
+                            );
+                        }
+                        hits += 1;
+                    }
+                    if demand == QueryDemand::NoScores {
+                        assert_eq!(
+                            crate::search::score::perf07d_observation::score_activity(),
+                            (0, 0, 0, 0, 0, 0, 0),
+                            "sort {sort_index} page {page}: no scoring"
+                        );
+                    }
+                    requests += 1;
+                    if page < 3 {
+                        let next = response.next_cursor.as_ref().expect("continuation");
+                        assert_eq!(next.last_key().as_str(), bounded_key(expected[1]));
+                        assert_eq!(next.snapshot_binding(), fixture.snapshot.binding_id());
+                        assert_eq!(next.last_score(), None);
+                        assert_eq!(
+                            next.last_sort_values(),
+                            &[perf07d_q03_sort_value(sort_index, expected[1])]
+                        );
+                        continuations += 1;
+                        cursor = Some(next.clone());
+                        if sort_index == 0 && page == 0 {
+                            let target = if demand == QueryDemand::Legacy {
+                                &mut first_legacy
+                            } else {
+                                &mut first_no_scores
+                            };
+                            *target = Some(next.clone());
+                        }
+                    } else {
+                        assert_eq!(response.next_cursor, None);
+                    }
+                }
+            }
+        }
+        assert_eq!(requests, 48);
+        assert_eq!(hits, 96);
+        assert_eq!(continuations, 36);
+
+        let legacy_token = first_legacy.expect("legacy token");
+        let no_scores_token = first_no_scores.expect("no-score token");
+        for (demand, token) in [
+            (QueryDemand::NoScores, legacy_token),
+            (QueryDemand::Legacy, no_scores_token),
+        ] {
+            let mut request = UnifiedRequest::new(term_common(), TopK::new(2).expect("top-k"));
+            request.sort = rows[0].0.clone();
+            request.projection = projection.clone();
+            request.demand = demand;
+            request.after = Some(token);
+            assert!(matches!(
+                run_with(
+                    &fixture,
+                    &request,
+                    SearchLimits::default(),
+                    TopKDuplicateConfig::default()
+                ),
+                Err(SearchError::Query(QueryError::InvalidQuery(
+                    InvalidQueryReason::CursorSortMismatch
+                )))
+            ));
+        }
+
+        // JSON numeric sort.
+        let json_sort = Sort::new(vec![
+            SortField::new("js", SortDirection::Asc)
+                .with_json_path(JsonPathExpr::parse("$.n").expect("path")),
+        ]);
+        for demand in [QueryDemand::Legacy, QueryDemand::NoScores] {
+            let mut request = UnifiedRequest::new(Query::MatchAll, TopK::new(3).expect("top-k"));
+            request.sort = json_sort.clone();
+            request.projection = projection.clone();
+            request.demand = demand;
+            let response = run_with(
+                &fixture,
+                &request,
+                SearchLimits::default(),
+                TopKDuplicateConfig::default(),
+            )
+            .expect("json sort");
+            assert_eq!(response.total_hits, 8);
+            assert_eq!(response.hits.len(), 3);
+            for (i, hit) in response.hits.iter().enumerate() {
+                assert_eq!(
+                    hit.fields,
+                    vec![
+                        (
+                            "doc_id".to_owned(),
+                            FieldValues::Single(FieldValue::Keyword(bounded_key(i)))
+                        ),
+                        (
+                            "n".to_owned(),
+                            FieldValues::Single(FieldValue::I64(i as i64))
+                        ),
+                    ]
+                );
+                assert_eq!(hit.score, None, "MatchAll does not score");
+            }
+            assert_eq!(
+                keys(&response),
+                vec![bounded_key(0), bounded_key(1), bounded_key(2)]
+            );
+            assert_eq!(response.generation, Some(2));
+            assert_eq!(response.view_ordinal, 0);
+            assert_eq!(response.aggregation, None);
+            let cursor = response.next_cursor.expect("json cursor");
+            assert_eq!(cursor.snapshot_binding(), fixture.snapshot.binding_id());
+            assert_eq!(cursor.last_key().as_str(), bounded_key(2));
+            assert_eq!(
+                cursor.last_sort_values(),
+                &[SortValue::Value(FieldValue::I64(2))]
+            );
+            assert_eq!(cursor.last_score(), None);
+            if demand == QueryDemand::NoScores {
+                assert!(response.hits.iter().all(|hit| hit.score.is_none()));
+            }
+        }
+
+        // Geo-distance sort.
+        let geo_sort = Sort::new(vec![SortField::geo_distance(
+            "loc",
+            GeoPoint::new(1.0, 2.0).expect("point"),
+            SortDirection::Asc,
+        )]);
+        for demand in [QueryDemand::Legacy, QueryDemand::NoScores] {
+            let mut request = UnifiedRequest::new(Query::MatchAll, TopK::new(3).expect("top-k"));
+            request.sort = geo_sort.clone();
+            request.projection = projection.clone();
+            request.demand = demand;
+            let response = run_with(
+                &fixture,
+                &request,
+                SearchLimits::default(),
+                TopKDuplicateConfig::default(),
+            )
+            .expect("geo sort");
+            assert_eq!(response.total_hits, 8);
+            assert_eq!(response.generation, Some(2));
+            assert_eq!(response.view_ordinal, 0);
+            assert_eq!(response.aggregation, None);
+            assert_eq!(response.hits.len(), 3);
+            for (i, hit) in response.hits.iter().enumerate() {
+                assert_eq!(
+                    hit.fields,
+                    vec![
+                        (
+                            "doc_id".to_owned(),
+                            FieldValues::Single(FieldValue::Keyword(bounded_key(i)))
+                        ),
+                        (
+                            "n".to_owned(),
+                            FieldValues::Single(FieldValue::I64(i as i64))
+                        ),
+                    ]
+                );
+                assert_eq!(hit.score, None, "MatchAll does not score");
+            }
+            assert_eq!(
+                keys(&response),
+                vec![bounded_key(0), bounded_key(1), bounded_key(2)]
+            );
+            let cursor = response.next_cursor.expect("geo cursor");
+            assert_eq!(cursor.snapshot_binding(), fixture.snapshot.binding_id());
+            assert_eq!(cursor.last_key().as_str(), bounded_key(2));
+            let [SortValue::Value(FieldValue::F64(distance))] = cursor.last_sort_values() else {
+                panic!("geo cursor tuple");
+            };
+            assert!((distance - 222.25468639007658).abs() < 1e-6);
+            assert_eq!(cursor.last_score(), None);
+            if demand == QueryDemand::NoScores {
+                assert!(response.hits.iter().all(|hit| hit.score.is_none()));
+            }
+        }
+        assert_eq!(requests + 2 + 4, 54, "Q03 exact requests");
+        assert_eq!(hits + 12, 108, "Q03 checked hits");
+        assert_eq!(continuations + 4, 40, "Q03 continuation count");
+    }
+
+    fn perf07d_q04_run_aggregation(
+        fixture: &Fixture,
+        request: &UnifiedRequest,
+        aggregation: &Aggregation,
+    ) -> (UnifiedResponse, u64) {
+        let mut meter = BatchExecutionMeter::new(1_000_000_000, 1_000_000_000, 1_000_000_000);
+        let (response, retained) = fixture
+            .searcher(SearchLimits::default(), TopKDuplicateConfig::default())
+            .search_with_batch_aggregation_retained(
+                request,
+                Some(aggregation),
+                &Budgets::new(),
+                &NeverCancel,
+                &mut meter,
+            )
+            .expect("aggregation search");
+        meter.memory.release_memory(retained).expect("release");
+        (response, retained)
+    }
+
+    #[test]
+    fn perf07d_q04_count_only_and_aggregation() {
+        use crate::contract::aggregation::{
+            AggregationGroupValue, AggregationMetricValue, NumericAggregate,
+        };
+
+        let second: Vec<Document> = (10..20).map(document).collect();
+        let fixture = Fixture::new(&[documents(10), second]);
+        let query = Query::And(vec![
+            term_body(),
+            Query::Range {
+                field: "n".to_owned(),
+                lower: Bound::Included(FieldValue::I64(10)),
+                upper: Bound::Unbounded,
+            },
+        ]);
+        let count = Aggregation {
+            aggregates: vec![Aggregate::count()],
+            ..Aggregation::default()
+        };
+        let sum = Aggregation {
+            aggregates: vec![Aggregate::sum("n")],
+            ..Aggregation::default()
+        };
+        let grouped = Aggregation {
+            group_by: Some(GroupBy::new(vec![GroupKey::Field("n".to_owned())])),
+            aggregates: vec![Aggregate::count(), Aggregate::sum("n")],
+            ..Aggregation::default()
+        };
+        let aggregations = [("count", count), ("sum", sum), ("group", grouped)];
+        let alpha_score = perf07d_bm25(1, 10, 20, 2, 2.0);
+        let assert_count_shape =
+            |response: &UnifiedResponse, total: u64, generation: Option<u64>| {
+                assert_eq!(response.total_hits, total);
+                assert_eq!(response.generation, generation);
+                assert_eq!(response.view_ordinal, 0);
+                assert_eq!(response.aggregation, None);
+                assert!(response.hits.is_empty());
+                assert!(response.next_cursor.is_none());
+            };
+
+        for (label, aggregation) in &aggregations {
+            for demand in [
+                QueryDemand::Legacy,
+                QueryDemand::NoScores,
+                QueryDemand::CountOnly,
+            ] {
+                let request = if demand == QueryDemand::CountOnly {
+                    UnifiedRequest::count_only(query.clone())
+                } else {
+                    perf07d_request(query.clone(), demand, SortDirection::Asc)
+                };
+                crate::search::score::perf07d_observation::reset();
+                crate::search::score::idf_observation::reset();
+                crate::search::score::c3_score_observation::reset();
+                let (response, retained) =
+                    perf07d_q04_run_aggregation(&fixture, &request, aggregation);
+                assert!(retained > 0, "{label}/{demand:?}: retained bytes");
+                assert_eq!(response.total_hits, 5, "{label}/{demand:?}");
+                assert_eq!(response.generation, Some(2));
+                assert_eq!(response.view_ordinal, 0);
+                if demand == QueryDemand::CountOnly {
+                    assert!(response.hits.is_empty());
+                    assert!(response.next_cursor.is_none());
+                    assert_eq!(
+                        crate::search::score::perf07d_observation::score_activity(),
+                        (0, 0, 0, 0, 0, 0, 0)
+                    );
+                } else {
+                    assert_eq!(
+                        keys(&response),
+                        vec![bounded_key(10), bounded_key(12), bounded_key(14)]
+                    );
+                    for (hit, i) in response.hits.iter().zip([10usize, 12, 14]) {
+                        assert_eq!(hit.fields, perf07d_expected_fields(i));
+                        if demand == QueryDemand::Legacy {
+                            assert_eq!(
+                                hit.score.expect("Legacy aggregate BM25").to_bits(),
+                                alpha_score.to_bits()
+                            );
+                        }
+                    }
+                    let cursor = response
+                        .next_cursor
+                        .as_ref()
+                        .expect("aggregation continuation");
+                    assert_eq!(cursor.snapshot_binding(), fixture.snapshot.binding_id());
+                    assert_eq!(cursor.last_key().as_str(), bounded_key(14));
+                    assert_eq!(
+                        cursor.last_sort_values(),
+                        &[SortValue::Value(FieldValue::Keyword(bounded_key(14)))]
+                    );
+                    assert_eq!(cursor.last_score(), None);
+                    if demand == QueryDemand::NoScores {
+                        assert!(response.hits.iter().all(|hit| hit.score.is_none()));
+                        assert_eq!(
+                            crate::search::score::perf07d_observation::score_activity(),
+                            (0, 0, 0, 0, 0, 0, 0)
+                        );
+                    } else {
+                        assert!(response.hits.iter().all(|hit| hit.score.is_some()));
+                    }
+                }
+                let result = response.aggregation.expect("aggregation result");
+                match *label {
+                    "count" => {
+                        assert_eq!(result.groups.len(), 1);
+                        assert_eq!(result.groups[0].key, vec![0]);
+                        assert!(result.groups[0].components.is_empty());
+                        assert!(result.groups[0].frequencies.is_none());
+                        assert_eq!(
+                            result.groups[0].metrics,
+                            vec![AggregationMetricValue::Count(5)]
+                        );
+                    }
+                    "sum" => {
+                        assert_eq!(result.groups.len(), 1);
+                        assert_eq!(result.groups[0].key, vec![0]);
+                        assert!(result.groups[0].components.is_empty());
+                        assert!(result.groups[0].frequencies.is_none());
+                        assert_eq!(
+                            result.groups[0].metrics,
+                            vec![AggregationMetricValue::Sum(NumericAggregate::Signed(70))]
+                        );
+                    }
+                    "group" => {
+                        assert_eq!(result.groups.len(), 5);
+                        let mut values = Vec::new();
+                        for group in &result.groups {
+                            let [AggregationGroupValue::Value(FieldValue::I64(n))] =
+                                group.components.as_slice()
+                            else {
+                                panic!("group component");
+                            };
+                            assert_eq!(
+                                group.key,
+                                vec![1, 4, 2, *n as u8, 0, 0, 0, 0, 0, 0, 0],
+                                "independent literal I64 group-key encoding"
+                            );
+                            assert!(group.frequencies.is_none());
+                            assert_eq!(
+                                group.metrics,
+                                vec![
+                                    AggregationMetricValue::Count(1),
+                                    AggregationMetricValue::Sum(NumericAggregate::Signed(
+                                        i128::from(*n)
+                                    )),
+                                ]
+                            );
+                            values.push(*n);
+                        }
+                        assert_eq!(values, vec![10, 12, 14, 16, 18]);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+
+        // Empty and singleton identity/non-access cases.
+        let empty = Fixture::new(&[Vec::new()]);
+        let response = run_ineligible(&empty, &UnifiedRequest::count_only(Query::MatchAll))
+            .expect("empty count");
+        assert_count_shape(&response, 0, Some(1));
+
+        let singleton = Fixture::new(&[documents(1)]);
+        let response = run_ineligible(&singleton, &UnifiedRequest::count_only(term_common()))
+            .expect("singleton count");
+        assert_count_shape(&response, 1, Some(1));
+        let response = run_ineligible(&singleton, &UnifiedRequest::count_only(term_absent()))
+            .expect("singleton absent count");
+        assert_count_shape(&response, 0, Some(1));
+
+        let new_snapshot = {
+            let mut writer = singleton.writer();
+            writer
+                .apply(MutationRequest::delete(
+                    DocumentKey::new(bounded_key(0)).expect("key"),
+                ))
+                .expect("delete");
+            writer.commit().expect("commit");
+            writer.refresh().expect("refresh")
+        };
+        let deleted = Fixture {
+            schema: singleton.schema.clone(),
+            registry: AnalyzerRegistry::builtin(),
+            index: singleton.index,
+            snapshot: new_snapshot,
+        };
+        let response = run_ineligible(&deleted, &UnifiedRequest::count_only(term_common()))
+            .expect("deleted count");
+        assert_count_shape(&response, 0, Some(2));
+
+        // Held old PIT versus a same-key upsert on a fresh snapshot.
+        let singleton = Fixture::new(&[documents(1)]);
+        let old_snapshot = Arc::clone(&singleton.snapshot);
+        let new_snapshot = {
+            let mut updated = document(0);
+            updated
+                .insert(
+                    "grp",
+                    FieldValues::Single(FieldValue::Keyword("other".to_owned())),
+                )
+                .expect("grp");
+            let mut writer = singleton.writer();
+            writer
+                .apply(MutationRequest::upsert(updated))
+                .expect("upsert");
+            writer.commit().expect("commit");
+            writer.refresh().expect("refresh")
+        };
+        let updated = Fixture {
+            schema: singleton.schema.clone(),
+            registry: AnalyzerRegistry::builtin(),
+            index: singleton.index,
+            snapshot: new_snapshot,
+        };
+        let old_searcher = UnifiedSearcher::new(
+            &old_snapshot,
+            &updated.schema,
+            &updated.registry,
+            SearchLimits::default(),
+        );
+        let new_all = run_ineligible(&updated, &UnifiedRequest::count_only(Query::MatchAll))
+            .expect("new all");
+        assert_count_shape(&new_all, 1, Some(2));
+        let new_common = run_ineligible(&updated, &UnifiedRequest::count_only(term_common()))
+            .expect("new common");
+        assert_count_shape(&new_common, 0, Some(2));
+        let old_common = old_searcher
+            .search(
+                &UnifiedRequest::count_only(term_common()),
+                &Budgets::new(),
+                &NeverCancel,
+            )
+            .expect("old common");
+        assert_count_shape(&old_common, 1, Some(1));
+
+        // Lazy doc-key corruption: CountOnly needs no keys; NoScores demanding
+        // the selected key surfaces the real segment error.
+        let corpus: Vec<Document> = (0..32).map(document).collect();
+        let pristine = Fixture::new(&[corpus]);
+        let pristine_bytes = {
+            let guard = pristine.snapshot.open_segment_reader(0).expect("guard");
+            guard.reader().bytes().to_vec()
+        };
+        let mut copied = CopiedSegment::parse(&pristine_bytes);
+        u12_corrupt_doc_key(&mut copied, 0);
+        let rebuilt = copied.rebuild();
+        u12_probe_doc_keys(&rebuilt);
+        let corrupt_snapshot = c2_f1_snapshot("perf07d-q04", &copied, rebuilt);
+        crate::segment::reader::test_observation::reset();
+        crate::search::score::perf07d_observation::reset();
+        let count = c2_f1_run_snapshot(
+            &pristine,
+            &corrupt_snapshot,
+            &UnifiedRequest::count_only(Query::MatchAll),
+        )
+        .expect("count needs no keys");
+        assert_count_shape(&count, 32, None);
+        assert_eq!(
+            crate::segment::reader::test_observation::selected_keys_owned(),
+            0,
+            "CountOnly never reads the corrupted key"
+        );
+        assert_eq!(
+            crate::search::score::perf07d_observation::score_activity(),
+            (0, 0, 0, 0, 0, 0, 0)
+        );
+        let mut request = UnifiedRequest::new(Query::MatchAll, TopK::new(3).expect("top-k"));
+        request.sort = doc_id_sort(SortDirection::Asc, MissingValuePosition::Last);
+        request.projection = perf07d_projection();
+        request.demand = QueryDemand::NoScores;
+        let error = c2_f1_run_snapshot(&pristine, &corrupt_snapshot, &request)
+            .expect_err("selected key demanded");
+        assert!(
+            matches!(
+                error,
+                SearchError::Segment(crate::segment::SegmentError::InvalidUtf8 {
+                    context: "doc key"
+                })
+            ),
+            "{error:?}"
+        );
+    }
+
+    fn perf07d_q05_limits(entries: u64, bytes: u64, scanned: u64) -> SearchLimits {
+        SearchLimits::default()
+            .with_max_segment_candidate_entries(entries)
+            .expect("entries")
+            .with_max_total_candidate_bytes(bytes)
+            .expect("bytes")
+            .with_max_scanned_posting_occurrences(scanned)
+            .expect("scanned")
+    }
+
+    fn perf07d_q05_error(result: SearchResult<UnifiedResponse>, expected: (u64, u64), label: &str) {
+        match result {
+            Err(SearchError::ResourceLimit { limit, requested }) => {
+                assert_eq!((limit, requested), expected, "{label}");
+            }
+            other => panic!("{label}: expected ResourceLimit {expected:?}, got {other:?}"),
+        }
+    }
+
+    fn perf07d_q05_fixture() -> Fixture {
+        let schema = Schema::new(
+            vec![
+                FieldDefinition::new(
+                    "body",
+                    FieldType::Text,
+                    Cardinality::Single,
+                    FieldOptions::indexed_stored(),
+                )
+                .with_analyzer("standard_folded"),
+                FieldDefinition::new(
+                    "doc_id",
+                    FieldType::Keyword,
+                    Cardinality::Single,
+                    FieldOptions::new(false, true, true),
+                )
+                .with_normalizer("keyword"),
+            ],
+            None,
+        )
+        .expect("Q05 schema");
+        let registry = AnalyzerRegistry::builtin();
+        let directory: Arc<dyn Directory> = Arc::new(MemoryDirectory::new());
+        {
+            let index = Index::create_with_limits(
+                Arc::clone(&directory),
+                schema.clone(),
+                registry.clone(),
+                index_limits(),
+            )
+            .expect("create");
+            let mut writer = index.writer().expect("writer");
+            for index in 0..12usize {
+                let key = bounded_key(index);
+                let mut document = Document::new(DocumentKey::new(key.clone()).expect("key"));
+                let mut words = vec!["alpha"; 1 + index % 4];
+                words.extend(std::iter::repeat_n("gamma", index % 5));
+                document
+                    .insert(
+                        "body",
+                        FieldValues::Single(FieldValue::Text(words.join(" "))),
+                    )
+                    .expect("body");
+                document
+                    .insert("doc_id", FieldValues::Single(FieldValue::Keyword(key)))
+                    .expect("doc_id");
+                writer.insert(document).expect("insert");
+            }
+            writer.commit().expect("commit");
+        }
+        let index =
+            Index::open_existing(directory, schema.clone(), registry.clone()).expect("reopen");
+        let snapshot = index.snapshot();
+        Fixture {
+            schema,
+            registry,
+            index,
+            snapshot,
+        }
+    }
+
+    #[test]
+    fn perf07d_q05_limits_cancellation_and_recovery() {
+        let fixture = perf07d_q05_fixture();
+        let config = TopKDuplicateConfig::default();
+        let high = perf07d_q05_limits(1_000_000, 1_000_000, 1_000_000);
+        let mut no_scores = UnifiedRequest::new(term_body(), TopK::new(10).expect("top-k"));
+        no_scores.sort = doc_id_sort(SortDirection::Asc, MissingValuePosition::Last);
+        no_scores.projection = Projection::Fields(vec!["doc_id".to_owned()]);
+        no_scores.demand = QueryDemand::NoScores;
+        let requests = [
+            (
+                QueryDemand::NoScores,
+                no_scores.clone(),
+                [
+                    (35, 1536, 30, (35, 36)),
+                    (36, 1535, 30, (1535, 1536)),
+                    (36, 1536, 29, (29, 30)),
+                ],
+            ),
+            (
+                QueryDemand::CountOnly,
+                UnifiedRequest::count_only(term_body()),
+                [
+                    (11, 192, 30, (11, 12)),
+                    (12, 191, 30, (191, 192)),
+                    (12, 192, 29, (29, 30)),
+                ],
+            ),
+        ];
+        for (demand, request, boundaries) in &requests {
+            let assert_complete = |value: &UnifiedResponse| {
+                assert_eq!(value.total_hits, 12);
+                assert_eq!(value.generation, Some(1));
+                assert_eq!(value.view_ordinal, 0);
+                assert_eq!(value.aggregation, None);
+                match demand {
+                    QueryDemand::NoScores => {
+                        assert_eq!(keys(value), (0..10).map(bounded_key).collect::<Vec<_>>());
+                        for (index, hit) in value.hits.iter().enumerate() {
+                            assert_eq!(hit.score, None);
+                            assert_eq!(
+                                hit.fields,
+                                vec![(
+                                    "doc_id".to_owned(),
+                                    FieldValues::Single(FieldValue::Keyword(bounded_key(index))),
+                                )]
+                            );
+                        }
+                        let cursor = value.next_cursor.as_ref().expect("Q05 continuation");
+                        assert_eq!(cursor.snapshot_binding(), fixture.snapshot.binding_id());
+                        assert_eq!(cursor.last_key().as_str(), bounded_key(9));
+                        assert_eq!(
+                            cursor.last_sort_values(),
+                            &[SortValue::Value(FieldValue::Keyword(bounded_key(9)))]
+                        );
+                        assert_eq!(cursor.last_score(), None);
+                    }
+                    QueryDemand::CountOnly => {
+                        assert!(value.hits.is_empty());
+                        assert!(value.next_cursor.is_none());
+                    }
+                    QueryDemand::Legacy => unreachable!(),
+                }
+            };
+            let control = run_with(&fixture, request, high, config).expect("control");
+            assert_complete(&control);
+            assert_eq!(control.total_hits, 12);
+            match demand {
+                QueryDemand::NoScores => {
+                    assert_eq!(keys(&control), (0..10).map(bounded_key).collect::<Vec<_>>());
+                    assert!(control.hits.iter().all(|hit| hit.score.is_none()));
+                    assert!(control.next_cursor.is_some());
+                }
+                QueryDemand::CountOnly => {
+                    assert!(control.hits.is_empty());
+                    assert!(control.next_cursor.is_none());
+                }
+                QueryDemand::Legacy => unreachable!(),
+            }
+            for (entries, bytes, scanned, expected) in boundaries {
+                for (label, limits) in [
+                    ("one-below", perf07d_q05_limits(*entries, *bytes, *scanned)),
+                    (
+                        "exact",
+                        perf07d_q05_limits(*entries + 1, *bytes + 1, *scanned + 1),
+                    ),
+                ] {
+                    let result = run_with(&fixture, request, limits, config);
+                    if label == "one-below" {
+                        perf07d_q05_error(result, *expected, &format!("{demand:?} {label}"));
+                        let recovered =
+                            run_with(&fixture, request, high, config).expect("recovery");
+                        assert_complete(&recovered);
+                        assert_eq!(recovered, control, "Q05 immediate recovery is exact");
+                        match demand {
+                            QueryDemand::NoScores => {
+                                assert_eq!(keys(&recovered), keys(&control));
+                                assert!(recovered.hits.iter().all(|hit| hit.score.is_none()));
+                            }
+                            QueryDemand::CountOnly => {
+                                assert!(recovered.hits.is_empty());
+                                assert!(recovered.next_cursor.is_none());
+                            }
+                            QueryDemand::Legacy => unreachable!(),
+                        }
+                    } else {
+                        let response = result.expect("exact boundary succeeds");
+                        assert_complete(&response);
+                        assert_eq!(response, control, "Q05 exact-cap response is complete");
+                        match demand {
+                            QueryDemand::NoScores => {
+                                assert_eq!(keys(&response), keys(&control));
+                                assert!(response.hits.iter().all(|hit| hit.score.is_none()));
+                                assert!(response.next_cursor.is_some());
+                            }
+                            QueryDemand::CountOnly => {
+                                assert!(response.hits.is_empty());
+                                assert!(response.next_cursor.is_none());
+                            }
+                            QueryDemand::Legacy => unreachable!(),
+                        }
+                    }
+                }
+            }
+        }
+
+        // Cancellation: same-mode normal and forced-C-local requests have the
+        // same progress count and never return a partial response.
+        for (demand, request) in [
+            (QueryDemand::NoScores, no_scores.clone()),
+            (
+                QueryDemand::CountOnly,
+                UnifiedRequest::count_only(term_body()),
+            ),
+        ] {
+            let run = |cancel: &dyn Cancellation| {
+                fixture
+                    .searcher(high, config)
+                    .search(&request, &Budgets::new(), cancel)
+            };
+            let normal_probe = CancelAfter {
+                polls: AtomicU64::new(0),
+                cancel_at: 0,
+            };
+            let healthy = run(&normal_probe).expect("normal probe");
+            assert_eq!(healthy.total_hits, 12);
+            assert_eq!(healthy.generation, Some(1));
+            assert_eq!(healthy.view_ordinal, 0);
+            assert_eq!(healthy.aggregation, None);
+            match demand {
+                QueryDemand::NoScores => {
+                    assert_eq!(keys(&healthy), (0..10).map(bounded_key).collect::<Vec<_>>());
+                    assert!(healthy.hits.iter().all(|hit| hit.score.is_none()));
+                    assert!(healthy.next_cursor.is_some());
+                }
+                QueryDemand::CountOnly => {
+                    assert!(healthy.hits.is_empty());
+                    assert!(healthy.next_cursor.is_none());
+                }
+                QueryDemand::Legacy => unreachable!(),
+            }
+            let p = normal_probe.polls.load(Ordering::Relaxed);
+            assert!(p > 0 && p <= 4096, "{demand:?} P in range: {p}");
+            eprintln!(
+                "PERF07D_F2 Q05 mode={demand:?} P={p} cancellation_attempts={}",
+                2 * p + 7
+            );
+
+            let forced_probe = CancelAfter {
+                polls: AtomicU64::new(0),
+                cancel_at: 0,
+            };
+            let forced_response = {
+                let _forced = crate::segment::live_docs::ForceCLocal::install();
+                run(&forced_probe).expect("forced probe")
+            };
+            assert_eq!(
+                forced_probe.polls.load(Ordering::Relaxed),
+                p,
+                "{demand:?} forced P"
+            );
+            assert_eq!(
+                forced_response, healthy,
+                "Q05 forced-C full response parity"
+            );
+
+            for cancel_at in 1..=p {
+                let normal = CancelAfter {
+                    polls: AtomicU64::new(0),
+                    cancel_at,
+                };
+                assert!(
+                    matches!(run(&normal), Err(SearchError::Cancelled)),
+                    "{demand:?} normal cancel_at={cancel_at}"
+                );
+                let forced = CancelAfter {
+                    polls: AtomicU64::new(0),
+                    cancel_at,
+                };
+                let forced_result = {
+                    let _forced = crate::segment::live_docs::ForceCLocal::install();
+                    run(&forced)
+                };
+                assert!(
+                    matches!(forced_result, Err(SearchError::Cancelled)),
+                    "{demand:?} forced cancel_at={cancel_at}"
+                );
+                assert_eq!(
+                    forced.polls.load(Ordering::Relaxed),
+                    normal.polls.load(Ordering::Relaxed),
+                    "{demand:?} cancel_at={cancel_at} poll parity"
+                );
+            }
+            let after = CancelAfter {
+                polls: AtomicU64::new(0),
+                cancel_at: p + 1,
+            };
+            assert_eq!(run(&after).expect("P+1 normal"), healthy);
+            let after_forced = CancelAfter {
+                polls: AtomicU64::new(0),
+                cancel_at: p + 1,
+            };
+            let response = {
+                let _forced = crate::segment::live_docs::ForceCLocal::install();
+                run(&after_forced).expect("P+1 forced")
+            };
+            assert_eq!(response, healthy, "Q05 P+1 forced full response");
+
+            let flag = CancellationFlag::new();
+            flag.cancel();
+            assert!(matches!(run(&flag), Err(SearchError::Cancelled)));
+            let flag = CancellationFlag::new();
+            flag.cancel();
+            let result = {
+                let _forced = crate::segment::live_docs::ForceCLocal::install();
+                run(&flag)
+            };
+            assert!(matches!(result, Err(SearchError::Cancelled)));
+
+            let recovered = run(&NeverCancel).expect("final recovery");
+            assert_eq!(recovered, healthy, "Q05 final recovery full response");
+            if demand == QueryDemand::NoScores {
+                assert!(recovered.hits.iter().all(|hit| hit.score.is_none()));
+            } else {
+                assert!(recovered.hits.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn perf07d_q06_corruption_and_error_precedence() {
+        let mut corpus = documents(30);
+        corpus.extend(other_documents(2, 30));
+        let fixture = Fixture::new(&[corpus]);
+        let (pristine, postings_offset, postings_length) = {
+            let guard = fixture.snapshot.open_segment_reader(0).expect("guard");
+            let reader = guard.reader();
+            let field = reader.schema().field_id("grp").expect("grp");
+            let entry = reader
+                .dictionary()
+                .expect("dictionary")
+                .lookup(field, "common")
+                .expect("posting entry");
+            (
+                reader.bytes().to_vec(),
+                entry.postings_offset,
+                entry.postings_length,
+            )
+        };
+        let build = |case: &str, mutate: &dyn Fn(&mut CopiedSegment)| {
+            let mut copied = CopiedSegment::parse(&pristine);
+            mutate(&mut copied);
+            let rebuilt = copied.rebuild();
+            assert_ne!(rebuilt, pristine, "{case}: bytes changed");
+            c2_f1_snapshot(case, &copied, rebuilt)
+        };
+        let frequency = build("perf07d-q06-f", &|copied| {
+            u12_corrupt_final_posting(copied, postings_offset, postings_length);
+        });
+        let position = build("perf07d-q06-p", &|copied| {
+            q04_corrupt_position_length(copied, postings_offset, postings_length);
+        });
+        let frequency_key = build("perf07d-q06-fd", &|copied| {
+            u12_corrupt_doc_key(copied, 0);
+            u12_corrupt_final_posting(copied, postings_offset, postings_length);
+        });
+        let position_key = build("perf07d-q06-pd", &|copied| {
+            u12_corrupt_doc_key(copied, 0);
+            q04_corrupt_position_length(copied, postings_offset, postings_length);
+        });
+
+        // Independent ordinary-reader decoder probes. Each owner is distinct
+        // from all measured query searchers and their validation caches.
+        let probe_positions = |bytes: Vec<u8>| {
+            let reader = crate::segment::SegmentReader::open(
+                bytes,
+                crate::segment::SegmentLimits::default(),
+            )
+            .expect("position-corrupt ordinary admission");
+            let field = reader.schema().field_id("grp").expect("grp field");
+            let mut postings = reader
+                .postings(field, "common")
+                .expect("ordinary lookup")
+                .expect("ordinary postings");
+            for doc_id in 0..29u64 {
+                let posting = postings
+                    .next_with(&NeverCancel)
+                    .expect("healthy prefix")
+                    .expect("posting exists");
+                assert_eq!(posting.doc_id, doc_id);
+                assert_eq!(posting.freq, 1);
+            }
+            let error = postings
+                .next_with(&NeverCancel)
+                .expect_err("late positional fault");
+            assert!(
+                matches!(
+                    error,
+                    crate::segment::SegmentError::Corrupt { context: "postings", ref detail }
+                    if detail == "zero position length"
+                ),
+                "{error:?}"
+            );
+        };
+        let mut f_probe = CopiedSegment::parse(&pristine);
+        u12_corrupt_final_posting(&mut f_probe, postings_offset, postings_length);
+        u12_probe_final_posting(&f_probe.rebuild());
+        let mut p_probe = CopiedSegment::parse(&pristine);
+        q04_corrupt_position_length(&mut p_probe, postings_offset, postings_length);
+        probe_positions(p_probe.rebuild());
+        let mut fd_probe = CopiedSegment::parse(&pristine);
+        u12_corrupt_doc_key(&mut fd_probe, 0);
+        u12_corrupt_final_posting(&mut fd_probe, postings_offset, postings_length);
+        let fd_bytes = fd_probe.rebuild();
+        u12_probe_doc_keys(&fd_bytes);
+        u12_probe_final_posting(&fd_bytes);
+        let mut pd_probe = CopiedSegment::parse(&pristine);
+        u12_corrupt_doc_key(&mut pd_probe, 0);
+        q04_corrupt_position_length(&mut pd_probe, postings_offset, postings_length);
+        let pd_bytes = pd_probe.rebuild();
+        u12_probe_doc_keys(&pd_bytes);
+        probe_positions(pd_bytes);
+
+        let no_scores = perf07d_request(term_common(), QueryDemand::NoScores, SortDirection::Asc);
+        let no_scores = {
+            let mut request = no_scores;
+            request.projection = perf07d_projection();
+            request
+        };
+        let count_only = UnifiedRequest::count_only(term_common());
+        let rows = [
+            (&frequency, "F", true),
+            (&position, "P", false),
+            (&frequency_key, "F+D", true),
+            (&position_key, "P+D", false),
+        ];
+        let mut primaries = 0usize;
+        let mut recoveries = 0usize;
+        for (snapshot, label, zero_frequency) in &rows {
+            for demand in [QueryDemand::NoScores, QueryDemand::CountOnly] {
+                let request = if demand == QueryDemand::NoScores {
+                    &no_scores
+                } else {
+                    &count_only
+                };
+                for attempt in 0..2 {
+                    reset_witnesses();
+                    crate::search::score::perf07d_observation::reset();
+                    let result = c2_f1_run_snapshot(&fixture, snapshot, request);
+                    primaries += 1;
+                    if *zero_frequency {
+                        assert!(
+                            matches!(
+                                result,
+                                Err(SearchError::Segment(
+                                    crate::segment::SegmentError::ZeroFrequency { doc_id: 29 }
+                                ))
+                            ),
+                            "{label}/{demand:?}/{attempt}: {result:?}"
+                        );
+                    } else {
+                        assert!(
+                            matches!(
+                                result,
+                                Err(SearchError::Segment(
+                                    crate::segment::SegmentError::Corrupt {
+                                        context,
+                                        ref detail
+                                    }
+                                )) if context == "postings" && *detail == "zero position length"
+                            ),
+                            "{label}/{demand:?}/{attempt}: {result:?}"
+                        );
+                    }
+                    assert_eq!(
+                        crate::search::score::perf07d_observation::score_activity(),
+                        (0, 0, 0, 0, 0, 0, 0),
+                        "{label}/{demand:?}/{attempt}: no BM25 work"
+                    );
+                }
+                let recovery =
+                    c2_f1_run_snapshot(&fixture, &fixture.snapshot, request).expect("recovery");
+                assert_eq!(recovery.total_hits, 30);
+                recoveries += 1;
+            }
+        }
+        assert_eq!(primaries, 16);
+        assert_eq!(recoveries, 8);
+
+        // Eager malformed Keyword column: reader admission wins for both modes.
+        let malformed = build("perf07d-q06-col", &|copied| {
+            u12_corrupt_sort_column(copied, 0);
+            q04_corrupt_position_length(copied, postings_offset, postings_length);
+            u12_corrupt_doc_key(copied, 0);
+        });
+        let mut col_probe = CopiedSegment::parse(&pristine);
+        u12_corrupt_sort_column(&mut col_probe, 0);
+        q04_corrupt_position_length(&mut col_probe, postings_offset, postings_length);
+        u12_corrupt_doc_key(&mut col_probe, 0);
+        u12_probe_sort_column(&col_probe.rebuild());
+        for request in [&no_scores, &count_only] {
+            let result = c2_f1_run_snapshot(&fixture, &malformed, request);
+            assert!(
+                matches!(
+                    result,
+                    Err(SearchError::Index(crate::index::IndexError::Segment(
+                        crate::segment::SegmentError::InvalidUtf8 { context: "keyword" }
+                    )))
+                ),
+                "{result:?}"
+            );
+            let recovery = c2_f1_run_snapshot(&fixture, &fixture.snapshot, request)
+                .expect("malformed-column immediate recovery");
+            assert_eq!(recovery.total_hits, 30);
+        }
+
+        // The independent unqueried-position fault remains invisible to an
+        // absent query. Pair each primary with its own high-limit recovery.
+        for absent in [
+            perf07d_request(term_absent(), QueryDemand::NoScores, SortDirection::Asc),
+            UnifiedRequest::count_only(term_absent()),
+        ] {
+            let response = c2_f1_run_snapshot(&fixture, &position, &absent)
+                .expect("unqueried posting is not accessed");
+            assert_eq!(response.total_hits, 0);
+            assert!(response.hits.is_empty());
+            assert!(response.next_cursor.is_none());
+            assert_eq!(response.aggregation, None);
+            let recovery = c2_f1_run_snapshot(&fixture, &fixture.snapshot, &absent)
+                .expect("immediate absent recovery");
+            assert_eq!(recovery.total_hits, 0);
+            assert!(recovery.hits.is_empty());
+        }
+
+        // Occurrence cap before the late positional fault, on a fresh
+        // corrupted-P owner for each mode.
+        let cap_limits = perf07d_q05_limits(1_000_000, 1_000_000, 5);
+        for (mode, request) in [("no-scores", &no_scores), ("count-only", &count_only)] {
+            let mut cap_copied = CopiedSegment::parse(&pristine);
+            q04_corrupt_position_length(&mut cap_copied, postings_offset, postings_length);
+            let cap_rebuilt = cap_copied.rebuild();
+            let cap_snapshot =
+                c2_f1_snapshot(&format!("perf07d-q06-cap-{mode}"), &cap_copied, cap_rebuilt);
+            assert_eq!(cap_snapshot.generation(), None);
+            assert_eq!(cap_snapshot.view_ordinal(), 0);
+            reset_witnesses();
+            crate::search::score::perf07d_observation::reset();
+            crate::segment::postings::perf07b_observation::reset();
+            execute::test_observation::reset();
+            crate::segment::reader::test_observation::reset();
+            let searcher = UnifiedSearcher::new(
+                &cap_snapshot,
+                &fixture.schema,
+                &fixture.registry,
+                cap_limits,
+            )
+            .with_topk_duplicate_config(TopKDuplicateConfig::default());
+            let result = searcher.search(request, &Budgets::new(), &NeverCancel);
+            assert!(matches!(
+                result,
+                Err(SearchError::ResourceLimit {
+                    limit: 5,
+                    requested: 6
+                })
+            ));
+            let counts = crate::segment::postings::perf07b_observation::counts();
+            assert_eq!(counts.position_varints, 30);
+            assert_eq!(counts.position_bytes, 30);
+            assert_eq!(counts.cache_hits, 0);
+            assert_eq!(counts.fully_validated_finishes, 0);
+            assert_eq!(counts.inserted_keys, 0);
+            assert_eq!(counts.cache_admissions, 0);
+            assert_eq!(
+                crate::search::score::perf07d_observation::score_activity(),
+                (0, 0, 0, 0, 0, 0, 0)
+            );
+            assert_eq!(
+                execute::test_observation::count(),
+                0,
+                "no membership callback"
+            );
+            assert_eq!(
+                crate::segment::reader::test_observation::selected_keys_owned(),
+                0,
+                "no selected key work"
+            );
+            let recovery =
+                c2_f1_run_snapshot(&fixture, &fixture.snapshot, request).expect("cap recovery");
+            assert_eq!(recovery.total_hits, 30);
+        }
+
+        // A valid phrase still performs real positional work in NoScores.
+        let phrase_fixture = Fixture::new(&[documents(6)]);
+        let mut phrase = UnifiedRequest::new(
+            Query::Phrase {
+                field: "body".to_owned(),
+                terms: vec!["alpha".to_owned(), "beta".to_owned()],
+            },
+            TopK::new(3).expect("top-k"),
+        );
+        phrase.sort = doc_id_sort(SortDirection::Asc, MissingValuePosition::Last);
+        phrase.projection = perf07d_projection();
+        phrase.demand = QueryDemand::NoScores;
+        let mut first_phrase = None;
+        for attempt in 0..2 {
+            crate::segment::postings::perf07b_observation::reset();
+            crate::search::score::perf07d_observation::reset();
+            crate::search::score::idf_observation::reset();
+            crate::search::score::c3_score_observation::reset();
+            let response = run_ineligible(&phrase_fixture, &phrase)
+                .unwrap_or_else(|error| panic!("phrase attempt {attempt}: {error:?}"));
+            let phrase_positions = crate::segment::postings::perf07b_observation::counts();
+            assert!(
+                phrase_positions.position_varints > 0,
+                "phrase attempt {attempt}: positive positional reads"
+            );
+            assert!(
+                phrase_positions.position_bytes > 0,
+                "phrase attempt {attempt}: positive positional bytes"
+            );
+            assert_eq!(response.total_hits, 3, "phrase attempt {attempt}");
+            assert_eq!(response.generation, Some(1));
+            assert_eq!(response.view_ordinal, 0);
+            assert_eq!(response.aggregation, None);
+            assert_eq!(
+                keys(&response),
+                vec![bounded_key(0), bounded_key(2), bounded_key(4)]
+            );
+            for (hit, index) in response.hits.iter().zip([0usize, 2, 4]) {
+                assert_eq!(hit.fields, perf07d_expected_fields(index));
+                assert_eq!(hit.score, None);
+            }
+            assert!(response.next_cursor.is_none());
+            assert_eq!(
+                crate::search::score::perf07d_observation::score_activity(),
+                (0, 0, 0, 0, 0, 0, 0)
+            );
+            if let Some(first) = &first_phrase {
+                assert_eq!(&response, first, "cold/warm phrase response parity");
+            } else {
+                first_phrase = Some(response);
+            }
+        }
+    }
+
+    #[test]
+    fn perf07d_q07_legacy_norms_and_sibling_contracts() {
+        use crate::segment::SegmentReader;
+        use crate::segment::format::{FEATURE_FIELD_NORMS, SectionKind};
+
+        let first: Vec<Document> = (0..6).map(document).collect();
+        let second: Vec<Document> = (6..12).map(document).collect();
+        let native = Fixture::new(&[first, second]);
+        assert_eq!(native.snapshot.segment_count(), 2);
+        let mut segment_bytes = Vec::new();
+        for index in 0..native.snapshot.segment_count() {
+            let guard = native.snapshot.open_segment_reader(index).expect("guard");
+            segment_bytes.push(guard.reader().bytes().to_vec());
+        }
+        let first_key = SegmentReader::open(
+            segment_bytes[0].clone(),
+            crate::segment::SegmentLimits::default(),
+        )
+        .expect("first bytes")
+        .doc_key(0)
+        .expect("first key");
+        let (legacy_source, normed_source) = if first_key.as_str() == bounded_key(0) {
+            (&segment_bytes[0], &segment_bytes[1])
+        } else {
+            (&segment_bytes[1], &segment_bytes[0])
+        };
+        let normed = CopiedSegment::parse(normed_source);
+        let mut legacy = CopiedSegment::parse(legacy_source);
+        let section = legacy
+            .sections
+            .iter()
+            .position(|(kind, _, _, _)| *kind == SectionKind::FieldNorms)
+            .expect("FieldNorms section");
+        legacy.sections.remove(section);
+        let feature = legacy
+            .required
+            .iter()
+            .position(|(id, version)| *id == FEATURE_FIELD_NORMS && *version == 1)
+            .expect("required FieldNorms feature");
+        legacy.required.remove(feature);
+        let legacy_bytes = legacy.rebuild();
+        let normed_bytes = normed.rebuild();
+        let legacy_reader = SegmentReader::open(
+            legacy_bytes.clone(),
+            crate::segment::SegmentLimits::default(),
+        )
+        .expect("legacy copy opens");
+        assert!(legacy_reader.field_norms().is_none());
+        let normed_reader = SegmentReader::open(
+            normed_bytes.clone(),
+            crate::segment::SegmentLimits::default(),
+        )
+        .expect("normed copy opens");
+        assert!(normed_reader.field_norms().is_some());
+
+        let legacy_snapshot = p07a_multi_snapshot(
+            "perf07d-q07-legacy",
+            &[(&legacy, legacy_bytes.clone())],
+            256 * 1024 * 1024,
+        );
+        let normed_snapshot = p07a_multi_snapshot(
+            "perf07d-q07-normed",
+            &[(&normed, normed_bytes.clone())],
+            256 * 1024 * 1024,
+        );
+        let mixed_snapshot = p07a_multi_snapshot(
+            "perf07d-q07-mixed",
+            &[(&legacy, legacy_bytes), (&normed, normed_bytes)],
+            256 * 1024 * 1024,
+        );
+
+        let topologies = [
+            ("legacy", &legacy_snapshot, 6usize, vec![0usize, 1, 2], 6u64),
+            ("normed", &normed_snapshot, 6usize, vec![6usize, 7, 8], 6u64),
+            ("mixed", &mixed_snapshot, 12usize, vec![0usize, 1, 2], 12u64),
+        ];
+        for (label, snapshot, total, first_keys, n) in topologies {
+            let expected_score = perf07d_bm25(1, n, n, 1, 1.0);
+            for demand in [
+                QueryDemand::Legacy,
+                QueryDemand::NoScores,
+                QueryDemand::CountOnly,
+            ] {
+                let request = if demand == QueryDemand::CountOnly {
+                    UnifiedRequest::count_only(term_common())
+                } else {
+                    let mut request =
+                        UnifiedRequest::new(term_common(), TopK::new(3).expect("top-k"));
+                    request.sort = doc_id_sort(SortDirection::Asc, MissingValuePosition::Last);
+                    request.projection = perf07d_projection();
+                    request.demand = demand;
+                    request
+                };
+                crate::search::score::perf07d_observation::reset();
+                crate::search::score::idf_observation::reset();
+                crate::search::score::c3_score_observation::reset();
+                let response = c2_f1_run_snapshot(&native, snapshot, &request)
+                    .unwrap_or_else(|error| panic!("{label}/{demand:?}: {error:?}"));
+                assert_eq!(response.total_hits, total as u64, "{label}/{demand:?}");
+                let observed = crate::search::score::perf07d_observation::counts();
+                match demand {
+                    QueryDemand::Legacy => {
+                        assert_eq!(
+                            keys(&response),
+                            first_keys
+                                .iter()
+                                .map(|index| bounded_key(*index))
+                                .collect::<Vec<_>>()
+                        );
+                        for hit in &response.hits {
+                            assert_eq!(
+                                hit.score.expect("legacy score").to_bits(),
+                                expected_score.to_bits()
+                            );
+                        }
+                        if label != "normed" {
+                            assert!(
+                                observed.legacy_reconstructions > 0,
+                                "{label}: legacy reconstruction ran"
+                            );
+                        }
+                        if label != "legacy" {
+                            assert!(
+                                observed.persisted_norm_sources > 0,
+                                "{label}: persisted norms used"
+                            );
+                        }
+                    }
+                    QueryDemand::NoScores => {
+                        assert_eq!(
+                            keys(&response),
+                            first_keys
+                                .iter()
+                                .map(|index| bounded_key(*index))
+                                .collect::<Vec<_>>()
+                        );
+                        assert!(response.hits.iter().all(|hit| hit.score.is_none()));
+                        assert_eq!(
+                            crate::search::score::perf07d_observation::score_activity(),
+                            (0, 0, 0, 0, 0, 0, 0)
+                        );
+                    }
+                    QueryDemand::CountOnly => {
+                        assert!(response.hits.is_empty());
+                        assert!(response.next_cursor.is_none());
+                        assert_eq!(
+                            crate::search::score::perf07d_observation::score_activity(),
+                            (0, 0, 0, 0, 0, 0, 0)
+                        );
+                    }
+                }
+            }
+        }
+
+        // Exact fault-specific scorer errors, while both scoreless modes
+        // return the complete successful public response without score work.
+        use crate::search::score::c3_score_observation::{StatFault, StatFaultArm};
+        for fault in [StatFault::DfAboveN, StatFault::MissingIdf] {
+            for demand in [
+                QueryDemand::Legacy,
+                QueryDemand::NoScores,
+                QueryDemand::CountOnly,
+            ] {
+                let request = if demand == QueryDemand::CountOnly {
+                    UnifiedRequest::count_only(term_common())
+                } else {
+                    let mut request =
+                        UnifiedRequest::new(term_common(), TopK::new(3).expect("top-k"));
+                    request.sort = doc_id_sort(SortDirection::Asc, MissingValuePosition::Last);
+                    request.demand = demand;
+                    request
+                };
+                crate::search::score::perf07d_observation::reset();
+                crate::search::score::idf_observation::reset();
+                crate::search::score::c3_score_observation::reset();
+                let result = {
+                    let _fault = StatFaultArm::arm(fault);
+                    run_ineligible(&native, &request)
+                };
+                if demand == QueryDemand::Legacy {
+                    match (fault, result) {
+                        (StatFault::DfAboveN, Err(SearchError::InvalidScore { detail })) => {
+                            assert_eq!(
+                                detail,
+                                "document frequency exceeds the live-document count"
+                            );
+                        }
+                        (StatFault::MissingIdf, Err(SearchError::CorruptIndex { detail })) => {
+                            assert_eq!(detail, "prepared BM25 IDF missing for valid term");
+                        }
+                        other => panic!("unexpected Legacy scoring fault: {other:?}"),
+                    }
+                } else {
+                    let response = result.expect("scoreless ignores scorer-only stat faults");
+                    assert_eq!(response.total_hits, 12);
+                    assert_eq!(response.generation, Some(2));
+                    assert_eq!(response.view_ordinal, 0);
+                    assert_eq!(response.aggregation, None);
+                    assert_eq!(
+                        crate::search::score::perf07d_observation::score_activity(),
+                        (0, 0, 0, 0, 0, 0, 0),
+                        "{fault:?}/{demand:?}: no scorer work"
+                    );
+                    if demand == QueryDemand::CountOnly {
+                        assert!(response.hits.is_empty());
+                        assert!(response.next_cursor.is_none());
+                    } else {
+                        assert_eq!(
+                            keys(&response),
+                            vec![bounded_key(0), bounded_key(1), bounded_key(2)]
+                        );
+                        assert!(response.hits.iter().all(|hit| hit.score.is_none()));
+                        let cursor = response.next_cursor.expect("scoreless page continues");
+                        assert_eq!(cursor.snapshot_binding(), native.snapshot.binding_id());
+                        assert_eq!(cursor.last_key().as_str(), bounded_key(2));
+                        assert_eq!(cursor.last_score(), None);
+                    }
+                }
+            }
+        }
+
+        // Explicit Legacy and default constructor responses are byte-identical.
+        let mut explicit = request_asc(term_common(), 3);
+        explicit.demand = QueryDemand::Legacy;
+        let default = UnifiedRequest::new(term_common(), TopK::new(3).expect("top-k"));
+        let mut default = default;
+        default.sort = explicit.sort.clone();
+        default.projection = explicit.projection.clone();
+        let left = run_ineligible(&native, &explicit).expect("explicit legacy");
+        let right = run_ineligible(&native, &default).expect("default legacy");
+        assert_eq!(left.hits, right.hits);
+        assert_eq!(left.total_hits, right.total_hits);
+        assert_eq!(left.generation, Some(2));
+        assert_eq!(left.view_ordinal, 0);
+        assert_eq!(left.aggregation, None);
+        assert_eq!(left.generation, right.generation);
+        assert_eq!(left.view_ordinal, right.view_ordinal);
+        assert_eq!(left.aggregation, right.aggregation);
+        assert_eq!(left.next_cursor, right.next_cursor);
+
+        // Real normless unrelated corruption: the same reader-admitted bytes.
+        let mut u12_corpus = documents(30);
+        u12_corpus.extend(other_documents(2, 30));
+        let u12_fixture = Fixture::new(&[u12_corpus]);
+        let u12_pristine = {
+            let guard = u12_fixture.snapshot.open_segment_reader(0).expect("guard");
+            guard.reader().bytes().to_vec()
+        };
+        let mut u12_copy = CopiedSegment::parse(&u12_pristine);
+        let norm_index = u12_copy
+            .sections
+            .iter()
+            .position(|(kind, _, _, _)| *kind == SectionKind::FieldNorms)
+            .expect("FieldNorms section");
+        u12_copy.sections.remove(norm_index);
+        let feat_index = u12_copy
+            .required
+            .iter()
+            .position(|(id, version)| *id == FEATURE_FIELD_NORMS && *version == 1)
+            .expect("required norms");
+        u12_copy.required.remove(feat_index);
+        let (common_offset, common_length) = {
+            let reader = SegmentReader::open(
+                u12_pristine.clone(),
+                crate::segment::SegmentLimits::default(),
+            )
+            .expect("pristine open");
+            let field = reader.schema().field_id("grp").expect("grp");
+            let entry = reader
+                .dictionary()
+                .expect("dictionary")
+                .lookup(field, "common")
+                .expect("common entry");
+            (entry.postings_offset, entry.postings_length)
+        };
+        u12_corrupt_final_posting(&mut u12_copy, common_offset, common_length);
+        let u12_rebuilt = u12_copy.rebuild();
+        // An independent ordinary decoder must see the genuine late fault;
+        // query owners below do not inherit its cursor/certificate state.
+        let ordinary = SegmentReader::open(
+            u12_rebuilt.clone(),
+            crate::segment::SegmentLimits::default(),
+        )
+        .expect("normless ordinary admission");
+        assert!(ordinary.field_norms().is_none());
+        drop(ordinary);
+        u12_probe_final_posting(&u12_rebuilt);
+        let u12_snapshot = c2_f1_snapshot(
+            "perf07d-q07-normless-legacy",
+            &u12_copy,
+            u12_rebuilt.clone(),
+        );
+        let u12_noscores_snapshot = c2_f1_snapshot(
+            "perf07d-q07-normless-noscores",
+            &u12_copy,
+            u12_rebuilt.clone(),
+        );
+        let u12_count_snapshot =
+            c2_f1_snapshot("perf07d-q07-normless-count", &u12_copy, u12_rebuilt);
+        assert_eq!(u12_snapshot.generation(), None);
+        assert_eq!(u12_snapshot.view_ordinal(), 0);
+
+        let other = Query::Term {
+            field: "grp".to_owned(),
+            value: FieldValue::Keyword("other".to_owned()),
+        };
+        let mut legacy_other = request_asc(other.clone(), 3);
+        legacy_other.projection = perf07d_projection();
+        let legacy_error = c2_f1_run_snapshot(&u12_fixture, &u12_snapshot, &legacy_other)
+            .expect_err("legacy normless corruption");
+        assert!(
+            matches!(
+                legacy_error,
+                SearchError::Segment(crate::segment::SegmentError::ZeroFrequency { doc_id: 29 })
+            ),
+            "{legacy_error:?}"
+        );
+
+        crate::search::score::perf07d_observation::reset();
+        crate::search::score::idf_observation::reset();
+        crate::search::score::c3_score_observation::reset();
+        let mut no_scores_other = request_asc(other.clone(), 3);
+        no_scores_other.projection = perf07d_projection();
+        no_scores_other.demand = QueryDemand::NoScores;
+        let no_scores_response =
+            c2_f1_run_snapshot(&u12_fixture, &u12_noscores_snapshot, &no_scores_other)
+                .expect("no-scores normless");
+        assert_eq!(no_scores_response.total_hits, 2);
+        assert_eq!(no_scores_response.generation, None);
+        assert_eq!(no_scores_response.view_ordinal, 0);
+        assert_eq!(no_scores_response.aggregation, None);
+        assert_eq!(
+            keys(&no_scores_response),
+            vec![bounded_key(30), bounded_key(31)]
+        );
+        assert!(
+            no_scores_response
+                .hits
+                .iter()
+                .all(|hit| hit.score.is_none())
+        );
+        assert!(no_scores_response.next_cursor.is_none());
+        assert_eq!(
+            crate::search::score::perf07d_observation::score_activity(),
+            (0, 0, 0, 0, 0, 0, 0)
+        );
+
+        crate::search::score::perf07d_observation::reset();
+        crate::search::score::idf_observation::reset();
+        crate::search::score::c3_score_observation::reset();
+        let count_response = c2_f1_run_snapshot(
+            &u12_fixture,
+            &u12_count_snapshot,
+            &UnifiedRequest::count_only(other),
+        )
+        .expect("count normless");
+        assert_eq!(count_response.total_hits, 2);
+        assert!(count_response.hits.is_empty());
+        assert!(count_response.next_cursor.is_none());
+        assert_eq!(count_response.generation, None);
+        assert_eq!(count_response.view_ordinal, 0);
+        assert_eq!(count_response.aggregation, None);
+        assert_eq!(
+            crate::search::score::perf07d_observation::score_activity(),
+            (0, 0, 0, 0, 0, 0, 0)
+        );
+
+        // Direct LexicalSearcher sibling contract.
+        let lexical = crate::search::LexicalSearcher::new(
+            &native.snapshot,
+            &native.schema,
+            &native.registry,
+            SearchLimits::default(),
+        )
+        .search(
+            &term_common(),
+            TopK::new(3).expect("K"),
+            &Budgets::new(),
+            &NeverCancel,
+        )
+        .expect("lexical sibling");
+        assert_eq!(lexical.total_hits, 12);
+        assert_eq!(lexical.generation, Some(2));
+        assert_eq!(lexical.view_ordinal, 0);
+        assert_eq!(
+            lexical
+                .hits
+                .iter()
+                .map(|hit| hit.key.as_str().to_owned())
+                .collect::<Vec<_>>(),
+            vec![bounded_key(0), bounded_key(1), bounded_key(2)]
+        );
+        for hit in &lexical.hits {
+            assert_eq!(hit.score.to_bits(), 0x3fa4_14bc_c0a3_665d);
+        }
+
+        // Direct TypedSearcher sibling contracts, both pages.
+        let typed_request = crate::search::TypedSearchRequest {
+            query: Query::Range {
+                field: "n".to_owned(),
+                lower: Bound::Included(FieldValue::I64(6)),
+                upper: Bound::Unbounded,
+            },
+            sort: Sort::new(vec![SortField::new("n", SortDirection::Desc)]),
+            top_k: TopK::new(3).expect("K"),
+            after: None,
+            primary_time_field: None,
+        };
+        let typed = crate::search::TypedSearcher::new(
+            &native.snapshot,
+            &native.schema,
+            SearchLimits::default(),
+        )
+        .search(&typed_request, &Budgets::new(), &NeverCancel)
+        .expect("typed page1");
+        assert_eq!(typed.total_hits, 6);
+        assert_eq!(typed.generation, Some(2));
+        assert_eq!(typed.view_ordinal, 0);
+        assert_eq!(
+            typed
+                .hits
+                .iter()
+                .map(|hit| hit.key.as_str().to_owned())
+                .collect::<Vec<_>>(),
+            vec![bounded_key(11), bounded_key(10), bounded_key(9)]
+        );
+        for (hit, n) in typed.hits.iter().zip([11i64, 10, 9]) {
+            assert_eq!(hit.sort_values, vec![SortValue::Value(FieldValue::I64(n))]);
+        }
+        let typed_cursor = typed.next_cursor.clone().expect("typed cursor");
+        assert_eq!(typed_cursor.last_key().as_str(), bounded_key(9));
+        assert_eq!(
+            typed_cursor.last_sort_values(),
+            &[SortValue::Value(FieldValue::I64(9))]
+        );
+        assert_eq!(
+            typed_cursor.snapshot_binding(),
+            native.snapshot.binding_id()
+        );
+        let mut typed_page2 = typed_request.clone();
+        typed_page2.after = Some(typed_cursor);
+        let typed2 = crate::search::TypedSearcher::new(
+            &native.snapshot,
+            &native.schema,
+            SearchLimits::default(),
+        )
+        .search(&typed_page2, &Budgets::new(), &NeverCancel)
+        .expect("typed page2");
+        assert_eq!(typed2.total_hits, 6);
+        assert_eq!(
+            typed2
+                .hits
+                .iter()
+                .map(|hit| hit.key.as_str().to_owned())
+                .collect::<Vec<_>>(),
+            vec![bounded_key(8), bounded_key(7), bounded_key(6)]
+        );
+        assert!(typed2.next_cursor.is_none());
+
+        // select_keys retains its real statistics contract.
+        crate::search::execute::test_observation::reset();
+        let complete = native
+            .searcher(SearchLimits::default(), TopKDuplicateConfig::default())
+            .select_keys(&term_common(), 12, &Budgets::new(), &NeverCancel)
+            .expect("selection exact");
+        let expected_keys: Vec<String> = (0..12).map(bounded_key).collect();
+        assert_eq!(
+            complete,
+            super::CompleteKeySelection::Complete(
+                expected_keys
+                    .iter()
+                    .map(|key| DocumentKey::new(key).expect("key"))
+                    .collect()
+            )
+        );
+        assert_eq!(crate::search::execute::test_observation::count(), 12);
+        crate::search::execute::test_observation::reset();
+        let over = native
+            .searcher(SearchLimits::default(), TopKDuplicateConfig::default())
+            .select_keys(&term_common(), 3, &Budgets::new(), &NeverCancel)
+            .expect("selection over-limit");
+        assert_eq!(
+            over,
+            super::CompleteKeySelection::LimitExceeded {
+                limit: 3,
+                matched: 4
+            }
+        );
+        assert_eq!(crate::search::execute::test_observation::count(), 4);
+    }
+
+    #[test]
+    fn perf07d_q08_empty_singleton_and_concurrent_owners() {
+        let empty = Fixture::new(&[Vec::new()]);
+        let mut empty_no_scores =
+            UnifiedRequest::new(Query::MatchAll, TopK::new(3).expect("top-k"));
+        empty_no_scores.demand = QueryDemand::NoScores;
+        for request in [UnifiedRequest::count_only(Query::MatchAll), empty_no_scores] {
+            crate::search::score::perf07d_observation::reset();
+            crate::search::score::idf_observation::reset();
+            crate::search::score::c3_score_observation::reset();
+            let response = run_ineligible(&empty, &request).expect("empty snapshot");
+            assert_eq!(response.total_hits, 0);
+            assert!(response.hits.is_empty());
+            assert!(response.next_cursor.is_none());
+            assert_eq!(response.aggregation, None);
+            assert_eq!(response.generation, empty.snapshot.generation());
+            assert_eq!(response.view_ordinal, empty.snapshot.view_ordinal());
+            assert_eq!(
+                crate::search::score::perf07d_observation::score_activity(),
+                (0, 0, 0, 0, 0, 0, 0)
+            );
+        }
+
+        let singleton = Fixture::new(&[documents(1)]);
+        let mut sorted = UnifiedRequest::new(term_common(), TopK::new(3).expect("top-k"));
+        sorted.sort = doc_id_sort(SortDirection::Asc, MissingValuePosition::Last);
+        sorted.projection = Projection::Fields(vec!["doc_id".to_owned()]);
+        sorted.demand = QueryDemand::NoScores;
+        let response = run_ineligible(&singleton, &sorted).expect("singleton match");
+        assert_eq!(response.total_hits, 1);
+        assert_eq!(keys(&response), vec![bounded_key(0)]);
+        assert_eq!(
+            response.hits[0].fields,
+            vec![(
+                "doc_id".to_owned(),
+                FieldValues::Single(FieldValue::Keyword(bounded_key(0))),
+            )]
+        );
+        assert_eq!(response.generation, Some(1));
+        assert_eq!(response.view_ordinal, 0);
+        assert_eq!(response.aggregation, None);
+        assert_eq!(response.hits[0].score, None);
+        assert!(response.next_cursor.is_none());
+        let response = run_ineligible(&singleton, &UnifiedRequest::count_only(term_common()))
+            .expect("singleton count");
+        assert_eq!(response.total_hits, 1);
+
+        let mut absent = sorted.clone();
+        absent.query = term_absent();
+        let response = run_ineligible(&singleton, &absent).expect("singleton absent");
+        assert_eq!(response.total_hits, 0);
+        assert!(response.hits.is_empty());
+        let response = run_ineligible(&singleton, &UnifiedRequest::count_only(term_absent()))
+            .expect("singleton absent count");
+        assert_eq!(response.total_hits, 0);
+
+        let new_snapshot = {
+            let mut writer = singleton.writer();
+            writer
+                .apply(MutationRequest::delete(
+                    DocumentKey::new(bounded_key(0)).expect("key"),
+                ))
+                .expect("delete");
+            writer.commit().expect("commit");
+            writer.refresh().expect("refresh")
+        };
+        let deleted = Fixture {
+            schema: singleton.schema.clone(),
+            registry: AnalyzerRegistry::builtin(),
+            index: singleton.index,
+            snapshot: new_snapshot,
+        };
+        for request in [UnifiedRequest::count_only(term_common()), {
+            let mut request = sorted.clone();
+            request.sort = doc_id_sort(SortDirection::Asc, MissingValuePosition::Last);
+            request
+        }] {
+            let response = run_ineligible(&deleted, &request).expect("deleted singleton");
+            assert_eq!(response.total_hits, 0);
+            assert!(response.hits.is_empty());
+            assert!(response.next_cursor.is_none());
+        }
+
+        // Two independent request workers share one immutable snapshot.
+        let shared = Fixture::new(&[documents(20)]);
+        let snapshot = Arc::clone(&shared.snapshot);
+        let schema = shared.schema.clone();
+        let registry = shared.registry.clone();
+        let mut workers = Vec::new();
+        for _ in 0..2 {
+            let snapshot = Arc::clone(&snapshot);
+            let schema = schema.clone();
+            let registry = registry.clone();
+            workers.push(std::thread::spawn(move || {
+                let searcher =
+                    UnifiedSearcher::new(&snapshot, &schema, &registry, SearchLimits::default());
+                let _scope = crate::search::score::perf07d_observation::Scope::new();
+                crate::search::score::perf07d_observation::reset();
+                crate::search::score::idf_observation::reset();
+                crate::search::score::c3_score_observation::reset();
+                let mut request = UnifiedRequest::new(term_common(), TopK::new(3).expect("top-k"));
+                request.sort = doc_id_sort(SortDirection::Asc, MissingValuePosition::Last);
+                request.projection = Projection::Fields(vec!["doc_id".to_owned()]);
+                request.demand = QueryDemand::NoScores;
+                let no_scores = searcher
+                    .search(&request, &Budgets::new(), &NeverCancel)
+                    .expect("worker no scores");
+                assert_eq!(no_scores.total_hits, 20);
+                assert_eq!(no_scores.generation, Some(1));
+                assert_eq!(no_scores.view_ordinal, 0);
+                assert_eq!(no_scores.aggregation, None);
+                assert_eq!(
+                    keys(&no_scores),
+                    vec![bounded_key(0), bounded_key(1), bounded_key(2)]
+                );
+                for (index, hit) in no_scores.hits.iter().enumerate() {
+                    assert_eq!(hit.score, None);
+                    assert_eq!(
+                        hit.fields,
+                        vec![(
+                            "doc_id".to_owned(),
+                            FieldValues::Single(FieldValue::Keyword(bounded_key(index))),
+                        )]
+                    );
+                }
+                let token = no_scores.next_cursor.as_ref().expect("worker cursor");
+                assert_eq!(token.snapshot_binding(), snapshot.binding_id());
+                assert_eq!(token.last_key().as_str(), bounded_key(2));
+                assert_eq!(token.last_score(), None);
+                assert_eq!(
+                    crate::search::score::perf07d_observation::score_activity(),
+                    (0, 0, 0, 0, 0, 0, 0)
+                );
+                crate::search::score::perf07d_observation::reset();
+                crate::search::score::idf_observation::reset();
+                crate::search::score::c3_score_observation::reset();
+                let count = searcher
+                    .search(
+                        &UnifiedRequest::count_only(term_common()),
+                        &Budgets::new(),
+                        &NeverCancel,
+                    )
+                    .expect("worker count");
+                assert_eq!(count.total_hits, 20);
+                assert!(count.hits.is_empty());
+                assert!(count.next_cursor.is_none());
+                assert_eq!(count.aggregation, None);
+                assert_eq!(count.generation, Some(1));
+                assert_eq!(count.view_ordinal, 0);
+                assert_eq!(
+                    crate::search::score::perf07d_observation::score_activity(),
+                    (0, 0, 0, 0, 0, 0, 0)
+                );
+                (no_scores, count)
+            }));
+        }
+        let mut reference: Option<(UnifiedResponse, UnifiedResponse)> = None;
+        for worker in workers {
+            let response_pair = worker.join().expect("worker");
+            if let Some(expected) = &reference {
+                assert_eq!(
+                    &response_pair, expected,
+                    "independent worker response equality"
+                );
+            } else {
+                reference = Some(response_pair);
+            }
+        }
+
+        let _parent_scope = crate::search::score::perf07d_observation::Scope::new();
+        crate::search::score::perf07d_observation::reset();
+        crate::search::score::idf_observation::reset();
+        crate::search::score::c3_score_observation::reset();
+        let parent = run_ineligible(&shared, &request_asc(term_common(), 3)).expect("parent");
+        assert_eq!(parent.total_hits, 20);
+        assert_eq!(parent.generation, Some(1));
+        assert_eq!(parent.view_ordinal, 0);
+        assert_eq!(parent.aggregation, None);
+        assert_eq!(
+            keys(&parent),
+            vec![bounded_key(0), bounded_key(1), bounded_key(2)]
+        );
+        assert!(parent.hits.iter().all(|hit| hit.score.is_some()));
+        assert!(parent.next_cursor.is_some());
+        assert!(
+            crate::search::score::perf07d_observation::counts().stats_calls > 0,
+            "parent Legacy request performs real statistics work"
+        );
+        assert!(crate::search::score::perf07d_observation::score_activity().6 > 0);
+    }
+
+    #[test]
+    fn perf07d_r01_no_score_omits_bm25_preparation() {
+        use crate::search::score::{c3_score_observation, idf_observation, perf07d_observation};
+
+        let fixture = Fixture::new(&[body_documents(12)]);
+        let mut request = request_asc(term_body(), 3);
+        let legacy = run_with(
+            &fixture,
+            &request,
+            SearchLimits::default(),
+            exact_set_config_threshold_one(),
+        )
+        .expect("legacy search");
+        assert_eq!(legacy.total_hits, 12);
+        assert_eq!(keys(&legacy), vec!["doc000000", "doc000001", "doc000002"]);
+        assert_eq!(
+            bits(&legacy),
+            vec![0x3fad3912aebff795, 0x3fae19f47670934a, 0x3fae67f34f37ac9f,]
+        );
+
+        request.demand = QueryDemand::NoScores;
+        let _scope = perf07d_observation::Scope::new();
+        perf07d_observation::reset();
+        idf_observation::reset();
+        c3_score_observation::reset();
+        reset_witnesses();
+        let response = run_with(
+            &fixture,
+            &request,
+            SearchLimits::default(),
+            exact_set_config_threshold_one(),
+        )
+        .expect("no-score search");
+        let observed = perf07d_observation::counts();
+        assert_eq!(
+            (
+                observed.field_preparations,
+                idf_observation::count(),
+                c3_score_observation::calls(),
+            ),
+            (0, 0, 0),
+            "PERF07D R01 no-score warm preparation"
+        );
+
+        assert_eq!(response.total_hits, 12);
+        assert_eq!(keys(&response), vec!["doc000000", "doc000001", "doc000002"]);
+        for (hit, index) in response.hits.iter().zip(0..3usize) {
+            assert_eq!(hit.score, None, "no-score hit {index}");
+            assert_eq!(
+                hit.fields,
+                vec![(
+                    "doc_id".to_owned(),
+                    FieldValues::Single(FieldValue::Keyword(bounded_key(index))),
+                )]
+            );
+        }
+        assert_eq!(response.generation, Some(1));
+        assert_eq!(response.view_ordinal, 0);
+        assert_eq!(response.aggregation, None);
+        let cursor = response.next_cursor.as_ref().expect("continuation");
+        assert_eq!(cursor.snapshot_binding(), fixture.snapshot.binding_id());
+        assert_eq!(cursor.last_key().as_str(), "doc000002");
+        assert_eq!(
+            cursor.last_sort_values(),
+            &[SortValue::Value(FieldValue::Keyword(
+                "doc000002".to_owned()
+            ))]
+        );
+        assert_eq!(cursor.last_score(), None);
+        assert_eq!(observed.stats_calls, 0, "stats calls");
+        assert_eq!(observed.persisted_norm_sources, 0, "persisted norm sources");
+        assert_eq!(observed.legacy_reconstructions, 0, "legacy reconstructions");
+        assert_eq!(observed.length_lookups, 0, "length lookups");
+        assert_eq!(
+            perf07d_observation::score_activity(),
+            (0, 0, 0, 0, 0, 0, 0),
+            "complete no-score activity"
+        );
+        assert_eq!(observed.strict_df_calls, 1, "strict df helper calls");
+        assert_eq!(c2_observation::strict_routes(), 1, "strict route");
+        assert_eq!(physical::strict_evaluator_calls(), 1, "strict evaluator");
+        assert_eq!(c3_observation::deferred_routes(), 0, "no deferred route");
+        assert_eq!(c3_score_observation::calls(), 0, "no scorer calls");
     }
 
     #[test]

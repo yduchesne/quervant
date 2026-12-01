@@ -1,0 +1,174 @@
+{
+  "schema_version": 1,
+  "source": {
+    "commit": "69d56ecf7dbc3fc50d0195cd8e8a616f5d439aac",
+    "tree": "4f3edd2f2456074868af40cc7aacef9d1e72f8d5"
+  },
+  "files": [
+    {
+      "path": "PERF07D_F2_DETAILED_FIX_PLAN.md.b64",
+      "bytes": 181562,
+      "sha256": "dc4b788aa2cfec47abc5c32e2308d7816ea01033472fe005795687c11d8049a9"
+    },
+    {
+      "path": "PERF07D_F2_EXECUTION_REPORT.md",
+      "bytes": 1290,
+      "sha256": "f8047ff0d68dcf4c848436cdc978b9b5b2bbb520de7e7a6b171ada94cf415849"
+    },
+    {
+      "path": "evidence/commands/b-regression.json",
+      "bytes": 1722,
+      "sha256": "8e5a6f26f1e45f0ce11c66648adad8d93721be5e63977b805740ecbe4c43c8d7"
+    },
+    {
+      "path": "evidence/commands/b-regression.raw.b64",
+      "bytes": 2716,
+      "sha256": "d68a2f854fe54db0699c7984064d15685b2fda293c7fa054065b4770d2fef994"
+    },
+    {
+      "path": "evidence/commands/c-regression.json",
+      "bytes": 1722,
+      "sha256": "24d19b77a9683283dbf3d19fc0e1c32d23e67f52cf85434e32c0eb69702c1904"
+    },
+    {
+      "path": "evidence/commands/c-regression.raw.b64",
+      "bytes": 2079,
+      "sha256": "0a778be09b83ccc1f78f292e636db9d43ac70dbe58a499d507c19f662cf9795b"
+    },
+    {
+      "path": "evidence/commands/d-parallel.json",
+      "bytes": 1737,
+      "sha256": "d3799f9470b91d55a3e3e89b1e37cec120d076986dd0061b686fd3e43fbe502d"
+    },
+    {
+      "path": "evidence/commands/d-parallel.raw.b64",
+      "bytes": 2173,
+      "sha256": "d5b12dbfc91d93f2ced0ebdb3dcb746adc79f869ec86b8837e3ab5cd2c8bb6f8"
+    },
+    {
+      "path": "evidence/commands/d-serial.json",
+      "bytes": 1733,
+      "sha256": "15e56767f02d2148dc7d3055d6d9732ea2b3494ded265a795a1d7c03f1002a75"
+    },
+    {
+      "path": "evidence/commands/d-serial.raw.b64",
+      "bytes": 2173,
+      "sha256": "135a4bf29ae22a117382a010b9a330cdf1c3c95ec3e412f5ba7e8a778b36210f"
+    },
+    {
+      "path": "evidence/commands/inventory-lib.json",
+      "bytes": 1699,
+      "sha256": "6f28ade6734c62b59076d3933dee2bf3eb5b2cd6c662349eeb647cd6ae926d5c"
+    },
+    {
+      "path": "evidence/commands/inventory-lib.raw.b64",
+      "bytes": 131743,
+      "sha256": "a0df199ea300934d0465966371f626f7dc6337b40756f4e14f5ca7c203db985c"
+    },
+    {
+      "path": "evidence/commands/physical.json",
+      "bytes": 1744,
+      "sha256": "2d9da55576fac4b5c0f3f5b5c81f047f21530cbf6d9c66c3b678589f946c2df1"
+    },
+    {
+      "path": "evidence/commands/physical.raw.b64",
+      "bytes": 4167,
+      "sha256": "ecec68241348b02cb3ef951e9747826a0822c26bcf4425f7fe43f73f4e287d57"
+    },
+    {
+      "path": "evidence/commands/probe-msrv.json",
+      "bytes": 1715,
+      "sha256": "6b63502f114485c7a6eb94e68d776f04ab6c572bb15008c66599a6d333d2ccc4"
+    },
+    {
+      "path": "evidence/commands/probe-msrv.raw.b64",
+      "bytes": 406,
+      "sha256": "d42ac4797aafddaa100cc29f0d0081fbc21b984ef55967dac5b5f817ea430ca6"
+    },
+    {
+      "path": "evidence/commands/qa03.json",
+      "bytes": 1688,
+      "sha256": "b40e31aa147c22182591ebf7c8440f177fe0478717960108e5c4a88912b7c14c"
+    },
+    {
+      "path": "evidence/commands/qa03.raw.b64",
+      "bytes": 98,
+      "sha256": "9984ce1e9da24d58f0bab80a84279576f5d08102a7da03039f7f27fcd9ae7517"
+    },
+    {
+      "path": "evidence/commands/qa18.json",
+      "bytes": 1703,
+      "sha256": "af9cf2d61adb63c02c71136d5cb820bdfab5a734648f34f9dbe7acc6e077f6d4"
+    },
+    {
+      "path": "evidence/commands/qa18.raw.b64",
+      "bytes": 406,
+      "sha256": "7c519e4e86256adee986ce5b2d06d9a26ab6bf5e4b0d2db00ec15df3da67cdbb"
+    },
+    {
+      "path": "evidence/commands/rustfs-d.json",
+      "bytes": 2049,
+      "sha256": "55e03ec54bd16824dab5d435d5154e440cac446a58931a8d9038aadf34e8ef50"
+    },
+    {
+      "path": "evidence/commands/rustfs-d.raw.b64",
+      "bytes": 1832,
+      "sha256": "3360505d73c0b461e9415a6fa14118979a665aae35b03869d224a02e38a9ea9b"
+    },
+    {
+      "path": "evidence/commands/rustfs-regression.json",
+      "bytes": 2068,
+      "sha256": "8d4def2764956bf038822634af12a589079495279bb02599e03e8657db316a71"
+    },
+    {
+      "path": "evidence/commands/rustfs-regression.raw.b64",
+      "bytes": 608,
+      "sha256": "ed3aced9e0098702b4fe39acc103f6f43a5d1f6611b0428ed1413d991b142307"
+    },
+    {
+      "path": "evidence/correctness-worksheet.md",
+      "bytes": 996,
+      "sha256": "8edefa9dbb4e2bf0f385587b26984ea07ce186ce98157db22b2ccc54077d56e5"
+    },
+    {
+      "path": "evidence/decision-register.md",
+      "bytes": 636,
+      "sha256": "b0e19a73ecb536ed3c70e0c8ff43cb73d76584f477d6c97cf7cc841568e4f72a"
+    },
+    {
+      "path": "evidence/encoding.json",
+      "bytes": 3413,
+      "sha256": "26a3d22c09be3597b02f1df768c4de544f0d39417726e9221523cf1264be710b"
+    },
+    {
+      "path": "evidence/f1-corrections.md",
+      "bytes": 1274,
+      "sha256": "4d66481ea24c2312e44a76a81cb296c0dda2162447d150a28b7554f4998dc507"
+    },
+    {
+      "path": "evidence/measured-values.md",
+      "bytes": 515,
+      "sha256": "b02b44f4eee12c569b66982f56f92c985803c03c6cf9c4ce61139d4485080fb6"
+    },
+    {
+      "path": "evidence/scripts/read_coverage_totals.py",
+      "bytes": 1748,
+      "sha256": "be237e29d92d5333b46d7955a764604b3d9c4b9984a072d55d3be37a0d35df99"
+    },
+    {
+      "path": "evidence/scripts/record_command.py",
+      "bytes": 4853,
+      "sha256": "987e0330a3840c4567176668d4d96c805409ac8b21a762669115870429ff80a7"
+    },
+    {
+      "path": "evidence/source-freeze.tsv",
+      "bytes": 244,
+      "sha256": "056fd581d7f5df156f6a99c27400ceb0076415207364a835aa8054fd865cabcb"
+    },
+    {
+      "path": "evidence/source-identities.tsv",
+      "bytes": 199,
+      "sha256": "cc74aa25d0b612f44c4eb431c48f0316644087a2b7233512bdd131f66799fb37"
+    }
+  ]
+}

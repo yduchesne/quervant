@@ -26,7 +26,7 @@ use quervant_core::contract::capability::CapabilitySet;
 use quervant_core::contract::document::{Cardinality, Document, DocumentKey, FieldValues};
 use quervant_core::contract::query::Query;
 use quervant_core::contract::result::{
-    MissingValuePosition, Projection, Sort, SortDirection, SortField, TopK,
+    MissingValuePosition, Projection, QueryDemand, Sort, SortDirection, SortField, TopK,
 };
 use quervant_core::contract::schema::{FieldDefinition, FieldOptions, Schema};
 use quervant_core::contract::value::{FieldType, FieldValue};
@@ -3355,4 +3355,621 @@ fn perf07c_i01_real_fs_effective_live_masks_and_pit() {
     eprintln!(
         "PERF07C I01 phases=8 requests={requests} per-hit-checks={per_hit} cursor-checks={checked_cursors} stale-cursor=1"
     );
+}
+
+#[derive(Clone, Copy)]
+struct D01Ctx<'a> {
+    snapshot: &'a ReaderSnapshot,
+    schema: &'a Schema,
+    registry: &'a AnalyzerRegistry,
+    mutated: bool,
+    generation: Option<u64>,
+    view: u64,
+}
+
+#[derive(Default)]
+struct D01Counters {
+    responses: Vec<UnifiedResponse>,
+    hits: usize,
+    cursors: usize,
+}
+
+fn d01_body_for(key: &str, mutated: bool) -> String {
+    if mutated && key == "s0003" {
+        "beta beta".to_owned()
+    } else {
+        scoring_body(i01_index_of(key))
+    }
+}
+
+fn d01_fields(key: &str, mutated: bool) -> Vec<(String, FieldValues)> {
+    vec![
+        (
+            "doc_id".to_owned(),
+            FieldValues::Single(FieldValue::Keyword(key.to_owned())),
+        ),
+        (
+            "body".to_owned(),
+            FieldValues::Single(FieldValue::Text(d01_body_for(key, mutated))),
+        ),
+    ]
+}
+
+fn d01_walk(
+    ctx: D01Ctx<'_>,
+    query: Query,
+    expected_keys: &[&str],
+    total: u64,
+    label: &str,
+    counters: &mut D01Counters,
+) {
+    let page_count = expected_keys.len().div_ceil(3).max(1);
+    let mut after = None;
+    let mut collected = Vec::new();
+    for page in 0..page_count {
+        let start = page * 3;
+        let end = (start + 3).min(expected_keys.len());
+        let mut request = request(
+            query.clone(),
+            3,
+            doc_id_sort(SortDirection::Asc),
+            scoring_projection(),
+        );
+        request.demand = QueryDemand::NoScores;
+        request.after = after;
+        let response = UnifiedSearcher::new(
+            ctx.snapshot,
+            ctx.schema,
+            ctx.registry,
+            SearchLimits::default(),
+        )
+        .search(&request, &Budgets::new(), &NeverCancel)
+        .unwrap_or_else(|error| panic!("{label}: page {}: {error:?}", page + 1));
+        assert_eq!(response.total_hits, total, "{label}: total");
+        assert_eq!(response.generation, ctx.generation, "{label}: generation");
+        assert_eq!(response.view_ordinal, ctx.view, "{label}: view");
+        assert_eq!(response.aggregation, None, "{label}: aggregation");
+        assert_eq!(
+            response.hits.len(),
+            end - start,
+            "{label}: page {page} length"
+        );
+        for hit in &response.hits {
+            assert_eq!(hit.score, None, "{label}: no score");
+            assert_eq!(
+                hit.fields,
+                d01_fields(hit.key.as_str(), ctx.mutated),
+                "{label}: projection"
+            );
+            counters.hits += 1;
+        }
+        collected.extend(response.hits.iter().map(|hit| hit.key.as_str().to_owned()));
+        assert_eq!(
+            &collected[start..end],
+            &expected_keys[start..end],
+            "{label}: page {page} keys"
+        );
+        let more = page + 1 < page_count;
+        assert_eq!(
+            response.next_cursor.is_some(),
+            more,
+            "{label}: cursor presence"
+        );
+        if let Some(cursor) = &response.next_cursor {
+            use quervant_core::search::SortValue;
+            let last = expected_keys[end - 1];
+            assert_eq!(cursor.snapshot_binding(), ctx.snapshot.binding_id());
+            assert_eq!(cursor.last_key().as_str(), last);
+            assert_eq!(
+                cursor.last_sort_values(),
+                &[SortValue::Value(FieldValue::Keyword(last.to_owned()))]
+            );
+            assert_eq!(cursor.last_score(), None);
+            counters.cursors += 1;
+        }
+        after = response.next_cursor.clone();
+        counters.responses.push(response);
+    }
+    assert!(after.is_none(), "{label}: final cursor");
+    assert_eq!(collected, expected_keys, "{label}: literal sequence");
+}
+
+fn d01_count(ctx: D01Ctx<'_>, query: Query, total: u64, label: &str) {
+    let response = UnifiedSearcher::new(
+        ctx.snapshot,
+        ctx.schema,
+        ctx.registry,
+        SearchLimits::default(),
+    )
+    .search(
+        &UnifiedRequest::count_only(query),
+        &Budgets::new(),
+        &NeverCancel,
+    )
+    .unwrap_or_else(|error| panic!("{label}: count: {error:?}"));
+    assert_eq!(response.total_hits, total, "{label}: count total");
+    assert!(response.hits.is_empty(), "{label}: count hits");
+    assert!(response.next_cursor.is_none(), "{label}: count cursor");
+    assert_eq!(response.aggregation, None, "{label}: count aggregation");
+    assert_eq!(
+        response.generation,
+        ctx.snapshot.generation(),
+        "{label}: count generation"
+    );
+    assert_eq!(
+        response.view_ordinal,
+        ctx.snapshot.view_ordinal(),
+        "{label}: count view"
+    );
+}
+
+fn d01_legacy_control(
+    ctx: D01Ctx<'_>,
+    expected: &[&str],
+    total: u64,
+    oracle: &dyn Fn(usize) -> f64,
+    label: &str,
+    counters: &mut D01Counters,
+) {
+    let response = UnifiedSearcher::new(
+        ctx.snapshot,
+        ctx.schema,
+        ctx.registry,
+        SearchLimits::default(),
+    )
+    .search(
+        &request(
+            text_term("body", "alpha"),
+            3,
+            doc_id_sort(SortDirection::Asc),
+            scoring_projection(),
+        ),
+        &Budgets::new(),
+        &NeverCancel,
+    )
+    .unwrap_or_else(|error| panic!("{label}: {error:?}"));
+    assert_eq!(response.total_hits, total, "{label}: total");
+    assert_eq!(response.generation, ctx.generation, "{label}: generation");
+    assert_eq!(response.view_ordinal, ctx.view, "{label}: view");
+    assert_eq!(response.aggregation, None, "{label}: aggregation");
+    let keys: Vec<&str> = response.hits.iter().map(|hit| hit.key.as_str()).collect();
+    assert_eq!(keys, expected, "{label}: keys");
+    for (rank, hit) in response.hits.iter().enumerate() {
+        let index = i01_index_of(hit.key.as_str());
+        assert_eq!(
+            hit.fields,
+            d01_fields(hit.key.as_str(), ctx.mutated),
+            "{label}: rank {rank} projection"
+        );
+        assert_eq!(
+            hit.score.expect("legacy score").to_bits(),
+            oracle(index).to_bits(),
+            "{label}: rank {rank} score bits"
+        );
+    }
+    if let Some(cursor) = &response.next_cursor {
+        use quervant_core::search::SortValue;
+        let last = *expected.last().unwrap();
+        assert_eq!(cursor.last_key().as_str(), last);
+        assert_eq!(
+            cursor.last_sort_values(),
+            &[SortValue::Value(FieldValue::Keyword(last.to_owned()))]
+        );
+        assert_eq!(cursor.last_score(), None);
+        counters.cursors += 1;
+    }
+}
+
+#[test]
+fn perf07d_i01_real_fs_demand_mutations_pit_compaction() {
+    use quervant_core::contract::document::MutationRequest;
+    use quervant_core::contract::error::{InvalidQueryReason, QueryError};
+
+    let (temp, schema, index) = reopen_scoring_corpus("perf07d-i01", 9, 4);
+    let registry = AnalyzerRegistry::builtin();
+    let old_pit = index.pin().expect("old PIT");
+    let old = Arc::clone(old_pit.snapshot());
+    let tf = [1u64, 2, 3, 4, 1, 2, 3, 4, 1];
+    let dl = [1u64, 3, 5, 7, 5, 2, 4, 6, 4];
+    assert_eq!(tf.iter().sum::<u64>(), 21);
+    assert_eq!(dl.iter().sum::<u64>(), 37);
+    let old_keys: Vec<String> = (0..9).map(scoring_doc_key).collect();
+    let old_keys: Vec<&str> = old_keys.iter().map(String::as_str).collect();
+    let old_oracle = |i: usize| scoring_oracle(scoring_tf(i), scoring_dl(i), 9, 9, 37);
+
+    let old_ctx = D01Ctx {
+        snapshot: &old,
+        schema: &schema,
+        registry: &registry,
+        mutated: false,
+        generation: Some(2),
+        view: 0,
+    };
+    let mut c = D01Counters::default();
+    let mut no_scores = 0usize;
+    let mut count = 0usize;
+    let mut legacy = 0usize;
+
+    // Phase 1: old first read.
+    let start = c.responses.len();
+    d01_walk(
+        old_ctx,
+        text_term("body", "alpha"),
+        &old_keys,
+        9,
+        "I01/O1/alpha",
+        &mut c,
+    );
+    no_scores += c.responses.len() - start;
+    let old_alpha_start = start;
+    let old_alpha_end = c.responses.len();
+    d01_walk(
+        old_ctx,
+        text_term("body", "beta"),
+        &[],
+        0,
+        "I01/O1/beta",
+        &mut c,
+    );
+    no_scores += 1;
+    d01_count(old_ctx, text_term("body", "alpha"), 9, "I01/O1/count-alpha");
+    d01_count(old_ctx, text_term("body", "beta"), 0, "I01/O1/count-beta");
+    count += 2;
+    d01_legacy_control(
+        old_ctx,
+        &old_keys[..3],
+        9,
+        &old_oracle,
+        "I01/O1/legacy",
+        &mut c,
+    );
+    legacy += 1;
+    c.hits += 3;
+
+    // Phase 2: old repeat.
+    let start = c.responses.len();
+    d01_walk(
+        old_ctx,
+        text_term("body", "alpha"),
+        &old_keys,
+        9,
+        "I01/O2/alpha",
+        &mut c,
+    );
+    no_scores += c.responses.len() - start;
+    assert_eq!(
+        &c.responses[start..],
+        &c.responses[old_alpha_start..old_alpha_end]
+    );
+    let start = c.responses.len();
+    d01_walk(
+        old_ctx,
+        text_term("body", "beta"),
+        &[],
+        0,
+        "I01/O2/beta",
+        &mut c,
+    );
+    no_scores += c.responses.len() - start;
+    d01_count(old_ctx, text_term("body", "alpha"), 9, "I01/O2/count-alpha");
+    d01_count(old_ctx, text_term("body", "beta"), 0, "I01/O2/count-beta");
+    count += 2;
+
+    // Real writer mutations.
+    let new_snapshot = {
+        let mut writer = index.writer().expect("writer");
+        for key in ["s0001", "s0004", "s0007"] {
+            writer
+                .apply(MutationRequest::delete(DocumentKey::new(key).expect("key")))
+                .expect("delete");
+        }
+        let mut updated = scoring_document(3);
+        updated
+            .insert(
+                "body",
+                FieldValues::Single(FieldValue::Text("beta beta".to_owned())),
+            )
+            .expect("body");
+        writer
+            .apply(MutationRequest::upsert(updated))
+            .expect("upsert");
+        writer.insert(scoring_document(9)).expect("insert");
+        writer.commit().expect("commit");
+        writer.refresh().expect("refresh")
+    };
+    assert_eq!(new_snapshot.document_count(), 7);
+    let new_keys = ["s0000", "s0002", "s0005", "s0006", "s0008", "s0009"];
+    let new_oracle = |i: usize| scoring_oracle(scoring_tf(i), scoring_dl(i), 6, 7, 24);
+    let new_ctx = D01Ctx {
+        snapshot: &new_snapshot,
+        schema: &schema,
+        registry: &registry,
+        mutated: true,
+        generation: Some(3),
+        view: 0,
+    };
+
+    // Phase 3: mutated first read.
+    let start = c.responses.len();
+    d01_walk(
+        new_ctx,
+        text_term("body", "alpha"),
+        &new_keys,
+        6,
+        "I01/N1/alpha",
+        &mut c,
+    );
+    no_scores += c.responses.len() - start;
+    let new_alpha_start = start;
+    let new_alpha_end = c.responses.len();
+    let start = c.responses.len();
+    d01_walk(
+        new_ctx,
+        text_term("body", "beta"),
+        &["s0003"],
+        1,
+        "I01/N1/beta",
+        &mut c,
+    );
+    no_scores += c.responses.len() - start;
+    d01_count(new_ctx, text_term("body", "alpha"), 6, "I01/N1/count-alpha");
+    d01_count(new_ctx, text_term("body", "beta"), 1, "I01/N1/count-beta");
+    count += 2;
+    d01_legacy_control(
+        new_ctx,
+        &new_keys[..3],
+        6,
+        &new_oracle,
+        "I01/N1/legacy",
+        &mut c,
+    );
+    legacy += 1;
+    c.hits += 3;
+
+    // Phase 4: mutated repeat.
+    let start = c.responses.len();
+    d01_walk(
+        new_ctx,
+        text_term("body", "alpha"),
+        &new_keys,
+        6,
+        "I01/N2/alpha",
+        &mut c,
+    );
+    no_scores += c.responses.len() - start;
+    assert_eq!(
+        &c.responses[start..],
+        &c.responses[new_alpha_start..new_alpha_end]
+    );
+    let start = c.responses.len();
+    d01_walk(
+        new_ctx,
+        text_term("body", "beta"),
+        &["s0003"],
+        1,
+        "I01/N2/beta",
+        &mut c,
+    );
+    no_scores += c.responses.len() - start;
+    d01_count(new_ctx, text_term("body", "alpha"), 6, "I01/N2/count-alpha");
+    d01_count(new_ctx, text_term("body", "beta"), 1, "I01/N2/count-beta");
+    count += 2;
+
+    // Phase 5: held old PIT after mutation.
+    let start = c.responses.len();
+    d01_walk(
+        old_ctx,
+        text_term("body", "alpha"),
+        &old_keys,
+        9,
+        "I01/P5/alpha",
+        &mut c,
+    );
+    no_scores += c.responses.len() - start;
+    assert_eq!(
+        &c.responses[start..],
+        &c.responses[old_alpha_start..old_alpha_end]
+    );
+    let start = c.responses.len();
+    d01_walk(
+        old_ctx,
+        text_term("body", "beta"),
+        &[],
+        0,
+        "I01/P5/beta",
+        &mut c,
+    );
+    no_scores += c.responses.len() - start;
+    d01_count(old_ctx, text_term("body", "alpha"), 9, "I01/P5/count-alpha");
+    d01_count(old_ctx, text_term("body", "beta"), 0, "I01/P5/count-beta");
+    count += 2;
+
+    // Stale NoScores cursor on the new snapshot.
+    let old_cursor = c.responses[old_alpha_start]
+        .next_cursor
+        .clone()
+        .expect("old token");
+    let mut stale = request(
+        text_term("body", "alpha"),
+        3,
+        doc_id_sort(SortDirection::Asc),
+        scoring_projection(),
+    );
+    stale.demand = QueryDemand::NoScores;
+    stale.after = Some(old_cursor);
+    let error = UnifiedSearcher::new(&new_snapshot, &schema, &registry, SearchLimits::default())
+        .search(&stale, &Budgets::new(), &NeverCancel)
+        .expect_err("stale cursor");
+    assert!(matches!(
+        error,
+        SearchError::Query(QueryError::InvalidQuery(
+            InvalidQueryReason::CursorPitMismatch
+        ))
+    ));
+
+    // Phase 6: real compaction and genuinely cold filesystem reopen.
+    {
+        let mut writer = index.writer().expect("writer");
+        let merged = writer.compact().expect("compact");
+        assert!(!merged.no_op, "I01 compaction executes");
+        assert_eq!(merged.generation, 4);
+        assert_eq!(merged.documents, 7);
+        assert_eq!(merged.segments_merged, 3);
+        let published = writer.commit().expect("commit compact");
+        assert!(published.no_op, "mutation-free local commit is a no-op");
+        assert_eq!(published.generation, 4);
+        assert_eq!(published.documents, 0);
+        assert_eq!(published.segments_added, 0);
+    }
+    let reopened = Index::open_with_limits(
+        Arc::new(FsDirectory::open(temp.path()).expect("fs")),
+        schema.clone(),
+        registry.clone(),
+        large_index_limits(),
+    )
+    .expect("cold reopen");
+    let compacted = reopened.snapshot();
+    assert_eq!(compacted.segment_count(), 1);
+    let compacted_ctx = D01Ctx {
+        snapshot: &compacted,
+        schema: &schema,
+        registry: &registry,
+        mutated: true,
+        generation: Some(4),
+        view: 0,
+    };
+    let start = c.responses.len();
+    d01_walk(
+        compacted_ctx,
+        text_term("body", "alpha"),
+        &new_keys,
+        6,
+        "I01/C1/alpha",
+        &mut c,
+    );
+    no_scores += c.responses.len() - start;
+    let compacted_start = start;
+    let compacted_end = c.responses.len();
+    let start = c.responses.len();
+    d01_walk(
+        compacted_ctx,
+        text_term("body", "beta"),
+        &["s0003"],
+        1,
+        "I01/C1/beta",
+        &mut c,
+    );
+    no_scores += c.responses.len() - start;
+    d01_count(
+        compacted_ctx,
+        text_term("body", "alpha"),
+        6,
+        "I01/C1/count-alpha",
+    );
+    d01_count(
+        compacted_ctx,
+        text_term("body", "beta"),
+        1,
+        "I01/C1/count-beta",
+    );
+    count += 2;
+    d01_legacy_control(
+        compacted_ctx,
+        &new_keys[..3],
+        6,
+        &new_oracle,
+        "I01/C1/legacy",
+        &mut c,
+    );
+    legacy += 1;
+    c.hits += 3;
+
+    // Phase 7: compacted repeat.
+    let start = c.responses.len();
+    d01_walk(
+        compacted_ctx,
+        text_term("body", "alpha"),
+        &new_keys,
+        6,
+        "I01/C2/alpha",
+        &mut c,
+    );
+    no_scores += c.responses.len() - start;
+    assert_eq!(
+        &c.responses[start..],
+        &c.responses[compacted_start..compacted_end]
+    );
+    let start = c.responses.len();
+    d01_walk(
+        compacted_ctx,
+        text_term("body", "beta"),
+        &["s0003"],
+        1,
+        "I01/C2/beta",
+        &mut c,
+    );
+    no_scores += c.responses.len() - start;
+    d01_count(
+        compacted_ctx,
+        text_term("body", "alpha"),
+        6,
+        "I01/C2/count-alpha",
+    );
+    d01_count(
+        compacted_ctx,
+        text_term("body", "beta"),
+        1,
+        "I01/C2/count-beta",
+    );
+    count += 2;
+
+    // Phase 8: held old PIT after compaction.
+    let start = c.responses.len();
+    d01_walk(
+        old_ctx,
+        text_term("body", "alpha"),
+        &old_keys,
+        9,
+        "I01/P8/alpha",
+        &mut c,
+    );
+    no_scores += c.responses.len() - start;
+    assert_eq!(
+        &c.responses[start..],
+        &c.responses[old_alpha_start..old_alpha_end]
+    );
+    let start = c.responses.len();
+    d01_walk(
+        old_ctx,
+        text_term("body", "beta"),
+        &[],
+        0,
+        "I01/P8/beta",
+        &mut c,
+    );
+    no_scores += c.responses.len() - start;
+    d01_count(old_ctx, text_term("body", "alpha"), 9, "I01/P8/count-alpha");
+    d01_count(old_ctx, text_term("body", "beta"), 0, "I01/P8/count-beta");
+    count += 2;
+
+    assert_eq!(no_scores, 28, "I01 NoScores searches");
+    assert_eq!(count, 16, "I01 CountOnly searches");
+    assert_eq!(legacy, 3, "I01 Legacy controls");
+    assert_eq!(c.hits, 73, "I01 per-hit checks");
+    assert_eq!(c.cursors, 15, "I01 continuation checks");
+    eprintln!(
+        "PERF07D I01 no_scores={no_scores} count={count} legacy={legacy} total={} per_hit={} cursors={} stale=1",
+        no_scores + count + legacy,
+        c.hits,
+        c.cursors
+    );
+    drop(c);
+    drop(old);
+    drop(new_snapshot);
+    drop(compacted);
+    drop(reopened);
+    drop(old_pit);
+    drop(index);
+    std::fs::remove_dir_all(temp.path())
+        .unwrap_or_else(|error| panic!("remove I01 workspace {}: {error}", temp.path().display()));
 }

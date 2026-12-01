@@ -918,3 +918,24 @@ line coverage is 94.01% default / 93.64% all features; branch coverage remains
 unmeasured. Standalone remote `compact()` followed by a mutation-free
 `commit()` is still a separately deferred lifecycle issue. See
 [PERF07C_F1_EXECUTION_REPORT.md](pr-artifacts/perf-07-c-f1/PERF07C_F1_EXECUTION_REPORT.md).
+
+### PERF-07-D status — explicit query demand and scoreless execution (2026-11-29)
+
+**Implemented on `dev/perf-07-d`; A, B (including B-F1) and C/C-F1 are merged
+through PR #137.** D adds `QueryDemand::{Legacy, NoScores, CountOnly}` with
+Legacy defaults, canonical count factories, demand-bound cursor fingerprints,
+an independent request-local live summary, an exact effective-live strict-term
+cardinality proof, compile-time scored/unscored generic and strict evaluators,
+and a CountOnly membership branch. Ordinary and pinned batch slots propagate
+demand and preserve `None` scores and the existing retention accounting.
+
+Local acceptance passes all sixteen D library bodies (serial and parallel), the
+existing B/C regressions, the 18-body real filesystem target (including I01) and
+the 5-body real pinned RustFS target (including RF01 with exact schedules and
+provider pairs). The full local QA matrix passes on Rust 1.98.1 and MSRV 1.85.0,
+including both workspace feature regimes and line coverage 94.11% default /
+93.75% all features (branches unmeasured). QA18 is a deterministic pre-existing
+standalone-probe lockfile drift that also fails on BASE_D; see the execution
+report. Hosted CI and independent review remain pending. D makes no speedup
+claim; PERF-07-I owns timing. Report:
+[PERF07D_EXECUTION_REPORT.md](pr-artifacts/perf-07-d/PERF07D_EXECUTION_REPORT.md).
