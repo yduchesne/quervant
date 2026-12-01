@@ -1,3 +1,19 @@
-# Correctness worksheet
+# Reviewer-local correctness traceability matrix
 
-All §2 rows have complete literal oracles and observations in the reviewer head. Focused and terminal execution passed. No missing mandatory assertion remains; no production/lock/workflow change exists.
+Tested executable source: `5624c039df0181f748652f3f6acf9ecd6064f4ee`.
+
+| Test | Invariant | Source path / body | Key assertions / expected values | Negative/boundary coverage | Receipt / disposition |
+|---|---|---|---|---|---|
+| X01 | I1,I4,I5 | `crates/quervant-core/src/search/execute.rs::c2_physical_tests::perf07d_x01_unscored_shape_validation_and_ledger` | 8 physical/3 live; IDs `[0,1,2]`; exact 9 entries/384 bytes; work 19; late ZeroFrequency7; zero 7-tuple; zero ledger; pointer/capacity preserved | late corruption, shape/summary errors, zero-live, scorer reset | `d-serial.raw` / PASS |
+| Q01 | I1,I2,I7 | `unified.rs::c2_tests::perf07d_q01_query_demand_differential_matrix` | 10 rows ×2 directions ×2 repeats; 100 searches; per-request score bits and seven-zero new-mode; full repeat equality | pure-negative/typed/MatchAll scoreNone; empty rows | `d-serial.raw` / PASS |
+| Q02 | I3,I4,I7 | `unified.rs::c2_tests::perf07d_q02_strict_routes_masks_and_refusals` | M thresholds; real masks; native C forced `(12,12,0)`/warm `(0,0,0)`; actual B1 ResourceBudget sticky refusal + healthy owner | B forced validation, C forced local, B3 allocation refusal, effective-live M=4 | `d-serial.raw` / PASS |
+| Q03 | I1,I2,I7 | `unified.rs::c2_tests::perf07d_q03_sort_projection_and_cursor_matrix` | 6 sorts×2 demands×4 pages; 54 attempts; 52 successes; 108 hits; 40 cursors; Legacy BM25 bits; literal sort tuples; cross-demand rejection | JSON path `I64(2)`; geo distance 222.25468639007658 | `d-serial.raw` / PASS |
+| Q04 | I1,I2,I6 | `unified.rs::c2_tests::perf07d_q04_count_only_and_aggregation` | Count=5, Sum=70, grouped keys `[1,4,2,n LE64]`; 18 queries; CountOnly empty hits/cursor; corrupt key fails only when selected | empty/singleton/delete/PIT; independent bad-key owner | `d-serial.raw` / PASS |
+| Q05 | I1,I5 | `unified.rs::c2_tests::perf07d_q05_limits_cancellation_and_recovery` | two-field 12-doc fixture; one-below/exact limits; NoScores P=42, CountOnly P=33; full cancellation parity and recovery | resource/occurrence caps; pre-cancelled attempts | `d-serial.raw` / PASS |
+| Q06 | I1,I4 | `unified.rs::c2_tests::perf07d_q06_corruption_and_error_precedence` | 38 searches; F/P/F+D/P+D exact errors; fresh corrupt-P cap5/6 with 30 varints/bytes; malformed column; cold/warm phrase positions>0 | independent reader probes; paired recoveries | `d-serial.raw` / PASS |
+| Q07 | I1,I2,I4,I6 | `unified.rs::c2_tests::perf07d_q07_legacy_norms_and_sibling_contracts` | 25 calls; exact injected faults; real normless ZeroFrequency29 + NoScores30/31 + CountOnly2; Lexical/Typed/select_keys | direct siblings; default=explicit Legacy | `d-serial.raw` / PASS |
+| Q08 | I1,I2,I7 | `unified.rs::c2_tests::perf07d_q08_empty_singleton_and_concurrent_owners` | 13 searches; 8 edge + 4 workers + 1 parent; per-worker seven-zero; parent Legacy positive work | empty/singleton/absent/delete | `d-serial.raw` / PASS |
+| B01 | I1,I2,I5 | `batch.rs::tests::perf07d_b01_mixed_demands_and_slot_memory` | R=1747+18F; f32 bits 0x3f317218; retained no-scores1085/aggregate121/invalid0; release to zero | R-1 slot failure; private slots | `d-serial.raw` / PASS |
+| B02 | I2,I7 | `batch.rs::tests::perf07d_b02_pinned_cursor_demand_and_budget` | 11 pinned calls; four pages; original PIT call9; fresh PIT total8; stale PIT mismatch | cross-demand cursor rejection | `d-serial.raw` / PASS |
+| I01 | I2,I7 | `tests/perf06_c2_physical.rs::perf07d_i01_real_fs_demand_mutations_pit_compaction` | fixed page slices; g2/g3/g4; compaction7/3 then no-op; 47/73/15/stale1; checked teardown | FsDirectory mutation/PIT/compaction | `physical.raw` / PASS |
+| RF01 | I2,I7 | `tests/pr15g_b_rustfs.rs::perf07d_rf01_real_rustfs_demand_cold_and_pit` | 39/27/5/stale1; provider 1→1,2→2,1→1; CountOnly generation/view; Legacy projections/score bits/tokens | cold reopen, compaction, tombstone publication | `rustfs-d.raw` / PASS |

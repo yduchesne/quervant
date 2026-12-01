@@ -212,8 +212,8 @@
     },
     {
       "path": "evidence/correctness-worksheet.md",
-      "bytes": 229,
-      "sha256": "a5da3cc307aa6ad8b40c01c4dca5f2a8cd38c1d3cc5c4bb290c0209b0c40fc05"
+      "bytes": 3957,
+      "sha256": "e3af861bc8860b2a75dd02492583eebb1ac2036507393341986b9a9b926582a7"
     },
     {
       "path": "evidence/decision-register.md",
@@ -224,6 +224,11 @@
       "path": "evidence/encoding.json",
       "bytes": 5783,
       "sha256": "a228fd13026d1629602edab51c8114877b618cadf34d57fa45adaf8e7b8eac87"
+    },
+    {
+      "path": "evidence/evidence-provenance.md",
+      "bytes": 625,
+      "sha256": "71147c9af40e29f2424e7bbc2f112df4ac507e5c0075f7808b6fd76344ea69a5"
     },
     {
       "path": "evidence/measured-values.md",
@@ -239,6 +244,11 @@
       "path": "evidence/scripts/record_command.py",
       "bytes": 4853,
       "sha256": "987e0330a3840c4567176668d4d96c805409ac8b21a762669115870429ff80a7"
+    },
+    {
+      "path": "evidence/source-and-coverage-provenance.md",
+      "bytes": 831,
+      "sha256": "459994047b71def406c86794d818b75d6d764e83530ae0e24eea5278af18b798"
     },
     {
       "path": "evidence/source-freeze.tsv",
