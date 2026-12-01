@@ -824,3 +824,99 @@ fn perf07e_m06_empty_deleted_and_noop_generations() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// M04 — an existing index cannot change a field's postings detail
+// ---------------------------------------------------------------------------
+
+/// Commit one document into a fresh in-memory index and return its directory.
+fn committed_directory(detail: PostingsDetail) -> Arc<dyn Directory> {
+    let (directory, mut writer) = memory_writer(title_schema(detail));
+    writer
+        .insert(text_document("a", "alpha beta"))
+        .expect("insert");
+    let outcome = writer.commit().expect("commit");
+    assert_eq!(outcome.generation, 1);
+    assert_eq!(outcome.segments_added, 1);
+    drop(writer);
+    directory
+}
+
+#[test]
+fn perf07e_m04_existing_index_detail_change_rejected() {
+    let details = [
+        PostingsDetail::Docs,
+        PostingsDetail::DocsAndFreqs,
+        PostingsDetail::Positions,
+    ];
+    // Six ordered distinct-detail transitions.
+    for committed in details {
+        let directory = committed_directory(committed);
+        let before = current_bytes(directory.as_ref());
+        for requested in details {
+            if requested == committed {
+                continue;
+            }
+            let error =
+                Index::open_existing(Arc::clone(&directory), title_schema(requested), registry())
+                    .err()
+                    .unwrap_or_else(|| {
+                        panic!("{committed:?} -> {requested:?} must be rejected on reopen")
+                    });
+            match error {
+                crate::index::IndexError::SchemaMismatch { detail } => {
+                    assert!(
+                        detail.contains("differ from the supplied schema"),
+                        "{committed:?} -> {requested:?}: {detail}"
+                    );
+                }
+                other => {
+                    panic!("{committed:?} -> {requested:?}: expected SchemaMismatch, got {other:?}")
+                }
+            }
+            // The committed objects are untouched by a rejected open.
+            assert_eq!(current_bytes(directory.as_ref()), before);
+        }
+        // The original schema still opens and serves the same state.
+        let reopened =
+            Index::open_existing(Arc::clone(&directory), title_schema(committed), registry())
+                .expect("original schema reopens");
+        let snapshot = reopened.snapshot();
+        assert_eq!(snapshot.generation(), Some(1));
+        assert_eq!(visibility(&snapshot), (1, 1, 1));
+        match_all_count_at(
+            &snapshot,
+            &title_schema(committed),
+            1,
+            1,
+            "M04 original reopen",
+        );
+    }
+
+    // A genuine default (v1, all-Positions) index rejects a reduced reopen without
+    // rewriting the historical default schema or its bytes.
+    let default_directory = committed_directory(PostingsDetail::Positions);
+    let default_current = current_bytes(default_directory.as_ref());
+    for reduced in [PostingsDetail::Docs, PostingsDetail::DocsAndFreqs] {
+        assert!(matches!(
+            Index::open_existing(
+                Arc::clone(&default_directory),
+                title_schema(reduced),
+                registry(),
+            ),
+            Err(crate::index::IndexError::SchemaMismatch { .. })
+        ));
+        assert_eq!(
+            current_bytes(default_directory.as_ref()),
+            default_current,
+            "rejected reopen leaves CURRENT untouched"
+        );
+    }
+    let reopened = Index::open_existing(
+        Arc::clone(&default_directory),
+        title_schema(PostingsDetail::Positions),
+        registry(),
+    )
+    .expect("default schema still opens");
+    assert_eq!(reopened.snapshot().generation(), Some(1));
+}

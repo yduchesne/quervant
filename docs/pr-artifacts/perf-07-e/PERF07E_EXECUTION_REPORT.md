@@ -240,6 +240,54 @@ the service group were correctly not started.
 4. `TESTED_E` freeze, T01–T07, QA01–QA19 (both `Lines` regimes ≥ 85%), records,
    delivery.
 
+## 5d. S3 review corrections (2026-12-01)
+
+Applied the bounded corrections from `PERF07E_S3_REVIEW_AND_COMPLETION_INSTRUCTIONS.md`
+on top of `S3_HEAD` = `578c53ac65c02376ae42f25122b18afeb717d448` (tree
+`a9a3d4fa4210ed9484734e0dc811707e5a4f695f`), whose last executable checkpoint was
+`88d5dd089d0415244bb983671f875f2003f8bc11`. Main stayed `BASE_E`; the frozen
+fixtures were re-verified (1006 B / `d448d8b2…`, 80 B / `47393ac1…`) and not
+recaptured.
+
+| Section | Correction | Evidence |
+| --- | --- | --- |
+| 3 (E-S3-06) | F06: per-iteration descriptor/count checks for both no-term controls, full literal dictionary projection, checked `ByteReader` schema walk with the exact ID/name/detail triples, outer-integrity pre-parse that does **not** negotiate features | `perf07e_f06_…` 1 passed |
+| 4 (E-S3-01) | F08 rewritten to the prescribed vocabulary: independent resets before each facade construction; Docs/DF/Positions views; partial-drop, all-postings-no-EOF and cancel-resume histories with their literal E/B tuples and cold recovery; the real 31-byte Positions payload corrupted at byte 10 (`ZeroFrequency(1)` then the truncated doc delta); same-owner retry; sibling Docs/DF/Positions fields; identical-bytes independent owner; two-reader last-owner release; refusal/sticky; decoded-entry and allocation boundaries; facade-wrapped DF/P preflights | `perf07e_f08_…` 1 passed |
+| 5 (E-S3-02) | W01: literal `n` table, shared canonical ids d0/f1/n2/p3, every stored record and whole field map, complete Fields/Source projections, DF empty occurrences, P `(doc_id,freq)` pairs, complete Docs payload literals, five-state Source vectors, absent-only stored/Fields/Source | `perf07e_w01_…` 1 passed |
+| 6 (E-S3-03/04) | M06 folded into the single canonical body (original schedule as a private helper first, then the three PD fixtures); complete CountOnly response assertions, exact capability errors, raw feature list with the existing baseline multiplicity, persisted manifest decode through CURRENT, physical/effective visibility, identity and CURRENT stability | `perf07e_m06_…` 1 passed |
+| 8 (partial) | M04: six ordered detail transitions plus default-legacy→reduced with exact `SchemaMismatch`, untouched CURRENT and original-schema recovery | `perf07e_m04_…` 1 passed |
+
+Commit `0d98180` carries sections 3–6; the M04 body is in the following checkpoint.
+
+### Commands executed
+
+| Command | Result |
+| --- | --- |
+| `cargo +1.98.1 test -p quervant-core --lib segment::perf07e_tests::perf07e_f06_… -- --exact --nocapture --test-threads=1` | 1 selected / 1 passed |
+| `… perf07e_f08_detail_limits_certificates_and_owners -- --exact …` | 1 selected / 1 passed |
+| `… perf07e_w01_writer_omission_norms_and_values -- --exact …` | 1 selected / 1 passed |
+| `cargo +1.98.1 test -p quervant-core --lib index::perf07e_tests::perf07e_m06_… -- --exact …` | 1 selected / 1 passed |
+| `… perf07e_m04_existing_index_detail_change_rejected -- --exact …` | 1 selected / 1 passed |
+| `cargo +1.98.1 test -p quervant-core --lib perf07e_ -- --test-threads=1` | **14 selected / 14 passed** |
+| `cargo +1.98.1 test -p quervant-core --lib` | 1296 passed / 0 failed / 1 ignored |
+| `cargo +1.98.1 clippy -p quervant-core --all-targets -- -D warnings` | PASS |
+| `cargo +1.98.1 fmt --all` | applied |
+
+`cargo +1.98.1 test -p quervant-core --lib perf07e_ -- --list` reports **13**
+library names before M04 and **14** after it; the remaining names are Q01–Q08,
+M01–M03, M05 and P01.
+
+### Remaining delta
+
+1. Q01–Q08 in `src/search/perf07e_tests.rs` plus the private `execute`/`batch`
+   E submodules.
+2. M01, M02, M03, M05 and P01 in `src/index/perf07e_tests.rs`.
+3. `tests/common/perf07e.rs` and I01/I02/RF01.
+4. `TESTED_E`, T01–T07, QA01–QA19 and both coverage regimes.
+
+`LOCAL_READY`/`REMOTE_READY` remain false; no coverage figure, service topology
+or performance claim is reported.
+
 ## 6. Open items and blockers
 
 1. Implement the 16 missing library bodies: F08, Q01-Q08, M01-M06, P01.

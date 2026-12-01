@@ -23,6 +23,8 @@ Legend:
 | S1 (RV1–RV5) | `2d382a9` |
 | S2 (F06, F08) | `dba317a` |
 | S3 (W01, M06) | `eb06dd8`, `88d5dd0` |
+| S3 review corrections (§3–§6) | `0d98180` |
+| M04 | this checkpoint |
 | `CHECKPOINT_E` | `e6541c27766ae9823138755a8e1e11f365edf89f` (tree `6f92b585c971e632db9226cfdda1855409bf93a9`; documentation only after `0aa94cd`) |
 | Continuation start | `CHECKPOINT_E`; continuation file `PERF07E_CHECKPOINT_REVIEW_AND_CONTINUATION.md` copied into this directory |
 | Frozen fixtures | `default-text.segment` 1006 B `d448d8b2…8af234`; `default-text.schema` 80 B `47393ac1…59e79` (unchanged, re-verified) |
@@ -56,8 +58,8 @@ the complete W01 corpus are still missing, so its acceptance cell stays open.
 | F05 | `perf07e_f05_reader_capabilities_and_cursor_states` | PRESENT | complete: 3-doc access, both entry accessors for each forged extent in all three modes, forged-adaptive byte 8 with full-accessor recovery, 4-phase cancellation on the original two cursors, cached-current zero poll, pinned pristine payload and complete real-entry post-error schedule (RV4 closed) | PASS | PASS |
 | F06 | `perf07e_f06_segment_detail_metadata_admission` | PRESENT | complete: five-field control fixture, S01–S21 real-container mutations with a byte-walking schema locator, dictionary field-id remapping, norms/positional feature and section rows, all 12 marker-family rejections, legal no-term/absent-only controls | PASS | PASS |
 | F07 | `perf07e_f07_manifest_feature_correspondence` | PRESENT | audited against the original copy table (schema vs outer/embedded both directions, reference, optional-only E, unknown version, zero-segment reduced) | PASS | PASS |
-| F08 | `perf07e_f08_detail_limits_certificates_and_owners` | PRESENT | complete: scoped Doc-id/frequency observations at the real sites, Docs/DF/Positions views, repeat certification hit, full positional traversal, refusal + sticky repeat, budget return to zero, decoded-entry and encoder-allocation boundaries, per-term maximum, DF/P preflights | PASS | PASS |
-| W01 | `perf07e_w01_writer_omission_norms_and_values` | PRESENT | complete: Text Multi U corpus with the independent occurrence tables, Keyword counterpart with value-gap offsets, five-state boundary with Fields/Source projections, physical omission, no-document and absent-only controls | PASS | PASS |
+| F08 | `perf07e_f08_detail_limits_certificates_and_owners` | PRESENT | complete: prescribed measurement vocabulary with independent resets, partial/no-EOF/cancel-resume histories and their exact E/B tuples, real 31-byte Positions error fixture, same-owner retry, sibling fields, identical-bytes independent owner, two-reader last-owner release, refusal/sticky, decoded-entry and allocation boundaries, facade-wrapped DF/P preflights | PASS | PASS |
+| W01 | `perf07e_w01_writer_omission_norms_and_values` | PRESENT | complete: both corpora with the literal n table, canonical ids d0/f1/n2/p3, whole stored maps plus Fields/Source projections, DF empty occurrences, P (doc_id,freq) pairs, complete Docs payload literals, five-state Source vectors, absent-only stored/Fields/Source | PASS | PASS |
 | Q01 | `perf07e_q01_request_operator_detail_matrix` | NOT STARTED | — | NOT RUN | NOT MET |
 | Q02 | `perf07e_q02_boolean_polarity_and_typed_siblings` | NOT STARTED | — | NOT RUN | NOT MET |
 | Q03 | `perf07e_q03_validation_precedence_before_io` | NOT STARTED | — | NOT RUN | NOT MET |
@@ -69,23 +71,22 @@ the complete W01 corpus are still missing, so its acceptance cell stays open.
 | M01 | `perf07e_m01_compact_detail_and_norms` | NOT STARTED | — | NOT RUN | NOT MET |
 | M02 | `perf07e_m02_compact_without_stored_lexical_values` | NOT STARTED | — | NOT RUN | NOT MET |
 | M03 | `perf07e_m03_compaction_cancel_and_retry` | NOT STARTED | — | NOT RUN | NOT MET |
-| M04 | `perf07e_m04_existing_index_detail_change_rejected` | NOT STARTED | — | NOT RUN | NOT MET |
+
 | M05 | `perf07e_m05_committed_segment_schema_and_feature_mismatch` | NOT STARTED | — | NOT RUN | NOT MET |
-| M06 | `perf07e_m06_empty_deleted_and_noop_generations` (M06-PD) | PRESENT | 3 isolated partial-deletion fixtures with exact features/sections/norms/bytes and the producer differential | PASS | PASS |
-| M06 | `perf07e_m06_reduced_empty_deleted_generations` (original schedule) | PRESENT | g1..g4 empty/deleted/no-op generation schedule, zero-segment schema-2/E survival, declaration-based capability rejection, fresh g4 reopen | PASS | PASS |
+| M06 | `perf07e_m06_empty_deleted_and_noop_generations` | PRESENT | the single canonical body: private `assert_reduced_empty_deleted_generations` (original g1..g4 schedule, complete CountOnly responses, exact capability errors, persisted manifest decode via CURRENT, physical/effective visibility, CURRENT stability) followed by the three M06-PD fixtures (raw feature multiplicity, actual PD3/PD5 readers, reference identity, producer differential, held PIT) | PASS | PASS |
+| M04 | `perf07e_m04_existing_index_detail_change_rejected` | PRESENT | six ordered detail transitions plus default-legacy→reduced: exact `SchemaMismatch`, untouched CURRENT, original-schema recovery | PASS | PASS |
 | P01 | `perf07e_p01_patch_reconstruction_preserves_detail` | NOT STARTED | — | NOT RUN | NOT MET |
 
-Count after S3: 15 PASS (A01–A03, F01–F08, W01, M06-PD, M06), 0 PARTIAL,
-12 NOT STARTED (Q01–Q08, M01–M05, P01). The two M06 rows are two bodies inside
-the same required inventory slot; the library inventory remains exactly 27
-`perf07e_` bodies (14 present, 13 absent) once M06's two bodies are counted
-separately—see §2 for the authoritative per-body list.
+Count after the S3 review corrections: **14 present, 13 absent**.
+Present: A01–A03, F01–F08, W01, M06 (one canonical body) and M04.
+Absent: Q01–Q08, M01–M03, M05, P01.
+The 27-body inventory is unchanged; M06 is one registration.
 
 ### 2.1 Implementation-state summary
 
 | State | Count |
 | --- | ---: |
-| Bodies present and assertion-complete | 14 (A01–A03, F01–F08, W01, M06×2) |
+| Bodies present and assertion-complete | 14 (A01–A03, F01–F08, W01, M06, M04) |
 | Bodies present but incomplete | 0 |
 | Bodies absent | 16 |
 
