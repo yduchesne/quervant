@@ -302,8 +302,8 @@
     },
     {
       "path": "evidence/focused-receipt-audit.md",
-      "bytes": 1143,
-      "sha256": "ff37690df6e85eb8938f8200c111a2f5bdd16421fa2193d464fb899ac0764b07"
+      "bytes": 1142,
+      "sha256": "11fd611d0e48bd58ce1a76f08d9bc34d05ffcf1eca6ed6783a12e681f85c9d8c"
     },
     {
       "path": "evidence/measured-values.md",

@@ -15,4 +15,3 @@ All seven focused command/decoded-output/identity checks passed; existing QA01â€
 | `rustfs-regression` | PASS | 345 | `a32b0835188fa1a45d9efd187bdd807779e8a45cd763223cbcdb52da4ceea7f3` |
 
 The separate `evidence-provenance.md` identifies which rows were recovered versus narrowly rerun.
-
