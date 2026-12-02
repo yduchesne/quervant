@@ -1062,6 +1062,11 @@ impl<'a> UnifiedSearcher<'a> {
                     Some((field_id, term)) => {
                         // The bounded producer owns the leaf ledger, work and
                         // cancellation sequence for this segment.
+                        #[cfg(test)]
+                        perf07f_observation::record_segment_event(
+                            reader.doc_count(),
+                            perf07f_observation::SegmentEvent::CountAdmitted,
+                        );
                         let matched = execute::count_single_term_bounded_with(
                             reader,
                             field_id,
@@ -1683,12 +1688,6 @@ fn collect_mixed_legacy_body<'a, const SCORES: bool>(
             if let Some((bound, translation)) = &ordinal_binding {
                 #[cfg(test)]
                 b2_observation::record_numeric_candidate();
-                #[cfg(test)]
-                if perf07f_observation::injected_candidate_error(doc_id) {
-                    return Err(SearchError::CorruptIndex {
-                        detail: perf07f_observation::INJECTED_CANDIDATE_DETAIL.to_owned(),
-                    });
-                }
                 if matches!(key_binder, KeyBinder::Unattempted) {
                     key_binder = if experiment.supports_compact_key() {
                         match reader.bind_key_identity(cancel)? {
@@ -1945,7 +1944,13 @@ fn collect_strict_term_ordinal_body<'a, const SCORES: bool, const DEFERRED: bool
             .bind_keyword_sort_ordinal(ordinal_field)?
             .ok_or_else(ready_ordinal_column_missing)?;
         #[cfg(test)]
-        b2_observation::record_bound_column();
+        {
+            b2_observation::record_bound_column();
+            perf07f_observation::record_segment_event(
+                reader.doc_count(),
+                perf07f_observation::SegmentEvent::ColumnBound,
+            );
+        }
         let translation = ordinal_map.bind_segment(&guards[segment_index])?;
         // Same validation sequence as the accepted loop. The C2 selector admits no
         // typed leaf, geo leaf or distance sort, so these structures stay empty,
@@ -2024,7 +2029,11 @@ fn collect_strict_term_ordinal_body<'a, const SCORES: bool, const DEFERRED: bool
             // Probe `Ready` key identity first, then the postings proof. Neither
             // probe initializes, waits, polls cancellation or publishes an error;
             // a miss routes to the canonical materialized wrapper for this segment.
+            #[cfg(test)]
+            perf07f_observation::record_key_probe_attempt();
             if let Some(identity) = reader.ready_key_identity() {
+                #[cfg(test)]
+                perf07f_observation::record_postings_probe_attempt();
                 if let Some(cursor) = reader.prepared_doc_freq_for_streaming(field_id, term) {
                     admission = Some((field_id, term, identity, cursor));
                 } else {
@@ -2040,7 +2049,13 @@ fn collect_strict_term_ordinal_body<'a, const SCORES: bool, const DEFERRED: bool
         }
         if let Some((field_id, term, identity, cursor)) = admission {
             #[cfg(test)]
-            perf07f_observation::record_topk_admission();
+            {
+                perf07f_observation::record_topk_admission();
+                perf07f_observation::record_segment_event(
+                    reader.doc_count(),
+                    perf07f_observation::SegmentEvent::TopKAdmitted,
+                );
+            }
             // The compact candidate body is the accepted one; the bounded
             // producer only changes how the (doc_id, freq) pairs reach it.
             let mut bounded_accept =
@@ -2053,12 +2068,6 @@ fn collect_strict_term_ordinal_body<'a, const SCORES: bool, const DEFERRED: bool
                         })?;
                     #[cfg(test)]
                     b2_observation::record_numeric_candidate();
-                    #[cfg(test)]
-                    if perf07f_observation::injected_candidate_error(doc_id) {
-                        return Err(SearchError::CorruptIndex {
-                            detail: perf07f_observation::INJECTED_CANDIDATE_DETAIL.to_owned(),
-                        });
-                    }
                     let audit = ordinal_heap_audit
                         .as_mut()
                         .ok_or_else(mixed_ordinal_heap_error)?;
@@ -2140,6 +2149,11 @@ fn collect_strict_term_ordinal_body<'a, const SCORES: bool, const DEFERRED: bool
             // phase, preserving the real `Ready`-path cancellation polls and typed
             // errors. A binder error wins over a saved candidate error.
             if outcome.matched_count > 0 {
+                #[cfg(test)]
+                perf07f_observation::record_segment_event(
+                    reader.doc_count(),
+                    perf07f_observation::SegmentEvent::BinderRan,
+                );
                 match reader.bind_key_identity(cancel) {
                     Ok(Some(_same_owner)) => drop(_same_owner),
                     Ok(None) => {
@@ -2161,7 +2175,13 @@ fn collect_strict_term_ordinal_body<'a, const SCORES: bool, const DEFERRED: bool
                 perf07f_observation::record_tail_callback();
             }
             #[cfg(test)]
-            perf07f_observation::record_completed_segment();
+            {
+                perf07f_observation::record_completed_segment();
+                perf07f_observation::record_segment_event(
+                    reader.doc_count(),
+                    perf07f_observation::SegmentEvent::Completed,
+                );
+            }
             let _ = &bounded_accept;
         } else {
             // PERF-06-B3: at most one key-identity binding attempt per segment, made
@@ -2187,12 +2207,6 @@ fn collect_strict_term_ordinal_body<'a, const SCORES: bool, const DEFERRED: bool
                     })?;
                 #[cfg(test)]
                 b2_observation::record_numeric_candidate();
-                #[cfg(test)]
-                if perf07f_observation::injected_candidate_error(doc_id) {
-                    return Err(SearchError::CorruptIndex {
-                        detail: perf07f_observation::INJECTED_CANDIDATE_DETAIL.to_owned(),
-                    });
-                }
                 if matches!(key_binder, KeyBinder::Unattempted) {
                     key_binder = if experiment.supports_compact_key() {
                         match reader.bind_key_identity(cancel)? {
@@ -3927,6 +3941,12 @@ fn consider_compact_ordinal_candidate<'a>(
     scope: &mut Option<SlotMemoryScope<'_>>,
     experiment: &mut d3c::State,
 ) -> SearchResult<()> {
+    #[cfg(test)]
+    if perf07f_observation::injected_candidate_error(doc_id) {
+        return Err(SearchError::CorruptIndex {
+            detail: perf07f_observation::INJECTED_CANDIDATE_DETAIL.to_owned(),
+        });
+    }
     let key_meta = identity.meta(doc_id)?;
     let mut prepared =
         prepare_ordinal_candidate(columns, schema, request, doc_id, bound, translation)?;

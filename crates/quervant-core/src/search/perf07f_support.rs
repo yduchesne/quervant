@@ -1043,3 +1043,142 @@ pub(crate) fn n_ne_m_index() -> (Index, Arc<crate::index::ReaderSnapshot>) {
     let snapshot = reopened.snapshot();
     (reopened, snapshot)
 }
+
+/// A valid-framing mutation of the canonical EPos P257/tf1 payload.
+///
+/// Every mutation leaves the container checksum valid and the opener working, so
+/// the failure under test is the postings record/trailer validation itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EposMutation {
+    /// Replace the frequency byte of physical row `r` with zero.
+    ZeroFrequencyAt(usize),
+    /// Replace the position-length byte of physical row `r` with zero.
+    ZeroPositionLengthAt(usize),
+    /// Declare a one-byte-longer position stream and insert a trailing byte.
+    TrailingPositionByte,
+}
+
+/// Literal framing facts of the canonical EPos P257/tf1 fixture.
+///
+/// These are guarded before every mutation so an incorrect application is a
+/// fixture defect rather than a false negative test.
+pub(crate) struct EposFraming {
+    pub(crate) payload: Vec<u8>,
+}
+
+impl EposFraming {
+    /// Encode and guard the canonical payload.
+    pub(crate) fn canonical() -> Self {
+        let postings = unit_frequency_postings(Family::EPos, 257);
+        let payload = encode_payload(Family::EPos, 257, &postings);
+        let framing = Self { payload };
+        assert_eq!(framing.payload[0], 3, "split positional marker");
+        assert_eq!(framing.payload[1], 1, "payload version");
+        assert_eq!(framing.payload.len(), 1977, "complete extent length");
+        // Split header: marker, version, pad u16, block_docs u32, block_count u32,
+        // pad u32, then five u64 lengths.
+        assert_eq!(
+            u32::from_le_bytes(framing.payload[4..8].try_into().unwrap()),
+            128,
+            "block_docs"
+        );
+        assert_eq!(
+            u32::from_le_bytes(framing.payload[8..12].try_into().unwrap()),
+            3,
+            "block_count"
+        );
+        assert_eq!(
+            u64::from_le_bytes(framing.payload[16..24].try_into().unwrap()),
+            257,
+            "P"
+        );
+        assert_eq!(
+            u64::from_le_bytes(framing.payload[24..32].try_into().unwrap()),
+            257,
+            "freq_total"
+        );
+        assert_eq!(
+            u64::from_le_bytes(framing.payload[32..40].try_into().unwrap()),
+            259,
+            "doc stream"
+        );
+        assert_eq!(
+            u64::from_le_bytes(framing.payload[40..48].try_into().unwrap()),
+            257,
+            "freq stream"
+        );
+        assert_eq!(
+            u64::from_le_bytes(framing.payload[48..56].try_into().unwrap()),
+            1285,
+            "position stream"
+        );
+        // Literal derived offsets checked against the live header lengths.
+        assert_eq!(
+            56u64 + u64::from_le_bytes(framing.payload[32..40].try_into().unwrap()),
+            315,
+            "frequency start"
+        );
+        // Literal derived offsets: frequency start 315, then +257, then +1285.
+        let freq_start = 56
+            + framing.payload[32..40]
+                .iter()
+                .enumerate()
+                .fold(0u64, |acc, (index, byte)| {
+                    acc | (u64::from(*byte) << (8 * index))
+                });
+        let pos_start = freq_start + 257;
+        let dir_start = pos_start + 1285;
+        assert_eq!((freq_start, pos_start, dir_start), (315, 572, 1857));
+        assert_eq!(framing.payload.len(), (dir_start + 120) as usize);
+        framing
+    }
+
+    /// Apply one mutation, guarding the exact source facts first.
+    pub(crate) fn mutated(mut self, mutation: EposMutation) -> Vec<u8> {
+        match mutation {
+            EposMutation::ZeroFrequencyAt(row) => {
+                assert!(row < 257);
+                let offset = 315 + row;
+                assert_eq!(self.payload[offset], 1, "frequency byte at {row}");
+                self.payload[offset] = 0;
+            }
+            EposMutation::ZeroPositionLengthAt(row) => {
+                assert!(row < 257);
+                let offset = 573 + 5 * row;
+                assert_eq!(self.payload[offset], 1, "position length byte at {row}");
+                self.payload[offset] = 0;
+            }
+            EposMutation::TrailingPositionByte => {
+                self.payload[48..56].copy_from_slice(&1286u64.to_le_bytes());
+                self.payload.insert(1857, 0);
+                assert_eq!(self.payload.len(), 1978, "extent grows by one");
+            }
+        }
+        self.payload
+    }
+}
+
+/// Install the canonical or mutated EPos payload as the `common` term of a fresh
+/// valid container with the canonical EPos feature set.
+pub(crate) fn epos_container(payload: Vec<u8>) -> Vec<u8> {
+    let limits = SegmentLimits::default();
+    let base = {
+        let mut builder =
+            SegmentBuilder::new(count_schema(Family::EPos), AnalyzerRegistry::builtin())
+                .expect("fixture builder")
+                .with_layout(Layout::Insertion)
+                .with_limits(limits);
+        for index in 0..257u64 {
+            builder
+                .add_document(count_document(index, Family::EPos))
+                .expect("fixture add");
+        }
+        builder.build().expect("fixture base build").bytes
+    };
+    install_tag_postings(&base, Family::EPos, 257, &payload)
+}
+
+/// Convenience: build the canonical EPos P257 fixture container.
+pub(crate) fn epos_canonical_container() -> Vec<u8> {
+    epos_container(EposFraming::canonical().payload.clone())
+}

@@ -2377,8 +2377,15 @@ fn perf07f_rf01_real_rustfs_bounded_execution_lifecycle() {
         assert_eq!(g2_index.generation(), Some(2));
         let g2_snapshot = g2_index.snapshot();
         perf07f::assert_visibility(&g2_snapshot, 2, 2, 259, 254);
-        // The stale G1 token is rejected before the G2 bundle.
+        // The stale G1 token is rejected before the G2 bundle, and the rejection
+        // performs no segment-provider request at all.
+        let requests_before_stale = g2_index.transfer_stats().requests();
         perf07f::expect_stale_token(&g2_snapshot, &schema, saved_token, &mut total);
+        assert_eq!(
+            g2_index.transfer_stats().requests(),
+            requests_before_stale,
+            "stale G1 token is rejected before any G2 segment-provider request"
+        );
         assert_eq!(total.stale_errors, 1, "exactly one stale-PIT rejection");
         let mut before = 0u64;
         let mut after = 0u64;

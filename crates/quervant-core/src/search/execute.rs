@@ -426,6 +426,18 @@ impl CandidateBudget {
         self.global_bytes
     }
 
+    /// PERF-07-F test-only: the live per-segment entry balance.
+    #[cfg(test)]
+    pub(crate) fn segment_entries(&self) -> u64 {
+        self.segment_entries
+    }
+
+    /// PERF-07-F test-only: the live per-segment byte balance.
+    #[cfg(test)]
+    pub(crate) fn segment_bytes(&self) -> u64 {
+        self.segment_bytes
+    }
+
     /// Checked, non-mutating global admission.
     pub(crate) fn preflight_global_bytes(&self, bytes: u64) -> SearchResult<()> {
         let new_global =
@@ -833,6 +845,14 @@ impl<'a> SegmentCandidateLedger<'a> {
 
 impl Drop for SegmentCandidateLedger<'_> {
     fn drop(&mut self) {
+        #[cfg(test)]
+        let before = perf07f_ledger_witness::Snapshot {
+            segment_entries: self.budget.segment_entries,
+            segment_bytes: self.budget.segment_bytes,
+            outstanding_entries: self.outstanding_entries,
+            outstanding_bytes: self.outstanding_bytes,
+            global_bytes: self.budget.global_bytes,
+        };
         if self.outstanding_entries != 0 || self.outstanding_bytes != 0 {
             // Best-effort cleanup of outstanding segment charges. With the atomic
             // release a partial underflow cannot occur; a genuinely inconsistent
@@ -843,6 +863,17 @@ impl Drop for SegmentCandidateLedger<'_> {
             self.outstanding_entries = 0;
             self.outstanding_bytes = 0;
         }
+        #[cfg(test)]
+        perf07f_ledger_witness::record(
+            before,
+            perf07f_ledger_witness::Snapshot {
+                segment_entries: self.budget.segment_entries,
+                segment_bytes: self.budget.segment_bytes,
+                outstanding_entries: self.outstanding_entries,
+                outstanding_bytes: self.outstanding_bytes,
+                global_bytes: self.budget.global_bytes,
+            },
+        );
     }
 }
 
@@ -2091,6 +2122,59 @@ pub(crate) mod perf07f_observation {
         PostingsProof,
     }
 
+    /// One completed block's actual retained live contents.
+    ///
+    /// The variant distinguishes a true `Docs` block (ids only, never a
+    /// placeholder frequency) from a genuine `(doc_id, frequency)` block.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) enum BlockRows {
+        /// A true document-only block: ids in ascending physical order.
+        Docs(Vec<u64>),
+        /// A frequency/positional block: genuine decoded pairs.
+        Pairs(Vec<(u64, u64)>),
+    }
+
+    impl BlockRows {
+        /// Number of retained live rows.
+        pub(crate) fn len(&self) -> usize {
+            match self {
+                Self::Docs(rows) => rows.len(),
+                Self::Pairs(rows) => rows.len(),
+            }
+        }
+
+        /// The document ids in retained order.
+        pub(crate) fn doc_ids(&self) -> Vec<u64> {
+            match self {
+                Self::Docs(rows) => rows.clone(),
+                Self::Pairs(rows) => rows.iter().map(|(doc_id, _)| *doc_id).collect(),
+            }
+        }
+
+        /// The genuine pairs, or a panic for a Docs block.
+        pub(crate) fn pairs(&self) -> &[(u64, u64)] {
+            match self {
+                Self::Docs(_) => panic!("a Docs block retains no frequency"),
+                Self::Pairs(rows) => rows,
+            }
+        }
+    }
+
+    /// A collector event observed with its owner's physical document count.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum SegmentEvent {
+        /// The ordinal sort column was bound for this segment.
+        ColumnBound,
+        /// The bounded count producer was admitted for this segment.
+        CountAdmitted,
+        /// The bounded strict producer was admitted for this segment.
+        TopKAdmitted,
+        /// The segment's bounded phase completed.
+        Completed,
+        /// The authoritative key binder ran for this segment.
+        BinderRan,
+    }
+
     /// Observed bounded-execution work for the current thread.
     #[derive(Clone, Debug, Default, PartialEq, Eq)]
     pub(crate) struct Counts {
@@ -2104,12 +2188,28 @@ pub(crate) mod perf07f_observation {
         pub(crate) topk_refusals: Vec<Refusal>,
         /// Execution decoders created by a bounded producer.
         pub(crate) decoder_creations: u64,
-        /// Physical posting rows decoded by a bounded producer.
+        /// Real bounded `next_with(cancel)` invocations, one per loop evaluation.
+        pub(crate) decoder_next_calls: u64,
+        /// Successful physical posting rows decoded by a bounded producer.
         pub(crate) physical_rows: u64,
         /// Completed blocks as `(physical_rows, live_rows)`.
         pub(crate) blocks: Vec<(u64, u64)>,
-        /// Largest initialized live prefix observed in one block.
+        /// Actual retained live contents of each completed block, in order.
+        pub(crate) block_contents: Vec<BlockRows>,
+        /// The strict producer's nonempty final partial block, observed at EOF.
+        pub(crate) held_tail: Option<BlockRows>,
+        /// Physical rows in the observed held tail.
+        pub(crate) held_tail_physical: u64,
+        /// Optional `Ready` key-identity probe attempts.
+        pub(crate) key_probe_attempts: u64,
+        /// Optional prepared-certified-postings probe attempts.
+        pub(crate) postings_probe_attempts: u64,
+        /// Ordered collector events with the owner's physical document count.
+        pub(crate) segment_events: Vec<(u64, SegmentEvent)>,
+        /// Largest initialized live prefix observed in one completed block.
         pub(crate) max_live_block_rows: u64,
+        /// Largest initialized live prefix observed immediately after a push.
+        pub(crate) max_live_prefix_rows: u64,
         /// Authoritative terminal `None` completions.
         pub(crate) terminal_eofs: u64,
         /// Full-block provisional candidate attempts.
@@ -2173,6 +2273,7 @@ pub(crate) mod perf07f_observation {
 
     impl ForceMaterializedGuard {
         #[allow(dead_code)] // Consumed by the PERF-07-F differential bodies.
+        #[allow(dead_code)] // Consumed by the PERF-07-F cleanup-assertion bodies.
         pub(crate) fn arm() -> Self {
             let previous = FORCE_MATERIALIZED.with(|cell| cell.replace(true));
             Self { previous }
@@ -2231,15 +2332,44 @@ pub(crate) mod perf07f_observation {
         update(|counts| counts.physical_rows += 1);
     }
 
-    pub(crate) fn record_block(physical_rows: u64, live_rows: u64) {
-        update(|counts| {
-            counts.blocks.push((physical_rows, live_rows));
-            counts.max_live_block_rows = counts.max_live_block_rows.max(live_rows);
-        });
+    pub(crate) fn record_live_prefix(len: usize) {
+        update(|counts| counts.max_live_prefix_rows = counts.max_live_prefix_rows.max(len as u64));
+    }
+
+    pub(crate) fn record_decoder_next_call() {
+        update(|counts| counts.decoder_next_calls += 1);
     }
 
     pub(crate) fn record_terminal_eof() {
         update(|counts| counts.terminal_eofs += 1);
+    }
+
+    pub(crate) fn record_block_with_contents(physical_rows: u64, live_rows: u64, rows: BlockRows) {
+        debug_assert_eq!(rows.len() as u64, live_rows);
+        update(|counts| {
+            counts.blocks.push((physical_rows, live_rows));
+            counts.block_contents.push(rows);
+            counts.max_live_block_rows = counts.max_live_block_rows.max(live_rows);
+        });
+    }
+
+    pub(crate) fn record_held_tail(physical_rows: u64, rows: BlockRows) {
+        update(|counts| {
+            counts.held_tail_physical = physical_rows;
+            counts.held_tail = Some(rows);
+        });
+    }
+
+    pub(crate) fn record_key_probe_attempt() {
+        update(|counts| counts.key_probe_attempts += 1);
+    }
+
+    pub(crate) fn record_postings_probe_attempt() {
+        update(|counts| counts.postings_probe_attempts += 1);
+    }
+
+    pub(crate) fn record_segment_event(physical_docs: u64, event: SegmentEvent) {
+        update(|counts| counts.segment_events.push((physical_docs, event)));
     }
 
     pub(crate) fn record_provisional_attempt() {
@@ -2268,6 +2398,99 @@ pub(crate) mod perf07f_observation {
 
     pub(crate) fn record_materialized_leaf_entry() {
         update(|counts| counts.materialized_leaf_entries += 1);
+    }
+}
+
+/// PERF-07-F test-only witness for the actual `SegmentCandidateLedger` drop.
+///
+/// Enabled per arm around the intended execution ledger. It records the exact
+/// before/after balance snapshots without allocating during unwinding and
+/// without changing any release arithmetic or error handling.
+#[cfg(test)]
+pub(crate) mod perf07f_ledger_witness {
+    use std::cell::Cell;
+
+    /// The five balances that prove a primary ledger was released.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct Snapshot {
+        pub(crate) segment_entries: u64,
+        pub(crate) segment_bytes: u64,
+        pub(crate) outstanding_entries: u64,
+        pub(crate) outstanding_bytes: u64,
+        pub(crate) global_bytes: u64,
+    }
+
+    #[derive(Clone, Copy, Debug, Default)]
+    struct State {
+        enabled: bool,
+        events: u64,
+        before: Option<Snapshot>,
+        after: Option<Snapshot>,
+    }
+
+    thread_local! {
+        static STATE: Cell<State> = const { Cell::new(State {
+            enabled: false,
+            events: 0,
+            before: None,
+            after: None,
+        }) };
+    }
+
+    /// Scoped arm that restores the entire prior witness state on drop.
+    #[allow(dead_code)] // Consumed by the PERF-07-F cleanup-assertion bodies.
+    pub(crate) struct Scope {
+        previous: State,
+    }
+
+    impl Scope {
+        #[allow(dead_code)] // Consumed by the PERF-07-F cleanup-assertion bodies.
+        pub(crate) fn arm() -> Self {
+            let previous = STATE.with(|cell| {
+                let previous = cell.get();
+                let mut next = previous;
+                next.enabled = true;
+                cell.set(next);
+                previous
+            });
+            Self { previous }
+        }
+    }
+
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            let previous = self.previous;
+            STATE.with(|cell| cell.set(previous));
+        }
+    }
+
+    /// Record one actual ledger-drop observation.
+    pub(super) fn record(before: Snapshot, after: Snapshot) {
+        STATE.with(|cell| {
+            let mut state = cell.get();
+            if !state.enabled {
+                return;
+            }
+            state.events += 1;
+            state.before = Some(before);
+            state.after = Some(after);
+            cell.set(state);
+        });
+    }
+
+    /// Observed ledger-drop events in this arm.
+    #[allow(dead_code)] // Consumed by the PERF-07-F cleanup-assertion bodies.
+    pub(crate) fn events() -> u64 {
+        STATE.with(|cell| cell.get().events)
+    }
+
+    /// The last `(before, after)` snapshots, if any.
+    #[allow(dead_code)] // Consumed by the PERF-07-F cleanup-assertion bodies.
+    pub(crate) fn last() -> Option<(Snapshot, Snapshot)> {
+        STATE.with(|cell| {
+            let state = cell.get();
+            Some((state.before?, state.after?))
+        })
     }
 }
 
@@ -2535,9 +2758,10 @@ impl DocIdBlock {
     }
 
     /// Release the retained live prefix at a completed physical block boundary.
+    ///
+    /// Block observation happens at the call site, where the actual contents are
+    /// still available; this only clears the initialized prefix.
     fn finish_block(&mut self, physical_rows: usize) {
-        #[cfg(test)]
-        perf07f_observation::record_block(physical_rows as u64, self.len as u64);
         let _ = physical_rows;
         self.len = 0;
     }
@@ -2578,8 +2802,6 @@ impl DocFreqBlock {
     }
 
     fn finish_block(&mut self, physical_rows: usize) {
-        #[cfg(test)]
-        perf07f_observation::record_block(physical_rows as u64, self.len as u64);
         let _ = physical_rows;
         self.len = 0;
     }
@@ -2606,6 +2828,10 @@ pub(super) struct BoundedStrictOutcome {
 /// callback, key access, ordinal preparation, scorer, projection, matched tree or
 /// scored tree is created, and no partial count is ever returned.
 #[allow(clippy::too_many_arguments)]
+// The `loop`/`let ... else` shape is required: the decoder-call observation must
+// be recorded immediately *before* the real `next_with`, which `while let` cannot
+// express.
+#[allow(clippy::while_let_loop)]
 pub(crate) fn count_single_term_bounded_with(
     reader: &SegmentReader,
     field_id: u32,
@@ -2635,7 +2861,19 @@ pub(crate) fn count_single_term_bounded_with(
                 #[cfg(test)]
                 perf07f_observation::record_decoder_creation();
                 let mut physical_in_block = 0usize;
-                while let Some(posting) = postings.next_with(cancel)? {
+                loop {
+                    #[cfg(test)]
+                    perf07f_observation::record_decoder_next_call();
+                    let Some(posting) = postings.next_with(cancel)? else {
+                        // EOF is authoritative: the cursor performed terminal
+                        // validation. A genuinely absent term reaches the other
+                        // branch and records no EOF.
+                        #[cfg(test)]
+                        perf07f_observation::record_terminal_eof();
+                        break;
+                    };
+                    #[cfg(test)]
+                    perf07f_observation::record_physical_row();
                     // One stored document-term presence record.
                     work.charge_scanned(1)?;
                     let is_live = *live
@@ -2647,24 +2885,30 @@ pub(crate) fn count_single_term_bounded_with(
                         ledger.reserve(1, TERM_POSTING_BYTES)?;
                         charges = charges.add(1, TERM_POSTING_BYTES)?;
                         block.push(posting.doc_id);
+                        #[cfg(test)]
+                        perf07f_observation::record_live_prefix(block.len());
                     }
-                    #[cfg(test)]
-                    perf07f_observation::record_physical_row();
                     physical_in_block += 1;
                     if physical_in_block == BOUNDED_BLOCK_ROWS {
+                        #[cfg(test)]
+                        perf07f_observation::record_block_with_contents(
+                            physical_in_block as u64,
+                            block.len() as u64,
+                            perf07f_observation::BlockRows::Docs(block.as_slice().to_vec()),
+                        );
                         block.finish_block(physical_in_block);
                         physical_in_block = 0;
                     }
                 }
-                // EOF is authoritative: the cursor performed terminal validation.
-                #[cfg(test)]
-                perf07f_observation::record_terminal_eof();
                 if physical_in_block > 0 {
+                    #[cfg(test)]
+                    perf07f_observation::record_block_with_contents(
+                        physical_in_block as u64,
+                        block.len() as u64,
+                        perf07f_observation::BlockRows::Docs(block.as_slice().to_vec()),
+                    );
                     block.finish_block(physical_in_block);
                 }
-            } else {
-                #[cfg(test)]
-                perf07f_observation::record_terminal_eof();
             }
         } else {
             let mut block = DocFreqBlock::new();
@@ -2673,7 +2917,16 @@ pub(crate) fn count_single_term_bounded_with(
                 perf07f_observation::record_decoder_creation();
                 let mut postings = postings.into_doc_freq();
                 let mut physical_in_block = 0usize;
-                while let Some(posting) = postings.next_with(cancel)? {
+                loop {
+                    #[cfg(test)]
+                    perf07f_observation::record_decoder_next_call();
+                    let Some(posting) = postings.next_with(cancel)? else {
+                        #[cfg(test)]
+                        perf07f_observation::record_terminal_eof();
+                        break;
+                    };
+                    #[cfg(test)]
+                    perf07f_observation::record_physical_row();
                     work.charge_scanned(posting.freq)?;
                     let is_live = *live
                         .get(usize::try_from(posting.doc_id).unwrap_or(usize::MAX))
@@ -2684,23 +2937,42 @@ pub(crate) fn count_single_term_bounded_with(
                         ledger.reserve(1, TERM_POSTING_BYTES)?;
                         charges = charges.add(1, TERM_POSTING_BYTES)?;
                         block.push(posting);
+                        #[cfg(test)]
+                        perf07f_observation::record_live_prefix(block.len());
                     }
-                    #[cfg(test)]
-                    perf07f_observation::record_physical_row();
                     physical_in_block += 1;
                     if physical_in_block == BOUNDED_BLOCK_ROWS {
+                        #[cfg(test)]
+                        perf07f_observation::record_block_with_contents(
+                            physical_in_block as u64,
+                            block.len() as u64,
+                            perf07f_observation::BlockRows::Pairs(
+                                block
+                                    .as_slice()
+                                    .iter()
+                                    .map(|row| (row.doc_id, row.freq))
+                                    .collect(),
+                            ),
+                        );
                         block.finish_block(physical_in_block);
                         physical_in_block = 0;
                     }
                 }
-                #[cfg(test)]
-                perf07f_observation::record_terminal_eof();
                 if physical_in_block > 0 {
+                    #[cfg(test)]
+                    perf07f_observation::record_block_with_contents(
+                        physical_in_block as u64,
+                        block.len() as u64,
+                        perf07f_observation::BlockRows::Pairs(
+                            block
+                                .as_slice()
+                                .iter()
+                                .map(|row| (row.doc_id, row.freq))
+                                .collect(),
+                        ),
+                    );
                     block.finish_block(physical_in_block);
                 }
-            } else {
-                #[cfg(test)]
-                perf07f_observation::record_terminal_eof();
             }
         }
     }
@@ -3330,6 +3602,9 @@ where
 /// (matched, leaf, scored), ledger finish, then the `M -> usize` conversion. A
 /// saved candidate error is returned only after the primary barrier.
 #[allow(clippy::too_many_arguments)]
+// See `count_single_term_bounded_with`: the pre-call observation dictates the
+// `loop`/`let ... else` shape.
+#[allow(clippy::while_let_loop)]
 pub(crate) fn visit_strict_term_bounded_with<const DEFERRED: bool, F>(
     leaves: &[CompiledLeaf],
     field_id: u32,
@@ -3368,7 +3643,18 @@ where
         let mut work = SearchWork::shared(meter);
         // Authoritative EOF: never stop at a dictionary count, a full block, K
         // hits or an empty live block.
-        while let Some(posting) = cursor.next_with(cancel)? {
+        loop {
+            #[cfg(test)]
+            perf07f_observation::record_decoder_next_call();
+            let Some(posting) = cursor.next_with(cancel)? else {
+                // A genuinely absent term has no cursor at all, so this is the
+                // only real EOF site.
+                #[cfg(test)]
+                perf07f_observation::record_terminal_eof();
+                break;
+            };
+            #[cfg(test)]
+            perf07f_observation::record_physical_row();
             // Actual decoded frequency, before any live decision.
             work.charge_scanned(posting.freq)?;
             let is_live = *live
@@ -3380,11 +3666,23 @@ where
                 ledger.reserve(1, TERM_POSTING_BYTES)?;
                 charges = charges.add(1, TERM_POSTING_BYTES)?;
                 block.push(posting);
+                #[cfg(test)]
+                perf07f_observation::record_live_prefix(block.len());
             }
-            #[cfg(test)]
-            perf07f_observation::record_physical_row();
             physical_in_block += 1;
             if physical_in_block == BOUNDED_BLOCK_ROWS {
+                #[cfg(test)]
+                perf07f_observation::record_block_with_contents(
+                    physical_in_block as u64,
+                    block.len() as u64,
+                    perf07f_observation::BlockRows::Pairs(
+                        block
+                            .as_slice()
+                            .iter()
+                            .map(|row| (row.doc_id, row.freq))
+                            .collect(),
+                    ),
+                );
                 // Full block: tentative candidates in ascending physical order.
                 if pending_candidate_error.is_none() {
                     for row in block.as_slice() {
@@ -3408,8 +3706,21 @@ where
                 physical_in_block = 0;
             }
         }
+        // The nonempty final partial block is observed but not cleared, moved or
+        // processed here: the collector owns that after the primary barrier.
         #[cfg(test)]
-        perf07f_observation::record_terminal_eof();
+        if physical_in_block > 0 {
+            perf07f_observation::record_held_tail(
+                physical_in_block as u64,
+                perf07f_observation::BlockRows::Pairs(
+                    block
+                        .as_slice()
+                        .iter()
+                        .map(|row| (row.doc_id, row.freq))
+                        .collect(),
+                ),
+            );
+        }
     }
 
     // Runtime guard: the statically admitted compiled shape must still hold. Only
@@ -8522,6 +8833,35 @@ mod perf07f_tests {
         }
     }
 
+    /// The literal count-block contents for one family/mask, derived from the
+    /// fixture rules alone (never from a second decode).
+    fn literal_block_rows(
+        family: Family,
+        physical_rows: usize,
+        live: &[bool],
+    ) -> Vec<perf07f_observation::BlockRows> {
+        let mut blocks = Vec::new();
+        let mut offset = 0usize;
+        while offset < physical_rows {
+            let physical = (physical_rows - offset).min(BOUNDED_BLOCK_ROWS);
+            let ids: Vec<u64> = (offset..offset + physical)
+                .filter(|doc_id| live[*doc_id])
+                .map(|doc_id| doc_id as u64)
+                .collect();
+            blocks.push(if family.docs_only() {
+                perf07f_observation::BlockRows::Docs(ids)
+            } else {
+                perf07f_observation::BlockRows::Pairs(
+                    ids.into_iter()
+                        .map(|doc_id| (doc_id, support::fixture_frequency(doc_id)))
+                        .collect(),
+                )
+            });
+            offset += physical;
+        }
+        blocks
+    }
+
     /// R01: every family, every P value, both live configurations.
     #[test]
     fn perf07f_r01_block_boundaries_and_detail() {
@@ -8568,10 +8908,23 @@ mod perf07f_tests {
                         "{context}: one execution decoder only when the term exists"
                     );
                     assert_eq!(
+                        observed.decoder_next_calls,
+                        if physical_rows > 0 {
+                            physical_rows as u64 + 1
+                        } else {
+                            0
+                        },
+                        "{context}: P+1 real next calls, or none for an absent term"
+                    );
+                    assert_eq!(
                         observed.physical_rows, physical_rows as u64,
                         "{context}: every physical row decoded exactly once"
                     );
-                    assert_eq!(observed.terminal_eofs, 1, "{context}: authoritative EOF");
+                    assert_eq!(
+                        observed.terminal_eofs,
+                        u64::from(physical_rows > 0),
+                        "{context}: one authoritative EOF only when a stream exists"
+                    );
                     assert_eq!(
                         observed.materialized_leaf_entries, 0,
                         "{context}: the materialized leaf builder never runs"
@@ -8581,11 +8934,39 @@ mod perf07f_tests {
                         support::expected_block_geometry(physical_rows, &live),
                         "{context}: exact per-block physical/live geometry"
                     );
+                    // Actual retained block contents, derived from the input rules.
+                    assert_eq!(
+                        observed.block_contents,
+                        literal_block_rows(family, physical_rows, &live),
+                        "{context}: actual block contents"
+                    );
+                    assert_eq!(
+                        observed.block_contents.len(),
+                        observed.blocks.len(),
+                        "{context}: one content trace per completed block"
+                    );
+                    for (index, rows) in observed.block_contents.iter().enumerate() {
+                        assert_eq!(
+                            rows.len() as u64,
+                            observed.blocks[index].1,
+                            "{context}: block {index} content length"
+                        );
+                        if family.docs_only() {
+                            assert!(
+                                matches!(rows, perf07f_observation::BlockRows::Docs(_)),
+                                "{context}: true Docs retains ids only"
+                            );
+                        } else {
+                            assert!(
+                                matches!(rows, perf07f_observation::BlockRows::Pairs(_)),
+                                "{context}: frequency/positional retains genuine pairs"
+                            );
+                        }
+                    }
                     assert!(
                         observed.max_live_block_rows <= BOUNDED_BLOCK_ROWS as u64,
                         "{context}: bounded live block"
                     );
-                    // Exactly one fixed array: no full-P collection exists.
                     assert!(
                         observed.blocks.iter().all(|(physical, live_rows)| {
                             *physical <= BOUNDED_BLOCK_ROWS as u64
@@ -8598,6 +8979,192 @@ mod perf07f_tests {
             }
         }
         assert_eq!(rows, 9 * 8 * 2, "144 count boundary rows");
+
+        // Nine supplementary dead-middle rows: an empty live block must not end
+        // traversal. Kept out of the 144 count above.
+        let mut dead_middle = 0usize;
+        for family in Family::ALL {
+            let physical_rows = 257usize;
+            let live: Vec<bool> = (0..physical_rows).map(|id| id < 128 || id == 256).collect();
+            assert_eq!(support::expected_matched(&live), 129);
+            perf07f_observation::reset();
+            let reader = support::open_reader(support::count_segment(family, physical_rows));
+            let id = field_id(&reader);
+            let mut budget = fresh_budget();
+            let mut meter = bound_meter();
+            let count = count_single_term_bounded_with(
+                &reader,
+                id,
+                "common",
+                &live,
+                &mut budget,
+                &mut meter,
+                &NeverCancel,
+            )
+            .expect("dead-middle count");
+            let context = format!("{} dead-middle", family.label());
+            assert_eq!(count, 129, "{context}: exact count across the empty block");
+            let observed = perf07f_observation::snapshot();
+            assert_eq!(
+                observed.blocks,
+                vec![(128, 128), (128, 0), (1, 1)],
+                "{context}: empty live block advances the physical boundary"
+            );
+            assert_eq!(
+                observed.decoder_next_calls, 258,
+                "{context}: full traversal"
+            );
+            assert_eq!(
+                observed.terminal_eofs, 1,
+                "{context}: terminal after the last row"
+            );
+            let expected_ids: Vec<u64> = (0..128u64).chain(std::iter::once(256)).collect();
+            assert_eq!(
+                observed.block_contents[0].doc_ids(),
+                (0..128u64).collect::<Vec<_>>(),
+                "{context}: first block ids"
+            );
+            assert_eq!(
+                observed.block_contents[1].doc_ids(),
+                Vec::<u64>::new(),
+                "{context}: middle block retains nothing"
+            );
+            assert_eq!(
+                observed.block_contents[2].doc_ids(),
+                vec![256],
+                "{context}: final block ids"
+            );
+            assert_eq!(
+                observed
+                    .block_contents
+                    .iter()
+                    .flat_map(|rows| rows.doc_ids())
+                    .collect::<Vec<_>>(),
+                expected_ids,
+                "{context}: flattened contents"
+            );
+            if !family.docs_only() {
+                assert_eq!(
+                    observed.block_contents[2].pairs(),
+                    &[(256, support::fixture_frequency(256))],
+                    "{context}: final genuine frequency"
+                );
+            }
+            dead_middle += 1;
+        }
+        assert_eq!(dead_middle, 9, "nine dead-middle family rows");
+
+        // The strict positional boundary mechanism: three certified positional
+        // families over seven P values and both masks.
+        let mut strict_rows = 0usize;
+        for family in [Family::SplitPos, Family::AdaptivePos, Family::EPos] {
+            for physical_rows in [1usize, 127, 128, 129, 255, 256, 257] {
+                for (label, live) in [
+                    ("all-live", support::live_all(physical_rows)),
+                    ("masked", support::masked_live(physical_rows)),
+                ] {
+                    let context = format!("{} P={physical_rows} {label}", family.label());
+                    let bytes = support::segment_with_postings(
+                        family,
+                        physical_rows,
+                        &support::fixture_postings(family, physical_rows),
+                    );
+                    let run = run_strict(
+                        bytes,
+                        live.clone(),
+                        limits_with(u64::MAX, u64::MAX, u64::MAX, u64::MAX),
+                        None,
+                    );
+                    let matched = run
+                        .result
+                        .unwrap_or_else(|error| panic!("{context}: strict evaluator: {error:?}"));
+                    assert_eq!(
+                        matched,
+                        support::expected_matched(&live) as usize,
+                        "{context}: matched count"
+                    );
+                    let observed = &run.observations;
+                    assert_eq!(observed.physical_rows, physical_rows as u64, "{context}");
+                    assert_eq!(
+                        observed.decoder_next_calls,
+                        physical_rows as u64 + 1,
+                        "{context}: P+1 calls"
+                    );
+                    assert_eq!(observed.terminal_eofs, 1, "{context}: one real EOF");
+                    assert_eq!(observed.primary_barriers, 1, "{context}: one barrier");
+                    assert_eq!(
+                        observed.materialized_leaf_entries, 0,
+                        "{context}: no materialized builder"
+                    );
+                    let expected_scanned = (0..physical_rows as u64)
+                        .map(support::fixture_frequency)
+                        .sum::<u64>();
+                    assert_eq!(run.scanned, expected_scanned, "{context}: scanned");
+                    assert_eq!(
+                        run.work,
+                        physical_rows as u64 + expected_scanned + support::expected_matched(&live),
+                        "{context}: work P + sum(tf) + N"
+                    );
+                    // Zero positional reads on the certified execution.
+                    assert_eq!(
+                        run.position_activity,
+                        (0, 0),
+                        "{context}: certified execution reads no positions"
+                    );
+                    // Actual invoked full-block rows plus the held tail equal the
+                    // literal live input sequence.
+                    let literal: Vec<(u64, u64)> = live
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, flag)| **flag)
+                        .map(|(doc_id, _)| {
+                            (doc_id as u64, support::fixture_frequency(doc_id as u64))
+                        })
+                        .collect();
+                    let mut actual = run.invoked.clone();
+                    if let Some(tail) = observed.held_tail.as_ref() {
+                        actual.extend_from_slice(tail.pairs());
+                    }
+                    assert_eq!(actual, literal, "{context}: executed sequence");
+                    let tail_len = observed
+                        .held_tail
+                        .as_ref()
+                        .map(perf07f_observation::BlockRows::len)
+                        .unwrap_or(0);
+                    let expected_tail = if physical_rows % BOUNDED_BLOCK_ROWS == 0 {
+                        0
+                    } else {
+                        let offset = physical_rows / BOUNDED_BLOCK_ROWS * BOUNDED_BLOCK_ROWS;
+                        live[offset..].iter().filter(|flag| **flag).count()
+                    };
+                    assert_eq!(tail_len, expected_tail, "{context}: held tail length");
+                    if expected_tail > 0 {
+                        assert!(
+                            observed.held_tail.is_some(),
+                            "{context}: a nonempty final partial block is observed"
+                        );
+                    }
+                    assert_eq!(
+                        observed
+                            .blocks
+                            .iter()
+                            .map(|(_, live_rows)| *live_rows)
+                            .sum::<u64>()
+                            + tail_len as u64,
+                        support::expected_matched(&live),
+                        "{context}: geometry covers every live row"
+                    );
+                    assert!(observed.max_live_block_rows <= BOUNDED_BLOCK_ROWS as u64);
+                    assert_eq!(
+                        run.budget_balances,
+                        (0, 0, 0),
+                        "{context}: actual budget cleaned"
+                    );
+                    strict_rows += 1;
+                }
+            }
+        }
+        assert_eq!(strict_rows, 3 * 7 * 2, "42 strict positional boundary rows");
     }
 
     /// X01: exact count across details and masks, with no score/key/sort work.
@@ -8726,6 +9293,52 @@ mod perf07f_tests {
             matches!(work_error, SearchError::ResourceLimit { requested, .. } if requested <= expected_work),
             "total work refusal under the literal cap: {work_error:?}"
         );
+        // The actual count ledger drop is witnessed: exactly one event, zero
+        // after-values, and the incoming global reservation preserved.
+        {
+            let reader = support::open_reader(bytes.clone());
+            let id = field_id(&reader);
+            let mut budget = fresh_budget();
+            budget.reserve_global_bytes(300).expect("retained global");
+            let mut meter = bound_meter();
+            let scope = perf07f_ledger_witness::Scope::arm();
+            let count = count_single_term_bounded_with(
+                &reader,
+                id,
+                "common",
+                &live,
+                &mut budget,
+                &mut meter,
+                &NeverCancel,
+            )
+            .expect("witnessed count");
+            assert_eq!(count, 13);
+            assert_eq!(
+                perf07f_ledger_witness::events(),
+                1,
+                "exactly one count ledger drop"
+            );
+            let (before, after) = perf07f_ledger_witness::last().expect("receipt");
+            assert_eq!(
+                (after.segment_entries, after.segment_bytes),
+                (0, 0),
+                "count ledger released"
+            );
+            assert_eq!(after.global_bytes, 300, "incoming G preserved");
+            assert_eq!(before.global_bytes, 300);
+            drop(scope);
+            assert_eq!(
+                (
+                    budget.segment_entries(),
+                    budget.segment_bytes(),
+                    budget.global_bytes()
+                ),
+                (0, 0, 300),
+                "actual budget leaves only the incoming G"
+            );
+            budget.release_global_bytes(300).expect("release global");
+        }
+
         // A failed count leaves no stranded segment reservation.
         let mut budget = fresh_budget();
         let mut meter = MixedWorkMeter::new(u64::MAX, u64::MAX, 19, &NeverCancel);
@@ -8781,6 +9394,12 @@ mod perf07f_tests {
         work: u64,
         scanned: u64,
         observations: perf07f_observation::Counts,
+        /// Actual `(doc_id, freq)` inputs handed to the callback, in order.
+        invoked: Vec<(u64, u64)>,
+        /// Positional payload varints/bytes observed during the execution.
+        position_activity: (u64, u64),
+        /// Actual budget segment balances after the call.
+        budget_balances: (u64, u64, u64),
     }
 
     fn run_strict(
@@ -8829,6 +9448,8 @@ mod perf07f_tests {
             &NeverCancel,
         );
         perf07f_observation::reset();
+        crate::segment::postings::perf07b_observation::reset();
+        let mut invoked: Vec<(u64, u64)> = Vec::new();
         let outcome = visit_strict_term_bounded_with::<false, _>(
             &leaves,
             pid,
@@ -8843,16 +9464,27 @@ mod perf07f_tests {
             &mut meter,
             &NeverCancel,
             None,
-            &mut |_doc_id, _freq, _budget| Ok(()),
+            &mut |doc_id, freq, _budget| {
+                invoked.push((doc_id, freq));
+                Ok(())
+            },
         );
         let work = meter.total_used();
         let scanned = meter.scanned_used();
+        let counts = crate::segment::postings::perf07b_observation::counts();
         let result = outcome.map(|outcome| outcome.matched_count);
         StrictRun {
             result,
             work,
             scanned,
             observations: perf07f_observation::snapshot(),
+            invoked,
+            position_activity: (counts.position_varints, counts.position_bytes),
+            budget_balances: (
+                budget.segment_entries,
+                budget.segment_bytes,
+                budget.global_bytes,
+            ),
         }
     }
 
@@ -9111,6 +9743,243 @@ mod perf07f_tests {
         );
     }
 
+    /// A bounded count attempt with its real work, scan and budget balances.
+    struct CountAttempt {
+        result: SearchResult<u64>,
+        observations: perf07f_observation::Counts,
+        work: u64,
+        scanned: u64,
+        balances: (u64, u64, u64),
+        proof: crate::segment::postings::perf07b_observation::Counts,
+    }
+
+    fn count_attempt(bytes: Vec<u8>, live: &[bool], limits: SearchLimits) -> CountAttempt {
+        let reader = SegmentReader::open_with_test_access_budget(bytes, u64::MAX / 4)
+            .expect("budgeted fixture reader");
+        let id = field_id(&reader);
+        let mut budget = CandidateBudget::new(&limits);
+        let mut meter = MixedWorkMeter::new(
+            limits.max_total_work_units(),
+            limits.max_typed_work_units(),
+            limits.max_scanned_posting_occurrences(),
+            &NeverCancel,
+        );
+        perf07f_observation::reset();
+        crate::segment::postings::perf07b_observation::reset();
+        let result = count_single_term_bounded_with(
+            &reader,
+            id,
+            "common",
+            live,
+            &mut budget,
+            &mut meter,
+            &NeverCancel,
+        );
+        CountAttempt {
+            proof: crate::segment::postings::perf07b_observation::counts(),
+            result,
+            observations: perf07f_observation::snapshot(),
+            work: meter.total_used(),
+            scanned: meter.scanned_used(),
+            balances: (
+                budget.segment_entries(),
+                budget.segment_bytes(),
+                budget.global_bytes(),
+            ),
+        }
+    }
+
+    /// The fixed §4.2.1 valid-framing record and trailer defects.
+    fn valid_framing_record_defects() {
+        use crate::search::perf07f_support::{EposFraming, EposMutation, epos_container};
+
+        let live = support::live_all(257);
+        let generous = limits_with(u64::MAX, u64::MAX, u64::MAX, u64::MAX);
+
+        // (mutation, next calls, rows, scanned, work, completed blocks, peak prefix)
+        let rows = [
+            (
+                EposMutation::ZeroFrequencyAt(0),
+                1u64,
+                0u64,
+                0u64,
+                0u64,
+                0usize,
+                0u64,
+            ),
+            (
+                EposMutation::ZeroFrequencyAt(127),
+                128,
+                127,
+                127,
+                254,
+                0,
+                127,
+            ),
+            (
+                EposMutation::ZeroFrequencyAt(128),
+                129,
+                128,
+                128,
+                256,
+                1,
+                128,
+            ),
+            (
+                EposMutation::ZeroFrequencyAt(256),
+                257,
+                256,
+                256,
+                512,
+                2,
+                128,
+            ),
+            (EposMutation::ZeroPositionLengthAt(0), 1, 0, 0, 0, 0, 0),
+            (
+                EposMutation::ZeroPositionLengthAt(127),
+                128,
+                127,
+                127,
+                254,
+                0,
+                127,
+            ),
+            (
+                EposMutation::ZeroPositionLengthAt(128),
+                129,
+                128,
+                128,
+                256,
+                1,
+                128,
+            ),
+            (
+                EposMutation::ZeroPositionLengthAt(256),
+                257,
+                256,
+                256,
+                512,
+                2,
+                128,
+            ),
+        ];
+        for (mutation, calls, physical, scanned, work, blocks, peak) in rows {
+            let payload = EposFraming::canonical().mutated(mutation);
+            let attempt = count_attempt(epos_container(payload), &live, generous);
+            let context = format!("{mutation:?}");
+            let error = attempt
+                .result
+                .expect_err(&format!("{context}: must be a typed error"));
+            match mutation {
+                EposMutation::ZeroFrequencyAt(row) => assert!(
+                    matches!(
+                        error,
+                        SearchError::Segment(crate::segment::SegmentError::ZeroFrequency { doc_id })
+                            if doc_id == row as u64
+                    ),
+                    "{context}: exact ZeroFrequency: {error:?}"
+                ),
+                _ => assert!(
+                    matches!(
+                        &error,
+                        SearchError::Segment(crate::segment::SegmentError::Corrupt {
+                            context: "postings",
+                            detail,
+                        }) if detail == "zero position length"
+                    ),
+                    "{context}: exact zero position length: {error:?}"
+                ),
+            }
+            assert_eq!(
+                attempt.observations.decoder_next_calls, calls,
+                "{context}: calls"
+            );
+            assert_eq!(
+                attempt.observations.physical_rows, physical,
+                "{context}: rows"
+            );
+            assert_eq!(attempt.scanned, scanned, "{context}: scanned");
+            assert_eq!(attempt.work, work, "{context}: work");
+            assert_eq!(
+                attempt.observations.blocks.len(),
+                blocks,
+                "{context}: blocks"
+            );
+            assert_eq!(
+                attempt.observations.max_live_prefix_rows, peak,
+                "{context}: peak initialized live prefix"
+            );
+            assert_eq!(attempt.observations.terminal_eofs, 0, "{context}: no EOF");
+            assert_eq!(
+                attempt.balances,
+                (0, 0, 0),
+                "{context}: no stranded reservation"
+            );
+            assert_eq!(
+                attempt.observations.primary_barriers + attempt.observations.committed_matches,
+                0,
+                "{context}: no primary completion"
+            );
+            // No proof may be published for corrupt bytes.
+            assert_eq!(
+                attempt.proof.fully_validated_finishes, 0,
+                "{context}: no clean finish"
+            );
+            assert_eq!(
+                attempt.proof.inserted_keys, 0,
+                "{context}: no published proof"
+            );
+            let owner = SegmentReader::open_with_test_access_budget(
+                epos_container(EposFraming::canonical().mutated(mutation)),
+                u64::MAX / 4,
+            )
+            .expect("fresh corrupt owner");
+            let fid = field_id(&owner);
+            assert!(
+                owner
+                    .prepared_doc_freq_for_streaming(fid, "common")
+                    .is_none(),
+                "{context}: a fresh probe declines"
+            );
+        }
+
+        // The split terminal trailer: 257 successful rows, then the exact error.
+        let payload = EposFraming::canonical().mutated(EposMutation::TrailingPositionByte);
+        let attempt = count_attempt(epos_container(payload), &live, generous);
+        let error = attempt
+            .result
+            .expect_err("terminal trailer must be rejected");
+        assert!(
+            matches!(
+                &error,
+                SearchError::Segment(crate::segment::SegmentError::Corrupt {
+                    context: "split postings",
+                    detail,
+                }) if detail == "position stream trailing bytes"
+            ),
+            "terminal trailer: {error:?}"
+        );
+        assert_eq!(attempt.observations.decoder_next_calls, 258);
+        assert_eq!(attempt.observations.physical_rows, 257);
+        assert_eq!(attempt.scanned, 257);
+        assert_eq!(attempt.work, 514);
+        assert_eq!(attempt.observations.blocks.len(), 2);
+        assert_eq!(attempt.observations.max_live_prefix_rows, 128);
+        assert_eq!(attempt.observations.terminal_eofs, 0);
+        assert_eq!(attempt.balances, (0, 0, 0));
+
+        // A distinct healthy owner succeeds and really reaches EOF.
+        let healthy = count_attempt(
+            crate::search::perf07f_support::epos_canonical_container(),
+            &live,
+            generous,
+        );
+        assert_eq!(healthy.result.expect("healthy count"), 257);
+        assert_eq!(healthy.work, 771);
+        assert_eq!(healthy.observations.terminal_eofs, 1);
+        assert_eq!(healthy.balances, (0, 0, 0));
+    }
+
     /// R02: real corruption and cancellation never produce a partial count.
     #[test]
     fn perf07f_r02_block_error_order_and_resume() {
@@ -9193,6 +10062,9 @@ mod perf07f_tests {
             .expect_err("pre-cancel");
             assert!(matches!(error, SearchError::Cancelled), "{error:?}");
         }
+
+        // The fixed valid-framing record and trailer defects.
+        valid_framing_record_defects();
     }
 
     /// Cancellation-poll counting adapter used by the exhaustive sweep.

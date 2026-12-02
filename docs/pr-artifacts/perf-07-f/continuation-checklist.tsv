@@ -1,0 +1,27 @@
+id	original_clause	continuation_clause	test_symbol	fixture_values	source_assertions	source_status	focused_receipt	terminal_receipt	disposition
+R01-A	§5.2 144 count rows + contents	§4.1	perf07f_r01_block_boundaries_and_detail	9 families x P{0,1,127,128,129,255,256,257} x {all-live,{127,128,255,256}}	count, decoder_next_calls=P+1|0, physical=P, EOF=1|0, block_contents literal, peak<=128	PRESENT_COMPLETE	focused T01/T02	terminal	PASS
+R01-B	§5.2 all-dead interior block	§4.1	same	P257 live=i<128||i==256	geometry [(128,128),(128,0),(1,1)], ids 0..127+256, terminal after last row	PRESENT_COMPLETE	focused	terminal	PASS
+R01-C	§5.2 strict positional boundary mechanism	§4.1	same	SplitPos/AdaptivePos/EPos x P{1,127,128,129,255,256,257} x 2 masks	P rows/P+1 calls/EOF1, sequence=invoked+tail, scanned/work, zero position reads, barrier1, cleanup	PRESENT_COMPLETE	focused	terminal	PASS
+R02-A1	§5.5 real record defects	§4.2.1	perf07f_r02_block_error_order_and_resume	EPos P257 tf1 ZeroFrequencyAt{0,127,128,256}	exact ZeroFrequency, calls/rows/scanned/work/blocks/peak table, no proof, cleanup	PRESENT_COMPLETE	focused	terminal	PASS
+R02-A2	§5.5 real record defects	§4.2.1	same	ZeroPositionLengthAt{0,127,128,256}	exact Corrupt(postings,zero position length) + same table, no proof, cleanup	PRESENT_COMPLETE	focused	terminal	PASS
+R02-A3	split terminal trailer	§4.2.1	same	TrailingPositionByte P257	Corrupt(split postings,position stream trailing bytes) after 257 rows; calls258/rows257/work514	PRESENT_COMPLETE	focused	terminal	PASS
+R02-B1	compact positional terminals	§4.2.2	OPEN	EPos P128 / P1 compact header mutations	--	OPEN	NOT_RUN	OPEN	NOT_RUN
+R02-B2	Docs terminal + facade latch	§4.2.3	OPEN	EDocs P257 header length / EDocs P3 latch	--	OPEN	NOT_RUN	OPEN	NOT_RUN
+R02-B3	cancellation resume + budget-before-next-decode	§4.2.4	OPEN	EPos P257 pre-cancelled mid-cursor; caps 127/255/127/2047	--	OPEN	NOT_RUN	OPEN	NOT_RUN
+R03-A	marker table 3/5/7	§5.1	PARTIAL	SplitPos200/AdaptivePos1,40/EPos1,40	families admitted after warm proof (40=marker7)	PARTIAL	focused	terminal	PARTIAL
+R03-B	FIFO eviction + captured cursor	§5.2	OPEN	65 terms t000..t064	--	OPEN	NOT_RUN	OPEN	NOT_RUN
+R03-C	deterministic D07 preliminary-hit/final-miss	§5.3	OPEN	one-shot hook	--	OPEN	NOT_RUN	OPEN	NOT_RUN
+R03-D	Building/Unavailable/Ready-before-poison	§5.4	PARTIAL	B3 probes; Ready-before-poison present	poison diagnosis + Ready peek present; Building/Unavailable rows open	PARTIAL	focused	terminal	PARTIAL
+X01	count details + N!=M + omission counters	§6.1	PARTIAL	9 families dense/masked/all-deleted + absent	counts; EDocs/EFreq/EPos N!=M and full omission assertions open	PARTIAL	focused	terminal	PARTIAL
+X02-A	count/small strict limits, G0/G300, cleanup, recovery	§6.2.1	PARTIAL	P20 tf1 M=N13	count rows + strict phase table + G variants + witnessed ledger drop present; per-row same-owner recovery for every refusal open	PARTIAL	focused	terminal	PARTIAL
+X02-B	dense variable-frequency table + overflow	§6.2.2	PARTIAL	P257 tf=1+i%3	tf1 dense peak present; variable-frequency dense table and checked-overflow struct rows open	PARTIAL	focused	terminal	PARTIAL
+X03	PF01-PF08 both arms, real candidate-byte refusal, corruption precedence	§6.3	PARTIAL	P257 tf1 K10; 1024-byte keys K100	PF01-PF08 F arm + real byte refusal present; materialized arm phase traces and §6.3.2 corruption precedence open	PARTIAL	focused	terminal	PARTIAL
+X04	differential route witnesses + unwind + 9 count parity rows	§6.4	PARTIAL	3 Top-K + 2 count parity shapes	parity counts equal and swept; 9 count rows, route witnesses, callback error/unwind open	PARTIAL	focused	terminal	PARTIAL
+Q01	24 low-hit + 24 structural + 5 result-mode	§7.1	PARTIAL	rich fixture	count/Top-K dispatch guards present; full matrices open	PARTIAL	focused	terminal	PARTIAL
+Q02	24 dense + 8 N!=M + 4 K100 fallback complete responses	§7.2	PARTIAL	stream 257/253/13	one dense K10 differential present; full matrix + literal oracle per row open	PARTIAL	focused	terminal	PARTIAL
+Q03	8 tied-rank + 8 ExactSet + 2 sticky + duplicate-loser	§7.3	PARTIAL	8-doc rank shapes; 257 duplicate-loser	forced collision + ties + strategies present; ExactSet threshold1, sticky rows, seeded duplicate-loser open	PARTIAL	focused	terminal	PARTIAL
+Q04	G300 pair/recovery, mixed admission, three-segment canary	§8.1-8.3	OPEN	1+257+2 segments	--	OPEN	NOT_RUN	OPEN	NOT_RUN
+Q05	G1/G2/G3/held lifecycle, per-owner 252+1, siblings	§8.4-8.5	PARTIAL	exact G1/G2 corpus	PIT/insert/reopen + count p/f/d + Docs capability + continuation present; exact G2 delete/upsert corpus, per-owner 252+1, batch/agg/lexical/selection open	PARTIAL	focused	terminal	PARTIAL
+I01	real Fs lifecycle	§9.2	PRESENT_COMPLETE	257/259/254 corpus	48/1260/32/4/1 preserved	PRESENT_COMPLETE	T03	terminal	PASS
+RF01	real RustFS lifecycle + stale-delta0	§9.1-9.2	PRESENT_COMPLETE	same corpus	stale-token provider delta0 added; 48/1260/32/4/1 + pairs preserved	PRESENT_COMPLETE	construction pending	terminal	NOT_RUN
+OBS	§3.2/3.3/3.5 observations and ledger witness	§3	perf07f_observation / perf07f_ledger_witness / shared hook	--	decoder_next_calls, physical-after-Ok(Some), real EOF only, live-prefix peak, block contents, held tail, probe/binder/segment events, ledger drop receipt, hook at shared handler	PRESENT_COMPLETE	focused	terminal	PASS
