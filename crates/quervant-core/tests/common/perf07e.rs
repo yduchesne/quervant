@@ -190,6 +190,7 @@ pub fn walk_docs_alpha(
     snapshot: &ReaderSnapshot,
     schema: &Schema,
     case: ViewCase,
+    expected_generation: u64,
     counts: &mut Counts,
 ) -> Vec<UnifiedResponse> {
     let expected: Vec<&str> = match case {
@@ -208,6 +209,7 @@ pub fn walk_docs_alpha(
             after.take(),
         )
         .expect("docs alpha page");
+        assert_response_metadata(&response, expected_generation);
         counts.successful_searches += 1;
         assert_eq!(response.total_hits, expected.len() as u64, "walk total");
         assert_eq!(response.hits.len(), 1, "one hit per page");
@@ -240,7 +242,8 @@ fn count_only(
     snapshot: &ReaderSnapshot,
     schema: &Schema,
     query: quervant_core::contract::query::Query,
-) -> u64 {
+    expected_generation: u64,
+) -> UnifiedResponse {
     let registry = registry();
     let searcher = UnifiedSearcher::new(snapshot, schema, &registry, SearchLimits::default());
     let response = searcher
@@ -253,7 +256,36 @@ fn count_only(
     assert!(response.hits.is_empty(), "CountOnly has no hits");
     assert!(response.next_cursor.is_none(), "CountOnly has no cursor");
     assert!(response.aggregation.is_none(), "no aggregation requested");
-    response.total_hits
+    assert_response_metadata(&response, expected_generation);
+    response
+}
+
+fn assert_response_metadata(response: &UnifiedResponse, expected_generation: u64) {
+    assert_eq!(response.generation, Some(expected_generation));
+    assert_eq!(response.view_ordinal, 0);
+    assert!(response.aggregation.is_none(), "no aggregation requested");
+}
+
+/// Exact physical/live shape of the actual lifecycle snapshot.
+pub fn assert_visibility(
+    snapshot: &ReaderSnapshot,
+    generation: u64,
+    segments: usize,
+    physical: u64,
+    live: u64,
+) {
+    assert_eq!(snapshot.generation(), Some(generation));
+    assert_eq!(snapshot.view_ordinal(), 0);
+    assert_eq!(snapshot.segment_count(), segments);
+    assert_eq!(
+        snapshot
+            .segments()
+            .iter()
+            .map(|segment| segment.doc_count())
+            .sum::<u64>(),
+        physical
+    );
+    assert_eq!(snapshot.document_count(), live);
 }
 
 /// One capability error with the exact expected field/requirement pair.
@@ -293,17 +325,24 @@ pub fn verify_view(
     assert_eq!(snapshot.view_ordinal(), 0);
     let mut responses = Vec::new();
     // V1: the Docs alpha membership walk.
-    responses.extend(walk_docs_alpha(snapshot, schema, case, counts));
+    responses.extend(walk_docs_alpha(
+        snapshot,
+        schema,
+        case,
+        expected_generation,
+        counts,
+    ));
     // V2/V3: canonical count requests.
     let (alpha_total, beta_total) = match case {
         ViewCase::G1 => (2u64, 2),
         ViewCase::EffectiveG2 => (1, 3),
     };
-    assert_eq!(
-        count_only(snapshot, schema, term("d", "alpha")),
-        alpha_total
-    );
-    assert_eq!(count_only(snapshot, schema, term("d", "beta")), beta_total);
+    let alpha = count_only(snapshot, schema, term("d", "alpha"), expected_generation);
+    assert_eq!(alpha.total_hits, alpha_total);
+    responses.push(alpha);
+    let beta = count_only(snapshot, schema, term("d", "beta"), expected_generation);
+    assert_eq!(beta.total_hits, beta_total);
+    responses.push(beta);
     counts.successful_searches += 2;
     // V4/V5: legacy scored frequency and positional fields.
     let (n_count, total_length, alpha_df) = match case {
@@ -325,6 +364,8 @@ pub fn verify_view(
             None,
         )
         .expect("legacy scored");
+        assert_response_metadata(&response, expected_generation);
+        assert!(response.next_cursor.is_none());
         counts.successful_searches += 1;
         assert_eq!(response.total_hits, alpha_df, "{field} alpha df");
         assert_eq!(response.hits.len(), scored_rows.len(), "{field} hits");
@@ -360,7 +401,10 @@ pub fn verify_view(
         ViewCase::G1 => "a",
         ViewCase::EffectiveG2 => "d",
     };
+    assert_response_metadata(&response, expected_generation);
+    assert!(response.next_cursor.is_none());
     assert_eq!(response.total_hits, 1, "phrase total");
+    assert_eq!(response.hits.len(), 1, "complete phrase hit vector");
     assert_eq!(response.hits[0].key.as_str(), expected_phrase);
     let (text, n) = literal_row(expected_phrase, case);
     assert_eq!(response.hits[0].fields, expected_text_row(&text, n));
@@ -406,5 +450,6 @@ pub fn verify_view(
             counts,
         );
     }
+    assert_eq!(responses.len(), if case == ViewCase::G1 { 7 } else { 6 });
     responses
 }

@@ -1,7 +1,22 @@
 # PERF-07-E decision register
 
-One row per applied matrix decision. The plan's §14 matrix is the only authority;
-this register records what was actually triggered.
+One row per applied decision. The original execution rows below retain their
+historical checkpoint meaning. The current review amendment follows the user's
+instruction to review and implement corrections first, then hand full
+verification to the coding agent with necessary small fixes authorized.
+
+## F1 review amendment (2026-12-01)
+
+| ID | Observed condition | Action and evidence | Remaining gate |
+| --- | --- | --- | --- |
+| F1-01 | Review of delivered `e19d53e` found mandatory assertion and topology gaps despite historical green runs. | Implemented the finite query, accounting, lifecycle, codec-owner and integration corrections in the existing bodies. No production-engine redesign or new test registration. | Corrected-source terminal qualification |
+| F1-02 | Q05 and P01 needed complete mutable-writer equality after rejection/replay. | Widened only existing `#[cfg(test)]` `state_snapshot` and `WriterStateSnapshot` visibility to `pub(crate)`; fields stay private. | Focused cases passed; full regression pending |
+| F1-03 | I01 captured source objects from a stale creator snapshot; RF01 reopened a populated g2 workspace. | Capture actual persisted g1/g2 objects and reread bytes; publish g2 through g1 before opening the absent g2 workspace; retain original PIT for complete response/token replay. | I01 focused pass; real RF01 execution pending |
+| F1-04 | Execution report, inventory and roadmap contained contradictory checkpoint statuses. | Reconciled current tables; retained source-bound historical results with explicit provenance. Old CI/coverage is not promoted to corrected-source acceptance. | Coding-agent evidence and final status update |
+| F1-05 | Reviewer environment initially had no Rust toolchain. | Obtained official Rust 1.85.0 components, verified their published SHA-256 values, and installed them only in task scratch. No checked-in toolchain, dependency or lock change. | Full two-toolchain QA remains assigned to the coding agent |
+| F1-06 | Corrected source was ready for focused feedback. | Rust 1.85.0 formatting/parse and focused 27 library + I01 + I02 tests passed; Q04 measured P=14. Real-service target compiled without starting RustFS. | T01–T07, QA01–QA19, current-source coverage and hosted CI |
+
+## Historical execution decisions
 
 | ID | Trigger observed | Action taken | Evidence | Affected gates |
 | --- | --- | --- | --- | --- |

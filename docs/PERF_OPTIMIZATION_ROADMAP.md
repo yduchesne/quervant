@@ -919,9 +919,9 @@ unmeasured. Standalone remote `compact()` followed by a mutation-free
 `commit()` is still a separately deferred lifecycle issue. See
 [PERF07C_F1_EXECUTION_REPORT.md](pr-artifacts/perf-07-c-f1/PERF07C_F1_EXECUTION_REPORT.md).
 
-### PERF-07-E status — explicit per-field postings detail (2026-12-01, LOCALLY ACCEPTED; CI/REVIEW PENDING)
+### PERF-07-E status — explicit per-field postings detail (2026-12-01, REVIEW FIXES; VERIFICATION PENDING)
 
-**Work in progress on `dev/perf-07-e`. Local acceptance is NOT complete.**
+**Draft PR #140 on `dev/perf-07-e`; the review correction set requires fresh verification.**
 `PostingsDetail::{Docs, DocsAndFreqs, Positions}` is implemented end-to-end
 through the contract schema, canonical descriptor v2, required feature
 `0x0011/1`, the true document-only wire format, ordinary build, compaction,
@@ -932,23 +932,29 @@ query-mutation selection, and the reduced-schema cursor fingerprint. The frozen
 pre-E default segment/schema byte witness is captured and asserted byte-identical.
 
 All **27** required library bodies and all three real-boundary bodies
-(I01, I02, RF01) exist and pass. `TESTED_E` =
-`6773eb583d1a8d74ef7a58d50775520f301a27d6` (tree
-`b92f903cb090dc6245bacacb68f0686118d000bc`). T01–T07 and QA01–QA19 pass on that
-source, including the pinned RustFS group (RF01 30/26/3/12/1 with provider pairs
-1→1, 2→2, 1→1) and workspace line coverage 94.50% default / 94.23%
-all-features (branches 88.77% / 88.60%). Hosted CI and independent review are
-pending; no performance claim is made. The repair-and-completion amendment additionally fixed three production
-defects (compaction liveness/empty output, encoder restart ordering, decoder
-semantic precedence) and completed the F02–F05 subrows. The remaining inventory - F08, Q01-Q08,
-M01-M06, P01 and the three real-boundary bodies I01, I02, RF01 - plus the
-terminal T01-T07 and QA01-QA19 matrix is **not implemented**, so the terminal
-readiness gate is closed and no acceptance, coverage or performance claim is
-made. The verified facts so far are: `cargo +1.98.1 test --workspace
---all-targets` passes with no failures (146 test binaries), and both
-`cargo +1.98.1 clippy --workspace --all-targets [--all-features] -- -D warnings`
-and the MSRV `+1.85.0` clippy run clean. Report:
-[PERF07E_EXECUTION_REPORT.md](pr-artifacts/perf-07-e/PERF07E_EXECUTION_REPORT.md).
+(I01, I02, RF01) exist. The earlier source `TESTED_E =
+6773eb583d1a8d74ef7a58d50775520f301a27d6` (tree
+`b92f903cb090dc6245bacacb68f0686118d000bc`) passed its reported T01–T07,
+QA01–QA19 and hosted CI runs. Independent review of delivered head
+`e19d53e65f541e7b977fbba0dc9600d0d178e971` subsequently found missing
+assertions and incorrect acceptance-test topologies. Those earlier executions
+remain historical evidence for their source; they do not qualify the corrected
+tests or establish all prescribed semantics.
+
+The review correction set strengthens complete response/error oracles,
+score and resource accounting, same-owner recovery, mutation atomicity,
+compaction and reconstruction, actual persisted-object immutability, held-PIT
+response equality, and genuinely empty remote bootstrap. The production engine
+is unchanged by this review amendment; the only visibility adjustment is to an
+existing `#[cfg(test)]` writer-state snapshot. Earlier production fixes for
+compaction liveness, encoder restart ordering and decoder semantic precedence
+remain in place.
+
+Full verification of the corrected source is assigned to the coding agent.
+Current acceptance and coverage are pending, the PR remains draft and unmerged,
+and no performance claim is made. See the current
+[acceptance inventory](pr-artifacts/perf-07-e/acceptance-inventory.md) and
+[execution report](pr-artifacts/perf-07-e/PERF07E_EXECUTION_REPORT.md).
 
 ### PERF-07-D status — explicit query demand and scoreless execution (2026-11-29)
 

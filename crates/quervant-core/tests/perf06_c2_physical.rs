@@ -3992,59 +3992,50 @@ fn perf07e_i01_commit_docs(writer: &mut IndexWriter, documents: &[(&str, &str, i
     }
 }
 
-fn perf07e_i01_segment_objects(index: &Index) -> Vec<(String, Vec<u8>)> {
-    let snapshot = index.snapshot();
-    snapshot
-        .segments()
-        .iter()
-        .map(|segment| {
-            (
-                segment.meta().object_key().to_owned(),
-                segment.bytes().to_vec(),
-            )
-        })
-        .collect()
-}
-
-/// Response equality excluding the process-local snapshot binding, which is
-/// expected to differ between two independently opened snapshots.
-fn perf07e_i01_assert_response_equivalent(left: &UnifiedResponse, right: &UnifiedResponse) {
-    assert_eq!(left.hits, right.hits, "held PIT hits");
-    assert_eq!(left.total_hits, right.total_hits, "held PIT total");
-    assert_eq!(left.generation, right.generation, "held PIT generation");
-    assert_eq!(left.view_ordinal, right.view_ordinal, "held PIT view");
-    assert_eq!(left.aggregation, right.aggregation, "held PIT aggregation");
-    match (&left.next_cursor, &right.next_cursor) {
-        (None, None) => {}
-        (Some(held), Some(original)) => {
-            assert_eq!(held.last_key(), original.last_key(), "held PIT cursor key");
-            assert_eq!(
-                held.last_sort_values(),
-                original.last_sort_values(),
-                "held PIT cursor sort"
-            );
-            assert_eq!(
-                held.last_score(),
-                original.last_score(),
-                "held PIT cursor score"
-            );
-        }
-        (held, original) => {
-            panic!("held PIT cursor presence differs: {held:?} vs {original:?}")
-        }
+fn perf07e_i01_immutable_objects(
+    root: &Path,
+    snapshot: &ReaderSnapshot,
+    generation: u64,
+    segment_count: usize,
+) -> Vec<(String, Vec<u8>)> {
+    let current =
+        std::fs::read(root.join(quervant_core::index::CURRENT_KEY)).expect("read actual CURRENT");
+    let pointer = quervant_core::index::CurrentPointer::parse(&current).expect("CURRENT");
+    assert_eq!(pointer.generation(), generation);
+    assert_eq!(snapshot.generation(), Some(generation));
+    assert_eq!(snapshot.segment_count(), segment_count);
+    let manifest_key = pointer.manifest_key().as_str().to_owned();
+    let manifest = std::fs::read(root.join(&manifest_key)).expect("read actual manifest");
+    assert_eq!(manifest.len() as u64, pointer.manifest_length());
+    assert_eq!(
+        quervant_objectstore::ContentDigest::sha256_v1(&manifest),
+        pointer.manifest_digest()
+    );
+    let mut objects = vec![(manifest_key, manifest)];
+    for segment in snapshot.segments() {
+        let key = segment.meta().object_key().to_owned();
+        let bytes = std::fs::read(root.join(&key)).expect("read actual segment object");
+        assert_eq!(bytes.as_slice(), segment.bytes());
+        assert!(segment.meta().descriptor().matches(&bytes));
+        objects.push((key, bytes));
     }
+    assert_eq!(
+        objects.len(),
+        segment_count + 1,
+        "manifest and every source segment"
+    );
+    objects
 }
 
 #[test]
 fn perf07e_i01_real_fs_postings_detail_lifecycle() {
     let temp = TempDir::new("perf07e-i01");
+    let root = temp.path().to_path_buf();
     let schema = perf07e::schema();
     let registry = AnalyzerRegistry::builtin();
     let mut counts = Counts::default();
 
-    let directory = temp.directory();
-    let index =
-        Index::create(Arc::clone(&directory), schema.clone(), registry.clone()).expect("create");
+    let index = Index::create(temp.directory(), schema.clone(), registry.clone()).expect("create");
     let mut writer = index.writer().expect("writer");
     perf07e_i01_commit_docs(
         &mut writer,
@@ -4059,7 +4050,6 @@ fn perf07e_i01_real_fs_postings_detail_lifecycle() {
         (g1.generation, g1.documents, g1.segments_added, g1.no_op),
         (1, 3, 1, false)
     );
-    let g1_objects = perf07e_i01_segment_objects(&index);
     // Phase 1: drop the creator and reopen from the real directory.
     drop(writer);
     drop(index);
@@ -4069,7 +4059,10 @@ fn perf07e_i01_real_fs_postings_detail_lifecycle() {
             .unwrap_or_else(|error| panic!("{tag}: {error:?}"))
     };
     let g1_index = reopen("g1");
-    let g1_snapshot = g1_index.snapshot();
+    let pit = g1_index.pin().expect("pin g1 before the original bundle");
+    let g1_snapshot = Arc::clone(pit.snapshot());
+    perf07e::assert_visibility(&g1_snapshot, 1, 1, 3, 3);
+    let g1_objects = perf07e_i01_immutable_objects(&root, &g1_snapshot, 1, 1);
     let g1_responses = perf07e::verify_view(&g1_snapshot, &schema, ViewCase::G1, 1, &mut counts);
     assert_eq!(
         (
@@ -4082,12 +4075,11 @@ fn perf07e_i01_real_fs_postings_detail_lifecycle() {
         "G1 bundle"
     );
     // Phase 2: repeat only the complete two-page Docs walk on the held snapshot.
-    let repeat = perf07e::walk_docs_alpha(&g1_snapshot, &schema, ViewCase::G1, &mut counts);
+    let repeat = perf07e::walk_docs_alpha(&g1_snapshot, &schema, ViewCase::G1, 1, &mut counts);
     assert_eq!(repeat.len(), 2);
     assert_eq!(repeat[0], g1_responses[0]);
     assert_eq!(repeat[1], g1_responses[1]);
     let saved_token = g1_responses[0].next_cursor.clone().expect("saved token");
-    let pit = g1_index.pin().expect("pin g1");
 
     // Phase 3: apply the g2 mutations and commit.
     drop(g1_snapshot);
@@ -4114,8 +4106,9 @@ fn perf07e_i01_real_fs_postings_detail_lifecycle() {
     drop(g1_index);
     let g2_index = reopen("g2");
     let g2_snapshot = g2_index.snapshot();
-    assert_eq!(g2_snapshot.segment_count(), 2, "two physical segments");
-    let _g2_responses =
+    perf07e::assert_visibility(&g2_snapshot, 2, 2, 5, 3);
+    let g2_objects = perf07e_i01_immutable_objects(&root, &g2_snapshot, 2, 2);
+    let g2_responses =
         perf07e::verify_view(&g2_snapshot, &schema, ViewCase::EffectiveG2, 2, &mut counts);
     assert_eq!(
         (
@@ -4129,9 +4122,9 @@ fn perf07e_i01_real_fs_postings_detail_lifecycle() {
     );
     // Phase 4: repeat the single Docs page and reject the stale g1 token.
     let repeat =
-        perf07e::walk_docs_alpha(&g2_snapshot, &schema, ViewCase::EffectiveG2, &mut counts);
+        perf07e::walk_docs_alpha(&g2_snapshot, &schema, ViewCase::EffectiveG2, 2, &mut counts);
     assert_eq!(repeat.len(), 1);
-    assert_eq!(repeat[0].hits[0].key.as_str(), "d");
+    assert_eq!(repeat[0], g2_responses[0], "complete g2 repeat response");
     let registry_for_stale = AnalyzerRegistry::builtin();
     let searcher = UnifiedSearcher::new(
         &g2_snapshot,
@@ -4194,9 +4187,8 @@ fn perf07e_i01_real_fs_postings_detail_lifecycle() {
     drop(compact_index);
     let compacted = reopen("compacted");
     let compacted_snapshot = compacted.snapshot();
-    assert_eq!(compacted_snapshot.segment_count(), 1);
-    assert_eq!(compacted_snapshot.document_count(), 3);
-    perf07e::verify_view(
+    perf07e::assert_visibility(&compacted_snapshot, 3, 1, 3, 3);
+    let compacted_responses = perf07e::verify_view(
         &compacted_snapshot,
         &schema,
         ViewCase::EffectiveG2,
@@ -4208,30 +4200,23 @@ fn perf07e_i01_real_fs_postings_detail_lifecycle() {
         &compacted_snapshot,
         &schema,
         ViewCase::EffectiveG2,
+        3,
         &mut counts,
     );
-    assert_eq!(repeat[0].hits[0].key.as_str(), "d");
+    assert_eq!(repeat.len(), 1);
+    assert_eq!(
+        repeat[0], compacted_responses[0],
+        "complete compacted repeat response"
+    );
     drop(compacted_snapshot);
     drop(compacted);
 
     // Original immutable objects are unchanged by compaction.
-    for (object_key, bytes) in &g1_objects {
-        let key = quervant_core::storage::StorageKey::parse(object_key).expect("key");
-        let handle = directory.open_read(&key).expect("open original object");
-        let mut buffer = vec![0u8; handle.len() as usize];
-        let mut read = 0usize;
-        while read < buffer.len() {
-            let step = handle
-                .read_at(read as u64, &mut buffer[read..])
-                .expect("read");
-            if step == 0 {
-                break;
-            }
-            read += step;
-        }
+    assert_eq!((g1_objects.len(), g2_objects.len()), (2, 3));
+    for (object_key, bytes) in g1_objects.iter().chain(g2_objects.iter()) {
         assert_eq!(
-            &buffer[..read],
-            bytes.as_slice(),
+            std::fs::read(root.join(object_key)).expect("re-read original persisted object"),
+            *bytes,
             "original {object_key} unchanged"
         );
     }
@@ -4239,11 +4224,21 @@ fn perf07e_i01_real_fs_postings_detail_lifecycle() {
     // Phase 7: the held g1 PIT still answers exactly as in phase 1.
     let held = pit.snapshot();
     let mut replay = Counts::default();
-    let mut held_responses = perf07e::verify_view(held, &schema, ViewCase::G1, 1, &mut replay);
-    for (replayed, original) in held_responses.iter_mut().zip(g1_responses.iter()) {
-        perf07e_i01_assert_response_equivalent(replayed, original);
-    }
-    assert_eq!(replay.successful_searches, 7);
+    perf07e::assert_visibility(held, 1, 1, 3, 3);
+    let held_responses = perf07e::verify_view(held, &schema, ViewCase::G1, 1, &mut replay);
+    assert_eq!(
+        held_responses, g1_responses,
+        "all seven held g1 responses and tokens"
+    );
+    assert_eq!(
+        (
+            replay.successful_searches,
+            replay.per_hit_checks,
+            replay.cursor_checks,
+            replay.capability_errors
+        ),
+        (7, 7, 1, 3)
+    );
     counts.successful_searches += replay.successful_searches;
     counts.per_hit_checks += replay.per_hit_checks;
     counts.cursor_checks += replay.cursor_checks;
@@ -4262,12 +4257,9 @@ fn perf07e_i01_real_fs_postings_detail_lifecycle() {
         "I01 fixed lifecycle counters"
     );
     drop(directory);
+    std::fs::remove_dir_all(&root).expect("remove I01 task root after every owner");
+    assert!(!root.exists(), "I01 task root removed");
     drop(temp);
-    assert!(
-        !std::path::Path::new(&std::env::temp_dir())
-            .join("unused")
-            .exists()
-    );
     println!(
         "PERF07E_I01_PASS successes={} hit_checks={} cursor_checks={} capability_errors={} stale_errors={}",
         counts.successful_searches,

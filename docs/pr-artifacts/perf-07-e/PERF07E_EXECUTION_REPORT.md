@@ -1,8 +1,38 @@
 # PERF-07-E execution report
 
-**Status: `PERF07_E_BLOCKED`. `PERF07_E_LOCAL_ACCEPTANCE_PASS_*` is NOT claimed.**
-This report records a verified partial implementation of the PERF-07-E contract.
-It is not acceptance, not a completion claim, and not a performance result.
+**Current status: `PERF07_E_REVIEW_FIXES_VERIFICATION_PENDING`.**
+Independent review of delivered head `e19d53e65f541e7b977fbba0dc9600d0d178e971`
+found incomplete acceptance assertions and incorrect test topologies after the
+earlier green executions. The correction set requires fresh source qualification
+by the coding agent. No current-source local acceptance, coverage percentage or
+CI result is claimed here.
+
+## 0. Current review amendment (2026-12-01)
+
+The production feature and the 27 library / three real-boundary test inventory
+exist. The review amendment strengthens their assertions and reconciles the
+status records. It does not change production engine behavior. The only
+visibility change is to the existing `#[cfg(test)]` writer-state snapshot and
+its test-only return type, for complete mutation atomicity comparisons.
+
+Review findings cover full query/error/projection oracles, real scoring work,
+candidate and batch memory cleanup, cold validation and same-owner recovery,
+mutation revisions/replay, compaction and flushed reconstruction, persisted
+immutable objects, complete held-PIT responses/tokens, and truly empty remote
+bootstrap. The source inventory and current verification state are maintained
+in [acceptance-inventory.md](acceptance-inventory.md).
+
+The previous `TESTED_E = 6773eb583d1a8d74ef7a58d50775520f301a27d6`
+(tree `b92f903cb090dc6245bacacb68f0686118d000bc`) and its green runs are
+historical. Their tests omitted required observations, and their results must
+not be relabelled as qualification of the strengthened source. Full local
+T01–T07, QA01–QA19, both coverage regimes, and fresh hosted CI observation
+remain assigned to the coding agent after the corrected source is ready.
+
+Sections 1–5h below are the chronological record of earlier checkpoints. Their
+checkpoint-local status statements and measurements are preserved for
+provenance; this section and the current inventory govern the review amendment.
+PR #140 remains draft and unmerged. No performance measurement is claimed.
 
 ## 1. Identities
 
@@ -17,9 +47,9 @@ It is not acceptance, not a completion claim, and not a performance result.
 | Toolchains used | `cargo 1.98.1 (797e8a9bc 2026-08-05)`, `cargo 1.85.0 (d73d2caf9 2024-12-31)` |
 | `cargo-llvm-cov` | 0.9.1 (present, not exercised for this candidate) |
 
-`TESTED_E` is **not** frozen: `LOCAL_READY` is false because mandatory bodies are
-missing, so no terminal candidate exists. The commit containing this report is a
-working-tree checkpoint, not a tested acceptance identity.
+At the original checkpoint summarized by this identity table, `TESTED_E` was
+not frozen because mandatory bodies were missing. Later historical identities
+and execution are recorded in §5g/§5h; the review amendment is governed by §0.
 
 ## 2. What is implemented
 
@@ -433,30 +463,19 @@ The service-session trap removed the exact captured task container and confirmed
 its absence; no task-owned workspace directories remain; the implementation
 worktree is retained and the foreign untracked PERF-06-B artifact is untouched.
 
-## 6. Open items and blockers
+## 6. Current open work
 
-**Resolved:** the complete implementation and acceptance inventory now passes.
-Remaining non-local items only: hosted CI observation and independent review.
+The required test bodies exist; there are no missing-body implementation tasks.
+The coding agent must verify the review corrections, apply any necessary small
+fixes within the accepted design, then qualify one final source with T01–T07,
+QA01–QA19, both workspace coverage regimes, and hosted CI read-back. A prior
+green run does not close any invalidated current-source gate. Independent
+acceptance remains open until that evidence is reviewed.
 
-_Legacy list retained for provenance:_
+## 7. Current teardown record
 
-1. Implement the 16 missing library bodies: F08, Q01-Q08, M01-M06, P01.
-2. Create `tests/common/perf07e.rs` and the I01/I02/RF01 bodies with their exact
-   lifecycle schedules and counters.
-3. Freeze `TESTED_E`, then run T01-T07 and QA01-QA19 including both coverage
-   regimes.
-4. Run the pinned RustFS terminal group once RF01 exists.
-5. ~~Confirm the two `D29` judgement calls~~ — **superseded/closed**: the repair
-   amendment §6.1/C10 fixes the `document-only postings` context and the semantic
-   validation order, and both are implemented. No confirmation is requested.
-6. Obtain independent review; this report does not self-approve.
-
-See §5a for the repair-and-completion progress, the exact remaining delta, and
-the commands executed on the checkpoint source.
-
-## 7. Teardown
-
-The task worktree is retained (it holds the implementation). No service container
-was created. The original user checkout is unmodified apart from the pre-existing
-foreign untracked file. Disk-usage cleanup is evaluated separately per the
-repository maintenance rule.
+The review correction work did not start a RustFS service. The coding agent's
+new service session must record its own captured container identity, cleanup,
+and task-workspace absence checks. The historical session teardown in §5h
+applies only to that earlier session. The existing user checkout and unrelated
+artifacts are preserved.

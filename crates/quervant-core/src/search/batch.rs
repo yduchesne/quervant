@@ -1437,11 +1437,106 @@ mod perf07e_q06 {
         ]
     }
 
+    fn expected_fields(key: &str) -> Vec<(String, FieldValues)> {
+        let (values, n) = match key {
+            "b" => (vec!["alpha gamma"], 10),
+            "d" => (vec!["alpha beta", "gamma alpha"], 10),
+            "a" => (vec!["alpha alpha beta"], 30),
+            other => panic!("unexpected Q06 key {other}"),
+        };
+        let lexical = FieldValues::Multi(
+            values
+                .into_iter()
+                .map(|value| FieldValue::Text(value.to_owned()))
+                .collect(),
+        );
+        vec![
+            ("d".to_owned(), lexical.clone()),
+            ("f".to_owned(), lexical.clone()),
+            ("n".to_owned(), FieldValues::Single(FieldValue::I64(n))),
+            ("p".to_owned(), lexical),
+        ]
+    }
+
+    fn assert_slot_success(slot: usize, response: &SearchResponse) {
+        assert_eq!(response.total_hits, 3, "slot {} total", slot + 1);
+        assert!(response.next_cursor.is_none(), "slot {} cursor", slot + 1);
+        match slot {
+            0 | 2 | 5 => {
+                assert!(
+                    response.aggregation.is_none(),
+                    "slot {} aggregation",
+                    slot + 1
+                );
+                assert_eq!(response.hits.len(), 3, "slot {} hit count", slot + 1);
+                let expected = [
+                    ("b", bm25_oracle(1, 2)),
+                    ("d", bm25_oracle(2, 4)),
+                    ("a", bm25_oracle(2, 3)),
+                ];
+                for (hit, (key, score)) in response.hits.iter().zip(expected) {
+                    assert_eq!(hit.key.as_str(), key, "slot {} key", slot + 1);
+                    assert_eq!(
+                        hit.fields,
+                        expected_fields(key),
+                        "slot {} key {key} complete projection",
+                        slot + 1
+                    );
+                    if slot == 2 {
+                        // The public batch contract narrows the independent f64
+                        // BM25 oracle to f32 exactly once.
+                        assert_eq!(
+                            hit.score.expect("scored frequency slot").to_bits(),
+                            (score as f32).to_bits(),
+                            "slot 3 key {key}"
+                        );
+                    } else {
+                        assert_eq!(hit.score, None, "slot {} key {key} score", slot + 1);
+                    }
+                }
+            }
+            3 => {
+                assert!(response.hits.is_empty(), "CountOnly has no hits");
+                let aggregation = response.aggregation.as_ref().expect("slot 4 aggregation");
+                assert_eq!(aggregation.groups.len(), 1);
+                assert_eq!(aggregation.groups[0].key, vec![0]);
+                assert!(aggregation.groups[0].components.is_empty());
+                assert_eq!(
+                    aggregation.groups[0].metrics,
+                    vec![crate::contract::aggregation::AggregationMetricValue::Sum(
+                        crate::contract::aggregation::NumericAggregate::Signed(50)
+                    )]
+                );
+                assert!(aggregation.groups[0].frequencies.is_none());
+            }
+            other => panic!("slot {} is not a successful Q06 slot", other + 1),
+        }
+    }
+
+    fn assert_slot_capability_error(slot: usize, error: &QueryError) {
+        let (field, required, available) = match slot {
+            1 => ("d", PostingsDetail::DocsAndFreqs, PostingsDetail::Docs),
+            4 => ("f", PostingsDetail::Positions, PostingsDetail::DocsAndFreqs),
+            other => panic!("slot {} is not a failing Q06 slot", other + 1),
+        };
+        assert_eq!(
+            error,
+            &QueryError::InvalidQuery(InvalidQueryReason::UnsupportedPostingsDetail {
+                field: field.to_owned(),
+                required,
+                available,
+            }),
+            "slot {} complete capability error",
+            slot + 1
+        );
+    }
+
     #[test]
     fn perf07e_q06_batch_detail_errors_and_aggregation() {
         let (directory, snapshot) = corpus();
         let generation = snapshot.generation();
         let view = snapshot.view_ordinal();
+        assert_eq!((generation, view), (Some(1), 0), "committed Q06 fixture");
         let registry = registry();
         let schema = schema();
         let requests = slot_requests();
@@ -1494,71 +1589,21 @@ mod perf07e_q06 {
         let results = response.results();
         assert_eq!(results.len(), 6, "six ordered slots");
         // Slots 1, 3, 6 succeed; 2 and 5 fail locally; 4 counts with aggregation.
-        for slot in [0usize, 2, 5] {
+        for slot in [0usize, 2, 3, 5] {
             match &results[slot] {
                 crate::contract::batch::PerQueryOutcome::Success(success) => {
-                    assert_eq!(
-                        success
-                            .hits
-                            .iter()
-                            .map(|hit| hit.key.as_str())
-                            .collect::<Vec<_>>(),
-                        vec!["b", "d", "a"],
-                        "slot {slot}"
-                    );
-                    assert_eq!(success.total_hits, 3);
-                    assert!(success.aggregation.is_none());
-                    if slot == 2 {
-                        // Scored frequency field: independent f64 oracle narrowed to
-                        // the public batch f32 contract.
-                        let expected = [bm25_oracle(1, 2), bm25_oracle(2, 4), bm25_oracle(2, 3)];
-                        for (hit, expected) in success.hits.iter().zip(expected) {
-                            assert_eq!(
-                                hit.score.expect("scored").to_bits(),
-                                (expected as f32).to_bits(),
-                                "slot 3 key {}",
-                                hit.key.as_str()
-                            );
-                        }
-                    } else {
-                        for hit in &success.hits {
-                            assert_eq!(hit.score, None, "slot {slot} keeps None scores");
-                        }
-                    }
+                    assert_slot_success(slot, success);
                 }
                 other => panic!("slot {slot} must succeed, got {other:?}"),
             }
         }
         for slot in [1usize, 4] {
             match &results[slot] {
-                crate::contract::batch::PerQueryOutcome::Failure(
-                    crate::contract::error::QueryError::InvalidQuery(
-                        crate::contract::error::InvalidQueryReason::UnsupportedPostingsDetail {
-                            ..
-                        },
-                    ),
-                ) => {}
+                crate::contract::batch::PerQueryOutcome::Failure(error) => {
+                    assert_slot_capability_error(slot, error);
+                }
                 other => panic!("slot {slot} must be a local capability error, got {other:?}"),
             }
-        }
-        match &results[3] {
-            crate::contract::batch::PerQueryOutcome::Success(success) => {
-                assert!(success.hits.is_empty());
-                assert!(success.next_cursor.is_none());
-                assert_eq!(success.total_hits, 3);
-                let aggregation = success.aggregation.as_ref().expect("slot 4 aggregation");
-                assert_eq!(aggregation.groups.len(), 1);
-                assert_eq!(aggregation.groups[0].key, vec![0]);
-                assert!(aggregation.groups[0].components.is_empty());
-                assert_eq!(
-                    aggregation.groups[0].metrics,
-                    vec![crate::contract::aggregation::AggregationMetricValue::Sum(
-                        crate::contract::aggregation::NumericAggregate::Signed(50)
-                    )]
-                );
-                assert!(aggregation.groups[0].frequencies.is_none());
-            }
-            other => panic!("slot 4 must succeed, got {other:?}"),
         }
         // Response metadata is unchanged before/after the batch.
         assert_eq!(snapshot.generation(), generation);
@@ -1584,14 +1629,17 @@ mod perf07e_q06 {
             let result = execute_slot(&searcher, request, &NeverCancel, &mut meter, None);
             match (expected_slots[index], result) {
                 (Some(expected), Ok((response, retained))) => {
+                    assert_slot_success(index, &response);
                     assert_eq!(retained, expected, "slot {} retained", index + 1);
                     assert_eq!(meter.memory.current() - before, expected);
                     assert_eq!(response_bytes(&response).expect("size"), expected);
                     total += expected;
-                    meter.memory.release_memory(retained).expect("release");
+                    drop(response);
+                    meter.memory.release_memory(expected).expect("release");
                     assert_eq!(meter.memory.current(), 0, "slot {} released", index + 1);
                 }
-                (None, Err(_)) => {
+                (None, Err(SearchError::Query(error))) => {
+                    assert_slot_capability_error(index, &error);
                     assert_eq!(
                         meter.memory.current(),
                         0,
@@ -1605,6 +1653,8 @@ mod perf07e_q06 {
             }
         }
         assert_eq!(total, 3446 + 36 * f, "combined retained bytes");
+        assert_eq!(snapshot.generation(), generation, "after all private slots");
+        assert_eq!(snapshot.view_ordinal(), view, "after all private slots");
         drop(snapshot);
         drop(directory);
         let _ = segment_value_marker::STATE_SINGLE;

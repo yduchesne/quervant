@@ -2041,7 +2041,7 @@ impl IndexWriter {
     /// exactly the pre-call state - not merely that one counter is unchanged.
     #[cfg(test)]
     #[must_use]
-    fn state_snapshot(&self) -> WriterStateSnapshot {
+    pub(crate) fn state_snapshot(&self) -> WriterStateSnapshot {
         WriterStateSnapshot {
             generation: self.generation(),
             journal: self
@@ -2196,7 +2196,7 @@ impl std::fmt::Debug for IndexWriter {
 /// A complete snapshot of every mutable writer field (test-only).
 #[cfg(test)]
 #[derive(Debug, Clone, PartialEq)]
-struct WriterStateSnapshot {
+pub(crate) struct WriterStateSnapshot {
     generation: Option<u64>,
     journal: Vec<(DocumentKey, u64, Option<MutationLocation>)>,
     admitted: BTreeMap<DocumentKey, (u64, KeyStatus)>,

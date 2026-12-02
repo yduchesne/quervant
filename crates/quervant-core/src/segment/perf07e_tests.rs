@@ -1740,17 +1740,31 @@ fn perf07e_w01_writer_omission_norms_and_values() {
                         }
                     }
                     PostingsDetail::Positions => {
-                        for (term, expected) in [
-                            ("alpha", &corpus.alpha_occurrences),
-                            ("beta", &corpus.beta_occurrences),
-                            ("gamma", &corpus.gamma_occurrences),
+                        for (term, expected, expected_frequencies) in [
+                            (
+                                "alpha",
+                                &corpus.alpha_occurrences,
+                                vec![(0u64, 2u64), (1, 1), (3, 2)],
+                            ),
+                            (
+                                "beta",
+                                &corpus.beta_occurrences,
+                                vec![(0, 1), (2, 1), (3, 1)],
+                            ),
+                            (
+                                "gamma",
+                                &corpus.gamma_occurrences,
+                                vec![(1, 1), (2, 2), (3, 1)],
+                            ),
                         ] {
                             let mut cursor = reader
                                 .postings(field_id, term)
                                 .expect("postings")
                                 .expect("term");
                             let mut seen = Vec::new();
+                            let mut frequencies = Vec::new();
                             while let Some(posting) = cursor.next().expect("next") {
+                                frequencies.push((posting.doc_id, posting.freq));
                                 seen.push((
                                     posting.doc_id,
                                     posting
@@ -1769,6 +1783,11 @@ fn perf07e_w01_writer_omission_norms_and_values() {
                                 ));
                             }
                             assert_eq!(&seen, expected, "{} {detail:?} {term}", corpus.label);
+                            assert_eq!(
+                                frequencies, expected_frequencies,
+                                "{} {detail:?} field {name} {term} true frequencies",
+                                corpus.label
+                            );
                         }
                     }
                 }
@@ -3620,6 +3639,7 @@ fn perf07e_f08_detail_limits_certificates_and_owners() {
         let budget = MetadataBudget::new(capacity);
         assert_eq!(budget.used(), 0);
         let (reader, _state) = admit(frequency_fixture(PostingsDetail::Docs), limits, &budget);
+        let baseline = budget.used();
         for attempt in 0..2 {
             reset_observations();
             let mut cursor = reader.doc_ids(0, "alpha").expect("doc ids").expect("term");
@@ -3627,9 +3647,13 @@ fn perf07e_f08_detail_limits_certificates_and_owners() {
             assert_eq!(e_observations(), (2, 0), "Docs {attempt}");
             assert_eq!(b_observations(), (0, 0, 0, 0, 0, 0, 0, 0), "Docs {attempt}");
             assert_eq!(occurrence_observations(), (0, 0), "Docs {attempt}");
+            assert_eq!(budget.used(), baseline, "Docs {attempt} keeps baseline");
+            drop(cursor);
+            assert_eq!(budget.used(), baseline, "Docs {attempt} cursor released");
         }
         drop(reader);
         drop(_state);
+        assert_eq!(budget.used(), 0, "Docs owner released");
     }
 
     // ---- DocsAndFreqs document-ID views read frequencies only. ----
@@ -3640,6 +3664,7 @@ fn perf07e_f08_detail_limits_certificates_and_owners() {
             limits,
             &budget,
         );
+        let baseline = budget.used();
         for attempt in 0..2 {
             reset_observations();
             let mut cursor = reader.doc_ids(0, "alpha").expect("doc ids").expect("term");
@@ -3650,9 +3675,14 @@ fn perf07e_f08_detail_limits_certificates_and_owners() {
                 (0, 0, 0, 1, 0, 0, 0, 0),
                 "DF {attempt} ordinary finish but no positional fact"
             );
+            assert_eq!(occurrence_observations(), (0, 0), "DF {attempt}");
+            assert_eq!(budget.used(), baseline, "DF {attempt} keeps baseline");
+            drop(cursor);
+            assert_eq!(budget.used(), baseline, "DF {attempt} cursor released");
         }
         drop(reader);
         drop(_state);
+        assert_eq!(budget.used(), 0, "DF owner released");
     }
 
     // ---- Healthy Positions owner: first traversal, warm repeat, full read. ----
@@ -3663,6 +3693,7 @@ fn perf07e_f08_detail_limits_certificates_and_owners() {
             limits,
             &budget,
         );
+        let baseline = budget.used();
 
         reset_observations();
         let mut cursor = reader.doc_ids(0, "alpha").expect("doc ids").expect("term");
@@ -3674,12 +3705,18 @@ fn perf07e_f08_detail_limits_certificates_and_owners() {
             (0, 0),
             "P first allocates no occurrences"
         );
+        drop(cursor);
+        let with_table = budget.used();
+        assert!(with_table > baseline, "P first retains one charged table");
 
         reset_observations();
         let mut cursor = reader.doc_ids(0, "alpha").expect("doc ids").expect("term");
         assert_eq!(drain_cursor(&mut cursor), vec![0, 1]);
         assert_eq!(e_observations(), (0, 2), "P repeat keeps frequency work");
         assert_eq!(b_observations(), (0, 0, 1, 0, 0, 0, 0, 0), "P repeat");
+        assert_eq!(occurrence_observations(), (0, 0), "P repeat");
+        assert_eq!(budget.used(), with_table, "P repeat reuses the table");
+        drop(cursor);
 
         reset_observations();
         let mut full = reader
@@ -3693,10 +3730,15 @@ fn perf07e_f08_detail_limits_certificates_and_owners() {
         assert_eq!(components, 20, "full read keeps every position");
         assert_eq!(e_observations(), (0, 2), "full read frequencies");
         assert_eq!(b_observations(), (20, 20, 0, 1, 0, 0, 0, 0), "full read");
-        drop(cursor);
         drop(full);
+        assert_eq!(
+            budget.used(),
+            with_table,
+            "full read retains the same table"
+        );
         drop(reader);
         drop(_state);
+        assert_eq!(budget.used(), 0, "healthy P owner released");
     }
 
     // ---- Partial, no-EOF and cancellation histories, each on a fresh owner. ----
@@ -3712,6 +3754,7 @@ fn perf07e_f08_detail_limits_certificates_and_owners() {
             limits,
             &budget,
         );
+        let baseline = budget.used();
         reset_observations();
         let mut cursor = reader.doc_ids(0, "alpha").expect("doc ids").expect("term");
         match history {
@@ -3738,6 +3781,8 @@ fn perf07e_f08_detail_limits_certificates_and_owners() {
                     (15, 15, 0, 0, 0, 0, 0, 0),
                     "{label} after cancellation"
                 );
+                assert_eq!(occurrence_observations(), (0, 0), "{label} cancelled");
+                assert_eq!(budget.used(), baseline, "{label} cancelled baseline");
                 assert_eq!(
                     cursor
                         .next_with(&crate::analysis::NeverCancel)
@@ -3761,7 +3806,14 @@ fn perf07e_f08_detail_limits_certificates_and_owners() {
                 );
             }
         }
+        assert_eq!(occurrence_observations(), (0, 0), "{label} before recovery");
+        assert_eq!(budget.used(), baseline, "{label} unpublished baseline");
         drop(cursor);
+        assert_eq!(
+            budget.used(),
+            baseline,
+            "{label} interrupted cursor released"
+        );
 
         // Fresh cursor on the same owner must revalidate from cold.
         reset_observations();
@@ -3777,6 +3829,7 @@ fn perf07e_f08_detail_limits_certificates_and_owners() {
         drop(fresh);
         drop(reader);
         drop(_state);
+        assert_eq!(budget.used(), 0, "{label} owner released after recovery");
     }
 
     // ---- Real late error on the adaptive Positions payload. ----
@@ -3816,11 +3869,14 @@ fn perf07e_f08_detail_limits_certificates_and_owners() {
     {
         let budget = MetadataBudget::new(capacity);
         let (reader, _state) = admit(corrupted.clone(), limits, &budget);
+        let baseline = budget.used();
         reset_observations();
         let mut cursor = reader.doc_ids(0, "alpha").expect("doc ids").expect("term");
         assert_eq!(cursor.next().expect("first").expect("some").doc_id, 0);
         assert_eq!(e_observations(), (0, 1), "error history first");
         assert_eq!(b_observations(), (15, 15, 0, 0, 0, 0, 0, 0));
+        assert_eq!(occurrence_observations(), (0, 0));
+        assert_eq!(budget.used(), baseline, "error history accepted prefix");
         match cursor.next() {
             Err(crate::segment::SegmentError::ZeroFrequency { doc_id }) => {
                 assert_eq!(doc_id, 1);
@@ -3830,6 +3886,7 @@ fn perf07e_f08_detail_limits_certificates_and_owners() {
         assert_eq!(e_observations(), (0, 2), "error history");
         assert_eq!(b_observations(), (15, 15, 0, 0, 0, 0, 0, 0));
         assert_eq!(occurrence_observations(), (0, 0));
+        assert_eq!(budget.used(), baseline, "ZeroFrequency leaves baseline");
         match cursor.next() {
             Err(crate::segment::SegmentError::Truncated {
                 context,
@@ -3841,7 +3898,16 @@ fn perf07e_f08_detail_limits_certificates_and_owners() {
             }
             other => panic!("expected the truncated doc delta, got {other:?}"),
         }
+        assert_eq!(
+            e_observations(),
+            (0, 2),
+            "truncated retry changes no counters"
+        );
+        assert_eq!(b_observations(), (15, 15, 0, 0, 0, 0, 0, 0));
+        assert_eq!(occurrence_observations(), (0, 0));
+        assert_eq!(budget.used(), baseline, "Truncated leaves baseline");
         drop(cursor);
+        assert_eq!(budget.used(), baseline, "failed cursor released");
 
         // A retry on the same corrupted owner repeats the same failure and still
         // publishes nothing.
@@ -3856,9 +3922,13 @@ fn perf07e_f08_detail_limits_certificates_and_owners() {
         }
         assert_eq!(e_observations(), (0, 2), "retry");
         assert_eq!(b_observations(), (15, 15, 0, 0, 0, 0, 0, 0), "retry");
+        assert_eq!(occurrence_observations(), (0, 0), "retry");
+        assert_eq!(budget.used(), baseline, "failed same-owner retry baseline");
         drop(retry);
+        assert_eq!(budget.used(), baseline, "retry cursor released");
         drop(reader);
         drop(_state);
+        assert_eq!(budget.used(), 0, "corrupted owner released");
     }
     {
         // A separate healthy owner recovers fully.
@@ -3877,6 +3947,7 @@ fn perf07e_f08_detail_limits_certificates_and_owners() {
         drop(cursor);
         drop(reader);
         drop(_state);
+        assert_eq!(budget.used(), 0, "separate healthy recovery owner released");
     }
 
     // ---- Sibling Fields, independent identical-bytes owner, last-owner release. ----
@@ -3909,6 +3980,7 @@ fn perf07e_f08_detail_limits_certificates_and_owners() {
     assert_eq!(e_observations(), (0, 2), "A.f");
     assert_eq!(b_observations(), (0, 0, 0, 1, 0, 0, 0, 0), "A.f");
     assert_eq!(occurrence_observations(), (0, 0));
+    assert_eq!(budget_a.used(), baseline_a, "A.f leaves the baseline");
     // Positions field is a different real extent and starts cold.
     reset_observations();
     let mut p_cursor = reader_a
@@ -3928,6 +4000,7 @@ fn perf07e_f08_detail_limits_certificates_and_owners() {
     assert_eq!(drain_cursor(&mut p_repeat), vec![0, 1]);
     assert_eq!(e_observations(), (0, 2), "A.p repeat");
     assert_eq!(b_observations(), (0, 0, 1, 0, 0, 0, 0, 0), "A.p repeat");
+    assert_eq!(occurrence_observations(), (0, 0), "A.p repeat");
     // An independently admitted owner from identical bytes cannot borrow the fact.
     let (reader_b, state_b) = admit(mixed.clone(), limits, &budget_b);
     reset_observations();
@@ -3954,6 +4027,7 @@ fn perf07e_f08_detail_limits_certificates_and_owners() {
     // ---- Last-owner release with two readers over one retained state. ----
     {
         let budget = MetadataBudget::new(capacity);
+        assert_eq!(budget.used(), 0);
         let bytes = frequency_fixture(PostingsDetail::Positions);
         let state = super::reader::VerifiedSegmentState::build_cached(
             std::sync::Arc::new(bytes),
@@ -3969,7 +4043,9 @@ fn perf07e_f08_detail_limits_certificates_and_owners() {
         reset_observations();
         let mut cursor = first.doc_ids(0, "alpha").expect("doc ids").expect("term");
         assert_eq!(drain_cursor(&mut cursor), vec![0, 1]);
+        assert_eq!(e_observations(), (0, 2), "first reader");
         assert_eq!(b_observations(), (20, 20, 0, 1, 1, 1, 0, 0), "first reader");
+        assert_eq!(occurrence_observations(), (0, 0), "first reader");
         drop(cursor);
         let with_table = budget.used();
         assert!(with_table > admitted_charge, "one table admission charged");
@@ -3978,6 +4054,12 @@ fn perf07e_f08_detail_limits_certificates_and_owners() {
             budget.used(),
             with_table,
             "second reader retains the charge"
+        );
+        drop(state);
+        assert_eq!(
+            budget.used(),
+            with_table,
+            "only the second reader retains the owner"
         );
         reset_observations();
         let mut cursor = second.doc_ids(0, "alpha").expect("doc ids").expect("term");
@@ -3988,10 +4070,10 @@ fn perf07e_f08_detail_limits_certificates_and_owners() {
             (0, 0, 1, 0, 0, 0, 0, 0),
             "second reader warm"
         );
+        assert_eq!(occurrence_observations(), (0, 0), "second reader warm");
         drop(cursor);
         assert_eq!(budget.used(), with_table);
         drop(second);
-        drop(state);
         assert_eq!(budget.used(), 0, "last owner releases everything");
     }
 
@@ -4003,6 +4085,7 @@ fn perf07e_f08_detail_limits_certificates_and_owners() {
             limits,
             &budget,
         );
+        let baseline = budget.used();
         {
             let _guard = crate::segment::postings::perf07b_observation::FaultGuard::
                 refuse_before_table_allocate();
@@ -4011,15 +4094,22 @@ fn perf07e_f08_detail_limits_certificates_and_owners() {
             assert_eq!(drain_cursor(&mut cursor), vec![0, 1]);
             assert_eq!(e_observations(), (0, 2), "refusal frequencies");
             assert_eq!(b_observations(), (20, 20, 0, 1, 0, 0, 1, 0), "refusal");
+            assert_eq!(occurrence_observations(), (0, 0), "refusal");
+            assert_eq!(budget.used(), baseline, "refusal leaves baseline");
         }
+        assert_eq!(budget.used(), baseline, "refused cursor released");
         reset_observations();
         let mut cursor = reader.doc_ids(0, "alpha").expect("doc ids").expect("term");
         assert_eq!(drain_cursor(&mut cursor), vec![0, 1]);
         assert_eq!(e_observations(), (0, 2), "sticky frequencies");
         assert_eq!(b_observations(), (20, 20, 0, 1, 0, 0, 0, 0), "sticky");
+        assert_eq!(occurrence_observations(), (0, 0), "sticky");
+        assert_eq!(budget.used(), baseline, "sticky refusal leaves baseline");
         drop(cursor);
+        assert_eq!(budget.used(), baseline, "sticky cursor released");
         drop(reader);
         drop(_state);
+        assert_eq!(budget.used(), 0, "refused owner released");
     }
 
     // ---- Decoded-entry limits on the public Docs facade. ----
@@ -4395,6 +4485,7 @@ fn admit(
     SegmentReader,
     std::sync::Arc<super::reader::VerifiedSegmentState>,
 ) {
+    assert_eq!(budget.used(), 0, "fresh owner starts with an empty budget");
     let state = super::reader::VerifiedSegmentState::build_cached(
         std::sync::Arc::new(bytes),
         limits,
@@ -4402,6 +4493,7 @@ fn admit(
     )
     .expect("cache build")
     .expect("budget admits the owner");
+    assert!(budget.used() > 0, "admitted owner baseline is charged");
     let reader = SegmentReader::from_shared(std::sync::Arc::clone(&state));
     (reader, state)
 }
