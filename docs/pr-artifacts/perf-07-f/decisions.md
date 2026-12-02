@@ -26,4 +26,7 @@
 | D20 | Pinned service startup | Healthy on the first probe in both sessions. |
 | D21 | Container cleanup | `podman rm --force --volumes` by exact ID, then a responsive-runtime full-ID listing proving that exact ID is absent; `cleanup_failed=0`. |
 | D22 | Docs/evidence updated after the terminal gates | The follow-up commit touches only Markdown under `docs/`; it is mapped to TESTED_F `30aa950`, not presented as a new tested source commit. |
-| D26 | All local and remote gates now pass; only hosted CI is absent | Final status is `PERF07_F_COMPLETE_PENDING_CI`; the next concrete action is to open the PR and observe CI for this head. |
+| D14 | Three acceptance rows were reported as residual rather than completed: Q03 forced collision, R03 contention/poison and X04 measured parity | Completed all three under the existing design: test-only fingerprint-override and lock-hold/lock-poison seams, forced-collision identity comparison through the F path, B/B3 contention and poison histories with canonical-diagnosis assertions, and full bounded-vs-materialized cancellation parity at every ordinal. |
+| D22 | Evidence updated after the terminal gates | The follow-up commit touches only Markdown under `docs/`; it is mapped to TESTED_F `7d6e563`, not presented as a new tested source commit. |
+| D03 | An earlier docs-only `git add` accidentally staged an unrelated untracked file | Returned it to untracked and preserved its on-disk content. |
+| D26 | All local and remote gates pass on TESTED_F `7d6e563`; only hosted CI is absent | Final status is `PERF07_F_COMPLETE_PENDING_CI`; the concrete next action is to push `dev/perf-07-f` and open the PR so CI runs on this head. |

@@ -8,14 +8,19 @@ Execution contract: `/mnt/c/Users/yduchesne/Downloads/PERF07F_DETAILED_IMPLEMENT
 - Base: `91359dbabbb4d815920fb9c1d3d6308fe91eddcf` (tree
   `ad4e2eb49529eb2936b1ab0d80fdf4ae1352263c`), the merge commit of PR #140
   (PERF-07-E). This is the assumed post-E source baseline (D01).
-- **TESTED_F = `30aa95019067996f98cde7b24ec987122a4e1eea`** (tree
-  `34eaa4d480f479d8b31a7ec4539245ac043ed58b`). Every terminal gate below ran on
-  this frozen candidate with a clean tracked worktree.
+- **TESTED_F = `7d6e563f6998bccb8af1938ad30395a43ab13f46`** (tree
+  `45c92c855840d2d2ec6c7833b69c263856633b00`). Every terminal gate below ran on
+  this frozen candidate with a clean tracked worktree. The previous candidate
+  `30aa950` (tree `34eaa4d`) is superseded: the three acceptance rows below were
+  missing there and were added test-only.
 - Pre-existing unrelated untracked file left untouched:
   `docs/pr-artifacts/perf-06-b/evidence/f2-ci-status.txt` (D03).
 - The later evidence/report commit that updates this document changes only
   Markdown under `docs/`; it is mapped to the tested source identity above (D22)
   and was not re-qualified as new source.
+- The unrelated untracked file `docs/pr-artifacts/perf-06-b/evidence/f2-ci-status.txt`
+  was accidentally staged by an earlier docs-only `git add`; it was returned to
+  untracked and its on-disk content is preserved (D03).
 
 ## Toolchains
 
@@ -143,25 +148,53 @@ families, boundary corpus, masks, streaming corpus, corruption helper,
   256 and a byte cap of 32895 both win over that refusal, and a fixed
   1_000_000-byte cap recovers with `total_hits=257` and a 101-entry heap.
 
+## The three acceptance rows closed on TESTED_F
+
+1. **Q03 forced collision (through the F path).** A `cfg(test)`-only fingerprint
+   override forces `doc-0019` and `doc-0018` to retain the same 64-bit prefilter
+   while their bytes differ. The bounded producer is admitted
+   (`topk_admissions == 1`, `materialized_leaf_entries == 0`), the
+   `hash_collision_exact_checks` witness is positive (a full raw-key comparison
+   really ran), both identities are kept and `total_hits` is the exact 20. The
+   complete response equals the forced-materialized control, and the control also
+   performs the exact comparison. Exact-duplicate handling is asserted through
+   the same compact policy seam: an equal hash with different bytes is not a
+   duplicate, and equal hash with equal bytes returns the exact
+   `duplicate live document key across segments` diagnosis.
+2. **R03 contention and poison histories.** The B (postings-validation) cache is
+   exercised under a held lock and under a poisoned mutex: both are ordinary
+   non-blocking admission misses for `prepared_doc_freq_for_streaming`, and the
+   canonical materialized traversal still returns its authoritative 40-row
+   result. The B3 fingerprint cache is exercised the same way: contention is a
+   miss that leaves the `Ready` directory intact, and poison is a miss for
+   `ready_key_identity` while the authoritative `bind_key_identity` reports the
+   exact canonical diagnosis (`doc key identity` /
+   `fingerprint cache lock poisoned`). The existing optional-table refusal row is
+   retained.
+3. **X04 measured cancellation parity.** The healthy bounded and
+   forced-materialized cancellation counts are measured independently on the same
+   warm, stable owner and request and required to be equal with `0 < P <= 4096`.
+   The exact typed error and the stopping poll count are then compared at every
+   ordinal `1..=P`, together with pre-cancel, ordinal `P + 1`, same-owner
+   recovery, a full multi-block corpus (257), a partial-tail corpus (20), a
+   masked `N != M` corpus (`P=20`, `M=13`, `N=30`) and both positional and true
+   `Docs` CountOnly cases. Measured `P` (identical in both arms):
+   `topk-full-block-257=536`, `topk-partial-tail-20=58`,
+   `topk-masked-n-ne-m=72`, `count-positional=527`, `count-docs=783`.
+
+All three additions are test-only: every new seam is `#[cfg(test)]` and the
+production executor, readers and codecs are unchanged.
+
 ## Residual scope notes (not gate failures)
 
-1. `perf07f_q03`/`q04`/`q05` cover ties, missing/null ranks, both duplicate
-   strategies, failure-without-partial-response, recovery, held-PIT visibility,
-   CountOnly on p/f/d and cursor continuation, but do not separately construct a
-   forced hash collision, an ExactSet B3 refusal, or a mixed ready/fallback
-   segment pair; the fixed four-view I01/RF01 corpora are single- and two-segment
-   respectively.
-2. `perf07f_r03` exercises cold→warm proof, Docs and legacy refusals, fresh vs
-   consumed vs interrupted cursors, a distinct equal-byte owner, forced
-   validation, a zero metadata account, an optional-table refusal and
-   split/adaptive/E positional owners. Cache contention and poison injection are
-   left to the existing PERF-07-B bodies, which remain mandatory regressions.
-3. `perf07f_x04` asserts a bounded poll count `0 < P <= 4096`, that every ordinal
-   `1..=P` returns `Cancelled` for both the count and warm Top-K arms, and that
-   `P+1` succeeds; it does not compare every ordinal against an independently
-   measured materialized poll count.
-4. No timing, throughput, RSS or latency measurement exists. F is structural
+1. No timing, throughput, RSS or latency measurement exists. F is structural
    acceptance only; PERF-07-I owns performance qualification.
+2. A genuinely live cross-segment duplicate cannot be produced by the supported
+   writer (an existing key becomes a new version and the old one is dead), so the
+   duplicate *rejection* assertion runs through the same compact policy seam used
+   by the F candidate body rather than through a hand-corrupted manifest.
+3. Cache contention/poison is injected with narrow `cfg(test)` lock helpers on a
+   task-owned owner; it is not a real concurrent-writer stress campaign.
 
 ## Source audit
 

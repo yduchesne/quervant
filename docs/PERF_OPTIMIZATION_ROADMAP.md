@@ -1030,11 +1030,17 @@ schedule; the real RustFS `perf07f_rf01...` body passes against the pinned image
 with provider segment-request pairs `(1,1)`, `(2,2)`, `(1,1)`; the literal §5.3
 strict logical boundaries and the §5.5 PF01–PF08 paired-fault schedule (including
 the real candidate-byte refusal) pass through the private evaluator. Both pinned
-toolchains, both feature regimes, whole-workspace Lines coverage 94.24% default /
-93.90% all-features, docs and benchmark-adapter QA pass on the frozen candidate
-`30aa95019067996f98cde7b24ec987122a4e1eea` (tree
-`34eaa4d480f479d8b31a7ec4539245ac043ed58b`). Disposition:
-`PERF07_F_COMPLETE_PENDING_CI`: hosted CI has not run because no PR was opened.
+toolchains, both feature regimes, whole-workspace Lines coverage 94.25% default /
+93.92% all-features, docs and benchmark-adapter QA pass on the frozen candidate
+`7d6e563f6998bccb8af1938ad30395a43ab13f46` (tree
+`45c92c855840d2d2ec6c7833b69c263856633b00`). A forced document-key fingerprint
+collision is resolved by full raw-key comparison through the bounded F path with
+a response identical to the materialized control; the B and B3 contention and
+poison histories assert ordinary admission misses plus the exact canonical
+diagnosis; and cancellation parity is measured independently for both arms
+(`P` = 536/58/72 Top-K and 527/783 count, equal per arm) and compared at every
+ordinal `1..=P`. Disposition: `PERF07_F_COMPLETE_PENDING_CI`: hosted CI has not
+run because the branch is not yet pushed as a PR.
 See
 [implementation and verification](pr-artifacts/perf-07-f/implementation-and-verification.md),
 [decisions](pr-artifacts/perf-07-f/decisions.md) and

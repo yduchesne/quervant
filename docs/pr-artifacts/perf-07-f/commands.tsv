@@ -16,8 +16,8 @@ QA07	cargo +stable test --workspace --all-targets	PASS (0 failures)	quervant-cor
 QA08	cargo +stable test --workspace --all-targets --all-features	PASS (0 failures)	-
 QA09	cargo +1.85.0 test --workspace --all-targets	PASS (0 failures)	-
 QA10	cargo +1.85.0 test --workspace --all-targets --all-features	PASS (0 failures)	-
-QA11	cargo +stable llvm-cov --workspace --all-targets --fail-under-lines 85	PASS	Lines 94.24% (Regions 94.54%, Functions 88.89%)
-QA12	cargo +stable llvm-cov --workspace --all-targets --all-features --fail-under-lines 85	PASS	Lines 93.90% (Regions 94.28%, Functions 88.72%)
+QA11	cargo +stable llvm-cov --workspace --all-targets --fail-under-lines 85	PASS	Lines 94.25% (Regions 94.56%, Functions 88.87%)
+QA12	cargo +stable llvm-cov --workspace --all-targets --all-features --fail-under-lines 85	PASS	Lines 93.92% (Regions 94.30%, Functions 88.70%)
 QA13	cargo +stable doc --workspace --no-deps	PASS	-
 QA14	cargo +stable doc --workspace --all-features --no-deps	PASS	-
 QA15	cargo +stable bench --workspace --no-run	PASS	build only, no timing
@@ -28,3 +28,4 @@ QA19	cargo +1.85.0 check --locked --manifest-path benchmarks/pr15i_b/selected_pr
 DOC	git diff --check	PASS	-
 DISK	df -P .	PASS (31% used, below the 60% threshold)	no cleanup required
 CI	hosted workflow on branch head	NOT RUN (no PR opened)	gate open
+PARITY	perf07f_x04_cancel_poll_and_unwind measured receipts	PASS	P=536/58/72 (Top-K) and 527/783 (count), equal in both arms
