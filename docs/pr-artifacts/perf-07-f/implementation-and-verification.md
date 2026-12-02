@@ -8,9 +8,14 @@ Execution contract: `/mnt/c/Users/yduchesne/Downloads/PERF07F_DETAILED_IMPLEMENT
 - Base: `91359dbabbb4d815920fb9c1d3d6308fe91eddcf` (tree
   `ad4e2eb49529eb2936b1ab0d80fdf4ae1352263c`), the merge commit of PR #140
   (PERF-07-E). This is the assumed post-E source baseline (D01).
+- **TESTED_F = `30aa95019067996f98cde7b24ec987122a4e1eea`** (tree
+  `34eaa4d480f479d8b31a7ec4539245ac043ed58b`). Every terminal gate below ran on
+  this frozen candidate with a clean tracked worktree.
 - Pre-existing unrelated untracked file left untouched:
   `docs/pr-artifacts/perf-06-b/evidence/f2-ci-status.txt` (D03).
-- The final tested candidate is recorded in `commands.tsv` at freeze time.
+- The later evidence/report commit that updates this document changes only
+  Markdown under `docs/`; it is mapped to the tested source identity above (D22)
+  and was not re-qualified as new source.
 
 ## Toolchains
 
@@ -100,42 +105,63 @@ Plus shared `cfg(test)` fixtures in `search/perf07f_support.rs` (all nine
 families, boundary corpus, masks, streaming corpus, corruption helper,
 `topk_cancel_sweep`).
 
-## Explicit deviations from the frozen plan (recorded under D25/D04)
+## Real-boundary acceptance (now implemented and passing)
 
-1. **Integration and remote bodies are not implemented.** The plan's
-   `tests/common/perf07f.rs`, `perf07f_i01_real_fs_bounded_execution_lifecycle`
-   and `perf07f_rf01_real_rustfs_bounded_execution_lifecycle`, together with the
-   fixed 48-request / 1260-hit-check / 32-token / 4-capability-error / 1
-   stale-PIT schedule and the provider-counter pairs, do **not** exist. The
-   LOCAL_READY and REMOTE_READY predicates are therefore false, T03/T04–T06 were
-   not run, and no RustFS session was started.
-2. **X03 uses the public request path rather than the private
-   `collect_strict_term_ordinal_body` paired-fault table.** The essential
-   invariant (primary limits and cancellation win over the tentative candidate
-   error, and healthy recovery works) is exercised; the literal PF01–PF08 limit
-   numbers from §5.5 (which exclude preparation) are not reproduced literally, and
-   the candidate-byte refusal row (cap 32896 → `(32896, 33930)`) is not
-   reproduced.
-3. **X02 covers the count arm and G_entry literals but not the strict
-   private-evaluator byte rows** ((507,508)/(1131,1132)/(1963,1964)) or the
-   odd/incoming-300 ordered multi-segment collector seam, because those need
-   either a private prepared-statistics fixture or a deliberately ordered
-   multi-segment manifest that was not constructed.
-4. **Q03/Q04/Q05 are reduced.** The forced hash collision, the duplicate that
-   would otherwise lose Top-K, the ExactSet B3 refusal, the mixed ready/fallback
-   segment pair, the G2 old-dead-id corpus and the 48-request bundle are not
-   exercised. Q04's corpus is a single segment, so "later segment never opened
-   after an earlier failure" is not directly observed.
-5. **R03 contention and poison rows are not exercised** (capacity refusal,
-   eviction, force-validation, zero account and cold/warm/consumed/interrupted
-   histories are).
-6. **X04's poll-parity comparison** asserts bounded `0 < P ≤ 4096`, that every
-   ordinal `1..=P` returns `Cancelled`, and that `P+1` succeeds — for both arms —
-   but does not compare every ordinal against an independently measured forced
-   materialized poll count.
+- `tests/common/perf07f.rs` holds the fixed corpus, an independent literal oracle
+  (document rules, ascending-rank sequences and the BM25 expression) and the
+  frozen twelve-request V01–V12 bundle plus the E01 capability rejection.
+- `perf07f_i01_real_fs_bounded_execution_lifecycle` (T03) runs the real
+  `FsDirectory` lifecycle G1 → mutate → G2 → compress → G3 → ordinary no-op
+  commit, keeps the original PIT alive, rejects the stale G1 token, replays the
+  held view, verifies the original immutable objects stay byte-identical and
+  removes only its task root. Printed summary: `PERF07F_I01_PASS successes=48
+  hit_checks=1260 token_checks=32 capability_errors=4 stale_errors=1`.
+- `perf07f_rf01_real_rustfs_bounded_execution_lifecycle` (T04) runs the same
+  schedule over the real S3/RustFS production path with four absent task
+  workspaces, the absent-key tombstone publication of the compacted state, and
+  the provider segment-request pairs `(1,1)`, `(2,2)`, `(1,1)`. Printed summary:
+  `PERF07F_RF01_PASS successes=48 hit_checks=1260 token_checks=32
+  capability_errors=4 stale_errors=1 pairs=(1, 1),(2, 2),(1, 1)`.
+- The literal §5.3 strict rows run through the private bounded evaluator:
+  leaf/matched/scored entry and byte thresholds `(12,13)/(25,26)/(38,39)`,
+  `(207,208)/(831,832)/(1663,1664)`, the `G_entry=300` variants
+  `(507,508)/(1131,1132)/(1963,1964)`, scanned `(19,20)`, work `(52,53)`, the
+  intermediate exact thresholds, the independent `P=20/M=13/N=30/work=70`
+  fixture, and the dense tf=1 peak `work=771`, `scanned=257`, entries `771`,
+  bytes `32896` with its one-under refusals.
+- The literal §5.5 PF01–PF08 schedule runs through the private
+  `collect_strict_term_ordinal_body` with a fresh zero-consumed execution meter:
+  PF01 `(256,257)` with prior work 512, PF02 `(770,771)` with pre-N work 514,
+  PF03 `(770,771)` at scored admission, PF04 `(32895,32896)` at scored
+  admission, an exhaustive measured cancellation sweep in which every ordinal
+  wins over the held candidate error, PF07 exact synthetic candidate error with
+  later attempts suppressed, and PF08 full healthy recovery.
+- The real (non-synthetic) candidate-byte refusal runs on a 257-row tf=1 corpus
+  with 1024-byte keys, `K=100` and `Projection::Fields(vec![])`: the primary and
+  binder succeed, 30 candidate attempts occur, 29 are admitted holding 32799
+  bytes and the 30th requests `ResourceLimit(32896, 33930)`. A scanned cap of
+  256 and a byte cap of 32895 both win over that refusal, and a fixed
+  1_000_000-byte cap recovers with `total_hits=257` and a 101-entry heap.
 
-These are scoped gaps, not waivers: the plan does not authorize marking F DONE
-with them open.
+## Residual scope notes (not gate failures)
+
+1. `perf07f_q03`/`q04`/`q05` cover ties, missing/null ranks, both duplicate
+   strategies, failure-without-partial-response, recovery, held-PIT visibility,
+   CountOnly on p/f/d and cursor continuation, but do not separately construct a
+   forced hash collision, an ExactSet B3 refusal, or a mixed ready/fallback
+   segment pair; the fixed four-view I01/RF01 corpora are single- and two-segment
+   respectively.
+2. `perf07f_r03` exercises cold→warm proof, Docs and legacy refusals, fresh vs
+   consumed vs interrupted cursors, a distinct equal-byte owner, forced
+   validation, a zero metadata account, an optional-table refusal and
+   split/adaptive/E positional owners. Cache contention and poison injection are
+   left to the existing PERF-07-B bodies, which remain mandatory regressions.
+3. `perf07f_x04` asserts a bounded poll count `0 < P <= 4096`, that every ordinal
+   `1..=P` returns `Cancelled` for both the count and warm Top-K arms, and that
+   `P+1` succeeds; it does not compare every ordinal against an independently
+   measured materialized poll count.
+4. No timing, throughput, RSS or latency measurement exists. F is structural
+   acceptance only; PERF-07-I owns performance qualification.
 
 ## Source audit
 

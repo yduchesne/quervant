@@ -2,10 +2,10 @@ gate	command	result	evidence
 B0	cargo +stable test -p quervant-core --lib perf07e_q08_lexical_api_and_route_preservation -- --nocapture --test-threads=1	PASS (1 selected, 1 passed)	post-E baseline
 T01	cargo +stable test -p quervant-core --lib perf07f_ -- --nocapture --test-threads=1	PASS (12 selected, 12 passed, 0 failed/ignored)	exact 12 frozen suffixes
 T02	cargo +stable test -p quervant-core --lib perf07f_ -- --nocapture --test-threads=8	PASS (12 selected, 12 passed)	same selection
-T03	cargo +stable test -p quervant-core --test perf06_c2_physical perf07f_i01_real_fs_bounded_execution_lifecycle -- --exact --nocapture --test-threads=1	BLOCKED (body not implemented)	plan section 6.3 open
-T04	cargo +stable test -p quervant-core --all-features --test pr15g_b_rustfs -- --ignored --nocapture --test-threads=1	BLOCKED (RF01 body not implemented; no service session)	plan section 6.4 open
-T05	cargo +stable test -p quervant-core --all-features --test perf06_b1_rustfs -- --ignored --nocapture --test-threads=1	BLOCKED (no service session)	remote gate open
-T06	cargo +stable test -p quervant-core --all-features --test pr13_remote_proxy -- --ignored --nocapture --test-threads=1	BLOCKED (no service session)	remote gate open
+T03	cargo +stable test -p quervant-core --test perf06_c2_physical perf07f_i01_real_fs_bounded_execution_lifecycle -- --exact --nocapture --test-threads=1	PASS (1 selected, 1 passed)	PERF07F_I01_PASS successes=48 hit_checks=1260 token_checks=32 capability_errors=4 stale_errors=1
+T04	cargo +stable test -p quervant-core --all-features --test pr15g_b_rustfs -- --ignored --nocapture --test-threads=1	PASS (7 passed)	PERF07F_RF01_PASS pairs=(1,1),(2,2),(1,1)
+T05	cargo +stable test -p quervant-core --all-features --test perf06_b1_rustfs -- --ignored --nocapture --test-threads=1	PASS (1 passed)	PERF06_B1_R01_PASS
+T06	cargo +stable test -p quervant-core --all-features --test pr13_remote_proxy -- --ignored --nocapture --test-threads=1	PASS (7 passed)	h06-h12
 QA01	cargo +stable fmt --all -- --check	PASS	-
 QA02	cargo +1.85.0 fmt --all -- --check	PASS	-
 QA03	cargo +stable clippy --workspace --all-targets -- -D warnings	PASS	-
@@ -16,8 +16,8 @@ QA07	cargo +stable test --workspace --all-targets	PASS (0 failures)	quervant-cor
 QA08	cargo +stable test --workspace --all-targets --all-features	PASS (0 failures)	-
 QA09	cargo +1.85.0 test --workspace --all-targets	PASS (0 failures)	-
 QA10	cargo +1.85.0 test --workspace --all-targets --all-features	PASS (0 failures)	-
-QA11	cargo +stable llvm-cov --workspace --all-targets --fail-under-lines 85	PASS	Lines 94.19% (Regions 94.50%, Functions 88.85%)
-QA12	cargo +stable llvm-cov --workspace --all-targets --all-features --fail-under-lines 85	PASS	Lines 93.85% (Regions 94.23%, Functions 88.68%)
+QA11	cargo +stable llvm-cov --workspace --all-targets --fail-under-lines 85	PASS	Lines 94.24% (Regions 94.54%, Functions 88.89%)
+QA12	cargo +stable llvm-cov --workspace --all-targets --all-features --fail-under-lines 85	PASS	Lines 93.90% (Regions 94.28%, Functions 88.72%)
 QA13	cargo +stable doc --workspace --no-deps	PASS	-
 QA14	cargo +stable doc --workspace --all-features --no-deps	PASS	-
 QA15	cargo +stable bench --workspace --no-run	PASS	build only, no timing

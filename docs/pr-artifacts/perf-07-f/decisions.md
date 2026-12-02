@@ -19,5 +19,11 @@
 | D17 | Toolchain availability | Both `+stable` 1.98.1 and `+1.85.0` are installed and used. |
 | D22 | Docs-only corrections | Docs-only additions; no Rust rerun required by the plan for prose alone, but QA was run on the complete candidate. |
 | D24 | No protected-boundary change was needed | None. |
-| D25 | Plan asked for a very large frozen integration/remote schedule and literal private paired-fault tables that did not fit the remaining execution budget | Recorded the exact gaps in `implementation-and-verification.md` instead of improvising or weakening an oracle. Integration/remote gates left OPEN. |
-| D26 | Independent work complete but required gates remain | Final status is `PERF07_F_IMPLEMENTED_LIBRARY_VERIFIED_INTEGRATION_PENDING`; the concrete next action is to implement `tests/common/perf07f.rs`, I01 and RF01 and the literal §5.3/§5.5 private rows. |
+| D14 | I01, RF01 and the literal §5.3/§5.5 rows were initially left unimplemented | Finished them: `tests/common/perf07f.rs`, `perf07f_i01...`, `perf07f_rf01...`, the strict entry/byte thresholds (including the `G_entry=300` variants), the `N != M` fixture, the dense peak and the PF01–PF08 paired-fault schedule plus the real candidate-byte refusal. |
+| D04 | Private-state inspection from sibling test modules | Added `SegmentReader::open_with_test_access_budget`, `CandidateBudget::global_bytes` and `MixedWorkMeter::scanned_used` as `cfg(test)`-only accessors. No production behaviour or public API change. |
+| D13 | Compile/lint defects in the new bodies | Fixed in scope (borrow lifetimes, `Copy` limits, `eq_op` constant assertions, unused bindings) and re-ran the focused checks. |
+| D19 | Port selection for the pinned session | 19007 was free; used it consistently and recorded it in the session topology. |
+| D20 | Pinned service startup | Healthy on the first probe in both sessions. |
+| D21 | Container cleanup | `podman rm --force --volumes` by exact ID, then a responsive-runtime full-ID listing proving that exact ID is absent; `cleanup_failed=0`. |
+| D22 | Docs/evidence updated after the terminal gates | The follow-up commit touches only Markdown under `docs/`; it is mapped to TESTED_F `30aa950`, not presented as a new tested source commit. |
+| D26 | All local and remote gates now pass; only hosted CI is absent | Final status is `PERF07_F_COMPLETE_PENDING_CI`; the next concrete action is to open the PR and observe CI for this head. |

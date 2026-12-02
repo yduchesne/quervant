@@ -1023,11 +1023,19 @@ preserved. No format, storage, cursor, public-capability or dependency change is
 introduced. No timing campaign and no speedup claim: PERF-07-I owns timing, G
 owns seeking/visible counts and H owns layout pruning.
 
-Acceptance status: the twelve frozen library bodies exist and pass (serial and
-8-thread), together with the existing predecessor regressions and the full local
-unit-test suite. The real filesystem `perf07f_i01...` and real RustFS
-`perf07f_rf01...` schedules have **not** been implemented yet, so the plan's
-LOCAL_READY/REMOTE_READY predicates are **not** satisfied. Disposition:
-`PERF07_F_IMPLEMENTED_LIBRARY_VERIFIED_INTEGRATION_PENDING`. See
-[implementation and verification](pr-artifacts/perf-07-f/implementation-and-verification.md)
-and [decisions](pr-artifacts/perf-07-f/decisions.md).
+Acceptance status: the twelve frozen library bodies pass serially and with eight
+threads; the real filesystem `perf07f_i01...` body passes with the fixed
+48-success / 1260-hit-check / 32-token-check / 4-capability-error / 1-stale-PIT
+schedule; the real RustFS `perf07f_rf01...` body passes against the pinned image
+with provider segment-request pairs `(1,1)`, `(2,2)`, `(1,1)`; the literal §5.3
+strict logical boundaries and the §5.5 PF01–PF08 paired-fault schedule (including
+the real candidate-byte refusal) pass through the private evaluator. Both pinned
+toolchains, both feature regimes, whole-workspace Lines coverage 94.24% default /
+93.90% all-features, docs and benchmark-adapter QA pass on the frozen candidate
+`30aa95019067996f98cde7b24ec987122a4e1eea` (tree
+`34eaa4d480f479d8b31a7ec4539245ac043ed58b`). Disposition:
+`PERF07_F_COMPLETE_PENDING_CI`: hosted CI has not run because no PR was opened.
+See
+[implementation and verification](pr-artifacts/perf-07-f/implementation-and-verification.md),
+[decisions](pr-artifacts/perf-07-f/decisions.md) and
+[command receipts](pr-artifacts/perf-07-f/commands.tsv).

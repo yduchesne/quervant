@@ -407,6 +407,16 @@ cargo +stable test -p quervant-core --lib perf07f_ -- --nocapture --test-threads
 cargo +stable test -p quervant-core --lib perf07f_ -- --nocapture --test-threads=8
 ```
 
-The plan's real filesystem (`perf07f_i01...`) and real RustFS
-(`perf07f_rf01...`) bodies and their `tests/common/perf07f.rs` fixture are **not
-implemented**, so the F integration and remote gates remain open.
+The real-boundary bodies share `tests/common/perf07f.rs` (fixed corpus, literal
+oracle, the V01–V12 request bundle) and share only that file:
+
+```sh
+cargo +stable test -p quervant-core --test perf06_c2_physical perf07f_i01_real_fs_bounded_execution_lifecycle -- --exact --nocapture --test-threads=1
+```
+
+`perf07f_rf01_real_rustfs_bounded_execution_lifecycle` lives in
+`tests/pr15g_b_rustfs.rs`, is ignored by default and runs only through
+`docs/pr-artifacts/perf-07-f/run-rustfs.sh` against the pinned RustFS image. The
+runner modes are `construction` (the single RF01 body) and `terminal` (T04, T05
+and T06); `run-rustfs.sh` also validates source identity before and after each
+gate and proves task-container absence before exiting.
