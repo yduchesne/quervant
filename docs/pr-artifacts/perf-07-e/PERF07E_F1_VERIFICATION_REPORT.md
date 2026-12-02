@@ -12,7 +12,7 @@
 | `FIX_E_F1` (review corrections) | `ca04b2d5f5348f2ce99f66cefcecac04bae35d03` (tree `7251fed9f48ee8792318458adad335065bd3f877`) |
 | `START_F1` | `ca04b2d5f5348f2ce99f66cefcecac04bae35d03` — the branch was pulled with `--ff-only` from `e19d53e` straight to `FIX_E_F1`; the working tree was clean before and after (D01) |
 | `TESTED_F1` / tree | `ca04b2d5f5348f2ce99f66cefcecac04bae35d03` / `7251fed9f48ee8792318458adad335065bd3f877` |
-| `H_F1` | This document's commit (docs/evidence only; see §7) |
+| `H_F1` | `e17941a0e323f2156e903fda9eef917919c17bbb` (tree `dfc0cc6fcf878de06e6b91c75019afeef1260fc5`); docs/evidence only, see §7 |
 | Ancestor check | `git merge-base --is-ancestor ca04b2d5… HEAD` → true |
 | PR state | open, **draft**, base `main`, head `dev/perf-07-e`, head `ca04b2d5…` at preflight |
 
@@ -116,8 +116,11 @@ retained, not relabelled.
 `git diff TESTED_F1..H_F1 -- crates Cargo.toml Cargo.lock rust-toolchain.toml .github benchmarks tests`
 is empty, so no verification input changed after freeze (D14).
 
-CI: observed on the delivered head after push (see the PR description for the run URL and the
-five job conclusions).
+CI: run [`46797733790`](https://github.com/yduchesne/quervant/actions/runs/46797733790)
+(`pull_request`, Rust CI) completed **success** on the delivered head — `rust` 18m9s,
+`msrv` 15m0s, `rustfs` 2m33s, `benchmark-adapter-contract` 1m22s,
+`python-benchmark-framework` 4m1s. This is a merge-integration run for the delivered
+source, not an exact-head run.
 
 ## 8. Residual scope (deliberate, not waived)
 
