@@ -1343,6 +1343,25 @@ impl SegmentReader {
         Ok(Self::from_shared(shared))
     }
 
+    /// PERF-07-F test-only: open arbitrary container bytes with an access
+    /// budget so the production proof cache, key-identity directory and prepared
+    /// live views are all available to the private bounded-evaluator bodies.
+    ///
+    /// Never compiled outside tests; it adds no production behaviour.
+    #[cfg(test)]
+    pub(crate) fn open_with_test_access_budget(bytes: Vec<u8>, cap: u64) -> SegmentResult<Self> {
+        let budget = MetadataBudget::new(cap);
+        let generous = MetadataBudget::new(u64::MAX / 4);
+        let mut state = VerifiedSegmentState::build_cached(
+            Arc::new(bytes),
+            SegmentLimits::default(),
+            &generous,
+        )?
+        .expect("admitted");
+        Arc::get_mut(&mut state).expect("unique").access_budget = Some(budget);
+        Ok(Self::from_shared(state))
+    }
+
     /// Read an entire segment from a `Directory` with bounded positional reads.
     pub fn open_directory(
         directory: &dyn Directory,

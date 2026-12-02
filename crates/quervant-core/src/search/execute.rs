@@ -420,6 +420,12 @@ impl CandidateBudget {
         Ok(())
     }
 
+    /// PERF-07-F test-only: retained global candidate bytes.
+    #[cfg(test)]
+    pub(crate) fn global_bytes(&self) -> u64 {
+        self.global_bytes
+    }
+
     /// Checked, non-mutating global admission.
     pub(crate) fn preflight_global_bytes(&self, bytes: u64) -> SearchResult<()> {
         let new_global =
@@ -8765,6 +8771,344 @@ mod perf07f_tests {
         .expect("count with incoming global bytes");
         assert_eq!(count, 13);
         budget.release_global_bytes(300).expect("release global");
+        // The strict arm of the same frozen body.
+        strict_literal_boundaries();
+    }
+
+    /// One private strict-evaluator run over an owner with a warm proof.
+    struct StrictRun {
+        result: SearchResult<usize>,
+        work: u64,
+        scanned: u64,
+        observations: perf07f_observation::Counts,
+    }
+
+    fn run_strict(
+        bytes: Vec<u8>,
+        live: Vec<bool>,
+        limits: SearchLimits,
+        global: Option<u64>,
+    ) -> StrictRun {
+        let reader = SegmentReader::open_with_test_access_budget(bytes, u64::MAX / 4)
+            .expect("budgeted fixture reader");
+        let pid = field_id(&reader);
+        // Warm the owner's completed-validation proof with one clean traversal.
+        {
+            let mut cursor = reader
+                .postings(pid, "common")
+                .expect("postings open")
+                .expect("term present")
+                .into_doc_freq();
+            while cursor
+                .next_with(&NeverCancel)
+                .expect("clean traversal")
+                .is_some()
+            {}
+        }
+        let cursor = reader
+            .prepared_doc_freq_for_streaming(pid, "common")
+            .expect("certified streaming cursor after a warm proof");
+        let view = LiveDocsView::from_test_flags(Rc::new(live));
+        let live_summary = crate::search::score::prepare_live_summary(std::slice::from_ref(&view))
+            .expect("live summary");
+        let leaves = vec![CompiledLeaf::Term {
+            field_id: pid,
+            terms: vec!["common".to_owned()],
+        }];
+        let positive = BTreeSet::from([0usize]);
+        let mut budget = CandidateBudget::new(&limits);
+        if let Some(reserved) = global {
+            budget
+                .reserve_global_bytes(reserved)
+                .expect("global reservation");
+        }
+        let mut meter = MixedWorkMeter::new(
+            limits.max_total_work_units(),
+            limits.max_typed_work_units(),
+            limits.max_scanned_posting_occurrences(),
+            &NeverCancel,
+        );
+        perf07f_observation::reset();
+        let outcome = visit_strict_term_bounded_with::<false, _>(
+            &leaves,
+            pid,
+            "common",
+            cursor,
+            None,
+            &positive,
+            0,
+            view.as_slice(),
+            &live_summary,
+            &mut budget,
+            &mut meter,
+            &NeverCancel,
+            None,
+            &mut |_doc_id, _freq, _budget| Ok(()),
+        );
+        let work = meter.total_used();
+        let scanned = meter.scanned_used();
+        let result = outcome.map(|outcome| outcome.matched_count);
+        StrictRun {
+            result,
+            work,
+            scanned,
+            observations: perf07f_observation::snapshot(),
+        }
+    }
+
+    /// Build limits from explicit caps; `u64::MAX` selects that field's hard
+    /// ceiling so a "generous" value still passes validation.
+    fn limits_with(entries: u64, bytes: u64, scanned: u64, work: u64) -> SearchLimits {
+        use crate::search::limits::{
+            HARD_MAX_SCANNED_POSTING_OCCURRENCES, HARD_MAX_SEGMENT_CANDIDATE_ENTRIES,
+            HARD_MAX_TOTAL_CANDIDATE_BYTES, HARD_MAX_TOTAL_WORK_UNITS,
+        };
+        let pick = |value: u64, ceiling: u64| if value == u64::MAX { ceiling } else { value };
+        SearchLimits::default()
+            .with_max_segment_candidate_entries(pick(entries, HARD_MAX_SEGMENT_CANDIDATE_ENTRIES))
+            .expect("entries cap")
+            .with_max_total_candidate_bytes(pick(bytes, HARD_MAX_TOTAL_CANDIDATE_BYTES))
+            .expect("bytes cap")
+            .with_max_scanned_posting_occurrences(pick(
+                scanned,
+                HARD_MAX_SCANNED_POSTING_OCCURRENCES,
+            ))
+            .expect("scanned cap")
+            .with_max_total_work_units(pick(work, HARD_MAX_TOTAL_WORK_UNITS))
+            .expect("work cap")
+    }
+
+    fn expect_limit(result: SearchResult<usize>, limit: u64, requested: u64, label: &str) {
+        match result {
+            Err(SearchError::ResourceLimit {
+                limit: actual_limit,
+                requested: actual_requested,
+            }) => {
+                assert_eq!(
+                    (actual_limit, actual_requested),
+                    (limit, requested),
+                    "{label}"
+                );
+            }
+            other => panic!("{label}: expected ResourceLimit({limit},{requested}), got {other:?}"),
+        }
+    }
+
+    /// The small strict fixture: P=20, every frequency one, M=N=13.
+    fn small_strict_fixture() -> (Vec<u8>, Vec<bool>) {
+        let bytes = support::segment_with_postings(
+            support::STRICT_FAMILY,
+            20,
+            &support::unit_frequency_postings(support::STRICT_FAMILY, 20),
+        );
+        let live: Vec<bool> = (0..20u64).map(|id| id % 3 != 0).collect();
+        assert_eq!(support::expected_matched(&live), 13);
+        (bytes, live)
+    }
+
+    /// X02 (strict arm): the literal §5.3 strict logical boundaries.
+    fn strict_literal_boundaries() {
+        const GENEROUS: u64 = u64::MAX;
+        let (bytes, live) = small_strict_fixture();
+        // The healthy run establishes the literal scanned/work totals.
+        let healthy = run_strict(
+            bytes.clone(),
+            live.clone(),
+            limits_with(GENEROUS, GENEROUS, GENEROUS, GENEROUS),
+            None,
+        );
+        assert_eq!(healthy.result.expect("healthy strict"), 13);
+        assert_eq!(healthy.scanned, 20, "scanned occurrences");
+        assert_eq!(healthy.work, 53, "execution work P + sum(tf) + N");
+
+        // One-under refusals with their exact (limit, requested) payloads.
+        for (label, entries, cap_bytes, scanned, work, limit, requested) in [
+            ("leaf entries", 12, GENEROUS, GENEROUS, GENEROUS, 12, 13),
+            ("matched entries", 25, GENEROUS, GENEROUS, GENEROUS, 25, 26),
+            ("scored entries", 38, GENEROUS, GENEROUS, GENEROUS, 38, 39),
+            ("leaf bytes", GENEROUS, 207, GENEROUS, GENEROUS, 207, 208),
+            ("matched bytes", GENEROUS, 831, GENEROUS, GENEROUS, 831, 832),
+            (
+                "scored bytes",
+                GENEROUS,
+                1663,
+                GENEROUS,
+                GENEROUS,
+                1663,
+                1664,
+            ),
+            (
+                "scanned occurrences",
+                GENEROUS,
+                GENEROUS,
+                19,
+                GENEROUS,
+                19,
+                20,
+            ),
+            (
+                "total execution work",
+                GENEROUS,
+                GENEROUS,
+                GENEROUS,
+                52,
+                52,
+                53,
+            ),
+        ] {
+            let run = run_strict(
+                bytes.clone(),
+                live.clone(),
+                limits_with(entries, cap_bytes, scanned, work),
+                None,
+            );
+            expect_limit(run.result, limit, requested, label);
+        }
+
+        // An exact threshold passes its *named* reservation, not necessarily the
+        // whole evaluator.
+        for (label, entries, expected) in [
+            ("entries 13 pass leaf", 13, (13u64, 26u64)),
+            ("entries 26 pass matched", 26, (26, 39)),
+        ] {
+            let run = run_strict(
+                bytes.clone(),
+                live.clone(),
+                limits_with(entries, GENEROUS, GENEROUS, GENEROUS),
+                None,
+            );
+            expect_limit(run.result, expected.0, expected.1, label);
+        }
+        let complete = run_strict(
+            bytes.clone(),
+            live.clone(),
+            limits_with(39, GENEROUS, GENEROUS, GENEROUS),
+            None,
+        );
+        assert_eq!(complete.result.expect("entries 39 completes"), 13);
+        for (cap, expected) in [(208u64, (208u64, 832u64)), (832, (832, 1664))] {
+            let run = run_strict(
+                bytes.clone(),
+                live.clone(),
+                limits_with(GENEROUS, cap, GENEROUS, GENEROUS),
+                None,
+            );
+            expect_limit(run.result, expected.0, expected.1, "bytes threshold");
+        }
+        let complete = run_strict(
+            bytes.clone(),
+            live.clone(),
+            limits_with(GENEROUS, 1664, GENEROUS, GENEROUS),
+            None,
+        );
+        assert_eq!(complete.result.expect("bytes 1664 completes"), 13);
+
+        // The same rows with incoming global candidate bytes G_entry = 300.
+        for (cap, limit, requested) in [
+            (507u64, 507u64, 508u64),
+            (1131, 1131, 1132),
+            (1963, 1963, 1964),
+        ] {
+            let run = run_strict(
+                bytes.clone(),
+                live.clone(),
+                limits_with(GENEROUS, cap, GENEROUS, GENEROUS),
+                Some(300),
+            );
+            expect_limit(run.result, limit, requested, "G_entry=300 refusal");
+        }
+        // Only the final cumulative threshold completes the primary phase; the
+        // intermediate exact values pass their own reservation and then fail the
+        // next one, exactly as the plan states.
+        for (cap, expected) in [(508u64, (508u64, 1132u64)), (1132, (1132, 1964))] {
+            let run = run_strict(
+                bytes.clone(),
+                live.clone(),
+                limits_with(GENEROUS, cap, GENEROUS, GENEROUS),
+                Some(300),
+            );
+            expect_limit(run.result, expected.0, expected.1, "G_entry=300 threshold");
+        }
+        let run = run_strict(
+            bytes.clone(),
+            live.clone(),
+            limits_with(GENEROUS, 1964, GENEROUS, GENEROUS),
+            Some(300),
+        );
+        assert_eq!(run.result.expect("G=1964 completes the primary phase"), 13);
+
+        // Independent N != M fixture: 40 slots, term on ids 0..20, ten dead.
+        let ids: Vec<u64> = (0..20).collect();
+        let bytes = support::segment_with_postings(
+            support::STRICT_FAMILY,
+            40,
+            &support::unit_postings(&ids),
+        );
+        let dead = [0u64, 3, 6, 9, 12, 15, 18, 20, 21, 22];
+        let live: Vec<bool> = (0..40u64).map(|id| !dead.contains(&id)).collect();
+        assert_eq!(support::expected_matched(&live), 30, "N");
+        let run = run_strict(
+            bytes,
+            live,
+            limits_with(GENEROUS, GENEROUS, GENEROUS, GENEROUS),
+            None,
+        );
+        assert_eq!(run.result.expect("N != M"), 13, "M");
+        assert_eq!(run.scanned, 20, "P scanned");
+        assert_eq!(run.work, 70, "P + sum(tf) + N = 20 + 20 + 30");
+
+        // Dense tf=1 corpus: P=M=N=257, work 771, peak 771 entries / 32896 bytes.
+        let ids: Vec<u64> = (0..257).collect();
+        let dense = support::segment_with_postings(
+            support::STRICT_FAMILY,
+            257,
+            &support::unit_postings(&ids),
+        );
+        let live = support::live_all(257);
+        let run = run_strict(
+            dense.clone(),
+            live.clone(),
+            limits_with(GENEROUS, GENEROUS, GENEROUS, GENEROUS),
+            None,
+        );
+        assert_eq!(run.result.expect("dense"), 257);
+        assert_eq!(run.scanned, 257);
+        assert_eq!(run.work, 771);
+        assert_eq!(run.observations.primary_barriers, 1);
+        let run = run_strict(
+            dense.clone(),
+            live.clone(),
+            limits_with(GENEROUS, GENEROUS, 256, GENEROUS),
+            None,
+        );
+        expect_limit(run.result, 256, 257, "dense scanned cap");
+        assert_eq!(run.work, 512, "prior execution work at the scanned refusal");
+        let run = run_strict(
+            dense.clone(),
+            live.clone(),
+            limits_with(GENEROUS, GENEROUS, GENEROUS, 770),
+            None,
+        );
+        expect_limit(run.result, 770, 771, "dense work cap");
+        let run = run_strict(
+            dense.clone(),
+            live.clone(),
+            limits_with(770, GENEROUS, GENEROUS, GENEROUS),
+            None,
+        );
+        expect_limit(run.result, 770, 771, "dense entry cap at scored admission");
+        let run = run_strict(
+            dense,
+            live,
+            limits_with(GENEROUS, 32895, GENEROUS, GENEROUS),
+            None,
+        );
+        expect_limit(
+            run.result,
+            32895,
+            32896,
+            "dense byte cap at scored admission",
+        );
     }
 
     /// R02: real corruption and cancellation never produce a partial count.

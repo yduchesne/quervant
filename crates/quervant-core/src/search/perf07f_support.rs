@@ -237,7 +237,7 @@ fn encode_payload(family: Family, physical_rows: usize, postings: &[Posting]) ->
 fn install_tag_postings(
     original: &[u8],
     family: Family,
-    physical_rows: usize,
+    posting_doc_count: u64,
     payload: &[u8],
 ) -> Vec<u8> {
     let limits = SegmentLimits::default();
@@ -251,7 +251,7 @@ fn install_tag_postings(
 
     let entry = DictionaryEntry {
         term: "common".to_owned(),
-        doc_freq: physical_rows as u64,
+        doc_freq: posting_doc_count,
         postings_offset: 0,
         postings_length: payload.len() as u64,
     };
@@ -342,7 +342,7 @@ pub(crate) fn segment_with_postings(
         return base;
     }
     let payload = encode_payload(family, physical_rows, postings);
-    install_tag_postings(&base, family, physical_rows, &payload)
+    install_tag_postings(&base, family, postings.len() as u64, &payload)
 }
 
 /// Build one genuinely encoded immutable segment for `family` over
@@ -355,6 +355,26 @@ pub(crate) fn count_segment(family: Family, physical_rows: usize) -> Vec<u8> {
         &fixture_postings(family, physical_rows),
     )
 }
+
+/// Literal frequency-one postings for exactly `ids`, in ascending id order.
+pub(crate) fn unit_postings(ids: &[u64]) -> Vec<Posting> {
+    ids.iter()
+        .map(|doc_id| Posting {
+            doc_id: *doc_id,
+            freq: 1,
+            occurrences: vec![Occurrence {
+                position: 0,
+                position_length: 1,
+                value_index: 0,
+                start_offset: 0,
+                end_offset: 0,
+            }],
+        })
+        .collect()
+}
+
+/// The positional family used by the private strict-evaluator budget fixtures.
+pub(crate) const STRICT_FAMILY: Family = Family::AdaptivePos;
 
 /// Literal frequency-one postings for the small budget fixture.
 pub(crate) fn unit_frequency_postings(family: Family, physical_rows: usize) -> Vec<Posting> {
@@ -683,4 +703,103 @@ pub(crate) fn topk_cancel_sweep() -> (u64, u64) {
     let (_, past_end) = measure(polls + 1);
     assert!(past_end.is_ok(), "ordinal past the end succeeds");
     (polls, polls)
+}
+
+/// Literal uniform document `index`: identical `d`/`f`/`p` text `common` once
+/// (tf == dl == 1) and rank `r{512 - index:06}`.
+pub(crate) fn uniform_document(index: usize) -> Document {
+    let mut document = Document::new(DocumentKey::new(format!("doc-{index:04}")).expect("key"));
+    for field in ["d", "f", "p"] {
+        document
+            .insert(
+                field,
+                FieldValues::Single(FieldValue::Text("common".to_owned())),
+            )
+            .expect("text");
+    }
+    document
+        .insert(
+            "rank",
+            FieldValues::Single(FieldValue::Keyword(format!("r{:06}", 512 - index))),
+        )
+        .expect("rank");
+    document
+}
+
+/// Build a real single-segment index over the uniform tf==1 corpus.
+pub(crate) fn uniform_index(count: usize) -> (Index, Arc<crate::index::ReaderSnapshot>) {
+    let directory: Arc<dyn Directory> = Arc::new(MemoryDirectory::new());
+    let schema = stream_schema();
+    let registry = AnalyzerRegistry::builtin();
+    let limits = crate::index::IndexLimits::new()
+        .with_max_pending_docs(100_000)
+        .with_max_pending_bytes(64 * 1024 * 1024);
+    {
+        let index = Index::create_with_limits(
+            Arc::clone(&directory),
+            schema.clone(),
+            registry.clone(),
+            limits.clone(),
+        )
+        .expect("create");
+        let mut writer = index.writer().expect("writer");
+        for position in 0..count {
+            writer.insert(uniform_document(position)).expect("insert");
+        }
+        writer.commit().expect("commit");
+    }
+    let index = Index::open_with_limits(directory, schema, registry, limits).expect("reopen");
+    let snapshot = index.snapshot();
+    (index, snapshot)
+}
+
+/// A document whose logical key is exactly `DocumentKey::MAX_BYTES` (1024)
+/// bytes: 1020 ASCII `x` followed by its four-digit id.
+pub(crate) fn long_key_document(index: usize) -> Document {
+    let mut key = "x".repeat(1020);
+    key.push_str(&format!("{index:04}"));
+    assert_eq!(key.len(), 1024);
+    let mut document = Document::new(DocumentKey::new(key).expect("long key"));
+    for field in ["d", "f", "p"] {
+        document
+            .insert(
+                field,
+                FieldValues::Single(FieldValue::Text("common".to_owned())),
+            )
+            .expect("text");
+    }
+    document
+        .insert(
+            "rank",
+            FieldValues::Single(FieldValue::Keyword(format!("r{:06}", 512 - index))),
+        )
+        .expect("rank");
+    document
+}
+
+/// Build a real single-segment index over the 1024-byte-key tf==1 corpus.
+pub(crate) fn long_key_index(count: usize) -> (Index, Arc<crate::index::ReaderSnapshot>) {
+    let directory: Arc<dyn Directory> = Arc::new(MemoryDirectory::new());
+    let schema = stream_schema();
+    let registry = AnalyzerRegistry::builtin();
+    let limits = crate::index::IndexLimits::new()
+        .with_max_pending_docs(100_000)
+        .with_max_pending_bytes(128 * 1024 * 1024);
+    {
+        let index = Index::create_with_limits(
+            Arc::clone(&directory),
+            schema.clone(),
+            registry.clone(),
+            limits.clone(),
+        )
+        .expect("create");
+        let mut writer = index.writer().expect("writer");
+        for position in 0..count {
+            writer.insert(long_key_document(position)).expect("insert");
+        }
+        writer.commit().expect("commit");
+    }
+    let index = Index::open_with_limits(directory, schema, registry, limits).expect("reopen");
+    let snapshot = index.snapshot();
+    (index, snapshot)
 }

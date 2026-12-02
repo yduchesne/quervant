@@ -24510,12 +24510,23 @@ mod c2_tests {
 mod perf07f_tests {
     use super::*;
     use crate::analysis::{AnalyzerRegistry, NeverCancel};
-    use crate::contract::QueryDemand;
     use crate::contract::document::{DocumentKey, FieldValues};
+    use crate::contract::{QueryDemand, SortDirection, SortField};
     use crate::index::Index;
     use crate::search::perf07f_support::{
         run_stream, stream_document, stream_index, stream_request, stream_schema,
     };
+
+    fn rank_sort() -> Sort {
+        Sort::new(vec![SortField::new("rank", SortDirection::Asc)])
+    }
+
+    fn term(field: &str) -> Query {
+        Query::Term {
+            field: field.to_owned(),
+            value: FieldValue::Text("common".to_owned()),
+        }
+    }
 
     fn warm(snapshot: &crate::index::ReaderSnapshot, schema: &Schema) {
         let _ = run_stream(
@@ -24524,6 +24535,416 @@ mod perf07f_tests {
             &stream_request("p", QueryDemand::Legacy, 10),
         )
         .expect("warm legacy request");
+    }
+
+    /// One private strict-ordinal collection with a fresh zero-consumed execution
+    /// meter, so the plan's literal execution caps exclude whole-request
+    /// preparation exactly as prescribed.
+    struct PrivateStrict {
+        result: SearchResult<()>,
+        work: u64,
+        scanned: u64,
+        total_hits: u64,
+        retained_global_bytes: u64,
+        heap_len: usize,
+        observations: perf07f_observation::Counts,
+        prepared: bool,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn private_strict_collect(
+        snapshot: &crate::index::ReaderSnapshot,
+        schema: &Schema,
+        request: &UnifiedRequest,
+        limits: SearchLimits,
+        cancel: &dyn Cancellation,
+    ) -> PrivateStrict {
+        let plan = unified_plan::compile(
+            &request.query,
+            schema,
+            &AnalyzerRegistry::builtin(),
+            &limits,
+            &crate::analysis::AnalysisLimits::default(),
+            &NeverCancel,
+        )
+        .expect("compile");
+        let mut guards = Vec::new();
+        for index in 0..snapshot.segment_count() {
+            guards.push(snapshot.open_segment_reader(index).expect("guard"));
+        }
+        let readers: Vec<&crate::segment::SegmentReader> =
+            guards.iter().map(|guard| guard.reader()).collect();
+        let live: Vec<crate::segment::live_docs::LiveDocsView<'_>> = (0..snapshot.segment_count())
+            .map(|index| {
+                snapshot
+                    .prepared_effective_live_docs(index, &guards[index])
+                    .expect("live view")
+            })
+            .collect();
+        // Preparation work uses a separate meter so the execution meter starts at
+        // zero, exactly as the plan's literal caps require.
+        let mut preparation = MixedWorkMeter::new(u64::MAX, u64::MAX, u64::MAX, &NeverCancel);
+        let synth = super::plan::synthetic_query(&plan);
+        let expansion = {
+            let mut work = SearchWork::shared(&mut preparation);
+            crate::search::expand::expand_query(&readers, &synth, &limits, &mut work, &NeverCancel)
+                .expect("expansion")
+        };
+        let stats = {
+            let mut work = SearchWork::shared(&mut preparation);
+            compute_stats(
+                &readers,
+                &live,
+                &plan.scoring_field_ids,
+                expansion.positive_terms(),
+                &limits,
+                &mut work,
+                &NeverCancel,
+            )
+            .expect("stats")
+        };
+        let live_summary = prepare_live_summary(&live).expect("live summary");
+        let ordinal_field = plan
+            .codec
+            .field_id(&request.sort.fields[0].field)
+            .expect("ordinal field");
+        let map = ordinal_ready_from_preparation(
+            snapshot
+                .prepare_keyword_ordinals(ordinal_field, &guards, &NeverCancel)
+                .expect("ordinal preparation"),
+        )
+        .expect("Ready ordinal map");
+        let certificate = UnifiedSearcher::strict_score_certificate(&plan, &stats);
+        // A genuinely Ready key identity for the segment.
+        let identity = readers[0]
+            .bind_key_identity(&NeverCancel)
+            .expect("binder")
+            .expect("generous access budget admits the directory");
+        drop(identity);
+        // A genuinely certified positional postings proof for the segment.
+        let pid = readers[0].schema().field_id("p").expect("p");
+        {
+            let mut cursor = readers[0]
+                .postings(pid, "common")
+                .expect("open")
+                .expect("term")
+                .into_doc_freq();
+            while cursor.next_with(&NeverCancel).expect("clean").is_some() {}
+        }
+        assert!(
+            readers[0]
+                .prepared_doc_freq_for_streaming(pid, "common")
+                .is_some(),
+            "the strict fixture must admit certified streaming"
+        );
+
+        let mut budget = CandidateBudget::new(&limits);
+        let mut meter = MixedWorkMeter::new(
+            limits.max_total_work_units(),
+            limits.max_typed_work_units(),
+            limits.max_scanned_posting_occurrences(),
+            cancel,
+        );
+        let mut scope: Option<SlotMemoryScope<'_>> = None;
+        let mut heap: std::collections::BinaryHeap<MixedEntry<'_>> =
+            std::collections::BinaryHeap::new();
+        let mut ordinal_heap_audit = Some(OrdinalHeapAudit::new());
+        let mut compact_hash_audit = CompactHashAudit::new();
+        let mut experiment = super::d3c::State::for_request(
+            request.top_k.limit,
+            TopKDuplicateConfig::default(),
+            &mut budget,
+            &mut scope,
+        )
+        .expect("production experiment mode");
+        let mut total_hits = 0u64;
+        let cert = certificate.as_ref();
+        assert!(
+            experiment.supports_compact_key(),
+            "the strict fixture resolves the compact-compatible mode"
+        );
+        assert_eq!(
+            budget.global_bytes(),
+            0,
+            "default compact-compatible duplicate handling reserves no initial global bytes"
+        );
+        perf07f_observation::reset();
+        let result = collect_strict_term_ordinal_body::<true, true>(
+            &plan,
+            request,
+            &readers,
+            &guards,
+            &live,
+            &expansion,
+            Some(&stats),
+            &live_summary,
+            &map,
+            ordinal_field,
+            false,
+            &limits,
+            &mut meter,
+            &mut budget,
+            &mut scope,
+            &mut heap,
+            &mut ordinal_heap_audit,
+            &mut compact_hash_audit,
+            &mut experiment,
+            &mut total_hits,
+            cert,
+            cancel,
+        );
+        PrivateStrict {
+            result,
+            work: meter.total_used(),
+            scanned: meter.scanned_used(),
+            total_hits,
+            retained_global_bytes: budget.global_bytes(),
+            heap_len: heap.len(),
+            observations: perf07f_observation::snapshot(),
+            prepared: true,
+        }
+    }
+
+    /// Literal execution limits for the tall 257-row tf=1 fixture.
+    fn pf_limits(entries: u64, bytes: u64, scanned: u64, work: u64) -> SearchLimits {
+        use crate::search::limits::{
+            HARD_MAX_SCANNED_POSTING_OCCURRENCES, HARD_MAX_SEGMENT_CANDIDATE_ENTRIES,
+            HARD_MAX_TOTAL_CANDIDATE_BYTES, HARD_MAX_TOTAL_WORK_UNITS,
+        };
+        let pick = |value: u64, ceiling: u64| if value == u64::MAX { ceiling } else { value };
+        SearchLimits::default()
+            .with_max_segment_candidate_entries(pick(entries, HARD_MAX_SEGMENT_CANDIDATE_ENTRIES))
+            .expect("entries")
+            .with_max_total_candidate_bytes(pick(bytes, HARD_MAX_TOTAL_CANDIDATE_BYTES))
+            .expect("bytes")
+            .with_max_scanned_posting_occurrences(pick(
+                scanned,
+                HARD_MAX_SCANNED_POSTING_OCCURRENCES,
+            ))
+            .expect("scanned")
+            .with_max_total_work_units(pick(work, HARD_MAX_TOTAL_WORK_UNITS))
+            .expect("work")
+    }
+
+    fn expect_resource_limit(result: SearchResult<()>, limit: u64, requested: u64, label: &str) {
+        match result {
+            Err(SearchError::ResourceLimit {
+                limit: actual_limit,
+                requested: actual_requested,
+            }) => assert_eq!(
+                (actual_limit, actual_requested),
+                (limit, requested),
+                "{label}"
+            ),
+            other => panic!("{label}: expected ResourceLimit({limit},{requested}), got {other:?}"),
+        }
+    }
+
+    /// The fixed §5.5 paired-fault schedule at the literal execution caps.
+    fn paired_fault_schedule() {
+        use std::cell::Cell;
+
+        struct CountingCancel {
+            polls: Cell<u64>,
+            target: u64,
+        }
+        impl Cancellation for CountingCancel {
+            fn is_cancelled(&self) -> bool {
+                let next = self.polls.get() + 1;
+                self.polls.set(next);
+                next == self.target
+            }
+        }
+
+        let (_index, snapshot) = crate::search::perf07f_support::uniform_index(257);
+        let schema = crate::search::perf07f_support::stream_schema();
+        let request = stream_request("p", QueryDemand::Legacy, 10);
+        let generous = pf_limits(u64::MAX, u64::MAX, u64::MAX, u64::MAX);
+
+        // The healthy literal totals: scanned 257, work 771, strict peak
+        // 3M = 771 entries and 128M = 32896 bytes.
+        let healthy = private_strict_collect(&snapshot, &schema, &request, generous, &NeverCancel);
+        healthy.result.expect("healthy collection");
+        assert_eq!(healthy.scanned, 257, "scanned occurrences");
+        assert_eq!(healthy.work, 771, "execution work P + sum(tf) + N");
+        assert_eq!(healthy.total_hits, 257, "every live match");
+        assert_eq!(healthy.observations.topk_admissions, 1);
+        assert_eq!(healthy.observations.primary_barriers, 1);
+        assert_eq!(healthy.observations.completed_segments, 1);
+        assert_eq!(healthy.observations.provisional_attempts, 256);
+        assert_eq!(healthy.observations.tail_callbacks, 1);
+        assert_eq!(healthy.observations.materialized_leaf_entries, 0);
+        assert!(healthy.prepared);
+
+        // PF01–PF04: an earlier primary limit beats the synthetic candidate error.
+        {
+            let _hook = perf07f_observation::CandidateFaultGuard::arm(0);
+            let run = private_strict_collect(
+                &snapshot,
+                &schema,
+                &request,
+                pf_limits(u64::MAX, u64::MAX, 256, u64::MAX),
+                &NeverCancel,
+            );
+            expect_resource_limit(run.result, 256, 257, "PF01 scanned cap");
+            assert_eq!(run.work, 512, "PF01 prior execution work");
+        }
+        {
+            let _hook = perf07f_observation::CandidateFaultGuard::arm(0);
+            let run = private_strict_collect(
+                &snapshot,
+                &schema,
+                &request,
+                pf_limits(u64::MAX, u64::MAX, u64::MAX, 770),
+                &NeverCancel,
+            );
+            expect_resource_limit(run.result, 770, 771, "PF02 total-work cap");
+            assert_eq!(run.work, 514, "PF02 pre-N work");
+        }
+        {
+            let _hook = perf07f_observation::CandidateFaultGuard::arm(0);
+            let run = private_strict_collect(
+                &snapshot,
+                &schema,
+                &request,
+                pf_limits(770, u64::MAX, u64::MAX, u64::MAX),
+                &NeverCancel,
+            );
+            expect_resource_limit(run.result, 770, 771, "PF03 entry cap");
+        }
+        {
+            let _hook = perf07f_observation::CandidateFaultGuard::arm(0);
+            let run = private_strict_collect(
+                &snapshot,
+                &schema,
+                &request,
+                pf_limits(u64::MAX, 32895, u64::MAX, u64::MAX),
+                &NeverCancel,
+            );
+            expect_resource_limit(run.result, 32895, 32896, "PF04 byte cap");
+        }
+
+        // PF05/PF06: a cancellation from the primary phase or the authoritative
+        // binder always beats the held candidate error. The sweep covers every
+        // measured poll ordinal of a healthy run.
+        let counter = CountingCancel {
+            polls: Cell::new(0),
+            target: u64::MAX,
+        };
+        let measured = private_strict_collect(&snapshot, &schema, &request, generous, &counter);
+        measured.result.expect("measured healthy run");
+        let polls = counter.polls.get();
+        assert!(polls > 0 && polls <= 4096, "bounded poll count {polls}");
+        for ordinal in 1..=polls {
+            let counter = CountingCancel {
+                polls: Cell::new(0),
+                target: ordinal,
+            };
+            let _hook = perf07f_observation::CandidateFaultGuard::arm(0);
+            let run = private_strict_collect(&snapshot, &schema, &request, generous, &counter);
+            assert!(
+                matches!(run.result, Err(SearchError::Cancelled)),
+                "ordinal {ordinal}: cancellation wins over the held candidate error: {:?}",
+                run.result
+            );
+        }
+
+        // PF07: primary and binder succeed, so the first held candidate error is
+        // returned and no later candidate work runs.
+        {
+            let _hook = perf07f_observation::CandidateFaultGuard::arm(0);
+            let run = private_strict_collect(&snapshot, &schema, &request, generous, &NeverCancel);
+            match run.result {
+                Err(SearchError::CorruptIndex { detail }) => assert_eq!(
+                    detail,
+                    perf07f_observation::INJECTED_CANDIDATE_DETAIL,
+                    "PF07 exact synthetic candidate error"
+                ),
+                other => panic!("PF07 expected the synthetic candidate error, got {other:?}"),
+            }
+            assert_eq!(run.observations.primary_barriers, 1, "primary completed");
+            assert_eq!(
+                run.observations.provisional_attempts, 1,
+                "every later candidate attempt is suppressed"
+            );
+            assert_eq!(
+                (
+                    run.observations.completed_segments,
+                    run.observations.tail_callbacks
+                ),
+                (0, 0),
+                "no segment completion or tail processing after the saved error"
+            );
+        }
+
+        // PF08: hook removed, full healthy response with the exact total.
+        let healthy = private_strict_collect(&snapshot, &schema, &request, generous, &NeverCancel);
+        healthy.result.expect("PF08 healthy recovery");
+        assert_eq!(healthy.total_hits, 257, "PF08 exact total");
+
+        // The real (non-synthetic) candidate-byte refusal: 1024-byte keys, K100
+        // and a 32896-byte cap. The primary peak fits, 29 candidates are
+        // retained (32799 bytes) and the 30th admission requests 33930.
+        let (_long_index, long_snapshot) = crate::search::perf07f_support::long_key_index(257);
+        let long_request = UnifiedRequest {
+            demand: QueryDemand::Legacy,
+            sort: rank_sort(),
+            projection: Projection::Fields(Vec::new()),
+            ..UnifiedRequest::new(term("p"), TopK { limit: 100 })
+        };
+        let run = private_strict_collect(
+            &long_snapshot,
+            &schema,
+            &long_request,
+            pf_limits(u64::MAX, 32896, u64::MAX, u64::MAX),
+            &NeverCancel,
+        );
+        expect_resource_limit(run.result, 32896, 33930, "candidate byte refusal");
+        assert_eq!(run.work, 771, "the primary phase completed first");
+        assert_eq!(run.scanned, 257);
+        assert_eq!(run.observations.primary_barriers, 1, "primary barrier");
+        assert_eq!(run.observations.provisional_attempts, 30, "30 attempts");
+        assert_eq!(
+            run.observations.provisional_callbacks, 29,
+            "29 successful admissions"
+        );
+        assert_eq!(run.retained_global_bytes, 32799, "29 x 1131 bytes");
+        assert_eq!(run.observations.completed_segments, 0);
+        assert_eq!(run.observations.tail_callbacks, 0);
+        // The literal per-candidate charge is `64 + 1024 + 32 + (7 + 4) = 1131`, so
+        // 29 retained candidates hold 32799 bytes and the 30th admission requests
+        // 33930. Those are exactly the observed values asserted above.
+
+        // Earlier primary limits still win over the real candidate refusal.
+        let run = private_strict_collect(
+            &long_snapshot,
+            &schema,
+            &long_request,
+            pf_limits(u64::MAX, 32896, 256, u64::MAX),
+            &NeverCancel,
+        );
+        expect_resource_limit(run.result, 256, 257, "scanned cap beats candidate bytes");
+        let run = private_strict_collect(
+            &long_snapshot,
+            &schema,
+            &long_request,
+            pf_limits(u64::MAX, 32895, u64::MAX, u64::MAX),
+            &NeverCancel,
+        );
+        expect_resource_limit(run.result, 32895, 32896, "byte cap beats candidate bytes");
+
+        // Healthy recovery with a fixed 1_000_000-byte cap.
+        let run = private_strict_collect(
+            &long_snapshot,
+            &schema,
+            &long_request,
+            pf_limits(u64::MAX, 1_000_000, u64::MAX, u64::MAX),
+            &NeverCancel,
+        );
+        run.result.expect("healthy candidate recovery");
+        assert_eq!(run.total_hits, 257, "exact total");
+        assert_eq!(run.heap_len, 101, "K + 1 retained lookahead");
+        assert_eq!(run.observations.completed_segments, 1);
     }
 
     /// Q02: warm streaming Top-K produces the identical complete response as the
@@ -24705,6 +25126,8 @@ mod perf07f_tests {
         let healthy = run_stream(&snapshot, &schema, &noscores).expect("PF08 healthy recovery");
         assert_eq!(healthy.total_hits, 257);
         assert_eq!(healthy.hits.len(), 10);
+        // The literal §5.5 private paired-fault schedule.
+        paired_fault_schedule();
     }
 
     /// Q03: ties, missing ranks, duplicate strategies and the owned-key control.
