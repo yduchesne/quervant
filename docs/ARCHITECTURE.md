@@ -1314,3 +1314,58 @@ No persistence, codec, provider, cache or publication contract changes here;
 full-leaf materialization and current postings formats remain. E/F/G/H own
 storage modes, bounded blocks and pruning; I owns timing. D makes no speedup
 claim.
+
+## PERF-07-F bounded block execution (implemented; library-verified)
+
+**Problem.** After PERF-07-E, two execution paths still retained one logical entry
+per matched posting for the whole segment: CountOnly materialized leaf postings it
+only needed to count, and the strict numeric (Keyword-ordinal) Top-K route built the
+complete effective-live posting vector before collecting candidates.
+
+**Admitted producers.** F adds exactly two, both request-local and both refusing
+into the accepted materialized executor:
+
+- *Bounded CountOnly* for a standalone, single-analyzed-term, root-`Lexical(0)`
+  request with no typed leaf, no aggregation and no cursor continuation. It uses
+  the existing `doc_ids` cursor for a true `Docs` field and the existing
+  document/frequency cursor otherwise, so every persisted family (legacy, split,
+  adaptive, and the E document-only/reduced-detail families) is handled by its own
+  decoder.
+- *Bounded strict numeric Top-K* for the already-selected strict ordinal route,
+  and only when both proofs are already `Ready`: the PERF-06-B3 key-identity
+  directory and one completed PERF-07-B postings-validation extent for the exact
+  term. An eager-scoring request, a compact-identity refusal, a cold/refused/evicted
+  proof or a non-positional family keeps the materialized wrapper for that segment.
+
+**Block contract.** A block boundary is every 128 **physical** postings rows, even
+when some are dead. One fixed safe array (doc ids, or genuine `doc_id`/frequency
+pairs) holds at most 128 initialized live rows; unused slots are never exposed and
+no `MaybeUninit`/`unsafe` is used. For every physical row the sequence is: advance
+the real cursor with the real cancellation object, charge the existing scanned work
+(`freq` for frequency/positional, exactly one presence record for `Docs`), look up
+the effective-live flag, and — only when live — reserve one logical 16-byte leaf
+entry before storing the row. Nothing is decoded ahead of its charge. EOF is
+authoritative: no stop at a block boundary, a dictionary count or K hits.
+
+**Phase barrier.** CountOnly returns an exact count only after terminal EOF and the
+unchanged per-live-document examination sequence (`check_cancelled` then one lexical
+charge each). Top-K hands full blocks to the unchanged compact ordinal candidate
+body as tentative candidates, but the primary decoder/work/live/leaf-accounting
+phase always completes; only the first candidate error is retained, no later
+candidate work runs, and that error is returned only after the primary barrier and
+one real `bind_key_identity` call for a non-empty match count. The final partial
+block is held until then. A binder error wins over a saved candidate error.
+
+**Resource semantics.** The primary Top-K phase runs against a private accounting
+copy that carries the incoming global candidate bytes and zero segment counters,
+which reproduces the accepted sequential peak (primary reservations, then the real
+`K+1` heap) without doubling capacity or weakening a limit. CountOnly keeps its
+historical `M` entries / `16M` bytes peak and never acquires the Top-K virtual
+reservations.
+
+**Bounds.** Explicit posting scratch is `O(128)` rows (1024 bytes for `Docs`, 2048
+bytes for pairs) plus scalar bookkeeping, independent of `M`. That is a structural
+claim about F execution scratch only; it is not an RSS or latency claim, and
+PERF-07-I owns performance qualification. Legacy-interleaved, Docs, frequency-only
+and uncertified segments keep the materialized path and therefore keep their old
+memory profile.

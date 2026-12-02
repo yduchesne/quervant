@@ -53,7 +53,9 @@ use super::metadata::{
     element_bytes,
 };
 use super::norms::{FieldNorms, FieldNormsReader};
-use super::postings::{DocIdPostingsReader, PostingsReader, PostingsValidationCache};
+use super::postings::{
+    DocFreqPostingsReader, DocIdPostingsReader, PostingsReader, PostingsValidationCache,
+};
 use super::remap::DocRemap;
 use super::schema::{CodecField, CodecSchema};
 use super::spatial::{SpatialField, SpatialIndex, SpatialNode};
@@ -1909,6 +1911,95 @@ impl SegmentReader {
         }))
     }
 
+    /// PERF-07-F: nonblocking peek at an already `Ready` key-identity directory.
+    ///
+    /// This is the pure predicate form of [`Self::bind_key_identity`]: it borrows
+    /// the existing `DOC_KEYS` body, requires an already initialized validated
+    /// offset directory, takes one non-blocking look at the existing fingerprint
+    /// cache and accepts only [`KeyFingerprintState::Ready`]. Every other state
+    /// (`Empty`, `Building`, `Unavailable`, contention, poison, a missing access
+    /// account, a missing/absent offset cell or a size mismatch) returns `None`.
+    ///
+    /// No initialization, hash computation, UTF-8 scan, allocation, cancellation
+    /// poll or public error happens here. `None` is an admission miss, never an
+    /// assertion about the document keys.
+    pub(crate) fn ready_key_identity(&self) -> Option<BoundKeyIdentity<'_>> {
+        let body = self.body(SectionKind::DocKeys)?;
+        let shared = &self.shared;
+        let offsets = shared.key_offsets.get()?.as_ref()?;
+        let state = shared.key_fingerprints.state.try_lock().ok()?;
+        let KeyFingerprintState::Ready(hashes) = &*state else {
+            return None;
+        };
+        let count = usize::try_from(shared.doc_count).ok()?;
+        if offsets.ends.len().checked_sub(1) != Some(count) {
+            return None;
+        }
+        if hashes.hashes.len() != count {
+            return None;
+        }
+        let hashes = Arc::clone(hashes);
+        drop(state);
+        Some(BoundKeyIdentity {
+            body,
+            offsets,
+            hashes,
+        })
+    }
+
+    /// PERF-07-F: prepare a fresh certified document/frequency cursor for bounded
+    /// streaming admission.
+    ///
+    /// Admission requires all of: a `Positions` schema detail, an eligible
+    /// verified postings family (split, adaptive or the E detail family), an
+    /// owner metadata account, a dictionary entry and an exact completed
+    /// postings-validation extent for that entry. Only then does the existing
+    /// checked opener run, and only a fresh certified cursor is returned.
+    ///
+    /// The final conversion performs its normal nonblocking cache lookup and
+    /// freezes the mode, so an eviction/contention race between the preliminary
+    /// presence check and the conversion is an ordinary `None`. A miss here is an
+    /// admission miss: the canonical executor must run and surface its own
+    /// authoritative error. It never means an empty posting list.
+    pub(crate) fn prepared_doc_freq_for_streaming(
+        &self,
+        field_id: u32,
+        term: &str,
+    ) -> Option<DocFreqPostingsReader<'_>> {
+        // Only a positional field has positions that an owner proof can omit.
+        let field = self.shared.schema.field(field_id)?;
+        if field.postings_detail != PostingsDetail::Positions {
+            return None;
+        }
+        // Legacy interleaving always decodes positions adjacent to the
+        // document/frequency records, so it is never certifiable.
+        let eligible_family = self.shared.has_postings_detail()
+            || self
+                .shared
+                .required
+                .contains(&(FEATURE_ADAPTIVE_POSTINGS, 1))
+            || self.shared.required.contains(&(FEATURE_SPLIT_POSTINGS, 1));
+        if !eligible_family {
+            return None;
+        }
+        // An owner-bound proof needs the optional metadata account.
+        self.shared.access_budget.as_ref()?;
+        let dictionary = self.shared.dictionary.as_ref()?;
+        let entry = dictionary.lookup(field_id, term)?;
+        if !self.shared.postings_validation.contains_completed_extent(
+            entry.postings_offset,
+            entry.postings_length,
+            entry.doc_freq,
+        ) {
+            return None;
+        }
+        // The existing checked opener stays authoritative; any failure is an
+        // admission miss so the canonical path reports its own typed error.
+        let reader = self.open_postings_entry(entry).ok()?;
+        let cursor = reader.into_doc_freq();
+        cursor.is_certified_for_streaming().then_some(cursor)
+    }
+
     /// Lazily decode and cache the live-doc bitmap.
     ///
     /// This is a read-only accessor over the existing `LIVE_DOCS` section; it does
@@ -3463,7 +3554,7 @@ mod stored_blocks_reader_tests {
     fn state_with_budget(bytes: Vec<u8>, budget: Arc<MetadataBudget>) -> Arc<VerifiedSegmentState> {
         let mut state = VerifiedSegmentState::validate(Arc::new(bytes), SegmentLimits::default())
             .expect("state");
-        Arc::get_mut(&mut state).expect("unique").access_budget = Some(budget);
+        Arc::get_mut(&mut state).expect("unique").access_budget = Some(budget.clone());
         state
     }
 
@@ -6106,7 +6197,7 @@ mod b3_key_identity_tests {
         )
         .expect("candidate")
         .expect("admitted");
-        Arc::get_mut(&mut state).expect("unique").access_budget = Some(budget);
+        Arc::get_mut(&mut state).expect("unique").access_budget = Some(budget.clone());
         state
     }
 
@@ -8432,7 +8523,7 @@ mod perf07b_tests {
     fn isolated_owner(bytes: Vec<u8>, budget: Arc<MetadataBudget>) -> Arc<VerifiedSegmentState> {
         let mut state = VerifiedSegmentState::validate(Arc::new(bytes), SegmentLimits::default())
             .expect("validated state");
-        Arc::get_mut(&mut state).expect("unique").access_budget = Some(budget);
+        Arc::get_mut(&mut state).expect("unique").access_budget = Some(budget.clone());
         state
     }
 
@@ -9890,6 +9981,267 @@ mod perf07b_tests {
         assert_eq!(
             warm.position_bytes, 0,
             "PERF07B R01 warm positional bytes must be zero"
+        );
+    }
+}
+
+/// PERF-07-F: certified-streaming admission histories.
+#[cfg(test)]
+mod perf07f_tests {
+    use super::*;
+    use crate::analysis::NeverCancel;
+    use crate::search::perf07f_support::{Family, open_reader};
+    use crate::segment::postings::perf07b_observation;
+
+    fn budgeted_reader(bytes: Vec<u8>, cap: u64) -> SegmentReader {
+        let budget = MetadataBudget::new(cap);
+        let generous = MetadataBudget::new(u64::MAX / 4);
+        let mut state = VerifiedSegmentState::build_cached(
+            Arc::new(bytes),
+            SegmentLimits::default(),
+            &generous,
+        )
+        .expect("candidate")
+        .expect("admitted");
+        Arc::get_mut(&mut state).expect("unique").access_budget = Some(budget.clone());
+        SegmentReader::from_shared(state)
+    }
+
+    fn tag_field(reader: &SegmentReader) -> u32 {
+        reader.schema().field_id("tag").expect("tag field")
+    }
+
+    /// Drain one ordinary document/frequency traversal to authoritative EOF so
+    /// the owner may publish its completed-validation proof.
+    fn warm_proof(reader: &SegmentReader) {
+        let id = tag_field(reader);
+        let mut rows = 0u64;
+        let docs = reader
+            .schema()
+            .field(id)
+            .is_some_and(|field| field.postings_detail == PostingsDetail::Docs);
+        if docs {
+            let mut cursor = reader
+                .doc_ids(id, "common")
+                .expect("doc ids open")
+                .expect("term present");
+            while cursor
+                .next_with(&NeverCancel)
+                .expect("clean traversal")
+                .is_some()
+            {
+                rows += 1;
+            }
+        } else {
+            let mut cursor = reader
+                .postings(id, "common")
+                .expect("postings open")
+                .expect("term present")
+                .into_doc_freq();
+            while cursor
+                .next_with(&NeverCancel)
+                .expect("clean traversal")
+                .is_some()
+            {
+                rows += 1;
+            }
+        }
+        assert!(rows > 0);
+    }
+
+    /// R03: cold -> complete -> warm proof admission, marker families, fresh vs
+    /// consumed cursors, distinct owners and every optional refusal.
+    #[test]
+    fn perf07f_r03_certified_and_fallback_histories() {
+        // Cold: no proof and no identity are admitted, and neither probe
+        // initializes the lazy B3 directory.
+        let bytes = crate::search::perf07f_support::count_segment(Family::EPos, 40);
+        let reader = budgeted_reader(bytes.clone(), u64::MAX / 4);
+        let id = tag_field(&reader);
+        assert!(
+            reader
+                .prepared_doc_freq_for_streaming(id, "common")
+                .is_none()
+        );
+        assert!(reader.ready_key_identity().is_none());
+        assert_eq!(
+            reader.shared_state().key_offsets_state(),
+            None,
+            "no eager offset init"
+        );
+        assert_eq!(
+            reader.shared_state().key_fingerprints_state_code(),
+            0,
+            "no eager fingerprint init"
+        );
+
+        // A frequency-only or docs field is never certifiable.
+        let docs = budgeted_reader(
+            crate::search::perf07f_support::count_segment(Family::EDocs, 8),
+            u64::MAX / 4,
+        );
+        let docs_id = tag_field(&docs);
+        warm_proof(&docs);
+        assert!(
+            docs.prepared_doc_freq_for_streaming(docs_id, "common")
+                .is_none(),
+            "a Docs field has no certifiable positional extent"
+        );
+
+        // A legacy interleaved positional owner is never certifiable either.
+        let legacy = budgeted_reader(
+            crate::search::perf07f_support::count_segment(Family::LegacyPos, 8),
+            u64::MAX / 4,
+        );
+        let legacy_id = tag_field(&legacy);
+        warm_proof(&legacy);
+        assert!(
+            legacy
+                .prepared_doc_freq_for_streaming(legacy_id, "common")
+                .is_none(),
+            "legacy interleaving always decodes positions"
+        );
+
+        // Warm proof on the adaptive positional owner.
+        perf07b_observation::reset();
+        let reader = budgeted_reader(bytes.clone(), u64::MAX / 4);
+        let id = tag_field(&reader);
+        warm_proof(&reader);
+        let counts = perf07b_observation::counts();
+        assert_eq!(counts.fully_validated_finishes, 1, "{counts:?}");
+        assert_eq!(counts.inserted_keys, 1, "{counts:?}");
+
+        let fresh = reader
+            .prepared_doc_freq_for_streaming(id, "common")
+            .expect("warm proof admitted");
+        assert!(fresh.is_certified_for_streaming());
+
+        // A consumed cursor is no longer a fresh streaming cursor.
+        let mut consumed = reader
+            .prepared_doc_freq_for_streaming(id, "common")
+            .expect("second fresh cursor");
+        assert!(consumed.is_certified_for_streaming());
+        let _ = consumed.next_with(&NeverCancel).expect("one row");
+        assert!(!consumed.is_certified_for_streaming(), "consumed cursor");
+
+        // A cursor interrupted by cancellation never qualifies.
+        let mut interrupted = reader
+            .prepared_doc_freq_for_streaming(id, "common")
+            .expect("third fresh cursor");
+        let flag = crate::analysis::CancellationFlag::new();
+        flag.cancel();
+        let _ = interrupted.next_with(&flag).expect_err("cancelled");
+        assert!(!interrupted.is_certified_for_streaming());
+
+        // Equal bytes in a distinct owner do not inherit the proof.
+        let other = budgeted_reader(bytes.clone(), u64::MAX / 4);
+        let other_id = tag_field(&other);
+        assert!(
+            other
+                .prepared_doc_freq_for_streaming(other_id, "common")
+                .is_none(),
+            "a proof is owner-bound, never byte-bound"
+        );
+
+        // Force-validation disables certified admission on an otherwise warm owner.
+        {
+            let _guard = perf07b_observation::ForceValidationGuard::arm();
+            assert!(
+                reader
+                    .prepared_doc_freq_for_streaming(id, "common")
+                    .is_none(),
+                "forced ordinary validation refuses certified streaming"
+            );
+        }
+        // A zero metadata account has no proof cache at all.
+        let unbudgeted = budgeted_reader(bytes.clone(), 0);
+        assert!(
+            unbudgeted
+                .prepared_doc_freq_for_streaming(tag_field(&unbudgeted), "common")
+                .is_none()
+        );
+
+        // Optional table refusal keeps the canonical path working and never
+        // fabricates a proof.
+        {
+            let refused = budgeted_reader(bytes.clone(), u64::MAX / 4);
+            let refused_id = tag_field(&refused);
+            let _guard = perf07b_observation::FaultGuard::refuse_before_table_allocate();
+            warm_proof(&refused);
+            drop(_guard);
+            assert!(
+                refused
+                    .prepared_doc_freq_for_streaming(refused_id, "common")
+                    .is_none(),
+                "a refused optional table never publishes"
+            );
+            // The canonical materialized traversal still succeeds.
+            let mut cursor = refused
+                .postings(refused_id, "common")
+                .expect("open")
+                .expect("term")
+                .into_doc_freq();
+            let mut rows = 0u64;
+            while cursor.next_with(&NeverCancel).expect("clean").is_some() {
+                rows += 1;
+            }
+            assert_eq!(rows, 40);
+        }
+
+        // B3 identity: Empty -> Ready, then contention/poison-free peek succeeds.
+        assert!(reader.ready_key_identity().is_none(), "still Empty");
+        let bound = reader
+            .bind_key_identity(&NeverCancel)
+            .expect("binder")
+            .expect("generous budget admits the directory");
+        drop(bound);
+        assert_eq!(
+            reader.shared_state().key_fingerprints_state_code(),
+            2,
+            "Ready"
+        );
+        let peek = reader.ready_key_identity().expect("Ready peek");
+        // The peek is read-only: a second peek sees the same owner directory.
+        let before = reader.shared_state().key_fingerprints_ptr();
+        let second = reader.ready_key_identity().expect("second Ready peek");
+        drop(second);
+        assert_eq!(reader.shared_state().key_fingerprints_ptr(), before);
+        drop(peek);
+
+        // A brand-new owner is Empty again.
+        let cold = budgeted_reader(bytes, u64::MAX / 4);
+        assert!(cold.ready_key_identity().is_none());
+        assert_eq!(cold.shared_state().key_fingerprints_state_code(), 0);
+
+        // Marker families 3/5/7 all admit after a warm proof.
+        for family in [Family::SplitPos, Family::AdaptivePos, Family::EPos] {
+            let p = match family {
+                Family::SplitPos => 200,
+                _ => 40,
+            };
+            let owner = budgeted_reader(
+                crate::search::perf07f_support::count_segment(family, p),
+                u64::MAX / 4,
+            );
+            let fid = tag_field(&owner);
+            warm_proof(&owner);
+            assert!(
+                owner
+                    .prepared_doc_freq_for_streaming(fid, "common")
+                    .is_some(),
+                "{} admits certified streaming",
+                family.label()
+            );
+        }
+        // An `open` (unbudgeted) reader never admits.
+        let plain = open_reader(crate::search::perf07f_support::count_segment(
+            Family::EPos,
+            8,
+        ));
+        assert!(
+            plain
+                .prepared_doc_freq_for_streaming(tag_field(&plain), "common")
+                .is_none()
         );
     }
 }

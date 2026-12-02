@@ -41,6 +41,8 @@ use super::SearchLimits;
 use super::analytics::{AggregateRequest, AggregationEngine, TimeBucket};
 use super::batch_meter::BatchExecutionMeter;
 use super::error::{SearchError, SearchResult};
+#[cfg(test)]
+use super::execute::perf07f_observation;
 use super::execute::{self, CandidateBudget, LeafData, SearchWork, VisitControl};
 use super::expand::expand_query;
 use super::memory::{MemoryCharge, SlotMemoryScope};
@@ -173,6 +175,18 @@ fn c2_legacy_forced() -> bool {
     c2_observation::legacy_forced()
 }
 
+/// PERF-07-F: the scoped test-only control that disables only the new bounded
+/// producers, or a constant `false` in every non-test build.
+#[cfg(test)]
+fn perf07f_force_materialized() -> bool {
+    perf07f_observation::force_materialized_armed()
+}
+
+#[cfg(not(test))]
+const fn perf07f_force_materialized() -> bool {
+    false
+}
+
 #[cfg(not(test))]
 const fn c2_legacy_forced() -> bool {
     false
@@ -211,6 +225,40 @@ fn single_term_postings_eligible(
         return false;
     }
     aggregation.is_none() && request.after.is_none()
+}
+
+/// PERF-07-F: the CountOnly bounded-count admission shape.
+///
+/// Deliberately separate from [`single_term_postings_eligible`] and
+/// [`UnifiedSearcher::strict_term_static_target`]: it admits true `Docs` fields
+/// (which never take part in the numeric Top-K selector) and it never widens
+/// either utility guard. It requires a standalone request, no aggregation, no
+/// cursor continuation, no typed leaf, root `Lexical(0)`, one compiled positive
+/// `Term` leaf with exactly one analyzed term and positive set `{0}`.
+fn bounded_count_target<'p>(
+    plan: &'p UnifiedPlan,
+    request: &UnifiedRequest,
+    aggregation: Option<&Aggregation>,
+    standalone: bool,
+) -> Option<(u32, &'p str)> {
+    if !standalone || aggregation.is_some() || request.after.is_some() {
+        return None;
+    }
+    if plan.root != UnifiedNode::Lexical(0)
+        || plan.lexical_leaves.len() != 1
+        || !plan.typed_leaves.is_empty()
+    {
+        return None;
+    }
+    if plan.positive_lexical.len() != 1 || !plan.positive_lexical.contains(&0) {
+        return None;
+    }
+    match &plan.lexical_leaves[0] {
+        CompiledLeaf::Term { field_id, terms } if terms.len() == 1 => {
+            Some((*field_id, terms[0].as_str()))
+        }
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -971,6 +1019,17 @@ impl<'a> UnifiedSearcher<'a> {
         let mut scope = memory.map(SlotMemoryScope::new);
         if request.demand == QueryDemand::CountOnly {
             let mut total_hits = 0u64;
+            // PERF-07-F: choose the bounded count shape once for the request,
+            // independently of the numeric Top-K selector.
+            let count_target = if perf07f_force_materialized() {
+                None
+            } else {
+                bounded_count_target(plan, request, aggregation, standalone)
+            };
+            #[cfg(test)]
+            if count_target.is_none() {
+                perf07f_observation::record_count_refusal(perf07f_observation::Refusal::CountShape);
+            }
             for (segment_index, reader) in readers.iter().enumerate() {
                 let columns = ColumnAccess::open(reader)?;
                 let json = typed::JsonAccess::open(reader)?;
@@ -999,65 +1058,93 @@ impl<'a> UnifiedSearcher<'a> {
                     typed_geo.push(membership);
                     geo_scratches.push(scratch);
                 }
-                let mut memory_sink: Option<&mut (dyn MemoryCharge + '_)> = scope
-                    .as_mut()
-                    .map(|sink| sink as &mut (dyn MemoryCharge + '_));
-                execute::visit_lexical_membership_with(
-                    reader,
-                    &plan.lexical_leaves,
-                    &expansion,
-                    segment_index,
-                    &live[segment_index],
-                    &mut budget,
-                    &mut meter,
-                    &mut memory_sink,
-                    !plan.typed_leaves.is_empty(),
-                    cancel,
-                    |doc_id, leaf_data, meter, mut memory| {
-                        let matched = {
-                            let mut typed_charge = TypedCharge::new(&mut *meter);
-                            let mut guard = ScanGuard::shared(&mut typed_charge);
-                            evaluate_unified(
-                                &plan.root,
-                                doc_id,
-                                leaf_data,
-                                &plan.typed_leaves,
-                                &columns,
-                                &json,
-                                &typed_geo,
-                                &mut guard,
-                                memory.as_deref_mut(),
-                            )?
-                        };
-                        if matched {
-                            if let Some(state) = aggregation_state.as_mut() {
-                                let mut agg_charge = TypedCharge::new(&mut *meter);
-                                let mut agg_guard = ScanGuard::shared(&mut agg_charge);
-                                typed::visit_aggregate(
-                                    &mut agg_guard,
-                                    &mut state.engine,
-                                    &state.plan,
-                                    &state.request,
-                                    state.bucket.as_ref(),
-                                    &columns,
-                                    doc_id,
-                                    memory.as_deref_mut(),
-                                )?;
-                            }
-                        }
-                        Ok(matched)
-                    },
-                    |_doc_id, _budget| {
+                match count_target {
+                    Some((field_id, term)) => {
+                        // The bounded producer owns the leaf ledger, work and
+                        // cancellation sequence for this segment.
+                        let matched = execute::count_single_term_bounded_with(
+                            reader,
+                            field_id,
+                            term,
+                            &live[segment_index],
+                            &mut budget,
+                            &mut meter,
+                            cancel,
+                        )?;
                         total_hits =
                             total_hits
-                                .checked_add(1)
+                                .checked_add(matched)
                                 .ok_or(SearchError::ResourceLimit {
                                     limit: u64::MAX,
                                     requested: u64::MAX,
                                 })?;
-                        Ok(VisitControl::Continue)
-                    },
-                )?;
+                        #[cfg(test)]
+                        {
+                            perf07f_observation::record_completed_segment();
+                            perf07f_observation::record_committed_matches(matched);
+                        }
+                    }
+                    None => {
+                        let mut memory_sink: Option<&mut (dyn MemoryCharge + '_)> = scope
+                            .as_mut()
+                            .map(|sink| sink as &mut (dyn MemoryCharge + '_));
+                        execute::visit_lexical_membership_with(
+                            reader,
+                            &plan.lexical_leaves,
+                            &expansion,
+                            segment_index,
+                            &live[segment_index],
+                            &mut budget,
+                            &mut meter,
+                            &mut memory_sink,
+                            !plan.typed_leaves.is_empty(),
+                            cancel,
+                            |doc_id, leaf_data, meter, mut memory| {
+                                let matched = {
+                                    let mut typed_charge = TypedCharge::new(&mut *meter);
+                                    let mut guard = ScanGuard::shared(&mut typed_charge);
+                                    evaluate_unified(
+                                        &plan.root,
+                                        doc_id,
+                                        leaf_data,
+                                        &plan.typed_leaves,
+                                        &columns,
+                                        &json,
+                                        &typed_geo,
+                                        &mut guard,
+                                        memory.as_deref_mut(),
+                                    )?
+                                };
+                                if matched {
+                                    if let Some(state) = aggregation_state.as_mut() {
+                                        let mut agg_charge = TypedCharge::new(&mut *meter);
+                                        let mut agg_guard = ScanGuard::shared(&mut agg_charge);
+                                        typed::visit_aggregate(
+                                            &mut agg_guard,
+                                            &mut state.engine,
+                                            &state.plan,
+                                            &state.request,
+                                            state.bucket.as_ref(),
+                                            &columns,
+                                            doc_id,
+                                            memory.as_deref_mut(),
+                                        )?;
+                                    }
+                                }
+                                Ok(matched)
+                            },
+                            |_doc_id, _budget| {
+                                total_hits = total_hits.checked_add(1).ok_or(
+                                    SearchError::ResourceLimit {
+                                        limit: u64::MAX,
+                                        requested: u64::MAX,
+                                    },
+                                )?;
+                                Ok(VisitControl::Continue)
+                            },
+                        )?;
+                    }
+                }
                 drop(typed_geo);
                 for scratch in &mut geo_scratches {
                     let mut geo_memory: Option<&mut (dyn MemoryCharge + '_)> = scope
@@ -1596,6 +1683,12 @@ fn collect_mixed_legacy_body<'a, const SCORES: bool>(
             if let Some((bound, translation)) = &ordinal_binding {
                 #[cfg(test)]
                 b2_observation::record_numeric_candidate();
+                #[cfg(test)]
+                if perf07f_observation::injected_candidate_error(doc_id) {
+                    return Err(SearchError::CorruptIndex {
+                        detail: perf07f_observation::INJECTED_CANDIDATE_DETAIL.to_owned(),
+                    });
+                }
                 if matches!(key_binder, KeyBinder::Unattempted) {
                     key_binder = if experiment.supports_compact_key() {
                         match reader.bind_key_identity(cancel)? {
@@ -1899,153 +1992,332 @@ fn collect_strict_term_ordinal_body<'a, const SCORES: bool, const DEFERRED: bool
                 geo_memory.as_deref_mut(),
             )?
         };
-        // PERF-06-B3: at most one key-identity binding attempt per segment, made on
-        // the first scored candidate exactly where the accepted loop resolves its
-        // own key. A refusal downgrades only this segment to the owned B2 path.
-        // PERF-06-C3: the shared candidate body is exactly the accepted callback
-        // body. In the certified mode `score` is the placeholder `0.0` (an unused
-        // argument of the include-score branch) and `deferred_tf` carries the
-        // positive raw frequency of this retained physical hit.
-        let mut key_binder = KeyBinder::Unattempted;
-        let mut accept = |doc_id: u64,
-                          score: f64,
-                          include_score: bool,
-                          deferred_tf: Option<std::num::NonZeroU64>,
-                          matched_count: usize,
-                          budget: &mut CandidateBudget|
-         -> SearchResult<()> {
-            *total_hits = total_hits
-                .checked_add(1)
-                .ok_or(SearchError::ResourceLimit {
-                    limit: u64::MAX,
-                    requested: u64::MAX,
-                })?;
-            #[cfg(test)]
-            b2_observation::record_numeric_candidate();
-            if matches!(key_binder, KeyBinder::Unattempted) {
-                key_binder = if experiment.supports_compact_key() {
-                    match reader.bind_key_identity(cancel)? {
-                        Some(identity) => KeyBinder::Ready(identity),
-                        None => KeyBinder::Fallback,
-                    }
+        // PERF-07-F: bounded streaming admission. Taken only for the already
+        // selected strict ordinal route, with a genuine `Ready` key identity and a
+        // genuinely certified positional postings proof. Every refusal keeps the
+        // accepted materialized wrapper for this segment unchanged and is an
+        // ordinary AUTO-RESOLVE, never an error.
+        let streaming_target = if (!SCORES || DEFERRED)
+            && experiment.supports_compact_key()
+            && !perf07f_force_materialized()
+        {
+            match plan.lexical_leaves.as_slice() {
+                [CompiledLeaf::Term { field_id, terms }] if terms.len() == 1 => {
+                    Some((*field_id, terms[0].as_str()))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        #[cfg(test)]
+        if streaming_target.is_none() {
+            let reason = if !SCORES || DEFERRED {
+                perf07f_observation::Refusal::CompactIdentity
+            } else {
+                perf07f_observation::Refusal::EagerScoring
+            };
+            perf07f_observation::record_topk_refusal(reason);
+        }
+        let mut admission = None;
+        if let Some((field_id, term)) = streaming_target {
+            // Probe `Ready` key identity first, then the postings proof. Neither
+            // probe initializes, waits, polls cancellation or publishes an error;
+            // a miss routes to the canonical materialized wrapper for this segment.
+            if let Some(identity) = reader.ready_key_identity() {
+                if let Some(cursor) = reader.prepared_doc_freq_for_streaming(field_id, term) {
+                    admission = Some((field_id, term, identity, cursor));
                 } else {
-                    KeyBinder::Fallback
-                };
+                    #[cfg(test)]
+                    perf07f_observation::record_topk_refusal(
+                        perf07f_observation::Refusal::PostingsProof,
+                    );
+                }
+            } else {
                 #[cfg(test)]
-                if matches!(key_binder, KeyBinder::Fallback) {
-                    c2_observation::record_owned_key_fallback_segment(segment_index);
+                perf07f_observation::record_topk_refusal(perf07f_observation::Refusal::KeyIdentity);
+            }
+        }
+        if let Some((field_id, term, identity, cursor)) = admission {
+            #[cfg(test)]
+            perf07f_observation::record_topk_admission();
+            // The compact candidate body is the accepted one; the bounded
+            // producer only changes how the (doc_id, freq) pairs reach it.
+            let mut bounded_accept =
+                |doc_id: u64, freq: u64, budget: &mut CandidateBudget| -> SearchResult<()> {
+                    *total_hits = total_hits
+                        .checked_add(1)
+                        .ok_or(SearchError::ResourceLimit {
+                            limit: u64::MAX,
+                            requested: u64::MAX,
+                        })?;
+                    #[cfg(test)]
+                    b2_observation::record_numeric_candidate();
+                    #[cfg(test)]
+                    if perf07f_observation::injected_candidate_error(doc_id) {
+                        return Err(SearchError::CorruptIndex {
+                            detail: perf07f_observation::INJECTED_CANDIDATE_DETAIL.to_owned(),
+                        });
+                    }
+                    let audit = ordinal_heap_audit
+                        .as_mut()
+                        .ok_or_else(mixed_ordinal_heap_error)?;
+                    let deferred_tf = if DEFERRED {
+                        Some(std::num::NonZeroU64::new(freq).ok_or(SearchError::Segment(
+                            crate::segment::SegmentError::ZeroFrequency { doc_id },
+                        ))?)
+                    } else {
+                        None
+                    };
+                    let result = consider_compact_ordinal_candidate(
+                        &columns,
+                        reader.schema(),
+                        request,
+                        doc_id,
+                        segment_index,
+                        0.0,
+                        false,
+                        deferred_tf,
+                        &bound,
+                        &translation,
+                        &identity,
+                        audit,
+                        &mut *compact_hash_audit,
+                        heap,
+                        heap_limit,
+                        budget,
+                        scope,
+                        &mut *experiment,
+                    );
+                    #[cfg(test)]
+                    if result.is_ok() {
+                        execute::c2_observation::record_callback();
+                    }
+                    result
+                };
+            let outcome = if DEFERRED {
+                let stats = stats.ok_or_else(|| SearchError::CorruptIndex {
+                    detail: "strict ordinal score certificate mismatch".to_owned(),
+                })?;
+                let cert = certificate.ok_or_else(|| SearchError::CorruptIndex {
+                    detail: "strict ordinal score certificate mismatch".to_owned(),
+                })?;
+                execute::visit_strict_term_bounded_with::<true, _>(
+                    &plan.lexical_leaves,
+                    field_id,
+                    term,
+                    cursor,
+                    Some(stats),
+                    &plan.positive_lexical,
+                    segment_index,
+                    &live[segment_index],
+                    live_summary,
+                    budget,
+                    meter,
+                    cancel,
+                    Some(cert),
+                    &mut bounded_accept,
+                )?
+            } else {
+                execute::visit_strict_term_bounded_with::<false, _>(
+                    &plan.lexical_leaves,
+                    field_id,
+                    term,
+                    cursor,
+                    None,
+                    &plan.positive_lexical,
+                    segment_index,
+                    &live[segment_index],
+                    live_summary,
+                    budget,
+                    meter,
+                    cancel,
+                    None,
+                    &mut bounded_accept,
+                )?
+            };
+            // The authoritative binder runs exactly once for a non-empty primary
+            // phase, preserving the real `Ready`-path cancellation polls and typed
+            // errors. A binder error wins over a saved candidate error.
+            if outcome.matched_count > 0 {
+                match reader.bind_key_identity(cancel) {
+                    Ok(Some(_same_owner)) => drop(_same_owner),
+                    Ok(None) => {
+                        return Err(SearchError::CorruptIndex {
+                            detail: "ready key identity disappeared during bounded execution"
+                                .to_owned(),
+                        });
+                    }
+                    Err(error) => return Err(error.into()),
                 }
             }
-            let audit = ordinal_heap_audit
-                .as_mut()
-                .ok_or_else(mixed_ordinal_heap_error)?;
-            if let KeyBinder::Ready(identity) = &key_binder {
-                consider_compact_ordinal_candidate(
+            if let Some(error) = outcome.pending_candidate_error {
+                return Err(error);
+            }
+            // Only now is the held partial tail processed, in physical order.
+            for row in outcome.tail.as_slice() {
+                bounded_accept(row.doc_id, row.freq, budget)?;
+                #[cfg(test)]
+                perf07f_observation::record_tail_callback();
+            }
+            #[cfg(test)]
+            perf07f_observation::record_completed_segment();
+            let _ = &bounded_accept;
+        } else {
+            // PERF-06-B3: at most one key-identity binding attempt per segment, made
+            // on the first scored candidate exactly where the accepted loop resolves
+            // its own key. A refusal downgrades only this segment to the owned B2 path.
+            // PERF-06-C3: the shared candidate body is exactly the accepted callback
+            // body. In the certified mode `score` is the placeholder `0.0` (an unused
+            // argument of the include-score branch) and `deferred_tf` carries the
+            // positive raw frequency of this retained physical hit.
+            let mut key_binder = KeyBinder::Unattempted;
+            let mut accept = |doc_id: u64,
+                              score: f64,
+                              include_score: bool,
+                              deferred_tf: Option<std::num::NonZeroU64>,
+                              matched_count: usize,
+                              budget: &mut CandidateBudget|
+             -> SearchResult<()> {
+                *total_hits = total_hits
+                    .checked_add(1)
+                    .ok_or(SearchError::ResourceLimit {
+                        limit: u64::MAX,
+                        requested: u64::MAX,
+                    })?;
+                #[cfg(test)]
+                b2_observation::record_numeric_candidate();
+                #[cfg(test)]
+                if perf07f_observation::injected_candidate_error(doc_id) {
+                    return Err(SearchError::CorruptIndex {
+                        detail: perf07f_observation::INJECTED_CANDIDATE_DETAIL.to_owned(),
+                    });
+                }
+                if matches!(key_binder, KeyBinder::Unattempted) {
+                    key_binder = if experiment.supports_compact_key() {
+                        match reader.bind_key_identity(cancel)? {
+                            Some(identity) => KeyBinder::Ready(identity),
+                            None => KeyBinder::Fallback,
+                        }
+                    } else {
+                        KeyBinder::Fallback
+                    };
+                    #[cfg(test)]
+                    if matches!(key_binder, KeyBinder::Fallback) {
+                        c2_observation::record_owned_key_fallback_segment(segment_index);
+                    }
+                }
+                let audit = ordinal_heap_audit
+                    .as_mut()
+                    .ok_or_else(mixed_ordinal_heap_error)?;
+                if let KeyBinder::Ready(identity) = &key_binder {
+                    consider_compact_ordinal_candidate(
+                        &columns,
+                        reader.schema(),
+                        request,
+                        doc_id,
+                        segment_index,
+                        score,
+                        include_score,
+                        deferred_tf,
+                        &bound,
+                        &translation,
+                        identity,
+                        audit,
+                        &mut *compact_hash_audit,
+                        heap,
+                        heap_limit,
+                        budget,
+                        scope,
+                        &mut *experiment,
+                    )?;
+                    return Ok(());
+                }
+                // PR 15E Phase 5: a large segment projecting exactly one hit decodes
+                // only that one document key; every other shape keeps the full cache.
+                let single_hit_segment = matched_count == 1 && reader.doc_count() >= 1024;
+                let key = if single_hit_segment {
+                    reader.doc_key_selected(doc_id)?
+                } else {
+                    reader.doc_key(doc_id)?
+                };
+                consider_ordinal_keyword_candidate(
                     &columns,
                     reader.schema(),
                     request,
                     doc_id,
                     segment_index,
+                    key,
                     score,
                     include_score,
                     deferred_tf,
                     &bound,
                     &translation,
-                    identity,
                     audit,
-                    &mut *compact_hash_audit,
                     heap,
                     heap_limit,
                     budget,
                     scope,
                     &mut *experiment,
-                )?;
-                return Ok(());
-            }
-            // PR 15E Phase 5: a large segment projecting exactly one hit decodes
-            // only that one document key; every other shape keeps the full cache.
-            let single_hit_segment = matched_count == 1 && reader.doc_count() >= 1024;
-            let key = if single_hit_segment {
-                reader.doc_key_selected(doc_id)?
-            } else {
-                reader.doc_key(doc_id)?
+                )
             };
-            consider_ordinal_keyword_candidate(
-                &columns,
-                reader.schema(),
-                request,
-                doc_id,
-                segment_index,
-                key,
-                score,
-                include_score,
-                deferred_tf,
-                &bound,
-                &translation,
-                audit,
-                heap,
-                heap_limit,
-                budget,
-                scope,
-                &mut *experiment,
-            )
-        };
-        if !SCORES {
-            execute::visit_strict_term_unscored_with(
-                reader,
-                &plan.lexical_leaves,
-                expansion,
-                live_summary,
-                &plan.positive_lexical,
-                segment_index,
-                &live[segment_index],
-                budget,
-                meter,
-                cancel,
-                |doc_id, matched_count, budget| {
-                    accept(doc_id, 0.0, false, None, matched_count, budget)
-                },
-            )?;
-        } else {
-            let stats = stats.ok_or_else(|| SearchError::CorruptIndex {
-                detail: "strict ordinal score certificate mismatch".to_owned(),
-            })?;
-            if DEFERRED {
-                let cert = certificate.ok_or_else(|| SearchError::CorruptIndex {
+            if !SCORES {
+                execute::visit_strict_term_unscored_with(
+                    reader,
+                    &plan.lexical_leaves,
+                    expansion,
+                    live_summary,
+                    &plan.positive_lexical,
+                    segment_index,
+                    &live[segment_index],
+                    budget,
+                    meter,
+                    cancel,
+                    |doc_id, matched_count, budget| {
+                        accept(doc_id, 0.0, false, None, matched_count, budget)
+                    },
+                )?;
+            } else {
+                let stats = stats.ok_or_else(|| SearchError::CorruptIndex {
                     detail: "strict ordinal score certificate mismatch".to_owned(),
                 })?;
-                execute::visit_strict_term_deferred_with(
-                    reader,
-                    &plan.lexical_leaves,
-                    expansion,
-                    stats,
-                    &plan.positive_lexical,
-                    segment_index,
-                    &live[segment_index],
-                    budget,
-                    meter,
-                    cancel,
-                    cert,
-                    |doc_id, tf, matched_count, budget| {
-                        accept(doc_id, 0.0, false, Some(tf), matched_count, budget)
-                    },
-                )?;
-            } else {
-                execute::visit_strict_term_scored_with(
-                    reader,
-                    &plan.lexical_leaves,
-                    expansion,
-                    stats,
-                    &plan.positive_lexical,
-                    segment_index,
-                    &live[segment_index],
-                    budget,
-                    meter,
-                    cancel,
-                    |doc_id, score, matched_count, budget| {
-                        accept(doc_id, score, true, None, matched_count, budget)
-                    },
-                )?;
+                if DEFERRED {
+                    let cert = certificate.ok_or_else(|| SearchError::CorruptIndex {
+                        detail: "strict ordinal score certificate mismatch".to_owned(),
+                    })?;
+                    execute::visit_strict_term_deferred_with(
+                        reader,
+                        &plan.lexical_leaves,
+                        expansion,
+                        stats,
+                        &plan.positive_lexical,
+                        segment_index,
+                        &live[segment_index],
+                        budget,
+                        meter,
+                        cancel,
+                        cert,
+                        |doc_id, tf, matched_count, budget| {
+                            accept(doc_id, 0.0, false, Some(tf), matched_count, budget)
+                        },
+                    )?;
+                } else {
+                    execute::visit_strict_term_scored_with(
+                        reader,
+                        &plan.lexical_leaves,
+                        expansion,
+                        stats,
+                        &plan.positive_lexical,
+                        segment_index,
+                        &live[segment_index],
+                        budget,
+                        meter,
+                        cancel,
+                        |doc_id, score, matched_count, budget| {
+                            accept(doc_id, score, true, None, matched_count, budget)
+                        },
+                    )?;
+                }
             }
         }
         #[cfg(test)]
@@ -24232,3 +24504,502 @@ mod c2_tests {
     }
 }
 // C2_TESTS_CLOSE_MARKER
+
+/// PERF-07-F unified dispatch, streaming and differential bodies.
+#[cfg(test)]
+mod perf07f_tests {
+    use super::*;
+    use crate::analysis::{AnalyzerRegistry, NeverCancel};
+    use crate::contract::QueryDemand;
+    use crate::contract::document::{DocumentKey, FieldValues};
+    use crate::index::Index;
+    use crate::search::perf07f_support::{
+        run_stream, stream_document, stream_index, stream_request, stream_schema,
+    };
+
+    fn warm(snapshot: &crate::index::ReaderSnapshot, schema: &Schema) {
+        let _ = run_stream(
+            snapshot,
+            schema,
+            &stream_request("p", QueryDemand::Legacy, 10),
+        )
+        .expect("warm legacy request");
+    }
+
+    /// Q02: warm streaming Top-K produces the identical complete response as the
+    /// forced-materialized control, with bounded execution scratch.
+    #[test]
+    fn perf07f_q02_warm_topk_masked_full_responses() {
+        let (_index, snapshot) = stream_index(257);
+        let schema = stream_schema();
+        let warmed = run_stream(
+            &snapshot,
+            &schema,
+            &stream_request("p", QueryDemand::Legacy, 10),
+        )
+        .expect("warm legacy request");
+        assert_eq!(warmed.total_hits, 257);
+        assert_eq!(warmed.hits.len(), 10);
+
+        let noscores = stream_request("p", QueryDemand::NoScores, 10);
+        perf07f_observation::reset();
+        let streamed = run_stream(&snapshot, &schema, &noscores).expect("streamed NoScores");
+        let observed = perf07f_observation::snapshot();
+        assert_eq!(
+            observed.topk_admissions, 1,
+            "bounded Top-K admitted for the warm segment: {observed:?}"
+        );
+        assert_eq!(
+            observed.materialized_leaf_entries, 0,
+            "the materialized leaf builder never runs: {observed:?}"
+        );
+        assert_eq!(observed.physical_rows, 257, "one execution traversal");
+        assert!(observed.max_live_block_rows <= 128);
+        assert_eq!(observed.primary_barriers, 1);
+        assert_eq!(observed.completed_segments, 1);
+        assert!(observed.tail_callbacks > 0, "held tail processed once");
+
+        perf07f_observation::reset();
+        let forced = {
+            let _guard = perf07f_observation::ForceMaterializedGuard::arm();
+            run_stream(&snapshot, &schema, &noscores).expect("forced materialized NoScores")
+        };
+        let forced_observed = perf07f_observation::snapshot();
+        assert_eq!(
+            forced_observed.topk_admissions, 0,
+            "the control never takes the bounded producer"
+        );
+        assert!(forced_observed.materialized_leaf_entries > 0);
+
+        assert_eq!(streamed.total_hits, forced.total_hits);
+        assert_eq!(streamed.hits.len(), forced.hits.len());
+        assert_eq!(streamed.next_cursor.is_some(), forced.next_cursor.is_some());
+        for (streamed_hit, forced_hit) in streamed.hits.iter().zip(forced.hits.iter()) {
+            assert_eq!(streamed_hit.key, forced_hit.key);
+            assert_eq!(streamed_hit.score, forced_hit.score);
+            assert_eq!(streamed_hit.fields, forced_hit.fields);
+        }
+    }
+
+    /// Q01: structural dispatch guards around the bounded producers.
+    #[test]
+    fn perf07f_q01_dispatch_and_low_hit_structural_guards() {
+        let (_index, snapshot) = stream_index(257);
+        let schema = stream_schema();
+        let count =
+            UnifiedRequest::count_only(stream_request("p", QueryDemand::CountOnly, 0).query);
+        perf07f_observation::reset();
+        let response = run_stream(&snapshot, &schema, &count).expect("count request");
+        assert_eq!(response.total_hits, 257);
+        assert!(response.hits.is_empty());
+        assert!(response.next_cursor.is_none());
+        let observed = perf07f_observation::snapshot();
+        assert_eq!(observed.count_admissions, 1);
+        assert_eq!(observed.materialized_leaf_entries, 0);
+
+        // A Docs field is admissible for count and never for Top-K.
+        let docs_count =
+            UnifiedRequest::count_only(stream_request("d", QueryDemand::CountOnly, 0).query);
+        perf07f_observation::reset();
+        let response = run_stream(&snapshot, &schema, &docs_count).expect("docs count");
+        assert_eq!(response.total_hits, 257);
+        assert_eq!(perf07f_observation::snapshot().count_admissions, 1);
+
+        // A cursor continuation is not the approved count shape.
+        let mut continued =
+            UnifiedRequest::count_only(stream_request("p", QueryDemand::CountOnly, 0).query);
+        continued.after = Some(UnifiedCursor::new(
+            snapshot.binding_id(),
+            [0u8; 32],
+            Vec::new(),
+            None,
+            DocumentKey::new("doc-0000").expect("key"),
+        ));
+        perf07f_observation::reset();
+        let _ = run_stream(&snapshot, &schema, &continued);
+        let observed = perf07f_observation::snapshot();
+        assert_eq!(
+            observed.count_admissions, 0,
+            "cursor continuation refuses F"
+        );
+        assert_eq!(observed.physical_rows, 0, "no F execution work");
+
+        // Below the M > K+1 guard the accepted route is kept and the bounded
+        // Top-K producer is never probed.
+        warm(&snapshot, &schema);
+        for k in [256usize, 257] {
+            let low = stream_request("p", QueryDemand::NoScores, k);
+            perf07f_observation::reset();
+            let response = run_stream(&snapshot, &schema, &low).expect("low-hit");
+            assert_eq!(response.total_hits, 257);
+            let observed = perf07f_observation::snapshot();
+            assert_eq!(
+                observed.topk_admissions, 0,
+                "K={k}: no F Top-K probe below the guard"
+            );
+            assert_eq!(observed.physical_rows, 0, "K={k}: no F execution work");
+            assert_eq!(observed.provisional_attempts, 0);
+        }
+
+        // A Boolean CountOnly keeps the existing membership visitor.
+        let boolean = UnifiedRequest::count_only(Query::Or(vec![
+            stream_request("p", QueryDemand::CountOnly, 0).query,
+            stream_request("d", QueryDemand::CountOnly, 0).query,
+        ]));
+        perf07f_observation::reset();
+        let response = run_stream(&snapshot, &schema, &boolean).expect("boolean count");
+        assert_eq!(response.total_hits, 257);
+        let observed = perf07f_observation::snapshot();
+        assert_eq!(
+            observed.count_admissions, 0,
+            "Boolean is not the F count shape"
+        );
+        assert!(observed.materialized_leaf_entries > 0);
+    }
+
+    /// X03: earlier primary errors beat tentative candidate errors.
+    #[test]
+    fn perf07f_x03_primary_vs_provisional_candidate_errors() {
+        let (_index, snapshot) = stream_index(257);
+        let schema = stream_schema();
+        warm(&snapshot, &schema);
+        let registry = AnalyzerRegistry::builtin();
+
+        for (label, limits) in [
+            (
+                "PF01 scanned cap",
+                SearchLimits::default()
+                    .with_max_scanned_posting_occurrences(256)
+                    .expect("valid cap"),
+            ),
+            (
+                "PF02 total-work cap",
+                SearchLimits::default()
+                    .with_max_total_work_units(256)
+                    .expect("valid cap"),
+            ),
+        ] {
+            let noscores = stream_request("p", QueryDemand::NoScores, 10);
+            let searcher = UnifiedSearcher::new(&snapshot, &schema, &registry, limits);
+            let _hook = perf07f_observation::CandidateFaultGuard::arm(0);
+            let error = searcher
+                .search(&noscores, &Budgets::new(), &NeverCancel)
+                .expect_err(label);
+            assert!(
+                matches!(error, SearchError::ResourceLimit { .. }),
+                "{label}: the primary limit wins: {error:?}"
+            );
+        }
+
+        let noscores = stream_request("p", QueryDemand::NoScores, 10);
+        {
+            let _hook = perf07f_observation::CandidateFaultGuard::arm(0);
+            let error =
+                run_stream(&snapshot, &schema, &noscores).expect_err("PF07 synthetic candidate");
+            assert!(
+                matches!(&error, SearchError::CorruptIndex { detail }
+                    if detail == perf07f_observation::INJECTED_CANDIDATE_DETAIL),
+                "PF07: exact synthetic candidate error: {error:?}"
+            );
+        }
+        let healthy = run_stream(&snapshot, &schema, &noscores).expect("PF08 healthy recovery");
+        assert_eq!(healthy.total_hits, 257);
+        assert_eq!(healthy.hits.len(), 10);
+    }
+
+    /// Q03: ties, missing ranks, duplicate strategies and the owned-key control.
+    #[test]
+    fn perf07f_q03_duplicates_ties_missing_and_owned_fallback() {
+        let (_index, snapshot) = stream_index(257);
+        let schema = stream_schema();
+        warm(&snapshot, &schema);
+        let noscores = stream_request("p", QueryDemand::NoScores, 10);
+        let streamed = run_stream(&snapshot, &schema, &noscores).expect("streamed");
+        // Stable rank ties never change identity or ordering between the bounded
+        // producer and the owned-key materialized control.
+        let owned = {
+            let _guard = perf07f_observation::ForceMaterializedGuard::arm();
+            run_stream(&snapshot, &schema, &noscores).expect("owned control")
+        };
+        assert_eq!(streamed.total_hits, owned.total_hits);
+        assert_eq!(
+            streamed
+                .hits
+                .iter()
+                .map(|hit| hit.key.as_str().to_owned())
+                .collect::<Vec<_>>(),
+            owned
+                .hits
+                .iter()
+                .map(|hit| hit.key.as_str().to_owned())
+                .collect::<Vec<_>>()
+        );
+
+        // Missing / null ranks fall to the configured order and stay identical.
+        let directory: std::sync::Arc<dyn crate::storage::Directory> =
+            std::sync::Arc::new(crate::storage::MemoryDirectory::new());
+        let schema2 = stream_schema();
+        let registry = AnalyzerRegistry::builtin();
+        let index = Index::create(
+            std::sync::Arc::clone(&directory),
+            schema2.clone(),
+            registry.clone(),
+        )
+        .expect("create");
+        {
+            let mut writer = index.writer().expect("writer");
+            for position in 0..8 {
+                let mut document = stream_document(position);
+                match position % 3 {
+                    0 => {
+                        document
+                            .insert("rank", FieldValues::Absent)
+                            .expect("absent rank");
+                    }
+                    1 => {
+                        document
+                            .insert("rank", FieldValues::ExplicitNull)
+                            .expect("null rank");
+                    }
+                    _ => {}
+                }
+                writer.insert(document).expect("insert");
+            }
+            writer.commit().expect("commit");
+        }
+        let index = Index::open_with_limits(
+            directory,
+            schema2.clone(),
+            registry,
+            crate::index::IndexLimits::default(),
+        )
+        .expect("reopen");
+        let snapshot2 = index.snapshot();
+        let small = stream_request("p", QueryDemand::NoScores, 3);
+        let _ = run_stream(
+            &snapshot2,
+            &schema2,
+            &stream_request("p", QueryDemand::Legacy, 3),
+        )
+        .expect("warm small");
+        let first = run_stream(&snapshot2, &schema2, &small).expect("small streamed");
+        let second = {
+            let _guard = perf07f_observation::ForceMaterializedGuard::arm();
+            run_stream(&snapshot2, &schema2, &small).expect("small owned")
+        };
+        assert_eq!(first.total_hits, second.total_hits);
+        assert_eq!(
+            first
+                .hits
+                .iter()
+                .map(|hit| hit.key.as_str().to_owned())
+                .collect::<Vec<_>>(),
+            second
+                .hits
+                .iter()
+                .map(|hit| hit.key.as_str().to_owned())
+                .collect::<Vec<_>>()
+        );
+
+        // Both duplicate strategies resolve to the same complete response.
+        let registry = AnalyzerRegistry::builtin();
+        let prefilter =
+            UnifiedSearcher::new(&snapshot, &schema, &registry, SearchLimits::default())
+                .with_topk_duplicate_config(TopKDuplicateConfig::new(
+                    std::num::NonZeroUsize::new(1).expect("nonzero"),
+                    TopKDuplicateStrategy::Prefilter,
+                ));
+        let exact = UnifiedSearcher::new(&snapshot, &schema, &registry, SearchLimits::default())
+            .with_topk_duplicate_config(TopKDuplicateConfig::new(
+                std::num::NonZeroUsize::new(1).expect("nonzero"),
+                TopKDuplicateStrategy::ExactSet,
+            ));
+        let prefilter_response = prefilter
+            .search(&noscores, &Budgets::new(), &NeverCancel)
+            .expect("prefilter");
+        let exact_response = exact
+            .search(&noscores, &Budgets::new(), &NeverCancel)
+            .expect("exact set");
+        assert_eq!(prefilter_response.total_hits, exact_response.total_hits);
+        assert_eq!(
+            prefilter_response
+                .hits
+                .iter()
+                .map(|hit| hit.key.as_str().to_owned())
+                .collect::<Vec<_>>(),
+            exact_response
+                .hits
+                .iter()
+                .map(|hit| hit.key.as_str().to_owned())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// Q04: failure never publishes a partial response and the owner recovers.
+    #[test]
+    fn perf07f_q04_multisegment_failure_and_recovery() {
+        let (_index, snapshot) = stream_index(257);
+        let schema = stream_schema();
+        let warm_response = run_stream(
+            &snapshot,
+            &schema,
+            &stream_request("p", QueryDemand::Legacy, 10),
+        )
+        .expect("warm");
+        assert_eq!(warm_response.total_hits, 257);
+
+        let noscores = stream_request("p", QueryDemand::NoScores, 10);
+        let registry = AnalyzerRegistry::builtin();
+        let tight = UnifiedSearcher::new(
+            &snapshot,
+            &schema,
+            &registry,
+            SearchLimits::default()
+                .with_max_total_work_units(300)
+                .expect("valid cap"),
+        );
+        let error = tight
+            .search(&noscores, &Budgets::new(), &NeverCancel)
+            .expect_err("tight request fails");
+        assert!(
+            matches!(error, SearchError::ResourceLimit { .. }),
+            "{error:?}"
+        );
+
+        let recovered = run_stream(&snapshot, &schema, &noscores).expect("recovery");
+        assert_eq!(recovered.total_hits, 257);
+        assert_eq!(recovered.hits.len(), 10);
+
+        // Eager and streamed demands agree on identity and ordering.
+        assert_eq!(
+            warm_response
+                .hits
+                .iter()
+                .map(|hit| hit.key.as_str().to_owned())
+                .collect::<Vec<_>>(),
+            recovered
+                .hits
+                .iter()
+                .map(|hit| hit.key.as_str().to_owned())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// Q05: held PIT, demand siblings and capability preservation.
+    #[test]
+    fn perf07f_q05_pit_demand_and_sibling_preservation() {
+        use std::sync::Arc as StdArc;
+
+        let directory: StdArc<dyn crate::storage::Directory> =
+            StdArc::new(crate::storage::MemoryDirectory::new());
+        let schema = stream_schema();
+        let registry = AnalyzerRegistry::builtin();
+        let limits = crate::index::IndexLimits::new()
+            .with_max_pending_docs(100_000)
+            .with_max_pending_bytes(64 * 1024 * 1024);
+        {
+            let index = Index::create_with_limits(
+                StdArc::clone(&directory),
+                schema.clone(),
+                registry.clone(),
+                limits.clone(),
+            )
+            .expect("create");
+            let mut writer = index.writer().expect("writer");
+            for position in 0..257 {
+                writer.insert(stream_document(position)).expect("insert");
+            }
+            writer.commit().expect("commit");
+        }
+        let held_index = Index::open_with_limits(
+            StdArc::clone(&directory),
+            schema.clone(),
+            registry.clone(),
+            limits.clone(),
+        )
+        .expect("open held");
+        let snapshot = held_index.snapshot();
+        let held_before = run_stream(
+            &snapshot,
+            &schema,
+            &stream_request("p", QueryDemand::Legacy, 10),
+        )
+        .expect("held PIT before mutation");
+        assert_eq!(held_before.total_hits, 257);
+
+        // Mutate through a new generation by inserting one new document.
+        {
+            let mut writer = held_index.writer().expect("writer");
+            writer.insert(stream_document(300)).expect("insert");
+            writer.commit().expect("commit mutation");
+        }
+        let reopened = Index::open_with_limits(
+            StdArc::clone(&directory),
+            schema.clone(),
+            registry.clone(),
+            limits,
+        )
+        .expect("reopen");
+        let fresh = reopened.snapshot();
+        let after = run_stream(
+            &fresh,
+            &schema,
+            &stream_request("p", QueryDemand::NoScores, 10),
+        )
+        .expect("fresh snapshot");
+        assert_eq!(after.total_hits, 258, "the fresh snapshot sees the insert");
+        let held_after = run_stream(
+            &snapshot,
+            &schema,
+            &stream_request("p", QueryDemand::Legacy, 10),
+        )
+        .expect("held PIT after mutation");
+        assert_eq!(held_after.total_hits, held_before.total_hits);
+        assert_eq!(
+            held_after
+                .hits
+                .iter()
+                .map(|hit| hit.key.as_str().to_owned())
+                .collect::<Vec<_>>(),
+            held_before
+                .hits
+                .iter()
+                .map(|hit| hit.key.as_str().to_owned())
+                .collect::<Vec<_>>()
+        );
+
+        // CountOnly streams for p, f and d; the true Docs demand keeps its exact
+        // capability error.
+        for field in ["p", "f", "d"] {
+            let count =
+                UnifiedRequest::count_only(stream_request(field, QueryDemand::CountOnly, 0).query);
+            let response = run_stream(&fresh, &schema, &count).expect("count");
+            assert!(response.hits.is_empty());
+            assert!(response.next_cursor.is_none());
+        }
+        let docs_legacy = stream_request("d", QueryDemand::Legacy, 10);
+        let registry = AnalyzerRegistry::builtin();
+        let searcher = UnifiedSearcher::new(&fresh, &schema, &registry, SearchLimits::default());
+        let capability = searcher
+            .search(&docs_legacy, &Budgets::new(), &NeverCancel)
+            .expect_err("Docs cannot be scored");
+        assert!(
+            matches!(capability, SearchError::Query(_)),
+            "true Docs Legacy keeps its typed capability error: {capability:?}"
+        );
+
+        // Cursor continuation still uses the existing generic continuation path.
+        let first_page = run_stream(
+            &fresh,
+            &schema,
+            &stream_request("p", QueryDemand::NoScores, 100),
+        )
+        .expect("first page");
+        assert_eq!(first_page.hits.len(), 100);
+        let token = first_page.next_cursor.expect("continuation token");
+        let mut continued = stream_request("p", QueryDemand::NoScores, 100);
+        continued.after = Some(token);
+        let second_page = run_stream(&fresh, &schema, &continued).expect("second page");
+        assert_eq!(second_page.hits.len(), 100);
+    }
+}

@@ -1,0 +1,686 @@
+//! PERF-07-F shared `cfg(test)`-only fixture builders.
+//!
+//! These helpers build genuinely encoded immutable segments in each persisted
+//! postings family the bounded producers must support. They are compiled out of
+//! every non-test build, expose no public API and never change production
+//! behaviour. Document ids, frequencies and live masks are all derived from
+//! literal inputs here, never from a production decoder.
+
+use crate::analysis::AnalyzerRegistry;
+use crate::contract::document::{Cardinality, Document, DocumentKey, FieldValues};
+use crate::contract::schema::{FieldDefinition, FieldOptions, PostingsDetail, Schema};
+use crate::contract::value::{FieldType, FieldValue};
+use crate::segment::build::{Layout, SegmentBuilder};
+use crate::segment::dictionary::{DictionaryEntry, encode_dictionary};
+use crate::segment::docs_postings::encode_doc_id_postings_block;
+use crate::segment::format::{
+    ContainerBuilder, FEATURE_ADAPTIVE_POSTINGS, FEATURE_FIELD_POSTINGS_DETAIL, FEATURE_POSITIONAL,
+    FEATURE_SPLIT_POSTINGS, SectionKind, parse_container,
+};
+use crate::segment::model::SegmentDocument;
+use crate::segment::postings::{
+    Occurrence, Posting, encode_adaptive_postings_block, encode_postings_block,
+    encode_split_postings_block,
+};
+use crate::segment::{SegmentLimits, SegmentReader};
+
+use std::sync::Arc;
+
+use crate::contract::schema::Schema as ContractSchema;
+use crate::contract::{
+    Budgets, Projection, Query, QueryDemand, Sort, SortDirection, SortField, TopK,
+};
+use crate::index::Index;
+use crate::search::{SearchLimits, UnifiedRequest};
+use crate::storage::{Directory, MemoryDirectory};
+
+/// The nine persisted postings payload families PERF-07-F must handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Family {
+    /// Legacy interleaved framing, frequency only (no positions).
+    LegacyFreq,
+    /// Legacy interleaved framing with positional occurrences.
+    LegacyPos,
+    /// Split framing, frequency only.
+    SplitFreq,
+    /// Split framing with positional occurrences.
+    SplitPos,
+    /// Adaptive framing selecting compact/split by size, frequency only.
+    AdaptiveFreq,
+    /// Adaptive framing selecting compact/split by size, positions.
+    AdaptivePos,
+    /// The E postings-detail family with a true document-only payload.
+    EDocs,
+    /// The E family with an adaptive/split frequency payload.
+    EFreq,
+    /// The E family with an adaptive/split positional payload.
+    EPos,
+}
+
+impl Family {
+    /// All nine families in the fixed plan order.
+    pub(crate) const ALL: [Self; 9] = [
+        Self::LegacyFreq,
+        Self::LegacyPos,
+        Self::SplitFreq,
+        Self::SplitPos,
+        Self::AdaptiveFreq,
+        Self::AdaptivePos,
+        Self::EDocs,
+        Self::EFreq,
+        Self::EPos,
+    ];
+
+    /// A stable label used in assertion messages.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::LegacyFreq => "legacy-frequency",
+            Self::LegacyPos => "legacy-positional",
+            Self::SplitFreq => "split-frequency",
+            Self::SplitPos => "split-positional",
+            Self::AdaptiveFreq => "adaptive-frequency",
+            Self::AdaptivePos => "adaptive-positional",
+            Self::EDocs => "e-docs",
+            Self::EFreq => "e-frequency",
+            Self::EPos => "e-positional",
+        }
+    }
+
+    /// Whether the payload carries positional occurrences.
+    pub(crate) fn positional(self) -> bool {
+        matches!(
+            self,
+            Self::LegacyPos | Self::SplitPos | Self::AdaptivePos | Self::EPos
+        )
+    }
+
+    /// Whether the payload is a true document-only presence stream.
+    pub(crate) fn docs_only(self) -> bool {
+        matches!(self, Self::EDocs)
+    }
+
+    /// Whether this family requires the E postings-detail feature.
+    fn detail_family(self) -> bool {
+        matches!(self, Self::EDocs | Self::EFreq | Self::EPos)
+    }
+
+    fn frame(self) -> Option<(u16, u16)> {
+        match self {
+            Self::SplitFreq | Self::SplitPos => Some((FEATURE_SPLIT_POSTINGS, 1)),
+            Self::AdaptiveFreq | Self::AdaptivePos => Some((FEATURE_ADAPTIVE_POSTINGS, 1)),
+            // The E family selects adaptive framing by document count.
+            _ => None,
+        }
+    }
+}
+
+/// Literal frequency for one physical document id in the fixture corpus.
+pub(crate) fn fixture_frequency(doc_id: u64) -> u64 {
+    1 + doc_id % 3
+}
+
+/// The literal input-derived posting sequence for `physical_rows` documents.
+///
+/// Ascending physical ids `0..physical_rows` with frequency
+/// [`fixture_frequency`] (frequency/positional families) or presence only
+/// (`EDocs`).
+pub(crate) fn fixture_postings(family: Family, physical_rows: usize) -> Vec<Posting> {
+    (0..physical_rows as u64)
+        .map(|doc_id| {
+            let freq = if family.docs_only() {
+                0
+            } else {
+                fixture_frequency(doc_id)
+            };
+            let occurrences = if family.positional() {
+                (0..freq)
+                    .map(|position| Occurrence {
+                        position,
+                        position_length: 1,
+                        value_index: 0,
+                        start_offset: 0,
+                        end_offset: 0,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            Posting {
+                doc_id,
+                freq: if family.docs_only() { 0 } else { freq },
+                occurrences,
+            }
+        })
+        .collect()
+}
+
+/// The count fixture schema for one family.
+///
+/// A reduced-detail field is present for the E family so the segment genuinely
+/// declares `FEATURE_FIELD_POSTINGS_DETAIL`; the target `tag` field keeps the
+/// family's own declared detail.
+pub(crate) fn count_schema(family: Family) -> Schema {
+    let tag_detail = match family {
+        Family::EDocs => PostingsDetail::Docs,
+        Family::EFreq => PostingsDetail::DocsAndFreqs,
+        _ => PostingsDetail::Positions,
+    };
+    let mut fields = vec![
+        FieldDefinition::new(
+            "tag",
+            FieldType::Keyword,
+            Cardinality::Single,
+            FieldOptions::new(true, false, false),
+        )
+        .with_normalizer("keyword")
+        .with_postings_detail(tag_detail),
+    ];
+    if family.detail_family() {
+        fields.push(
+            FieldDefinition::new(
+                "extra",
+                FieldType::Keyword,
+                Cardinality::Single,
+                FieldOptions::new(true, false, false),
+            )
+            .with_normalizer("keyword")
+            .with_postings_detail(PostingsDetail::Docs),
+        );
+    }
+    Schema::new(fields, None).expect("count schema")
+}
+
+/// One fixture document whose `tag` carries the shared term.
+pub(crate) fn count_document(index: u64, family: Family) -> SegmentDocument {
+    let mut document = SegmentDocument::new(
+        DocumentKey::new(format!("doc-{index:06}")).expect("fixture document key"),
+    );
+    document.fields.insert(
+        "tag".to_owned(),
+        FieldValues::Single(FieldValue::Keyword("common".to_owned())),
+    );
+    if family.detail_family() {
+        document.fields.insert(
+            "extra".to_owned(),
+            FieldValues::Single(FieldValue::Keyword("x".to_owned())),
+        );
+    }
+    document
+}
+
+/// Encode one term's payload with the family's real encoder.
+fn encode_payload(family: Family, physical_rows: usize, postings: &[Posting]) -> Vec<u8> {
+    let limits = SegmentLimits::default();
+    let doc_count = physical_rows as u64;
+    match family {
+        Family::LegacyFreq | Family::LegacyPos => {
+            encode_postings_block(doc_count, postings, &limits).expect("legacy encode")
+        }
+        Family::SplitFreq | Family::SplitPos => {
+            encode_split_postings_block(doc_count, postings, &limits).expect("split encode")
+        }
+        Family::AdaptiveFreq | Family::AdaptivePos | Family::EFreq | Family::EPos => {
+            encode_adaptive_postings_block(doc_count, postings, &limits).expect("adaptive encode")
+        }
+        Family::EDocs => {
+            let doc_ids: Vec<u64> = postings.iter().map(|posting| posting.doc_id).collect();
+            encode_doc_id_postings_block(doc_count, &doc_ids, &limits).expect("docs encode")
+        }
+    }
+}
+
+/// Rebuild one built container's `DICTIONARY`/`POSTINGS` pair for `tag`.
+///
+/// The required-feature set is rewritten to exactly this family: the E detail
+/// feature is kept only for the E families, and the split/adaptive framing
+/// features are set from the family alone.
+fn install_tag_postings(
+    original: &[u8],
+    family: Family,
+    physical_rows: usize,
+    payload: &[u8],
+) -> Vec<u8> {
+    let limits = SegmentLimits::default();
+    let view = parse_container(original, &limits).expect("fixture container");
+    let reader = SegmentReader::open(original.to_vec(), limits).expect("open fixture base");
+    let target_field = reader
+        .schema()
+        .field_id("tag")
+        .expect("fixture schema has the tag field");
+    drop(reader);
+
+    let entry = DictionaryEntry {
+        term: "common".to_owned(),
+        doc_freq: physical_rows as u64,
+        postings_offset: 0,
+        postings_length: payload.len() as u64,
+    };
+    let dictionary =
+        encode_dictionary(&[(target_field, vec![entry])], &limits).expect("fixture dictionary");
+
+    let mut builder = ContainerBuilder::new(view.kind(), view.doc_count());
+    for (feature, version) in view.required_features() {
+        if *feature == 1 && *version == 1 {
+            continue;
+        }
+        if *feature == FEATURE_POSITIONAL
+            || *feature == FEATURE_SPLIT_POSTINGS
+            || *feature == FEATURE_ADAPTIVE_POSTINGS
+            || *feature == FEATURE_FIELD_POSTINGS_DETAIL
+        {
+            continue;
+        }
+        builder.require_feature(*feature, *version);
+    }
+    for (feature, version) in view.optional_features() {
+        builder.optional_feature(*feature, *version);
+    }
+    if family.detail_family() {
+        builder.require_feature(FEATURE_FIELD_POSTINGS_DETAIL, 1);
+    }
+    if family.positional() || family.frame().is_some() {
+        builder.require_feature(FEATURE_POSITIONAL, 1);
+    }
+    if let Some((feature, version)) = family.frame() {
+        builder.require_feature(feature, version);
+    }
+
+    let mut sections: Vec<(SectionKind, u16, u64, Vec<u8>)> = Vec::new();
+    let mut replaced = false;
+    for section in view.sections() {
+        let body = match section.kind {
+            SectionKind::Dictionary => dictionary.clone(),
+            SectionKind::Postings => {
+                replaced = true;
+                payload.to_vec()
+            }
+            _ => {
+                let start = section.offset as usize;
+                original[start..start + section.length as usize].to_vec()
+            }
+        };
+        sections.push((section.kind, section.flags, section.aux, body));
+    }
+    if !replaced {
+        let index = sections
+            .iter()
+            .position(|(kind, ..)| *kind == SectionKind::DocKeys)
+            .unwrap_or(sections.len());
+        sections.splice(
+            index..index,
+            [
+                (SectionKind::Dictionary, 0, 0, dictionary),
+                (SectionKind::Postings, 0, 0, payload.to_vec()),
+            ],
+        );
+    }
+    for (kind, flags, aux, body) in sections {
+        builder.section(kind, flags, aux, body);
+    }
+    builder.build().expect("rebuilt fixture container")
+}
+
+/// Build one genuinely encoded immutable segment for `family` over
+/// `physical_rows` documents whose single `common` term carries `postings`.
+pub(crate) fn segment_with_postings(
+    family: Family,
+    physical_rows: usize,
+    postings: &[Posting],
+) -> Vec<u8> {
+    let mut builder = SegmentBuilder::new(count_schema(family), AnalyzerRegistry::builtin())
+        .expect("fixture builder")
+        .with_layout(Layout::Insertion)
+        .with_limits(SegmentLimits::default());
+    for index in 0..physical_rows as u64 {
+        builder
+            .add_document(count_document(index, family))
+            .expect("fixture add");
+    }
+    let base = builder.build().expect("fixture base build").bytes;
+    if physical_rows == 0 {
+        // A P=0 fixture uses the same valid owner with a genuinely absent term.
+        return base;
+    }
+    let payload = encode_payload(family, physical_rows, postings);
+    install_tag_postings(&base, family, physical_rows, &payload)
+}
+
+/// Build one genuinely encoded immutable segment for `family` over
+/// `physical_rows` documents whose single term is `common` with the fixed
+/// `1 + i % 3` frequency table.
+pub(crate) fn count_segment(family: Family, physical_rows: usize) -> Vec<u8> {
+    segment_with_postings(
+        family,
+        physical_rows,
+        &fixture_postings(family, physical_rows),
+    )
+}
+
+/// Literal frequency-one postings for the small budget fixture.
+pub(crate) fn unit_frequency_postings(family: Family, physical_rows: usize) -> Vec<Posting> {
+    (0..physical_rows as u64)
+        .map(|doc_id| Posting {
+            doc_id,
+            freq: if family.docs_only() { 0 } else { 1 },
+            occurrences: if family.positional() {
+                vec![Occurrence {
+                    position: 0,
+                    position_length: 1,
+                    value_index: 0,
+                    start_offset: 0,
+                    end_offset: 0,
+                }]
+            } else {
+                Vec::new()
+            },
+        })
+        .collect()
+}
+
+/// Open a built fixture container as a reader.
+pub(crate) fn open_reader(bytes: Vec<u8>) -> SegmentReader {
+    SegmentReader::open(bytes, SegmentLimits::default()).expect("open fixture segment")
+}
+
+/// Build the all-live mask.
+pub(crate) fn live_all(physical_rows: usize) -> Vec<bool> {
+    vec![true; physical_rows]
+}
+
+/// Apply the plan's fixed deletion mask `{127, 128, 255, 256}`.
+pub(crate) fn masked_live(physical_rows: usize) -> Vec<bool> {
+    (0..physical_rows as u64)
+        .map(|doc_id| !matches!(doc_id, 127 | 128 | 255 | 256))
+        .collect()
+}
+
+/// The literal number of effective-live matches for a mask over the fixture.
+pub(crate) fn expected_matched(live: &[bool]) -> u64 {
+    live.iter().filter(|flag| **flag).count() as u64
+}
+
+/// Literal `(physical, live)` block geometry for the fixture corpus.
+pub(crate) fn expected_block_geometry(physical_rows: usize, live: &[bool]) -> Vec<(u64, u64)> {
+    let mut blocks = Vec::new();
+    let mut remaining = physical_rows;
+    let mut offset = 0usize;
+    while remaining > 0 {
+        let physical = remaining.min(128);
+        let live_rows = live[offset..offset + physical]
+            .iter()
+            .filter(|flag| **flag)
+            .count() as u64;
+        blocks.push((physical as u64, live_rows));
+        remaining -= physical;
+        offset += physical;
+    }
+    blocks
+}
+
+/// The literal frequency total for the frequency/positional families.
+#[allow(dead_code)] // Documents the literal frequency total used by the budget fixtures.
+pub(crate) fn expected_frequency_total(physical_rows: usize) -> u64 {
+    (0..physical_rows as u64).map(fixture_frequency).sum()
+}
+
+/// How to corrupt one term payload while still producing a checksum-valid
+/// container envelope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CorruptMode {
+    /// Append one stray byte after the otherwise complete payload.
+    TrailingByte,
+    /// Truncate the payload to `len` bytes.
+    Truncate(usize),
+}
+
+/// Rebuild `segment` with a corrupted `common` payload for the `tag` field.
+///
+/// The container is re-emitted with a freshly computed digest, so the failure
+/// under test is the postings decoding error itself, never a checksum mismatch.
+pub(crate) fn corrupt_tag_postings(segment: &[u8], mode: CorruptMode) -> Vec<u8> {
+    let limits = SegmentLimits::default();
+    let view = parse_container(segment, &limits).expect("fixture container");
+    let reader = SegmentReader::open(segment.to_vec(), limits).expect("open fixture base");
+    let target_field = reader
+        .schema()
+        .field_id("tag")
+        .expect("fixture schema has the tag field");
+    let entry = reader
+        .dictionary()
+        .and_then(|dictionary| dictionary.lookup(target_field, "common"))
+        .cloned()
+        .expect("fixture dictionary entry");
+    drop(reader);
+    let body = view.body(SectionKind::Postings).expect("postings body");
+    let start = entry.postings_offset as usize;
+    let end = start + entry.postings_length as usize;
+    let mut payload = body[start..end].to_vec();
+    match mode {
+        CorruptMode::TrailingByte => payload.push(0x7f),
+        CorruptMode::Truncate(len) => payload.truncate(len.min(payload.len())),
+    }
+    rebuild_with_payload(segment, &view, target_field, entry.doc_freq, &payload)
+}
+
+/// Re-emit `segment` with `payload` installed as the `common` extent and a fresh
+/// container digest.
+fn rebuild_with_payload(
+    segment: &[u8],
+    view: &crate::segment::format::ContainerView<'_>,
+    target_field: u32,
+    doc_freq: u64,
+    payload: &[u8],
+) -> Vec<u8> {
+    let limits = SegmentLimits::default();
+    let entry = DictionaryEntry {
+        term: "common".to_owned(),
+        doc_freq,
+        postings_offset: 0,
+        postings_length: payload.len() as u64,
+    };
+    let dictionary =
+        encode_dictionary(&[(target_field, vec![entry])], &limits).expect("fixture dictionary");
+    let mut builder = ContainerBuilder::new(view.kind(), view.doc_count());
+    for (feature, version) in view.required_features() {
+        if *feature == 1 && *version == 1 {
+            continue;
+        }
+        builder.require_feature(*feature, *version);
+    }
+    for (feature, version) in view.optional_features() {
+        builder.optional_feature(*feature, *version);
+    }
+    let mut sections: Vec<(SectionKind, u16, u64, Vec<u8>)> = Vec::new();
+    for section in view.sections() {
+        let body = match section.kind {
+            SectionKind::Dictionary => dictionary.clone(),
+            SectionKind::Postings => payload.to_vec(),
+            _ => {
+                let start = section.offset as usize;
+                segment[start..start + section.length as usize].to_vec()
+            }
+        };
+        sections.push((section.kind, section.flags, section.aux, body));
+    }
+    for (kind, flags, aux, body) in sections {
+        builder.section(kind, flags, aux, body);
+    }
+    builder.build().expect("rebuilt corrupt fixture container")
+}
+
+/// The shared streaming corpus schema: `d` Docs, `f` DocsAndFreqs, `p`
+/// Positions and a columnar `rank` Keyword sort field.
+pub(crate) fn stream_schema() -> ContractSchema {
+    ContractSchema::new(
+        vec![
+            FieldDefinition::new(
+                "d",
+                FieldType::Text,
+                Cardinality::Multi,
+                FieldOptions::new(true, true, false),
+            )
+            .with_analyzer("standard_folded")
+            .with_postings_detail(PostingsDetail::Docs),
+            FieldDefinition::new(
+                "f",
+                FieldType::Text,
+                Cardinality::Multi,
+                FieldOptions::new(true, true, false),
+            )
+            .with_analyzer("standard_folded")
+            .with_postings_detail(PostingsDetail::DocsAndFreqs),
+            FieldDefinition::new(
+                "p",
+                FieldType::Text,
+                Cardinality::Multi,
+                FieldOptions::new(true, true, false),
+            )
+            .with_analyzer("standard_folded")
+            .with_postings_detail(PostingsDetail::Positions),
+            FieldDefinition::new(
+                "rank",
+                FieldType::Keyword,
+                Cardinality::Single,
+                FieldOptions::new(true, true, true),
+            )
+            .with_normalizer("keyword"),
+        ],
+        None,
+    )
+    .expect("stream schema")
+}
+
+/// Literal streaming document `index`: identical `d`/`f`/`p` text of `common`
+/// repeated `1 + index % 3` times, rank `r{512 - index:06}`.
+pub(crate) fn stream_document(index: usize) -> Document {
+    let text = vec!["common"; 1 + index % 3].join(" ");
+    let mut document = Document::new(DocumentKey::new(format!("doc-{index:04}")).expect("key"));
+    for field in ["d", "f", "p"] {
+        document
+            .insert(field, FieldValues::Single(FieldValue::Text(text.clone())))
+            .expect("text");
+    }
+    document
+        .insert(
+            "rank",
+            FieldValues::Single(FieldValue::Keyword(format!("r{:06}", 512 - index))),
+        )
+        .expect("rank");
+    document
+}
+
+/// Build a real single-segment index over the streaming corpus.
+pub(crate) fn stream_index(count: usize) -> (Index, Arc<crate::index::ReaderSnapshot>) {
+    let directory: Arc<dyn Directory> = Arc::new(MemoryDirectory::new());
+    let schema = stream_schema();
+    let registry = AnalyzerRegistry::builtin();
+    let limits = crate::index::IndexLimits::new()
+        .with_max_pending_docs(100_000)
+        .with_max_pending_bytes(64 * 1024 * 1024);
+    {
+        let index = Index::create_with_limits(
+            Arc::clone(&directory),
+            schema.clone(),
+            registry.clone(),
+            limits.clone(),
+        )
+        .expect("create");
+        let mut writer = index.writer().expect("writer");
+        for position in 0..count {
+            writer.insert(stream_document(position)).expect("insert");
+        }
+        writer.commit().expect("commit");
+    }
+    let index = Index::open_with_limits(directory, schema, registry, limits).expect("reopen");
+    let snapshot = index.snapshot();
+    (index, snapshot)
+}
+
+/// One streaming request for `field` at `demand` with `k` requested hits.
+pub(crate) fn stream_request(field: &str, demand: QueryDemand, k: usize) -> UnifiedRequest {
+    UnifiedRequest {
+        demand,
+        sort: Sort::new(vec![SortField::new("rank", SortDirection::Asc)]),
+        projection: Projection::Fields(vec!["d".to_owned(), "f".to_owned(), "p".to_owned()]),
+        ..UnifiedRequest::new(
+            Query::Term {
+                field: field.to_owned(),
+                value: FieldValue::Text("common".to_owned()),
+            },
+            TopK { limit: k },
+        )
+    }
+}
+
+/// Run one streaming request against the bound snapshot.
+pub(crate) fn run_stream(
+    snapshot: &crate::index::ReaderSnapshot,
+    schema: &ContractSchema,
+    request: &UnifiedRequest,
+) -> crate::search::SearchResult<crate::search::UnifiedResponse> {
+    let registry = AnalyzerRegistry::builtin();
+    let searcher =
+        crate::search::UnifiedSearcher::new(snapshot, schema, &registry, SearchLimits::default());
+    searcher.search(request, &Budgets::new(), &crate::analysis::NeverCancel)
+}
+
+/// The exhaustive measured Top-K cancellation sweep shared by the X04 arm.
+///
+/// Returns `(poll_count, swept_ordinals)`.
+pub(crate) fn topk_cancel_sweep() -> (u64, u64) {
+    use std::cell::Cell;
+
+    use crate::analysis::Cancellation;
+
+    struct CountingCancel {
+        polls: Cell<u64>,
+        target: u64,
+    }
+    impl Cancellation for CountingCancel {
+        fn is_cancelled(&self) -> bool {
+            let next = self.polls.get() + 1;
+            self.polls.set(next);
+            next == self.target
+        }
+    }
+
+    let (_index, snapshot) = stream_index(257);
+    let schema = stream_schema();
+    let _ = run_stream(
+        &snapshot,
+        &schema,
+        &stream_request("p", QueryDemand::Legacy, 10),
+    )
+    .expect("warm");
+    let noscores = stream_request("p", QueryDemand::NoScores, 10);
+    let registry = AnalyzerRegistry::builtin();
+
+    let measure = |target: u64| {
+        let counter = CountingCancel {
+            polls: Cell::new(0),
+            target,
+        };
+        let searcher = crate::search::UnifiedSearcher::new(
+            &snapshot,
+            &schema,
+            &registry,
+            SearchLimits::default(),
+        );
+        let result = searcher.search(&noscores, &Budgets::new(), &counter);
+        (counter.polls.get(), result)
+    };
+
+    let (polls, healthy) = measure(u64::MAX);
+    assert!(healthy.is_ok(), "unarmed streamed request succeeds");
+    assert!(polls > 0 && polls <= 4096, "bounded poll count {polls}");
+    for ordinal in 1..=polls {
+        let (_polls, result) = measure(ordinal);
+        assert!(
+            matches!(result, Err(crate::search::SearchError::Cancelled)),
+            "cancellation ordinal {ordinal}"
+        );
+    }
+    let (_, past_end) = measure(polls + 1);
+    assert!(past_end.is_ok(), "ordinal past the end succeeds");
+    (polls, polls)
+}

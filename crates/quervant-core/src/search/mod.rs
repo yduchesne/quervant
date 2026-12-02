@@ -253,3 +253,9 @@ mod tests {
 
 #[cfg(test)]
 mod perf07e_tests;
+
+/// PERF-07-F: shared, cfg(test)-only fixture builders for the bounded-execution
+/// bodies. Compiled out of every non-test build; it exposes no production
+/// behaviour.
+#[cfg(test)]
+pub(crate) mod perf07f_support;

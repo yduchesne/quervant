@@ -309,6 +309,34 @@ impl CandidateBudget {
         Ok(())
     }
 
+    /// PERF-07-F: a request-local accounting copy for the bounded strict primary
+    /// phase.
+    ///
+    /// The copy keeps the exact configured limits and this entry's incoming
+    /// `global_bytes = G_entry` (the already-retained global candidate bytes),
+    /// and requires zero live segment reservations at entry. It models only the
+    /// accepted primary-phase peak (`G_entry + leaf/matched/scored`); the actual
+    /// request budget still funds the real `K+1` heap with zero segment counters,
+    /// exactly as the accepted sequential executor did after segment release.
+    ///
+    /// This is deliberately narrow: it is not a general `Clone`, never copies a
+    /// batch memory sink and never creates a second work meter.
+    #[allow(dead_code)] // Consumed by the bounded strict evaluator in PERF-07-F.
+    fn fork_for_bounded_segment_accounting(&self) -> SearchResult<Self> {
+        if self.segment_entries != 0 || self.segment_bytes != 0 {
+            return Err(SearchError::CorruptIndex {
+                detail: "candidate ledger was not released before a new segment".to_owned(),
+            });
+        }
+        Ok(Self {
+            max_segment_entries: self.max_segment_entries,
+            max_total_bytes: self.max_total_bytes,
+            global_bytes: self.global_bytes,
+            segment_entries: 0,
+            segment_bytes: 0,
+        })
+    }
+
     /// Checked, non-mutating segment admission. Checks every addition and both
     /// local ceilings without changing any counter.
     #[allow(dead_code)] // Wired into the segment ledger in Phase C2.
@@ -1309,6 +1337,8 @@ fn build_leaf_data(
     mut memory: Option<&mut (dyn MemoryCharge + '_)>,
     cancel: &dyn Cancellation,
 ) -> SearchResult<(Vec<LeafData>, Charges)> {
+    #[cfg(test)]
+    perf07f_observation::record_materialized_leaf_entry();
     let mut charges = Charges::ZERO;
     let mut data = Vec::new();
     data.try_reserve_exact(leaves.len())
@@ -2029,6 +2059,212 @@ impl StrictTermMatchSelection {
 /// This is deliberately thread-local and compiled only in test builds. It
 /// proves early-stop behavior without adding a production counter or exposing a
 /// test-only public API.
+/// PERF-07-F test-only structural witnesses for bounded execution.
+///
+/// Deliberately thread-local and compiled only in test builds: there is no
+/// production counter, runtime strategy flag, environment variable or tracing
+/// hook. Every entry records actual work at the production site, so provisional
+/// Top-K callback attempts can legitimately be positive while a failed request
+/// reports zero completed segments and zero committed matches.
+#[cfg(test)]
+pub(crate) mod perf07f_observation {
+    use std::cell::RefCell;
+
+    /// The finite set of bounded-execution admission refusals.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Refusal {
+        /// The CountOnly request shape is not the approved single-term form.
+        CountShape,
+        /// The strict Top-K request still requires eager scoring.
+        EagerScoring,
+        /// The compact ordinal identity path is not usable for this segment.
+        CompactIdentity,
+        /// No `Ready` B3 key-identity directory for this segment.
+        KeyIdentity,
+        /// No certified positional postings proof for this field/term.
+        PostingsProof,
+    }
+
+    /// Observed bounded-execution work for the current thread.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct Counts {
+        /// CountOnly segments admitted to the bounded count producer.
+        pub(crate) count_admissions: u64,
+        /// Every CountOnly admission refusal, in order.
+        pub(crate) count_refusals: Vec<Refusal>,
+        /// Segments admitted to the bounded strict Top-K producer.
+        pub(crate) topk_admissions: u64,
+        /// Every strict Top-K admission refusal, in order.
+        pub(crate) topk_refusals: Vec<Refusal>,
+        /// Execution decoders created by a bounded producer.
+        pub(crate) decoder_creations: u64,
+        /// Physical posting rows decoded by a bounded producer.
+        pub(crate) physical_rows: u64,
+        /// Completed blocks as `(physical_rows, live_rows)`.
+        pub(crate) blocks: Vec<(u64, u64)>,
+        /// Largest initialized live prefix observed in one block.
+        pub(crate) max_live_block_rows: u64,
+        /// Authoritative terminal `None` completions.
+        pub(crate) terminal_eofs: u64,
+        /// Full-block provisional candidate attempts.
+        pub(crate) provisional_attempts: u64,
+        /// Successful compact-callback returns from a full block.
+        pub(crate) provisional_callbacks: u64,
+        /// Successful compact-callback returns from the held partial tail.
+        pub(crate) tail_callbacks: u64,
+        /// Primary barrier completions (primary accounting fully unwound).
+        pub(crate) primary_barriers: u64,
+        /// Segments whose bounded primary phase completed successfully.
+        pub(crate) completed_segments: u64,
+        /// Effective-live matches committed to the outer collector.
+        pub(crate) committed_matches: u64,
+        /// Entries into the materialized leaf builder (`build_leaf_data`).
+        pub(crate) materialized_leaf_entries: u64,
+    }
+
+    thread_local! {
+        static COUNTS: RefCell<Counts> = RefCell::new(Counts::default());
+        static FORCE_MATERIALIZED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static INJECT_CANDIDATE: std::cell::Cell<Option<u64>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// The exact synthetic candidate failure used by the paired-fault schedule.
+    ///
+    /// Explicitly synthetic: it changes no bytes, proofs, budgets or cancellation
+    /// behaviour and exists only in test builds.
+    pub(crate) const INJECTED_CANDIDATE_DETAIL: &str = "INJECTED_PERF07F_CANDIDATE";
+
+    /// Scoped arm that makes the shared compact candidate body fail at one doc id.
+    pub(crate) struct CandidateFaultGuard;
+
+    impl CandidateFaultGuard {
+        pub(crate) fn arm(doc_id: u64) -> Self {
+            INJECT_CANDIDATE.with(|cell| cell.set(Some(doc_id)));
+            Self
+        }
+    }
+
+    impl Drop for CandidateFaultGuard {
+        fn drop(&mut self) {
+            INJECT_CANDIDATE.with(|cell| cell.set(None));
+        }
+    }
+
+    /// Whether the synthetic candidate failure fires for this document.
+    pub(crate) fn injected_candidate_error(doc_id: u64) -> bool {
+        INJECT_CANDIDATE.with(|cell| cell.get() == Some(doc_id))
+    }
+
+    /// Scoped test-only control that disables only the new PERF-07-F producers.
+    ///
+    /// It never changes the request, the preparation, the demand or the scoring
+    /// mode: the same request then runs through the accepted materialized
+    /// executor, which is the differential control. It is not a production switch.
+    pub(crate) struct ForceMaterializedGuard {
+        previous: bool,
+    }
+
+    impl ForceMaterializedGuard {
+        #[allow(dead_code)] // Consumed by the PERF-07-F differential bodies.
+        pub(crate) fn arm() -> Self {
+            let previous = FORCE_MATERIALIZED.with(|cell| cell.replace(true));
+            Self { previous }
+        }
+    }
+
+    impl Drop for ForceMaterializedGuard {
+        fn drop(&mut self) {
+            let previous = self.previous;
+            FORCE_MATERIALIZED.with(|cell| cell.set(previous));
+        }
+    }
+
+    /// Whether the scoped control currently disables the bounded producers.
+    pub(crate) fn force_materialized_armed() -> bool {
+        FORCE_MATERIALIZED.with(std::cell::Cell::get)
+    }
+
+    /// Reset every witness. Call only at an explicit test-arm boundary.
+    #[allow(dead_code)] // Consumed by the PERF-07-F test bodies.
+    pub(crate) fn reset() {
+        COUNTS.with(|counts| *counts.borrow_mut() = Counts::default());
+    }
+
+    /// The current thread's observed work.
+    #[allow(dead_code)] // Consumed by the PERF-07-F test bodies.
+    pub(crate) fn snapshot() -> Counts {
+        COUNTS.with(|counts| counts.borrow().clone())
+    }
+
+    fn update<F: FnOnce(&mut Counts)>(apply: F) {
+        COUNTS.with(|counts| apply(&mut counts.borrow_mut()));
+    }
+
+    pub(crate) fn record_count_admission() {
+        update(|counts| counts.count_admissions += 1);
+    }
+
+    pub(crate) fn record_count_refusal(reason: Refusal) {
+        update(|counts| counts.count_refusals.push(reason));
+    }
+
+    pub(crate) fn record_topk_admission() {
+        update(|counts| counts.topk_admissions += 1);
+    }
+
+    pub(crate) fn record_topk_refusal(reason: Refusal) {
+        update(|counts| counts.topk_refusals.push(reason));
+    }
+
+    pub(crate) fn record_decoder_creation() {
+        update(|counts| counts.decoder_creations += 1);
+    }
+
+    pub(crate) fn record_physical_row() {
+        update(|counts| counts.physical_rows += 1);
+    }
+
+    pub(crate) fn record_block(physical_rows: u64, live_rows: u64) {
+        update(|counts| {
+            counts.blocks.push((physical_rows, live_rows));
+            counts.max_live_block_rows = counts.max_live_block_rows.max(live_rows);
+        });
+    }
+
+    pub(crate) fn record_terminal_eof() {
+        update(|counts| counts.terminal_eofs += 1);
+    }
+
+    pub(crate) fn record_provisional_attempt() {
+        update(|counts| counts.provisional_attempts += 1);
+    }
+
+    pub(crate) fn record_provisional_callback() {
+        update(|counts| counts.provisional_callbacks += 1);
+    }
+
+    pub(crate) fn record_tail_callback() {
+        update(|counts| counts.tail_callbacks += 1);
+    }
+
+    pub(crate) fn record_primary_barrier() {
+        update(|counts| counts.primary_barriers += 1);
+    }
+
+    pub(crate) fn record_completed_segment() {
+        update(|counts| counts.completed_segments += 1);
+    }
+
+    pub(crate) fn record_committed_matches(matched: u64) {
+        update(|counts| counts.committed_matches += matched);
+    }
+
+    pub(crate) fn record_materialized_leaf_entry() {
+        update(|counts| counts.materialized_leaf_entries += 1);
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod test_observation {
     use std::cell::Cell;
@@ -2245,6 +2481,236 @@ pub(crate) enum VisitControl {
     Continue,
     /// Stop immediately without examining another document.
     Stop,
+}
+
+/// PERF-07-F: fixed number of physical posting rows in one bounded execution
+/// block.
+///
+/// A block boundary is every 128 *physical* rows, even when some or all of them
+/// are dead. Dead rows consume decode/work and the physical boundary but never a
+/// live slot, a live count, a key lookup or a candidate.
+pub(super) const BOUNDED_BLOCK_ROWS: usize = 128;
+
+/// PERF-07-F: the fixed-capacity document-id accumulator used by an admitted
+/// true-`Docs` traversal.
+///
+/// It retains at most [`BOUNDED_BLOCK_ROWS`] live rows and never acquires a
+/// placeholder frequency. Unused slots stay zero-initialized and are never
+/// exposed through [`Self::as_slice`].
+pub(super) struct DocIdBlock {
+    rows: [u64; BOUNDED_BLOCK_ROWS],
+    len: usize,
+}
+
+impl DocIdBlock {
+    fn new() -> Self {
+        Self {
+            rows: [0; BOUNDED_BLOCK_ROWS],
+            len: 0,
+        }
+    }
+
+    /// Append one live doc id. Callers never push past the fixed capacity.
+    fn push(&mut self, doc_id: u64) {
+        debug_assert!(self.len < BOUNDED_BLOCK_ROWS);
+        self.rows[self.len] = doc_id;
+        self.len += 1;
+    }
+
+    /// The initialized live prefix only.
+    #[allow(dead_code)] // Cross-block inspection seam for the bounded tests.
+    fn as_slice(&self) -> &[u64] {
+        &self.rows[..self.len]
+    }
+
+    #[allow(dead_code)] // Cross-block inspection seam for the bounded tests.
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Release the retained live prefix at a completed physical block boundary.
+    fn finish_block(&mut self, physical_rows: usize) {
+        #[cfg(test)]
+        perf07f_observation::record_block(physical_rows as u64, self.len as u64);
+        let _ = physical_rows;
+        self.len = 0;
+    }
+}
+
+/// PERF-07-F: the fixed-capacity `(doc_id, frequency)` accumulator used by an
+/// admitted frequency/positional traversal.
+///
+/// It stores only genuine decoded pairs; no placeholder, synthesized or
+/// positional-derived frequency is ever invented.
+pub(super) struct DocFreqBlock {
+    rows: [crate::segment::postings::DocFreqPosting; BOUNDED_BLOCK_ROWS],
+    len: usize,
+}
+
+impl DocFreqBlock {
+    fn new() -> Self {
+        Self {
+            rows: [crate::segment::postings::DocFreqPosting { doc_id: 0, freq: 0 };
+                BOUNDED_BLOCK_ROWS],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, posting: crate::segment::postings::DocFreqPosting) {
+        debug_assert!(self.len < BOUNDED_BLOCK_ROWS);
+        self.rows[self.len] = posting;
+        self.len += 1;
+    }
+
+    pub(super) fn as_slice(&self) -> &[crate::segment::postings::DocFreqPosting] {
+        &self.rows[..self.len]
+    }
+
+    #[allow(dead_code)] // Cross-block inspection seam for the bounded tests.
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn finish_block(&mut self, physical_rows: usize) {
+        #[cfg(test)]
+        perf07f_observation::record_block(physical_rows as u64, self.len as u64);
+        let _ = physical_rows;
+        self.len = 0;
+    }
+}
+
+/// PERF-07-F: the private outcome of one bounded strict Top-K segment phase.
+///
+/// The held `tail` is the final partial physical block; it must not be processed
+/// before the primary barrier (and the authoritative key binder) succeeded. The
+/// struct is neither `Clone` nor `Copy`, so the sole array is moved exactly once.
+pub(super) struct BoundedStrictOutcome {
+    pub(super) matched_count: usize,
+    pub(super) tail: DocFreqBlock,
+    pub(super) pending_candidate_error: Option<SearchError>,
+}
+
+/// PERF-07-F: bounded CountOnly execution for an admitted single-term shape.
+///
+/// Every supported persisted postings family and detail is handled through the
+/// existing readers: a true `Docs` field iterates the document-id cursor and any
+/// frequency/positional field iterates the existing document/frequency cursor.
+/// Exactly one execution traversal runs to authoritative terminal EOF, retaining
+/// one fixed block of at most [`BOUNDED_BLOCK_ROWS`] live rows. No candidate
+/// callback, key access, ordinal preparation, scorer, projection, matched tree or
+/// scored tree is created, and no partial count is ever returned.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn count_single_term_bounded_with(
+    reader: &SegmentReader,
+    field_id: u32,
+    term: &str,
+    live: &[bool],
+    budget: &mut CandidateBudget,
+    meter: &mut MixedWorkMeter<'_>,
+    cancel: &dyn Cancellation,
+) -> SearchResult<u64> {
+    #[cfg(test)]
+    perf07f_observation::record_count_admission();
+    let mut ledger = SegmentCandidateLedger::new(budget)?;
+    // The original leaf-entry cancellation check, in the same position the
+    // materialized leaf builder polls it (before the first decoder call).
+    meter.check_cancelled()?;
+    let mut charges = Charges::ZERO;
+    // Only one representation is instantiated for this traversal.
+    let docs_detail = reader
+        .schema()
+        .field(field_id)
+        .is_some_and(|field| field.postings_detail == PostingsDetail::Docs);
+    {
+        let mut work = SearchWork::shared(meter);
+        if docs_detail {
+            let mut block = DocIdBlock::new();
+            if let Some(mut postings) = reader.doc_ids(field_id, term)? {
+                #[cfg(test)]
+                perf07f_observation::record_decoder_creation();
+                let mut physical_in_block = 0usize;
+                while let Some(posting) = postings.next_with(cancel)? {
+                    // One stored document-term presence record.
+                    work.charge_scanned(1)?;
+                    let is_live = *live
+                        .get(usize::try_from(posting.doc_id).unwrap_or(usize::MAX))
+                        .ok_or_else(|| SearchError::CorruptIndex {
+                            detail: "posting doc id is out of range".to_owned(),
+                        })?;
+                    if is_live {
+                        ledger.reserve(1, TERM_POSTING_BYTES)?;
+                        charges = charges.add(1, TERM_POSTING_BYTES)?;
+                        block.push(posting.doc_id);
+                    }
+                    #[cfg(test)]
+                    perf07f_observation::record_physical_row();
+                    physical_in_block += 1;
+                    if physical_in_block == BOUNDED_BLOCK_ROWS {
+                        block.finish_block(physical_in_block);
+                        physical_in_block = 0;
+                    }
+                }
+                // EOF is authoritative: the cursor performed terminal validation.
+                #[cfg(test)]
+                perf07f_observation::record_terminal_eof();
+                if physical_in_block > 0 {
+                    block.finish_block(physical_in_block);
+                }
+            } else {
+                #[cfg(test)]
+                perf07f_observation::record_terminal_eof();
+            }
+        } else {
+            let mut block = DocFreqBlock::new();
+            if let Some(postings) = reader.postings(field_id, term)? {
+                #[cfg(test)]
+                perf07f_observation::record_decoder_creation();
+                let mut postings = postings.into_doc_freq();
+                let mut physical_in_block = 0usize;
+                while let Some(posting) = postings.next_with(cancel)? {
+                    work.charge_scanned(posting.freq)?;
+                    let is_live = *live
+                        .get(usize::try_from(posting.doc_id).unwrap_or(usize::MAX))
+                        .ok_or_else(|| SearchError::CorruptIndex {
+                            detail: "posting doc id is out of range".to_owned(),
+                        })?;
+                    if is_live {
+                        ledger.reserve(1, TERM_POSTING_BYTES)?;
+                        charges = charges.add(1, TERM_POSTING_BYTES)?;
+                        block.push(posting);
+                    }
+                    #[cfg(test)]
+                    perf07f_observation::record_physical_row();
+                    physical_in_block += 1;
+                    if physical_in_block == BOUNDED_BLOCK_ROWS {
+                        block.finish_block(physical_in_block);
+                        physical_in_block = 0;
+                    }
+                }
+                #[cfg(test)]
+                perf07f_observation::record_terminal_eof();
+                if physical_in_block > 0 {
+                    block.finish_block(physical_in_block);
+                }
+            } else {
+                #[cfg(test)]
+                perf07f_observation::record_terminal_eof();
+            }
+        }
+    }
+    // Preserve the accepted membership visitor's count-examination sequence
+    // exactly: one cancellation poll and one lexical examination charge per
+    // effective-live document, in ascending physical order.
+    for flag in live {
+        if *flag {
+            meter.check_cancelled()?;
+            meter.charge_lexical(1)?;
+        }
+    }
+    // Release the logical leaf reservation, finish/check the ledger, return M.
+    ledger.release(charges.entries, charges.bytes)?;
+    ledger.finish()?;
+    Ok(charges.entries)
 }
 
 /// Streaming, non-scoring lexical/typed membership visitor.
@@ -2836,6 +3302,185 @@ where
         c2_observation::record_callback();
     }
     Ok(())
+}
+
+/// PERF-07-F: bounded strict-term Top-K evaluator.
+///
+/// This is the ``primary'' phase of the already-selected strict ordinal route. It
+/// decodes the admitted certified document/frequency cursor exactly once, through
+/// authoritative terminal EOF, while one fixed block retains at most
+/// [`BOUNDED_BLOCK_ROWS`] live pairs. Full physical blocks are handed to
+/// `on_candidate` in ascending physical order as *tentative* candidates; a later
+/// primary failure discards them with the request.
+///
+/// `DEFERRED` is the compile-time demand mode. `false` is the NoScores demand
+/// (no scorer, no certificate); `true` is the certified DeferredBm25 demand. Eager
+/// scoring never enters here.
+///
+/// Phase order is fixed and copied from [`visit_strict_term_payload_with`]: the
+/// leaf-entry cancellation check, one decoder traversal, the runtime shape guard,
+/// the original `N` examination charge, the `M` membership polls, the exact
+/// certificate agreement, the matched/scored admissions, the release order
+/// (matched, leaf, scored), ledger finish, then the `M -> usize` conversion. A
+/// saved candidate error is returned only after the primary barrier.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn visit_strict_term_bounded_with<const DEFERRED: bool, F>(
+    leaves: &[CompiledLeaf],
+    field_id: u32,
+    term: &str,
+    mut cursor: crate::segment::postings::DocFreqPostingsReader<'_>,
+    stats: Option<&SnapshotStats<'_>>,
+    positive: &BTreeSet<usize>,
+    segment_index: usize,
+    live: &[bool],
+    live_summary: &SnapshotLiveSummary,
+    budget: &mut CandidateBudget,
+    meter: &mut MixedWorkMeter<'_>,
+    cancel: &dyn Cancellation,
+    certificate: Option<&DeferredBm25<'_, '_>>,
+    on_candidate: &mut F,
+) -> SearchResult<BoundedStrictOutcome>
+where
+    F: FnMut(u64, u64, &mut CandidateBudget) -> SearchResult<()>,
+{
+    #[cfg(test)]
+    c2_observation::record_strict_evaluator_call();
+
+    // The primary phase runs against a private accounting copy, so incoming
+    // global candidate bytes stay reserved while the actual request budget funds
+    // the real heap untouched until the collector's callback runs.
+    let mut accounting = budget.fork_for_bounded_segment_accounting()?;
+    let mut ledger = SegmentCandidateLedger::new(&mut accounting)?;
+    // The original leaf-entry cancellation check, before the first decoder call.
+    meter.check_cancelled()?;
+
+    let mut charges = Charges::ZERO;
+    let mut block = DocFreqBlock::new();
+    let mut physical_in_block = 0usize;
+    let mut pending_candidate_error: Option<SearchError> = None;
+    {
+        let mut work = SearchWork::shared(meter);
+        // Authoritative EOF: never stop at a dictionary count, a full block, K
+        // hits or an empty live block.
+        while let Some(posting) = cursor.next_with(cancel)? {
+            // Actual decoded frequency, before any live decision.
+            work.charge_scanned(posting.freq)?;
+            let is_live = *live
+                .get(usize::try_from(posting.doc_id).unwrap_or(usize::MAX))
+                .ok_or_else(|| SearchError::CorruptIndex {
+                    detail: "posting doc id is out of range".to_owned(),
+                })?;
+            if is_live {
+                ledger.reserve(1, TERM_POSTING_BYTES)?;
+                charges = charges.add(1, TERM_POSTING_BYTES)?;
+                block.push(posting);
+            }
+            #[cfg(test)]
+            perf07f_observation::record_physical_row();
+            physical_in_block += 1;
+            if physical_in_block == BOUNDED_BLOCK_ROWS {
+                // Full block: tentative candidates in ascending physical order.
+                if pending_candidate_error.is_none() {
+                    for row in block.as_slice() {
+                        #[cfg(test)]
+                        perf07f_observation::record_provisional_attempt();
+                        match on_candidate(row.doc_id, row.freq, &mut *budget) {
+                            Ok(()) => {
+                                #[cfg(test)]
+                                perf07f_observation::record_provisional_callback();
+                            }
+                            Err(error) => {
+                                // Keep only the first candidate-side error and stop
+                                // every later candidate operation.
+                                pending_candidate_error = Some(error);
+                                break;
+                            }
+                        }
+                    }
+                }
+                block.finish_block(physical_in_block);
+                physical_in_block = 0;
+            }
+        }
+        #[cfg(test)]
+        perf07f_observation::record_terminal_eof();
+    }
+
+    // Runtime guard: the statically admitted compiled shape must still hold. Only
+    // the compiled leaf structure is inspected; there is no second traversal.
+    match leaves {
+        [
+            CompiledLeaf::Term {
+                field_id: leaf_field,
+                terms,
+            },
+        ] if terms.len() == 1 => {
+            if *leaf_field != field_id || terms[0] != term {
+                return Err(strict_term_shape_error());
+            }
+        }
+        _ => return Err(strict_term_shape_error()),
+    }
+    if positive.len() != 1 || !positive.contains(&0) {
+        return Err(strict_term_shape_error());
+    }
+
+    // The accepted strict `N` examination charge and its polls, unchanged.
+    let verified_live_count =
+        live_summary.verified_segment_live_count(segment_index, live.len())?;
+    let live_count = effective_live_examination_count(live, verified_live_count, meter)?;
+    if live_count > 0 {
+        meter.charge_lexical(live_count)?;
+    }
+    meter.check_cancelled()?;
+
+    // The accepted `M` membership cancellation polls: a scalar loop with no
+    // posting/vector lookup, no second decoder and no second data traversal.
+    let m = charges.entries;
+    let mut polls = m;
+    while polls > 0 {
+        meter.check_cancelled()?;
+        #[cfg(test)]
+        c2_observation::record_strict_membership_observation();
+        polls -= 1;
+    }
+
+    // The exact DeferredBm25 field/term agreement stays at the accepted point.
+    if DEFERRED {
+        let stats = stats.ok_or_else(strict_term_shape_error)?;
+        let cert = certificate.ok_or_else(strict_term_shape_error)?;
+        let field = stats.field(field_id).ok_or_else(strict_term_shape_error)?;
+        if !cert.matches(field, term) {
+            return Err(strict_term_shape_error());
+        }
+    } else if certificate.is_some() {
+        return Err(strict_term_shape_error());
+    }
+
+    // Accepted logical matched-set and scored-map admissions.
+    let matched_bytes = bytes_for_count(m, SET_BYTES_PER_ENTRY)?;
+    ledger.reserve_with_memory(m, matched_bytes, None)?;
+    let scored_bytes = bytes_for_count(m, SCORED_MAP_BYTES_PER_ENTRY)?;
+    ledger.reserve_with_memory(m, scored_bytes, None)?;
+
+    // Release in the accepted order: matched, leaf, scored.
+    ledger.release_with_memory(m, matched_bytes, None)?;
+    ledger.release_with_memory(charges.entries, charges.bytes, None)?;
+    ledger.release_with_memory(m, scored_bytes, None)?;
+    ledger.finish()?;
+    drop(ledger);
+
+    let matched_count = usize::try_from(m).map_err(|_| SearchError::ResourceLimit {
+        limit: u64::MAX,
+        requested: u64::MAX,
+    })?;
+    #[cfg(test)]
+    perf07f_observation::record_primary_barrier();
+    Ok(BoundedStrictOutcome {
+        matched_count,
+        tail: block,
+        pending_candidate_error,
+    })
 }
 
 /// PERF-06-C2: eager all-match scoring entry point (the accepted default).
@@ -7819,5 +8464,509 @@ mod perf07e_q04 {
                 (_, other) => panic!("{label}: exact codec error required, got {other:?}"),
             }
         }
+    }
+}
+
+/// PERF-07-F bounded-execution unit bodies.
+#[cfg(test)]
+mod perf07f_tests {
+    use super::*;
+    use crate::analysis::{Cancellation, CancellationFlag, NeverCancel};
+    use crate::search::perf07f_support as support;
+    use crate::search::perf07f_support::{CorruptMode, Family};
+
+    const P_VALUES: [usize; 8] = [0, 1, 127, 128, 129, 255, 256, 257];
+
+    fn field_id(reader: &SegmentReader) -> u32 {
+        reader.schema().field_id("tag").expect("tag field")
+    }
+
+    fn fresh_budget() -> CandidateBudget {
+        CandidateBudget::new(&SearchLimits::default())
+    }
+
+    fn bound_meter() -> MixedWorkMeter<'static> {
+        MixedWorkMeter::new(u64::MAX, u64::MAX, u64::MAX, &NeverCancel)
+    }
+
+    struct CountRun {
+        count: u64,
+        observations: perf07f_observation::Counts,
+    }
+
+    fn run_count(family: Family, physical_rows: usize, live: &[bool]) -> CountRun {
+        let reader = support::open_reader(support::count_segment(family, physical_rows));
+        let id = field_id(&reader);
+        let mut budget = fresh_budget();
+        let mut meter = bound_meter();
+        perf07f_observation::reset();
+        let count = count_single_term_bounded_with(
+            &reader,
+            id,
+            "common",
+            live,
+            &mut budget,
+            &mut meter,
+            &NeverCancel,
+        )
+        .expect("bounded count");
+        CountRun {
+            count,
+            observations: perf07f_observation::snapshot(),
+        }
+    }
+
+    /// R01: every family, every P value, both live configurations.
+    #[test]
+    fn perf07f_r01_block_boundaries_and_detail() {
+        let mut rows = 0usize;
+        for family in Family::ALL {
+            for physical_rows in P_VALUES {
+                let configurations: [(&str, Vec<bool>); 2] = [
+                    ("all-live", support::live_all(physical_rows)),
+                    ("masked", support::masked_live(physical_rows)),
+                ];
+                for (label, live) in configurations {
+                    perf07f_observation::reset();
+                    let reader =
+                        support::open_reader(support::count_segment(family, physical_rows));
+                    let id = field_id(&reader);
+                    let mut budget = fresh_budget();
+                    let mut meter = bound_meter();
+                    let count = count_single_term_bounded_with(
+                        &reader,
+                        id,
+                        "common",
+                        &live,
+                        &mut budget,
+                        &mut meter,
+                        &NeverCancel,
+                    )
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "{} P={physical_rows} {label}: bounded count failed: {error:?}",
+                            family.label()
+                        )
+                    });
+                    let context = format!("{} P={physical_rows} {label}", family.label());
+                    assert_eq!(
+                        count,
+                        support::expected_matched(&live),
+                        "{context}: exact effective-live count"
+                    );
+                    let observed = perf07f_observation::snapshot();
+                    assert_eq!(observed.count_admissions, 1, "{context}: one admission");
+                    assert_eq!(
+                        observed.decoder_creations,
+                        u64::from(physical_rows > 0),
+                        "{context}: one execution decoder only when the term exists"
+                    );
+                    assert_eq!(
+                        observed.physical_rows, physical_rows as u64,
+                        "{context}: every physical row decoded exactly once"
+                    );
+                    assert_eq!(observed.terminal_eofs, 1, "{context}: authoritative EOF");
+                    assert_eq!(
+                        observed.materialized_leaf_entries, 0,
+                        "{context}: the materialized leaf builder never runs"
+                    );
+                    assert_eq!(
+                        observed.blocks,
+                        support::expected_block_geometry(physical_rows, &live),
+                        "{context}: exact per-block physical/live geometry"
+                    );
+                    assert!(
+                        observed.max_live_block_rows <= BOUNDED_BLOCK_ROWS as u64,
+                        "{context}: bounded live block"
+                    );
+                    // Exactly one fixed array: no full-P collection exists.
+                    assert!(
+                        observed.blocks.iter().all(|(physical, live_rows)| {
+                            *physical <= BOUNDED_BLOCK_ROWS as u64
+                                && *live_rows <= BOUNDED_BLOCK_ROWS as u64
+                        }),
+                        "{context}: no block exceeds the fixed capacity"
+                    );
+                    rows += 1;
+                }
+            }
+        }
+        assert_eq!(rows, 9 * 8 * 2, "144 count boundary rows");
+    }
+
+    /// X01: exact count across details and masks, with no score/key/sort work.
+    #[test]
+    fn perf07f_x01_exact_count_all_details_and_masks() {
+        // Dense 257-row corpus: all-live, four-deletion mask and all-deleted.
+        for family in Family::ALL {
+            let all_live = support::live_all(257);
+            let masked = support::masked_live(257);
+            let all_dead = vec![false; 257];
+            for (label, live, expected) in [
+                ("all-live", all_live.as_slice(), 257u64),
+                ("four-deletion", masked.as_slice(), 253u64),
+                ("all-deleted", all_dead.as_slice(), 0u64),
+            ] {
+                let run = run_count(family, 257, live);
+                assert_eq!(
+                    run.count,
+                    expected,
+                    "{} {label}: exact count",
+                    family.label()
+                );
+                assert!(
+                    run.observations.max_live_block_rows <= BOUNDED_BLOCK_ROWS as u64,
+                    "{} {label}: bounded live block",
+                    family.label()
+                );
+            }
+            // Absent term (P=0) returns an exact zero with no fabricated block.
+            let absent = run_count(family, 0, &[]);
+            assert_eq!(absent.count, 0, "{} absent term", family.label());
+            assert_eq!(
+                absent.observations.decoder_creations,
+                0,
+                "{} absent term: no decoder",
+                family.label()
+            );
+        }
+        // The count producer never enters a scorer or the materialized builder.
+        let _ = run_count(Family::EPos, 257, &support::live_all(257));
+        assert_eq!(test_observation::generic_scorer_calls(), 0);
+        assert_eq!(test_observation::single_term_scorer_calls(), 0);
+        assert_eq!(perf07f_observation::snapshot().materialized_leaf_entries, 0);
+    }
+
+    /// X02 (count arm): literal logical boundaries, incoming global bytes and
+    /// same-owner recovery.
+    #[test]
+    fn perf07f_x02_literal_resource_boundaries() {
+        // Small fixture: P=20, every frequency one, live mask deletes every third
+        // id starting at zero, so M = N = 13.
+        let physical_rows = 20usize;
+        let live: Vec<bool> = (0..physical_rows as u64)
+            .map(|doc_id| doc_id % 3 != 0)
+            .collect();
+        assert_eq!(support::expected_matched(&live), 13);
+        // Per-record work is `1 + freq` and the count examination charges N.
+        let base_work = 2 * physical_rows as u64;
+        let expected_work = base_work + 13;
+        let expected_entries = 13u64;
+        let expected_bytes = expected_entries * TERM_POSTING_BYTES;
+
+        let context = "small count fixture";
+        assert_eq!(expected_entries, 13, "{context}: entries");
+        assert_eq!(expected_bytes, 208, "{context}: bytes");
+
+        // The exact count succeeds under generous limits.
+        let bytes = support::segment_with_postings(
+            Family::EPos,
+            physical_rows,
+            &support::unit_frequency_postings(Family::EPos, physical_rows),
+        );
+        let reader = support::open_reader(bytes.clone());
+        let id = field_id(&reader);
+        let mut budget = fresh_budget();
+        let mut meter = bound_meter();
+        let count = count_single_term_bounded_with(
+            &reader,
+            id,
+            "common",
+            &live,
+            &mut budget,
+            &mut meter,
+            &NeverCancel,
+        )
+        .expect("healthy count");
+        assert_eq!(count, 13);
+        assert_eq!(meter.total_used(), expected_work);
+
+        fn assert_count_limit(
+            bytes: &[u8],
+            live: &[bool],
+            scanned: u64,
+            total: u64,
+            label: &str,
+        ) -> SearchError {
+            let reader = support::open_reader(bytes.to_vec());
+            let id = field_id(&reader);
+            let mut budget = fresh_budget();
+            let mut meter = MixedWorkMeter::new(total, u64::MAX, scanned, &NeverCancel);
+            count_single_term_bounded_with(
+                &reader,
+                id,
+                "common",
+                live,
+                &mut budget,
+                &mut meter,
+                &NeverCancel,
+            )
+            .expect_err(label)
+        }
+        let scanned_error = assert_count_limit(&bytes, &live, 19, u64::MAX, "scanned one-under");
+        assert!(
+            matches!(
+                scanned_error,
+                SearchError::ResourceLimit {
+                    limit: 19,
+                    requested
+                } if requested == physical_rows as u64
+            ),
+            "scanned refuses the twentieth record exactly: {scanned_error:?}"
+        );
+        let work_error =
+            assert_count_limit(&bytes, &live, u64::MAX, expected_work - 1, "work one-under");
+        assert!(
+            matches!(work_error, SearchError::ResourceLimit { requested, .. } if requested <= expected_work),
+            "total work refusal under the literal cap: {work_error:?}"
+        );
+        // A failed count leaves no stranded segment reservation.
+        let mut budget = fresh_budget();
+        let mut meter = MixedWorkMeter::new(u64::MAX, u64::MAX, 19, &NeverCancel);
+        let error = count_single_term_bounded_with(
+            &reader,
+            id,
+            "common",
+            &live,
+            &mut budget,
+            &mut meter,
+            &NeverCancel,
+        )
+        .expect_err("scanned refusal");
+        assert!(matches!(error, SearchError::ResourceLimit { .. }));
+        // The same healthy owner still succeeds afterwards.
+        let mut budget = fresh_budget();
+        let mut meter = bound_meter();
+        let recovered = count_single_term_bounded_with(
+            &reader,
+            id,
+            "common",
+            &live,
+            &mut budget,
+            &mut meter,
+            &NeverCancel,
+        )
+        .expect("same-owner recovery");
+        assert_eq!(recovered, 13);
+
+        // Incoming global bytes are part of the count byte ceiling.
+        let mut budget = fresh_budget();
+        budget.reserve_global_bytes(300).expect("retained global");
+        let mut meter = bound_meter();
+        let count = count_single_term_bounded_with(
+            &reader,
+            id,
+            "common",
+            &live,
+            &mut budget,
+            &mut meter,
+            &NeverCancel,
+        )
+        .expect("count with incoming global bytes");
+        assert_eq!(count, 13);
+        budget.release_global_bytes(300).expect("release global");
+    }
+
+    /// R02: real corruption and cancellation never produce a partial count.
+    #[test]
+    fn perf07f_r02_block_error_order_and_resume() {
+        // A truncated positional payload must fail, never return a shorter count.
+        for physical_rows in [128usize, 129, 257] {
+            let family = Family::EPos;
+            let reader = support::open_reader(support::count_segment(family, physical_rows));
+            let id = field_id(&reader);
+            let live = support::live_all(physical_rows);
+            let mut budget = fresh_budget();
+            let mut meter = bound_meter();
+            let healthy = count_single_term_bounded_with(
+                &reader,
+                id,
+                "common",
+                &live,
+                &mut budget,
+                &mut meter,
+                &NeverCancel,
+            )
+            .expect("healthy count");
+            assert_eq!(healthy, physical_rows as u64);
+
+            // Trailing garbage after a complete stream is rejected at terminal EOF.
+            let bytes = support::count_segment(family, physical_rows);
+            let corrupted = support::corrupt_tag_postings(&bytes, CorruptMode::TrailingByte);
+            let reader = support::open_reader(corrupted);
+            let id = field_id(&reader);
+            let mut budget = fresh_budget();
+            let mut meter = bound_meter();
+            let error = count_single_term_bounded_with(
+                &reader,
+                id,
+                "common",
+                &live,
+                &mut budget,
+                &mut meter,
+                &NeverCancel,
+            )
+            .expect_err("trailing byte rejected");
+            assert!(
+                matches!(error, SearchError::Segment(_)),
+                "terminal trailing byte yields the canonical postings error: {error:?}"
+            );
+
+            // Truncation inside an early record is rejected before any count.
+            let corrupted = support::corrupt_tag_postings(&bytes, CorruptMode::Truncate(3));
+            let reader = support::open_reader(corrupted);
+            let id = field_id(&reader);
+            let mut budget = fresh_budget();
+            let mut meter = bound_meter();
+            assert!(
+                count_single_term_bounded_with(
+                    &reader,
+                    id,
+                    "common",
+                    &live,
+                    &mut budget,
+                    &mut meter,
+                    &NeverCancel,
+                )
+                .is_err(),
+                "early truncation is a typed error"
+            );
+
+            // Cancellation before the first decoder call.
+            let flag = CancellationFlag::new();
+            flag.cancel();
+            let mut budget = fresh_budget();
+            let mut meter = MixedWorkMeter::new(u64::MAX, u64::MAX, u64::MAX, &flag);
+            let error = count_single_term_bounded_with(
+                &reader,
+                id,
+                "common",
+                &live,
+                &mut budget,
+                &mut meter,
+                &flag,
+            )
+            .expect_err("pre-cancel");
+            assert!(matches!(error, SearchError::Cancelled), "{error:?}");
+        }
+    }
+
+    /// Cancellation-poll counting adapter used by the exhaustive sweep.
+    struct CountingCancel {
+        polls: std::cell::Cell<u64>,
+        target: u64,
+    }
+
+    impl CountingCancel {
+        fn new(target: u64) -> Self {
+            Self {
+                polls: std::cell::Cell::new(0),
+                target,
+            }
+        }
+        fn polls(&self) -> u64 {
+            self.polls.get()
+        }
+    }
+
+    impl Cancellation for CountingCancel {
+        fn is_cancelled(&self) -> bool {
+            let next = self.polls.get() + 1;
+            self.polls.set(next);
+            next == self.target
+        }
+    }
+
+    /// X04 (count arm): exhaustive measured cancellation sweep with the same
+    /// error and no stranded reservation.
+    #[test]
+    fn perf07f_x04_cancel_poll_and_unwind() {
+        let cases: [(Family, usize, Vec<bool>); 3] = [
+            (Family::EPos, 257, support::live_all(257)),
+            (Family::EDocs, 257, support::live_all(257)),
+            (
+                Family::AdaptiveFreq,
+                20,
+                (0..20u64).map(|id| id % 3 != 0).collect(),
+            ),
+        ];
+        for (family, physical_rows, live) in cases {
+            let bytes = support::count_segment(family, physical_rows);
+            let reader = support::open_reader(bytes);
+            let id = field_id(&reader);
+
+            let counter = CountingCancel::new(u64::MAX);
+            let mut budget = fresh_budget();
+            let mut meter = MixedWorkMeter::new(u64::MAX, u64::MAX, u64::MAX, &counter);
+            let healthy = count_single_term_bounded_with(
+                &reader,
+                id,
+                "common",
+                &live,
+                &mut budget,
+                &mut meter,
+                &counter,
+            )
+            .expect("healthy count");
+            assert_eq!(
+                healthy,
+                support::expected_matched(&live),
+                "{} healthy",
+                family.label()
+            );
+            let total_polls = counter.polls();
+            assert!(
+                total_polls > 0 && total_polls <= 4096,
+                "{} bounded poll count {total_polls}",
+                family.label()
+            );
+
+            for ordinal in 1..=total_polls {
+                let counter = CountingCancel::new(ordinal);
+                let mut budget = fresh_budget();
+                let mut meter = MixedWorkMeter::new(u64::MAX, u64::MAX, u64::MAX, &counter);
+                let error = count_single_term_bounded_with(
+                    &reader,
+                    id,
+                    "common",
+                    &live,
+                    &mut budget,
+                    &mut meter,
+                    &counter,
+                )
+                .expect_err("cancel at ordinal");
+                assert!(
+                    matches!(error, SearchError::Cancelled),
+                    "{} cancellation ordinal {ordinal}: {error:?}",
+                    family.label()
+                );
+                assert_eq!(
+                    counter.polls(),
+                    ordinal,
+                    "{} cancellation ordinal {ordinal} stops at that poll",
+                    family.label()
+                );
+            }
+            // Ordinal `total_polls + 1` and an unarmed run both succeed.
+            let counter = CountingCancel::new(total_polls + 1);
+            let mut budget = fresh_budget();
+            let mut meter = MixedWorkMeter::new(u64::MAX, u64::MAX, u64::MAX, &counter);
+            let count = count_single_term_bounded_with(
+                &reader,
+                id,
+                "common",
+                &live,
+                &mut budget,
+                &mut meter,
+                &counter,
+            )
+            .expect("ordinal past the end");
+            assert_eq!(count, support::expected_matched(&live));
+        }
+
+        // The Top-K arm of the same measured sweep (warm certified streaming).
+        let (polls, swept) = support::topk_cancel_sweep();
+        assert_eq!(polls, swept);
+        assert!(polls > 0 && polls <= 4096);
     }
 }

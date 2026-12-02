@@ -987,6 +987,25 @@ impl PostingsValidationCache {
         }
     }
 
+    /// PERF-07-F: nonblocking membership check for one exact completed extent.
+    ///
+    /// This is the same bounded lookup as [`Self::contains`], constructed from the
+    /// existing exact key: no allocation, publication, scan, wait or cancellation
+    /// poll. Contention, poison, an empty table and a sticky refusal are ordinary
+    /// misses. A miss is never an admission and never an error.
+    pub(super) fn contains_completed_extent(
+        &self,
+        offset: u64,
+        length: u64,
+        doc_freq: u64,
+    ) -> bool {
+        self.contains(PostingsValidationKey {
+            offset,
+            length,
+            doc_freq,
+        })
+    }
+
     /// Best-effort FIFO publication of one completed validation fact.
     ///
     /// Skipping publication (contention, poison, sticky refusal) never changes a
@@ -2049,6 +2068,21 @@ impl DocFreqPostingsReader<'_> {
     #[must_use]
     pub(super) const fn posting_doc_count(&self) -> u64 {
         self.inner.posting_doc_count
+    }
+
+    /// PERF-07-F: whether this cursor is frozen in certified document/frequency
+    /// mode over an unread, uninterrupted history.
+    ///
+    /// True exactly for `detail == DecodeDetail::CertifiedDocFreq`, a clean
+    /// history, no decoded row yet and no terminal validation. The access mode is
+    /// frozen at conversion, so a later cache publication is never picked up and a
+    /// cursor interrupted by an error or cancellation never qualifies. This
+    /// performs no cache lookup, no mode upgrade and no cancellation poll.
+    pub(crate) fn is_certified_for_streaming(&self) -> bool {
+        self.detail == DecodeDetail::CertifiedDocFreq
+            && self.inner.validation_clean
+            && self.inner.docs_read == 0
+            && !self.inner.finished
     }
 
     /// Return the next `(doc_id, freq)` pair without materializing occurrences.

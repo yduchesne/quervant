@@ -1078,3 +1078,14 @@ change. No warm result, cross-engine comparison, threshold, configuration or
 profiler evidence is produced or re-labelled by B2; B4 decides adoption and
 qualification using separately approved warm evidence. The frozen A4/A6/B1
 numbers above remain unchanged.
+
+## PERF-07-F structural note
+
+F removes the remaining full-`M` postings array from two admitted execution paths
+(bounded CountOnly and certified strict numeric Top-K) by using a fixed
+128-physical-row block. This is a structural allocation/scratch change only:
+**no F timing, throughput, RSS or latency measurement exists**, and F makes no
+speedup or latency-neutrality claim. PERF-07-I owns cumulative warm qualification;
+PERF-07-G owns any real seek/visible-count mechanism and PERF-07-H owns layout and
+block pruning. Existing benchmark compilation and adapter tests remain ordinary
+repository QA and are not acceptance evidence for F.

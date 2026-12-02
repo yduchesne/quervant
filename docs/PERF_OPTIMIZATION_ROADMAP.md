@@ -990,3 +990,44 @@ standalone-probe lockfile drift that also fails on BASE_D; see the execution
 report. Hosted CI and independent review remain pending. D makes no speedup
 claim; PERF-07-I owns timing. Report:
 [PERF07D_EXECUTION_REPORT.md](pr-artifacts/perf-07-d/PERF07D_EXECUTION_REPORT.md).
+
+### PERF-07-F status — bounded block execution (implementation landed; acceptance partial)
+
+**Implemented on `dev/perf-07-f` on top of the merged PERF-07-E base** (`91359db`,
+tree `ad4e2eb49529eb2936b1ab0d80fdf4ae1352263c`). F adds two admitted producers and
+keeps every existing fallback:
+
+- **Bounded CountOnly** (`execute::count_single_term_bounded_with`) for the
+  approved standalone single-analyzed-term shape, across every supported
+  persisted postings family and detail (legacy/split/adaptive × frequency/
+  positional, plus the PERF-07-E document-only and reduced-detail families). One
+  decoder traversal to authoritative terminal EOF, one fixed block of at most
+  128 live rows, no candidate callback, no key access, no scorer, no projection
+  and no matched/scored tree. Search order verifies it returns only an exact
+  count after the complete accounting barrier.
+- **Bounded strict numeric Top-K** (`execute::visit_strict_term_bounded_with`)
+  inside the already-selected PERF-06-C2/C3 strict ordinal route, only with a
+  `Ready` B3 key identity and a genuinely certified positional postings proof.
+  Full 128-physical-row blocks feed the unchanged compact ordinal candidate body
+  as tentative candidates; the first candidate-side error is held until the
+  primary barrier and the authoritative `bind_key_identity` binder succeed, and
+  the held partial tail is processed last. The primary phase uses a private
+  accounting copy that preserves the incoming global candidate bytes, so no
+  accepted request is admitted or rejected differently. Every refusal keeps the
+  accepted materialized wrapper for that segment.
+
+Physical posting scratch is therefore bounded by the fixed block plus retained
+candidates on the admitted paths; results, error precedence, logical resource
+limits, cancellation membership polls and the `Docs` capability contract are
+preserved. No format, storage, cursor, public-capability or dependency change is
+introduced. No timing campaign and no speedup claim: PERF-07-I owns timing, G
+owns seeking/visible counts and H owns layout pruning.
+
+Acceptance status: the twelve frozen library bodies exist and pass (serial and
+8-thread), together with the existing predecessor regressions and the full local
+unit-test suite. The real filesystem `perf07f_i01...` and real RustFS
+`perf07f_rf01...` schedules have **not** been implemented yet, so the plan's
+LOCAL_READY/REMOTE_READY predicates are **not** satisfied. Disposition:
+`PERF07_F_IMPLEMENTED_LIBRARY_VERIFIED_INTEGRATION_PENDING`. See
+[implementation and verification](pr-artifacts/perf-07-f/implementation-and-verification.md)
+and [decisions](pr-artifacts/perf-07-f/decisions.md).
