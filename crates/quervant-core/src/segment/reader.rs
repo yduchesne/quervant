@@ -287,6 +287,45 @@ impl Drop for KeyFingerprintBuildGuard<'_> {
     }
 }
 
+/// PERF-07-F test-only forced document-key fingerprint override.
+///
+/// This exists solely so a test can create the prescribed forced hash collision
+/// between two documents whose bytes differ. It never changes key bytes, offsets
+/// or identity: only the retained 64-bit prefilter value is replaced, so the
+/// duplicate decision still has to borrow and compare the full raw key. Compiled
+/// out of every non-test build.
+#[cfg(test)]
+pub(crate) mod b3_forced_hash {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static OVERRIDES: RefCell<Vec<(String, u64)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Clear every forced override for this thread.
+    pub(crate) fn reset() {
+        OVERRIDES.with(|cell| cell.borrow_mut().clear());
+    }
+
+    /// Force `key` to retain `hash`.
+    pub(crate) fn set(key: &str, hash: u64) {
+        OVERRIDES.with(|cell| {
+            let mut overrides = cell.borrow_mut();
+            overrides.retain(|(existing, _)| existing != key);
+            overrides.push((key.to_owned(), hash));
+        });
+    }
+
+    pub(crate) fn lookup(key: &str) -> Option<u64> {
+        OVERRIDES.with(|cell| {
+            cell.borrow()
+                .iter()
+                .find(|(existing, _)| existing == key)
+                .map(|(_, hash)| *hash)
+        })
+    }
+}
+
 /// Validate one already-offset DOC_KEYS record and return its exact runtime hash.
 fn hash_one_doc_key(body: &[u8], offsets: &ValidatedOffsets, doc_id: u64) -> SegmentResult<u64> {
     let range = offsets.range(doc_id)?;
@@ -302,6 +341,10 @@ fn hash_one_doc_key(body: &[u8], offsets: &ValidatedOffsets, doc_id: u64) -> Seg
         });
     }
     bytes.expect_end("doc keys")?;
+    #[cfg(test)]
+    if let Some(forced) = b3_forced_hash::lookup(key_ref) {
+        return Ok(forced);
+    }
     Ok(runtime_doc_key_hash(key_ref))
 }
 
@@ -1928,6 +1971,43 @@ impl SegmentReader {
             offsets,
             hashes,
         }))
+    }
+
+    /// PERF-07-F test-only: run `f` while holding the key-fingerprint lock.
+    #[cfg(test)]
+    pub(crate) fn with_key_fingerprint_lock<R>(&self, f: impl FnOnce() -> R) -> R {
+        let guard = self
+            .shared
+            .key_fingerprints
+            .state
+            .lock()
+            .expect("key fingerprint lock");
+        let result = f();
+        drop(guard);
+        result
+    }
+
+    /// PERF-07-F test-only: leave the key-fingerprint mutex permanently poisoned.
+    #[cfg(test)]
+    pub(crate) fn poison_key_fingerprint_lock(&self) {
+        let state = &self.shared.key_fingerprints.state;
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = state.lock().expect("key fingerprint lock");
+            panic!("PERF07F poison key fingerprint lock");
+        }));
+        assert!(state.is_poisoned(), "the fingerprint mutex is poisoned");
+    }
+
+    /// PERF-07-F test-only: run `f` while holding the postings-validation lock.
+    #[cfg(test)]
+    pub(crate) fn with_postings_validation_lock<R>(&self, f: impl FnOnce() -> R) -> R {
+        self.shared.postings_validation.with_state_lock(f)
+    }
+
+    /// PERF-07-F test-only: leave the postings-validation mutex poisoned.
+    #[cfg(test)]
+    pub(crate) fn poison_postings_validation_lock(&self) {
+        self.shared.postings_validation.poison_lock();
     }
 
     /// PERF-07-F: nonblocking peek at an already `Ready` key-identity directory.
@@ -10228,7 +10308,7 @@ mod perf07f_tests {
         drop(peek);
 
         // A brand-new owner is Empty again.
-        let cold = budgeted_reader(bytes, u64::MAX / 4);
+        let cold = budgeted_reader(bytes.clone(), u64::MAX / 4);
         assert!(cold.ready_key_identity().is_none());
         assert_eq!(cold.shared_state().key_fingerprints_state_code(), 0);
 
@@ -10252,6 +10332,113 @@ mod perf07f_tests {
                 family.label()
             );
         }
+        // B contention: while the validation cache lock is held, the F probe's
+        // single non-blocking lookup is an ordinary miss and the canonical
+        // materialized traversal still succeeds.
+        {
+            let owner = budgeted_reader(
+                crate::search::perf07f_support::count_segment(Family::EPos, 40),
+                u64::MAX / 4,
+            );
+            let fid = tag_field(&owner);
+            warm_proof(&owner);
+            let under_contention = owner.with_postings_validation_lock(|| {
+                owner
+                    .prepared_doc_freq_for_streaming(fid, "common")
+                    .is_none()
+            });
+            assert!(
+                under_contention,
+                "B contention is an ordinary admission miss"
+            );
+            // Canonical diagnosis: the ordinary materialized traversal still runs.
+            let mut cursor = owner
+                .postings(fid, "common")
+                .expect("open")
+                .expect("term")
+                .into_doc_freq();
+            let mut rows = 0u64;
+            while cursor.next_with(&NeverCancel).expect("clean").is_some() {
+                rows += 1;
+            }
+            assert_eq!(rows, 40, "canonical traversal unaffected by contention");
+        }
+
+        // B poison: still an ordinary miss for the F probe, never recovered, and
+        // the canonical path keeps producing the authoritative result.
+        {
+            let owner = budgeted_reader(
+                crate::search::perf07f_support::count_segment(Family::EPos, 40),
+                u64::MAX / 4,
+            );
+            let fid = tag_field(&owner);
+            warm_proof(&owner);
+            owner.poison_postings_validation_lock();
+            assert!(
+                owner
+                    .prepared_doc_freq_for_streaming(fid, "common")
+                    .is_none(),
+                "B poison is an ordinary admission miss"
+            );
+            let mut cursor = owner
+                .postings(fid, "common")
+                .expect("open")
+                .expect("term")
+                .into_doc_freq();
+            let mut rows = 0u64;
+            while cursor
+                .next_with(&NeverCancel)
+                .expect("clean poisoned")
+                .is_some()
+            {
+                rows += 1;
+            }
+            assert_eq!(rows, 40, "canonical traversal survives a poisoned cache");
+        }
+
+        // B3 contention: the F peek is a miss while the fingerprint lock is held.
+        {
+            let owner = budgeted_reader(bytes.clone(), u64::MAX / 4);
+            let _ = owner
+                .bind_key_identity(&NeverCancel)
+                .expect("binder")
+                .expect("Ready directory");
+            assert!(
+                owner.ready_key_identity().is_some(),
+                "Ready before contention"
+            );
+            let under_contention =
+                owner.with_key_fingerprint_lock(|| owner.ready_key_identity().is_none());
+            assert!(
+                under_contention,
+                "B3 contention is an ordinary admission miss"
+            );
+            assert!(
+                owner.ready_key_identity().is_some(),
+                "the Ready directory survives a transient contention"
+            );
+        }
+
+        // B3 poison: the F peek misses and the authoritative binder reports its
+        // exact canonical diagnosis instead of silently falling back.
+        {
+            let owner = budgeted_reader(bytes.clone(), u64::MAX / 4);
+            owner.poison_key_fingerprint_lock();
+            assert!(
+                owner.ready_key_identity().is_none(),
+                "B3 poison is an ordinary admission miss for the F probe"
+            );
+            let poisoned = owner.bind_key_identity(&NeverCancel);
+            match poisoned {
+                Err(SegmentError::Corrupt { context, detail }) => {
+                    assert_eq!(context, "doc key identity");
+                    assert_eq!(detail, "fingerprint cache lock poisoned");
+                }
+                Err(other) => panic!("B3 poison: unexpected error {other:?}"),
+                Ok(_) => panic!("B3 poison must surface the canonical diagnosis"),
+            }
+        }
+
         // An `open` (unbudgeted) reader never admits.
         let plain = open_reader(crate::search::perf07f_support::count_segment(
             Family::EPos,

@@ -9308,9 +9308,25 @@ mod perf07f_tests {
             assert_eq!(count, support::expected_matched(&live));
         }
 
-        // The Top-K arm of the same measured sweep (warm certified streaming).
-        let (polls, swept) = support::topk_cancel_sweep();
-        assert_eq!(polls, swept);
-        assert!(polls > 0 && polls <= 4096);
+        // The Top-K arm: independently measured bounded vs forced-materialized
+        // cancellation parity, including a full multi-block corpus and a single
+        // partial-tail corpus.
+        let topk = support::topk_cancel_parity();
+        assert_eq!(
+            topk.len(),
+            3,
+            "full-block, partial-tail and masked N != M cases"
+        );
+        for receipt in topk {
+            assert_eq!(receipt.polls, receipt.swept);
+            assert!(receipt.polls > 0 && receipt.polls <= 4096);
+        }
+        // The CountOnly arm for positional/frequency and true `Docs` details.
+        let count = support::count_cancel_parity();
+        assert_eq!(count.len(), 2, "positional and Docs count cases");
+        for receipt in count {
+            assert_eq!(receipt.polls, receipt.swept);
+            assert!(receipt.polls > 0 && receipt.polls <= 4096);
+        }
     }
 }

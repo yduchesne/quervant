@@ -1006,6 +1006,33 @@ impl PostingsValidationCache {
         })
     }
 
+    /// PERF-07-F test-only: run `f` while holding this cache's state lock.
+    ///
+    /// Used only to produce the prescribed contention history: the F admission
+    /// probe's single non-blocking `try_lock` then observes contention and must
+    /// report an ordinary miss.
+    #[cfg(test)]
+    pub(super) fn with_state_lock<R>(&self, f: impl FnOnce() -> R) -> R {
+        let guard = self.state.lock().expect("postings validation lock");
+        let result = f();
+        drop(guard);
+        result
+    }
+
+    /// PERF-07-F test-only: leave this cache's state mutex permanently poisoned.
+    ///
+    /// A poison must remain an ordinary non-blocking miss for the F admission
+    /// probe and must never be recovered.
+    #[cfg(test)]
+    pub(super) fn poison_lock(&self) {
+        let state = &self.state;
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = state.lock().expect("postings validation lock");
+            panic!("PERF07F poison postings validation lock");
+        }));
+        assert!(self.state.is_poisoned(), "the cache mutex is poisoned");
+    }
+
     /// Best-effort FIFO publication of one completed validation fact.
     ///
     /// Skipping publication (contention, poison, sticky refusal) never changes a

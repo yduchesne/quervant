@@ -644,65 +644,231 @@ pub(crate) fn run_stream(
     searcher.search(request, &Budgets::new(), &crate::analysis::NeverCancel)
 }
 
-/// The exhaustive measured Top-K cancellation sweep shared by the X04 arm.
-///
-/// Returns `(poll_count, swept_ordinals)`.
-pub(crate) fn topk_cancel_sweep() -> (u64, u64) {
-    use std::cell::Cell;
+/// One independently measured cancellation-parity receipt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CancelParity {
+    /// The healthy cancellation-callback count `P` (identical for both arms).
+    pub(crate) polls: u64,
+    /// How many cancellation ordinals were compared.
+    pub(crate) swept: u64,
+}
 
-    use crate::analysis::Cancellation;
+/// Counting cancellation adapter: `is_cancelled` records the poll and fires at
+/// exactly `target`.
+pub(crate) struct CountingCancel {
+    polls: std::cell::Cell<u64>,
+    target: u64,
+}
 
-    struct CountingCancel {
-        polls: Cell<u64>,
-        target: u64,
-    }
-    impl Cancellation for CountingCancel {
-        fn is_cancelled(&self) -> bool {
-            let next = self.polls.get() + 1;
-            self.polls.set(next);
-            next == self.target
+impl CountingCancel {
+    /// A new adapter that cancels at `target` (`u64::MAX` never cancels).
+    pub(crate) fn new(target: u64) -> Self {
+        Self {
+            polls: std::cell::Cell::new(0),
+            target,
         }
     }
 
-    let (_index, snapshot) = stream_index(257);
-    let schema = stream_schema();
-    let _ = run_stream(
-        &snapshot,
-        &schema,
-        &stream_request("p", QueryDemand::Legacy, 10),
-    )
-    .expect("warm");
-    let noscores = stream_request("p", QueryDemand::NoScores, 10);
+    /// Polls observed so far.
+    pub(crate) fn polls(&self) -> u64 {
+        self.polls.get()
+    }
+}
+
+impl crate::analysis::Cancellation for CountingCancel {
+    fn is_cancelled(&self) -> bool {
+        let next = self.polls.get() + 1;
+        self.polls.set(next);
+        next == self.target
+    }
+}
+
+fn run_with(
+    snapshot: &crate::index::ReaderSnapshot,
+    schema: &ContractSchema,
+    request: &UnifiedRequest,
+    cancel: &dyn crate::analysis::Cancellation,
+) -> crate::search::SearchResult<crate::search::UnifiedResponse> {
     let registry = AnalyzerRegistry::builtin();
+    let searcher =
+        crate::search::UnifiedSearcher::new(snapshot, schema, &registry, SearchLimits::default());
+    searcher.search(request, &Budgets::new(), cancel)
+}
 
-    let measure = |target: u64| {
-        let counter = CountingCancel {
-            polls: Cell::new(0),
-            target,
-        };
-        let searcher = crate::search::UnifiedSearcher::new(
-            &snapshot,
-            &schema,
-            &registry,
-            SearchLimits::default(),
-        );
-        let result = searcher.search(&noscores, &Budgets::new(), &counter);
-        (counter.polls.get(), result)
-    };
+fn run_materialized_with(
+    snapshot: &crate::index::ReaderSnapshot,
+    schema: &ContractSchema,
+    request: &UnifiedRequest,
+    cancel: &dyn crate::analysis::Cancellation,
+) -> crate::search::SearchResult<crate::search::UnifiedResponse> {
+    let _guard = crate::search::execute::perf07f_observation::ForceMaterializedGuard::arm();
+    run_with(snapshot, schema, request, cancel)
+}
 
-    let (polls, healthy) = measure(u64::MAX);
-    assert!(healthy.is_ok(), "unarmed streamed request succeeds");
-    assert!(polls > 0 && polls <= 4096, "bounded poll count {polls}");
+/// Independently measure the healthy bounded and forced-materialized
+/// cancellation counts for one warm, stable owner and request, then compare the
+/// exact typed outcome and poll count at every ordinal `1..=P`.
+pub(crate) fn cancel_parity(
+    snapshot: &crate::index::ReaderSnapshot,
+    schema: &ContractSchema,
+    request: &UnifiedRequest,
+    label: &str,
+) -> CancelParity {
+    use crate::search::SearchError;
+
+    let bounded = CountingCancel::new(u64::MAX);
+    let bounded_healthy = run_with(snapshot, schema, request, &bounded)
+        .unwrap_or_else(|error| panic!("{label}: healthy bounded request failed: {error:?}"));
+    let polls = bounded.polls();
+
+    let materialized = CountingCancel::new(u64::MAX);
+    let materialized_healthy = run_materialized_with(snapshot, schema, request, &materialized)
+        .unwrap_or_else(|error| {
+            panic!("{label}: healthy forced-materialized request failed: {error:?}")
+        });
+    let materialized_polls = materialized.polls();
+
+    assert_eq!(
+        polls, materialized_polls,
+        "{label}: bounded and forced-materialized poll counts must be equal"
+    );
+    assert!(
+        polls > 0 && polls <= 4096,
+        "{label}: bounded poll count {polls} must satisfy 0 < P <= 4096"
+    );
+    assert_eq!(
+        bounded_healthy, materialized_healthy,
+        "{label}: unarmed responses must be identical"
+    );
+
+    // Pre-cancel: a flag already cancelled before the first poll.
+    let pre = crate::analysis::CancellationFlag::new();
+    pre.cancel();
+    assert!(
+        matches!(
+            run_with(snapshot, schema, request, &pre),
+            Err(SearchError::Cancelled)
+        ),
+        "{label}: pre-cancel is Cancelled"
+    );
+    assert!(
+        matches!(
+            run_materialized_with(snapshot, schema, request, &pre),
+            Err(SearchError::Cancelled)
+        ),
+        "{label}: pre-cancel is Cancelled on the control too"
+    );
+
     for ordinal in 1..=polls {
-        let (_polls, result) = measure(ordinal);
+        let bounded = CountingCancel::new(ordinal);
+        let bounded_outcome = run_with(snapshot, schema, request, &bounded);
+        let materialized_counter = CountingCancel::new(ordinal);
+        let materialized_outcome =
+            run_materialized_with(snapshot, schema, request, &materialized_counter);
+        assert_eq!(
+            bounded.polls(),
+            ordinal,
+            "{label}: bounded stops at its cancellation ordinal {ordinal}"
+        );
+        assert_eq!(
+            materialized_counter.polls(),
+            ordinal,
+            "{label}: control stops at its cancellation ordinal {ordinal}"
+        );
         assert!(
-            matches!(result, Err(crate::search::SearchError::Cancelled)),
-            "cancellation ordinal {ordinal}"
+            matches!(bounded_outcome, Err(SearchError::Cancelled)),
+            "{label}: ordinal {ordinal} is Cancelled, got {bounded_outcome:?}"
+        );
+        assert_eq!(
+            format!("{bounded_outcome:?}"),
+            format!("{materialized_outcome:?}"),
+            "{label}: ordinal {ordinal} must resolve to the same typed error"
         );
     }
-    let (_, past_end) = measure(polls + 1);
-    assert!(past_end.is_ok(), "ordinal past the end succeeds");
-    (polls, polls)
+
+    // Healthy `P + 1`, and same-owner recovery after a refusal.
+    let past = CountingCancel::new(polls + 1);
+    let past_response = run_with(snapshot, schema, request, &past)
+        .unwrap_or_else(|error| panic!("{label}: ordinal P+1 must succeed: {error:?}"));
+    let past_counter = CountingCancel::new(polls + 1);
+    let past_control = run_materialized_with(snapshot, schema, request, &past_counter)
+        .unwrap_or_else(|error| panic!("{label}: control ordinal P+1 must succeed: {error:?}"));
+    assert_eq!(past_response, past_control, "{label}: ordinal P+1 parity");
+    // An arm point past the end never fires, so the run repeats the healthy poll
+    // count exactly and succeeds.
+    assert_eq!(
+        past.polls(),
+        polls,
+        "{label}: an arm point past P never fires and the run completes"
+    );
+
+    let refusing = CountingCancel::new(polls / 2);
+    assert!(run_with(snapshot, schema, request, &refusing).is_err());
+    let recovered = run_with(snapshot, schema, request, &crate::analysis::NeverCancel)
+        .unwrap_or_else(|error| panic!("{label}: recovery failed: {error:?}"));
+    assert_eq!(
+        recovered, bounded_healthy,
+        "{label}: recovery reproduces the healthy response"
+    );
+
+    println!("PERF07F_CANCEL_PARITY {label} polls={polls} ordinals_compared={polls}");
+    CancelParity {
+        polls,
+        swept: polls,
+    }
+}
+
+/// The X04 Top-K arm: a full multi-block corpus and a single partial-tail corpus.
+pub(crate) fn topk_cancel_parity() -> Vec<CancelParity> {
+    let mut receipts = Vec::new();
+    for (count, label) in [
+        (257usize, "topk-full-block-257"),
+        (20, "topk-partial-tail-20"),
+    ] {
+        let (_index, snapshot) = stream_index(count);
+        let schema = stream_schema();
+        // Warm the owner with the same request family so both proofs are ready.
+        let _ = run_stream(
+            &snapshot,
+            &schema,
+            &stream_request("p", QueryDemand::Legacy, 10),
+        )
+        .unwrap_or_else(|error| panic!("{label}: warm failed: {error:?}"));
+        let request = stream_request("p", QueryDemand::NoScores, 10);
+        receipts.push(cancel_parity(&snapshot, &schema, &request, label));
+    }
+    // The masked `N != M` case: 13 matches over 30 live documents.
+    {
+        let (_index, snapshot) = n_ne_m_index();
+        let schema = stream_schema();
+        let _ = run_stream(
+            &snapshot,
+            &schema,
+            &stream_request("p", QueryDemand::Legacy, 10),
+        )
+        .unwrap_or_else(|error| panic!("topk-masked-n-ne-m: warm failed: {error:?}"));
+        let request = stream_request("p", QueryDemand::NoScores, 10);
+        receipts.push(cancel_parity(
+            &snapshot,
+            &schema,
+            &request,
+            "topk-masked-n-ne-m",
+        ));
+    }
+    receipts
+}
+
+/// The X04 CountOnly arm: positional/frequency and true `Docs` details.
+pub(crate) fn count_cancel_parity() -> Vec<CancelParity> {
+    let mut receipts = Vec::new();
+    let (_index, snapshot) = stream_index(257);
+    let schema = stream_schema();
+    for (field, label) in [("p", "count-positional"), ("d", "count-docs")] {
+        let request =
+            UnifiedRequest::count_only(stream_request(field, QueryDemand::CountOnly, 0).query);
+        receipts.push(cancel_parity(&snapshot, &schema, &request, label));
+    }
+    receipts
 }
 
 /// Literal uniform document `index`: identical `d`/`f`/`p` text `common` once
@@ -802,4 +968,78 @@ pub(crate) fn long_key_index(count: usize) -> (Index, Arc<crate::index::ReaderSn
     let index = Index::open_with_limits(directory, schema, registry, limits).expect("reopen");
     let snapshot = index.snapshot();
     (index, snapshot)
+}
+
+/// A document whose `d`/`f`/`p` text is `other` (it does not match `common`)
+/// with the same rank rule.
+pub(crate) fn other_document(index: usize) -> Document {
+    let mut document = Document::new(DocumentKey::new(format!("doc-{index:04}")).expect("key"));
+    for field in ["d", "f", "p"] {
+        document
+            .insert(
+                field,
+                FieldValues::Single(FieldValue::Text("other".to_owned())),
+            )
+            .expect("text");
+    }
+    document
+        .insert(
+            "rank",
+            FieldValues::Single(FieldValue::Keyword(format!("r{:06}", 512 - index))),
+        )
+        .expect("rank");
+    document
+}
+
+/// The masked `N != M` corpus: 40 physical slots, `common` only on ids `0..20`,
+/// then the ten fixed deletions `{0,3,6,9,12,15,18,20,21,22}`, so `P=20`, `M=13`
+/// and `N=30`.
+pub(crate) fn n_ne_m_index() -> (Index, Arc<crate::index::ReaderSnapshot>) {
+    let directory: Arc<dyn Directory> = Arc::new(MemoryDirectory::new());
+    let schema = stream_schema();
+    let registry = AnalyzerRegistry::builtin();
+    let limits = crate::index::IndexLimits::new()
+        .with_max_pending_docs(100_000)
+        .with_max_pending_bytes(64 * 1024 * 1024);
+    {
+        let index = Index::create_with_limits(
+            Arc::clone(&directory),
+            schema.clone(),
+            registry.clone(),
+            limits.clone(),
+        )
+        .expect("create");
+        let mut writer = index.writer().expect("writer");
+        for position in 0..40usize {
+            let document = if position < 20 {
+                uniform_document(position)
+            } else {
+                other_document(position)
+            };
+            writer.insert(document).expect("insert");
+        }
+        writer.commit().expect("commit corpus");
+    }
+    let index = Index::open_with_limits(
+        Arc::clone(&directory),
+        schema.clone(),
+        registry.clone(),
+        limits.clone(),
+    )
+    .expect("reopen");
+    {
+        let keys: Vec<DocumentKey> = [0usize, 3, 6, 9, 12, 15, 18, 20, 21, 22]
+            .iter()
+            .map(|id| DocumentKey::new(format!("doc-{id:04}")).expect("key"))
+            .collect();
+        let mut writer = index.writer().expect("writer");
+        writer
+            .delete_keys_for_retention(&keys, "perf07f-n-ne-m")
+            .expect("delete");
+        writer.commit().expect("commit deletes");
+    }
+    let reopened =
+        Index::open_with_limits(directory, schema, registry, limits).expect("reopen deletes");
+    let snapshot = reopened.snapshot();
+    (reopened, snapshot)
 }

@@ -4013,11 +4013,11 @@ fn consider_compact_ordinal_candidate<'a>(
     {
         let owned_charge = candidate_charge(&hit)?;
         assert_eq!(owned_charge, charge, "compact keyword charge mismatch");
-        assert_eq!(
-            runtime_doc_key_hash(hit.key.as_str()),
-            key_meta.hash,
-            "compact key hash parity"
-        );
+        // The retained fingerprint must be the real per-process hash, unless a
+        // scoped test seam deliberately forced a collision for this key.
+        let expected_hash = crate::segment::reader::b3_forced_hash::lookup(hit.key.as_str())
+            .unwrap_or_else(|| runtime_doc_key_hash(hit.key.as_str()));
+        assert_eq!(expected_hash, key_meta.hash, "compact key hash parity");
         b3_observation::record_owned_key_materialization();
     }
     let entry = MixedEntry {
@@ -24511,6 +24511,7 @@ mod perf07f_tests {
     use super::*;
     use crate::analysis::{AnalyzerRegistry, NeverCancel};
     use crate::contract::document::{DocumentKey, FieldValues};
+    use crate::contract::value::FieldValue as ContractFieldValue;
     use crate::contract::{QueryDemand, SortDirection, SortField};
     use crate::index::Index;
     use crate::search::perf07f_support::{
@@ -25256,6 +25257,117 @@ mod perf07f_tests {
                 .map(|hit| hit.key.as_str().to_owned())
                 .collect::<Vec<_>>()
         );
+
+        // The prescribed forced-collision scenario through the bounded F path.
+        forced_collision_scenario();
+    }
+
+    /// A forced fingerprint collision between two documents with *different*
+    /// bytes must be resolved by a full raw-key comparison, never by the retained
+    /// hash, through the bounded F path.
+    fn forced_collision_scenario() {
+        use crate::segment::reader::b3_forced_hash;
+
+        b3_forced_hash::reset();
+        // Ascending rank is descending document id, so the first page holds the
+        // highest ids; force the collision on two documents inside that page.
+        let (_index, snapshot) = stream_index(20);
+        let schema = stream_schema();
+        let shared = 0xC011_1D1A_u64;
+        b3_forced_hash::set("doc-0019", shared);
+        b3_forced_hash::set("doc-0018", shared);
+        // Warm the owner so the fingerprint directory retains the forced values.
+        warm(&snapshot, &schema);
+        let noscores = stream_request("p", QueryDemand::NoScores, 10);
+
+        // The bounded producer must be admitted, and the exact comparison must
+        // run for the colliding pair.
+        b3_observation::reset();
+        perf07f_observation::reset();
+        let streamed = run_stream(&snapshot, &schema, &noscores).expect("streamed collision run");
+        let observed = perf07f_observation::snapshot();
+        assert_eq!(observed.topk_admissions, 1, "bounded producer admitted");
+        assert_eq!(observed.materialized_leaf_entries, 0);
+        assert!(
+            b3_observation::hash_collision_exact_checks() > 0,
+            "the collision is resolved by a full raw-key comparison"
+        );
+        let keys: Vec<String> = streamed
+            .hits
+            .iter()
+            .map(|hit| hit.key.as_str().to_owned())
+            .collect();
+        assert!(
+            keys.contains(&"doc-0019".to_owned()),
+            "collision is not identity"
+        );
+        assert!(
+            keys.contains(&"doc-0018".to_owned()),
+            "collision is not identity"
+        );
+        assert_eq!(
+            streamed.total_hits, 20,
+            "both colliding docs remain matches"
+        );
+
+        // The materialized control produces the identical complete response.
+        let owned = {
+            let _guard = perf07f_observation::ForceMaterializedGuard::arm();
+            b3_observation::reset();
+            run_stream(&snapshot, &schema, &noscores).expect("materialized collision run")
+        };
+        assert!(
+            b3_observation::hash_collision_exact_checks() > 0,
+            "the control also compares full identity"
+        );
+        assert_eq!(streamed.total_hits, owned.total_hits);
+        assert_eq!(keys, {
+            let control: Vec<String> = owned
+                .hits
+                .iter()
+                .map(|hit| hit.key.as_str().to_owned())
+                .collect();
+            control
+        });
+
+        // Duplicate handling remains exact through the same policy: an identical
+        // retained hash with *identical* bytes is still rejected, and the error is
+        // byte-identical to the accepted duplicate diagnosis.
+        let duplicate_state =
+            super::d3c::State::for_test(super::d3c::Kind::Linear, super::d3c::Profile::P0, 8);
+        fn collision_entry(key: &str, hash: u64) -> MixedEntry<'static> {
+            let sort: &'static Sort = Box::leak(Box::new(rank_sort()));
+            MixedEntry {
+                hit: SelectedHit {
+                    segment_index: 0,
+                    doc_id: 0,
+                    key: DocumentKey::new(key).expect("key"),
+                    score: None,
+                    sort_tuple: vec![SortValue::Value(ContractFieldValue::Keyword(
+                        key.to_owned(),
+                    ))],
+                },
+                charge: 100,
+                sort,
+                relevance: false,
+                ordinal_sort: Some(OrdinalSortKey::Value(1)),
+                key_hash: Some(hash),
+                deferred_tf: Some(std::num::NonZeroU64::new(7).expect("positive")),
+            }
+        }
+        let mut heap: BinaryHeap<MixedEntry<'_>> = BinaryHeap::new();
+        heap.push(collision_entry("collision-retained", shared));
+        duplicate_state
+            .check_compact(&heap, shared, || Ok("different-bytes"))
+            .expect("equal hash with different bytes is not a duplicate");
+        match duplicate_state.check_compact(&heap, shared, || Ok("collision-retained")) {
+            Err(SearchError::CorruptIndex { detail }) => assert_eq!(
+                detail, "duplicate live document key across segments",
+                "exact duplicate diagnosis"
+            ),
+            other => panic!("expected the duplicate diagnosis, got {other:?}"),
+        }
+        b3_forced_hash::reset();
     }
 
     /// Q04: failure never publishes a partial response and the owner recovers.
