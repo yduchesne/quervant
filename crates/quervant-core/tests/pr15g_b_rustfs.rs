@@ -1848,3 +1848,357 @@ fn perf07d_rf01_real_rustfs_demand_cold_and_pit() {
         }
     });
 }
+
+// ---------------------------------------------------------------------------
+// PERF-07-E RF01 — real RustFS postings-detail lifecycle
+// ---------------------------------------------------------------------------
+
+#[path = "common/perf07e.rs"]
+mod perf07e;
+
+#[test]
+#[ignore = "requires a running pinned RustFS instance"]
+fn perf07e_rf01_real_rustfs_postings_detail_lifecycle() {
+    use perf07e::{Counts, ViewCase};
+
+    run(async {
+        let (endpoint, bucket, access, secret, region) = require_env();
+        let store = Arc::new(
+            S3ObjectStore::new(S3Config::rustfs(endpoint, region, bucket, access, secret))
+                .expect("config"),
+        );
+        store.create_bucket_if_absent().await.expect("bucket");
+        let run_tag = format!("{}-{}", std::process::id(), run_id());
+        let prefix = format!("perf07e/rf01-{run_tag}");
+        let workspace = |suffix: &str| {
+            std::env::temp_dir().join(format!("quervant-perf07e-rf01-{run_tag}-{suffix}"))
+        };
+        // One remote prefix for the whole lifecycle; only the local workspace
+        // differs per reopen, and each must be genuinely absent beforehand.
+        let config = |suffix: &str| {
+            RemoteConfig::new(
+                RemoteKeyPrefix::parse(prefix.clone()).expect("prefix"),
+                workspace(suffix),
+            )
+        };
+        let schema = perf07e::schema();
+        let reg2 = registry();
+        let registry = reg2.clone();
+        let mut counts = Counts::default();
+
+        // Phase 1: create and commit g1 in a fresh workspace.
+        let initial = config("initial");
+        assert!(
+            !initial.workspace_root().exists(),
+            "initial workspace absent"
+        );
+        let index = RemoteIndex::create(
+            Arc::clone(&store),
+            initial.clone(),
+            schema.clone(),
+            registry.clone(),
+            IndexLimits::default(),
+        )
+        .await
+        .expect("create");
+        {
+            let mut writer = index.writer().await.expect("writer");
+            for (key_value, text, n) in [
+                ("a", "alpha beta", 10),
+                ("b", "alpha alpha", 20),
+                ("c", "beta gamma", 30),
+            ] {
+                writer
+                    .apply(quervant_core::contract::document::MutationRequest::insert(
+                        perf07e::document(key_value, text, n),
+                    ))
+                    .expect("insert");
+            }
+            let outcome = writer.commit().await.expect("commit g1");
+            assert_eq!(
+                (
+                    outcome.generation,
+                    outcome.documents,
+                    outcome.segments_added,
+                    outcome.no_op
+                ),
+                (1, 3, 1, false)
+            );
+        }
+        drop(index);
+        std::fs::remove_dir_all(initial.workspace_root()).expect("remove initial writer workspace");
+        assert!(
+            !initial.workspace_root().exists(),
+            "initial writer workspace removed"
+        );
+
+        // Phase 1 (cold): a genuinely absent workspace bootstraps g1 from RustFS.
+        let g1_config = config("g1");
+        assert!(!g1_config.workspace_root().exists(), "g1 workspace absent");
+        let g1_index = RemoteIndex::open_existing(
+            Arc::clone(&store),
+            g1_config.clone(),
+            schema.clone(),
+            registry.clone(),
+            IndexLimits::default(),
+        )
+        .await
+        .expect("cold g1");
+        assert_eq!(g1_index.generation(), Some(1));
+        let pit = g1_index.pin().expect("pin g1 before the original bundle");
+        let g1_snapshot = Arc::clone(pit.snapshot());
+        perf07e::assert_visibility(&g1_snapshot, 1, 1, 3, 3);
+        let g1_responses =
+            perf07e::verify_view(&g1_snapshot, &schema, ViewCase::G1, 1, &mut counts);
+        assert_eq!(
+            (
+                counts.successful_searches,
+                counts.per_hit_checks,
+                counts.cursor_checks,
+                counts.capability_errors
+            ),
+            (7, 7, 1, 3)
+        );
+        let saved_token = g1_responses[0].next_cursor.clone().expect("saved token");
+
+        // Phase 2: repeat the walk; record the provider pair 1 -> 1.
+        let before = g1_index.transfer_stats().requests();
+        let repeat = perf07e::walk_docs_alpha(&g1_snapshot, &schema, ViewCase::G1, 1, &mut counts);
+        assert_eq!(repeat.len(), 2);
+        assert_eq!(repeat[0], g1_responses[0]);
+        assert_eq!(repeat[1], g1_responses[1]);
+        let pair_g1 = (before, g1_index.transfer_stats().requests());
+        assert_eq!(pair_g1, (1, 1), "phase2 provider pair");
+        drop(g1_snapshot);
+
+        // Phase 3: publish g2 through the retained g1 owner. Its workspace
+        // stays alive with the old PIT; the g2 reopen below has no local state.
+        {
+            let mut writer = g1_index.writer().await.expect("writer");
+            writer
+                .apply(quervant_core::contract::document::MutationRequest::upsert(
+                    perf07e::document("b", "gamma beta", 5),
+                ))
+                .expect("upsert b");
+            writer
+                .apply(quervant_core::contract::document::MutationRequest::delete(
+                    DocumentKey::new("a").expect("key"),
+                ))
+                .expect("delete a");
+            writer
+                .apply(quervant_core::contract::document::MutationRequest::insert(
+                    perf07e::document("d", "alpha beta alpha", 15),
+                ))
+                .expect("insert d");
+            let outcome = writer.commit().await.expect("commit g2");
+            assert_eq!(
+                (
+                    outcome.generation,
+                    outcome.documents,
+                    outcome.segments_added,
+                    outcome.no_op
+                ),
+                (2, 2, 1, false)
+            );
+        }
+        drop(g1_index);
+        let g2_config = config("g2");
+        assert!(
+            !g2_config.workspace_root().exists(),
+            "g2 workspace absent before first open"
+        );
+        let g2_index = RemoteIndex::open_existing(
+            Arc::clone(&store),
+            g2_config.clone(),
+            schema.clone(),
+            registry.clone(),
+            IndexLimits::default(),
+        )
+        .await
+        .expect("cold g2");
+        let g2_snapshot = g2_index.snapshot();
+        perf07e::assert_visibility(&g2_snapshot, 2, 2, 5, 3);
+        let g2_responses =
+            perf07e::verify_view(&g2_snapshot, &schema, ViewCase::EffectiveG2, 2, &mut counts);
+
+        // Phase 4: repeat the single Docs page; provider pair 2 -> 2.
+        let before = g2_index.transfer_stats().requests();
+        let repeat =
+            perf07e::walk_docs_alpha(&g2_snapshot, &schema, ViewCase::EffectiveG2, 2, &mut counts);
+        assert_eq!(repeat.len(), 1);
+        assert_eq!(repeat[0], g2_responses[0], "complete g2 repeat response");
+        let pair_g2 = (before, g2_index.transfer_stats().requests());
+        assert_eq!(pair_g2, (2, 2), "phase4 provider pair");
+        // Stale g1 token on the g2 PIT.
+        let registry_for_stale = reg2;
+        let searcher = UnifiedSearcher::new(
+            &g2_snapshot,
+            &schema,
+            &registry_for_stale,
+            SearchLimits::default(),
+        );
+        match searcher.search(
+            &UnifiedRequest {
+                demand: QueryDemand::NoScores,
+                sort: Sort::new(vec![SortField::new("n", SortDirection::Asc)]),
+                after: Some(saved_token),
+                ..UnifiedRequest::new(
+                    Query::Term {
+                        field: "d".to_owned(),
+                        value: FieldValue::Text("alpha".to_owned()),
+                    },
+                    TopK::new(1).expect("top-k"),
+                )
+            },
+            &Budgets::new(),
+            &CancellationFlag::new(),
+        ) {
+            Err(quervant_core::search::SearchError::Query(
+                quervant_core::contract::error::QueryError::InvalidQuery(
+                    quervant_core::contract::error::InvalidQueryReason::CursorPitMismatch,
+                ),
+            )) => counts.stale_errors += 1,
+            other => panic!("stale token must be CursorPitMismatch, got {other:?}"),
+        }
+        drop(g2_snapshot);
+
+        // Phase 5: real local compact g2 -> g3, then the prescribed absent-key
+        // tombstone publication.
+        let merged = {
+            let mut writer = g2_index.writer().await.expect("writer");
+            let merged = writer.compact().expect("compact");
+            assert_eq!(
+                (
+                    merged.generation,
+                    merged.documents,
+                    merged.segments_merged,
+                    merged.no_op
+                ),
+                (3, 3, 2, false)
+            );
+            let sentinel = DocumentKey::new("perf07e-rf01-absent-publish").expect("key");
+            let response = writer
+                .apply(quervant_core::contract::document::MutationRequest::delete(
+                    sentinel.clone(),
+                ))
+                .expect("tombstone");
+            assert_eq!(response.key, sentinel);
+            assert_eq!(
+                response.intent,
+                quervant_core::contract::MutationIntent::Delete
+            );
+            assert_eq!(response.revision, Some(1));
+            assert!(!response.replayed);
+            let outcome = writer.commit().await.expect("publish g4");
+            assert_eq!(
+                (
+                    outcome.generation,
+                    outcome.documents,
+                    outcome.segments_added,
+                    outcome.no_op
+                ),
+                (4, 0, 0, false)
+            );
+            merged
+        };
+        assert_eq!(merged.generation, 3);
+        drop(g2_index);
+
+        // Cold g4 reopen observes the compacted state.
+        let compacted_config = config("compacted");
+        assert!(
+            !compacted_config.workspace_root().exists(),
+            "compacted workspace absent"
+        );
+        let compacted = RemoteIndex::open_existing(
+            Arc::clone(&store),
+            compacted_config.clone(),
+            schema.clone(),
+            registry.clone(),
+            IndexLimits::default(),
+        )
+        .await
+        .expect("cold g4");
+        assert_eq!(compacted.generation(), Some(4));
+        let compacted_snapshot = compacted.snapshot();
+        perf07e::assert_visibility(&compacted_snapshot, 4, 1, 3, 3);
+        let compacted_responses = perf07e::verify_view(
+            &compacted_snapshot,
+            &schema,
+            ViewCase::EffectiveG2,
+            4,
+            &mut counts,
+        );
+        // Phase 6: repeat the single Docs page; provider pair 1 -> 1.
+        let before = compacted.transfer_stats().requests();
+        let repeat = perf07e::walk_docs_alpha(
+            &compacted_snapshot,
+            &schema,
+            ViewCase::EffectiveG2,
+            4,
+            &mut counts,
+        );
+        assert_eq!(repeat.len(), 1);
+        assert_eq!(
+            repeat[0], compacted_responses[0],
+            "complete compacted repeat response"
+        );
+        let pair_compacted = (before, compacted.transfer_stats().requests());
+        assert_eq!(pair_compacted, (1, 1), "phase6 provider pair");
+        drop(compacted_snapshot);
+
+        // Phase 7: the held g1 PIT is unchanged.
+        let held = pit.snapshot();
+        perf07e::assert_visibility(held, 1, 1, 3, 3);
+        let mut replay = Counts::default();
+        let held_responses = perf07e::verify_view(held, &schema, ViewCase::G1, 1, &mut replay);
+        assert_eq!(
+            held_responses, g1_responses,
+            "all seven held g1 responses and tokens"
+        );
+        assert_eq!(
+            (
+                replay.successful_searches,
+                replay.per_hit_checks,
+                replay.cursor_checks,
+                replay.capability_errors
+            ),
+            (7, 7, 1, 3)
+        );
+        counts.successful_searches += replay.successful_searches;
+        counts.per_hit_checks += replay.per_hit_checks;
+        counts.cursor_checks += replay.cursor_checks;
+        counts.capability_errors += replay.capability_errors;
+        drop(pit);
+        drop(compacted);
+        drop(store);
+
+        assert_eq!(
+            (
+                counts.successful_searches,
+                counts.per_hit_checks,
+                counts.cursor_checks,
+                counts.capability_errors,
+                counts.stale_errors
+            ),
+            (30, 26, 3, 12, 1),
+            "RF01 fixed lifecycle counters"
+        );
+        // Scoped teardown: drop every owner, then remove the task workspaces.
+        for suffix in ["initial", "g1", "g2", "compacted"] {
+            let path = workspace(suffix);
+            if path.exists() {
+                std::fs::remove_dir_all(&path).expect("remove workspace");
+            }
+            assert!(!path.exists(), "{suffix} workspace removed");
+        }
+        println!(
+            "PERF07E_RF01_PASS successes={} hit_checks={} cursor_checks={} capability_errors={} stale_errors={} pairs={pair_g1:?},{pair_g2:?},{pair_compacted:?}",
+            counts.successful_searches,
+            counts.per_hit_checks,
+            counts.cursor_checks,
+            counts.capability_errors,
+            counts.stale_errors
+        );
+    });
+}

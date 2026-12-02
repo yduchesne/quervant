@@ -22,10 +22,13 @@ use quervant_core::contract::budget::Budgets;
 use quervant_core::contract::document::{Document, DocumentKey, FieldValues};
 use quervant_core::contract::query::Query;
 use quervant_core::contract::result::TopK;
+use quervant_core::contract::result::{Projection, QueryDemand, Sort, SortDirection, SortField};
+use quervant_core::contract::schema::PostingsDetail;
 use quervant_core::contract::value::FieldValue;
 use quervant_core::index::{Index, IndexError, ReaderSnapshot};
 use quervant_core::search::{LexicalSearcher, SearchLimits, SearchResponse};
-use quervant_core::segment::format::FEATURE_FIELD_NORMS;
+use quervant_core::search::{UnifiedRequest, UnifiedSearcher};
+use quervant_core::segment::format::{FEATURE_FIELD_NORMS, FEATURE_FIELD_POSTINGS_DETAIL};
 use quervant_core::storage::{Directory, FsDirectory};
 use sha2::Digest as _;
 
@@ -1063,4 +1066,449 @@ fn a5_i06_legacy_adaptive_commit_reopen_and_compact() {
         let after = std::fs::read(temp.path().join(relative)).expect("re-read immutable object");
         assert_eq!(&after, before, "{relative} must stay byte-identical");
     }
+}
+
+// ---------------------------------------------------------------------------
+// PERF-07-E I02 — genuine legacy fixture plus current-default compaction
+// ---------------------------------------------------------------------------
+
+struct Perf07eI02Counts {
+    successes: u64,
+    hit_checks: u64,
+    cursors: u64,
+}
+
+fn perf07e_i02_run(
+    snapshot: &quervant_core::index::ReaderSnapshot,
+    query: Query,
+    demand: QueryDemand,
+    sort: Sort,
+    counts: &mut Perf07eI02Counts,
+    expected_total: u64,
+    expected_keys: &[(&str, Option<f64>)],
+) -> quervant_core::search::UnifiedResponse {
+    let registry = pr07_registry();
+    let schema = pr07_schema();
+    let searcher = UnifiedSearcher::new(snapshot, &schema, &registry, SearchLimits::default());
+    let request = UnifiedRequest {
+        demand,
+        sort,
+        projection: Projection::Fields(vec!["title".to_owned(), "body".to_owned(), "n".to_owned()]),
+        ..UnifiedRequest::new(query, TopK { limit: 100 })
+    };
+    let response = searcher
+        .search(&request, &Budgets::new(), &NeverCancel)
+        .expect("oracle row");
+    counts.successes += 1;
+    assert_eq!(response.total_hits, expected_total, "row total");
+    assert!(response.next_cursor.is_none(), "K100 has no continuation");
+    assert!(response.aggregation.is_none());
+    assert_eq!(response.generation, snapshot.generation());
+    assert_eq!(response.view_ordinal, 0);
+    assert_eq!(response.hits.len(), expected_keys.len(), "row hits");
+    for (hit, (expected_key, expected_score)) in response.hits.iter().zip(expected_keys.iter()) {
+        assert_eq!(hit.key.as_str(), *expected_key, "row order");
+        match expected_score {
+            None => assert_eq!(hit.score, None, "row score absence"),
+            Some(expected) => {
+                assert_eq!(
+                    hit.score.expect("scored").to_bits(),
+                    expected.to_bits(),
+                    "row score bits for {expected_key}"
+                );
+            }
+        }
+        // Complete projection: title, body, n in request order.
+        let (_, title, body) = *LEGACY_DOCS
+            .iter()
+            .chain(APPENDED_DOCS.iter())
+            .find(|(key, _, _)| key == expected_key)
+            .expect("corpus row");
+        let body_values = match body {
+            [] => FieldValues::Absent,
+            [value] => FieldValues::Single(FieldValue::Text((*value).to_owned())),
+            values => FieldValues::Multi(
+                values
+                    .iter()
+                    .map(|value| FieldValue::Text((*value).to_owned()))
+                    .collect(),
+            ),
+        };
+        assert_eq!(
+            hit.fields,
+            vec![
+                (
+                    "title".to_owned(),
+                    FieldValues::Single(FieldValue::Text(title.to_owned()))
+                ),
+                ("body".to_owned(), body_values),
+                (
+                    "n".to_owned(),
+                    FieldValues::Single(FieldValue::I64(perf07e_i02_expected_n(expected_key)))
+                ),
+            ],
+            "complete literal projection for {expected_key}"
+        );
+        counts.hit_checks += 1;
+    }
+    response
+}
+
+/// The frozen literal `n` value of one fixture document.
+fn perf07e_i02_expected_n(key: &str) -> i64 {
+    match key {
+        "d1" => 1,
+        "d2" => 2,
+        "d3" => 3,
+        "d4" => 4,
+        "d5" => 5,
+        "d6" => 6,
+        "d7" => 7,
+        "d8" => 8,
+        "n1" | "n2" => 0,
+        other => panic!("unknown key {other}"),
+    }
+}
+
+fn perf07e_i02_numeric_sort() -> Sort {
+    Sort::new(vec![SortField::new("n", SortDirection::Asc)])
+}
+
+/// One canonical CountOnly row: total only, no hits or cursor.
+fn perf07e_i02_count_row(
+    snapshot: &quervant_core::index::ReaderSnapshot,
+    query: Query,
+    expected_total: u64,
+    counts: &mut Perf07eI02Counts,
+) -> quervant_core::search::UnifiedResponse {
+    let registry = pr07_registry();
+    let schema = pr07_schema();
+    let searcher = UnifiedSearcher::new(snapshot, &schema, &registry, SearchLimits::default());
+    let response = searcher
+        .search(
+            &UnifiedRequest::count_only(query),
+            &Budgets::new(),
+            &NeverCancel,
+        )
+        .expect("count row");
+    assert!(response.hits.is_empty(), "CountOnly has no hits");
+    assert!(response.next_cursor.is_none(), "CountOnly has no cursor");
+    assert!(
+        response.aggregation.is_none(),
+        "CountOnly has no aggregation"
+    );
+    assert_eq!(response.total_hits, expected_total, "count total");
+    assert_eq!(response.generation, snapshot.generation());
+    assert_eq!(response.view_ordinal, 0);
+    counts.successes += 1;
+    response
+}
+
+fn perf07e_i02_oracle_bundle(
+    snapshot: &quervant_core::index::ReaderSnapshot,
+    expected_generation: u64,
+    counts: &mut Perf07eI02Counts,
+) -> Vec<quervant_core::search::UnifiedResponse> {
+    assert_eq!(snapshot.generation(), Some(expected_generation));
+    assert_eq!(snapshot.view_ordinal(), 0);
+    let mut responses = Vec::with_capacity(7);
+    let all: Vec<DocSpec> = LEGACY_DOCS
+        .iter()
+        .chain(APPENDED_DOCS.iter())
+        .copied()
+        .collect();
+    // L1/L2: title rust NoScores and CountOnly.
+    let title_keys = ["n1", "n2", "d1", "d2", "d5", "d6"];
+    let title_rows: Vec<(&str, Option<f64>)> = title_keys.iter().map(|key| (*key, None)).collect();
+    responses.push(perf07e_i02_run(
+        snapshot,
+        Query::Term {
+            field: "title".to_owned(),
+            value: FieldValue::Text("rust".to_owned()),
+        },
+        QueryDemand::NoScores,
+        perf07e_i02_numeric_sort(),
+        counts,
+        6,
+        &title_rows,
+    ));
+    responses.push(perf07e_i02_count_row(
+        snapshot,
+        Query::Term {
+            field: "title".to_owned(),
+            value: FieldValue::Text("rust".to_owned()),
+        },
+        6,
+        counts,
+    ));
+    // L3/L4: body rust NoScores.
+    let body_keys = ["n1", "n2", "d1", "d2", "d4", "d5", "d6", "d7"];
+    let body_rows: Vec<(&str, Option<f64>)> = body_keys.iter().map(|key| (*key, None)).collect();
+    responses.push(perf07e_i02_run(
+        snapshot,
+        Query::Term {
+            field: "body".to_owned(),
+            value: FieldValue::Text("rust".to_owned()),
+        },
+        QueryDemand::NoScores,
+        perf07e_i02_numeric_sort(),
+        counts,
+        8,
+        &body_rows,
+    ));
+    responses.push(perf07e_i02_count_row(
+        snapshot,
+        Query::Term {
+            field: "body".to_owned(),
+            value: FieldValue::Text("rust".to_owned()),
+        },
+        8,
+        counts,
+    ));
+    // L5/L6: legacy relevance order from the independent oracle.
+    for (field, len_fn, tf_fn) in [
+        (
+            "title",
+            title_len as fn(&str) -> u64,
+            title_rust_tf as fn(&str) -> u64,
+        ),
+        (
+            "body",
+            body_len as fn(&str) -> u64,
+            body_rust_tf as fn(&str) -> u64,
+        ),
+    ] {
+        let expected = expected_rust_scores(&all, len_fn, tf_fn);
+        let rows: Vec<(&str, Option<f64>)> = expected
+            .iter()
+            .map(|(key, score)| (key.as_str(), Some(*score)))
+            .collect();
+        responses.push(perf07e_i02_run(
+            snapshot,
+            Query::Term {
+                field: field.to_owned(),
+                value: FieldValue::Text("rust".to_owned()),
+            },
+            QueryDemand::Legacy,
+            Sort::default(),
+            counts,
+            expected.len() as u64,
+            &rows,
+        ));
+    }
+    // L7: body phrase membership.
+    responses.push(perf07e_i02_run(
+        snapshot,
+        Query::Phrase {
+            field: "body".to_owned(),
+            terms: vec!["memory".to_owned(), "safety".to_owned()],
+        },
+        QueryDemand::NoScores,
+        perf07e_i02_numeric_sort(),
+        counts,
+        1,
+        &[("d1", None)],
+    ));
+    assert_eq!(
+        responses.len(),
+        7,
+        "all seven successful responses retained"
+    );
+    for response in &responses {
+        assert_eq!(response.generation, Some(expected_generation));
+        assert_eq!(response.view_ordinal, 0);
+    }
+    responses
+}
+
+#[test]
+fn perf07e_i02_legacy_mixed_default_capabilities_compact() {
+    let temp = stage_fixture("perf07e-i02");
+    let root = temp.path().to_path_buf();
+    // 1. The frozen fixture bytes are unchanged before any mutation.
+    for (relative, length, digest) in FIXTURE_OBJECTS {
+        let path = temp.path().join(relative);
+        let bytes = std::fs::read(&path).expect("fixture object");
+        assert_eq!(bytes.len() as u64, length, "{relative} length");
+        assert_eq!(sha256(&bytes), digest, "{relative} digest");
+    }
+    let immutable: Vec<(String, Vec<u8>)> = [MANIFEST_REL, SEGMENT_1_REL, SEGMENT_2_REL]
+        .iter()
+        .map(|relative| {
+            (
+                (*relative).to_owned(),
+                std::fs::read(temp.path().join(relative)).expect("immutable object"),
+            )
+        })
+        .collect();
+    // 2. g2 has three segments: two genuine legacy plus one modern default.
+    let index = append_and_reopen(temp.path());
+    assert_eq!(index.generation(), Some(2));
+    let pit = index
+        .pin()
+        .expect("pin g2 before the original oracle bundle");
+    assert_eq!(pit.snapshot().generation(), Some(2));
+    assert_eq!(pit.snapshot().view_ordinal(), 0);
+    assert_eq!(pit.snapshot().segment_count(), 3);
+    assert_eq!(pit.snapshot().document_count(), 10);
+    assert_eq!(
+        pit.snapshot()
+            .segments()
+            .iter()
+            .map(|segment| segment.doc_count())
+            .sum::<u64>(),
+        10,
+        "all ten fixture documents remain physically present"
+    );
+    let mut normless = 0;
+    let mut normed = 0;
+    for segment in 0..pit.snapshot().segment_count() {
+        let guard = pit.snapshot().open_segment_reader(segment).expect("reader");
+        for field in guard.reader().schema().fields() {
+            assert_eq!(
+                field.postings_detail,
+                PostingsDetail::Positions,
+                "legacy/default fields normalise to Positions"
+            );
+        }
+        assert!(
+            !guard
+                .reader()
+                .required_features()
+                .iter()
+                .any(|(id, _)| *id == FEATURE_FIELD_POSTINGS_DETAIL),
+            "no segment requires the reduced-detail feature"
+        );
+        if guard.reader().field_norms().is_some() {
+            normed += 1;
+        } else {
+            normless += 1;
+        }
+    }
+    assert_eq!(
+        (normless, normed),
+        (2, 1),
+        "genuine legacy/current norm split"
+    );
+    // 3. Three oracle views over the same committed state.
+    let mut counts = Perf07eI02Counts {
+        successes: 0,
+        hit_checks: 0,
+        cursors: 0,
+    };
+    let g2_responses = perf07e_i02_oracle_bundle(pit.snapshot(), 2, &mut counts);
+    assert_eq!(
+        (counts.successes, counts.hit_checks, counts.cursors),
+        (7, 29, 0)
+    );
+
+    // 4. Real compaction to one current-default segment.
+    let mut writer = index.writer().expect("writer");
+    let merged = writer.compact().expect("compact");
+    assert_eq!(
+        (
+            merged.generation,
+            merged.documents,
+            merged.segments_merged,
+            merged.no_op
+        ),
+        (3, 10, 3, false)
+    );
+    let noop = writer.commit().expect("no-op commit");
+    assert_eq!(
+        (
+            noop.generation,
+            noop.documents,
+            noop.segments_added,
+            noop.no_op
+        ),
+        (3, 0, 0, true)
+    );
+    drop(writer);
+    drop(index);
+    let compacted = open_fixture(temp.path());
+    assert_eq!(compacted.generation(), Some(3));
+    let compacted_snapshot = compacted.snapshot();
+    assert_eq!(compacted_snapshot.segment_count(), 1);
+    assert_eq!(compacted_snapshot.document_count(), 10);
+    assert_eq!(compacted_snapshot.segments()[0].doc_count(), 10);
+    {
+        let guard = compacted_snapshot.open_segment_reader(0).expect("reader");
+        let reader = guard.reader();
+        assert!(
+            !reader
+                .required_features()
+                .iter()
+                .any(|(id, _)| *id == FEATURE_FIELD_POSTINGS_DETAIL),
+            "no reduced-detail feature"
+        );
+        assert!(reader.field_norms().is_some(), "persisted norms");
+        for field in reader.schema().fields() {
+            assert_eq!(field.postings_detail, PostingsDetail::Positions);
+        }
+    }
+    let mut compacted_counts = Perf07eI02Counts {
+        successes: 0,
+        hit_checks: 0,
+        cursors: 0,
+    };
+    let compacted_responses =
+        perf07e_i02_oracle_bundle(&compacted_snapshot, 3, &mut compacted_counts);
+    assert_eq!(
+        (
+            compacted_counts.successes,
+            compacted_counts.hit_checks,
+            compacted_counts.cursors
+        ),
+        (7, 29, 0)
+    );
+
+    // Replay the original g2 PIT after the cold g3 reopen and complete oracle.
+    let mut held_counts = Perf07eI02Counts {
+        successes: 0,
+        hit_checks: 0,
+        cursors: 0,
+    };
+    let held_responses = perf07e_i02_oracle_bundle(pit.snapshot(), 2, &mut held_counts);
+    assert_eq!(
+        (
+            held_counts.successes,
+            held_counts.hit_checks,
+            held_counts.cursors
+        ),
+        (7, 29, 0)
+    );
+    assert_eq!(
+        held_responses, g2_responses,
+        "complete held g2 response bundle"
+    );
+
+    // 5. The original immutable fixture objects are byte-identical.
+    for (relative, bytes) in &immutable {
+        assert_eq!(
+            std::fs::read(temp.path().join(relative)).expect("object"),
+            *bytes,
+            "{relative} unchanged"
+        );
+    }
+    drop(held_responses);
+    drop(g2_responses);
+    drop(compacted_responses);
+    drop(compacted_snapshot);
+    drop(compacted);
+    drop(pit);
+    std::fs::remove_dir_all(&root).expect("remove the staged I02 root after all owners");
+    assert!(!root.exists(), "I02 staged root removed");
+    drop(temp);
+    let total_successes = counts.successes + held_counts.successes + compacted_counts.successes;
+    let total_hits = counts.hit_checks + held_counts.hit_checks + compacted_counts.hit_checks;
+    let total_cursors = counts.cursors + held_counts.cursors + compacted_counts.cursors;
+    assert_eq!(
+        (total_successes, total_hits, total_cursors),
+        (21, 87, 0),
+        "I02 fixed counters across three views"
+    );
+    println!(
+        "PERF07E_I02_PASS requests={total_successes} hit_checks={total_hits} cursors={total_cursors}"
+    );
 }

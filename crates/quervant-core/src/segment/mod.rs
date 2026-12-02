@@ -12,6 +12,7 @@ pub mod build;
 pub mod column;
 mod decode_budget;
 pub mod dictionary;
+pub(crate) mod docs_postings;
 pub mod error;
 pub mod format;
 pub(crate) mod json_paths;
@@ -30,6 +31,8 @@ pub mod stored;
 pub(crate) mod stored_blocks;
 pub mod value;
 
+#[cfg(test)]
+mod perf07e_tests;
 #[cfg(test)]
 mod tests;
 
@@ -60,7 +63,7 @@ pub use norms::{
     FIELD_NORMS_PAYLOAD_VERSION, FieldNorms, FieldNormsReader, encode_field_norms,
     scoring_field_ids,
 };
-pub use postings::{Occurrence, Posting, PostingsReader};
+pub use postings::{DocIdPosting, DocIdPostingsReader, Occurrence, Posting, PostingsReader};
 pub use reader::{SegmentReader, verify_bytes};
 pub use remap::DocRemap;
 pub use schema::{CodecField, CodecSchema, FieldBinding};

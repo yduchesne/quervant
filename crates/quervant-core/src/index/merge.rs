@@ -19,19 +19,21 @@ use quervant_objectstore::ContentDigest;
 
 use crate::analysis::{Cancellation, NeverCancel};
 use crate::contract::document::{DocumentKey, FieldValues};
+use crate::contract::schema::PostingsDetail;
 use crate::contract::value::{FieldType, FieldValue};
 use crate::segment::bounds::presence_of;
 use crate::segment::column::{ColumnDocuments, encode_columns_with_ordinals};
 use crate::segment::dictionary::{DictionaryEntry, encode_dictionary};
+use crate::segment::docs_postings::encode_doc_id_postings_block;
 use crate::segment::format::{
     ByteWriter, ContainerBuilder, ContainerKind, FEATURE_ADAPTIVE_POSTINGS, FEATURE_BASELINE,
-    FEATURE_BOUNDS, FEATURE_COLUMNS, FEATURE_FIELD_NORMS, FEATURE_JSON_PATHS,
-    FEATURE_KEYWORD_ORDINALS, FEATURE_MUTATION_STATE, FEATURE_MUTATION_STATE_V2,
-    FEATURE_MUTATION_STATE_V3, FEATURE_POSITIONAL, FEATURE_SPATIAL_POINTS, FEATURE_STORED,
-    FEATURE_STORED_BLOCKS, SectionKind,
+    FEATURE_BOUNDS, FEATURE_COLUMNS, FEATURE_FIELD_NORMS, FEATURE_FIELD_POSTINGS_DETAIL,
+    FEATURE_JSON_PATHS, FEATURE_KEYWORD_ORDINALS, FEATURE_MUTATION_STATE,
+    FEATURE_MUTATION_STATE_V2, FEATURE_MUTATION_STATE_V3, FEATURE_POSITIONAL,
+    FEATURE_SPATIAL_POINTS, FEATURE_STORED, FEATURE_STORED_BLOCKS, SectionKind,
 };
 use crate::segment::norms::{encode_field_norms, scoring_field_ids};
-use crate::segment::postings::{Posting, encode_adaptive_postings_block};
+use crate::segment::postings::{Posting, TermPostingsBuffer, encode_adaptive_postings_block};
 use crate::segment::{
     GeoBounds, JsonFieldOccurrences, JsonOccurrence, Manifest, ManifestSegmentRef,
     MutationStateRef, SegmentReader, SpatialFieldInput, SpatialPoint, TimeBounds,
@@ -397,39 +399,113 @@ pub(crate) fn compact(
     }
     let norms_bytes = encode_field_norms(new_doc_count, &norms, &limits)?;
 
-    // Positional postings: merge sorted dictionaries and remap doc ids.
+    // Postings: merge sorted dictionaries and remap doc ids, mode-directed by the
+    // source field's declared detail. Only the available detail is copied.
     cancel.stage(MergeStage::DuringPostings)?;
-    let mut terms: BTreeMap<u32, BTreeMap<String, Vec<Posting>>> = BTreeMap::new();
+    let mut terms: BTreeMap<u32, BTreeMap<String, TermPostingsBuffer>> = BTreeMap::new();
     for (source_index, reader) in readers.iter().enumerate() {
         cancel.step(1)?;
         let Some(dictionary) = reader.dictionary() else {
             continue;
         };
         for (field_id, entries) in dictionary.fields() {
+            let detail = reader
+                .schema()
+                .field(*field_id)
+                .map(|field| field.postings_detail)
+                .ok_or_else(|| IndexError::CorruptCommittedState {
+                    detail: "dictionary field is absent from the segment schema".to_owned(),
+                })?;
             for entry in entries {
                 cancel.step(1)?;
-                let mut postings = reader.postings_for_entry(entry)?;
-                let mut collected: Vec<Posting> = Vec::new();
-                while let Some(posting) = postings.next_with(&NeverCancel)? {
-                    cancel.step(1)?;
-                    let Some(Some(new_doc_id)) =
-                        mappings[source_index].get(posting.doc_id as usize)
-                    else {
-                        continue;
-                    };
-                    collected.push(Posting {
-                        doc_id: *new_doc_id,
-                        freq: posting.freq,
-                        occurrences: posting.occurrences,
-                    });
+                // Build one temporary buffer for this source term, then merge it
+                // only after the complete source traversal reached terminal EOF.
+                let collected = match detail {
+                    PostingsDetail::Docs => {
+                        let mut doc_ids: Vec<u64> = Vec::new();
+                        let mut cursor = reader.doc_ids_for_entry(entry)?;
+                        while let Some(posting) = cursor.next_with(&NeverCancel)? {
+                            cancel.step(1)?;
+                            let Some(Some(new_doc_id)) =
+                                mappings[source_index].get(posting.doc_id as usize)
+                            else {
+                                continue;
+                            };
+                            doc_ids.push(*new_doc_id);
+                        }
+                        TermPostingsBuffer::Docs(doc_ids)
+                    }
+                    PostingsDetail::DocsAndFreqs => {
+                        let mut collected: Vec<Posting> = Vec::new();
+                        let mut postings = reader.postings_for_entry(entry)?.into_doc_freq();
+                        while let Some(posting) = postings.next_with(&NeverCancel)? {
+                            cancel.step(1)?;
+                            let Some(Some(new_doc_id)) =
+                                mappings[source_index].get(posting.doc_id as usize)
+                            else {
+                                continue;
+                            };
+                            // The frequency is genuinely retained; positions never were.
+                            collected.push(Posting {
+                                doc_id: *new_doc_id,
+                                freq: posting.freq,
+                                occurrences: Vec::new(),
+                            });
+                        }
+                        TermPostingsBuffer::WithFreqs(collected)
+                    }
+                    PostingsDetail::Positions => {
+                        let mut collected: Vec<Posting> = Vec::new();
+                        let mut postings = reader.postings_for_entry(entry)?;
+                        while let Some(posting) = postings.next_with(&NeverCancel)? {
+                            cancel.step(1)?;
+                            let Some(Some(new_doc_id)) =
+                                mappings[source_index].get(posting.doc_id as usize)
+                            else {
+                                continue;
+                            };
+                            collected.push(Posting {
+                                doc_id: *new_doc_id,
+                                freq: posting.freq,
+                                occurrences: posting.occurrences,
+                            });
+                        }
+                        TermPostingsBuffer::WithFreqs(collected)
+                    }
+                };
+                // The only liveness-dependent skip in accumulation, after the
+                // whole source term was decoded and validated.
+                if collected.doc_count() == 0 {
+                    continue;
                 }
-                if !collected.is_empty() {
-                    terms
-                        .entry(*field_id)
-                        .or_default()
-                        .entry(entry.term.clone())
-                        .or_default()
-                        .extend(collected);
+                use std::collections::btree_map::Entry;
+                match terms
+                    .entry(*field_id)
+                    .or_default()
+                    .entry(entry.term.clone())
+                {
+                    Entry::Vacant(slot) => {
+                        slot.insert(collected);
+                    }
+                    Entry::Occupied(mut slot) => match (slot.get_mut(), collected) {
+                        (
+                            TermPostingsBuffer::Docs(destination),
+                            TermPostingsBuffer::Docs(mut source),
+                        ) => {
+                            destination.append(&mut source);
+                        }
+                        (
+                            TermPostingsBuffer::WithFreqs(destination),
+                            TermPostingsBuffer::WithFreqs(mut source),
+                        ) => {
+                            destination.append(&mut source);
+                        }
+                        _ => {
+                            return Err(IndexError::CorruptCommittedState {
+                                detail: "conflicting postings detail within one field".to_owned(),
+                            });
+                        }
+                    },
                 }
             }
         }
@@ -445,20 +521,40 @@ pub(crate) fn compact(
                 requested: u64::MAX,
             })?;
         for (term, postings) in field_terms {
+            // Omit a term only when no surviving document contains it.
+            if postings.doc_count() == 0 {
+                continue;
+            }
             let offset = postings_body.len() as u64;
-            let block = encode_adaptive_postings_block(new_doc_count, postings, &limits)?;
+            let block = match postings {
+                TermPostingsBuffer::Docs(doc_ids) => {
+                    encode_doc_id_postings_block(new_doc_count, doc_ids, &limits)?
+                }
+                TermPostingsBuffer::WithFreqs(postings) => {
+                    encode_adaptive_postings_block(new_doc_count, postings, &limits)?
+                }
+            };
             let length = block.len() as u64;
             postings_body.bytes(&block);
             entries.push(DictionaryEntry {
                 term: term.clone(),
-                doc_freq: postings.len() as u64,
+                doc_freq: postings.doc_count(),
                 postings_offset: offset,
                 postings_length: length,
             });
         }
+        if entries.is_empty() {
+            continue;
+        }
         dictionary_fields.push((*field_id, entries));
     }
-    let has_positional = !dictionary_fields.is_empty();
+    let has_postings = !dictionary_fields.is_empty();
+    let has_positional = dictionary_fields.iter().any(|(field_id, entries)| {
+        !entries.is_empty()
+            && schema
+                .field(*field_id)
+                .is_some_and(|field| field.postings_detail.has_positions())
+    });
 
     // Revisions are carried from the authoritative logical state.
     let mut revisions: Vec<u64> = Vec::new();
@@ -641,6 +737,7 @@ pub(crate) fn compact(
             &norms_bytes,
             &dictionary_fields,
             postings_body.as_slice(),
+            has_postings,
             has_positional,
             has_columns,
             has_keyword_ordinals,
@@ -785,6 +882,13 @@ pub(crate) fn compact(
     if !required_features.contains(&(FEATURE_MUTATION_STATE_V3, 1)) {
         required_features.push((FEATURE_MUTATION_STATE_V3, 1));
     }
+    // PERF-07-E: the compacted manifest declares the extended postings-detail
+    // family exactly when its canonical schema does.
+    if schema.has_reduced_postings_detail()
+        && !required_features.contains(&(FEATURE_FIELD_POSTINGS_DETAIL, 1))
+    {
+        required_features.push((FEATURE_FIELD_POSTINGS_DETAIL, 1));
+    }
     required_features.sort_unstable();
     required_features.dedup();
     let manifest = Manifest {
@@ -862,6 +966,20 @@ fn source_field_lengths(
     if let Some(norms) = reader.field_norms().and_then(|norms| norms.field(field_id)) {
         return Ok(norms.lengths().to_vec());
     }
+    // A document-only field can never reconstruct a field length from postings:
+    // it retains no per-term frequency at all. Valid E admission guarantees
+    // persisted norms, and this guard prevents any future fallback from
+    // fabricating one.
+    if reader
+        .schema()
+        .field(field_id)
+        .is_some_and(|field| field.postings_detail == PostingsDetail::Docs)
+    {
+        return Err(IndexError::Segment(crate::segment::SegmentError::Corrupt {
+            context: "field norms",
+            detail: "document-only field requires persisted norms".to_owned(),
+        }));
+    }
     // Legacy segment: reconstruct per-doc lengths from postings.
     let mut lengths = vec![0u64; reader.doc_count() as usize];
     if let Some(entries) = reader.dictionary().and_then(|dict| dict.field(field_id)) {
@@ -896,6 +1014,7 @@ fn build_merged_segment(
     norms_bytes: &[u8],
     dictionary_fields: &[(u32, Vec<DictionaryEntry>)],
     postings_body: &[u8],
+    has_postings: bool,
     has_positional: bool,
     has_columns: bool,
     has_keyword_ordinals: bool,
@@ -912,7 +1031,14 @@ fn build_merged_segment(
     let mut builder = ContainerBuilder::new(ContainerKind::Segment, doc_count);
     builder.require_feature(FEATURE_BASELINE, 1);
     builder.require_feature(FEATURE_FIELD_NORMS, 1);
-    if has_positional {
+    if schema.has_reduced_postings_detail() {
+        // Compaction follows exactly the same schema/family rules as the ordinary
+        // builder, including a no-term output.
+        builder.require_feature(FEATURE_FIELD_POSTINGS_DETAIL, 1);
+        if has_positional {
+            builder.require_feature(FEATURE_POSITIONAL, 1);
+        }
+    } else if has_postings {
         builder.require_feature(FEATURE_POSITIONAL, 1);
         // Compaction emits the same adaptive postings family as ordinary building:
         // the representation is selected from the live output posting count, not
@@ -937,7 +1063,7 @@ fn build_merged_segment(
         builder.require_feature(FEATURE_SPATIAL_POINTS, 1);
     }
     builder.section(SectionKind::Schema, 0, 0, schema.encode()?);
-    if has_positional {
+    if has_postings {
         builder.section(
             SectionKind::Dictionary,
             0,

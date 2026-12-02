@@ -1604,6 +1604,7 @@ impl IndexWriter {
             refs.push(segment.to_ref());
         }
         refs.sort_by(|left, right| left.segment_id.cmp(&right.segment_id));
+        let manifest_schema = support::expected_codec_schema(&self.schema, &self.registry)?;
         let mut required_features = self
             .committed
             .as_ref()
@@ -1614,10 +1615,15 @@ impl IndexWriter {
         if version_2_active {
             required_features.push((FEATURE_MUTATION_STATE_V2, 1));
         }
+        // PERF-07-E: the manifest declares the extended postings-detail family
+        // exactly when its canonical schema does, before the canonical sort.
+        if manifest_schema.has_reduced_postings_detail() {
+            required_features.push((crate::segment::format::FEATURE_FIELD_POSTINGS_DETAIL, 1));
+        }
         required_features.sort_unstable();
         required_features.dedup();
         let manifest = Manifest {
-            schema: support::expected_codec_schema(&self.schema, &self.registry)?,
+            schema: manifest_schema,
             segments: refs,
             required_features,
             optional_features: self
@@ -2035,7 +2041,7 @@ impl IndexWriter {
     /// exactly the pre-call state - not merely that one counter is unchanged.
     #[cfg(test)]
     #[must_use]
-    fn state_snapshot(&self) -> WriterStateSnapshot {
+    pub(crate) fn state_snapshot(&self) -> WriterStateSnapshot {
         WriterStateSnapshot {
             generation: self.generation(),
             journal: self
@@ -2190,7 +2196,7 @@ impl std::fmt::Debug for IndexWriter {
 /// A complete snapshot of every mutable writer field (test-only).
 #[cfg(test)]
 #[derive(Debug, Clone, PartialEq)]
-struct WriterStateSnapshot {
+pub(crate) struct WriterStateSnapshot {
     generation: Option<u64>,
     journal: Vec<(DocumentKey, u64, Option<MutationLocation>)>,
     admitted: BTreeMap<DocumentKey, (u64, KeyStatus)>,

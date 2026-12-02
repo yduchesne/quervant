@@ -22,6 +22,46 @@ The crates share one Git repository but may be versioned and distributed separat
 
 These are planned milestones, not shipped releases or committed dates. See [docs/ROADMAP.md](docs/ROADMAP.md).
 
+### Per-field postings detail (PERF-07-E)
+
+Indexed `Text`/`Keyword` fields declare how much postings detail they retain:
+
+```rust
+use quervant_core::contract::schema::{FieldDefinition, FieldOptions, PostingsDetail};
+use quervant_core::contract::document::Cardinality;
+use quervant_core::contract::value::FieldType;
+
+// Membership only: no stored frequency, no stored positions.
+let ids = FieldDefinition::new(
+    "ids",
+    FieldType::Text,
+    Cardinality::Single,
+    FieldOptions::new(true, true, false),
+)
+.with_analyzer("standard_folded")
+.with_postings_detail(PostingsDetail::Docs);
+
+// Membership plus a true term frequency.
+let body = FieldDefinition::new(
+    "body",
+    FieldType::Text,
+    Cardinality::Single,
+    FieldOptions::new(true, true, false),
+)
+.with_analyzer("standard_folded")
+.with_postings_detail(PostingsDetail::DocsAndFreqs);
+```
+
+`Positions` remains the default, so an unmodified schema keeps its historical
+behaviour and byte encoding. A request that needs something the field does not
+retain (a scored `Docs` term, a phrase on a non-positional field) fails with a
+typed `InvalidQueryReason::UnsupportedPostingsDetail` before any segment is
+read, rather than fabricating a frequency or a position. The declared detail is
+immutable for an existing index: changing it on reopen is the existing typed
+`SchemaMismatch`, and migrating means reindexing into a new index. Reduced-detail
+segments require the `0x0011` required feature, so an older binary rejects them
+instead of misreading them.
+
 ## Architecture goals
 
 - Lucene-inspired inverted indexing: immutable segments, term dictionaries, postings, positions, BM25, Boolean/phrase/prefix/glob/regex queries, merges, and generation-based commits.

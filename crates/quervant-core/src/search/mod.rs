@@ -176,6 +176,14 @@ impl<'a> LexicalSearcher<'a> {
             &self.analysis_limits,
             cancel,
         )?;
+        // Capability validation happens after full compilation and before any
+        // segment is opened: the legacy lexical API always needs scores.
+        plan::validate_postings_requirements(
+            &compiled.leaves,
+            &compiled.positive_leaf_indices,
+            &compiled.codec,
+            true,
+        )?;
         execute::execute_search(self.snapshot, &compiled, &self.limits, top_k, cancel)
     }
 }
@@ -242,3 +250,6 @@ mod tests {
         assert_eq!(response.view_ordinal, 0);
     }
 }
+
+#[cfg(test)]
+mod perf07e_tests;

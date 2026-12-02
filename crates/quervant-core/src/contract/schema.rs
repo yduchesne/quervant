@@ -40,6 +40,43 @@ impl FieldOptions {
     }
 }
 
+/// How much postings detail an indexed Text/Keyword field retains.
+///
+/// The declared detail is the same contract at every producer and consumer: an
+/// omitted frequency is never manufactured for scoring, and omitted positions
+/// are never manufactured for a phrase query. `Positions` is the default, so an
+/// unmodified schema keeps its historical behavior and canonical bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PostingsDetail {
+    /// Document identity only: no frequency, no positions.
+    Docs,
+    /// Document identity plus the exact term frequency, no positions.
+    DocsAndFreqs,
+    /// Document identity, frequency and full positional occurrences.
+    #[default]
+    Positions,
+}
+
+impl PostingsDetail {
+    /// Whether this detail includes a true per-document term frequency.
+    #[must_use]
+    pub const fn has_frequencies(self) -> bool {
+        match self {
+            Self::Docs => false,
+            Self::DocsAndFreqs | Self::Positions => true,
+        }
+    }
+
+    /// Whether this detail includes positional occurrences.
+    #[must_use]
+    pub const fn has_positions(self) -> bool {
+        match self {
+            Self::Docs | Self::DocsAndFreqs => false,
+            Self::Positions => true,
+        }
+    }
+}
+
 /// A versioned field descriptor (A05).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldDefinition {
@@ -49,6 +86,8 @@ pub struct FieldDefinition {
     pub options: FieldOptions,
     pub analyzer: Option<String>,
     pub normalizer: Option<String>,
+    /// Postings detail retained for an indexed Text/Keyword field.
+    pub postings_detail: PostingsDetail,
 }
 
 impl FieldDefinition {
@@ -66,7 +105,25 @@ impl FieldDefinition {
             options,
             analyzer: None,
             normalizer: None,
+            postings_detail: PostingsDetail::Positions,
         }
+    }
+
+    /// Select the postings detail this field retains.
+    ///
+    /// Reduced detail is legal only for an indexed Text/Keyword field; other
+    /// combinations are rejected by [`Schema::new`] with
+    /// [`SchemaError::InvalidPostingsDetail`].
+    #[must_use]
+    pub const fn with_postings_detail(mut self, detail: PostingsDetail) -> Self {
+        self.postings_detail = detail;
+        self
+    }
+
+    /// Whether this definition declares explicitly reduced postings detail.
+    #[must_use]
+    pub const fn has_reduced_postings_detail(&self) -> bool {
+        !matches!(self.postings_detail, PostingsDetail::Positions)
     }
 
     #[must_use]
@@ -103,6 +160,16 @@ impl FieldDefinition {
         if self.options.columnar && matches!(self.field_type, FieldType::Text | FieldType::Json) {
             return Err(SchemaError::ColumnarTypeUnsupported {
                 field: self.name.clone(),
+            }
+            .into());
+        }
+        if self.has_reduced_postings_detail()
+            && (!self.options.indexed
+                || !matches!(self.field_type, FieldType::Text | FieldType::Keyword))
+        {
+            return Err(SchemaError::InvalidPostingsDetail {
+                field: self.name.clone(),
+                detail: self.postings_detail,
             }
             .into());
         }
@@ -449,6 +516,207 @@ mod tests {
             )
             .unwrap();
         assert!(schema.validate_document(&too_many, &budgets).is_err());
+    }
+}
+
+#[cfg(test)]
+mod perf07e_a01 {
+    //! PERF-07-E A01: the public field-level postings-detail contract.
+
+    use super::*;
+    use crate::contract::error::{QueryError, SchemaError};
+
+    const REDUCED: [PostingsDetail; 2] = [PostingsDetail::Docs, PostingsDetail::DocsAndFreqs];
+
+    fn invalid_detail(error: QueryError) -> (String, PostingsDetail) {
+        match error {
+            QueryError::InvalidSchema(SchemaError::InvalidPostingsDetail { field, detail }) => {
+                (field, detail)
+            }
+            other => panic!("expected InvalidPostingsDetail, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn perf07e_a01_field_detail_schema_contract() {
+        // The three-argument constructor and its options are unchanged, and the
+        // default detail remains Positions.
+        let options = FieldOptions::new(true, true, false);
+        assert_eq!(options, FieldOptions::indexed_stored());
+        let default_field =
+            FieldDefinition::new("t", FieldType::Text, Cardinality::Single, options);
+        assert_eq!(default_field.postings_detail, PostingsDetail::Positions);
+        assert_eq!(PostingsDetail::default(), PostingsDetail::Positions);
+        assert!(
+            !PostingsDetail::Positions.has_frequencies()
+                || PostingsDetail::Positions.has_positions()
+        );
+        assert!(!PostingsDetail::Docs.has_frequencies());
+        assert!(PostingsDetail::DocsAndFreqs.has_frequencies());
+        assert!(!PostingsDetail::DocsAndFreqs.has_positions());
+
+        // 12 valid combinations: three modes x Text/Keyword x Single/Multi.
+        let mut accepted = 0;
+        for detail in [
+            PostingsDetail::Docs,
+            PostingsDetail::DocsAndFreqs,
+            PostingsDetail::Positions,
+        ] {
+            for field_type in [FieldType::Text, FieldType::Keyword] {
+                for cardinality in [Cardinality::Single, Cardinality::Multi] {
+                    let mut field = FieldDefinition::new(
+                        "field",
+                        field_type,
+                        cardinality,
+                        FieldOptions::new(true, true, false),
+                    )
+                    .with_postings_detail(detail);
+                    field = match field_type {
+                        FieldType::Text => field.with_analyzer("standard_folded"),
+                        _ => field.with_normalizer("keyword"),
+                    };
+                    let schema = Schema::new(vec![field], None).expect("valid combination");
+                    assert_eq!(schema.get("field").expect("field").postings_detail, detail);
+                    accepted += 1;
+                }
+            }
+        }
+        assert_eq!(accepted, 12);
+
+        // 8 rejections: a reduced mode on a non-indexed Text/Keyword field, both
+        // cardinalities.
+        let mut rejected = 0;
+        for detail in REDUCED {
+            for field_type in [FieldType::Text, FieldType::Keyword] {
+                for cardinality in [Cardinality::Single, Cardinality::Multi] {
+                    let mut field = FieldDefinition::new(
+                        "field",
+                        field_type,
+                        cardinality,
+                        FieldOptions::new(false, true, false),
+                    )
+                    .with_postings_detail(detail);
+                    field = match field_type {
+                        FieldType::Text => field.with_analyzer("standard_folded"),
+                        _ => field.with_normalizer("keyword"),
+                    };
+                    let error = match Schema::new(vec![field], None) {
+                        Ok(_) => panic!("non-indexed reduced field must be rejected"),
+                        Err(error) => error,
+                    };
+                    assert_eq!(invalid_detail(error), ("field".to_owned(), detail));
+                    rejected += 1;
+                }
+            }
+        }
+        assert_eq!(rejected, 8);
+
+        // 18 rejections: a reduced mode on each non-lexical field type, Single,
+        // indexed+stored, no analyzer/normalizer and no primary timestamp.
+        let mut rejected = 0;
+        for detail in REDUCED {
+            for field_type in [
+                FieldType::Bool,
+                FieldType::I64,
+                FieldType::U64,
+                FieldType::F64,
+                FieldType::Timestamp,
+                FieldType::Json,
+                FieldType::GeoPoint,
+                FieldType::IpAddress,
+                FieldType::IpNetwork,
+            ] {
+                let field = FieldDefinition::new(
+                    "field",
+                    field_type,
+                    Cardinality::Single,
+                    FieldOptions::new(true, true, false),
+                )
+                .with_postings_detail(detail);
+                let error = match Schema::new(vec![field], None) {
+                    Ok(_) => panic!("non-lexical reduced field must be rejected"),
+                    Err(error) => error,
+                };
+                assert_eq!(invalid_detail(error), ("field".to_owned(), detail));
+                rejected += 1;
+            }
+        }
+        assert_eq!(rejected, 18);
+
+        // Positions stays valid for each otherwise-identical non-lexical field.
+        for field_type in [
+            FieldType::Bool,
+            FieldType::I64,
+            FieldType::U64,
+            FieldType::F64,
+            FieldType::Timestamp,
+            FieldType::Json,
+            FieldType::GeoPoint,
+            FieldType::IpAddress,
+            FieldType::IpNetwork,
+        ] {
+            let field = FieldDefinition::new(
+                "field",
+                field_type,
+                Cardinality::Single,
+                FieldOptions::new(true, true, false),
+            );
+            Schema::new(vec![field], None).expect("inert default on non-lexical field");
+        }
+
+        // Existing earlier validation keeps its precedence on a reduced field.
+        let useless = FieldDefinition::new(
+            "field",
+            FieldType::Text,
+            Cardinality::Single,
+            FieldOptions::new(false, false, false),
+        )
+        .with_postings_detail(PostingsDetail::Docs);
+        match Schema::new(vec![useless], None) {
+            Err(QueryError::InvalidSchema(SchemaError::UselessField { field })) => {
+                assert_eq!(field, "field");
+            }
+            other => panic!("expected UselessField first, got {other:?}"),
+        }
+        let columnar_text = FieldDefinition::new(
+            "field",
+            FieldType::Text,
+            Cardinality::Single,
+            FieldOptions::new(true, true, true),
+        )
+        .with_postings_detail(PostingsDetail::Docs);
+        match Schema::new(vec![columnar_text], None) {
+            Err(QueryError::InvalidSchema(SchemaError::ColumnarTypeUnsupported { field })) => {
+                assert_eq!(field, "field");
+            }
+            other => panic!("expected ColumnarTypeUnsupported first, got {other:?}"),
+        }
+
+        // Detail participates in semantic schema equality.
+        let with_docs = FieldDefinition::new(
+            "field",
+            FieldType::Text,
+            Cardinality::Single,
+            FieldOptions::new(true, true, false),
+        )
+        .with_analyzer("standard_folded")
+        .with_postings_detail(PostingsDetail::Docs);
+        let with_freqs = FieldDefinition::new(
+            "field",
+            FieldType::Text,
+            Cardinality::Single,
+            FieldOptions::new(true, true, false),
+        )
+        .with_analyzer("standard_folded")
+        .with_postings_detail(PostingsDetail::DocsAndFreqs);
+        assert_ne!(
+            Schema::new(vec![with_docs.clone()], None).expect("schema"),
+            Schema::new(vec![with_freqs], None).expect("schema")
+        );
+        assert_eq!(
+            Schema::new(vec![with_docs.clone()], None).expect("schema"),
+            Schema::new(vec![with_docs], None).expect("schema")
+        );
     }
 }
 

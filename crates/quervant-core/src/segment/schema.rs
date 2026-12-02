@@ -2,7 +2,7 @@
 
 use crate::analysis::registry::SchemaAnalyzerBindings;
 use crate::contract::document::Cardinality;
-use crate::contract::schema::{FieldOptions, Schema};
+use crate::contract::schema::{FieldOptions, PostingsDetail, Schema};
 use crate::contract::value::FieldType;
 
 use super::decode_budget::DecodeBudget;
@@ -97,6 +97,8 @@ pub struct CodecField {
     pub analyzer: Option<FieldBinding>,
     /// Normalizer binding (Keyword only).
     pub normalizer: Option<FieldBinding>,
+    /// Postings detail this field retains.
+    pub postings_detail: PostingsDetail,
 }
 
 impl CodecField {
@@ -116,6 +118,18 @@ impl CodecField {
     #[must_use]
     pub const fn is_stored(&self) -> bool {
         self.options.stored
+    }
+
+    /// Whether this field's type can back an indexed lexical term dictionary.
+    #[must_use]
+    pub const fn is_lexical(&self) -> bool {
+        matches!(self.field_type, FieldType::Text | FieldType::Keyword)
+    }
+
+    /// Whether this field retains explicitly reduced postings detail.
+    #[must_use]
+    pub const fn has_reduced_postings_detail(&self) -> bool {
+        !matches!(self.postings_detail, PostingsDetail::Positions)
     }
 }
 
@@ -157,6 +171,7 @@ impl CodecSchema {
                 options: definition.options,
                 analyzer: analyzer.map(to_field_binding),
                 normalizer: normalizer.map(to_field_binding),
+                postings_detail: definition.postings_detail,
             });
         }
         let primary_timestamp = schema
@@ -196,6 +211,17 @@ impl CodecSchema {
     #[must_use]
     pub const fn primary_timestamp(&self) -> Option<u32> {
         self.primary_timestamp
+    }
+
+    /// Whether any field declares explicitly reduced postings detail.
+    ///
+    /// This is the single schema-side predicate that selects canonical
+    /// descriptor v2 and the corresponding required container feature.
+    #[must_use]
+    pub fn has_reduced_postings_detail(&self) -> bool {
+        self.fields
+            .iter()
+            .any(CodecField::has_reduced_postings_detail)
     }
 
     /// Look up a field by id.
@@ -263,6 +289,14 @@ impl CodecSchema {
                     detail: "columnar on text/json field".to_owned(),
                 });
             }
+            if field.has_reduced_postings_detail()
+                && (!field.options.indexed || !field.is_lexical())
+            {
+                return Err(SegmentError::Corrupt {
+                    context: "schema postings detail",
+                    detail: "reduced detail requires indexed text or keyword".to_owned(),
+                });
+            }
         }
         for (index, field) in self.fields.iter().enumerate() {
             if self.fields[index + 1..]
@@ -294,7 +328,11 @@ impl CodecSchema {
     /// Encode the schema section body.
     pub fn encode(&self) -> SegmentResult<Vec<u8>> {
         let mut writer = ByteWriter::new();
-        writer.u16(1); // descriptor_version
+        // A schema that uses only the historical detail keeps exactly the old
+        // descriptor; the extended descriptor is emitted only for explicitly
+        // reduced detail.
+        let reduced = self.has_reduced_postings_detail();
+        writer.u16(if reduced { 2 } else { 1 }); // descriptor_version
         writer.u32(
             u32::try_from(self.fields.len()).map_err(|_| SegmentError::LimitExceeded {
                 limit: u64::from(u32::MAX),
@@ -320,6 +358,9 @@ impl CodecSchema {
                 flags |= 0b100;
             }
             writer.u8(flags);
+            if reduced {
+                writer.u8(postings_detail_tag(field.postings_detail));
+            }
             encode_optional_binding(&mut writer, field.analyzer.as_ref())?;
             encode_optional_binding(&mut writer, field.normalizer.as_ref())?;
             writer.u16(0); // reserved
@@ -347,7 +388,7 @@ impl CodecSchema {
     ) -> SegmentResult<Self> {
         let mut reader = ByteReader::new(bytes);
         let version = reader.u16("schema version")?;
-        if version != 1 {
+        if version != 1 && version != 2 {
             return Err(SegmentError::Corrupt {
                 context: "schema version",
                 detail: format!("unsupported {version}"),
@@ -357,11 +398,13 @@ impl CodecSchema {
         let field_count_u64 = u64::from(field_count);
         limits.check_entries(field_count_u64)?;
         // Minimum field body: id(4)+name_len(2)+0-name+type(1)+cardinality(1)
-        // +options(1)+analyzer(1)+normalizer(1)+reserved(2) = 13.
+        // +options(1)+analyzer(1)+normalizer(1)+reserved(2) = 13, plus the
+        // descriptor-v2 postings-detail byte.
+        let min_field_bytes = if version == 1 { 13 } else { 14 };
         super::format::count_min_bytes(
             "schema fields",
             field_count_u64,
-            13,
+            min_field_bytes,
             reader.remaining() as u64,
         )?;
         let mut budget = DecodeBudget::new(limits);
@@ -407,6 +450,14 @@ impl CodecSchema {
                     flags: u64::from(flags),
                 });
             }
+            // Descriptor v1 predates the capability byte; a v1 schema always
+            // means the historical positional detail. A capability is never
+            // inferred from a historical payload marker.
+            let postings_detail = if version == 1 {
+                PostingsDetail::Positions
+            } else {
+                postings_detail_from_tag(reader.u8("postings detail")?)?
+            };
             let analyzer =
                 decode_optional_binding_budgeted(&mut reader, &mut budget, meter, limits)?;
             let normalizer =
@@ -430,6 +481,7 @@ impl CodecSchema {
                 ),
                 analyzer,
                 normalizer,
+                postings_detail,
             });
         }
         let primary_timestamp = match reader.u8("primary timestamp present")? {
@@ -447,6 +499,12 @@ impl CodecSchema {
             fields,
             primary_timestamp,
         };
+        if version == 2 && !schema.has_reduced_postings_detail() {
+            return Err(SegmentError::Corrupt {
+                context: "schema postings detail",
+                detail: "version 2 requires reduced detail".to_owned(),
+            });
+        }
         schema.validate()?;
         Ok(schema)
     }
@@ -488,6 +546,31 @@ fn decode_optional_binding_budgeted(
         value => Err(SegmentError::Corrupt {
             context: "binding presence",
             detail: format!("invalid tag {value}"),
+        }),
+    }
+}
+
+/// Stable on-disk tag for a postings detail.
+///
+/// This is a wire identity, never a Rust enum discriminant or `Debug` string.
+#[must_use]
+pub const fn postings_detail_tag(detail: PostingsDetail) -> u8 {
+    match detail {
+        PostingsDetail::Docs => 0,
+        PostingsDetail::DocsAndFreqs => 1,
+        PostingsDetail::Positions => 2,
+    }
+}
+
+/// Map a stable on-disk postings-detail tag back to its capability.
+pub fn postings_detail_from_tag(tag: u8) -> SegmentResult<PostingsDetail> {
+    match tag {
+        0 => Ok(PostingsDetail::Docs),
+        1 => Ok(PostingsDetail::DocsAndFreqs),
+        2 => Ok(PostingsDetail::Positions),
+        _ => Err(SegmentError::Corrupt {
+            context: "schema postings detail",
+            detail: "unknown detail tag".to_owned(),
         }),
     }
 }

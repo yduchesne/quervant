@@ -919,6 +919,57 @@ unmeasured. Standalone remote `compact()` followed by a mutation-free
 `commit()` is still a separately deferred lifecycle issue. See
 [PERF07C_F1_EXECUTION_REPORT.md](pr-artifacts/perf-07-c-f1/PERF07C_F1_EXECUTION_REPORT.md).
 
+### PERF-07-E status — explicit per-field postings detail (2026-12-01, REVIEW PASS; DELIVERY CI PENDING)
+
+**PR #140 on `dev/perf-07-e` is unmerged; corrected-source qualification and independent source/evidence review have passed.**
+`PostingsDetail::{Docs, DocsAndFreqs, Positions}` is implemented end-to-end
+through the contract schema, canonical descriptor v2, required feature
+`0x0011/1`, the true document-only wire format, ordinary build, compaction,
+manifest/committed admission, reader admission and the `DocIdPostingsReader`
+facade, the shared compiled-leaf capability validator and its three entry
+points, the `LeafData::DocsOnly` generic membership path, route decline,
+query-mutation selection, and the reduced-schema cursor fingerprint. The frozen
+pre-E default segment/schema byte witness is captured and asserted byte-identical.
+
+All **27** required library bodies and all three real-boundary bodies
+(I01, I02, RF01) exist. The earlier source `TESTED_E =
+6773eb583d1a8d74ef7a58d50775520f301a27d6` (tree
+`b92f903cb090dc6245bacacb68f0686118d000bc`) passed its reported T01–T07,
+QA01–QA19 and hosted CI runs. Independent review of delivered head
+`e19d53e65f541e7b977fbba0dc9600d0d178e971` subsequently found missing
+assertions and incorrect acceptance-test topologies. Those earlier executions
+remain historical evidence for their source; they do not qualify the corrected
+tests or establish all prescribed semantics.
+
+The review correction set strengthens complete response/error oracles,
+score and resource accounting, same-owner recovery, mutation atomicity,
+compaction and reconstruction, actual persisted-object immutability, held-PIT
+response equality, and genuinely empty remote bootstrap. The production engine
+is unchanged by this review amendment; the only visibility adjustment is to an
+existing `#[cfg(test)]` writer-state snapshot. Earlier production fixes for
+compaction liveness, encoder restart ordering and decoder semantic precedence
+remain in place.
+
+The coding agent qualified the unchanged review correction source
+`TESTED_F1 = ca04b2d5f5348f2ce99f66cefcecac04bae35d03` (tree
+`7251fed9f48ee8792318458adad335065bd3f877`) through all T01–T07 and QA01–QA19
+gates, including both pinned toolchains, feature regimes and real RustFS
+sessions. Independent review checked the full source relation and archived
+receipts. Workspace **Lines** coverage is **94.19% default / 93.84% all-features**,
+above the unchanged 85% floor; Regions are 94.50% / 94.23%, Functions are
+88.80% / 88.63%, and branches were not measured.
+
+The original F1 evidence delivery left this roadmap subsection unchanged and
+mislabeled the coverage columns in its report. The current F1-R1/F1-R2 review
+corrections repair those reporting defects without changing source, tests,
+fixtures or archived evidence. Prior delivered-source CI run `46797733790`
+passed; the final reporting-only delivery's CI is tracked separately.
+Disposition: `PERF07_E_F1_REVIEW_PASS_CI_PENDING`. No timing or performance claim
+is made. See the current
+[acceptance inventory](pr-artifacts/perf-07-e/acceptance-inventory.md),
+[execution report](pr-artifacts/perf-07-e/PERF07E_EXECUTION_REPORT.md), and
+[F1 verification report](pr-artifacts/perf-07-e/PERF07E_F1_VERIFICATION_REPORT.md).
+
 ### PERF-07-D status — explicit query demand and scoreless execution (2026-11-29)
 
 **Implemented on `dev/perf-07-d`; A, B (including B-F1) and C/C-F1 are merged

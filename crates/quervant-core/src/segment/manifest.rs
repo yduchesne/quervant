@@ -76,6 +76,28 @@ impl Manifest {
                 detail: "mutation-state reference and required feature must agree".to_owned(),
             });
         }
+        // PERF-07-E: the manifest's own required features must agree with the
+        // canonical schema, and so must every referenced segment's copy.
+        let reduced = self.schema.has_reduced_postings_detail();
+        let declares_detail = self
+            .required_features
+            .contains(&(crate::segment::format::FEATURE_FIELD_POSTINGS_DETAIL, 1));
+        if reduced != declares_detail {
+            return Err(SegmentError::InvalidManifest {
+                detail: "schema and postings-detail feature disagree".to_owned(),
+            });
+        }
+        for segment in &self.segments {
+            let segment_declares = segment
+                .required_features
+                .contains(&(crate::segment::format::FEATURE_FIELD_POSTINGS_DETAIL, 1));
+            if segment_declares != reduced {
+                return Err(SegmentError::InvalidManifest {
+                    detail: "segment reference postings-detail feature disagrees with schema"
+                        .to_owned(),
+                });
+            }
+        }
         let version: u16 = if self.mutation_state.is_some() { 2 } else { 1 };
         let schema_bytes = self.schema.encode()?;
         let mut payload = ByteWriter::new();
@@ -160,6 +182,12 @@ impl Manifest {
             });
         }
         view.ensure_supported_features()?;
+        // Both copies of the manifest feature list are checked against the
+        // decoded schema: the outer container's required features and the
+        // embedded payload's required features may not substitute for each other.
+        let outer_declares_detail = view
+            .required_features()
+            .contains(&(crate::segment::format::FEATURE_FIELD_POSTINGS_DETAIL, 1));
         let body = view
             .body(SectionKind::Manifest)
             .ok_or(SegmentError::MissingSection {
@@ -177,6 +205,11 @@ impl Manifest {
         limits.check_allocation_bytes(u64::from(schema_len))?;
         let schema_bytes = reader.bytes(schema_len as usize, "schema bytes")?;
         let schema = CodecSchema::decode(schema_bytes, limits)?;
+        if outer_declares_detail != schema.has_reduced_postings_detail() {
+            return Err(SegmentError::InvalidManifest {
+                detail: "schema and postings-detail feature disagree".to_owned(),
+            });
+        }
         let segment_count = reader.u32("segment count")?;
         let segment_count_u64 = u64::from(segment_count);
         limits.check_entries(segment_count_u64)?;
@@ -338,6 +371,25 @@ impl Manifest {
             return Err(SegmentError::InvalidManifest {
                 detail: "mutation-state reference and required feature disagree".to_owned(),
             });
+        }
+        let reduced = schema.has_reduced_postings_detail();
+        if required_features.contains(&(crate::segment::format::FEATURE_FIELD_POSTINGS_DETAIL, 1))
+            != reduced
+        {
+            return Err(SegmentError::InvalidManifest {
+                detail: "schema and postings-detail feature disagree".to_owned(),
+            });
+        }
+        for segment in &segments {
+            let segment_declares = segment
+                .required_features
+                .contains(&(crate::segment::format::FEATURE_FIELD_POSTINGS_DETAIL, 1));
+            if segment_declares != reduced {
+                return Err(SegmentError::InvalidManifest {
+                    detail: "segment reference postings-detail feature disagrees with schema"
+                        .to_owned(),
+                });
+            }
         }
         reader.expect_end("manifest")?;
         let manifest = Self {

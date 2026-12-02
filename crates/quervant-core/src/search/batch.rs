@@ -1257,3 +1257,406 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod perf07e_q06 {
+    //! PERF-07-E Q06: batch slot errors, aggregation and retained accounting.
+
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::analysis::{AnalyzerRegistry, NeverCancel};
+    use crate::contract::document::{Cardinality, Document, DocumentKey, FieldValues};
+    use crate::contract::query::Query;
+    use crate::contract::schema::{FieldDefinition, FieldOptions, PostingsDetail, Schema};
+    use crate::contract::value::{FieldType, FieldValue};
+    use crate::contract::{
+        Aggregate, Aggregation, BatchBudget, BudgetPolicy, Budgets, CapabilitySet, Projection,
+        QueryDemand, Sort, SortDirection, SortField, TopK,
+    };
+    use crate::index::Index;
+    use crate::segment::value as segment_value_marker;
+    use crate::storage::{Directory, MemoryDirectory};
+
+    fn registry() -> AnalyzerRegistry {
+        AnalyzerRegistry::builtin()
+    }
+
+    /// Independent BM25 contribution for the six-document unit corpus.
+    fn bm25_oracle(tf: u64, dl: u64) -> f64 {
+        let n = 6.0_f64;
+        let df = 3.0_f64;
+        let avgdl = 12.0_f64 / n;
+        let idf = (1.0_f64 + (n - df + 0.5) / (df + 0.5)).ln();
+        let tf = tf as f64;
+        let dl = dl as f64;
+        0.0_f64 + (idf * (tf * (1.2 + 1.0)) / (tf + 1.2 * (1.0 - 0.75 + 0.75 * dl / avgdl)))
+    }
+
+    fn schema() -> Schema {
+        Schema::new(
+            vec![
+                FieldDefinition::new(
+                    "d",
+                    FieldType::Text,
+                    Cardinality::Multi,
+                    FieldOptions::new(true, true, false),
+                )
+                .with_analyzer("standard_folded")
+                .with_postings_detail(PostingsDetail::Docs),
+                FieldDefinition::new(
+                    "f",
+                    FieldType::Text,
+                    Cardinality::Multi,
+                    FieldOptions::new(true, true, false),
+                )
+                .with_analyzer("standard_folded")
+                .with_postings_detail(PostingsDetail::DocsAndFreqs),
+                FieldDefinition::new(
+                    "n",
+                    FieldType::I64,
+                    Cardinality::Single,
+                    FieldOptions::new(false, true, true),
+                ),
+                FieldDefinition::new(
+                    "p",
+                    FieldType::Text,
+                    Cardinality::Multi,
+                    FieldOptions::new(true, true, false),
+                )
+                .with_analyzer("standard_folded")
+                .with_postings_detail(PostingsDetail::Positions),
+            ],
+            None,
+        )
+        .expect("schema")
+    }
+
+    fn document(key_value: &str, values: Option<&[&str]>, n: i64) -> Document {
+        let mut document = Document::new(DocumentKey::new(key_value).expect("key"));
+        for field in ["d", "f", "p"] {
+            let state = match values {
+                None => FieldValues::Absent,
+                Some([]) => FieldValues::Empty,
+                Some(items) => FieldValues::Multi(
+                    items
+                        .iter()
+                        .map(|item| FieldValue::Text((*item).to_owned()))
+                        .collect(),
+                ),
+            };
+            document.insert(field, state).expect("lexical");
+        }
+        document
+            .insert("n", FieldValues::Single(FieldValue::I64(n)))
+            .expect("n");
+        document
+    }
+
+    fn corpus() -> (Arc<dyn Directory>, Arc<crate::index::ReaderSnapshot>) {
+        let directory: Arc<dyn Directory> = Arc::new(MemoryDirectory::new());
+        let index = Index::create(Arc::clone(&directory), schema(), registry()).expect("create");
+        let mut writer = index.writer().expect("writer");
+        for document in [
+            document("a", Some(&["alpha alpha beta"]), 30),
+            document("b", Some(&["alpha gamma"]), 10),
+            document("c", Some(&["beta gamma gamma"]), 20),
+            document("d", Some(&["alpha beta", "gamma alpha"]), 10),
+            document("e", None, 40),
+            document("f", Some(&[]), 50),
+        ] {
+            writer.insert(document).expect("insert");
+        }
+        writer.commit().expect("commit");
+        let snapshot = writer.reader();
+        (directory, snapshot)
+    }
+
+    fn numeric_sort() -> Sort {
+        Sort::new(vec![SortField::new("n", SortDirection::Asc)])
+    }
+
+    fn fields_projection() -> Projection {
+        Projection::Fields(vec![
+            "d".to_owned(),
+            "f".to_owned(),
+            "n".to_owned(),
+            "p".to_owned(),
+        ])
+    }
+
+    fn term(field: &str, value: &str) -> Query {
+        Query::Term {
+            field: field.to_owned(),
+            value: FieldValue::Text(value.to_owned()),
+        }
+    }
+
+    fn slot_requests() -> Vec<QueryRequest> {
+        let mut no_scores_d = QueryRequest::new(term("d", "alpha"));
+        no_scores_d.demand = QueryDemand::NoScores;
+        no_scores_d.sort = numeric_sort();
+        no_scores_d.top_k = TopK { limit: 3 };
+        no_scores_d.projection = fields_projection();
+
+        let mut legacy_d = QueryRequest::new(term("d", "alpha"));
+        legacy_d.sort = numeric_sort();
+        legacy_d.top_k = TopK { limit: 3 };
+        legacy_d.projection = fields_projection();
+
+        let mut legacy_f = QueryRequest::new(term("f", "alpha"));
+        legacy_f.sort = numeric_sort();
+        legacy_f.top_k = TopK { limit: 3 };
+        legacy_f.projection = fields_projection();
+
+        let mut count_d = QueryRequest::count_only(term("d", "alpha"));
+        count_d.aggregation = Some(Aggregation {
+            aggregates: vec![Aggregate::sum("n")],
+            ..Aggregation::default()
+        });
+
+        let mut phrase_f = QueryRequest::count_only(Query::Phrase {
+            field: "f".to_owned(),
+            terms: vec!["alpha".to_owned(), "beta".to_owned()],
+        });
+        phrase_f.demand = QueryDemand::CountOnly;
+
+        let mut no_scores_p = QueryRequest::new(term("p", "alpha"));
+        no_scores_p.demand = QueryDemand::NoScores;
+        no_scores_p.sort = numeric_sort();
+        no_scores_p.top_k = TopK { limit: 3 };
+        no_scores_p.projection = fields_projection();
+
+        vec![
+            no_scores_d,
+            legacy_d,
+            legacy_f,
+            count_d,
+            phrase_f,
+            no_scores_p,
+        ]
+    }
+
+    fn expected_fields(key: &str) -> Vec<(String, FieldValues)> {
+        let (values, n) = match key {
+            "b" => (vec!["alpha gamma"], 10),
+            "d" => (vec!["alpha beta", "gamma alpha"], 10),
+            "a" => (vec!["alpha alpha beta"], 30),
+            other => panic!("unexpected Q06 key {other}"),
+        };
+        let lexical = FieldValues::Multi(
+            values
+                .into_iter()
+                .map(|value| FieldValue::Text(value.to_owned()))
+                .collect(),
+        );
+        vec![
+            ("d".to_owned(), lexical.clone()),
+            ("f".to_owned(), lexical.clone()),
+            ("n".to_owned(), FieldValues::Single(FieldValue::I64(n))),
+            ("p".to_owned(), lexical),
+        ]
+    }
+
+    fn assert_slot_success(slot: usize, response: &SearchResponse) {
+        assert_eq!(response.total_hits, 3, "slot {} total", slot + 1);
+        assert!(response.next_cursor.is_none(), "slot {} cursor", slot + 1);
+        match slot {
+            0 | 2 | 5 => {
+                assert!(
+                    response.aggregation.is_none(),
+                    "slot {} aggregation",
+                    slot + 1
+                );
+                assert_eq!(response.hits.len(), 3, "slot {} hit count", slot + 1);
+                let expected = [
+                    ("b", bm25_oracle(1, 2)),
+                    ("d", bm25_oracle(2, 4)),
+                    ("a", bm25_oracle(2, 3)),
+                ];
+                for (hit, (key, score)) in response.hits.iter().zip(expected) {
+                    assert_eq!(hit.key.as_str(), key, "slot {} key", slot + 1);
+                    assert_eq!(
+                        hit.fields,
+                        expected_fields(key),
+                        "slot {} key {key} complete projection",
+                        slot + 1
+                    );
+                    if slot == 2 {
+                        // The public batch contract narrows the independent f64
+                        // BM25 oracle to f32 exactly once.
+                        assert_eq!(
+                            hit.score.expect("scored frequency slot").to_bits(),
+                            (score as f32).to_bits(),
+                            "slot 3 key {key}"
+                        );
+                    } else {
+                        assert_eq!(hit.score, None, "slot {} key {key} score", slot + 1);
+                    }
+                }
+            }
+            3 => {
+                assert!(response.hits.is_empty(), "CountOnly has no hits");
+                let aggregation = response.aggregation.as_ref().expect("slot 4 aggregation");
+                assert_eq!(aggregation.groups.len(), 1);
+                assert_eq!(aggregation.groups[0].key, vec![0]);
+                assert!(aggregation.groups[0].components.is_empty());
+                assert_eq!(
+                    aggregation.groups[0].metrics,
+                    vec![crate::contract::aggregation::AggregationMetricValue::Sum(
+                        crate::contract::aggregation::NumericAggregate::Signed(50)
+                    )]
+                );
+                assert!(aggregation.groups[0].frequencies.is_none());
+            }
+            other => panic!("slot {} is not a successful Q06 slot", other + 1),
+        }
+    }
+
+    fn assert_slot_capability_error(slot: usize, error: &QueryError) {
+        let (field, required, available) = match slot {
+            1 => ("d", PostingsDetail::DocsAndFreqs, PostingsDetail::Docs),
+            4 => ("f", PostingsDetail::Positions, PostingsDetail::DocsAndFreqs),
+            other => panic!("slot {} is not a failing Q06 slot", other + 1),
+        };
+        assert_eq!(
+            error,
+            &QueryError::InvalidQuery(InvalidQueryReason::UnsupportedPostingsDetail {
+                field: field.to_owned(),
+                required,
+                available,
+            }),
+            "slot {} complete capability error",
+            slot + 1
+        );
+    }
+
+    #[test]
+    fn perf07e_q06_batch_detail_errors_and_aggregation() {
+        let (directory, snapshot) = corpus();
+        let generation = snapshot.generation();
+        let view = snapshot.view_ordinal();
+        assert_eq!((generation, view), (Some(1), 0), "committed Q06 fixture");
+        let registry = registry();
+        let schema = schema();
+        let requests = slot_requests();
+        let batch_limits = Budgets::new()
+            .with(crate::contract::budget::BudgetKind::QueriesPerBatch, 64)
+            .expect("queries")
+            .with(
+                crate::contract::budget::BudgetKind::BatchAggregate,
+                1u64 << 32,
+            )
+            .expect("aggregate")
+            .with(
+                crate::contract::budget::BudgetKind::BatchMemoryBytes,
+                1u64 << 30,
+            )
+            .expect("memory")
+            .with(
+                crate::contract::budget::BudgetKind::BatchResponseBytes,
+                1u64 << 30,
+            )
+            .expect("response");
+        let policy = BudgetPolicy::new(
+            batch_limits.clone(),
+            Budgets::new(),
+            Budgets::new(),
+            Budgets::new(),
+        );
+        let budget = BatchBudget::new(requests.len()).with_limits(batch_limits);
+        // Every slot carries the same explicit budget so no slot is limited by a
+        // missing value.
+        let requests: Vec<QueryRequest> = requests
+            .into_iter()
+            .map(|mut request| {
+                request.budgets = budget.limits.clone();
+                request
+            })
+            .collect();
+        let batch = BatchQueryRequest::new(requests.clone(), None, budget);
+        let response = execute_batch(
+            &snapshot,
+            &schema,
+            &registry,
+            SearchLimits::default(),
+            &batch,
+            &policy,
+            &CapabilitySet::new(),
+            &NeverCancel,
+        )
+        .expect("public batch");
+        let results = response.results();
+        assert_eq!(results.len(), 6, "six ordered slots");
+        // Slots 1, 3, 6 succeed; 2 and 5 fail locally; 4 counts with aggregation.
+        for slot in [0usize, 2, 3, 5] {
+            match &results[slot] {
+                crate::contract::batch::PerQueryOutcome::Success(success) => {
+                    assert_slot_success(slot, success);
+                }
+                other => panic!("slot {slot} must succeed, got {other:?}"),
+            }
+        }
+        for slot in [1usize, 4] {
+            match &results[slot] {
+                crate::contract::batch::PerQueryOutcome::Failure(error) => {
+                    assert_slot_capability_error(slot, error);
+                }
+                other => panic!("slot {slot} must be a local capability error, got {other:?}"),
+            }
+        }
+        // Response metadata is unchanged before/after the batch.
+        assert_eq!(snapshot.generation(), generation);
+        assert_eq!(snapshot.view_ordinal(), view);
+
+        // ---- Private per-slot retained-amount accounting. ----
+        let searcher = UnifiedSearcher::new(&snapshot, &schema, &registry, SearchLimits::default());
+        let high = u64::MAX;
+        let f = std::mem::size_of::<crate::contract::document::FieldValues>() as u64;
+        let mut total = 0u64;
+        let expected_slots: [Option<u64>; 6] = [
+            Some(1103 + 12 * f),
+            None,
+            Some(1103 + 12 * f),
+            Some(137),
+            None,
+            Some(1103 + 12 * f),
+        ];
+        for (index, request) in requests.iter().enumerate() {
+            let mut meter = BatchExecutionMeter::new(high, high, high);
+            let before = meter.memory.current();
+            assert_eq!(before, 0);
+            let result = execute_slot(&searcher, request, &NeverCancel, &mut meter, None);
+            match (expected_slots[index], result) {
+                (Some(expected), Ok((response, retained))) => {
+                    assert_slot_success(index, &response);
+                    assert_eq!(retained, expected, "slot {} retained", index + 1);
+                    assert_eq!(meter.memory.current() - before, expected);
+                    assert_eq!(response_bytes(&response).expect("size"), expected);
+                    total += expected;
+                    drop(response);
+                    meter.memory.release_memory(expected).expect("release");
+                    assert_eq!(meter.memory.current(), 0, "slot {} released", index + 1);
+                }
+                (None, Err(SearchError::Query(error))) => {
+                    assert_slot_capability_error(index, &error);
+                    assert_eq!(
+                        meter.memory.current(),
+                        0,
+                        "failed slot {} retains nothing",
+                        index + 1
+                    );
+                }
+                (expected, other) => {
+                    panic!("slot {}: expected {:?}, got {other:?}", index + 1, expected)
+                }
+            }
+        }
+        assert_eq!(total, 3446 + 36 * f, "combined retained bytes");
+        assert_eq!(snapshot.generation(), generation, "after all private slots");
+        assert_eq!(snapshot.view_ordinal(), view, "after all private slots");
+        drop(snapshot);
+        drop(directory);
+        let _ = segment_value_marker::STATE_SINGLE;
+    }
+}

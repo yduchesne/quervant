@@ -5,6 +5,7 @@
 
 use std::fmt;
 
+use crate::contract::schema::PostingsDetail;
 use crate::storage::StorageError;
 
 /// Result alias for segment codec operations.
@@ -207,6 +208,16 @@ pub enum SegmentError {
         /// Short human-readable detail.
         detail: String,
     },
+    /// A caller requested postings detail this immutable field does not retain.
+    ///
+    /// This is a capability mismatch, not corruption: the segment is valid and
+    /// the requested information was never stored.
+    PostingsCapabilityUnavailable {
+        /// Detail the caller requires.
+        required: PostingsDetail,
+        /// Detail the field actually retains.
+        available: PostingsDetail,
+    },
     /// The operation was cooperatively cancelled.
     Cancelled,
     /// An underlying local storage operation failed.
@@ -297,6 +308,13 @@ impl fmt::Display for SegmentError {
                 write!(f, "invalid column geometry: {detail}")
             }
             Self::InvalidManifest { detail } => write!(f, "invalid manifest: {detail}"),
+            Self::PostingsCapabilityUnavailable {
+                required,
+                available,
+            } => write!(
+                f,
+                "postings capability unavailable: required {required:?}, available {available:?}"
+            ),
             Self::Cancelled => f.write_str("segment operation cancelled"),
             Self::Storage(error) => write!(f, "storage error: {error}"),
         }
