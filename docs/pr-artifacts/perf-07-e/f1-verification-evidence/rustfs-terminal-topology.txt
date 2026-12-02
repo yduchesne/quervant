@@ -1,0 +1,7 @@
+runtime=podman
+requested_image=rustfs/rustfs@sha256:1803faef57627e2d9c2e7d89d655d712ddded5389040054987163043fecb6a3c
+container_id=499dabd8fdb53de44355196d5cb60894f42193b8bb752c2006c4a2dc7fd83b93
+endpoint=http://127.0.0.1:19007
+region=us-east-1
+bucket=quervant-perf07e-1796179588-3817748
+health_probe=1

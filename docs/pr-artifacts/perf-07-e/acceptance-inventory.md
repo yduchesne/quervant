@@ -111,3 +111,25 @@ with their current-source command, selected/passed counts, topology and output.
 Keep PR #140 draft and unmerged and preserve independent review as an open gate
 until the evidence is assessed. No PERF-07-F–I work or timing campaign is part of
 this amendment.
+
+## 8. F1 verification status (2026-12-01)
+
+`FIX_E_F1` = `ca04b2d5f5348f2ce99f66cefcecac04bae35d03` (tree
+`7251fed9f48ee8792318458adad335065bd3f877`) was pulled fast-forward and verified
+unchanged; it is also `TESTED_F1`. No verification fix was necessary.
+
+| Gate group | Result on `TESTED_F1` |
+| --- | --- |
+| V01–V13 source audit | Complete; every row cites its body in `PERF07E_F1_VERIFICATION_REPORT.md` §2 |
+| Library registrations | Exactly the 27 prescribed fully-qualified names (diffed against Appendix A.3) |
+| T01 / T02 | 27 passed / 27 passed |
+| T03 / T04 | 1 passed (30/26/3/12/1) / 1 passed (21/87/0) |
+| T05 / T06 / T07 | 6 / 1 / 7 passed, RF01 with the fixed counters and provider pairs |
+| QA01–QA19 | All pass on 1.98.1 and 1.85.0, default and all-features |
+| Coverage | Lines 94.50% default / 94.23% all-features (floor 85%) |
+| Disposition | `PERF07_E_F1_VERIFIED_PENDING_INDEPENDENT_ACCEPTANCE` |
+
+All earlier PASS rows in this document refer to the historical `TESTED_E`
+(`6773eb5`) or to the pre-correction bodies; they are retained as historical
+results and are not reused as current-source qualification. Independent
+acceptance of PR #140 remains pending; the agent does not self-approve.

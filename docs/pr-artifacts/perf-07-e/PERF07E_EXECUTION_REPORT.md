@@ -479,3 +479,19 @@ new service session must record its own captured container identity, cleanup,
 and task-workspace absence checks. The historical session teardown in §5h
 applies only to that earlier session. The existing user checkout and unrelated
 artifacts are preserved.
+
+## 5i. F1 verification (2026-12-01)
+
+`FIX_E_F1` `ca04b2d5f5348f2ce99f66cefcecac04bae35d03` (tree
+`7251fed9f48ee8792318458adad335065bd3f877`) was pulled fast-forward, audited and
+qualified unchanged as `TESTED_F1`; no source fix was required. T01–T07 and
+QA01–QA19 all pass on that candidate (27/27 and 27/27 library bodies, I01
+30/26/3/12/1, I02 21/87/0, RF01 30/26/3/12/1 with provider pairs
+`(1,1),(2,2),(1,1)`, T06 1, T07 7), workspace Lines coverage is 94.50% default
+and 94.23% all-features, and both RustFS sessions ended with `session_exit=0`,
+`cleanup_failed=0` and the exact container proved absent. Full detail, including
+the V01–V13 closure rows and the evidence SHA-256, is in
+[PERF07E_F1_VERIFICATION_REPORT.md](PERF07E_F1_VERIFICATION_REPORT.md).
+
+Status: `PERF07_E_F1_VERIFIED_PENDING_INDEPENDENT_ACCEPTANCE`. Independent review
+is pending; the PR stays draft and unmerged.

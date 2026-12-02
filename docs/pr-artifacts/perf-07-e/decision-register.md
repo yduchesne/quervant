@@ -47,3 +47,12 @@ verification to the coding agent with necessary small fixes authorized.
 
 None. No repository policy, workflow, dependency, lockfile or toolchain change was
 made; no coverage floor, feature flag or test was relaxed.
+
+## F1 verification decisions (2026-12-01)
+
+| ID | Trigger | Action | Evidence | Gates |
+| --- | --- | --- | --- | --- |
+| D01 | The existing `dev/perf-07-e` worktree was clean and the remote branch fast-forwarded from `e19d53e` to `FIX_E_F1`; PR #140 was open, draft, unmerged with the same branch/base | Pulled with `--ff-only`, recorded `START_F1 = ca04b2d5…`, reconciled prior receipts and continued without creating a branch or PR | `git pull --ff-only` output, head/tree, PR JSON | Preflight |
+| D14 | After `TESTED_F1 = ca04b2d5…` the only changes are this report, the evidence directory, the inventory/decision/execution records and the roadmap subsection | Preserved `TESTED_F1`; recorded the docs-only path list and the empty path-limited diff over `crates Cargo.toml Cargo.lock rust-toolchain.toml .github benchmarks tests` | `git diff --name-status TESTED_F1..H_F1` | Delivery |
+| D17 | Required hosted checks are observed on the delivered head | Observed the existing pull-request run rather than creating a duplicate trigger | Run URL and five job conclusions in the PR description | CI |
+| — | No D05/D06/D07/D13 small fix was needed: focused audit, 27 bodies, I01/I02 and the RF01 construction session passed on unchanged `FIX_E_F1` | n/a | Focused receipts in the F1 report §3 | T/QA |
