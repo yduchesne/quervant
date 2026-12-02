@@ -1,10 +1,11 @@
 # PERF-07-E acceptance inventory
 
-**Current disposition: `PERF07_E_REVIEW_FIXES_VERIFICATION_PENDING`.**
-This inventory describes the strengthened review source. All 27 library bodies
-and all three real-boundary bodies exist. Source presence, focused execution,
-and terminal acceptance are recorded separately. Old checkpoint counters and
-absent-body statements have been removed from the current-state tables.
+**Current disposition: `PERF07_E_F1_REVIEW_PASS_CI_PENDING`.**
+The corrected source `TESTED_F1 = ca04b2d5f5348f2ce99f66cefcecac04bae35d03`
+passed the full local qualification. Independent review of the unchanged source
+and archived evidence passed; the remaining corrections concern reporting only.
+All 27 library bodies and all three real-boundary bodies are qualified. CI for
+the final reporting-only delivery is tracked separately, and PR #140 is unmerged.
 
 ## 1. Source and historical evidence
 
@@ -14,8 +15,8 @@ absent-body statements have been removed from the current-state tables.
 | Reviewed delivered head | `e19d53e65f541e7b977fbba0dc9600d0d178e971` |
 | Previous `TESTED_E` | `6773eb583d1a8d74ef7a58d50775520f301a27d6`, tree `b92f903cb090dc6245bacacb68f0686118d000bc` |
 | Historical source qualification | Reported T01–T07 and QA01–QA19 passed on previous `TESTED_E`; independent review subsequently found missing oracles/topologies. |
-| Historical coverage | 94.50% default / 94.23% all-features; historical source only. |
-| Current review correction source | The source commit is recorded in the F1 review report and verification handoff. A new `TESTED_F1` is reserved for the coding agent's frozen qualification candidate. |
+| Historical coverage report | The earlier record reported 94.50% default / 94.23% all-features; these are historical reported figures, not current-source Lines measurements. |
+| Current qualified source | `FIX_E_F1 = TESTED_F1 = ca04b2d5f5348f2ce99f66cefcecac04bae35d03`, tree `7251fed9f48ee8792318458adad335065bd3f877`; no source fix was needed during verification. |
 
 The old green runs are preserved as provenance in `PERF07E_EXECUTION_REPORT.md`.
 They do not close current-source terminal gates. The review did not establish a
@@ -24,9 +25,10 @@ writer snapshot visibility change is confined to existing `#[cfg(test)]` items.
 
 ## 2. Library inventory — 27 bodies
 
-Every row is **PRESENT**, source-reviewed, and **PASS in the focused Rust 1.85.0
-reviewer run**. Full corrected-source acceptance remains pending. The command
-selected exactly 27 library tests, with 27 passed, zero failed and zero ignored.
+Every row is **PRESENT**, independently source-reviewed, and **PASS** in the
+reviewer's focused Rust 1.85.0 run and the coding agent's terminal Rust 1.98.1
+serial/parallel runs. Each terminal invocation selected the exact 27 prescribed
+registrations, with 27 passed, zero failed and zero ignored.
 
 | ID | Exact body | Current distinguishing assertions |
 | --- | --- | --- |
@@ -66,53 +68,60 @@ bodies and are not replaced by a registration-count assertion.
 
 | ID | Exact body | Current source and focused evidence | Terminal acceptance |
 | --- | --- | --- | --- |
-| I01 | `perf07e_i01_real_fs_postings_detail_lifecycle` | PRESENT; real FsDirectory, persisted g1/g2 manifests and segment bytes, same-PIT full replay, cleanup. Rust 1.85.0 focused PASS: 30 successes / 26 hit checks / 3 cursors / 12 capability errors / 1 stale-PIT error. | PENDING T03 |
-| I02 | `perf07e_i02_legacy_mixed_default_capabilities_compact` | PRESENT; original frozen fixture, complete projections, 2 normless + 1 normed g2 segments, real compacted reopen and full held-PIT replay. Rust 1.85.0 focused PASS: 21 requests / 87 hit checks / 0 cursors. | PENDING T04 |
-| RF01 | `perf07e_rf01_real_rustfs_postings_detail_lifecycle` | PRESENT; exactly four workspaces, g2 first opened after remote publication, full response/token replay and explicit cleanup. Actual pinned-service execution is assigned to the coding agent. | PENDING focused RF01 and T05 |
+| I01 | `perf07e_i01_real_fs_postings_detail_lifecycle` | PRESENT; real FsDirectory, persisted g1/g2 manifests and segment bytes, same-PIT full replay, cleanup. Rust 1.85.0 focused PASS: 30 successes / 26 hit checks / 3 cursors / 12 capability errors / 1 stale-PIT error. | PASS T03: 1 selected/passed |
+| I02 | `perf07e_i02_legacy_mixed_default_capabilities_compact` | PRESENT; original frozen fixture, complete projections, 2 normless + 1 normed g2 segments, real compacted reopen and full held-PIT replay. Rust 1.85.0 focused PASS: 21 requests / 87 hit checks / 0 cursors. | PASS T04: 1 selected/passed |
+| RF01 | `perf07e_rf01_real_rustfs_postings_detail_lifecycle` | PRESENT; exactly four workspaces, g2 first opened after remote publication, full response/token replay and explicit cleanup. The pinned-service construction run passed. | PASS focused RF01; T05 selected/passed all six required bodies |
 
 The shared V helper retains all seven g1 / six effective-g2 successful responses,
 including both CountOnly responses, and checks each response's generation, view
-and permitted cursor/aggregation shape. RF01 must still observe provider pairs
-1→1, 2→2, 1→1 and the same 30/26/3/12/1 counters as I01.
+and permitted cursor/aggregation shape. Both RF01 service sessions observed
+provider pairs 1→1, 2→2, 1→1 and the same 30/26/3/12/1 counters as I01.
 
-## 4. Current reviewer checks versus terminal gates
+## 4. Current qualification evidence
 
-Reviewer checks are incremental. They are not the comprehensive qualification.
-The actual commands, source identity and captured output are recorded in the F1
-review report; no unexecuted RustFS run, coverage or CI pass is inferred.
+The reviewer focused checks and the coding-agent terminal campaign are distinct
+receipts on the same corrected source. Exact commands, input identities, exit
+statuses and selected/passed totals are retained in
+[PERF07E_F1_VERIFICATION_REPORT.md](PERF07E_F1_VERIFICATION_REPORT.md) and its
+`f1-verification-evidence/f1-raw-logs.tar.gz` archive. Independent review checked
+those receipts, including both real-service sessions and their cleanup proofs.
 
 | Gate | Current corrected-source state |
 | --- | --- |
 | Changed-file Rust 1.85.0 formatting and parse | PASS, ten changed Rust files |
-| Focused E library + I01 + I02 | PASS on Rust 1.85.0, 27 + 1 + 1 selected/passed |
-| Focused Q04 cancellation | Measured `P = 14` in that reviewer run; every ordinal 1…P and immediate healthy recovery passed. P is measured afresh by the test. |
-| T01/T02 serial/parallel 27-body library qualification on 1.98.1 | NOT RUN for current source |
-| T03/T04 real local/legacy qualification on 1.98.1 | NOT RUN for current source |
-| T05 six real RustFS bodies, including RF01 | NOT RUN for current source |
-| T06 real-service B1 body | NOT RUN for current source |
-| T07 seven real-proxy bodies | NOT RUN for current source |
-| QA01–QA19 | NOT RUN as a current-source terminal matrix |
-| Workspace coverage, default and all-features | NOT MEASURED for current source; both must meet 85% |
-| Hosted CI | A fresh corrected-source result must be observed; old-source success is historical. |
+| Reviewer focused E library + I01 + I02 | PASS on Rust 1.85.0, 27 + 1 + 1 selected/passed |
+| Reviewer focused Q04 cancellation | Measured `P = 14`; every ordinal and immediate healthy recovery passed. The test measures P afresh. |
+| T01/T02 serial/parallel 27-body library qualification on 1.98.1 | PASS: 27/27 and 27/27, zero failed or ignored |
+| T03/T04 real local/legacy qualification on 1.98.1 | PASS: one selected/passed each, with the prescribed complete counters |
+| T05 six real RustFS bodies, including RF01 | PASS: six selected/passed, complete RF01 counters and provider pairs |
+| T06 real-service B1 body | PASS: one selected/passed |
+| T07 real-proxy bodies | PASS: seven selected/passed |
+| QA01–QA19 | PASS on frozen `TESTED_F1`, with both specified toolchains and feature regimes |
+| Workspace Lines, default and all-features | PASS: **94.19% / 93.84%**, both above the unchanged 85% floor |
+| Independent source/evidence review | PASS; reporting corrections do not alter verification inputs or archived receipts |
+| Hosted CI | Prior delivered source `e17941a0…` passed run `46797733790`; CI for the final reporting-only delivery is tracked separately and remains pending at this correction checkpoint. |
 
-## 5. Readiness and completion
+QA11/QA12 report Regions of 94.50% / 94.23%, Functions of 88.80% / 88.63%,
+and Lines of 94.19% / 93.84%. Branch coverage was not measured. The first F1
+summary transposed these column labels; F1-R1 corrects that prose from the
+unchanged raw logs without replacing any measurement or rerunning a gate.
 
-The coding agent first pulls the existing branch, audits the fixed assertions,
-runs the prescribed focused checks and real RF01, and applies necessary small
-fixes under the verification plan's decision matrix. It then commits a clean
-`TESTED_F1` and admits local and remote terminal groups independently once their
-prerequisites hold. A remote dependency failure does not block independent local
-verification. A source/test/configuration change after freezing invalidates all
-affected mandatory qualification; documentation-only result records may follow
-a qualified source if they do not change any execution input.
+## 5. Completion and remaining delivery gate
 
-Implementation remains separate from acceptance. Mark terminal gates PASS only
-with their current-source command, selected/passed counts, topology and output.
-Keep PR #140 draft and unmerged and preserve independent review as an open gate
-until the evidence is assessed. No PERF-07-F–I work or timing campaign is part of
-this amendment.
+The coding agent pulled `FIX_E_F1`, audited the assertions, passed its focused
+checks and the real RF01 construction session, then qualified the same clean
+committed source as `TESTED_F1`. No source repair or replacement qualification
+candidate was necessary. The terminal logs and real-service teardown were
+independently reviewed against the handoff plan.
 
-## 8. F1 verification status (2026-12-01)
+The delivered heads through `408b551e514cd66c43f23cdef97568dd6f2e30a2` differ from
+`TESTED_F1` only in documentation/evidence. The current review corrections update
+reporting prose only; source, tests, frozen fixtures, configuration and archived
+logs remain unchanged. Existing local qualification therefore remains valid.
+Record the final delivered head and its CI result separately. PR #140 remains
+unmerged; no new timing campaign or PERF-07-F–I work is included.
+
+## 8. F1 verification and independent review (2026-12-01)
 
 `FIX_E_F1` = `ca04b2d5f5348f2ce99f66cefcecac04bae35d03` (tree
 `7251fed9f48ee8792318458adad335065bd3f877`) was pulled fast-forward and verified
@@ -126,10 +135,12 @@ unchanged; it is also `TESTED_F1`. No verification fix was necessary.
 | T03 / T04 | 1 passed (30/26/3/12/1) / 1 passed (21/87/0) |
 | T05 / T06 / T07 | 6 / 1 / 7 passed, RF01 with the fixed counters and provider pairs |
 | QA01–QA19 | All pass on 1.98.1 and 1.85.0, default and all-features |
-| Coverage | Lines 94.50% default / 94.23% all-features (floor 85%) |
-| Disposition | `PERF07_E_F1_VERIFIED_PENDING_INDEPENDENT_ACCEPTANCE` |
+| Coverage | Lines 94.19% default / 93.84% all-features (floor 85%); Regions and Functions are separate metrics, and branches were not measured. |
+| Disposition | `PERF07_E_F1_REVIEW_PASS_CI_PENDING`; source/evidence review passed, final reporting-delivery CI remains separate. |
 
-All earlier PASS rows in this document refer to the historical `TESTED_E`
-(`6773eb5`) or to the pre-correction bodies; they are retained as historical
-results and are not reused as current-source qualification. Independent
-acceptance of PR #140 remains pending; the agent does not self-approve.
+The historical `TESTED_E` results are identified in §1 and the chronological
+execution report. Reviewer-focused and coding-agent terminal PASS rows in this
+inventory concern the corrected `TESTED_F1`, with separate receipts. Independent
+review found no additional source fix necessary; F1-R1/F1-R2 correct metric
+labels and contradictory status prose. Final reporting-delivery CI is the
+remaining gate recorded by the current disposition.

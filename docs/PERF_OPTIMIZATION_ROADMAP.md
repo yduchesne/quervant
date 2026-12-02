@@ -919,9 +919,9 @@ unmeasured. Standalone remote `compact()` followed by a mutation-free
 `commit()` is still a separately deferred lifecycle issue. See
 [PERF07C_F1_EXECUTION_REPORT.md](pr-artifacts/perf-07-c-f1/PERF07C_F1_EXECUTION_REPORT.md).
 
-### PERF-07-E status — explicit per-field postings detail (2026-12-01, REVIEW FIXES; VERIFICATION PENDING)
+### PERF-07-E status — explicit per-field postings detail (2026-12-01, REVIEW PASS; DELIVERY CI PENDING)
 
-**Draft PR #140 on `dev/perf-07-e`; the review correction set requires fresh verification.**
+**PR #140 on `dev/perf-07-e` is unmerged; corrected-source qualification and independent source/evidence review have passed.**
 `PostingsDetail::{Docs, DocsAndFreqs, Positions}` is implemented end-to-end
 through the contract schema, canonical descriptor v2, required feature
 `0x0011/1`, the true document-only wire format, ordinary build, compaction,
@@ -950,11 +950,25 @@ existing `#[cfg(test)]` writer-state snapshot. Earlier production fixes for
 compaction liveness, encoder restart ordering and decoder semantic precedence
 remain in place.
 
-Full verification of the corrected source is assigned to the coding agent.
-Current acceptance and coverage are pending, the PR remains draft and unmerged,
-and no performance claim is made. See the current
-[acceptance inventory](pr-artifacts/perf-07-e/acceptance-inventory.md) and
-[execution report](pr-artifacts/perf-07-e/PERF07E_EXECUTION_REPORT.md).
+The coding agent qualified the unchanged review correction source
+`TESTED_F1 = ca04b2d5f5348f2ce99f66cefcecac04bae35d03` (tree
+`7251fed9f48ee8792318458adad335065bd3f877`) through all T01–T07 and QA01–QA19
+gates, including both pinned toolchains, feature regimes and real RustFS
+sessions. Independent review checked the full source relation and archived
+receipts. Workspace **Lines** coverage is **94.19% default / 93.84% all-features**,
+above the unchanged 85% floor; Regions are 94.50% / 94.23%, Functions are
+88.80% / 88.63%, and branches were not measured.
+
+The original F1 evidence delivery left this roadmap subsection unchanged and
+mislabeled the coverage columns in its report. The current F1-R1/F1-R2 review
+corrections repair those reporting defects without changing source, tests,
+fixtures or archived evidence. Prior delivered-source CI run `46797733790`
+passed; the final reporting-only delivery's CI is tracked separately.
+Disposition: `PERF07_E_F1_REVIEW_PASS_CI_PENDING`. No timing or performance claim
+is made. See the current
+[acceptance inventory](pr-artifacts/perf-07-e/acceptance-inventory.md),
+[execution report](pr-artifacts/perf-07-e/PERF07E_EXECUTION_REPORT.md), and
+[F1 verification report](pr-artifacts/perf-07-e/PERF07E_F1_VERIFICATION_REPORT.md).
 
 ### PERF-07-D status — explicit query demand and scoreless execution (2026-11-29)
 

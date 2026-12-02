@@ -1,13 +1,15 @@
 # PERF-07-E execution report
 
-**Current status: `PERF07_E_REVIEW_FIXES_VERIFICATION_PENDING`.**
-Independent review of delivered head `e19d53e65f541e7b977fbba0dc9600d0d178e971`
-found incomplete acceptance assertions and incorrect test topologies after the
-earlier green executions. The correction set requires fresh source qualification
-by the coding agent. No current-source local acceptance, coverage percentage or
-CI result is claimed here.
+**Current status: `PERF07_E_F1_REVIEW_PASS_CI_PENDING`.**
+The review corrections were qualified unchanged at
+`TESTED_F1 = ca04b2d5f5348f2ce99f66cefcecac04bae35d03` (tree
+`7251fed9f48ee8792318458adad335065bd3f877`). All local T01–T07 and QA01–QA19 gates
+passed, and independent source/evidence review is complete. Actual workspace
+Lines coverage is **94.19% default / 93.84% all-features**. The remaining changes
+correct reporting prose; CI for that final delivery is tracked separately.
+PR #140 is unmerged. See §5i and the F1 verification report for current evidence.
 
-## 0. Current review amendment (2026-12-01)
+## 0. Review amendment and qualification (2026-12-01)
 
 The production feature and the 27 library / three real-boundary test inventory
 exist. The review amendment strengthens their assertions and reconciles the
@@ -25,14 +27,17 @@ in [acceptance-inventory.md](acceptance-inventory.md).
 The previous `TESTED_E = 6773eb583d1a8d74ef7a58d50775520f301a27d6`
 (tree `b92f903cb090dc6245bacacb68f0686118d000bc`) and its green runs are
 historical. Their tests omitted required observations, and their results must
-not be relabelled as qualification of the strengthened source. Full local
-T01–T07, QA01–QA19, both coverage regimes, and fresh hosted CI observation
-remain assigned to the coding agent after the corrected source is ready.
+not be relabelled as qualification of the strengthened source. The coding agent
+subsequently executed full local T01–T07, QA01–QA19 and both coverage regimes on
+`TESTED_F1`; those new receipts, rather than the historical runs, support the
+current qualification. Run `46797733790` passed for the prior documentation
+head `e17941a0…`; final reporting-delivery CI is recorded separately.
 
 Sections 1–5h below are the chronological record of earlier checkpoints. Their
-checkpoint-local status statements and measurements are preserved for
-provenance; this section and the current inventory govern the review amendment.
-PR #140 remains draft and unmerged. No performance measurement is claimed.
+checkpoint-local status statements and reported measurements are preserved for
+provenance; they are not reinterpreted as current F1 measurements. This section,
+§5i and the current inventory govern the qualified review amendment. PR #140
+remains unmerged. No performance measurement is claimed.
 
 ## 1. Identities
 
@@ -465,20 +470,21 @@ worktree is retained and the foreign untracked PERF-06-B artifact is untouched.
 
 ## 6. Current open work
 
-The required test bodies exist; there are no missing-body implementation tasks.
-The coding agent must verify the review corrections, apply any necessary small
-fixes within the accepted design, then qualify one final source with T01–T07,
-QA01–QA19, both workspace coverage regimes, and hosted CI read-back. A prior
-green run does not close any invalidated current-source gate. Independent
-acceptance remains open until that evidence is reviewed.
+The corrected source and all local verification evidence have passed independent
+review. F1-R1/F1-R2 repair coverage-column labels and stale current-status prose
+only. No source/test/configuration change or rerun of the qualified local gates
+is required. The remaining delivery gate is the actual CI result for the final
+reporting-only head, recorded with its source relationship. PR #140 is unmerged.
 
 ## 7. Current teardown record
 
-The review correction work did not start a RustFS service. The coding agent's
-new service session must record its own captured container identity, cleanup,
-and task-workspace absence checks. The historical session teardown in §5h
-applies only to that earlier session. The existing user checkout and unrelated
-artifacts are preserved.
+The coding agent completed separate pinned RustFS construction and terminal
+sessions. Both recorded `session_exit=0`, `cleanup_failed=0` and successful
+full-ID absence proof for their captured container; the RF01 tests explicitly
+removed their four owned workspaces. Independent review checked those current
+receipts in the F1 archive. The teardown in §5h remains historical and is not
+substituted for these sessions. No new service was started for the reporting
+review; the existing checkout and unrelated artifacts remain preserved.
 
 ## 5i. F1 verification (2026-12-01)
 
@@ -487,11 +493,17 @@ artifacts are preserved.
 qualified unchanged as `TESTED_F1`; no source fix was required. T01–T07 and
 QA01–QA19 all pass on that candidate (27/27 and 27/27 library bodies, I01
 30/26/3/12/1, I02 21/87/0, RF01 30/26/3/12/1 with provider pairs
-`(1,1),(2,2),(1,1)`, T06 1, T07 7), workspace Lines coverage is 94.50% default
-and 94.23% all-features, and both RustFS sessions ended with `session_exit=0`,
+`(1,1),(2,2),(1,1)`, T06 1, T07 7), workspace Lines coverage is **94.19% default
+and 93.84% all-features**, and both RustFS sessions ended with `session_exit=0`,
 `cleanup_failed=0` and the exact container proved absent. Full detail, including
 the V01–V13 closure rows and the evidence SHA-256, is in
 [PERF07E_F1_VERIFICATION_REPORT.md](PERF07E_F1_VERIFICATION_REPORT.md).
 
-Status: `PERF07_E_F1_VERIFIED_PENDING_INDEPENDENT_ACCEPTANCE`. Independent review
-is pending; the PR stays draft and unmerged.
+Independent review confirmed the source and archived receipts. The initial F1
+summary mislabeled the llvm-cov columns: 94.50% / 94.23% are Regions and
+88.80% / 88.63% are Functions; branches were not measured. F1-R1 corrects the
+current Lines figures from the unchanged QA11/QA12 logs. F1-R2 reconciles the
+current inventory, report and roadmap while preserving historical checkpoints.
+
+Status: `PERF07_E_F1_REVIEW_PASS_CI_PENDING`. The correction is reporting-only;
+final reporting-delivery CI remains a separate gate, and the PR is unmerged.

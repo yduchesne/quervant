@@ -5,7 +5,11 @@ historical checkpoint meaning. The current review amendment follows the user's
 instruction to review and implement corrections first, then hand full
 verification to the coding agent with necessary small fixes authorized.
 
-## F1 review amendment (2026-12-01)
+## F1 review amendment (2026-12-01; historical handoff)
+
+The rows in this section retain the handoff's then-open gates. The coding
+agent's subsequent qualification and the independent review closeout are
+recorded below; these historical pending labels are not current dispositions.
 
 | ID | Observed condition | Action and evidence | Remaining gate |
 | --- | --- | --- | --- |
@@ -53,6 +57,19 @@ made; no coverage floor, feature flag or test was relaxed.
 | ID | Trigger | Action | Evidence | Gates |
 | --- | --- | --- | --- | --- |
 | D01 | The existing `dev/perf-07-e` worktree was clean and the remote branch fast-forwarded from `e19d53e` to `FIX_E_F1`; PR #140 was open, draft, unmerged with the same branch/base | Pulled with `--ff-only`, recorded `START_F1 = ca04b2d5…`, reconciled prior receipts and continued without creating a branch or PR | `git pull --ff-only` output, head/tree, PR JSON | Preflight |
-| D14 | After `TESTED_F1 = ca04b2d5…` the only changes are this report, the evidence directory, the inventory/decision/execution records and the roadmap subsection | Preserved `TESTED_F1`; recorded the docs-only path list and the empty path-limited diff over `crates Cargo.toml Cargo.lock rust-toolchain.toml .github benchmarks tests` | `git diff --name-status TESTED_F1..H_F1` | Delivery |
-| D17 | Required hosted checks are observed on the delivered head | Observed the existing pull-request run rather than creating a duplicate trigger | Run URL and five job conclusions in the PR description | CI |
+| D14 | The original F1 delivery after `TESTED_F1 = ca04b2d5…` changed only the verification report, evidence directory and inventory/decision/execution records; it did not update the roadmap subsection | Preserved `TESTED_F1`. Independent review verified all 11 changed paths through `408b551e…` are under `docs/pr-artifacts/perf-07-e/`, and every top-level tracked tree/blob except `docs` is identical. The roadmap is corrected now under F1-R2. | Full changed-file list and Git tree comparison from `ca04b2d5…` through `408b551e…` | Delivery; local source qualification retained |
+| D17 | Required hosted checks are associated with each delivery head | Prior documentation head `e17941a0…` passed run `46797733790`; the later reporting-head run and final correction-delivery CI are observed separately, without a duplicate trigger or a source rerun | Run/head relationship in the F1 verification report and current PR description | Final reporting-delivery CI pending |
 | — | No D05/D06/D07/D13 small fix was needed: focused audit, 27 bodies, I01/I02 and the RF01 construction session passed on unchanged `FIX_E_F1` | n/a | Focused receipts in the F1 report §3 | T/QA |
+
+## Independent F1 review closeout (2026-12-01)
+
+**Current disposition: `PERF07_E_F1_REVIEW_PASS_CI_PENDING`.** Qualified source
+`ca04b2d5f5348f2ce99f66cefcecac04bae35d03` and its complete local evidence passed
+independent review. The following repairs change reporting only. Final delivery
+CI is a separate pending gate; PR #140 is unmerged and no PR-state change is
+part of these corrections.
+
+| ID | Finding | Correction and evidence | Verification effect |
+| --- | --- | --- | --- |
+| F1-R1 | The F1 summaries read llvm-cov Regions as Lines, Functions as branches, and Lines as functions | Corrected current Lines to **94.19% default / 93.84% all-features**, Regions to 94.50% / 94.23%, Functions to 88.80% / 88.63%; branches were not measured. Evidence: `f1-verification-evidence/f1-raw-logs.tar.gz`, members `QA11.DAM0N5.log` and `QA12.0j3O89.log`, using their named header columns and TOTAL rows. | Both existing Lines results exceed 85%. No source/input/log changes and no new measurements or local reruns. Historical reported figures remain explicitly historical. |
+| F1-R2 | Current inventory/execution headers and gate tables still said verification was unrun; the roadmap remained stale, while V13 and D14 claimed reconciliation | Updated the actual current status sections, roadmap E subsection and F1 report; corrected D14's original path claim. Source/receipt review passed, with final reporting-delivery CI separately pending. Evidence: full `ca04b2d5…` to `408b551e…` changed-file/tree comparison and the unchanged F1 archive; exact qualification receipts are indexed in the F1 report. | Reporting-only correction closes V13. All 27+3 bodies, tests, fixtures, code, configuration and archived logs stay unchanged; qualified local receipts remain valid without reruns. |
