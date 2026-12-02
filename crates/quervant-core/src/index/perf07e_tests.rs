@@ -174,12 +174,15 @@ fn current_bytes(directory: &dyn Directory) -> Vec<u8> {
     .expect("bounded CURRENT read")
 }
 
+/// Literal key, optional score, and complete ordered projection for one hit.
+type ExpectedHit<'a> = (&'a str, Option<f64>, Vec<(String, FieldValues)>);
+
 /// A complete unpaged response oracle, with independent metadata and payloads.
 fn assert_unpaged_response(
     response: &UnifiedResponse,
     generation: Option<u64>,
     view: u64,
-    expected: &[(&str, Option<f64>, Vec<(String, FieldValues)>)],
+    expected: &[ExpectedHit<'_>],
     label: &str,
 ) {
     assert_eq!(response.generation, generation, "{label}: generation");
@@ -1026,8 +1029,7 @@ fn perf07e_m04_existing_index_detail_change_rejected() {
             }
             let error =
                 Index::open_existing(Arc::clone(&directory), title_schema(requested), registry())
-                    .err()
-                    .expect("distinct-detail reopen must fail");
+                    .expect_err("distinct-detail reopen must fail");
             assert_schema_reopen_mismatch(error);
             assert_eq!(current_bytes(directory.as_ref()), before);
             assert_eq!(
@@ -1105,8 +1107,7 @@ fn perf07e_m04_existing_index_detail_change_rejected() {
             historical_schema(reduced),
             registry(),
         )
-        .err()
-        .expect("historical detail change must fail");
+        .expect_err("historical detail change must fail");
         assert_schema_reopen_mismatch(error);
         for (object_key, bytes, length, _) in objects {
             let actual = super::support::read_bounded(
