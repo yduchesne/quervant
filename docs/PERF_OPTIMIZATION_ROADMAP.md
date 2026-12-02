@@ -1039,8 +1039,10 @@ a response identical to the materialized control; the B and B3 contention and
 poison histories assert ordinary admission misses plus the exact canonical
 diagnosis; and cancellation parity is measured independently for both arms
 (`P` = 536/58/72 Top-K and 527/783 count, equal per arm) and compared at every
-ordinal `1..=P`. Disposition: `PERF07_F_COMPLETE_PENDING_CI`: hosted CI has not
-run because the branch is not yet pushed as a PR.
+ordinal `1..=P`. Disposition: `PERF07_F_COMPLETE_PENDING_REVIEW`. Hosted Rust CI run
+`46965238481` passed all five jobs (`rust`, `msrv`, `rustfs`,
+`benchmark-adapter-contract`, `python-benchmark-framework`) for PR
+[#141](https://github.com/yduchesne/quervant/pull/141).
 See
 [implementation and verification](pr-artifacts/perf-07-f/implementation-and-verification.md),
 [decisions](pr-artifacts/perf-07-f/decisions.md) and

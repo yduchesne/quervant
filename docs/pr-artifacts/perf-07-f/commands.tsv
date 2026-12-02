@@ -27,5 +27,5 @@ QA18	cargo +stable check --locked --manifest-path benchmarks/pr15i_b/selected_pr
 QA19	cargo +1.85.0 check --locked --manifest-path benchmarks/pr15i_b/selected_probe/Cargo.toml	PASS	-
 DOC	git diff --check	PASS	-
 DISK	df -P .	PASS (31% used, below the 60% threshold)	no cleanup required
-CI	hosted workflow on branch head	NOT RUN (no PR opened)	gate open
+CI	hosted Rust CI on pull_request head	PASS on head 4512336 (run 46965238481)	rust 24m34s, msrv 7m38s, rustfs 3m4s, benchmark-adapter-contract 1m33s, python-benchmark-framework 2m49s
 PARITY	perf07f_x04_cancel_poll_and_unwind measured receipts	PASS	P=536/58/72 (Top-K) and 527/783 (count), equal in both arms

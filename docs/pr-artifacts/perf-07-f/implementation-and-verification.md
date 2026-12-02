@@ -185,6 +185,14 @@ families, boundary corpus, masks, streaming corpus, corruption helper,
 All three additions are test-only: every new seam is `#[cfg(test)]` and the
 production executor, readers and codecs are unchanged.
 
+## Hosted CI
+
+Hosted Rust CI ran on the pull-request head: run `46965238481`, head
+`4512336a4627a4697c4129d2f5b9d3b52e5811d4` (the docs-only evidence commit that
+maps to TESTED_F `7d6e563`), all five jobs passed — `rust` (24m34s), `msrv`
+(7m38s), `rustfs` (3m4s), `benchmark-adapter-contract` (1m33s),
+`python-benchmark-framework` (2m49s). PR: <https://github.com/yduchesne/quervant/pull/141>.
+
 ## Residual scope notes (not gate failures)
 
 1. No timing, throughput, RSS or latency measurement exists. F is structural
