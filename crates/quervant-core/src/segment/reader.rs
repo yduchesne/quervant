@@ -10233,18 +10233,19 @@ mod perf07f_tests {
         assert!(rows > 0);
     }
 
-    /// A pure Ready peek must leave every available reader-work witness and the
-    /// metadata account unchanged. No cancellation object enters the peek API.
-    fn peek_activity(
-        reader: &SegmentReader,
-    ) -> (
+    /// The full reader-work witness tuple captured around a pure Ready peek.
+    type PeekActivity = (
         [u64; 6],
         perf07a_observation::Counts,
         perf07b_observation::Counts,
         (u64, u64),
         Option<u64>,
         Option<usize>,
-    ) {
+    );
+
+    /// A pure Ready peek must leave every available reader-work witness and the
+    /// metadata account unchanged. No cancellation object enters the peek API.
+    fn peek_activity(reader: &SegmentReader) -> PeekActivity {
         (
             [
                 b3_build_attempts(),
