@@ -58,8 +58,19 @@ if [[ -z "$case_name" || -z "$root" || -z "$trace" ]]; then
     echo "FIXTURE_CONTRACT_MISMATCH: missing fixture environment" >&2
     exit 84
 fi
+case "$case_name" in
+    HF01 | HF02 | HF03 | HF04 | HF05) ;;
+    *)
+        echo "FIXTURE_CONTRACT_MISMATCH: unknown fixture case '$case_name'" >&2
+        exit 84
+        ;;
+esac
 printf '%s\n' "cargo $*" >>"$trace/cargo.trace"
 printf '%s\n' "cwd=$PWD" >>"$trace/cargo.trace"
+printf '%s\n' "argc=$#" >>"$trace/cargo.trace"
+for index in $(seq 1 $#); do
+    printf 'arg%d=<%s>\n' "$index" "${!index}" >>"$trace/cargo.trace"
+done
 printf '%s\n' "debug=${CARGO_PROFILE_RELEASE_DEBUG:-}" >>"$trace/cargo.trace"
 if [[ "$PWD" != "$root" ]]; then
     echo "FIXTURE_CONTRACT_MISMATCH: cargo cwd $PWD is not the fixture root $root" >&2
@@ -69,10 +80,19 @@ if [[ "${CARGO_PROFILE_RELEASE_DEBUG:-}" != "1" ]]; then
     echo "FIXTURE_CONTRACT_MISMATCH: CARGO_PROFILE_RELEASE_DEBUG is not 1" >&2
     exit 84
 fi
-if [[ "$*" != "build --release -p quervant-core --example pr07_profile" ]]; then
-    echo "FIXTURE_CONTRACT_MISMATCH: unexpected cargo argv: $*" >&2
+# Fixed expected vector, compared element by element (never a joined string).
+expected_cargo=(build --release -p quervant-core --example pr07_profile)
+if [[ $# -ne ${#expected_cargo[@]} ]]; then
+    echo "FIXTURE_CONTRACT_MISMATCH: cargo argc $# != ${#expected_cargo[@]}" >&2
     exit 84
 fi
+for index in "${!expected_cargo[@]}"; do
+    actual_arg="${@:$((index + 1)):1}"
+    if [[ "$actual_arg" != "${expected_cargo[$index]}" ]]; then
+        echo "FIXTURE_CONTRACT_MISMATCH: cargo arg $((index + 1)) '$actual_arg' != '${expected_cargo[$index]}'" >&2
+        exit 84
+    fi
+done
 if [[ "$case_name" == "HF02" ]]; then
     echo "BUILD_REFUSED" >&2
     exit 81
@@ -103,6 +123,13 @@ if [[ -z "$case_name" || -z "$root" || -z "$out" || -z "$trace" ]]; then
     echo "FIXTURE_CONTRACT_MISMATCH: missing fixture environment" >&2
     exit 84
 fi
+case "$case_name" in
+    HF01 | HF02 | HF03 | HF04 | HF05) ;;
+    *)
+        echo "FIXTURE_CONTRACT_MISMATCH: unknown fixture case '$case_name'" >&2
+        exit 84
+        ;;
+esac
 data="$out/perf.data"
 stub_rel="target/release/examples/pr07_profile"
 
@@ -122,11 +149,17 @@ shift
 case "$verb" in
     record)
         printf '%s\n' "record $*" >>"$trace/perf.trace"
-        expected="record -g --call-graph dwarf -o $data -- $stub_rel --workload rare-2k --seconds 20"
-        actual="record $*"
-        if [[ "$actual" != "$expected" ]]; then
-            contract_mismatch "record argv '$actual' != '$expected'"
+        printf '%s\n' "record_argc=$#" >>"$trace/perf.trace"
+        expected_args=(-g --call-graph dwarf -o "$data" -- "$stub_rel" --workload rare-2k --seconds 20)
+        if [[ $# -ne ${#expected_args[@]} ]]; then
+            contract_mismatch "record argc $# != ${#expected_args[@]}"
         fi
+        for index in "${!expected_args[@]}"; do
+            actual_arg="${@:$((index + 1)):1}"
+            if [[ "$actual_arg" != "${expected_args[$index]}" ]]; then
+                contract_mismatch "record arg $((index + 1)) '$actual_arg' != '${expected_args[$index]}'"
+            fi
+        done
         if [[ ! -x "$root/$stub_rel" ]]; then
             contract_mismatch "profile executable is missing at $root/$stub_rel"
         fi
@@ -134,21 +167,27 @@ case "$verb" in
             echo "RECORD_REFUSED" >&2
             exit 82
         fi
-        printf 'fake perf data\n' >"$data"
+        cp "$trace/expected-perf-data.txt" "$data"
         exit 0
         ;;
     report)
         printf '%s\n' "report $*" >>"$trace/perf.trace"
-        expected="report --stdio -i $data"
-        actual="report $*"
-        if [[ "$actual" != "$expected" ]]; then
-            contract_mismatch "report argv '$actual' != '$expected'"
+        printf '%s\n' "report_argc=$#" >>"$trace/perf.trace"
+        expected_args=(--stdio -i "$data")
+        if [[ $# -ne ${#expected_args[@]} ]]; then
+            contract_mismatch "report argc $# != ${#expected_args[@]}"
         fi
+        for index in "${!expected_args[@]}"; do
+            actual_arg="${@:$((index + 1)):1}"
+            if [[ "$actual_arg" != "${expected_args[$index]}" ]]; then
+                contract_mismatch "report arg $((index + 1)) '$actual_arg' != '${expected_args[$index]}'"
+            fi
+        done
         if [[ ! -f "$data" ]]; then
             contract_mismatch "perf data is missing at $data"
         fi
-        if [[ "$(cat "$data")" != "fake perf data" ]]; then
-            contract_mismatch "perf data bytes are not the expected synthetic payload"
+        if ! cmp -s "$data" "$trace/expected-perf-data.txt"; then
+            contract_mismatch "perf data bytes differ from the exact synthetic payload"
         fi
         if [[ "$case_name" == "HF04" ]]; then
             echo "REPORT_REFUSED" >&2
@@ -193,6 +232,9 @@ run_case() {
     fi
     write_fake_cargo "$case_dir/bin"
     write_fake_perf "$case_dir/bin"
+    # The exact prescribed synthetic payloads, written once and compared byte-wise.
+    printf 'fake perf data\n' >"$trace/expected-perf-data.txt"
+    printf 'fake perf report\n' >"$trace/expected-perf-report.txt"
 
     local rc=0
     set +e
@@ -255,9 +297,9 @@ run_case() {
     case "$case_name" in
         HF01)
             [[ -x "$stub" ]] || fail "HF01: profile executable missing or not executable"
-            [[ -f "$data" && "$(cat "$data")" == "fake perf data" ]] \
+            [[ -f "$data" ]] && cmp -s "$data" "$trace/expected-perf-data.txt" \
                 || fail "HF01: perf data bytes are not 'fake perf data'"
-            [[ -f "$report" && "$(cat "$report")" == "fake perf report" ]] \
+            [[ -f "$report" ]] && cmp -s "$report" "$trace/expected-perf-report.txt" \
                 || fail "HF01: report bytes are not 'fake perf report'"
             ;;
         HF02)
@@ -272,14 +314,14 @@ run_case() {
             ;;
         HF04)
             [[ -x "$stub" ]] || fail "HF04: executable should exist"
-            [[ -f "$data" && "$(cat "$data")" == "fake perf data" ]] \
+            [[ -f "$data" ]] && cmp -s "$data" "$trace/expected-perf-data.txt" \
                 || fail "HF04: perf data should hold the successful synthetic payload"
             [[ "$report_state" == "empty" ]] \
                 || fail "HF04: report should exist with zero bytes (observed $report_state)"
             ;;
         HF05)
             [[ -x "$stub" ]] || fail "HF05: executable should exist"
-            [[ -f "$data" && "$(cat "$data")" == "fake perf data" ]] \
+            [[ -f "$data" ]] && cmp -s "$data" "$trace/expected-perf-data.txt" \
                 || fail "HF05: perf data should hold the successful synthetic payload"
             [[ "$report_state" == "empty" ]] \
                 || fail "HF05: empty-report case must produce a zero-byte report (observed $report_state)"

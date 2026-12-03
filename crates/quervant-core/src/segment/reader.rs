@@ -3989,7 +3989,23 @@ mod stored_blocks_reader_tests {
     fn stored_blocks_fault_scope_is_thread_local_and_restores() {
         let _serial = serial();
         let bytes = v2_bytes(300);
+        let expected_ids = [0u64, 299];
         let expected_keys = ["v000000", "v000299"];
+        // Every healthy read must return exactly these physical rows in this order.
+        let assert_rows = |selected: &[(u64, StoredRecord)], context: &str| {
+            assert_eq!(selected.len(), 2, "{context}: two rows");
+            for ((doc_id, row), (want_id, want_key)) in selected
+                .iter()
+                .zip(expected_ids.iter().zip(expected_keys.iter()))
+            {
+                assert_eq!(doc_id, want_id, "{context}: physical doc id");
+                assert_eq!(row.key.as_str(), *want_key, "{context}: logical key");
+                assert!(
+                    row.fields.is_empty(),
+                    "{context}: key-only fixture document"
+                );
+            }
+        };
 
         // The parent owner that will be poisoned. It must stay uninitialized until
         // the injected panic, so every other read uses an independent owner.
@@ -4006,12 +4022,7 @@ mod stored_blocks_reader_tests {
                 let selected = nested
                     .stored_docs_selected(&[0, 299])
                     .expect("nested disabled scope reads");
-                assert_eq!(selected.len(), 2);
-                for ((doc_id, row), key) in selected.iter().zip(expected_keys.iter()) {
-                    assert_eq!(row.key.as_str(), *key);
-                    assert!(row.fields.is_empty(), "key-only fixture document");
-                    let _ = doc_id;
-                }
+                assert_rows(&selected, "nested disabled scope");
                 assert_eq!(nested_state.stored_blocks_state(), Some(true));
             }
             // Dropping the inner guard restored the armed outer value.
@@ -4029,12 +4040,7 @@ mod stored_blocks_reader_tests {
                         let selected = worker
                             .stored_docs_selected(&[0, 299])
                             .expect("worker thread reads while the parent is armed");
-                        assert_eq!(selected.len(), 2);
-                        for ((doc_id, row), key) in selected.iter().zip(expected_keys.iter()) {
-                            assert_eq!(row.key.as_str(), *key);
-                            assert!(row.fields.is_empty(), "key-only fixture document");
-                            let _ = doc_id;
-                        }
+                        assert_rows(&selected, "worker thread");
                         assert_eq!(worker_state.stored_blocks_state(), Some(true));
                     })
                     .join()
@@ -4060,11 +4066,7 @@ mod stored_blocks_reader_tests {
         let (fresh_state, _fresh_budget) = admitted_state(bytes);
         let fresh = SegmentReader::from_shared(Arc::clone(&fresh_state));
         let selected = fresh.stored_docs_selected(&[0, 299]).expect("fresh owner");
-        assert_eq!(selected.len(), 2);
-        for ((doc_id, row), key) in selected.iter().zip(expected_keys.iter()) {
-            assert_eq!(row.key.as_str(), *key);
-            let _ = doc_id;
-        }
+        assert_rows(&selected, "fresh owner after unwind");
         assert_eq!(fresh_state.stored_blocks_state(), Some(true));
     }
 }
