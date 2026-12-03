@@ -26015,6 +26015,8 @@ mod perf07f_tests {
         // Eight primary tied/missing/null/MultiOne rank responses plus the
         // owned-key ExactSet fallbacks.
         q03_rank_shapes();
+        // The duplicate that would otherwise lose Top-K.
+        q03_duplicate_loser();
 
         // The prescribed forced-collision scenario through the bounded F path.
         forced_collision_scenario();
@@ -26239,6 +26241,200 @@ mod perf07f_tests {
             };
             assert_eq!(response, control, "{label}: control parity");
         }
+    }
+
+    /// §7.3.3: a duplicate that would otherwise lose Top-K must still be rejected.
+    fn q03_duplicate_loser() {
+        use crate::search::execute::perf07f_observation as fobs;
+
+        let (_index, snapshot) = stream_index(257);
+        let schema = stream_schema();
+        // Warm the real B proof and B3 identity, and verify the physical key order.
+        {
+            let guard = snapshot.open_segment_reader(0).expect("guard");
+            let reader = guard.reader();
+            let _ = reader
+                .bind_key_identity(&NeverCancel)
+                .expect("binder")
+                .expect("generous budget");
+            let fid = reader.schema().field_id("p").expect("p");
+            let mut cursor = reader
+                .postings(fid, "common")
+                .expect("open")
+                .expect("term")
+                .into_doc_freq();
+            while cursor.next_with(&NeverCancel).expect("clean").is_some() {}
+            for id in 0..257u64 {
+                assert_eq!(
+                    reader.doc_key(id).expect("key").as_str(),
+                    format!("doc-{id:04}"),
+                    "physical key order"
+                );
+            }
+        }
+        let mut request = q02_request(1, true, QueryDemand::NoScores);
+        request.projection = Projection::Fields(Vec::new());
+        let generous = SearchLimits::default();
+
+        // Seed the real private heap through the real compact handler.
+        let plan = unified_plan::compile(
+            &request.query,
+            &schema,
+            &AnalyzerRegistry::builtin(),
+            &generous,
+            &crate::analysis::AnalysisLimits::default(),
+            &NeverCancel,
+        )
+        .expect("compile");
+        let guards = vec![snapshot.open_segment_reader(0).expect("guard")];
+        let reader = guards[0].reader();
+        let ordinal_field = plan
+            .codec
+            .field_id(&request.sort.fields[0].field)
+            .expect("ordinal field");
+        let map = ordinal_ready_from_preparation(
+            snapshot
+                .prepare_keyword_ordinals(ordinal_field, &guards, &NeverCancel)
+                .expect("ordinal preparation"),
+        )
+        .expect("Ready ordinal map");
+        let readers = vec![reader];
+        let live: Vec<crate::segment::live_docs::LiveDocsView<'_>> = vec![
+            snapshot
+                .prepared_effective_live_docs(0, &guards[0])
+                .expect("live view"),
+        ];
+        let mut preparation = MixedWorkMeter::new(u64::MAX, u64::MAX, u64::MAX, &NeverCancel);
+        let synth = super::plan::synthetic_query(&plan);
+        let expansion = {
+            let mut work = SearchWork::shared(&mut preparation);
+            crate::search::expand::expand_query(
+                &readers,
+                &synth,
+                &generous,
+                &mut work,
+                &NeverCancel,
+            )
+            .expect("expansion")
+        };
+        // NoScores needs only the live summary; no statistics pass is required.
+        let live_summary = crate::search::score::prepare_live_summary(&live).expect("live summary");
+        let _ = &plan.scoring_field_ids;
+        let columns = ColumnAccess::open(reader).expect("columns");
+        let bound = columns
+            .bind_keyword_sort_ordinal(ordinal_field)
+            .expect("bind")
+            .expect("ordinal column");
+        let translation = map.bind_segment(&guards[0]).expect("translation");
+        let identity = reader
+            .bind_key_identity(&NeverCancel)
+            .expect("binder")
+            .expect("Ready identity");
+        let mut budget = CandidateBudget::new(&generous);
+        let mut meter = MixedWorkMeter::new(u64::MAX, u64::MAX, u64::MAX, &NeverCancel);
+        let mut scope: Option<SlotMemoryScope<'_>> = None;
+        let mut heap: BinaryHeap<MixedEntry<'_>> = BinaryHeap::new();
+        let mut ordinal_heap_audit = Some(OrdinalHeapAudit::new());
+        let mut compact_hash_audit = CompactHashAudit::new();
+        let mut experiment = super::d3c::State::for_request(
+            request.top_k.limit,
+            TopKDuplicateConfig::default(),
+            &mut budget,
+            &mut scope,
+        )
+        .expect("production experiment mode");
+        for doc_id in [256u64, 255] {
+            consider_compact_ordinal_candidate(
+                &columns,
+                reader.schema(),
+                &request,
+                doc_id,
+                0,
+                0.0,
+                false,
+                None,
+                &bound,
+                &translation,
+                &identity,
+                ordinal_heap_audit.as_mut().expect("audit"),
+                &mut compact_hash_audit,
+                &mut heap,
+                2,
+                &mut budget,
+                &mut scope,
+                &mut experiment,
+            )
+            .expect("seed candidate");
+        }
+        assert_eq!(heap.len(), 2, "two genuine seeded candidates");
+        assert_eq!(budget.global_bytes(), 230, "2 x 115 retained bytes");
+        assert_eq!(
+            heap.peek().expect("worst").hit.key.as_str(),
+            "doc-0255",
+            "the worst retained candidate is doc255"
+        );
+
+        // The bounded producer must still reject the equal key even though it would
+        // lose the Top-K comparison.
+        fobs::reset();
+        let mut total_hits = 0u64;
+        let result = collect_strict_term_ordinal_body::<false, false>(
+            &plan,
+            &request,
+            &readers,
+            &guards,
+            &live,
+            &expansion,
+            None,
+            &live_summary,
+            &map,
+            ordinal_field,
+            false,
+            &generous,
+            &mut meter,
+            &mut budget,
+            &mut scope,
+            &mut heap,
+            &mut ordinal_heap_audit,
+            &mut compact_hash_audit,
+            &mut experiment,
+            &mut total_hits,
+            None,
+            &NeverCancel,
+        );
+        match result {
+            Err(SearchError::CorruptIndex { detail }) => assert_eq!(
+                detail, "duplicate live document key across segments",
+                "exact duplicate diagnosis"
+            ),
+            other => panic!("expected the duplicate diagnosis, got {other:?}"),
+        }
+        let observed = fobs::snapshot();
+        assert_eq!(observed.physical_rows, 257, "all rows decoded");
+        assert_eq!(
+            observed.terminal_eofs, 1,
+            "real EOF before the error returns"
+        );
+        assert_eq!(observed.primary_barriers, 1, "primary completed");
+        assert_eq!(
+            observed.provisional_attempts, 256,
+            "docs 0..=255 attempted, then suppressed"
+        );
+        assert_eq!(
+            observed.provisional_callbacks, 255,
+            "255 successful callbacks"
+        );
+        assert_eq!(observed.tail_callbacks, 0, "no tail after the saved error");
+        assert_eq!(observed.completed_segments, 0);
+        assert_eq!(heap.len(), 2, "the seeded heap is unchanged");
+        assert_eq!(budget.global_bytes(), 230, "retained bytes unchanged");
+
+        // Healthy control without seeding: the public request still succeeds.
+        let healthy = run_stream(&snapshot, &schema, &request).expect("healthy request");
+        assert_eq!(healthy.total_hits, 257);
+        assert_eq!(healthy.hits.len(), 1);
+        assert_eq!(healthy.hits[0].key.as_str(), "doc-0256", "winner");
+        assert_eq!(healthy.hits[0].score, None);
     }
 
     /// A forced fingerprint collision between two documents with *different*
@@ -26626,6 +26822,59 @@ mod perf07f_tests {
             );
         }
 
+        // §8.1 private two-segment rows with the real retained G300.
+        {
+            let (_index, snapshot, schema) = q04_index(false);
+            q04_warm_proof(&snapshot);
+            for index in 0..snapshot.segment_count() {
+                q04_bind(&snapshot, index);
+            }
+            // Byte cap 33195 = 300 + 32896 - 1: the second primary must fail at its
+            // scored admission with the retained seed still counted.
+            let tight = SearchLimits::default()
+                .with_max_total_candidate_bytes(33195)
+                .expect("valid cap");
+            let run = q04_private_two_segment(&snapshot, &schema, tight);
+            match run.result {
+                Err(SearchError::ResourceLimit { limit, requested }) => {
+                    assert_eq!((limit, requested), (33195, 33196), "G300 byte refusal")
+                }
+                other => panic!("expected RL(33195,33196), got {other:?}"),
+            }
+            assert_eq!(
+                run.retained_global_bytes, 222,
+                "the actual heap fell to 222 after replacement"
+            );
+            assert_eq!(run.heap_len, 2, "seed plus replacement retained");
+            let (_before, after) = run.ledger.expect("ledger receipt");
+            assert_eq!(
+                (
+                    after.segment_entries,
+                    after.segment_bytes,
+                    after.outstanding_entries,
+                    after.outstanding_bytes
+                ),
+                (0, 0, 0, 0),
+                "primary cleanup"
+            );
+
+            // The exact 33196 threshold completes both segments.
+            let exact = SearchLimits::default()
+                .with_max_total_candidate_bytes(33196)
+                .expect("valid cap");
+            let run = q04_private_two_segment(&snapshot, &schema, exact);
+            run.result.expect("G300 exact threshold completes");
+            assert_eq!(run.total_hits, 258, "both owners matched");
+            assert_eq!(run.retained_global_bytes, 222, "retained heap bytes");
+            assert_eq!(run.heap_len, 2, "K+1 lookahead");
+            assert_eq!(run.observations.completed_segments, 2);
+            assert_eq!(
+                run.observations.completed_matches,
+                vec![(1, 1), (257, 257)],
+                "252+1 style split over the two genuine owners"
+            );
+        }
+
         // §8.3: a later segment is never entered after an earlier failure.
         {
             let (_index, snapshot, schema) = q04_index(true);
@@ -26670,6 +26919,149 @@ mod perf07f_tests {
                 "recovery total over three owners"
             );
             assert_eq!(recovered.hits[0].key.as_str(), "0256");
+        }
+    }
+
+    /// The §8.1 private two-segment run with a retained incoming candidate.
+    ///
+    /// Executes the canonical manifest order (one-document owner, then the
+    /// 257-document owner) with one shared budget, heap and duplicate state, so the
+    /// second producer's accounting copy forks from the real retained `G_entry`.
+    struct Q04Private {
+        result: SearchResult<()>,
+        total_hits: u64,
+        retained_global_bytes: u64,
+        heap_len: usize,
+        observations: perf07f_observation::Counts,
+        ledger: Option<(
+            super::execute::perf07f_ledger_witness::Snapshot,
+            super::execute::perf07f_ledger_witness::Snapshot,
+        )>,
+    }
+
+    fn q04_private_two_segment(
+        snapshot: &crate::index::ReaderSnapshot,
+        schema: &Schema,
+        limits: SearchLimits,
+    ) -> Q04Private {
+        let request = q04_request();
+        let plan = unified_plan::compile(
+            &request.query,
+            schema,
+            &AnalyzerRegistry::builtin(),
+            &limits,
+            &crate::analysis::AnalysisLimits::default(),
+            &NeverCancel,
+        )
+        .expect("compile");
+        // Canonical manifest order for B1 preparation, as the index requires.
+        let mut guards = Vec::new();
+        for index in 0..snapshot.segment_count() {
+            guards.push(snapshot.open_segment_reader(index).expect("guard"));
+        }
+        let ordinal_field = plan
+            .codec
+            .field_id(&request.sort.fields[0].field)
+            .expect("ordinal field");
+        let map = ordinal_ready_from_preparation(
+            snapshot
+                .prepare_keyword_ordinals(ordinal_field, &guards, &NeverCancel)
+                .expect("ordinal preparation"),
+        )
+        .expect("Ready ordinal map");
+        let readers: Vec<&crate::segment::SegmentReader> =
+            guards.iter().map(|guard| guard.reader()).collect();
+        let live: Vec<crate::segment::live_docs::LiveDocsView<'_>> = (0..snapshot.segment_count())
+            .map(|index| {
+                snapshot
+                    .prepared_effective_live_docs(index, &guards[index])
+                    .expect("live view")
+            })
+            .collect();
+        let mut preparation = MixedWorkMeter::new(u64::MAX, u64::MAX, u64::MAX, &NeverCancel);
+        let synth = super::plan::synthetic_query(&plan);
+        let expansion = {
+            let mut work = SearchWork::shared(&mut preparation);
+            crate::search::expand::expand_query(&readers, &synth, &limits, &mut work, &NeverCancel)
+                .expect("expansion")
+        };
+        let stats = {
+            let mut work = SearchWork::shared(&mut preparation);
+            compute_stats(
+                &readers,
+                &live,
+                &plan.scoring_field_ids,
+                expansion.positive_terms(),
+                &limits,
+                &mut work,
+                &NeverCancel,
+            )
+            .expect("stats")
+        };
+        let live_summary = crate::search::score::prepare_live_summary(&live).expect("live summary");
+        let certificate = UnifiedSearcher::strict_score_certificate(&plan, &stats);
+        let cert = certificate.as_ref().expect("deferred certificate");
+        let mut budget = CandidateBudget::new(&limits);
+        let mut meter = MixedWorkMeter::new(
+            limits.max_total_work_units(),
+            limits.max_typed_work_units(),
+            limits.max_scanned_posting_occurrences(),
+            &NeverCancel,
+        );
+        let mut scope: Option<SlotMemoryScope<'_>> = None;
+        let mut heap: BinaryHeap<MixedEntry<'_>> = BinaryHeap::new();
+        let mut ordinal_heap_audit = Some(OrdinalHeapAudit::new());
+        let mut compact_hash_audit = CompactHashAudit::new();
+        let mut experiment = super::d3c::State::for_request(
+            request.top_k.limit,
+            TopKDuplicateConfig::default(),
+            &mut budget,
+            &mut scope,
+        )
+        .expect("production experiment mode");
+        let mut total_hits = 0u64;
+        perf07f_observation::reset();
+        let ledger_scope = super::execute::perf07f_ledger_witness::Scope::arm();
+        // `collect_strict_term_ordinal_body` iterates every segment exactly once
+        // in canonical manifest order, which is the prescribed execution order for
+        // this fixture (one-document owner first, then the 257-document owner).
+        let result = collect_strict_term_ordinal_body::<true, true>(
+            &plan,
+            &request,
+            &readers,
+            &guards,
+            &live,
+            &expansion,
+            Some(&stats),
+            &live_summary,
+            &map,
+            ordinal_field,
+            false,
+            &limits,
+            &mut meter,
+            &mut budget,
+            &mut scope,
+            &mut heap,
+            &mut ordinal_heap_audit,
+            &mut compact_hash_audit,
+            &mut experiment,
+            &mut total_hits,
+            Some(cert),
+            &NeverCancel,
+        );
+        let retained = budget.global_bytes();
+        let ledger = super::execute::perf07f_ledger_witness::last();
+        let observations = perf07f_observation::snapshot();
+        let heap_len = heap.len();
+        let total = total_hits;
+        drop(ledger_scope);
+        Q04Private {
+            result,
+            total_hits: total,
+            retained_global_bytes: retained,
+            heap_len,
+            observations,
+            ledger,
         }
     }
 
