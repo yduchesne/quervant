@@ -1,49 +1,51 @@
 # PERF-07-F evidence index
 
-## Current terminal campaign (TESTED_F_REVIEW_FIX)
+## Current targeted amendment
 
-Frozen tested source: **`5fbae2866bd6cc608b5ee023aed8eeca54c131ea`**, tree
-**`86d084cdfa1979b043173de93af7b6551197b55e`**.
+Frozen source: **`34fd3a664ae1fff704c92afd95226fab45bed6b4`**, tree
+**`c91c8905ea14a66fde7438925224e310d504b384`**.
 
-Raw receipts: `final-campaign-5fbae28.tar.gz` (archive SHA-256
-`c0a6db392367969b8c4340f27e70f1cac6373cd93a21a23a36c20c98fa426079`), with a
-complete per-member manifest in `final-campaign-members.sha256` (492 members, all
-verified after extraction into a fresh external directory). The archive contains,
-per gate, the exact argv, cwd, source/tree/cleanliness before and after, UTC
-start/end, complete merged output, and the child/tee/source-after/metadata exit
-records produced by `run-local.sh`.
+Raw receipts: `targeted-qa12-qa17-34fd3a6.tar.gz` (SHA-256
+`c9c5ed9b4a67879d44cf81f622100e3160cd3836b87bc733b291603cf710b757`), with a
+complete member manifest in `targeted-qa12-qa17-34fd3a6-members.sha256`
+(112 members, all verified after extraction into a fresh external directory).
 
-Top-level attempt directories inside the archive:
+Members: `perf07f-targeted-tmp/{F12-D,F12-A,F12-M,F12-U,F17-S-HELPER,F17-S-SUITE,F17-H,F17-B,QA01,QA02,LINT-STABLE-CORE,LINT-MSRV-CORE,QA12,QA17}/`,
+each holding argv, cwd, source/tree/cleanliness before and after, UTC start/end,
+complete merged output and the child/tee/source-after/metadata exits.
 
-| Directory | Purpose |
-|---|---|
-| `focused-001/` | readiness: `B0`, `F-INVENTORY`, `F-SET`, `F-I01` |
-| `terminal-001/` | first terminal attempt, frozen at `af6b7fa`; stops at QA03 (see D29) |
-| `terminal-002/` | complete terminal campaign at `5fbae28` |
-| `construction-001/` | RF01 construction session |
-| `terminal-rustfs-001/` | T04/T05/T06 terminal RustFS session |
+Tool provenance for this amendment: stable `rustc 1.98.1 (48a229cea 2026-09-01)`,
+`cargo 1.98.1`, MSRV `rustc 1.85.0 (4d91de4e4 2025-02-17)`, `cargo 1.85.0`,
+`cargo-llvm-cov 0.9.1`, `git 2.43.0`, Bash 5.2.21, Python 3.12.3; `perf` and
+`heaptrack` are both installed, so `test-scripts.sh` skips its two UNAVAILABLE
+branches and reports 108 passed / 0 failed.
 
-## Two preserved nondeterministic observations
+Results: QA12 Lines **94.25 %** (Regions 94.56 %, Functions 89.04 %), zero test
+failures; QA17 108/0 with the five fixture diagnostics HF01 CAPTURED,
+HF02 BUILD_REFUSED, HF03 RECORD_REFUSED, HF04 REPORT_REFUSED, HF05 EMPTY_REPORT.
 
-Both are in pre-existing, non-F test infrastructure, both are preserved rather than
-discarded, and both passed on every repeat within the same environment.
+## Previous campaign (historical)
 
-1. **`terminal-002/QA12` (first all-features coverage run) exited 101.** The
-   pre-existing `search::unified::phase4_tests::phase4_u14_cancellation_unwinds_cleanly`
-   panicked at `segment/reader.rs:1152` (`injected STORED v2 certificate failure`).
-   The cause is the pre-existing `initializer_panic_publishes_nothing_and_poison_fails_closed`
-   reader test, which flips the **process-global** `FAIL_STORED_BLOCKS_BUILD` flag for
-   a window while other tests may concurrently build a STORED certificate. Its
-   `test_serial()` mutex is not taken by the rest of the suite.
-   `terminal-002/QA12-retry` passed with Lines 94.55%.
-2. **`terminal-002/QA17` (first script-suite run) exited 1.** The fake-`perf`
-   fixture reported `fake perf run did not produce perf-report.txt`.
-   `terminal-002/QA17-retry-1` and `QA17-retry-2` both passed 108/0, and the same
-   script passes 108/0 on the untouched `af6b7fa` baseline.
+`final-campaign-5fbae28.tar.gz` (SHA-256
+`c0a6db392367969b8c4340f27e70f1cac6373cd93a21a23a36c20c98fa426079`) holds the
+terminal campaign for `5fbae2866bd6cc608b5ee023aed8eeca54c131ea` under
+`perf07f-campaign-tmp/{focused-001,terminal-001,terminal-002,construction-001,terminal-rustfs-001}/`.
+That archive has **no complete tool-version manifest**; that limitation is recorded
+rather than repaired retroactively.
 
-Neither observation is attributable to the F delta: the F source is identical in both
-runs, the failing bodies are unchanged predecessor tests, and the baseline reproduces
-neither. They remain reported as nondeterministic rather than waived.
+Two attempts in that campaign are preserved as failures rather than rewritten:
+
+- `terminal-001/QA03`–`QA06` failed with `clippy::type_complexity` on all four
+  configurations (including MSRV) before the `PeekActivity` alias.
+- `terminal-002/QA12` and `terminal-002/QA17` failed once each. Their successful
+  retries are `QA12-retry` (Lines **94.24 %**, Regions 94.55 %, Functions 89.04 %)
+  and `QA17-retry-1`/`QA17-retry-2`. Neither historical cause was diagnosed from
+  those receipts; the QA12 cause was identified later and fixed by the targeted
+  amendment above.
+
+Claimed "baseline/candidate QA12 repeats" and a claimed baseline QA17 receipt were
+never retained as files; they are marked unverified and are not used as acceptance
+support.
 
 ## Historical material
 

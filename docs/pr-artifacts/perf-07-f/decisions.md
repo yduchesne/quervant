@@ -135,3 +135,72 @@ requested decision being either (a) authorization to make the pre-existing
 `FAIL_STORED_BLOCKS_BUILD` hook thread-scoped or RAII-restored, and to make the
 fake-`perf` fixture robust, or (b) an explicit documented waiver for these two
 pre-existing infrastructure nondeterminisms.
+
+## D32 — QA12 thread-local fault scope and QA17 isolated fixture (targeted amendment)
+
+Trigger: QA12's preserved failure named `phase4_u14…` panicking at
+`segment/reader.rs:1152` on the process-global `FAIL_STORED_BLOCKS_BUILD` flag, and
+QA17's preserved failure reported only `fake perf run did not produce
+perf-report.txt` with no recoverable cause. Both were classified under D30 as
+nondeterministic pre-existing infrastructure defects with a decision requested.
+
+Decision applied: the user's targeted amendment authorized the two repairs.
+
+- **QA12 (I12-1..I12-4).** `stored_blocks.rs` now holds a thread-local
+  `Cell<bool>` read by `fail_stored_blocks_build()`, and a thread-bound
+  `StoredBlocksBuildFaultGuard` (non-`Send`/`Sync` via `PhantomData<Rc<()>>`) whose
+  `Drop` restores the exact previous value, so nesting and panic unwinding compose.
+  The injection site keeps its position after the initialization mutex and recheck,
+  with the same panic text. The existing initializer-poison test arms the guard
+  inside its `catch_unwind` closure and keeps every same-owner assertion. New
+  regression `stored_blocks_fault_scope_is_thread_local_and_restores` proves: a
+  nested disabled scope reads through a real owner and restores the armed outer
+  value; a worker thread reads successfully while the parent stays armed; the parent
+  then observes the exact injected panic through the real reader path; and a fresh
+  owner publishes after unwinding.
+- **QA17 (I17-1..I17-4).** New `benchmarks/scripts/test-profile-pr07-fixture.sh`
+  copies the real wrapper byte-for-byte into five independent case roots (verified
+  with `cmp`) and drives each with strictly validating fake `cargo`/`perf`
+  executables confined to one owned temporary directory. HF01–HF05 assert the
+  wrapper exit, cargo/record/report invocation counts, executable/data/report state
+  and the distinct `BUILD_REFUSED`, `RECORD_REFUSED`, `REPORT_REFUSED` and
+  `EMPTY_REPORT` classifications, so an empty report can never be accepted as a
+  capture. `A4-T10` calls the helper once, prints its full diagnostics on both
+  outcomes, and keeps a single outer assertion. `profile-pr07.sh` is unchanged.
+
+Candidate: `34fd3a664ae1fff704c92afd95226fab45bed6b4`, tree
+`c91c8905ea14a66fde7438925224e310d504b384`. Targeted gates: QA01/QA02,
+LINT-STABLE-CORE, LINT-MSRV-CORE, QA12 (Lines **94.25 %**, Regions 94.56 %,
+Functions 89.04 %, zero failures) and QA17 (108/0 with all five fixture
+diagnostics) all pass. Per the user's instruction no T01–T06, RF01, service,
+separate workspace-test or default-coverage campaign was rerun; those results remain
+historical evidence at `5fbae28`.
+
+## D33 — Evidence corrections applied with this amendment
+
+1. The historical `QA12-retry` row is corrected to **Lines 94.24 %, Regions
+   94.55 %, Functions 89.04 %**; the earlier record wrongly printed "Lines 94.55 %".
+   QA11's default-features Lines figure remains 94.56 %.
+2. The historical clippy record is corrected: **all four** of QA03–QA06 failed on
+   the first attempt with `clippy::type_complexity`, including both MSRV
+   configurations; all four passed after the `PeekActivity` alias. The earlier
+   "MSRV stayed clean" and "stopped at QA03" wording was wrong.
+3. Checklist receipt links now name real archive members
+   (`perf07f-campaign-tmp/terminal-002/T01/`, `T02/`, `T03/`, the nested
+   `rustfs-terminal-…` and `rustfs-construction-…` session directories, and the new
+   `perf07f-targeted-tmp/*` members). The nonexistent `terminal-002/R01`,
+   `I01`, `EVIDENCE`, `T04` and `focused-001/T01` references are removed; the
+   focused `B0/F-INVENTORY/F-SET/F-I01` receipts stay attributed to `af6b7fa`.
+4. The claimed "five baseline / four candidate QA12 repeats" and the claimed
+   baseline QA17 receipt were **not retained** as files, so they are marked
+   unverified and excluded from acceptance support rather than reconstructed.
+5. The historical archive has **no complete tool-version manifest**; that limitation
+   is recorded. New tool provenance for this amendment is recorded in
+   `evidence/targeted-qa12-qa17-34fd3a6-members.sha256` and the targeted QA12/QA17
+   logs (stable `rustc 1.98.1 (48a229cea 2026-09-01)`, MSRV
+   `rustc 1.85.0 (4d91de4e4 2025-02-17)`, `cargo-llvm-cov 0.9.1`, `git 2.43.0`,
+   Bash 5.2.21, Python 3.12.3; `perf` and `heaptrack` both installed).
+
+Disposition after these repairs: `QA12_QA17_REPAIRED_TARGETED_QA_VERIFIED_PENDING_CI`
+for this user-scoped amendment only. Hosted CI remains unobserved and no merge is
+authorized.

@@ -1023,7 +1023,16 @@ preserved. No format, storage, cursor, public-capability or dependency change is
 introduced. No timing campaign and no speedup claim: PERF-07-I owns timing, G
 owns seeking/visible counts and H owns layout pruning.
 
-Current disposition: **`VERIFICATION_INCOMPLETE` for two gates only**.
+Current disposition: **`QA12_QA17_REPAIRED_TARGETED_QA_VERIFIED_PENDING_CI`** for
+the user-scoped QA12/QA17 amendment. Tested source
+`34fd3a664ae1fff704c92afd95226fab45bed6b4` (tree
+`c91c8905ea14a66fde7438925224e310d504b384`): the STORED-blocks fault injection is
+thread-local with a restoring, thread-bound guard and a new deterministic
+isolation/unwind regression; the fake-profiler fixture is isolated with strict
+command-contract validation and five literal cases. QA01/QA02, focused stable+MSRV
+core lints, QA12 (Lines 94.25%, zero failures) and QA17 (108/0 with HF01-HF05
+diagnostics) pass. Per instruction the broad/service campaigns were not rerun and
+remain historical evidence at `5fbae28`. Hosted CI remains unobserved.
 
 TESTED_F_REVIEW_FIX `5fbae2866bd6cc608b5ee023aed8eeca54c131ea` (tree
 `86d084cdfa1979b043173de93af7b6551197b55e`) passes T01/T02/T03, the RF01
