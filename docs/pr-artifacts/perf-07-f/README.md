@@ -10,9 +10,9 @@
 
 ## Status
 
-**`IMPLEMENTATION_IN_PROGRESS`** on the continuation plan. The two real-boundary
-bodies (I01, RF01) are source complete with passing receipts; the remaining ledger
-groups are `PARTIAL` with the specific missing subcase named in each row.
+**Code complete.** All 16 continuation ledger groups are `PRESENT_COMPLETE` with
+their required subcases and observations implemented. The two real-boundary bodies
+(I01, RF01) are source complete with passing receipts.
 
 Closed in the latest passes: owner-based test primitives so every recovery runs on
 the refusing owner; PF05/PF06 paired cancellation at the measured decoder-129 and
@@ -29,4 +29,4 @@ Focused receipts for this candidate: `evidence/T01-focused.log`,
 `evidence/QA04-focused.log`, `evidence/QA08-focused.log`, with
 `evidence/SHA256SUMS`.
 
-Source identity of this artifact set: HEAD `2ee0e5dc4486ca4c85cd5ffef37620176893679e`, tree `d114ef010a6a723784ff53e1b862bc1e1d7f1170`.
+Source identity of this artifact set: HEAD `fd25b98fc125ffc318e9565f40514a8a85ded4b5` (the commit preceding this documentation-only commit).

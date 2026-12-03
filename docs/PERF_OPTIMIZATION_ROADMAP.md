@@ -1039,12 +1039,11 @@ a response identical to the materialized control; the B and B3 contention and
 poison histories assert ordinary admission misses plus the exact canonical
 diagnosis; and cancellation parity is measured independently for both arms
 (`P` = 536/58/72 Top-K and 527/783 count, equal per arm) and compared at every
-ordinal `1..=P`. Disposition: `IMPLEMENTATION_IN_PROGRESS`. The continuation plan's subcase ledger
-has 14 of 16 groups still `PARTIAL` (additional test subcases and observations
-within the already authorized design); I01 and RF01 are source complete with
-passing receipts. Earlier heads of PR
-[#141](https://github.com/yduchesne/quervant/pull/141) ran hosted CI green; the
-current continuation head has not been polled.
+ordinal `1..=P`. Disposition: `CODE_COMPLETE_PENDING_TERMINAL_QA`. All 16 continuation ledger groups
+are source complete with their prescribed subcases, observations and receipts; the
+remaining work is the terminal qualification campaign on a frozen candidate. Earlier
+heads of PR [#141](https://github.com/yduchesne/quervant/pull/141) ran hosted CI
+green.
 See
 [implementation and verification](pr-artifacts/perf-07-f/implementation-and-verification.md),
 [decisions](pr-artifacts/perf-07-f/decisions.md) and
