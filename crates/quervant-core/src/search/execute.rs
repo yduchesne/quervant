@@ -9666,6 +9666,10 @@ mod perf07f_tests {
         budget.release_global_bytes(300).expect("release global");
         // The strict arm of the same frozen body.
         strict_literal_boundaries();
+        // §6.2.1/§6.2.2 literal rows and the fork invariants.
+        small_count_table();
+        dense_variable_frequency_rows();
+        budget_fork_invariants();
     }
 
     /// One private strict-evaluator run over an owner with a warm proof.
@@ -9788,6 +9792,22 @@ mod perf07f_tests {
             .expect("scanned cap")
             .with_max_total_work_units(pick(work, HARD_MAX_TOTAL_WORK_UNITS))
             .expect("work cap")
+    }
+
+    fn expect_limit_u64(result: SearchResult<u64>, limit: u64, requested: u64, label: &str) {
+        match result {
+            Err(SearchError::ResourceLimit {
+                limit: actual_limit,
+                requested: actual_requested,
+            }) => {
+                assert_eq!(
+                    (actual_limit, actual_requested),
+                    (limit, requested),
+                    "{label}"
+                );
+            }
+            other => panic!("{label}: expected ResourceLimit({limit},{requested}), got {other:?}"),
+        }
     }
 
     fn expect_limit(result: SearchResult<usize>, limit: u64, requested: u64, label: &str) {
@@ -10258,6 +10278,498 @@ mod perf07f_tests {
         assert_eq!(healthy.work, 771);
         assert_eq!(healthy.observations.terminal_eofs, 1);
         assert_eq!(healthy.balances, (0, 0, 0));
+    }
+
+    /// §6.2.1: the small-fixture count table for all three details and G0/G300.
+    fn small_count_table() {
+        let physical_rows = 20usize;
+        let live: Vec<bool> = (0..physical_rows as u64)
+            .map(|doc_id| doc_id % 3 != 0)
+            .collect();
+        assert_eq!(support::expected_matched(&live), 13);
+        for family in [Family::EDocs, Family::EFreq, Family::EPos] {
+            let bytes = support::segment_with_postings(
+                family,
+                physical_rows,
+                &support::unit_frequency_postings(family, physical_rows),
+            );
+            for global in [0u64, 300] {
+                let context = format!("{} G={global}", family.label());
+                // Entry rows.
+                let run = count_with_global(
+                    bytes.clone(),
+                    &live,
+                    12,
+                    u64::MAX,
+                    u64::MAX,
+                    u64::MAX,
+                    global,
+                );
+                expect_limit_u64(run.result, 12, 13, &format!("{context} entries one-under"));
+                assert_eq!(
+                    (run.work, run.scanned),
+                    (40, 20),
+                    "{context} entries one-under"
+                );
+                let run = count_with_global(
+                    bytes.clone(),
+                    &live,
+                    13,
+                    u64::MAX,
+                    u64::MAX,
+                    u64::MAX,
+                    global,
+                );
+                assert_eq!(run.result.expect("entries exact"), 13, "{context}");
+                assert_eq!((run.work, run.scanned), (53, 20), "{context} entries exact");
+                // Byte rows.
+                let run = count_with_global(
+                    bytes.clone(),
+                    &live,
+                    u64::MAX,
+                    global + 207,
+                    u64::MAX,
+                    u64::MAX,
+                    global,
+                );
+                expect_limit_u64(
+                    run.result,
+                    global + 207,
+                    global + 208,
+                    &format!("{context} bytes one-under"),
+                );
+                let run = count_with_global(
+                    bytes.clone(),
+                    &live,
+                    u64::MAX,
+                    global + 208,
+                    u64::MAX,
+                    u64::MAX,
+                    global,
+                );
+                assert_eq!(run.result.expect("bytes exact"), 13, "{context}");
+                assert_eq!((run.work, run.scanned), (53, 20), "{context} bytes exact");
+                // Scanned rows.
+                let run = count_with_global(
+                    bytes.clone(),
+                    &live,
+                    u64::MAX,
+                    u64::MAX,
+                    19,
+                    u64::MAX,
+                    global,
+                );
+                expect_limit_u64(run.result, 19, 20, &format!("{context} scanned one-under"));
+                assert_eq!(
+                    (run.work, run.scanned),
+                    (38, 19),
+                    "{context} scanned one-under"
+                );
+                let run = count_with_global(
+                    bytes.clone(),
+                    &live,
+                    u64::MAX,
+                    u64::MAX,
+                    20,
+                    u64::MAX,
+                    global,
+                );
+                assert_eq!(run.result.expect("scanned exact"), 13, "{context}");
+                // Work rows.
+                let run = count_with_global(
+                    bytes.clone(),
+                    &live,
+                    u64::MAX,
+                    u64::MAX,
+                    u64::MAX,
+                    52,
+                    global,
+                );
+                expect_limit_u64(run.result, 52, 53, &format!("{context} work one-under"));
+                assert_eq!(
+                    (run.work, run.scanned),
+                    (52, 20),
+                    "{context} work one-under"
+                );
+                let run = count_with_global(
+                    bytes.clone(),
+                    &live,
+                    u64::MAX,
+                    u64::MAX,
+                    u64::MAX,
+                    53,
+                    global,
+                );
+                assert_eq!(run.result.expect("work exact"), 13, "{context}");
+                assert_eq!((run.work, run.scanned), (53, 20), "{context} work exact");
+            }
+        }
+    }
+
+    /// A count attempt with an explicit incoming global reservation.
+    #[allow(clippy::too_many_arguments)]
+    fn count_with_global(
+        bytes: Vec<u8>,
+        live: &[bool],
+        entries: u64,
+        byte_cap: u64,
+        scanned: u64,
+        work: u64,
+        global: u64,
+    ) -> CountAttempt {
+        let limits = limits_with(entries, byte_cap, scanned, work);
+        let reader = SegmentReader::open_with_test_access_budget(bytes, u64::MAX / 4)
+            .expect("budgeted fixture reader");
+        let id = field_id(&reader);
+        let mut budget = CandidateBudget::new(&limits);
+        if global > 0 {
+            budget
+                .reserve_global_bytes(global)
+                .expect("retained global");
+        }
+        let mut meter = MixedWorkMeter::new(
+            limits.max_total_work_units(),
+            limits.max_typed_work_units(),
+            limits.max_scanned_posting_occurrences(),
+            &NeverCancel,
+        );
+        perf07f_observation::reset();
+        crate::segment::postings::perf07b_observation::reset();
+        let result = count_single_term_bounded_with(
+            &reader,
+            id,
+            "common",
+            live,
+            &mut budget,
+            &mut meter,
+            &NeverCancel,
+        );
+        CountAttempt {
+            proof: crate::segment::postings::perf07b_observation::counts(),
+            result,
+            observations: perf07f_observation::snapshot(),
+            work: meter.total_used(),
+            scanned: meter.scanned_used(),
+            balances: (
+                budget.segment_entries(),
+                budget.segment_bytes(),
+                budget.global_bytes(),
+            ),
+        }
+    }
+
+    /// §6.2.2: the dense variable-frequency peak and one-under rows.
+    fn dense_variable_frequency_rows() {
+        let all_live = support::live_all(257);
+        let masked = support::masked_live(257);
+        // Exact peaks for the frequency/positional family (tf = 1 + i%3).
+        for (
+            label,
+            live,
+            scanned,
+            work,
+            count_entries,
+            count_bytes,
+            strict_entries,
+            strict_bytes,
+        ) in [
+            (
+                "freq all-live",
+                &all_live,
+                513u64,
+                1027u64,
+                257u64,
+                4112u64,
+                771u64,
+                32896u64,
+            ),
+            ("freq masked", &masked, 513, 1023, 253, 4048, 759, 32384),
+        ] {
+            let owner = support::count_segment(Family::EPos, 257);
+            let run = count_with_global(owner.clone(), live, u64::MAX, u64::MAX, scanned, work, 0);
+            assert_eq!(
+                run.result.expect(label),
+                support::expected_matched(live),
+                "{label}"
+            );
+            assert_eq!(
+                (run.work, run.scanned),
+                (work, scanned),
+                "{label}: exact peak"
+            );
+            assert_eq!(run.balances, (0, 0, 0), "{label}: cleanup");
+            // Exact count entry and byte peaks.
+            let run = count_with_global(
+                owner.clone(),
+                live,
+                count_entries,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                0,
+            );
+            assert_eq!(
+                run.result.expect("count entries exact"),
+                support::expected_matched(live),
+                "{label}: entries {count_entries}"
+            );
+            let run = count_with_global(
+                owner.clone(),
+                live,
+                count_entries - 1,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                0,
+            );
+            expect_limit_u64(run.result, count_entries - 1, count_entries, label);
+            let run = count_with_global(
+                owner.clone(),
+                live,
+                u64::MAX,
+                count_bytes,
+                u64::MAX,
+                u64::MAX,
+                0,
+            );
+            assert_eq!(
+                run.result.expect("count bytes exact"),
+                support::expected_matched(live),
+                "{label}: bytes {count_bytes}"
+            );
+            let run = count_with_global(
+                owner.clone(),
+                live,
+                u64::MAX,
+                count_bytes - 1,
+                u64::MAX,
+                u64::MAX,
+                0,
+            );
+            expect_limit_u64(run.result, count_bytes - 1, count_bytes, label);
+            // Exact strict entry and byte peaks.
+            let run = run_strict(
+                owner.clone(),
+                live.clone(),
+                limits_with(strict_entries, u64::MAX, u64::MAX, u64::MAX),
+                None,
+            );
+            assert_eq!(
+                run.result.expect("strict entries exact"),
+                support::expected_matched(live) as usize,
+                "{label}: strict entries"
+            );
+            let run = run_strict(
+                owner.clone(),
+                live.clone(),
+                limits_with(strict_entries - 1, u64::MAX, u64::MAX, u64::MAX),
+                None,
+            );
+            expect_limit(run.result, strict_entries - 1, strict_entries, label);
+            let run = run_strict(
+                owner.clone(),
+                live.clone(),
+                limits_with(u64::MAX, strict_bytes, u64::MAX, u64::MAX),
+                None,
+            );
+            assert_eq!(
+                run.result.expect("strict bytes exact"),
+                support::expected_matched(live) as usize,
+                "{label}: strict bytes"
+            );
+            let run = run_strict(
+                owner,
+                live.clone(),
+                limits_with(u64::MAX, strict_bytes - 1, u64::MAX, u64::MAX),
+                None,
+            );
+            expect_limit(run.result, strict_bytes - 1, strict_bytes, label);
+        }
+        // Strict byte exact with G300 (33196 / 32684).
+        for (label, live, cap) in [
+            ("strict G300 all-live", &all_live, 33196u64),
+            ("strict G300 masked", &masked, 32684),
+        ] {
+            let owner = support::count_segment(Family::EPos, 257);
+            let run = run_strict(
+                owner.clone(),
+                live.clone(),
+                limits_with(u64::MAX, cap, u64::MAX, u64::MAX),
+                Some(300),
+            );
+            assert_eq!(
+                run.result.expect(label),
+                support::expected_matched(live) as usize,
+                "{label}"
+            );
+            let run = run_strict(
+                owner,
+                live.clone(),
+                limits_with(u64::MAX, cap - 1, u64::MAX, u64::MAX),
+                Some(300),
+            );
+            expect_limit(run.result, cap - 1, cap, label);
+        }
+
+        // Docs: scanned equals the posting count and work is 2P + N.
+        for (label, live, work) in [
+            ("docs all-live", &all_live, 771u64),
+            ("docs masked", &masked, 767),
+        ] {
+            let owner = support::count_segment(Family::EDocs, 257);
+            let run = count_with_global(owner, live, u64::MAX, u64::MAX, 257, work, 0);
+            assert_eq!(
+                run.result.expect(label),
+                support::expected_matched(live),
+                "{label}"
+            );
+            assert_eq!((run.work, run.scanned), (work, 257), "{label}: peak");
+        }
+        // One-under caps with their exact prior work and scan.
+        {
+            let owner = support::count_segment(Family::EPos, 257);
+            let run = count_with_global(owner, &all_live, u64::MAX, u64::MAX, 512, u64::MAX, 0);
+            expect_limit_u64(run.result, 512, 513, "freq scanned one-under");
+            assert_eq!((run.work, run.scanned), (767, 511), "freq scanned prior");
+        }
+        {
+            let owner = support::count_segment(Family::EDocs, 257);
+            let run = count_with_global(owner, &all_live, u64::MAX, u64::MAX, 256, u64::MAX, 0);
+            expect_limit_u64(run.result, 256, 257, "docs scanned one-under");
+            assert_eq!((run.work, run.scanned), (512, 256), "docs scanned prior");
+        }
+        // Strict one-under work caps at 1026/1022 with prior work 770.
+        for (label, live, cap, requested) in [
+            ("strict work all-live", &all_live, 1026u64, 1027u64),
+            ("strict work masked", &masked, 1022, 1023),
+        ] {
+            let owner = support::count_segment(Family::EPos, 257);
+            let run = run_strict(
+                owner,
+                live.clone(),
+                limits_with(u64::MAX, u64::MAX, u64::MAX, cap),
+                None,
+            );
+            expect_limit(run.result, cap, requested, label);
+            assert_eq!(run.work, 770, "{label}: prior work");
+        }
+        // Count byte exact peaks with G300 (4412 / 4348).
+        for (label, live, cap) in [
+            ("freq count G300 all-live", &all_live, 4412u64),
+            ("freq count G300 masked", &masked, 4348),
+        ] {
+            let owner = support::count_segment(Family::EPos, 257);
+            let run =
+                count_with_global(owner.clone(), live, u64::MAX, cap, u64::MAX, u64::MAX, 300);
+            assert_eq!(
+                run.result.expect(label),
+                support::expected_matched(live),
+                "{label}"
+            );
+            let run = count_with_global(owner, live, u64::MAX, cap - 1, u64::MAX, u64::MAX, 300);
+            expect_limit_u64(run.result, cap - 1, cap, label);
+        }
+        // N != M exact and one-under work rows.
+        let dead = [0u64, 3, 6, 9, 12, 15, 18, 20, 21, 22];
+        let live: Vec<bool> = (0..40u64).map(|id| !dead.contains(&id)).collect();
+        let owner = support::segment_with_postings(
+            support::STRICT_FAMILY,
+            40,
+            &support::unit_postings(&(0..20).collect::<Vec<u64>>()),
+        );
+        let run = count_with_global(owner.clone(), &live, u64::MAX, u64::MAX, u64::MAX, 70, 0);
+        assert_eq!(run.result.expect("N!=M work exact"), 13);
+        assert_eq!((run.work, run.scanned), (70, 20));
+        let run = count_with_global(owner.clone(), &live, u64::MAX, u64::MAX, u64::MAX, 69, 0);
+        expect_limit_u64(run.result, 69, 70, "N!=M work one-under");
+        assert_eq!(run.work, 69, "N!=M consumed");
+        let run = run_strict(
+            owner,
+            live,
+            limits_with(u64::MAX, u64::MAX, u64::MAX, 69),
+            None,
+        );
+        expect_limit(run.result, 69, 70, "N!=M strict work one-under");
+        assert_eq!(run.work, 40, "N!=M strict consumed");
+    }
+
+    /// §6.2.2: the checked-overflow and fork contract on the private structs.
+    fn budget_fork_invariants() {
+        use crate::search::limits::SearchLimits as Limits;
+        let limits = Limits::default();
+        // A saturated copy forks and preserves every field.
+        let mut saturated = CandidateBudget::new(&limits);
+        saturated.max_segment_entries = u64::MAX;
+        saturated.max_total_bytes = u64::MAX;
+        saturated.global_bytes = u64::MAX;
+        let fork = saturated
+            .fork_for_bounded_segment_accounting()
+            .expect("saturated fork");
+        assert_eq!(
+            (
+                fork.max_segment_entries,
+                fork.max_total_bytes,
+                fork.global_bytes,
+                fork.segment_entries,
+                fork.segment_bytes
+            ),
+            (u64::MAX, u64::MAX, u64::MAX, 0, 0)
+        );
+        let mut accounting = fork;
+        {
+            let mut ledger = SegmentCandidateLedger::new(&mut accounting).expect("ledger");
+            match ledger.reserve(1, 1) {
+                Err(SearchError::ResourceLimit { limit, requested }) => assert_eq!(
+                    (limit, requested),
+                    (u64::MAX, u64::MAX),
+                    "saturated reserve overflow"
+                ),
+                other => panic!("saturated reserve: got {other:?}"),
+            }
+        }
+        assert_eq!(
+            (
+                accounting.segment_entries(),
+                accounting.segment_bytes(),
+                accounting.global_bytes()
+            ),
+            (0, 0, u64::MAX),
+            "the overflow leaves the copy unchanged"
+        );
+        // A valid copy preserves caps and G and starts clean.
+        let mut valid = CandidateBudget::new(&limits_with(39, 1964, u64::MAX, u64::MAX));
+        valid.reserve_global_bytes(300).expect("global");
+        let fork = valid
+            .fork_for_bounded_segment_accounting()
+            .expect("valid fork");
+        assert_eq!(
+            (
+                fork.max_segment_entries,
+                fork.max_total_bytes,
+                fork.global_bytes,
+                fork.segment_entries,
+                fork.segment_bytes
+            ),
+            (39, 1964, 300, 0, 0)
+        );
+        // Non-zero segment balances reject the fork by exact typed detail.
+        for (entries, bytes) in [(1u64, 0u64), (0, 1)] {
+            let mut dirty = CandidateBudget::new(&limits);
+            dirty.segment_entries = entries;
+            dirty.segment_bytes = bytes;
+            match dirty.fork_for_bounded_segment_accounting() {
+                Err(SearchError::CorruptIndex { detail }) => assert_eq!(
+                    detail, "candidate ledger was not released before a new segment",
+                    "dirty fork detail"
+                ),
+                Err(other) => panic!("dirty fork: unexpected error {other:?}"),
+                Ok(_) => panic!("dirty fork must be rejected"),
+            }
+            assert_eq!(
+                (dirty.segment_entries, dirty.segment_bytes),
+                (entries, bytes)
+            );
+        }
     }
 
     /// §4.2.2 compact positional terminal controls.
