@@ -204,3 +204,43 @@ historical evidence at `5fbae28`.
 Disposition after these repairs: `QA12_QA17_REPAIRED_TARGETED_QA_VERIFIED_PENDING_CI`
 for this user-scoped amendment only. Hosted CI remains unobserved and no merge is
 authorized.
+
+## D34 — QA12/QA17 narrowing fixes and evidence corrections (review round 2)
+
+Trigger: review of the first targeted amendment found three omissions, all inside
+the new test/helper rather than the repair design.
+
+Applied:
+
+1. **QA12 regression.** The three healthy-read cases now share one assertion helper
+   that checks the exact returned physical doc ids `[0, 299]`, the logical keys
+   `v000000`/`v000299` and an empty stored-field map in **every** case, including the
+   fresh-owner recovery after unwinding. The previous version discarded `doc_id` in
+   all three loops and skipped the empty-fields check in the fresh-owner case. The
+   guard implementation is unchanged.
+2. **QA17 fixture exactness.** The fake tools now compare the argument **count** and
+   each element against fixed Bash arrays (`expected_cargo`, `expected_args`) instead
+   of joined `$*` strings, so one argument carrying the whole command is rejected;
+   the synthetic payloads and reports are compared with `cmp -s` against prescribed
+   `printf` output instead of `$(cat …)`, so a missing or extra trailing newline is
+   rejected; and both fakes accept only the explicit `HF01`–`HF05` whitelist,
+   otherwise emitting `FIXTURE_CONTRACT_MISMATCH` and exit 84. `profile-pr07.sh` is
+   unchanged. The two rejected-shape behaviours were demonstrated directly
+   (argc 6 accepted / argc 1 rejected; extra- and missing-newline payloads rejected;
+   exact bytes accepted).
+3. **Evidence corrections.** The nonexistent `terminal-002/EVIDENCE` receipt is
+   removed; the `I01`, `RF01` and `EVIDENCE` focused/terminal cells now name real
+   archive members; `commands.tsv` QA11 Regions is corrected 94.78 % → **94.81 %**
+   (its Lines 94.56 % was already right); the new amendment publishes an **original**
+   `tool-versions.txt` capture instead of prose-only provenance; and every ledger
+   receipt reference is mechanically checked against the archive manifests.
+
+Source change invalidation (§6.4): the new frozen candidate is
+`003d9a5477fa88dfd78d9f2e9bd8a6b0f45d09eb` (tree
+`63cb180d85ec4287980472558aa7848c6bfc2eeb`). Only the affected groups were rerun:
+F12-D/F12-A/F12-M/F12-U, F17-S-HELPER/F17-S-SUITE/F17-H/F17-B, QA01/QA02,
+LINT-STABLE-CORE/LINT-MSRV-CORE, QA12 (Lines 94.24 %, Regions 94.56 %, Functions
+89.04 %, zero failures) and QA17 (108/0 with HF01–HF05). No T01–T06, RF01, service,
+separate workspace-test or default-coverage campaign was rerun; those remain
+historical evidence at `5fbae28`. The previous targeted attempt at `34fd3a6` is
+preserved as a superseded archive rather than deleted.

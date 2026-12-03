@@ -4,7 +4,7 @@
 
 **QA12_QA17_REPAIRED_TARGETED_QA_VERIFIED_PENDING_CI** (user-scoped amendment).
 
-The StoredBlocks fault hook is now thread-local with an RAII, thread-bound guard, and the fake-profiler fixture is an isolated five-case harness with strict contract validation. Targeted QA passes on `34fd3a6`: QA01/QA02, focused core lints (stable + MSRV), QA12 with Lines 94.25% and zero test failures, and QA17 with 108/0 and the HF01-HF05 diagnostics. Per instruction, no T01-T06, RF01, service, separate workspace-test or default-coverage campaign was rerun; those remain historical evidence at `5fbae28`.
+The StoredBlocks fault hook is now thread-local with an RAII, thread-bound guard, and the fake-profiler fixture is an isolated five-case harness with strict contract validation. Targeted QA passes on `003d9a5`: QA01/QA02, focused core lints (stable + MSRV), QA12 with Lines 94.24% and zero test failures, and QA17 with 108/0 and the HF01-HF05 diagnostics. Per instruction, no T01-T06, RF01, service, separate workspace-test or default-coverage campaign was rerun; those remain historical evidence at `5fbae28`.
 
 TESTED_F_REVIEW_FIX is `5fbae2866bd6cc608b5ee023aed8eeca54c131ea` (tree
 `86d084cdfa1979b043173de93af7b6551197b55e`). T01/T02/T03, the RF01 construction

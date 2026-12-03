@@ -1,28 +1,38 @@
 # PERF-07-F evidence index
 
-## Current targeted amendment
+## Current targeted amendment (tightened)
 
-Frozen source: **`34fd3a664ae1fff704c92afd95226fab45bed6b4`**, tree
-**`c91c8905ea14a66fde7438925224e310d504b384`**.
+Frozen source: **`003d9a5477fa88dfd78d9f2e9bd8a6b0f45d09eb`**, tree
+**`63cb180d85ec4287980472558aa7848c6bfc2eeb`**. This candidate tightens the QA12
+regression's id/field assertions and the QA17 fixture's argument, payload and case
+checks.
 
-Raw receipts: `targeted-qa12-qa17-34fd3a6.tar.gz` (SHA-256
-`c9c5ed9b4a67879d44cf81f622100e3160cd3836b87bc733b291603cf710b757`), with a
-complete member manifest in `targeted-qa12-qa17-34fd3a6-members.sha256`
-(112 members, all verified after extraction into a fresh external directory).
+Raw receipts: `targeted-qa12-qa17-003d9a5.tar.gz` (SHA-256
+`05e79aa75ef1bba0e826d7f46da990c28cfd64cf6fea642bd26cf0758f8e0c31`), with a
+complete member manifest in `targeted-qa12-qa17-003d9a5-members.sha256`
+(113 members, all verified after extraction into a fresh external directory).
+It includes `perf07f-targeted-tmp/tool-versions.txt`, an **original capture** of the
+actual `rustc`/`cargo`/`llvm-cov`/`git`/`bash`/`python3` version commands and the
+`perf`/`heaptrack` locations, taken on this candidate (UTC timestamp, source head and
+tree, and cwd recorded in its header).
 
 Members: `perf07f-targeted-tmp/{F12-D,F12-A,F12-M,F12-U,F17-S-HELPER,F17-S-SUITE,F17-H,F17-B,QA01,QA02,LINT-STABLE-CORE,LINT-MSRV-CORE,QA12,QA17}/`,
 each holding argv, cwd, source/tree/cleanliness before and after, UTC start/end,
 complete merged output and the child/tee/source-after/metadata exits.
 
-Tool provenance for this amendment: stable `rustc 1.98.1 (48a229cea 2026-09-01)`,
-`cargo 1.98.1`, MSRV `rustc 1.85.0 (4d91de4e4 2025-02-17)`, `cargo 1.85.0`,
-`cargo-llvm-cov 0.9.1`, `git 2.43.0`, Bash 5.2.21, Python 3.12.3; `perf` and
-`heaptrack` are both installed, so `test-scripts.sh` skips its two UNAVAILABLE
-branches and reports 108 passed / 0 failed.
+Results on this candidate: QA12 Lines **94.24 %** (Regions 94.56 %, Functions
+89.04 %), zero test failures; QA17 108/0 with the five fixture diagnostics HF01
+CAPTURED, HF02 BUILD_REFUSED, HF03 RECORD_REFUSED, HF04 REPORT_REFUSED, HF05
+EMPTY_REPORT.
 
-Results: QA12 Lines **94.25 %** (Regions 94.56 %, Functions 89.04 %), zero test
-failures; QA17 108/0 with the five fixture diagnostics HF01 CAPTURED,
-HF02 BUILD_REFUSED, HF03 RECORD_REFUSED, HF04 REPORT_REFUSED, HF05 EMPTY_REPORT.
+## Superseded targeted attempt
+
+`targeted-qa12-qa17-34fd3a6.tar.gz` (SHA-256
+`c9c5ed9b4a67879d44cf81f622100e3160cd3836b87bc733b291603cf710b757`, 112 members) is
+the earlier targeted attempt at `34fd3a6`. It is preserved unchanged: its QA12/QA17
+runs passed, but its new regression discarded the returned doc ids in the healthy
+reads and its fixture compared arguments as joined strings and payloads through
+`$(cat ...)`. Its results are not the current acceptance record.
 
 ## Previous campaign (historical)
 

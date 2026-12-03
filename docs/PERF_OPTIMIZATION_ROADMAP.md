@@ -1025,12 +1025,12 @@ owns seeking/visible counts and H owns layout pruning.
 
 Current disposition: **`QA12_QA17_REPAIRED_TARGETED_QA_VERIFIED_PENDING_CI`** for
 the user-scoped QA12/QA17 amendment. Tested source
-`34fd3a664ae1fff704c92afd95226fab45bed6b4` (tree
-`c91c8905ea14a66fde7438925224e310d504b384`): the STORED-blocks fault injection is
+`003d9a5477fa88dfd78d9f2e9bd8a6b0f45d09eb` (tree
+`63cb180d85ec4287980472558aa7848c6bfc2eeb`): the STORED-blocks fault injection is
 thread-local with a restoring, thread-bound guard and a new deterministic
 isolation/unwind regression; the fake-profiler fixture is isolated with strict
 command-contract validation and five literal cases. QA01/QA02, focused stable+MSRV
-core lints, QA12 (Lines 94.25%, zero failures) and QA17 (108/0 with HF01-HF05
+core lints, QA12 (Lines 94.24%, zero failures) and QA17 (108/0 with HF01-HF05
 diagnostics) pass. Per instruction the broad/service campaigns were not rerun and
 remain historical evidence at `5fbae28`. Hosted CI remains unobserved.
 

@@ -16,11 +16,11 @@ not assign an old TESTED_F or TESTED_F_FIX identity to newly changed tests.
 | Previous published reports | Archived exactly as of `0a05d7ee4b2c0dd69577e2623a2ace898dafc66c` |
 | Integrated repair source | `4a2379c6c97c8a031e372b0734028fe026967236`, tree `5e79789d204443f1e4c97f207dfcd4514b16ba2c`; reviewer implementation source, not a terminal-frozen campaign |
 | Focused verification of repaired source | PASS: all12 F bodies, default features, Rust1.85.0, serial; production library check PASS. See `evidence/reviewer-focused-4a2379c.tar.gz`. |
-| **TESTED_QA12_QA17_FIX** | **`34fd3a664ae1fff704c92afd95226fab45bed6b4`, tree `c91c8905ea14a66fde7438925224e310d504b384`** — QA12/QA17 repair candidate, verified from a clean isolated worktree |
+| **TESTED_QA12_QA17_FIX** | **`003d9a5477fa88dfd78d9f2e9bd8a6b0f45d09eb`, tree `63cb180d85ec4287980472558aa7848c6bfc2eeb`** — QA12/QA17 repair candidate (tightened after review), verified from a clean isolated worktree |
 | Previous tested source | `5fbae2866bd6cc608b5ee023aed8eeca54c131ea`, tree `86d084cdfa1979b043173de93af7b6551197b55e` — identity of the historical broad campaign receipts |
-| Terminal local acceptance | Historical: T01/T02/T03 PASS; QA01–QA11, QA13–QA19 PASS; QA12/QA17 failed once each and passed on retry. Targeted amendment: QA01/QA02, focused stable+MSRV core lints, QA12 (Lines 94.25 %, zero failures) and QA17 (108/0, HF01–HF05 diagnostics) PASS |
+| Terminal local acceptance | Historical: T01/T02/T03 PASS; QA01–QA11, QA13–QA19 PASS; QA12/QA17 failed once each and passed on retry. Targeted amendment: QA01/QA02, focused stable+MSRV core lints, QA12 (Lines 94.24 %, zero failures) and QA17 (108/0, HF01–HF05 diagnostics) PASS |
 | Terminal real-service acceptance | Historical only (not rerun per instruction): RF01 construction PASS; T04/T05/T06 PASS with pairs (1,1),(2,2),(1,1) and exact-ID cleanup |
-| Whole-workspace Lines coverage | Historical: 94.56 % default (QA11), 94.24 % all-features (QA12-retry). Targeted amendment: 94.25 % all features (QA12-T) |
+| Whole-workspace Lines coverage | Historical: 94.56 % default (QA11), 94.24 % all-features (QA12-retry). Targeted amendment: 94.24 % all features (QA12-T) |
 | Hosted CI for the repaired source | Not polled (per the verification plan) |
 | Roadmap / PR completion | Not DONE; not ready for completion claims |
 
