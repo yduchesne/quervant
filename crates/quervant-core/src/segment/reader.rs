@@ -347,6 +347,7 @@ pub(crate) mod b3_forced_hash {
     }
 
     /// Clear every forced override for this thread.
+    #[allow(dead_code)] // Used by scoped arms that do not go through `Scope`.
     pub(crate) fn reset() {
         OVERRIDES.with(|cell| cell.borrow_mut().clear());
     }
