@@ -1058,7 +1058,7 @@ See
 [decisions](pr-artifacts/perf-07-f/decisions.md) and
 [command receipts](pr-artifacts/perf-07-f/commands.tsv).
 
-### PERF-07-G status — certified block seeking and conservative exact counting (source implemented; local verification pending CI)
+### PERF-07-G status — certified block seeking and conservative exact counting (locally accepted; hosted CI pending)
 
 **Implemented on `dev/perf-07-g` on top of `3f0fa2d` (merged PERF-07-F).**
 G adds one additive low-level capability and validates the existing conservative
@@ -1087,6 +1087,17 @@ structure. No timing, latency or public-query speedup claim is made: PERF-07-H o
 query-level candidate pruning/layout and logical accounting integration, and
 PERF-07-I owns qualification.
 
-Current disposition: **`PERF07_G_LOCAL_ACCEPTANCE_COMPLETE_PENDING_CI`** once the
-terminal gate table below is complete. Evidence lives in
+Current disposition: **`PERF07_G_LOCAL_ACCEPTANCE_COMPLETE_PENDING_CI`**. Tested
+source `a5a58deadc03b09e9965b6627bbcc389101b85cd` (tree
+`287e5f20d99a75aaf1c732a93361cab7f0f1f64b`), `BASE_G`
+`3f0fa2d6d330e2091c64d7463a9fc2251281e8aa`. All twenty-four terminal gates pass:
+ten G bodies serial and parallel, 20 PERF-07-B bodies, 12 PERF-07-F bodies, the
+existing real-filesystem F lifecycle (`48/1260/32/4/1`), both formatting and all
+four Clippy toolchain/feature regimes, four whole-workspace test regimes
+(2883/2928/2883/2928 passed, zero failures), whole-workspace Lines coverage
+**94.62%** default and **94.30%** all features, both doc builds, `bench --no-run`,
+the 108-test script suite and a clean `git diff --check` delta. One earlier attempt
+failed only `DOC01` on whitespace in the plan copy; it is preserved and the complete
+campaign was rerun. Hosted CI remains unobserved; PERF-07-H and PERF-07-I keep their
+ownership unchanged. Evidence lives in
 [the G artifacts](pr-artifacts/perf-07-g/README.md).

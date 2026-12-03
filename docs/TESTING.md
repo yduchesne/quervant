@@ -421,7 +421,7 @@ runner modes are `construction` (the single RF01 body) and `terminal` (T04, T05
 and T06); `run-rustfs.sh` also validates source identity before and after each
 gate and proves task-container absence before exiting.
 
-## PERF-07-G certified block seeking test harness (source implemented; local acceptance pending CI)
+## PERF-07-G certified block seeking test harness (locally accepted; hosted CI pending)
 
 The ten frozen library bodies are registered with the `perf07g_` prefix:
 

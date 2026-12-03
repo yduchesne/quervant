@@ -1,0 +1,29 @@
+item_id	required_contract_or_rows	implemented_status	focused_status	focused_receipt	terminal_status	terminal_receipt	disposition	notes_or_decision_id
+P01	public advance/advance_with on DocFreqPostingsReader with documented physical-id semantics	IMPLEMENTED	PASS	terminal-002/G-SERIAL	PASS	terminal-002/G-SERIAL	ACCEPTED	-
+P02	lean current state table (pair/EOF/cancel/error/unwind/cached shortcut)	IMPLEMENTED	PASS	S02	PASS	terminal-002/G-SERIAL	ACCEPTED	-
+P03	monotonic committed-skip flag initialised in all three constructors	IMPLEMENTED	PASS	S02, S03	PASS	terminal-002/G-SERIAL	ACCEPTED	-
+P04	target offer only for clean CertifiedDocFreq + split framing; admission from prior_clean	IMPLEMENTED	PASS	S01, S03, S04	PASS	terminal-002/G-SERIAL	ACCEPTED	-
+P05	upper-bound floor search over the borrowed validated directory	IMPLEMENTED	PASS	S01, S03, I01	PASS	terminal-002/G-SERIAL	ACCEPTED	-
+P06	copied-reader preparation with checked offsets/deltas and atomic commit	IMPLEMENTED	PASS	S01, S02, S05	PASS	terminal-002/G-SERIAL	ACCEPTED	-
+P07	narrow split terminal frequency exception gated on certified + actual jump	IMPLEMENTED	PASS	S02, S05	PASS	terminal-002/G-SERIAL	ACCEPTED	-
+P08	no format/cache/writer/query/count integration; production paths unchanged	IMPLEMENTED	PASS	source audit; REG-B; REG-F	PASS	terminal-002/REG-B, terminal-002/REG-F	ACCEPTED	grep audit: every `.advance(` call site is a test
+S01	fresh seek results, decode bounds, probe/jump/skip/poll literals, sequential reference	IMPLEMENTED	PASS	S01	PASS	terminal-002/G-SERIAL	ACCEPTED	families=3 rows=48
+S02	current, conversion, interleaving, terminal proof	IMPLEMENTED	PASS	S02	PASS	terminal-002/G-SERIAL	ACCEPTED	conversions=4 sequences=1
+S03	families, lengths, raw/unbound, siblings, limits	IMPLEMENTED	PASS	S03	PASS	terminal-002/G-SERIAL	ACCEPTED	rows=576
+S04	genuine proof histories, budgets, refusal, FIFO, contention, poison	IMPLEMENTED	PASS	S04	PASS	terminal-002/G-SERIAL	ACCEPTED	histories=18
+S05	six corruption rows with exact typed errors, early-target tail, forced/full controls	IMPLEMENTED	PASS	S05	PASS	terminal-002/G-SERIAL	ACCEPTED	faults=6 early=1 full=1 forced=1 control=1
+S06	cancellation arms, unwind and forward-only retry	IMPLEMENTED	PASS	S06	PASS	terminal-002/G-SERIAL	ACCEPTED	arms=9 unwind=1
+C01	conservative all-live/masked counts with every §7.3 literal	IMPLEMENTED	PASS	C01	PASS	terminal-002/G-SERIAL	ACCEPTED	all_live=257 masked=252 work=1541/1534 scanned=513 peak=257/252
+C02	exact refusal values and same-owner recovery	IMPLEMENTED	PASS	C02	PASS	terminal-002/G-SERIAL	ACCEPTED	arms=14 recovery=2
+Q01	filtered public CountOnly fallback with reference control	IMPLEMENTED	PASS	Q01	PASS	terminal-002/G-SERIAL	ACCEPTED	term=257,252 range=128,126 reference=equal
+I01	real filesystem seek and visibility lifecycle	IMPLEMENTED	PASS	I01	PASS	terminal-002/G-SERIAL	ACCEPTED	PERF07G_I01_PASS marker
+R01	READY_G predicate with one boolean per condition	RECORDED	NOT APPLICABLE	READY_G.md	PASS	terminal-002 (all gates)	ACCEPTED	hosted CI unobserved
+R02	ten registered bodies only	IMPLEMENTED	PASS	G-LIST	PASS	terminal-002/G-LIST	ACCEPTED	10 tests, 0 benchmarks
+R03	existing B regression inventory (20 bodies)	NOT APPLICABLE	PASS	REG-B	PASS	terminal-002/REG-B	ACCEPTED	20 passed
+R04	existing F regression inventory (12 bodies)	NOT APPLICABLE	PASS	REG-F	PASS	terminal-002/REG-F	ACCEPTED	12 passed
+R05	existing real-filesystem F lifecycle and marker	NOT APPLICABLE	PASS	REG-FS	PASS	terminal-002/REG-FS	ACCEPTED	48/1260/32/4/1
+D01	ARCHITECTURE seek-contract section	IMPLEMENTED	NOT APPLICABLE	docs/ARCHITECTURE.md	PASS	terminal-002/DOC01	ACCEPTED	marked local verification pending, then updated
+D02	roadmap G scope and honest status	IMPLEMENTED	NOT APPLICABLE	docs/PERF_OPTIMIZATION_ROADMAP.md	PASS	terminal-002/DOC01	ACCEPTED	-
+D03	TESTING G body map and real-boundary applicability	IMPLEMENTED	NOT APPLICABLE	docs/TESTING.md	PASS	terminal-002/DOC01	ACCEPTED	-
+E01	receipt runner copied with only the four allowed substitutions	IMPLEMENTED	PASS	bash -n; every gate receipt	PASS	terminal-002	ACCEPTED	byte-identical after substitution
+E02	evidence archive, member checksums, extraction verification	IMPLEMENTED	NOT APPLICABLE	evidence/terminal-a5a58de-members.sha256	PASS	verified extraction (413/413)	ACCEPTED	-
