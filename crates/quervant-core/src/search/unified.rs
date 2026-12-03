@@ -25616,6 +25616,184 @@ mod perf07f_tests {
         }
     }
 
+    /// Borrowed, already-prepared inputs for one private strict experiment.
+    ///
+    /// Prepared exactly once and reused by both parity arms (§3.4); it is a plain
+    /// borrowed view over locals in the enclosing scope, never a self-referential
+    /// struct.
+    struct PreparedStrict<'a> {
+        plan: &'a crate::search::unified_plan::UnifiedPlan,
+        request: &'a UnifiedRequest,
+        guards: &'a [crate::index::GuardedSegmentReader],
+        readers: &'a [&'a crate::segment::SegmentReader],
+        live: &'a [crate::segment::live_docs::LiveDocsView<'a>],
+        expansion: &'a crate::search::expand::Expansion,
+        stats: Option<&'a crate::search::score::SnapshotStats<'a>>,
+        live_summary: &'a crate::search::score::SnapshotLiveSummary,
+        map: &'a std::sync::Arc<crate::index::SnapshotKeywordOrdinals>,
+        ordinal_field: u32,
+        limits: SearchLimits,
+        certificate: Option<crate::search::score::DeferredBm25<'a, 'a>>,
+    }
+
+    /// Prepare once, then let `body` run any number of parity arms over the same
+    /// borrowed prepared inputs.
+    fn with_prepared_strict<R>(
+        snapshot: &crate::index::ReaderSnapshot,
+        schema: &Schema,
+        request: &UnifiedRequest,
+        limits: SearchLimits,
+        body: impl FnOnce(&PreparedStrict<'_>) -> R,
+    ) -> R {
+        let plan = unified_plan::compile(
+            &request.query,
+            schema,
+            &AnalyzerRegistry::builtin(),
+            &limits,
+            &crate::analysis::AnalysisLimits::default(),
+            &NeverCancel,
+        )
+        .expect("compile");
+        // Warm each owner's real B3 identity and certified positional proof once,
+        // before the shared preparation, so both arms see genuinely Ready owners.
+        for index in 0..snapshot.segment_count() {
+            let guard = snapshot.open_segment_reader(index).expect("guard");
+            let reader = guard.reader();
+            let _ = reader
+                .bind_key_identity(&NeverCancel)
+                .expect("binder")
+                .expect("generous budget admits the directory");
+            let fid = reader.schema().field_id("p").expect("p");
+            let mut cursor = reader
+                .postings(fid, "common")
+                .expect("open")
+                .expect("term")
+                .into_doc_freq();
+            while cursor.next_with(&NeverCancel).expect("clean").is_some() {}
+        }
+        let mut guards = Vec::new();
+        for index in 0..snapshot.segment_count() {
+            guards.push(snapshot.open_segment_reader(index).expect("guard"));
+        }
+        let ordinal_field = plan
+            .codec
+            .field_id(&request.sort.fields[0].field)
+            .expect("ordinal field");
+        let map = ordinal_ready_from_preparation(
+            snapshot
+                .prepare_keyword_ordinals(ordinal_field, &guards, &NeverCancel)
+                .expect("ordinal preparation"),
+        )
+        .expect("Ready ordinal map");
+        let readers: Vec<&crate::segment::SegmentReader> =
+            guards.iter().map(|guard| guard.reader()).collect();
+        let live: Vec<crate::segment::live_docs::LiveDocsView<'_>> = (0..snapshot.segment_count())
+            .map(|index| {
+                snapshot
+                    .prepared_effective_live_docs(index, &guards[index])
+                    .expect("live view")
+            })
+            .collect();
+        let mut preparation = MixedWorkMeter::new(u64::MAX, u64::MAX, u64::MAX, &NeverCancel);
+        let synth = super::plan::synthetic_query(&plan);
+        let expansion = {
+            let mut work = SearchWork::shared(&mut preparation);
+            crate::search::expand::expand_query(&readers, &synth, &limits, &mut work, &NeverCancel)
+                .expect("expansion")
+        };
+        let stats = {
+            let mut work = SearchWork::shared(&mut preparation);
+            compute_stats(
+                &readers,
+                &live,
+                &plan.scoring_field_ids,
+                expansion.positive_terms(),
+                &limits,
+                &mut work,
+                &NeverCancel,
+            )
+            .expect("stats")
+        };
+        let live_summary = crate::search::score::prepare_live_summary(&live).expect("live summary");
+        let certificate = UnifiedSearcher::strict_score_certificate(&plan, &stats);
+        let prepared = PreparedStrict {
+            plan: &plan,
+            request,
+            guards: &guards,
+            readers: &readers,
+            live: &live,
+            expansion: &expansion,
+            stats: Some(&stats),
+            live_summary: &live_summary,
+            map: &map,
+            ordinal_field,
+            limits,
+            certificate,
+        };
+        body(&prepared)
+    }
+
+    /// Run one parity arm over already-prepared inputs with a fresh meter, budget,
+    /// heap, audits, duplicate state, cancellation meter and total-hit counter.
+    fn collect_prepared(prepared: &PreparedStrict<'_>, cancel: &dyn Cancellation) -> PrivateStrict {
+        let plan = prepared.plan;
+        let mut budget = CandidateBudget::new(&prepared.limits);
+        let mut meter = MixedWorkMeter::new(
+            prepared.limits.max_total_work_units(),
+            prepared.limits.max_typed_work_units(),
+            prepared.limits.max_scanned_posting_occurrences(),
+            cancel,
+        );
+        let mut scope: Option<SlotMemoryScope<'_>> = None;
+        let mut heap: BinaryHeap<MixedEntry<'_>> = BinaryHeap::new();
+        let mut ordinal_heap_audit = Some(OrdinalHeapAudit::new());
+        let mut compact_hash_audit = CompactHashAudit::new();
+        let mut experiment = super::d3c::State::for_request(
+            prepared.request.top_k.limit,
+            TopKDuplicateConfig::default(),
+            &mut budget,
+            &mut scope,
+        )
+        .expect("production experiment mode");
+        let mut total_hits = 0u64;
+        perf07f_observation::reset();
+        let cert = prepared.certificate.as_ref();
+        let result = collect_strict_term_ordinal_body::<true, true>(
+            plan,
+            prepared.request,
+            prepared.readers,
+            prepared.guards,
+            prepared.live,
+            prepared.expansion,
+            prepared.stats,
+            prepared.live_summary,
+            prepared.map,
+            prepared.ordinal_field,
+            false,
+            &prepared.limits,
+            &mut meter,
+            &mut budget,
+            &mut scope,
+            &mut heap,
+            &mut ordinal_heap_audit,
+            &mut compact_hash_audit,
+            &mut experiment,
+            &mut total_hits,
+            cert,
+            cancel,
+        );
+        PrivateStrict {
+            result,
+            work: meter.total_used(),
+            scanned: meter.scanned_used(),
+            total_hits,
+            retained_global_bytes: budget.global_bytes(),
+            heap_len: heap.len(),
+            observations: perf07f_observation::snapshot(),
+            prepared: true,
+        }
+    }
+
     /// §6.3: the PF limit and candidate-fault rows in both arms through the
     /// private collector with identical prepared inputs.
     fn private_strict_paired_faults() {
@@ -25627,30 +25805,23 @@ mod perf07f_tests {
         let request = stream_request("p", QueryDemand::Legacy, 10);
         let generous = pf_limits(u64::MAX, u64::MAX, u64::MAX, u64::MAX);
 
-        let run = |limits: SearchLimits, fault: bool| {
-            let _hook = fault.then(|| fobs::CandidateFaultGuard::arm(0));
-            let forward =
-                private_strict_collect(&snapshot, &schema, &request, limits, &NeverCancel);
-            (
-                forward.result.map(|_| ()),
-                forward.work,
-                forward.scanned,
-                forward.total_hits,
-                forward.observations,
-            )
-        };
-        let run_control = |limits: SearchLimits, fault: bool| {
-            let _materialized = fobs::ForceMaterializedGuard::arm();
-            let _hook = fault.then(|| fobs::CandidateFaultGuard::arm(0));
-            let forward =
-                private_strict_collect(&snapshot, &schema, &request, limits, &NeverCancel);
-            (
-                forward.result.map(|_| ()),
-                forward.work,
-                forward.scanned,
-                forward.total_hits,
-                forward.observations,
-            )
+        // Prepare once per row and run both arms over the same borrowed inputs.
+        let run_pair = |limits: SearchLimits, fault: bool| {
+            with_prepared_strict(&snapshot, &schema, &request, limits, |prepared| {
+                let run_arm = |materialized: bool| {
+                    let _materialized_guard = materialized.then(fobs::ForceMaterializedGuard::arm);
+                    let _hook = fault.then(|| fobs::CandidateFaultGuard::arm(0));
+                    let forward = collect_prepared(prepared, &NeverCancel);
+                    (
+                        forward.result.map(|_| ()),
+                        forward.work,
+                        forward.scanned,
+                        forward.total_hits,
+                        forward.observations,
+                    )
+                };
+                (run_arm(false), run_arm(true))
+            })
         };
 
         // PF01-PF04: an earlier primary limit wins over the candidate fault in both
@@ -25681,8 +25852,8 @@ mod perf07f_tests {
                 32896,
             ),
         ] {
-            let (f, f_work, f_scanned, _, f_obs) = run(limits, true);
-            let (m, m_work, m_scanned, _, _) = run_control(limits, true);
+            let ((f, f_work, f_scanned, _, f_obs), (m, m_work, m_scanned, _, _)) =
+                run_pair(limits, true);
             match f {
                 Err(SearchError::ResourceLimit {
                     limit: actual_limit,
@@ -25708,15 +25879,16 @@ mod perf07f_tests {
             assert_eq!(f_obs.completed_segments, 0, "{label}: no completed segment");
         }
         // The literal PF01 prior work and PF02 pre-N work.
-        let (_r, work, scanned, _, _) = run(pf_limits(u64::MAX, u64::MAX, 256, u64::MAX), true);
+        let ((_r, work, scanned, _, _), _) =
+            run_pair(pf_limits(u64::MAX, u64::MAX, 256, u64::MAX), true);
         assert_eq!((work, scanned), (512, 256), "PF01 prior work");
-        let (_r, work, _, _, _) = run(pf_limits(u64::MAX, u64::MAX, u64::MAX, 770), true);
+        let ((_r, work, _, _, _), _) = run_pair(pf_limits(u64::MAX, u64::MAX, u64::MAX, 770), true);
         assert_eq!(work, 514, "PF02 pre-N work");
 
         // PF07: with generous limits the primary and binder succeed, so the held
         // candidate error is returned identically by both arms.
-        let (f, f_work, f_scanned, _, f_obs) = run(generous, true);
-        let (m, m_work, m_scanned, _, _) = run_control(generous, true);
+        let ((f, f_work, f_scanned, _, f_obs), (m, m_work, m_scanned, _, _)) =
+            run_pair(generous, true);
         for (arm, result) in [("F", &f), ("control", &m)] {
             match result {
                 Err(SearchError::CorruptIndex { detail }) => assert_eq!(
@@ -25750,8 +25922,7 @@ mod perf07f_tests {
 
         // PF08: no fault, both arms return the same complete typed success, and the
         // complete healthy public response matches the control.
-        let (f, f_work, f_scanned, f_hits, f_obs) = run(generous, false);
-        let (m, ..) = run_control(generous, false);
+        let ((f, f_work, f_scanned, f_hits, f_obs), (m, ..)) = run_pair(generous, false);
         f.expect("PF08 F arm healthy");
         m.expect("PF08 control arm healthy");
         assert_eq!((f_work, f_scanned, f_hits), (771, 257, 257), "PF08 totals");
@@ -28090,6 +28261,23 @@ mod perf07f_tests {
         )
         .expect("compile");
         // Canonical manifest order for B1 preparation, as the index requires.
+        // Warm each owner's real B3 identity and certified positional proof once,
+        // before the shared preparation, so both arms see genuinely Ready owners.
+        for index in 0..snapshot.segment_count() {
+            let guard = snapshot.open_segment_reader(index).expect("guard");
+            let reader = guard.reader();
+            let _ = reader
+                .bind_key_identity(&NeverCancel)
+                .expect("binder")
+                .expect("generous budget admits the directory");
+            let fid = reader.schema().field_id("p").expect("p");
+            let mut cursor = reader
+                .postings(fid, "common")
+                .expect("open")
+                .expect("term")
+                .into_doc_freq();
+            while cursor.next_with(&NeverCancel).expect("clean").is_some() {}
+        }
         let mut guards = Vec::new();
         for index in 0..snapshot.segment_count() {
             guards.push(snapshot.open_segment_reader(index).expect("guard"));
