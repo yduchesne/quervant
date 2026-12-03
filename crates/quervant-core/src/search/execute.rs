@@ -2275,7 +2275,6 @@ pub(crate) mod perf07f_observation {
 
     impl ForceMaterializedGuard {
         #[allow(dead_code)] // Consumed by the PERF-07-F differential bodies.
-        #[allow(dead_code)] // Consumed by the PERF-07-F cleanup-assertion bodies.
         pub(crate) fn arm() -> Self {
             let previous = FORCE_MATERIALIZED.with(|cell| cell.replace(true));
             Self { previous }
