@@ -27874,6 +27874,162 @@ mod perf07f_tests {
         use crate::search::execute::perf07f_observation as fobs;
         let registry = AnalyzerRegistry::builtin();
 
+        // BATCH: the real two-slot batch executor.
+        {
+            use crate::contract::batch::{BatchBudget, BatchQueryRequest, PerQueryOutcome};
+            use crate::contract::budget::BudgetKind;
+            let limits = crate::contract::budget::Budgets::new()
+                .with(BudgetKind::QueriesPerBatch, 2)
+                .expect("queries per batch")
+                .with(BudgetKind::BatchAggregate, 1_000_000_000)
+                .expect("batch aggregate")
+                .with(BudgetKind::BatchMemoryBytes, 1_000_000_000)
+                .expect("batch memory")
+                .with(BudgetKind::BatchResponseBytes, 1_000_000_000)
+                .expect("batch response");
+            let policy = crate::contract::budget::BudgetPolicy::new(
+                limits.clone(),
+                Budgets::new(),
+                Budgets::new(),
+                Budgets::new(),
+            );
+            let mut scored = crate::contract::batch::QueryRequest::new(
+                stream_request("p", QueryDemand::NoScores, 10).query,
+            );
+            scored.demand = QueryDemand::NoScores;
+            scored.sort = Sort::new(vec![SortField::new("rank", SortDirection::Asc)]);
+            scored.projection = Projection::Fields(vec![
+                "d".to_owned(),
+                "f".to_owned(),
+                "p".to_owned(),
+                "rank".to_owned(),
+            ]);
+            // A CountOnly slot requires a zero result window.
+            let mut counted = crate::contract::batch::QueryRequest::new(
+                stream_request("p", QueryDemand::CountOnly, 0).query,
+            );
+            counted.demand = QueryDemand::CountOnly;
+            counted.top_k = TopK { limit: 0 };
+            counted.projection = Projection::Fields(Vec::new());
+            let batch = BatchQueryRequest::new(
+                vec![scored, counted],
+                None,
+                BatchBudget::new(2).with_limits(limits),
+            );
+            fobs::reset();
+            let response = crate::search::batch::execute_batch(
+                snapshot,
+                schema,
+                &registry,
+                SearchLimits::default(),
+                &batch,
+                &policy,
+                &crate::contract::capability::CapabilitySet::new(),
+                &NeverCancel,
+            )
+            .expect("batch request");
+            let results = response.results();
+            assert_eq!(results.len(), 2, "two batch slots");
+            let mut totals = Vec::new();
+            for (index, outcome) in results.iter().enumerate() {
+                match outcome {
+                    PerQueryOutcome::Success(slot) => {
+                        assert_eq!(slot.total_hits, 253, "batch slot {index} total");
+                        totals.push(slot.total_hits);
+                    }
+                    other => panic!("batch slot {index}: expected success, got {other:?}"),
+                }
+            }
+            assert_eq!(totals, vec![253, 253], "both slots match the exact total");
+            match &results[0] {
+                PerQueryOutcome::Success(slot) => {
+                    assert_eq!(slot.hits.len(), 10, "slot 0 page");
+                    assert_eq!(
+                        slot.hits
+                            .iter()
+                            .map(|hit| hit.key.as_str().to_owned())
+                            .collect::<Vec<_>>(),
+                        vec![
+                            "doc-0257", "doc-0254", "doc-0253", "doc-0252", "doc-0251", "doc-0250",
+                            "doc-0249", "doc-0248", "doc-0247", "doc-0246"
+                        ],
+                        "slot 0 first ten"
+                    );
+                    for hit in &slot.hits {
+                        assert_eq!(hit.score, None, "slot 0 scoreless");
+                    }
+                    assert!(slot.aggregation.is_none(), "slot 0 aggregate");
+                    assert!(slot.next_cursor.is_none(), "naked batch has no cursor");
+                }
+                other => panic!("slot 0: {other:?}"),
+            }
+            match &results[1] {
+                PerQueryOutcome::Success(slot) => {
+                    assert!(slot.hits.is_empty(), "slot 1 no hits");
+                    assert!(slot.next_cursor.is_none(), "slot 1 no cursor");
+                    assert!(slot.aggregation.is_none(), "slot 1 aggregate");
+                }
+                other => panic!("slot 1: {other:?}"),
+            }
+            assert_no_bounded_execution("BATCH");
+        }
+
+        // AGG: retained Count aggregation over the same G2 snapshot.
+        {
+            use crate::contract::aggregation::{Aggregate, Aggregation, AggregationMetricValue};
+            let aggregation = Aggregation {
+                aggregates: vec![Aggregate::count()],
+                ..Aggregation::default()
+            };
+            let request =
+                UnifiedRequest::count_only(stream_request("p", QueryDemand::CountOnly, 0).query);
+            let searcher =
+                UnifiedSearcher::new(snapshot, schema, &registry, SearchLimits::default());
+            let mut meter = crate::search::batch_meter::BatchExecutionMeter::new(
+                1_000_000_000,
+                1_000_000_000,
+                1_000_000_000,
+            );
+            fobs::reset();
+            let (response, retained) = searcher
+                .search_with_batch_aggregation_retained(
+                    &request,
+                    Some(&aggregation),
+                    &Budgets::new(),
+                    &NeverCancel,
+                    &mut meter,
+                )
+                .expect("aggregation search");
+            assert_eq!(response.total_hits, 253, "AGG total");
+            assert_eq!(response.generation, Some(2), "AGG generation");
+            assert_eq!(response.view_ordinal, 0, "AGG view");
+            assert!(response.hits.is_empty(), "AGG no hits");
+            assert!(response.next_cursor.is_none(), "AGG no cursor");
+            let groups = response
+                .aggregation
+                .as_ref()
+                .expect("AGG result")
+                .groups
+                .as_slice();
+            assert_eq!(groups.len(), 1, "AGG exactly one group");
+            assert_eq!(groups[0].key, vec![0u8], "AGG canonical empty key");
+            assert!(groups[0].components.is_empty(), "AGG no components");
+            assert!(groups[0].frequencies.is_none(), "AGG no frequencies");
+            assert_eq!(
+                groups[0].metrics,
+                vec![AggregationMetricValue::Count(253)],
+                "AGG exact Count(253)"
+            );
+            assert!(retained > 0, "AGG retained bytes are positive");
+            meter.memory.release_memory(retained).expect("release");
+            assert_eq!(
+                meter.memory.current(),
+                0,
+                "AGG retained memory returns to zero"
+            );
+            assert_no_bounded_execution("AGG");
+        }
+
         // LEX: the direct relevance API.
         fobs::reset();
         let lexical = crate::search::LexicalSearcher::new(
