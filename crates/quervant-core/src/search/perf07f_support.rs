@@ -1396,3 +1396,58 @@ pub(crate) fn epos_container(payload: Vec<u8>) -> Vec<u8> {
 pub(crate) fn epos_canonical_container() -> Vec<u8> {
     epos_container(EposFraming::canonical().payload.clone())
 }
+
+/// A real single-segment stream corpus with the four fixed deletions applied.
+pub(crate) fn stream_deleted_index() -> (Index, Arc<crate::index::ReaderSnapshot>) {
+    let directory: Arc<dyn Directory> = Arc::new(MemoryDirectory::new());
+    let schema = stream_schema();
+    let registry = AnalyzerRegistry::builtin();
+    let limits = crate::index::IndexLimits::new()
+        .with_max_pending_docs(100_000)
+        .with_max_pending_bytes(64 * 1024 * 1024);
+    {
+        let index = Index::create_with_limits(
+            Arc::clone(&directory),
+            schema.clone(),
+            registry.clone(),
+            limits.clone(),
+        )
+        .expect("create");
+        let mut writer = index.writer().expect("writer");
+        for position in 0..257usize {
+            writer.insert(stream_document(position)).expect("insert");
+        }
+        writer.commit().expect("commit");
+    }
+    let index = Index::open_with_limits(
+        Arc::clone(&directory),
+        schema.clone(),
+        registry.clone(),
+        limits.clone(),
+    )
+    .expect("reopen");
+    {
+        let keys: Vec<DocumentKey> = [127usize, 128, 255, 256]
+            .iter()
+            .map(|id| DocumentKey::new(format!("doc-{id:04}")).expect("key"))
+            .collect();
+        let mut writer = index.writer().expect("writer");
+        writer
+            .delete_keys_for_retention(&keys, "perf07f-stream-deleted")
+            .expect("delete");
+        writer.commit().expect("commit deletes");
+    }
+    let reopened =
+        Index::open_with_limits(directory, schema, registry, limits).expect("reopen deletes");
+    let snapshot = reopened.snapshot();
+    (reopened, snapshot)
+}
+
+/// The independent BM25 expression used by the Q02/Q05 oracles.
+pub(crate) fn bm25_oracle(tf: u64, dl: u64, df: u64, n: u64, total_length: u64) -> f64 {
+    let avgdl = total_length as f64 / n as f64;
+    let idf = (1.0_f64 + (n as f64 - df as f64 + 0.5) / (df as f64 + 0.5)).ln();
+    let tf = tf as f64;
+    let dl = dl as f64;
+    0.0_f64 + (idf * (tf * (1.2 + 1.0)) / (tf + 1.2 * (1.0 - 0.75 + 0.75 * dl / avgdl)))
+}

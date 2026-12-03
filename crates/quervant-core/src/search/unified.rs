@@ -24983,6 +24983,9 @@ mod perf07f_tests {
         assert_eq!(warmed.total_hits, 257);
         assert_eq!(warmed.hits.len(), 10);
 
+        // The full independent complete-response matrix (§7.2).
+        q02_full_matrix();
+
         let noscores = stream_request("p", QueryDemand::NoScores, 10);
         perf07f_observation::reset();
         let streamed = run_stream(&snapshot, &schema, &noscores).expect("streamed NoScores");
@@ -25149,6 +25152,330 @@ mod perf07f_tests {
         assert_eq!(healthy.hits.len(), 10);
         // The literal §5.5 private paired-fault schedule.
         paired_fault_schedule();
+    }
+
+    /// One Q02 expectation row.
+    struct Q02Expectation {
+        ids: Vec<u64>,
+        /// Physical common postings decoded by the producer.
+        p_rows: u64,
+        /// The committed generation this fixture view belongs to.
+        generation: u64,
+        n: u64,
+        df: u64,
+        total_length: u64,
+        tf_dl: fn(u64) -> (u64, u64),
+        text: fn(u64) -> String,
+    }
+
+    fn dense_expectation(deleted: bool) -> Q02Expectation {
+        Q02Expectation {
+            ids: (0..257u64)
+                .filter(|id| !(deleted && matches!(id, 127 | 128 | 255 | 256)))
+                .collect(),
+            p_rows: 257,
+            generation: if deleted { 2 } else { 1 },
+            n: if deleted { 253 } else { 257 },
+            df: if deleted { 253 } else { 257 },
+            total_length: if deleted { 505 } else { 513 },
+            tf_dl: |id| (1 + id % 3, 1 + id % 3),
+            text: |id| vec!["common"; (1 + id % 3) as usize].join(" "),
+        }
+    }
+
+    fn n_ne_m_expectation() -> Q02Expectation {
+        Q02Expectation {
+            ids: vec![1, 2, 4, 5, 7, 8, 10, 11, 13, 14, 16, 17, 19],
+            p_rows: 20,
+            generation: 2,
+            n: 30,
+            df: 13,
+            total_length: 30,
+            tf_dl: |_| (1, 1),
+            text: |_| "common".to_owned(),
+        }
+    }
+
+    fn q02_request(k: usize, ascending: bool, demand: QueryDemand) -> UnifiedRequest {
+        let mut request = stream_request("p", demand, k);
+        request.sort = Sort::new(vec![SortField::new(
+            "rank",
+            if ascending {
+                SortDirection::Asc
+            } else {
+                SortDirection::Desc
+            },
+        )]);
+        request.projection = Projection::Fields(vec![
+            "d".to_owned(),
+            "f".to_owned(),
+            "p".to_owned(),
+            "rank".to_owned(),
+        ]);
+        request
+    }
+
+    fn q02_expected_fields(expectation: &Q02Expectation, id: u64) -> Vec<(String, FieldValues)> {
+        let text = (expectation.text)(id);
+        vec![
+            (
+                "d".to_owned(),
+                FieldValues::Single(FieldValue::Text(text.clone())),
+            ),
+            (
+                "f".to_owned(),
+                FieldValues::Single(FieldValue::Text(text.clone())),
+            ),
+            ("p".to_owned(), FieldValues::Single(FieldValue::Text(text))),
+            (
+                "rank".to_owned(),
+                FieldValues::Single(FieldValue::Keyword(format!("r{:06}", 512 - id))),
+            ),
+        ]
+    }
+
+    /// Execute and verify one complete Q02 response against the literal oracle.
+    #[allow(clippy::too_many_arguments)]
+    fn q02_row(
+        snapshot: &crate::index::ReaderSnapshot,
+        schema: &Schema,
+        expectation: &Q02Expectation,
+        k: usize,
+        ascending: bool,
+        demand: QueryDemand,
+        streamed: bool,
+        label: &str,
+    ) -> crate::search::UnifiedResponse {
+        let request = q02_request(k, ascending, demand);
+        let mut ordered = expectation.ids.clone();
+        ordered.sort_unstable();
+        if ascending {
+            ordered.reverse();
+        }
+        let expected: Vec<u64> = ordered.iter().copied().take(k).collect();
+
+        perf07f_observation::reset();
+        crate::segment::postings::perf07b_observation::reset();
+        let response = run_stream(snapshot, schema, &request)
+            .unwrap_or_else(|error| panic!("{label}: request failed: {error:?}"));
+        let observed = perf07f_observation::snapshot();
+        if streamed {
+            assert_eq!(observed.topk_admissions, 1, "{label}: F admission");
+            assert_eq!(observed.materialized_leaf_entries, 0, "{label}: no builder");
+            assert_eq!(
+                observed.physical_rows, expectation.p_rows,
+                "{label}: P physical rows"
+            );
+            assert_eq!(
+                observed.decoder_next_calls,
+                expectation.p_rows + 1,
+                "{label}: P+1 calls"
+            );
+            assert_eq!(observed.terminal_eofs, 1, "{label}: one EOF");
+            assert_eq!(observed.primary_barriers, 1, "{label}: barrier");
+            assert_eq!(observed.completed_segments, 1, "{label}: completed");
+            assert!(
+                observed.max_live_block_rows <= 128,
+                "{label}: bounded block"
+            );
+            let positions = crate::segment::postings::perf07b_observation::counts();
+            assert_eq!(
+                positions.position_varints, 0,
+                "{label}: zero position reads"
+            );
+            assert_eq!(positions.position_bytes, 0);
+        } else {
+            assert_eq!(observed.topk_admissions, 0, "{label}: no F admission");
+        }
+
+        // Literal generation/view/total and no aggregation.
+        assert_eq!(
+            response.generation,
+            Some(expectation.generation),
+            "{label}: generation"
+        );
+        assert_eq!(response.view_ordinal, 0, "{label}: view");
+        assert!(response.aggregation.is_none(), "{label}: aggregate");
+        assert_eq!(response.total_hits, expectation.df, "{label}: total");
+        assert_eq!(response.hits.len(), expected.len(), "{label}: page size");
+
+        for (hit, id) in response.hits.iter().zip(expected.iter()) {
+            assert_eq!(
+                hit.key.as_str(),
+                format!("doc-{id:04}"),
+                "{label}: identity"
+            );
+            assert_eq!(
+                hit.fields,
+                q02_expected_fields(expectation, *id),
+                "{label}: projection"
+            );
+            match demand {
+                QueryDemand::NoScores => assert_eq!(hit.score, None, "{label}: no score"),
+                _ => {
+                    let (tf, dl) = (expectation.tf_dl)(*id);
+                    let expected_score = crate::search::perf07f_support::bm25_oracle(
+                        tf,
+                        dl,
+                        expectation.df,
+                        expectation.n,
+                        expectation.total_length,
+                    );
+                    assert_eq!(
+                        hit.score.expect("scored").to_bits(),
+                        expected_score.to_bits(),
+                        "{label}: score bits"
+                    );
+                }
+            }
+        }
+
+        // Cursor semantics: presence only when more hits remain.
+        if expected.len() == k && (k as u64) < expectation.df {
+            let cursor = response.next_cursor.as_ref().expect("token");
+            assert_eq!(cursor.snapshot_binding(), snapshot.binding_id());
+            let last_id = *expected.last().expect("non-empty");
+            assert_eq!(cursor.last_key().as_str(), format!("doc-{last_id:04}"));
+            assert_eq!(
+                cursor.last_sort_values(),
+                &[crate::search::SortValue::Value(FieldValue::Keyword(
+                    format!("r{:06}", 512 - last_id)
+                ))]
+            );
+            assert_eq!(cursor.last_score(), None, "{label}: field-sorted cursor");
+        } else {
+            assert!(response.next_cursor.is_none(), "{label}: no token");
+        }
+        response
+    }
+
+    /// Q02: the full independent complete-response matrix.
+    fn q02_full_matrix() {
+        // Dense: 24 F rows + controls.
+        for (deleted, corpus_label) in [(false, "dense"), (true, "deleted")] {
+            let (index, snapshot) = if deleted {
+                crate::search::perf07f_support::stream_deleted_index()
+            } else {
+                stream_index(257)
+            };
+            let _keep = index;
+            let schema = stream_schema();
+            // Warm the owner through real operations.
+            let _ = run_stream(
+                &snapshot,
+                &schema,
+                &stream_request("p", QueryDemand::Legacy, 10),
+            )
+            .expect("warm");
+            let _ = run_stream(
+                &snapshot,
+                &schema,
+                &stream_request("p", QueryDemand::NoScores, 10),
+            )
+            .expect("warm noscores");
+            let expectation = dense_expectation(deleted);
+            let mut rows = 0usize;
+            for k in [1usize, 10, 100] {
+                for ascending in [true, false] {
+                    for demand in [QueryDemand::Legacy, QueryDemand::NoScores] {
+                        let label = format!("dense-{corpus_label}-K{k}-{ascending}-{demand:?}");
+                        let streamed = q02_row(
+                            &snapshot,
+                            &schema,
+                            &expectation,
+                            k,
+                            ascending,
+                            demand,
+                            true,
+                            &label,
+                        );
+                        let control = {
+                            let _guard = perf07f_observation::ForceMaterializedGuard::arm();
+                            q02_row(
+                                &snapshot,
+                                &schema,
+                                &expectation,
+                                k,
+                                ascending,
+                                demand,
+                                false,
+                                &format!("{label}-control"),
+                            )
+                        };
+                        assert_eq!(streamed, control, "{label}: control parity");
+                        rows += 1;
+                    }
+                }
+            }
+            assert_eq!(rows, 12, "12 dense rows per corpus");
+        }
+
+        // N != M: 8 F rows plus 4 K100 fallback rows.
+        let (_index, snapshot) = crate::search::perf07f_support::n_ne_m_index();
+        let schema = stream_schema();
+        let _ = run_stream(
+            &snapshot,
+            &schema,
+            &stream_request("p", QueryDemand::Legacy, 10),
+        )
+        .expect("warm");
+        let _ = run_stream(
+            &snapshot,
+            &schema,
+            &stream_request("p", QueryDemand::NoScores, 10),
+        )
+        .expect("warm noscores");
+        let expectation = n_ne_m_expectation();
+        let mut rows = 0usize;
+        for k in [1usize, 10] {
+            for ascending in [true, false] {
+                for demand in [QueryDemand::Legacy, QueryDemand::NoScores] {
+                    let label = format!("n-ne-m-K{k}-{ascending}-{demand:?}");
+                    let streamed = q02_row(
+                        &snapshot,
+                        &schema,
+                        &expectation,
+                        k,
+                        ascending,
+                        demand,
+                        true,
+                        &label,
+                    );
+                    let control = {
+                        let _guard = perf07f_observation::ForceMaterializedGuard::arm();
+                        q02_row(
+                            &snapshot,
+                            &schema,
+                            &expectation,
+                            k,
+                            ascending,
+                            demand,
+                            false,
+                            &format!("{label}-control"),
+                        )
+                    };
+                    assert_eq!(streamed, control, "{label}: control parity");
+                    rows += 1;
+                }
+            }
+        }
+        assert_eq!(rows, 8, "8 N != M rows");
+        // K100 cannot satisfy M > K+1 for M13, so it keeps the existing route.
+        for ascending in [true, false] {
+            for demand in [QueryDemand::Legacy, QueryDemand::NoScores] {
+                let label = format!("n-ne-m-K100-fallback-{ascending}-{demand:?}");
+                q02_row(
+                    &snapshot,
+                    &schema,
+                    &expectation,
+                    100,
+                    ascending,
+                    demand,
+                    false,
+                    &label,
+                );
+            }
+        }
     }
 
     /// Q03: ties, missing ranks, duplicate strategies and the owned-key control.
