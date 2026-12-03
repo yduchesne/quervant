@@ -1,0 +1,25 @@
+{
+  "kind": "ARTIFACT_AND_DOCUMENT_STATIC_CHECKS_ONLY_NOT_RUST_VERIFICATION",
+  "utc": "2026-12-03T21:53:23.154806+00:00",
+  "archive_sha256": "014474021ca1a565828bb13987c3a0231cbf8a5344976462a2322a33a9918dcb",
+  "regular_members": 413,
+  "directory_members": 55,
+  "all_member_hashes_match": true,
+  "exact_member_paths_match": true,
+  "unsafe_paths_or_links": 0,
+  "fresh_extraction": "/workspace/scratch/35a0d0ae6454/perf07g-archive-verify-bcqzwboi",
+  "outer_checks": [
+    "terminal-a5a58de.tar.gz: OK",
+    "terminal-a5a58de-members.sha256: OK",
+    "tool-versions.txt: OK",
+    "reviewer-static/source-scope.json: OK"
+  ],
+  "qa17_ledger_rows_match_raw": true,
+  "historical_checklist_receipts_resolve": true,
+  "current_corrections_implemented_verification_pending": 7,
+  "protected_historical_inputs_unchanged": true,
+  "unrelated_document_prefixes_unchanged": true,
+  "relative_markdown_links_resolve": 24,
+  "scoped_document_diff_check_exit": 0,
+  "root_static_source_hashes_match_current_files": true
+}

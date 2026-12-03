@@ -421,7 +421,17 @@ runner modes are `construction` (the single RF01 body) and `terminal` (T04, T05
 and T06); `run-rustfs.sh` also validates source identity before and after each
 gate and proves task-container absence before exiting.
 
-## PERF-07-G certified block seeking test harness (locally accepted; hosted CI pending)
+## PERF-07-G certified block seeking test harness (reviewer fixes implemented; verification pending)
+
+Current disposition: `PERF07_G_REVIEW_FIXES_IMPLEMENTED_VERIFICATION_PENDING`.
+Historical terminal receipts at
+`a5a58deadc03b09e9965b6627bbcc389101b85cd` show ten passing registered bodies,
+but review of `fe08dd0548d2323670360aeb1f03802858a49a29` found missing prescribed
+assertions and evidence inaccuracies. The amended tests require fresh verification;
+the old results do not verify them. Historical preterminal G focused receipts were
+not retained, so those focused claims are UNVERIFIED. See the
+[reviewer correction record](pr-artifacts/perf-07-g/reviewer-fixes.md) and
+[correction checklist](pr-artifacts/perf-07-g/correction-checklist.tsv).
 
 The ten frozen library bodies are registered with the `perf07g_` prefix:
 

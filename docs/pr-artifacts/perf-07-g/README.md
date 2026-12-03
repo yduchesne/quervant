@@ -1,16 +1,21 @@
 # PERF-07-G — certified block seeking with conservative exact visible counts
 
-**Disposition: `PERF07_G_LOCAL_ACCEPTANCE_COMPLETE_PENDING_CI`.** Every prescribed
-local gate passes at the frozen source identity below. Hosted CI is unobserved, no
-merge was performed and no performance/timing claim is made.
+**Current disposition: `PERF07_G_REVIEW_FIXES_IMPLEMENTED_VERIFICATION_PENDING`.**
+Reviewer fixes address missing prescribed assertions and evidence inaccuracies.
+Their focused and terminal verification are pending. The historical command
+campaign passed at the source below; those results do not establish acceptance of
+the later test changes. Hosted CI is unobserved, no merge was performed and no
+performance/timing claim is made. See [reviewer fixes](reviewer-fixes.md) and the
+[current correction checklist](correction-checklist.tsv).
 
 | Identity | Value |
 |---|---|
 | `BASE_G` | `3f0fa2d6d330e2091c64d7463a9fc2251281e8aa` (main; contains the reviewed PERF-07-F source merged through merge commit `3f0fa2d`, F tree `0c9f86b1`) |
 | Predecessor | `dev/perf-07-f` `ecca79f6e45cf3679a4991b8de8e56cb1567fa88` (merged — no stacked dependency remains) |
-| `TESTED_G` | `a5a58deadc03b09e9965b6627bbcc389101b85cd` |
-| `TESTED_G` tree | `287e5f20d99a75aaf1c732a93361cab7f0f1f64b` |
-| Evidence head | `a5a58dea…` code-identical; the artifact-import commit changes only documentation and evidence (§14.3.7/§14.3.8 mapping below) |
+| Historical `TESTED_G` | `a5a58deadc03b09e9965b6627bbcc389101b85cd` |
+| Historical `TESTED_G` tree | `287e5f20d99a75aaf1c732a93361cab7f0f1f64b` |
+| Reviewed evidence/source head | `fe08dd0548d2323670360aeb1f03802858a49a29`; documentation/evidence-only delta from historical `TESTED_G` |
+| Reviewer-fix source | `3160f9954e7445d22336cf8cfc5cd43800ffc573` (tree `f6a153f6d52e1a2ccc3c3641356c3475f6d68fb8`); executable verification pending |
 | Evidence archive | `evidence/terminal-a5a58de.tar.gz` (413 regular members, member checksums verified) |
 
 ## Scope
@@ -38,9 +43,16 @@ nothing. This is a structural statement, not a latency or speedup claim.
 
 ## Structural evidence
 
+These are the results retained for historical `TESTED_G`. Subsequent review found
+missing S04/S06, C02 and I01 assertions and a Q01/I01 fixture-reason correction;
+the passing body counts below do not close those gaps. The correction checklist
+tracks their implementation and pending
+verification separately. Preterminal focused receipts were not retained and their
+previous PASS claims are now marked **UNVERIFIED** in the historical checklist.
+
 | Case | Literal result |
 |---|---|
-| Split/Adaptive/E positional sparse corpus (P=257) | 48 fixed target rows per family, exact pairs and decode bounds |
+| Split/Adaptive/E positional sparse corpus (P=257) | 16 targets per family × 3 families = 48 total cases, exact pairs and decode bounds |
 | Last block, `advance(769)` | 1 decoded pair, 2 directory probes, 1 committed jump, 256 skipped rows |
 | Gap target `767` | 129 decoded pairs, 1 committed jump, 128 skipped rows |
 | `advance(770)` / `u64::MAX` | 1 decoded pair then authoritative EOF |
@@ -80,6 +92,8 @@ which proves the seek did not silently become a visible seek.
 ## Residual limits
 
 - **Hosted CI unobserved.** No CI polling, no merge, no branch-protection change.
+- **Reviewer-fix verification pending.** Historical terminal PASS entries apply
+  only to `a5a58de…`; they are not reused as acceptance of changed test bodies.
 - **No new local RustFS/S3 campaign is applicable.** G changes no remote adapter,
   segment materialization, cache identity, persisted format, publication path or
   remote query integration. The existing real-filesystem F lifecycle body is the
@@ -91,10 +105,14 @@ which proves the seek did not silently become a visible seek.
 ## Artifacts
 
 - [Plan copy](plan.md) — the approved plan, whitespace-normalized only (see
-  [decisions](decisions.md) D-G06).
+  [decisions](decisions.md), historical plan-copy-whitespace row).
+- [Verification and closeout plan](review-fix-verification-plan.md) — exact coding-agent handoff
+- [Reviewer fixes and evidence amendments](reviewer-fixes.md)
+- [Current correction checklist](correction-checklist.tsv)
 - [Implementation and verification](implementation-and-verification.md)
 - [Decisions](decisions.md)
-- [Checklist](checklist.tsv)
-- [Command ledger](commands.tsv)
+- [Historical checklist](checklist.tsv) — terminal results at `a5a58de…`, unsupported
+  focused claims marked UNVERIFIED
+- [Historical command ledger](commands.tsv)
 - [Receipt runner](run-local.sh)
 - [Evidence layout](evidence/README.md)

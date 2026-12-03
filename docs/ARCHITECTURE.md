@@ -1376,16 +1376,18 @@ PERF-07-I owns performance qualification. Legacy-interleaved, Docs, frequency-on
 and uncertified segments keep the materialized path and therefore keep their old
 memory profile.
 
-## PERF-07-G certified block seeking (locally accepted; hosted CI pending)
+## PERF-07-G certified block seeking (reviewer fixes implemented; verification pending)
 
-Current disposition: `PERF07_G_LOCAL_ACCEPTANCE_COMPLETE_PENDING_CI`. Every
-prescribed local gate passes at
+Current disposition: `PERF07_G_REVIEW_FIXES_IMPLEMENTED_VERIFICATION_PENDING`.
+The historical command campaign passed at
 `a5a58deadc03b09e9965b6627bbcc389101b85cd` (tree
-`287e5f20d99a75aaf1c732a93361cab7f0f1f64b`); hosted CI is unobserved and no merge
-was performed. G adds one additive low-level capability and reuses the existing
+`287e5f20d99a75aaf1c732a93361cab7f0f1f64b`), but review found missing prescribed
+test assertions. The reviewer fixes require fresh verification; historical results
+do not verify the changed tests. Hosted CI is unobserved and no merge was
+performed. G adds one additive low-level capability and reuses the existing
 conservative exact-count path; production query execution is unchanged. See the
 [implementation and verification record](pr-artifacts/perf-07-g/implementation-and-verification.md)
-and the [evidence archive](pr-artifacts/perf-07-g/evidence/README.md).
+and the [reviewer correction record](pr-artifacts/perf-07-g/reviewer-fixes.md).
 
 **Additive API.** `DocFreqPostingsReader` (already public through
 `segment::postings` and returned by `PostingsReader::into_doc_freq`) gains
