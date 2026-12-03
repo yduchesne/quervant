@@ -45,19 +45,16 @@ for mode in perf heaptrack; do
 done
 
 echo "== A4-T10 fake perf tool produces a captured report =="
-mkdir -p "$TMP/bin"
-cat >"$TMP/bin/perf" <<'FAKE'
-#!/usr/bin/env bash
-if [[ "${1:-}" == "record" ]]; then
-    out=""; prev=""
-    for arg in "$@"; do if [[ "$prev" == "-o" ]]; then out="$arg"; fi; prev="$arg"; done
-    [[ -n "$out" ]] && printf 'fake perf data\n' >"$out"
-    exit 0
+set +e
+bash benchmarks/scripts/test-profile-pr07-fixture.sh >"$TMP/fake-perf-fixture.log" 2>&1
+fixture_rc=$?
+set -e
+cat "$TMP/fake-perf-fixture.log"
+if [[ "$fixture_rc" -eq 0 ]]; then
+    ok
+else
+    bad "fake perf fixture failed (exit $fixture_rc)"
 fi
-echo "fake perf report"
-FAKE
-chmod +x "$TMP/bin/perf"
-if PATH="$TMP/bin:$PATH" bash benchmarks/scripts/profile-pr07.sh --mode perf --workload rare-2k --out "$TMP/perfok" >/dev/null 2>&1 && [[ -s "$TMP/perfok/perf-report.txt" ]]; then ok; else bad "fake perf run did not produce perf-report.txt"; fi
 
 echo "== C-T14 provenance runs are preserved =="
 bash benchmarks/scripts/capture-pr07-env.sh --out "$TMP/env1.txt" >/dev/null

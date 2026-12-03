@@ -1147,8 +1147,7 @@ impl VerifiedSegmentState {
             return Ok(true);
         }
         #[cfg(test)]
-        if super::stored_blocks::FAIL_STORED_BLOCKS_BUILD.load(std::sync::atomic::Ordering::SeqCst)
-        {
+        if super::stored_blocks::fail_stored_blocks_build() {
             panic!("injected STORED v2 certificate failure");
         }
         let Some(access_budget) = self.access_budget.as_ref() else {
@@ -3969,16 +3968,104 @@ mod stored_blocks_reader_tests {
         let bytes = v2_bytes(300);
         let (state, _budget) = admitted_state(bytes);
         let reader = SegmentReader::from_shared(Arc::clone(&state));
-        crate::segment::stored_blocks::set_fail_stored_blocks_build(true);
+        // The guard is armed on this thread only and restores on unwinding.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _fault = crate::segment::stored_blocks::StoredBlocksBuildFaultGuard::new(true);
             let _ = reader.stored_docs_selected(&[0]);
         }));
-        crate::segment::stored_blocks::set_fail_stored_blocks_build(false);
         assert!(result.is_err());
         assert_eq!(state.stored_blocks_state(), None);
         // The initialization mutex is poisoned: retry fails closed, no cert.
         assert!(reader.stored_docs_selected(&[0]).is_err());
         assert_eq!(state.stored_blocks_state(), None);
+    }
+
+    /// The STORED-blocks fault is thread-local, nests, and restores on unwind.
+    ///
+    /// A worker thread must complete a real selected read while the parent is
+    /// armed; the parent must then observe the injected panic through the real
+    /// reader path and recover a working owner after unwinding.
+    #[test]
+    fn stored_blocks_fault_scope_is_thread_local_and_restores() {
+        let _serial = serial();
+        let bytes = v2_bytes(300);
+        let expected_keys = ["v000000", "v000299"];
+
+        // The parent owner that will be poisoned. It must stay uninitialized until
+        // the injected panic, so every other read uses an independent owner.
+        let (parent_state, _parent_budget) = admitted_state(bytes.clone());
+        let parent = SegmentReader::from_shared(Arc::clone(&parent_state));
+
+        let injected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _outer = crate::segment::stored_blocks::StoredBlocksBuildFaultGuard::new(true);
+            {
+                // A nested disabled scope restores the armed outer value on drop.
+                let _inner = crate::segment::stored_blocks::StoredBlocksBuildFaultGuard::new(false);
+                let (nested_state, _nested_budget) = admitted_state(bytes.clone());
+                let nested = SegmentReader::from_shared(Arc::clone(&nested_state));
+                let selected = nested
+                    .stored_docs_selected(&[0, 299])
+                    .expect("nested disabled scope reads");
+                assert_eq!(selected.len(), 2);
+                for ((doc_id, row), key) in selected.iter().zip(expected_keys.iter()) {
+                    assert_eq!(row.key.as_str(), *key);
+                    assert!(row.fields.is_empty(), "key-only fixture document");
+                    let _ = doc_id;
+                }
+                assert_eq!(nested_state.stored_blocks_state(), Some(true));
+            }
+            // Dropping the inner guard restored the armed outer value.
+            assert!(
+                crate::segment::stored_blocks::fail_stored_blocks_build(),
+                "the inner guard restored the armed outer value"
+            );
+            // The outer guard is armed again: a worker thread is unaffected.
+            std::thread::scope(|scope| {
+                let worker_bytes = bytes.clone();
+                scope
+                    .spawn(move || {
+                        let (worker_state, _worker_budget) = admitted_state(worker_bytes);
+                        let worker = SegmentReader::from_shared(Arc::clone(&worker_state));
+                        let selected = worker
+                            .stored_docs_selected(&[0, 299])
+                            .expect("worker thread reads while the parent is armed");
+                        assert_eq!(selected.len(), 2);
+                        for ((doc_id, row), key) in selected.iter().zip(expected_keys.iter()) {
+                            assert_eq!(row.key.as_str(), *key);
+                            assert!(row.fields.is_empty(), "key-only fixture document");
+                            let _ = doc_id;
+                        }
+                        assert_eq!(worker_state.stored_blocks_state(), Some(true));
+                    })
+                    .join()
+                    .expect("worker thread must succeed with a thread-local fault");
+            });
+            // The parent's original, still-uninitialized owner must panic.
+            let _ = parent.stored_docs_selected(&[0]);
+        }));
+
+        let payload = injected.expect_err("the parent must observe the injected panic");
+        let message = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("");
+        assert_eq!(message, "injected STORED v2 certificate failure");
+        // Unwinding restored the parent hook and left the parent owner poisoned.
+        assert!(!crate::segment::stored_blocks::fail_stored_blocks_build());
+        assert!(parent.stored_docs_selected(&[0]).is_err());
+        assert_eq!(parent_state.stored_blocks_state(), None);
+
+        // A fresh owner on the same thread publishes normally through the reader.
+        let (fresh_state, _fresh_budget) = admitted_state(bytes);
+        let fresh = SegmentReader::from_shared(Arc::clone(&fresh_state));
+        let selected = fresh.stored_docs_selected(&[0, 299]).expect("fresh owner");
+        assert_eq!(selected.len(), 2);
+        for ((doc_id, row), key) in selected.iter().zip(expected_keys.iter()) {
+            assert_eq!(row.key.as_str(), *key);
+            let _ = doc_id;
+        }
+        assert_eq!(fresh_state.stored_blocks_state(), Some(true));
     }
 }
 

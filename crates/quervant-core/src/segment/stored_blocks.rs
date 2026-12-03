@@ -107,6 +107,7 @@ pub(crate) struct ParsedStoredV2 {
 thread_local! {
     static DECOMPRESSED_BLOCKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static CERTIFICATE_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static FAIL_STORED_BLOCKS_BUILD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -130,10 +131,6 @@ pub(crate) fn certificate_builds() -> u64 {
 }
 
 #[cfg(test)]
-pub(crate) static FAIL_STORED_BLOCKS_BUILD: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-#[cfg(test)]
 pub(crate) static COUNTER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Serialize counter-sensitive tests across modules; recover from poison.
@@ -144,9 +141,40 @@ pub(crate) fn test_serial() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Read the current thread's stored-blocks fault injection value.
 #[cfg(test)]
-pub(crate) fn set_fail_stored_blocks_build(value: bool) {
-    FAIL_STORED_BLOCKS_BUILD.store(value, std::sync::atomic::Ordering::SeqCst);
+pub(crate) fn fail_stored_blocks_build() -> bool {
+    FAIL_STORED_BLOCKS_BUILD.with(std::cell::Cell::get)
+}
+
+/// Scoped, thread-bound fault injection for the STORED v2 certificate builder.
+///
+/// The guard is deliberately `!Send`/`!Sync` (its `PhantomData<Rc<()>>`), so it can
+/// never be armed on one thread and observed on another. It restores the exact
+/// previous value on drop, including panic unwinding, so nested scopes compose.
+#[cfg(test)]
+pub(crate) struct StoredBlocksBuildFaultGuard {
+    previous: bool,
+    _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(test)]
+impl StoredBlocksBuildFaultGuard {
+    pub(crate) fn new(enabled: bool) -> Self {
+        let previous = FAIL_STORED_BLOCKS_BUILD.with(|cell| cell.replace(enabled));
+        Self {
+            previous,
+            _thread_bound: std::marker::PhantomData,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for StoredBlocksBuildFaultGuard {
+    fn drop(&mut self) {
+        let previous = self.previous;
+        FAIL_STORED_BLOCKS_BUILD.with(|cell| cell.set(previous));
+    }
 }
 
 fn corrupt(context: &'static str, detail: impl Into<String>) -> SegmentError {
