@@ -1057,3 +1057,73 @@ See
 [implementation and verification](pr-artifacts/perf-07-f/implementation-and-verification.md),
 [decisions](pr-artifacts/perf-07-f/decisions.md) and
 [command receipts](pr-artifacts/perf-07-f/commands.tsv).
+
+### PERF-07-G status — certified block seeking and conservative exact counting (reviewer fixes verified locally; hosted CI pending)
+
+**Implemented on `dev/perf-07-g` on top of `3f0fa2d` (merged PERF-07-F).**
+G adds one additive low-level capability and validates the existing conservative
+exact-count path; it does not integrate skipping into counting or Top-K:
+
+- **Certified block seek.** `DocFreqPostingsReader::advance`/`advance_with` are
+  admitted only for a clean cursor frozen in `CertifiedDocFreq` mode over
+  positional split framing. A rightmost-floor binary search over the existing
+  validated block directory selects a later block; prepared copies of the borrowed
+  document/frequency readers are advanced with checked arithmetic and committed
+  atomically, so the skipped prefix is never decoded. Every other legal cursor
+  state — legacy, frequency-only, compact, unbound/limited, cold, refused,
+  contended, poisoned, evicted-before-conversion or interrupted — keeps checked
+  sequential decoding. The only relaxed terminal check is the split frequency-sum
+  comparison, and only for a certified cursor that actually committed a jump.
+- **Exact counting.** Production query counting is unchanged: G retains the
+  PERF-07-F bounded traversal and validates exact visible counts for all-live,
+  masked and filtered views, the literal resource boundaries, and held/current
+  snapshot differences. The PERF-06-D dictionary cardinality stays an admission
+  fact, never a corruption-complete public answer.
+
+After opening (full directory validation) and first-use certification (complete
+extent traversal), one admitted seek costs `O(log B)` borrowed directory probes and
+at most 129 decoded document/frequency pairs, and retains no postings-sized
+structure. No timing, latency or public-query speedup claim is made: PERF-07-H owns
+query-level candidate pruning/layout and logical accounting integration, and
+PERF-07-I owns qualification.
+
+Current disposition: **`PERF07_G_LOCAL_ACCEPTANCE_COMPLETE_PENDING_CI`** for the
+reviewer-fix amendment.
+Historical tested source `a5a58deadc03b09e9965b6627bbcc389101b85cd` (tree
+`287e5f20d99a75aaf1c732a93361cab7f0f1f64b`), `BASE_G`
+`3f0fa2d6d330e2091c64d7463a9fc2251281e8aa`. All twenty-four historical terminal
+command gates passed:
+ten G bodies serial and parallel, 20 PERF-07-B bodies, 12 PERF-07-F bodies, the
+existing real-filesystem F lifecycle (`48/1260/32/4/1`), both formatting and all
+four Clippy toolchain/feature regimes, four whole-workspace test regimes
+(2883/2928/2883/2928 passed, zero failures), whole-workspace Lines coverage
+**94.62%** default and **94.30%** all features, both doc builds, `bench --no-run`,
+the 108-test script suite and a clean `BASE_G..TESTED_G` diff check. Those passing
+commands did not establish that every required test assertion was implemented.
+Review of `fe08dd0548d2323670360aeb1f03802858a49a29` identified the missing work;
+the reviewer fixes and current pending verification are tracked in
+[the correction record](pr-artifacts/perf-07-g/reviewer-fixes.md). Historical
+preterminal G focused receipts were not retained and their claims are UNVERIFIED.
+
+The reviewer-fix amendment (`FIX_SOURCE`
+`3160f9954e7445d22336cf8cfc5cd43800ffc573`, parent `fe08dd0…`) is now verified on
+`fc5a628bc6ef970e83ae319e634e26bf4a05e84b` (tree
+`5769314ac33609132434b69d5df0c2d7ca2bdce1`): C02 recovers on the same owner
+immediately after each of six refusals (`arms=18 recovery=6`), S04 exercises the
+real `Unavailable` owners through the new advance and keeps one contended cursor
+across the cache-lock release (129 then 128 rows), S06 establishes independent
+healthy 769/770/767 baselines with exact cancellation polls, Q01/I01 use their
+distinct real mutation reasons and assert the full warm-G1 pair, and the helper
+lint suppression is replaced by the `SeekAdmission` grouping. Focused gates,
+twenty-four terminal-style gates, both coverage regimes (Lines **94.62%** /
+**94.31%**), the real-filesystem G and F markers and a fresh 108/0 script suite all
+pass; see the
+[reviewer-fix verification report](pr-artifacts/perf-07-g/review-fix-verification.md).
+Only `#[cfg(test)]` assertions changed: production source remains byte-identical to
+the reviewed head. Hosted CI is unobserved in this amendment.
+One earlier attempt failed only DOC01 on plan-copy whitespace; both attempts are
+preserved. Restarting the complete unchanged campaign for that documentation-only
+repair was unnecessary under the plan; future documentation-only follow-ups use
+equivalence and documentation checks. Hosted CI remains unobserved; PERF-07-H and
+PERF-07-I keep their ownership unchanged. Historical evidence lives in
+[the G artifacts](pr-artifacts/perf-07-g/README.md).

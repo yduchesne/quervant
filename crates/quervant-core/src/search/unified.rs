@@ -29925,3 +29925,700 @@ mod perf07f_tests {
         q05_lifecycle();
     }
 }
+
+/// PERF-07-G: filtered public CountOnly (Q01) and the real filesystem seek and
+/// visibility lifecycle (I01).
+#[cfg(test)]
+mod perf07g_tests {
+    use super::*;
+    use crate::analysis::{AnalyzerRegistry, Cancellation, NeverCancel};
+    use crate::contract::document::DocumentKey;
+    use crate::contract::query::Bound;
+    use crate::index::{Index, IndexLimits};
+    use crate::search::execute::perf07f_observation as fobs;
+    use crate::search::perf07g_support as sparse;
+    use crate::segment::postings::perf07g_observation;
+    use crate::storage::{Directory, FsDirectory, MemoryDirectory};
+    use std::sync::Arc;
+
+    fn registry() -> AnalyzerRegistry {
+        AnalyzerRegistry::builtin()
+    }
+
+    fn pending_limits() -> IndexLimits {
+        IndexLimits::new()
+            .with_max_pending_docs(100_000)
+            .with_max_pending_bytes(64 * 1024 * 1024)
+    }
+
+    fn term_query() -> Query {
+        Query::Term {
+            field: "p".to_owned(),
+            value: FieldValue::Text("common".to_owned()),
+        }
+    }
+
+    /// The real existing filtered query of the plan (`p:common AND n in [0,385)`).
+    fn range_term_query() -> Query {
+        Query::And(vec![
+            term_query(),
+            Query::Range {
+                field: "n".to_owned(),
+                lower: Bound::Included(FieldValue::I64(0)),
+                upper: Bound::Excluded(FieldValue::I64(385)),
+            },
+        ])
+    }
+
+    /// Create and commit the literal 771-document G1 corpus on `directory`.
+    fn create_g1(directory: &Arc<dyn Directory>) -> Index {
+        let index = Index::create_with_limits(
+            Arc::clone(directory),
+            sparse::real_schema(),
+            registry(),
+            pending_limits(),
+        )
+        .expect("create PERF-07-G index");
+        let mut writer = index.writer().expect("writer");
+        for ordinal in 0..sparse::SPARSE_N {
+            writer
+                .insert(sparse::real_document(ordinal))
+                .expect("insert");
+        }
+        let outcome = writer.commit().expect("commit G1");
+        assert_eq!(
+            (
+                outcome.generation,
+                outcome.documents,
+                outcome.segments_added,
+                outcome.no_op
+            ),
+            (1, 771, 1, false),
+            "G1 commit outcome"
+        );
+        drop(writer);
+        drop(index);
+        Index::open_with_limits(
+            Arc::clone(directory),
+            sparse::real_schema(),
+            registry(),
+            pending_limits(),
+        )
+        .expect("reopen G1")
+    }
+
+    /// Apply the seven literal retention deletions and commit G2.
+    fn commit_g2(index: &Index, reason: &str) -> u64 {
+        let keys: Vec<DocumentKey> = sparse::SPARSE_DEAD_IDS
+            .iter()
+            .map(|doc_id| DocumentKey::new(format!("doc-{doc_id:04}")).expect("key"))
+            .collect();
+        let mut writer = index.writer().expect("writer");
+        writer
+            .delete_keys_for_retention(&keys, reason)
+            .expect("delete seven");
+        let outcome = writer.commit().expect("commit G2");
+        assert_eq!(
+            (
+                outcome.generation,
+                outcome.documents,
+                outcome.segments_added,
+                outcome.no_op
+            ),
+            (2, 0, 0, false),
+            "G2 commit outcome"
+        );
+        drop(writer);
+        outcome.generation
+    }
+
+    /// Run one canonical CountOnly request and assert it performed no G seek.
+    fn run_count(snapshot: &crate::index::ReaderSnapshot, query: Query) -> UnifiedResponse {
+        let schema = sparse::real_schema();
+        let registry = registry();
+        let searcher = UnifiedSearcher::new(snapshot, &schema, &registry, SearchLimits::default());
+        let request = UnifiedRequest::count_only(query);
+        let scope = perf07g_observation::Scope::arm();
+        let response = searcher
+            .search(&request, &Budgets::new(), &NeverCancel)
+            .expect("count-only response");
+        let seek = perf07g_observation::counts();
+        drop(scope);
+        assert_eq!(
+            (seek.seek_directory_probes, seek.committed_jumps),
+            (0, 0),
+            "no public request may use the PERF-07-G seek"
+        );
+        response
+    }
+
+    /// One complete CountOnly response assertion.
+    fn assert_count(response: &UnifiedResponse, total: u64, generation: u64, label: &str) {
+        assert_eq!(response.total_hits, total, "{label}: exact total");
+        assert!(response.hits.is_empty(), "{label}: no hits");
+        assert!(response.next_cursor.is_none(), "{label}: no continuation");
+        assert!(response.aggregation.is_none(), "{label}: no aggregation");
+        assert_eq!(response.generation, Some(generation), "{label}: generation");
+        assert_eq!(response.view_ordinal, 0, "{label}: view ordinal");
+    }
+
+    /// Assert the effective-live flags are exactly the plan's masked view.
+    fn assert_masked_view(
+        snapshot: &crate::index::ReaderSnapshot,
+        expected_live: u64,
+        label: &str,
+    ) {
+        let guard = snapshot
+            .open_segment_reader(0)
+            .expect("effective-view guard");
+        let view = snapshot
+            .prepared_effective_live_docs(0, &guard)
+            .expect("prepared effective live view");
+        assert_eq!(view.slot_count(), 771, "{label}: physical slots");
+        assert_eq!(view.live_count(), expected_live, "{label}: live count");
+        for (index, flag) in view.iter().enumerate() {
+            assert_eq!(
+                *flag,
+                !sparse::SPARSE_DEAD_IDS.contains(&(index as u64)),
+                "{label}: slot {index} effective membership"
+            );
+        }
+    }
+
+    // Q01 — filtered public CountOnly over real committed views.
+    #[test]
+    fn perf07g_q01_filtered_count_fallback() {
+        let directory: Arc<dyn Directory> = Arc::new(MemoryDirectory::new());
+        let g1_index = create_g1(&directory);
+        let g1_snapshot = g1_index.snapshot();
+        assert_eq!(g1_snapshot.generation(), Some(1));
+        assert_eq!(g1_snapshot.view_ordinal(), 0);
+        assert_eq!(g1_snapshot.segment_count(), 1);
+        assert_eq!(g1_snapshot.segments()[0].doc_count(), 771);
+        assert_eq!(g1_snapshot.document_count(), 771);
+        commit_g2(&g1_index, "perf07g-q01");
+        drop(g1_index);
+        let g2_index = Index::open_with_limits(
+            Arc::clone(&directory),
+            sparse::real_schema(),
+            registry(),
+            pending_limits(),
+        )
+        .expect("reopen G2");
+        let g2_snapshot = g2_index.snapshot();
+        assert_eq!(g2_snapshot.generation(), Some(2));
+        assert_eq!(g2_snapshot.view_ordinal(), 0);
+        assert_eq!(
+            g2_snapshot.segment_count(),
+            1,
+            "same single physical segment"
+        );
+        assert_eq!(
+            g2_snapshot.segments()[0].doc_count(),
+            771,
+            "771 physical slots"
+        );
+        assert_eq!(
+            g2_snapshot.document_count(),
+            764,
+            "764 effective-live documents"
+        );
+        assert_masked_view(&g2_snapshot, 764, "Q01 G2");
+
+        for (snapshot, generation, total, filtered_total, label) in [
+            (&g1_snapshot, 1u64, 257u64, 128u64, "G1"),
+            (&g2_snapshot, 2, 252, 126, "G2"),
+        ] {
+            // 1. The standalone single-term CountOnly request enters the existing
+            //    F bounded-count route.
+            fobs::reset();
+            let standalone = run_count(snapshot, term_query());
+            assert_count(
+                &standalone,
+                total,
+                generation,
+                &format!("{label} standalone"),
+            );
+            assert_eq!(
+                fobs::snapshot().count_admissions,
+                1,
+                "{label}: the F bounded count route"
+            );
+
+            // 2. The filtered term+range request refuses that shape and uses the
+            //    existing generic lexical/typed membership path.
+            fobs::reset();
+            let filtered = run_count(snapshot, range_term_query());
+            assert_count(
+                &filtered,
+                filtered_total,
+                generation,
+                &format!("{label} filtered"),
+            );
+            let observations = fobs::snapshot();
+            assert_eq!(
+                observations.count_admissions, 0,
+                "{label}: the filtered shape is not admitted"
+            );
+            assert!(
+                observations
+                    .count_refusals
+                    .contains(&fobs::Refusal::CountShape),
+                "{label}: the exact count-shape refusal"
+            );
+
+            // 3. The accepted materialized executor is the reference over the
+            //    SAME snapshot; the literals are unchanged.
+            {
+                let guard = fobs::ForceMaterializedGuard::arm();
+                let reference_standalone = run_count(snapshot, term_query());
+                let reference_filtered = run_count(snapshot, range_term_query());
+                drop(guard);
+                assert_eq!(
+                    reference_standalone, standalone,
+                    "{label}: standalone reference equality"
+                );
+                assert_eq!(
+                    reference_filtered, filtered,
+                    "{label}: filtered reference equality"
+                );
+            }
+
+            // 4. After the scoped control drops, the bounded route is restored.
+            fobs::reset();
+            let restored = run_count(snapshot, term_query());
+            assert_eq!(restored, standalone, "{label}: bounded route restored");
+            assert_eq!(fobs::snapshot().count_admissions, 1);
+        }
+
+        drop(g2_index);
+        drop(g2_snapshot);
+        drop(g1_snapshot);
+        eprintln!("PERF07G Q01 term=257,252 range=128,126 reference=equal");
+    }
+
+    /// A cancellation adapter that only counts its polls.
+    struct Polls {
+        polls: std::cell::Cell<u64>,
+    }
+
+    impl Polls {
+        fn new() -> Self {
+            Self {
+                polls: std::cell::Cell::new(0),
+            }
+        }
+    }
+
+    impl Cancellation for Polls {
+        fn is_cancelled(&self) -> bool {
+            self.polls.set(self.polls.get() + 1);
+            false
+        }
+    }
+
+    /// Measure one operation's PERF-07-G observations from a zero baseline.
+    fn measure<R>(body: impl FnOnce() -> R) -> (R, perf07g_observation::Counts) {
+        let scope = perf07g_observation::Scope::arm();
+        let value = body();
+        let counts = perf07g_observation::counts();
+        drop(scope);
+        (value, counts)
+    }
+
+    /// One task-owned temporary root with an RAII failure fallback.
+    struct TaskRoot {
+        path: std::path::PathBuf,
+        armed: bool,
+    }
+
+    impl TaskRoot {
+        fn create(label: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "perf07g-{label}-{}-{counter}-{nanos}",
+                std::process::id()
+            ));
+            assert!(
+                !path.exists(),
+                "refusing to reuse an existing task root {}",
+                path.display()
+            );
+            std::fs::create_dir_all(&path).expect("create the task root");
+            Self { path, armed: true }
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.path
+        }
+
+        fn disarm(&mut self) {
+            self.armed = false;
+        }
+    }
+
+    impl Drop for TaskRoot {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ = std::fs::remove_dir_all(&self.path);
+            }
+        }
+    }
+
+    /// The real writer's positional `common` extent: marker and posting count.
+    fn assert_real_split_payload(reader: &crate::segment::reader::SegmentReader) {
+        use crate::segment::format::{SectionKind, parse_container};
+        let field = reader.schema().field_id("p").expect("p field");
+        let entry = reader
+            .dictionary()
+            .expect("dictionary")
+            .lookup(field, "common")
+            .expect("common term")
+            .clone();
+        assert_eq!(entry.doc_freq, 257, "the real writer's posting count");
+        let view = parse_container(reader.bytes(), reader.limits()).expect("container view");
+        let body = view.body(SectionKind::Postings).expect("postings body");
+        let payload = &body[entry.postings_offset as usize
+            ..(entry.postings_offset + entry.postings_length) as usize];
+        assert_eq!(
+            payload[0], 3,
+            "the real writer emits positional split framing"
+        );
+        let posting_count =
+            u64::from_le_bytes(payload[16..24].try_into().expect("posting count field"));
+        assert_eq!(posting_count, 257, "payload posting count");
+    }
+
+    // I01 — real filesystem seek and visibility lifecycle.
+    #[test]
+    fn perf07g_i01_real_fs_seek_and_visibility_lifecycle() {
+        let mut root = TaskRoot::create("i01");
+        let schema = sparse::real_schema();
+        let registry = registry();
+        let limits = pending_limits();
+
+        // 1. Create and commit G1 in the real directory.
+        {
+            let directory: Arc<dyn Directory> =
+                Arc::new(FsDirectory::open(root.path()).expect("open fs directory"));
+            let index = Index::create_with_limits(
+                Arc::clone(&directory),
+                schema.clone(),
+                registry.clone(),
+                limits.clone(),
+            )
+            .expect("create index");
+            let mut writer = index.writer().expect("writer");
+            for ordinal in 0..sparse::SPARSE_N {
+                writer
+                    .insert(sparse::real_document(ordinal))
+                    .expect("insert");
+            }
+            let outcome = writer.commit().expect("commit G1");
+            assert_eq!(
+                (
+                    outcome.generation,
+                    outcome.documents,
+                    outcome.segments_added,
+                    outcome.no_op
+                ),
+                (1, 771, 1, false),
+                "G1 commit outcome"
+            );
+            drop(writer);
+            drop(index);
+            drop(directory);
+        }
+
+        // 2. Reopen through FsDirectory and the public Index API.
+        let directory: Arc<dyn Directory> =
+            Arc::new(FsDirectory::open(root.path()).expect("reopen fs directory"));
+        let g1_index = Index::open_with_limits(
+            Arc::clone(&directory),
+            schema.clone(),
+            registry.clone(),
+            limits.clone(),
+        )
+        .expect("reopen G1");
+
+        // 3. Pin the G1 snapshot and retain one guarded reader for the lifecycle.
+        let pit = g1_index.pin().expect("pin G1");
+        let g1_snapshot = Arc::clone(pit.snapshot());
+        assert_eq!(g1_snapshot.generation(), Some(1));
+        assert_eq!(g1_snapshot.view_ordinal(), 0);
+        assert_eq!(g1_snapshot.segment_count(), 1);
+        assert_eq!(g1_snapshot.segments()[0].doc_count(), 771);
+        assert_eq!(g1_snapshot.document_count(), 771);
+        let g1_guard = g1_snapshot
+            .open_segment_reader(0)
+            .expect("guarded G1 reader");
+        {
+            let flags = g1_snapshot
+                .prepared_effective_live_docs(0, &g1_guard)
+                .expect("G1 effective live view");
+            assert_eq!(flags.slot_count(), 771);
+            assert_eq!(flags.live_count(), 771);
+            assert!(flags.iter().all(|flag| *flag), "G1 is fully live");
+        }
+        assert_real_split_payload(g1_guard.reader());
+        // The literal physical mapping is verified, not assumed.
+        for (physical, key) in [(0u64, "doc-0000"), (1, "doc-0001"), (769, "doc-0769")] {
+            assert_eq!(
+                g1_guard
+                    .reader()
+                    .doc_key(physical)
+                    .expect("physical key")
+                    .as_str(),
+                key,
+                "physical id {physical} maps to {key}"
+            );
+        }
+
+        let field = g1_guard.reader().schema().field_id("p").expect("p field");
+        let entry = g1_guard
+            .reader()
+            .dictionary()
+            .expect("dictionary")
+            .lookup(field, "common")
+            .expect("common term")
+            .clone();
+
+        // 4. Cold direct seek: strictly sequential, then the real terminal EOF
+        //    publishes the complete proof.
+        let mut cold = g1_guard
+            .reader()
+            .postings_for_entry(&entry)
+            .expect("open cold postings")
+            .into_doc_freq();
+        let polls = Polls::new();
+        let (reached, counts) = measure(|| cold.advance_with(769, &polls));
+        assert_eq!(
+            reached
+                .expect("cold seek")
+                .map(|pair| (pair.doc_id, pair.freq)),
+            Some((769, 2)),
+            "the cold seek reaches the literal pair"
+        );
+        assert_eq!(counts.successful_pairs, 257, "257 sequential pairs");
+        assert_eq!(
+            (counts.seek_directory_probes, counts.committed_jumps),
+            (0, 0),
+            "a cold cursor never jumps"
+        );
+        let (eof, counts) = measure(|| cold.next_with(&Polls::new()));
+        assert_eq!(
+            eof.expect("terminal EOF"),
+            None,
+            "the cold traversal finishes"
+        );
+        assert_eq!(
+            counts.terminal_finishes, 1,
+            "the complete proof is published"
+        );
+        drop(cold);
+
+        // 5. Admitting seeks on the same retained owner.
+        let mut last = g1_guard
+            .reader()
+            .postings_for_entry(&entry)
+            .expect("open warm postings")
+            .into_doc_freq();
+        let (reached, counts) = measure(|| last.advance_with(769, &Polls::new()));
+        assert_eq!(
+            reached
+                .expect("warm seek")
+                .map(|pair| (pair.doc_id, pair.freq)),
+            Some((769, 2))
+        );
+        assert_eq!(
+            (
+                counts.seek_directory_probes,
+                counts.committed_jumps,
+                counts.skipped_physical_rows,
+                counts.successful_pairs
+            ),
+            (2, 1, 256, 1),
+            "the last-block seek decodes one row"
+        );
+        assert_eq!(last.next().expect("EOF"), None, "the warm cursor finishes");
+        drop(last);
+        let mut gap = g1_guard
+            .reader()
+            .postings_for_entry(&entry)
+            .expect("open warm postings")
+            .into_doc_freq();
+        let (reached, counts) = measure(|| gap.advance(767));
+        assert_eq!(
+            reached.expect("gap seek").map(|pair| pair.doc_id),
+            Some(769)
+        );
+        assert_eq!(
+            (
+                counts.seek_directory_probes,
+                counts.committed_jumps,
+                counts.skipped_physical_rows,
+                counts.successful_pairs
+            ),
+            (2, 1, 128, 129),
+            "the gap seek decodes 129 rows"
+        );
+        drop(gap);
+
+        // 6. Public counts over the same committed view.
+        let g1_standalone = run_count(&g1_snapshot, term_query());
+        assert_count(&g1_standalone, 257, 1, "I01 G1 standalone");
+        let g1_filtered = run_count(&g1_snapshot, range_term_query());
+        assert_count(&g1_filtered, 128, 1, "I01 G1 filtered");
+
+        // 7. The retained snapshot's bytes really are the persisted object.
+        let segment = &g1_snapshot.segments()[0];
+        let object_key = segment.meta().object_key().to_owned();
+        let descriptor = segment.meta().descriptor();
+        let saved_disk_bytes =
+            std::fs::read(root.path().join(&object_key)).expect("read the persisted G1 object");
+        assert_eq!(
+            saved_disk_bytes,
+            segment.bytes(),
+            "the in-memory segment bytes equal the persisted object"
+        );
+        assert!(
+            descriptor.matches(&saved_disk_bytes),
+            "the persisted object matches its descriptor"
+        );
+
+        // 8. Commit G2 through a new writer on the reopened G1 index.
+        commit_g2(&g1_index, "perf07g-i01");
+        drop(g1_index);
+        drop(directory);
+
+        // 9. Reopen G2 while the G1 PIT and guard stay alive.
+        let directory: Arc<dyn Directory> =
+            Arc::new(FsDirectory::open(root.path()).expect("reopen fs directory for G2"));
+        let g2_index = Index::open_with_limits(
+            Arc::clone(&directory),
+            schema.clone(),
+            registry.clone(),
+            limits.clone(),
+        )
+        .expect("reopen G2");
+        let g2_snapshot = g2_index.snapshot();
+        assert_eq!(g2_snapshot.generation(), Some(2));
+        assert_eq!(g2_snapshot.view_ordinal(), 0);
+        assert_eq!(
+            g2_snapshot.segment_count(),
+            1,
+            "same single physical segment"
+        );
+        assert_eq!(g2_snapshot.segments()[0].doc_count(), 771);
+        assert_eq!(g2_snapshot.document_count(), 764);
+        let reread = std::fs::read(root.path().join(&object_key))
+            .expect("re-read the original persisted object");
+        assert_eq!(
+            reread, saved_disk_bytes,
+            "the original object is byte-identical after the new commit"
+        );
+        assert!(
+            descriptor.matches(&reread),
+            "the original descriptor still matches"
+        );
+
+        // 10. G2's real effective-live view.
+        assert_masked_view(&g2_snapshot, 764, "I01 G2");
+
+        // 11. Physical seek is not visible seek: the dead final document still
+        //     answers a physical advance.
+        let g2_guard = g2_snapshot
+            .open_segment_reader(0)
+            .expect("guarded G2 reader");
+        {
+            // Warm G2's own checked physical postings through actual EOF.
+            let mut warm = g2_guard
+                .reader()
+                .postings_for_entry(&entry)
+                .expect("open G2 postings")
+                .into_doc_freq();
+            while warm.next().expect("G2 warm traversal").is_some() {}
+        }
+        let mut g2_seek = g2_guard
+            .reader()
+            .postings_for_entry(&entry)
+            .expect("open G2 postings")
+            .into_doc_freq();
+        let (reached, counts) = measure(|| g2_seek.advance(769));
+        assert_eq!(
+            reached
+                .expect("G2 physical seek")
+                .map(|pair| (pair.doc_id, pair.freq)),
+            Some((769, 2)),
+            "the physically dead document is still returned"
+        );
+        assert_eq!(
+            (counts.seek_directory_probes, counts.committed_jumps),
+            (2, 1),
+            "the physical seek is a real jump"
+        );
+        assert_eq!(g2_seek.next().expect("G2 EOF"), None);
+        drop(g2_seek);
+
+        // 12. G2 public counts, and the held G1 replay equality.
+        let g2_standalone = run_count(&g2_snapshot, term_query());
+        assert_count(&g2_standalone, 252, 2, "I01 G2 standalone");
+        let g2_filtered = run_count(&g2_snapshot, range_term_query());
+        assert_count(&g2_filtered, 126, 2, "I01 G2 filtered");
+        let held = pit.snapshot();
+        assert_eq!(
+            run_count(held, term_query()),
+            g1_standalone,
+            "the held G1 standalone response is unchanged"
+        );
+        assert_eq!(
+            run_count(held, range_term_query()),
+            g1_filtered,
+            "the held G1 filtered response is unchanged"
+        );
+
+        // 13. The original held G1 reader still seeks and finishes after the new
+        //     commit and reopen.
+        let mut held_seek = g1_guard
+            .reader()
+            .postings_for_entry(&entry)
+            .expect("open held postings")
+            .into_doc_freq();
+        let (reached, counts) = measure(|| held_seek.advance(769));
+        assert_eq!(
+            reached.expect("held seek").map(|pair| pair.doc_id),
+            Some(769)
+        );
+        assert_eq!(counts.committed_jumps, 1, "the held reader still jumps");
+        assert_eq!(
+            held_seek.next().expect("held EOF"),
+            None,
+            "the held reader still finishes"
+        );
+        drop(held_seek);
+
+        // 14. Release every owner, then remove exactly this task root.
+        drop(g2_guard);
+        drop(g2_snapshot);
+        drop(g2_index);
+        drop(directory);
+        drop(g1_guard);
+        drop(pit);
+        drop(g1_snapshot);
+        std::fs::remove_dir_all(root.path()).expect("remove the I01 task root");
+        assert!(!root.path().exists(), "the I01 task root is removed");
+        root.disarm();
+        drop(root);
+
+        println!(
+            "PERF07G_I01_PASS physical=771 g1_live=771 g2_live=764 term=257,252 range=128,126 \
+             held=257,128 seek_last_rows=1 seek_gap_rows=129 root_removed=true"
+        );
+    }
+}

@@ -1,0 +1,32 @@
+{
+  "kind": "STATIC_INSPECTION_ONLY_NOT_RUST_VERIFICATION",
+  "utc": "2026-12-03T21:51:13.164385+00:00",
+  "reviewed_head": "fe08dd0548d2323670360aeb1f03802858a49a29",
+  "fresh_main": "3f0fa2d6d330e2091c64d7463a9fc2251281e8aa",
+  "tools": {
+    "cargo": null,
+    "rustc": null,
+    "rustfmt": null
+  },
+  "paths": {
+    "crates/quervant-core/src/search/execute.rs": {
+      "sha256": "c3d077dbeed8f5d2f61206cd2a47d6c54b554026271921ab304fbdc36b1a5835",
+      "git_blob": "c952af4fe0b3fb0706759784af7c5e8663e72aa0",
+      "bytes": 488524,
+      "bytes_before_g_test_module_unchanged": true
+    },
+    "crates/quervant-core/src/search/unified.rs": {
+      "sha256": "bf15896ecccbe7f83913225e0c9c214a279323b8e471e5c57a680a27dd3c5529",
+      "git_blob": "dde572caeac8306014569825456967a9c02cd6a8",
+      "bytes": 1251235,
+      "bytes_before_g_test_module_unchanged": true
+    },
+    "crates/quervant-core/src/segment/postings/perf07g_tests.rs": {
+      "sha256": "758ed620efeb5fd12402eb59e8e5622ac7419bea859dd0d6a4632ec651a79d88",
+      "git_blob": "ab86b5fc3889f296a017d594d050b097c62bc76e",
+      "bytes": 100871
+    }
+  },
+  "production_postings_unchanged": true,
+  "source_diff_check_exit": 0
+}
