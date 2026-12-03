@@ -1,15 +1,27 @@
 # PERF-07-F artifacts
 
 - `implementation-and-verification.md` — what was built, preserved behaviour, the
-  exact twelve library bodies landed, the explicit deviations/gaps and the source
-  audit.
-- `decisions.md` — applied preauthorized decision rules and the one recorded
-  scoped-design deviation (D25) plus the final blocked disposition (D26).
-- `commands.tsv` — per-gate PASS/FAIL/BLOCKED table with the actual commands.
+  frozen acceptance schedules and the honest per-group status.
+- `continuation-checklist.tsv` — the continuation subcase ledger. Every group is
+  either `PRESENT_COMPLETE` or `PARTIAL` with the specific remaining item named.
+- `commands.tsv` — the gate table with the exact commands.
+- `evidence/` — focused receipts for this candidate plus `SHA256SUMS`.
+- `run-rustfs.sh` — the pinned RustFS session runner (construction and terminal).
 
-Disposition: **`PERF07_F_IMPLEMENTED_LIBRARY_VERIFIED_INTEGRATION_PENDING`**.
+## Status
 
-Open gates: `perf07f_i01_real_fs_bounded_execution_lifecycle`,
-`perf07f_rf01_real_rustfs_bounded_execution_lifecycle` (and therefore T03, T04–T06,
-REMOTE_READY), the literal §5.3 strict byte rows, the §5.5 PF01–PF08 paired-fault
-table and candidate-byte refusal, and hosted CI.
+**`IMPLEMENTATION_IN_PROGRESS`** on the continuation plan. 14 of 16 ledger groups
+remain `PARTIAL`; the two real-boundary bodies (I01, RF01) are source complete and
+have passing receipts.
+
+The production bounded-execution design is implemented and unchanged. The open
+items are additional *test subcases and observations* within the already
+authorized design — no new design decision is required. See the ledger's
+`remaining` column for each group.
+
+Focused receipts for this candidate: `evidence/T01-focused.log`,
+`evidence/T02-focused.log`, `evidence/T03-focused.log`,
+`evidence/QA04-focused.log`, `evidence/QA08-focused.log`, with
+`evidence/SHA256SUMS`.
+
+Source identity of this artifact set: HEAD `7b1f7d5480f3e10426b8fa39920848651cb60f65`, tree `03bdf801b1d327ac56ae2ef7b9e6b108df9ee07e`.

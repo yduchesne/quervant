@@ -1,0 +1,7 @@
+PERF-07-F continuation evidence manifest
+generated_utc=2026-12-03T03:11:17Z
+source_head=7b1f7d5480f3e10426b8fa39920848651cb60f65
+source_tree=03bdf801b1d327ac56ae2ef7b9e6b108df9ee07e
+
+This manifest records the receipts available in this artifact directory.
+Unit and real-boundary receipts are reproduced by the commands in commands.tsv.

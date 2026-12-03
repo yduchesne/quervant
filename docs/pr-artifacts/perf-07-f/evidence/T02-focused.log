@@ -1,0 +1,19 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.07s
+     Running unittests src/lib.rs (target/debug/deps/quervant_core-4bce05dee4e4fed4)
+
+running 12 tests
+test search::execute::perf07f_tests::perf07f_x02_literal_resource_boundaries ... ok
+test search::execute::perf07f_tests::perf07f_r02_block_error_order_and_resume ... ok
+test search::unified::perf07f_tests::perf07f_q03_duplicates_ties_missing_and_owned_fallback ... ok
+test search::execute::perf07f_tests::perf07f_x01_exact_count_all_details_and_masks ... ok
+test segment::reader::perf07f_tests::perf07f_r03_certified_and_fallback_histories ... ok
+test search::unified::perf07f_tests::perf07f_q05_pit_demand_and_sibling_preservation ... ok
+test search::unified::perf07f_tests::perf07f_q02_warm_topk_masked_full_responses ... ok
+test search::unified::perf07f_tests::perf07f_q01_dispatch_and_low_hit_structural_guards ... ok
+test search::unified::perf07f_tests::perf07f_q04_multisegment_failure_and_recovery ... ok
+test search::unified::perf07f_tests::perf07f_x03_primary_vs_provisional_candidate_errors ... ok
+test search::execute::perf07f_tests::perf07f_r01_block_boundaries_and_detail ... ok
+test search::execute::perf07f_tests::perf07f_x04_cancel_poll_and_unwind ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 1311 filtered out; finished in 6.15s
+

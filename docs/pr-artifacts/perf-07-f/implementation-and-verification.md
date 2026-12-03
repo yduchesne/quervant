@@ -8,8 +8,9 @@ Execution contract: `/mnt/c/Users/yduchesne/Downloads/PERF07F_DETAILED_IMPLEMENT
 - Base: `91359dbabbb4d815920fb9c1d3d6308fe91eddcf` (tree
   `ad4e2eb49529eb2936b1ab0d80fdf4ae1352263c`), the merge commit of PR #140
   (PERF-07-E). This is the assumed post-E source baseline (D01).
-- **TESTED_F_FIX = `e38b6c3c67da5070edf14b4a0d3a01c5d8097669`** (tree
-  `bdfb7e94856c57ed10010c20e59d074eb608afce`). Every terminal gate ran on this
+- **Current candidate HEAD = `7b1f7d5480f3e10426b8fa39920848651cb60f65`** (tree
+  `03bdf801b1d327ac56ae2ef7b9e6b108df9ee07e`). This is a work-in-progress continuation candidate, not a frozen
+  acceptance identity: 14 of the 16 continuation ledger groups remain PARTIAL. Every terminal gate ran on this
   frozen candidate with a clean tracked worktree (the only untracked file is the
   unrelated `perf-06-b` evidence, preserved on disk and removed from tracking).
   Previous candidates `30aa950`, `7d6e563` and `1bcf281` are superseded.
@@ -187,11 +188,11 @@ production executor, readers and codecs are unchanged.
 
 ## Hosted CI
 
-Hosted Rust CI ran on the pull-request head: run `46965238481`, head
-`4512336a4627a4697c4129d2f5b9d3b52e5811d4` (the docs-only evidence commit that
-maps to TESTED_F `7d6e563`), all five jobs passed — `rust` (24m34s), `msrv`
-(7m38s), `rustfs` (3m4s), `benchmark-adapter-contract` (1m33s),
-`python-benchmark-framework` (2m49s). PR: <https://github.com/yduchesne/quervant/pull/141>.
+Earlier heads of this PR ran the full hosted Rust CI green (runs `46965238481` and
+`47017912748`, all five jobs). CI for the current continuation candidate was not
+polled after the latest push, per the delivery instruction; the last observed
+hosted state is therefore reported as of `7b1f7d5`, not for this head. PR:
+<https://github.com/yduchesne/quervant/pull/141>.
 
 ## Residual scope notes (not gate failures)
 

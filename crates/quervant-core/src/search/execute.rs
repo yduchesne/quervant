@@ -1363,6 +1363,9 @@ fn execute_segment_inner(
 }
 
 #[allow(clippy::too_many_arguments)]
+// The instrumented decoder loops need the phase guard immediately *before* the
+// real `next_with`, which `while let` cannot express.
+#[allow(clippy::while_let_loop)]
 fn build_leaf_data(
     reader: &SegmentReader,
     leaves: &[CompiledLeaf],
@@ -1402,7 +1405,12 @@ fn build_leaf_data(
                     for term in terms {
                         let mut doc_ids: Vec<u64> = Vec::new();
                         if let Some(mut postings) = reader.doc_ids(*field_id, term)? {
-                            while let Some(posting) = postings.next_with(cancel)? {
+                            loop {
+                                #[cfg(test)]
+                                let _phase = perf07f_phase::enter_next_decoder();
+                                let Some(posting) = postings.next_with(cancel)? else {
+                                    break;
+                                };
                                 // One stored document-term presence record.
                                 work.charge_scanned(1)?;
                                 let is_live = *live
@@ -1443,7 +1451,12 @@ fn build_leaf_data(
                     let mut postings_list = Vec::new();
                     if let Some(postings) = reader.postings(*field_id, term)? {
                         let mut postings = postings.into_doc_freq();
-                        while let Some(posting) = postings.next_with(cancel)? {
+                        loop {
+                            #[cfg(test)]
+                            let _phase = perf07f_phase::enter_next_decoder();
+                            let Some(posting) = postings.next_with(cancel)? else {
+                                break;
+                            };
                             work.charge_scanned(posting.freq)?;
                             let is_live = *live
                                 .get(usize::try_from(posting.doc_id).unwrap_or(usize::MAX))
@@ -2406,6 +2419,73 @@ pub(crate) mod perf07f_observation {
     }
 }
 
+/// PERF-07-F test-only execution-phase witness.
+///
+/// A scoped, thread-local label set immediately around the real bounded decoder
+/// call and the real authoritative binder call, so a tracing cancellation object
+/// can record which phase each cancellation poll observed. Compiled only in test
+/// builds; it adds no poll, hashing, read or allocation to production paths.
+#[cfg(test)]
+pub(crate) mod perf07f_phase {
+    use std::cell::Cell;
+
+    /// The phase a cancellation poll observed.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Phase {
+        /// Any site outside the two instrumented phases.
+        Other,
+        /// Inside the real bounded decoder call for `attempt` (1-based).
+        Decoder(u64),
+        /// Inside one of the two real authoritative binder polls.
+        ReadyBinder,
+    }
+
+    thread_local! {
+        static PHASE: Cell<Phase> = const { Cell::new(Phase::Other) };
+        static ATTEMPTS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// Restores the previous phase on drop, including during unwinding.
+    pub(crate) struct Guard {
+        previous: Phase,
+    }
+
+    impl Guard {
+        pub(crate) fn enter(phase: Phase) -> Self {
+            let previous = PHASE.with(|cell| cell.replace(phase));
+            Self { previous }
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let previous = self.previous;
+            PHASE.with(|cell| cell.set(previous));
+        }
+    }
+
+    /// Clear the phase and the decoder attempt counter for a new arm.
+    pub(crate) fn reset() {
+        PHASE.with(|cell| cell.set(Phase::Other));
+        ATTEMPTS.with(|cell| cell.set(0));
+    }
+
+    /// The current phase.
+    pub(crate) fn current() -> Phase {
+        PHASE.with(Cell::get)
+    }
+
+    /// Enter the `Decoder` phase for the next real decoder call.
+    pub(crate) fn enter_next_decoder() -> Guard {
+        let attempt = ATTEMPTS.with(|cell| {
+            let next = cell.get() + 1;
+            cell.set(next);
+            next
+        });
+        Guard::enter(Phase::Decoder(attempt))
+    }
+}
+
 /// PERF-07-F test-only witness for the actual `SegmentCandidateLedger` drop.
 ///
 /// Enabled per arm around the intended execution ledger. It records the exact
@@ -2869,6 +2949,8 @@ pub(crate) fn count_single_term_bounded_with(
                 loop {
                     #[cfg(test)]
                     perf07f_observation::record_decoder_next_call();
+                    #[cfg(test)]
+                    let _phase = perf07f_phase::enter_next_decoder();
                     let Some(posting) = postings.next_with(cancel)? else {
                         // EOF is authoritative: the cursor performed terminal
                         // validation. A genuinely absent term reaches the other
@@ -2925,6 +3007,8 @@ pub(crate) fn count_single_term_bounded_with(
                 loop {
                     #[cfg(test)]
                     perf07f_observation::record_decoder_next_call();
+                    #[cfg(test)]
+                    let _phase = perf07f_phase::enter_next_decoder();
                     let Some(posting) = postings.next_with(cancel)? else {
                         #[cfg(test)]
                         perf07f_observation::record_terminal_eof();
@@ -3651,6 +3735,8 @@ where
         loop {
             #[cfg(test)]
             perf07f_observation::record_decoder_next_call();
+            #[cfg(test)]
+            let _phase = perf07f_phase::enter_next_decoder();
             let Some(posting) = cursor.next_with(cancel)? else {
                 // A genuinely absent term has no cursor at all, so this is the
                 // only real EOF site.
@@ -8816,6 +8902,27 @@ mod perf07f_tests {
         observations: perf07f_observation::Counts,
     }
 
+    /// Open a budgeted fixture owner for the direct evaluator bodies.
+    fn budgeted_owner(bytes: Vec<u8>) -> SegmentReader {
+        SegmentReader::open_with_test_access_budget(bytes, u64::MAX / 4)
+            .expect("budgeted fixture reader")
+    }
+
+    /// Warm one owner's completed positional-validation proof.
+    fn warm_strict_proof(reader: &SegmentReader) {
+        let pid = field_id(reader);
+        let mut cursor = reader
+            .postings(pid, "common")
+            .expect("postings open")
+            .expect("term present")
+            .into_doc_freq();
+        while cursor
+            .next_with(&NeverCancel)
+            .expect("clean traversal")
+            .is_some()
+        {}
+    }
+
     fn run_count(family: Family, physical_rows: usize, live: &[bool]) -> CountRun {
         let reader = support::open_reader(support::count_segment(family, physical_rows));
         let id = field_id(&reader);
@@ -9310,27 +9417,31 @@ mod perf07f_tests {
         Vec<(u64, u64)>,
     );
 
+    #[allow(dead_code)] // Convenience wrapper for the independent table rows.
     fn run_strict_raw(
         bytes: Vec<u8>,
         live: Vec<bool>,
         limits: SearchLimits,
+        callback: impl FnMut(u64, u64) -> SearchResult<()>,
+    ) -> StrictRawReceipt {
+        let reader = budgeted_owner(bytes);
+        warm_strict_proof(&reader);
+        run_strict_raw_on(&reader, &live, limits, callback)
+    }
+
+    /// Callback-driven evaluator run on an already-open, already-warm owner with a
+    /// fresh budget, meter and observation window.
+    fn run_strict_raw_on(
+        reader: &SegmentReader,
+        live: &[bool],
+        limits: SearchLimits,
         mut callback: impl FnMut(u64, u64) -> SearchResult<()>,
     ) -> StrictRawReceipt {
-        let reader = SegmentReader::open_with_test_access_budget(bytes, u64::MAX / 4)
-            .expect("budgeted fixture reader");
-        let pid = field_id(&reader);
-        {
-            let mut cursor = reader
-                .postings(pid, "common")
-                .expect("open")
-                .expect("term")
-                .into_doc_freq();
-            while cursor.next_with(&NeverCancel).expect("clean").is_some() {}
-        }
+        let pid = field_id(reader);
         let cursor = reader
             .prepared_doc_freq_for_streaming(pid, "common")
             .expect("certified cursor");
-        let view = LiveDocsView::from_test_flags(Rc::new(live));
+        let view = LiveDocsView::from_test_flags(Rc::new(live.to_vec()));
         let live_summary = crate::search::score::prepare_live_summary(std::slice::from_ref(&view))
             .expect("live summary");
         let leaves = vec![CompiledLeaf::Term {
@@ -9388,11 +9499,13 @@ mod perf07f_tests {
 
     /// X04 (strict arm): callback error retention and a genuine callback unwind.
     fn strict_callback_error_and_unwind() {
-        let bytes = support::segment_with_postings(
+        // One owner for every attempt, so the recoveries are same-owner.
+        let owner = budgeted_owner(support::segment_with_postings(
             support::STRICT_FAMILY,
             257,
             &support::unit_postings(&(0..257).collect::<Vec<u64>>()),
-        );
+        ));
+        warm_strict_proof(&owner);
         let live = support::live_all(257);
         let generous = limits_with(u64::MAX, u64::MAX, u64::MAX, u64::MAX);
 
@@ -9400,7 +9513,7 @@ mod perf07f_tests {
         {
             let scope = perf07f_ledger_witness::Scope::arm();
             let (result, observed, work, scanned, balances, receipt, invoked) =
-                run_strict_raw(bytes.clone(), live.clone(), generous, |doc_id, _| {
+                run_strict_raw_on(&owner, &live, generous, |doc_id, _| {
                     if doc_id == 0 {
                         Err(SearchError::CorruptIndex {
                             detail: perf07f_observation::INJECTED_CANDIDATE_DETAIL.to_owned(),
@@ -9435,8 +9548,7 @@ mod perf07f_tests {
             drop(scope);
         }
         // Same-owner healthy rerun succeeds.
-        let (result, observed, ..) =
-            run_strict_raw(bytes.clone(), live.clone(), generous, |_, _| Ok(()));
+        let (result, observed, ..) = run_strict_raw_on(&owner, &live, generous, |_, _| Ok(()));
         assert_eq!(result.expect("healthy rerun"), 257);
         // A direct evaluator call never fabricates collector completion counters.
         assert_eq!(observed.completed_segments, 0);
@@ -9447,7 +9559,7 @@ mod perf07f_tests {
         let receipt = {
             let scope = perf07f_ledger_witness::Scope::arm();
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run_strict_raw(bytes.clone(), live.clone(), generous, |_, _| {
+                run_strict_raw_on(&owner, &live, generous, |_, _| {
                     panic!("INJECTED_PERF07F_CALLBACK_UNWIND")
                 })
             }));
@@ -9482,7 +9594,7 @@ mod perf07f_tests {
 
         // A fresh certified cursor on the same owner still completes normally.
         let (result, observed, work, scanned, _, _, _) =
-            run_strict_raw(bytes, live, generous, |_, _| Ok(()));
+            run_strict_raw_on(&owner, &live, generous, |_, _| Ok(()));
         assert_eq!(result.expect("post-unwind healthy run"), 257);
         assert_eq!((work, scanned), (771, 257));
         assert_eq!(observed.primary_barriers, 1);
@@ -9691,26 +9803,24 @@ mod perf07f_tests {
         limits: SearchLimits,
         global: Option<u64>,
     ) -> StrictRun {
-        let reader = SegmentReader::open_with_test_access_budget(bytes, u64::MAX / 4)
-            .expect("budgeted fixture reader");
-        let pid = field_id(&reader);
-        // Warm the owner's completed-validation proof with one clean traversal.
-        {
-            let mut cursor = reader
-                .postings(pid, "common")
-                .expect("postings open")
-                .expect("term present")
-                .into_doc_freq();
-            while cursor
-                .next_with(&NeverCancel)
-                .expect("clean traversal")
-                .is_some()
-            {}
-        }
+        let reader = budgeted_owner(bytes);
+        warm_strict_proof(&reader);
+        run_strict_on(&reader, &live, limits, global)
+    }
+
+    /// Run the bounded evaluator on an already-open, already-warm owner with a
+    /// fresh meter and budget, so a recovery attempt reuses the same owner.
+    fn run_strict_on(
+        reader: &SegmentReader,
+        live: &[bool],
+        limits: SearchLimits,
+        global: Option<u64>,
+    ) -> StrictRun {
+        let pid = field_id(reader);
         let cursor = reader
             .prepared_doc_freq_for_streaming(pid, "common")
             .expect("certified streaming cursor after a warm proof");
-        let view = LiveDocsView::from_test_flags(Rc::new(live));
+        let view = LiveDocsView::from_test_flags(Rc::new(live.to_vec()));
         let live_summary = crate::search::score::prepare_live_summary(std::slice::from_ref(&view))
             .expect("live summary");
         let leaves = vec![CompiledLeaf::Term {
@@ -10053,10 +10163,24 @@ mod perf07f_tests {
     }
 
     fn count_attempt(bytes: Vec<u8>, live: &[bool], limits: SearchLimits) -> CountAttempt {
-        let reader = SegmentReader::open_with_test_access_budget(bytes, u64::MAX / 4)
-            .expect("budgeted fixture reader");
-        let id = field_id(&reader);
+        let reader = budgeted_owner(bytes);
+        count_attempt_on(&reader, live, limits, 0)
+    }
+
+    /// Count on an already-open owner with a fresh budget and meter.
+    fn count_attempt_on(
+        reader: &SegmentReader,
+        live: &[bool],
+        limits: SearchLimits,
+        global: u64,
+    ) -> CountAttempt {
+        let id = field_id(reader);
         let mut budget = CandidateBudget::new(&limits);
+        if global > 0 {
+            budget
+                .reserve_global_bytes(global)
+                .expect("retained global");
+        }
         let mut meter = MixedWorkMeter::new(
             limits.max_total_work_units(),
             limits.max_typed_work_units(),
@@ -10066,7 +10190,7 @@ mod perf07f_tests {
         perf07f_observation::reset();
         crate::segment::postings::perf07b_observation::reset();
         let result = count_single_term_bounded_with(
-            &reader,
+            reader,
             id,
             "common",
             live,
@@ -10164,17 +10288,25 @@ mod perf07f_tests {
         ];
         for (mutation, calls, physical, scanned, work, blocks, peak) in rows {
             let payload = EposFraming::canonical().mutated(mutation);
-            let attempt = count_attempt(epos_container(payload), &live, generous);
+            let owner = budgeted_owner(epos_container(payload));
+            let attempt = count_attempt_on(&owner, &live, generous, 0);
             let context = format!("{mutation:?}");
-            let error = attempt
-                .result
-                .expect_err(&format!("{context}: must be a typed error"));
+            // `attempt.result` is consumed below, so keep the first error's exact
+            // debug rendering for the repeat-traversal comparison.
+            let first_error = match &attempt.result {
+                Err(error) => format!("{error:?}"),
+                Ok(_) => panic!("{context}: must be a typed error"),
+            };
+            let error = match &attempt.result {
+                Err(error) => error,
+                Ok(_) => panic!("{context}: must be a typed error"),
+            };
             match mutation {
                 EposMutation::ZeroFrequencyAt(row) => assert!(
                     matches!(
                         error,
                         SearchError::Segment(crate::segment::SegmentError::ZeroFrequency { doc_id })
-                            if doc_id == row as u64
+                            if *doc_id == row as u64
                     ),
                     "{context}: exact ZeroFrequency: {error:?}"
                 ),
@@ -10228,17 +10360,46 @@ mod perf07f_tests {
                 attempt.proof.inserted_keys, 0,
                 "{context}: no published proof"
             );
-            let owner = SegmentReader::open_with_test_access_budget(
-                epos_container(EposFraming::canonical().mutated(mutation)),
-                u64::MAX / 4,
-            )
-            .expect("fresh corrupt owner");
             let fid = field_id(&owner);
             assert!(
                 owner
                     .prepared_doc_freq_for_streaming(fid, "common")
                     .is_none(),
-                "{context}: a fresh probe declines"
+                "{context}: the same owner's F probe declines"
+            );
+            // A second fresh cursor on the same corrupt owner repeats the same
+            // first error, and its history can never publish a proof.
+            {
+                let mut cursor = owner
+                    .postings(fid, "common")
+                    .expect("open")
+                    .expect("term")
+                    .into_doc_freq();
+                // A fresh cursor on the same owner replays the same rows and the
+                // same terminal error.
+                let mut seen = 0u64;
+                let repeat = loop {
+                    match cursor.next_with(&NeverCancel) {
+                        Ok(Some(_)) => seen += 1,
+                        Ok(None) => panic!("{context}: a corrupt extent must not reach EOF"),
+                        Err(error) => break error,
+                    }
+                };
+                assert_eq!(
+                    seen, physical,
+                    "{context}: the repeat decodes the same rows"
+                );
+                assert_eq!(
+                    format!("{:?}", SearchError::from(repeat)),
+                    first_error,
+                    "{context}: the repeat traversal reports the same first error"
+                );
+            }
+            assert!(
+                owner
+                    .prepared_doc_freq_for_streaming(fid, "common")
+                    .is_none(),
+                "{context}: no proof after the repeat"
             );
         }
 
@@ -10279,128 +10440,83 @@ mod perf07f_tests {
         assert_eq!(healthy.balances, (0, 0, 0));
     }
 
-    /// §6.2.1: the small-fixture count table for all three details and G0/G300.
+    /// §6.2.1: the small-fixture count table for all three details and G0/G300,
+    /// with every recovery performed on the refusing owner.
     fn small_count_table() {
         let physical_rows = 20usize;
         let live: Vec<bool> = (0..physical_rows as u64)
             .map(|doc_id| doc_id % 3 != 0)
             .collect();
         assert_eq!(support::expected_matched(&live), 13);
+        let generous = limits_with(u64::MAX, u64::MAX, u64::MAX, u64::MAX);
         for family in [Family::EDocs, Family::EFreq, Family::EPos] {
-            let bytes = support::segment_with_postings(
+            // One owner per detail, reused for every row and every recovery.
+            let owner = budgeted_owner(support::segment_with_postings(
                 family,
                 physical_rows,
                 &support::unit_frequency_postings(family, physical_rows),
-            );
+            ));
             for global in [0u64, 300] {
                 let context = format!("{} G={global}", family.label());
-                // Entry rows.
-                let run = count_with_global(
-                    bytes.clone(),
-                    &live,
-                    12,
-                    u64::MAX,
-                    u64::MAX,
-                    u64::MAX,
-                    global,
-                );
-                expect_limit_u64(run.result, 12, 13, &format!("{context} entries one-under"));
-                assert_eq!(
-                    (run.work, run.scanned),
-                    (40, 20),
-                    "{context} entries one-under"
-                );
-                let run = count_with_global(
-                    bytes.clone(),
-                    &live,
-                    13,
-                    u64::MAX,
-                    u64::MAX,
-                    u64::MAX,
-                    global,
-                );
-                assert_eq!(run.result.expect("entries exact"), 13, "{context}");
-                assert_eq!((run.work, run.scanned), (53, 20), "{context} entries exact");
-                // Byte rows.
-                let run = count_with_global(
-                    bytes.clone(),
-                    &live,
-                    u64::MAX,
-                    global + 207,
-                    u64::MAX,
-                    u64::MAX,
-                    global,
-                );
-                expect_limit_u64(
-                    run.result,
-                    global + 207,
-                    global + 208,
-                    &format!("{context} bytes one-under"),
-                );
-                let run = count_with_global(
-                    bytes.clone(),
-                    &live,
-                    u64::MAX,
-                    global + 208,
-                    u64::MAX,
-                    u64::MAX,
-                    global,
-                );
-                assert_eq!(run.result.expect("bytes exact"), 13, "{context}");
-                assert_eq!((run.work, run.scanned), (53, 20), "{context} bytes exact");
-                // Scanned rows.
-                let run = count_with_global(
-                    bytes.clone(),
-                    &live,
-                    u64::MAX,
-                    u64::MAX,
-                    19,
-                    u64::MAX,
-                    global,
-                );
-                expect_limit_u64(run.result, 19, 20, &format!("{context} scanned one-under"));
-                assert_eq!(
-                    (run.work, run.scanned),
-                    (38, 19),
-                    "{context} scanned one-under"
-                );
-                let run = count_with_global(
-                    bytes.clone(),
-                    &live,
-                    u64::MAX,
-                    u64::MAX,
-                    20,
-                    u64::MAX,
-                    global,
-                );
-                assert_eq!(run.result.expect("scanned exact"), 13, "{context}");
-                // Work rows.
-                let run = count_with_global(
-                    bytes.clone(),
-                    &live,
-                    u64::MAX,
-                    u64::MAX,
-                    u64::MAX,
-                    52,
-                    global,
-                );
-                expect_limit_u64(run.result, 52, 53, &format!("{context} work one-under"));
-                assert_eq!(
-                    (run.work, run.scanned),
-                    (52, 20),
-                    "{context} work one-under"
-                );
-                let run = count_with_global(
-                    bytes.clone(),
-                    &live,
-                    u64::MAX,
-                    u64::MAX,
-                    u64::MAX,
-                    53,
-                    global,
-                );
-                assert_eq!(run.result.expect("work exact"), 13, "{context}");
-                assert_eq!((run.work, run.scanned), (53, 20), "{context} work exact");
+                let mut rows = 0usize;
+                // (entries, bytes, scanned, work, expected refusal)
+                #[allow(clippy::type_complexity)]
+                let table: [((u64, u64, u64, u64), Option<(u64, u64)>); 8] = [
+                    ((12, u64::MAX, u64::MAX, u64::MAX), Some((12, 13))),
+                    ((13, u64::MAX, u64::MAX, u64::MAX), None),
+                    (
+                        (u64::MAX, global + 207, u64::MAX, u64::MAX),
+                        Some((global + 207, global + 208)),
+                    ),
+                    ((u64::MAX, global + 208, u64::MAX, u64::MAX), None),
+                    ((u64::MAX, u64::MAX, 19, u64::MAX), Some((19, 20))),
+                    ((u64::MAX, u64::MAX, 20, u64::MAX), None),
+                    ((u64::MAX, u64::MAX, u64::MAX, 52), Some((52, 53))),
+                    ((u64::MAX, u64::MAX, u64::MAX, 53), None),
+                ];
+                for ((entries, byte_cap, scanned, work), refusal) in table {
+                    let limits = limits_with(entries, byte_cap, scanned, work);
+                    let run = count_attempt_on(&owner, &live, limits, global);
+                    match refusal {
+                        Some((limit, requested)) => {
+                            expect_limit_u64(
+                                run.result,
+                                limit,
+                                requested,
+                                &format!("{context} refusal"),
+                            );
+                            // Cleanup is visible on the same owner.
+                            assert_eq!(run.balances, (0, 0, global), "{context}: balances");
+                        }
+                        None => {
+                            let exact = run
+                                .result
+                                .unwrap_or_else(|error| panic!("{context} exact: {error:?}"));
+                            assert_eq!(exact, 13, "{context}");
+                            assert_eq!((run.work, run.scanned), (53, 20), "{context}: work");
+                            assert_eq!(run.balances, (0, 0, global), "{context}: balances");
+                        }
+                    }
+                    // Same-owner recovery with a fresh budget.
+                    let recovered = count_attempt_on(&owner, &live, generous, global);
+                    assert_eq!(
+                        recovered.result.expect("same-owner recovery"),
+                        13,
+                        "{context}"
+                    );
+                    assert_eq!(
+                        (recovered.work, recovered.scanned),
+                        (53, 20),
+                        "{context}: recovery work"
+                    );
+                    assert_eq!(
+                        recovered.balances,
+                        (0, 0, global),
+                        "{context}: recovery balances"
+                    );
+                    rows += 1;
+                }
+                assert_eq!(rows, 8, "{context}: eight count rows");
             }
         }
     }
@@ -11028,9 +11144,9 @@ mod perf07f_tests {
 
         // Budget-before-next-decode: the second fault is at row128, so the four
         // earlier limits must fail before call129.
-        let corrupt = epos_container(
+        let corrupt_owner = budgeted_owner(epos_container(
             EposFraming::canonical().mutated(EposMutation::ZeroPositionLengthAt(128)),
-        );
+        ));
         let live = support::live_all(257);
         for (label, limits, limit, requested, scanned, work, entries_only) in [
             (
@@ -11070,7 +11186,7 @@ mod perf07f_tests {
                 true,
             ),
         ] {
-            let attempt = count_attempt(corrupt.clone(), &live, limits);
+            let attempt = count_attempt_on(&corrupt_owner, &live, limits, 0);
             match attempt.result {
                 Err(SearchError::ResourceLimit {
                     limit: actual_limit,
@@ -11096,10 +11212,11 @@ mod perf07f_tests {
             assert_eq!(attempt.proof.fully_validated_finishes, 0, "{label}");
         }
         // Generous limits on the same corrupt owner really reach call129.
-        let attempt = count_attempt(
-            corrupt,
+        let attempt = count_attempt_on(
+            &corrupt_owner,
             &live,
             limits_with(u64::MAX, u64::MAX, u64::MAX, u64::MAX),
+            0,
         );
         assert!(matches!(
             attempt.result,

@@ -1694,6 +1694,10 @@ fn collect_mixed_legacy_body<'a, const SCORES: bool>(
                 b2_observation::record_numeric_candidate();
                 if matches!(key_binder, KeyBinder::Unattempted) {
                     key_binder = if experiment.supports_compact_key() {
+                        #[cfg(test)]
+                        let _phase = execute::perf07f_phase::Guard::enter(
+                            execute::perf07f_phase::Phase::ReadyBinder,
+                        );
                         match reader.bind_key_identity(cancel)? {
                             Some(identity) => KeyBinder::Ready(identity),
                             None => KeyBinder::Fallback,
@@ -2158,6 +2162,10 @@ fn collect_strict_term_ordinal_body<'a, const SCORES: bool, const DEFERRED: bool
                     reader.doc_count(),
                     perf07f_observation::SegmentEvent::BinderRan,
                 );
+                #[cfg(test)]
+                let _phase = execute::perf07f_phase::Guard::enter(
+                    execute::perf07f_phase::Phase::ReadyBinder,
+                );
                 match reader.bind_key_identity(cancel) {
                     Ok(Some(_same_owner)) => drop(_same_owner),
                     Ok(None) => {
@@ -2217,6 +2225,10 @@ fn collect_strict_term_ordinal_body<'a, const SCORES: bool, const DEFERRED: bool
                 b2_observation::record_numeric_candidate();
                 if matches!(key_binder, KeyBinder::Unattempted) {
                     key_binder = if experiment.supports_compact_key() {
+                        #[cfg(test)]
+                        let _phase = execute::perf07f_phase::Guard::enter(
+                            execute::perf07f_phase::Phase::ReadyBinder,
+                        );
                         match reader.bind_key_identity(cancel)? {
                             Some(identity) => KeyBinder::Ready(identity),
                             None => KeyBinder::Fallback,
@@ -25153,6 +25165,162 @@ mod perf07f_tests {
         }
     }
 
+    /// A tracing cancellation object that records `(ordinal, phase)` for every poll.
+    struct PhaseTrace {
+        polls: std::cell::Cell<u64>,
+        target: u64,
+        trace: std::rc::Rc<std::cell::RefCell<Vec<(u64, execute::perf07f_phase::Phase)>>>,
+    }
+
+    impl crate::analysis::Cancellation for PhaseTrace {
+        fn is_cancelled(&self) -> bool {
+            let next = self.polls.get() + 1;
+            self.polls.set(next);
+            self.trace
+                .borrow_mut()
+                .push((next, execute::perf07f_phase::current()));
+            next == self.target
+        }
+    }
+
+    fn phase_of(
+        trace: &std::rc::Rc<std::cell::RefCell<Vec<(u64, execute::perf07f_phase::Phase)>>>,
+    ) -> Vec<(u64, execute::perf07f_phase::Phase)> {
+        trace.borrow().clone()
+    }
+
+    /// §6.3 PF05/PF06: paired cancellation at the measured decoder-129 and the two
+    /// real Ready-binder poll ordinals, with the candidate fault armed.
+    fn paired_cancellation_phases() {
+        use crate::search::execute::perf07f_observation as fobs;
+        use crate::search::perf07f_support::{stream_request, uniform_index};
+
+        let (_index, snapshot) = uniform_index(257);
+        let schema = crate::search::perf07f_support::stream_schema();
+        let request = stream_request("p", QueryDemand::Legacy, 10);
+        let generous = pf_limits(u64::MAX, u64::MAX, u64::MAX, u64::MAX);
+
+        // Measure the healthy ordinals in both arms with the fault disarmed.
+        let measure = |materialized: bool| {
+            let trace = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let cancel = PhaseTrace {
+                polls: std::cell::Cell::new(0),
+                target: u64::MAX,
+                trace: std::rc::Rc::clone(&trace),
+            };
+            execute::perf07f_phase::reset();
+            let result = {
+                let _guard = materialized.then(fobs::ForceMaterializedGuard::arm);
+                private_strict_collect(&snapshot, &schema, &request, generous, &cancel)
+            };
+            result.result.expect("healthy measured run");
+            let events = phase_of(&trace);
+            let decoder129 = events
+                .iter()
+                .find(|(_, phase)| *phase == execute::perf07f_phase::Phase::Decoder(129))
+                .map(|(ordinal, _)| *ordinal)
+                .expect("a poll inside decoder attempt 129");
+            let binder: Vec<u64> = events
+                .iter()
+                .filter(|(_, phase)| *phase == execute::perf07f_phase::Phase::ReadyBinder)
+                .map(|(ordinal, _)| *ordinal)
+                .collect();
+            assert_eq!(binder.len(), 2, "exactly two polls inside the Ready binder");
+            (decoder129, binder)
+        };
+        let (f_decoder129, f_binder) = measure(false);
+        let (m_decoder129, m_binder) = measure(true);
+        assert_eq!(
+            (f_decoder129, f_binder.clone()),
+            (m_decoder129, m_binder.clone()),
+            "the measured ordinals must match independently in both arms"
+        );
+
+        // PF05 and PF06a/PF06b: cancel at each measured ordinal with the fault armed
+        // and require the exact cancellation outcome in both arms.
+        for (label, ordinal) in [
+            ("PF05 decoder-129", f_decoder129),
+            ("PF06a binder-1", f_binder[0]),
+            ("PF06b binder-2", f_binder[1]),
+        ] {
+            let forward = {
+                let trace = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+                let cancel = PhaseTrace {
+                    polls: std::cell::Cell::new(0),
+                    target: ordinal,
+                    trace: std::rc::Rc::clone(&trace),
+                };
+                execute::perf07f_phase::reset();
+                let _hook = fobs::CandidateFaultGuard::arm(0);
+                let run = private_strict_collect(&snapshot, &schema, &request, generous, &cancel);
+                (run, trace)
+            };
+            let control = {
+                let trace = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+                let cancel = PhaseTrace {
+                    polls: std::cell::Cell::new(0),
+                    target: ordinal,
+                    trace: std::rc::Rc::clone(&trace),
+                };
+                execute::perf07f_phase::reset();
+                let _materialized = fobs::ForceMaterializedGuard::arm();
+                let _hook = fobs::CandidateFaultGuard::arm(0);
+                let run = private_strict_collect(&snapshot, &schema, &request, generous, &cancel);
+                (run, trace)
+            };
+            for (arm, (run, trace)) in [("F", &forward), ("control", &control)] {
+                match &run.result {
+                    Err(SearchError::Cancelled) => {}
+                    other => panic!("{label} {arm}: expected Cancelled, got {other:?}"),
+                }
+                let events = phase_of(trace);
+                assert_eq!(
+                    events.len() as u64,
+                    ordinal,
+                    "{label} {arm}: stops at the measured ordinal"
+                );
+                let observed_phase = events.last().expect("at least one poll").1;
+                let expected_phase = if label.starts_with("PF05") {
+                    execute::perf07f_phase::Phase::Decoder(129)
+                } else {
+                    execute::perf07f_phase::Phase::ReadyBinder
+                };
+                assert_eq!(
+                    observed_phase, expected_phase,
+                    "{label} {arm}: cancellation observed in the required phase"
+                );
+            }
+            assert_eq!(
+                format!("{:?}", forward.0.result),
+                format!("{:?}", control.0.result),
+                "{label}: identical typed result in both arms"
+            );
+            // Cleanup: a decoder-phase cancellation precedes the primary barrier;
+            // a binder-phase cancellation happens after it, so the barrier count
+            // differs by phase. Neither ever completes a segment.
+            let expected_barriers = if label.starts_with("PF05") { 0 } else { 1 };
+            assert_eq!(
+                forward.0.observations.primary_barriers, expected_barriers,
+                "{label}: bounded primary barrier count for this phase"
+            );
+            // `primary_barriers` is a bounded-producer witness; the materialized
+            // arm's shared invariant is that no segment ever completes.
+            for (arm, run) in [("F", &forward.0), ("control", &control.0)] {
+                assert_eq!(
+                    run.observations.completed_segments, 0,
+                    "{label} {arm}: a cancelled run never completes a segment"
+                );
+            }
+            // Same-owner healthy recovery.
+            let recovered =
+                private_strict_collect(&snapshot, &schema, &request, generous, &NeverCancel);
+            recovered
+                .result
+                .expect("same-owner recovery after cancellation");
+            assert_eq!(recovered.total_hits, 257, "{label}: recovery total");
+        }
+    }
+
     /// §6.3: the PF limit and candidate-fault rows in both arms through the
     /// private collector with identical prepared inputs.
     fn private_strict_paired_faults() {
@@ -25707,6 +25875,8 @@ mod perf07f_tests {
         paired_fault_schedule();
         // The §6.3 paired arms through the private collector.
         private_strict_paired_faults();
+        // PF05/PF06: paired cancellation at the measured decoder/binder ordinals.
+        paired_cancellation_phases();
     }
 
     /// One Q02 expectation row.
