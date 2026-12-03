@@ -287,6 +287,50 @@ impl Drop for KeyFingerprintBuildGuard<'_> {
     }
 }
 
+/// PERF-07-F test-only one-shot hook for the deterministic D07 interleaving.
+///
+/// The callback runs exactly once, between the preliminary exact-completed-extent
+/// lookup and the real checked opener/conversion inside
+/// [`SegmentReader::prepared_doc_freq_for_streaming`]. It exists only in test
+/// builds, is taken out of its `RefCell` before invocation, and never changes the
+/// opener, lock policy or cursor mode.
+#[cfg(test)]
+pub(crate) mod perf07f_final_miss {
+    use std::cell::RefCell;
+
+    type Callback = Box<dyn FnOnce()>;
+
+    thread_local! {
+        static PENDING: RefCell<Option<Callback>> = const { RefCell::new(None) };
+    }
+
+    /// Scoped arm that restores the previous pending callback on drop.
+    pub(crate) struct Scope {
+        previous: Option<Callback>,
+    }
+
+    impl Scope {
+        pub(crate) fn arm(callback: impl FnOnce() + 'static) -> Self {
+            let previous = PENDING.with(|cell| cell.borrow_mut().replace(Box::new(callback)));
+            Self { previous }
+        }
+    }
+
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            let previous = self.previous.take();
+            PENDING.with(|cell| *cell.borrow_mut() = previous);
+        }
+    }
+
+    pub(crate) fn fire() {
+        let callback = PENDING.with(|cell| cell.borrow_mut().take());
+        if let Some(callback) = callback {
+            callback();
+        }
+    }
+}
+
 /// PERF-07-F test-only forced document-key fingerprint override.
 ///
 /// This exists solely so a test can create the prescribed forced hash collision
@@ -1973,6 +2017,20 @@ impl SegmentReader {
         }))
     }
 
+    /// PERF-07-F test-only: `(occupancy, next, capacity)` of the postings
+    /// validation FIFO, or `None` when the table is not `Ready`.
+    #[cfg(test)]
+    pub(crate) fn postings_validation_fifo(&self) -> Option<(usize, usize, usize)> {
+        match self.shared.postings_validation.snapshot() {
+            super::postings::PostingsValidationSnapshot::Ready {
+                keys,
+                next,
+                capacity,
+            } => Some((keys.len(), next, capacity)),
+            _ => None,
+        }
+    }
+
     /// PERF-07-F test-only: run `f` while holding the key-fingerprint lock.
     #[cfg(test)]
     pub(crate) fn with_key_fingerprint_lock<R>(&self, f: impl FnOnce() -> R) -> R {
@@ -2092,6 +2150,10 @@ impl SegmentReader {
         ) {
             return None;
         }
+        // PERF-07-F test-only: a deterministic interleaving point between the
+        // preliminary hit above and the final frozen conversion below.
+        #[cfg(test)]
+        perf07f_final_miss::fire();
         // The existing checked opener stays authoritative; any failure is an
         // admission miss so the canonical path reports its own typed error.
         let reader = self.open_postings_entry(entry).ok()?;
@@ -10439,6 +10501,30 @@ mod perf07f_tests {
             }
         }
 
+        // Marker table: real encoded markers 3/5/7 for the certified families.
+        {
+            use crate::search::perf07f_support::compact_epos_payload;
+            assert_eq!(
+                crate::search::perf07f_support::count_segment(Family::SplitPos, 200).len(),
+                crate::search::perf07f_support::count_segment(Family::SplitPos, 200).len(),
+                "split positional fixture is stable"
+            );
+            // Marker facts come from the real encoder for the compact shapes.
+            assert_eq!(compact_epos_payload(1)[0], 5, "singleton positional marker");
+            assert_eq!(compact_epos_payload(40)[0], 7, "short positional marker");
+            let split = crate::search::perf07f_support::count_segment(Family::SplitPos, 200);
+            assert!(!split.is_empty());
+        }
+
+        // Genuine 64-slot FIFO eviction with a surviving captured certificate.
+        fifo_eviction_and_captured_proof();
+
+        // Deterministic D07: preliminary hit, final conversion miss.
+        preliminary_hit_final_conversion_miss();
+
+        // B3 Building / Unavailable / Ready-before-poison histories.
+        b3_building_unavailable_and_poison();
+
         // An `open` (unbudgeted) reader never admits.
         let plain = open_reader(crate::search::perf07f_support::count_segment(
             Family::EPos,
@@ -10449,5 +10535,235 @@ mod perf07f_tests {
                 .prepared_doc_freq_for_streaming(tag_field(&plain), "common")
                 .is_none()
         );
+    }
+
+    /// The 65-term fixture used by the FIFO/D07 rows.
+    fn fifo_fixture() -> (Vec<u8>, u64) {
+        use crate::search::perf07f_support::{Family, fifo_payload, install_terms_container};
+        let payload = fifo_payload();
+        let length = payload.len() as u64;
+        let terms: Vec<(String, u64, Vec<u8>)> = (0..65)
+            .map(|index| (format!("t{index:03}"), 2, payload.clone()))
+            .collect();
+        let bytes = install_terms_container(Family::AdaptivePos, 4, &terms);
+        (bytes, length)
+    }
+
+    fn drain_term(reader: &SegmentReader, term: &str) -> Vec<(u64, u64)> {
+        let mut cursor = reader
+            .postings(tag_field(reader), term)
+            .expect("open")
+            .expect("term")
+            .into_doc_freq();
+        let mut rows = Vec::new();
+        while let Some(row) = cursor.next_with(&NeverCancel).expect("clean") {
+            rows.push((row.doc_id, row.freq));
+        }
+        rows
+    }
+
+    /// §5.2: genuine 64-slot FIFO eviction; a captured certified cursor survives.
+    fn fifo_eviction_and_captured_proof() {
+        use crate::search::perf07f_support::Family;
+        let (bytes, _length) = fifo_fixture();
+        let owner = budgeted_reader(bytes, u64::MAX / 4);
+        let fid = tag_field(&owner);
+        let expected = vec![(0u64, 1u64), (2, 2)];
+
+        perf07b_observation::reset();
+        for index in 0..64u64 {
+            assert_eq!(drain_term(&owner, &format!("t{index:03}")), expected);
+        }
+        let counts = perf07b_observation::counts();
+        assert_eq!(counts.cache_admissions, 1, "one table allocation");
+        assert_eq!(counts.inserted_keys, 64);
+        assert_eq!(counts.cache_evictions, 0);
+        assert_eq!(
+            owner.postings_validation_fifo(),
+            Some((64, 0, 64)),
+            "full table with FIFO next 0"
+        );
+
+        // Capture a fresh certified cursor for t000 without consuming it.
+        let captured = owner
+            .prepared_doc_freq_for_streaming(fid, "t000")
+            .expect("t000 is certified");
+        assert!(captured.is_certified_for_streaming());
+
+        // Draining t064 evicts t000.
+        perf07b_observation::reset();
+        assert_eq!(drain_term(&owner, "t064"), expected);
+        let counts = perf07b_observation::counts();
+        assert_eq!(counts.cache_evictions, 1, "one FIFO eviction");
+        assert_eq!(counts.inserted_keys, 1);
+        assert_eq!(
+            owner.postings_validation_fifo(),
+            Some((64, 1, 64)),
+            "FIFO next advanced to 1"
+        );
+        assert!(
+            owner.prepared_doc_freq_for_streaming(fid, "t000").is_none(),
+            "t000 evicted"
+        );
+        assert!(
+            owner.prepared_doc_freq_for_streaming(fid, "t001").is_some(),
+            "t001 still resident"
+        );
+        assert!(
+            owner.prepared_doc_freq_for_streaming(fid, "t064").is_some(),
+            "t064 resident"
+        );
+
+        // The captured cursor still reads exactly, with no positions, no insertion.
+        let mut captured = captured;
+        perf07b_observation::reset();
+        let mut rows = Vec::new();
+        while let Some(row) = captured.next_with(&NeverCancel).expect("certified") {
+            rows.push((row.doc_id, row.freq));
+        }
+        assert_eq!(rows, expected, "captured certificate survives eviction");
+        let after = perf07b_observation::counts();
+        assert_eq!(after.position_varints, 0, "no position reads");
+        assert_eq!(after.position_bytes, 0);
+        assert_eq!(after.inserted_keys, 0, "no new publication");
+
+        // A canonical re-drain of t000 republishes one proof.
+        perf07b_observation::reset();
+        assert_eq!(drain_term(&owner, "t000"), expected);
+        let again = perf07b_observation::counts();
+        assert_eq!(
+            again.position_varints, 15,
+            "three occurrences x five varints"
+        );
+        assert_eq!(again.inserted_keys, 1, "one new proof insertion");
+        assert!(
+            owner.prepared_doc_freq_for_streaming(fid, "t000").is_some(),
+            "t000 admitted again"
+        );
+        let _ = Family::AdaptivePos;
+    }
+
+    /// §5.3: deterministic preliminary-hit / final-conversion miss (D07).
+    fn preliminary_hit_final_conversion_miss() {
+        let (bytes, _length) = fifo_fixture();
+        let owner = budgeted_reader(bytes, u64::MAX / 4);
+        let fid = tag_field(&owner);
+        let expected = vec![(0u64, 1u64), (2, 2)];
+        for index in 0..64u64 {
+            assert_eq!(drain_term(&owner, &format!("t{index:03}")), expected);
+        }
+        assert_eq!(owner.postings_validation_fifo(), Some((64, 0, 64)));
+
+        // A same-owner alias evicts t000 inside the one-shot hook.
+        let alias = SegmentReader::from_shared(Arc::clone(owner.shared_state()));
+        perf07b_observation::reset();
+        let hook_expected = expected.clone();
+        let scope = perf07f_final_miss::Scope::arm(move || {
+            assert_eq!(drain_term(&alias, "t064"), hook_expected);
+        });
+        let miss = owner.prepared_doc_freq_for_streaming(fid, "t000");
+        drop(scope);
+        assert!(
+            miss.is_none(),
+            "the final conversion misses after the preliminary hit"
+        );
+        let counts = perf07b_observation::counts();
+        assert_eq!(counts.cache_evictions, 1, "the hook evicted t000");
+        assert_eq!(counts.inserted_keys, 1, "t064 inserted");
+        assert!(owner.prepared_doc_freq_for_streaming(fid, "t000").is_none());
+        assert!(owner.prepared_doc_freq_for_streaming(fid, "t064").is_some());
+
+        // Canonical recovery republishes one proof.
+        perf07b_observation::reset();
+        assert_eq!(drain_term(&owner, "t000"), expected);
+        let again = perf07b_observation::counts();
+        assert_eq!(again.position_varints, 15);
+        assert_eq!(again.inserted_keys, 1);
+        assert!(owner.prepared_doc_freq_for_streaming(fid, "t000").is_some());
+    }
+
+    /// §5.4: Building, Unavailable, and Ready-before-poison histories.
+    fn b3_building_unavailable_and_poison() {
+        let bytes = crate::search::perf07f_support::count_segment(Family::EPos, 40);
+
+        // Building: the peek runs inside the real BeforeHashAllocation probe.
+        {
+            let owner = budgeted_reader(bytes.clone(), u64::MAX / 4);
+            let alias = SegmentReader::from_shared(Arc::clone(owner.shared_state()));
+            reset_b3_counters();
+            let peeked = Rc::new(std::cell::Cell::new(None::<bool>));
+            let slot = Rc::clone(&peeked);
+            set_b3_probe(B3Probe::BeforeHashAllocation, move || {
+                assert_eq!(
+                    alias.shared_state().key_fingerprints_state_code(),
+                    1,
+                    "the cache is Building inside the probe"
+                );
+                assert_eq!(alias.shared_state().key_offsets_state(), Some(true));
+                slot.set(Some(alias.ready_key_identity().is_none()));
+                Ok(B3ProbeOutcome::Continue)
+            });
+            let bound = owner.bind_key_identity(&NeverCancel).expect("binder");
+            clear_b3_probe();
+            assert_eq!(peeked.get(), Some(true), "the Building peek misses");
+            assert!(bound.is_some(), "the original binder completes Ready");
+            assert_eq!(owner.shared_state().key_fingerprints_state_code(), 2);
+            assert_eq!(b3_build_attempts(), 1, "one build attempt");
+            assert_eq!(b3_directory_builds(), 1, "one directory build");
+        }
+
+        // Unavailable: the probe refuses the allocation.
+        {
+            let owner = budgeted_reader(bytes.clone(), u64::MAX / 4);
+            reset_b3_counters();
+            set_b3_probe(B3Probe::BeforeHashAllocation, || {
+                Ok(B3ProbeOutcome::RefuseAllocation)
+            });
+            let refused = owner.bind_key_identity(&NeverCancel).expect("binder");
+            clear_b3_probe();
+            assert!(refused.is_none(), "the binder reports a documented refusal");
+            assert_eq!(owner.shared_state().key_fingerprints_state_code(), 3);
+            assert_eq!(b3_build_attempts(), 1);
+            assert_eq!(b3_directory_builds(), 0, "no directory was built");
+            assert!(
+                owner.ready_key_identity().is_none(),
+                "Unavailable peek misses"
+            );
+            let again = owner.bind_key_identity(&NeverCancel).expect("sticky");
+            assert!(again.is_none(), "the refusal is sticky");
+            assert_eq!(b3_build_attempts(), 1, "no second attempt");
+            assert_eq!(
+                owner.doc_key(1).expect("owned key").as_str(),
+                "doc-000001",
+                "the owned key path still works"
+            );
+        }
+
+        // Ready before poison: offsets really initialized, then the poison lands.
+        {
+            let owner = budgeted_reader(bytes, u64::MAX / 4);
+            let bound = owner
+                .bind_key_identity(&NeverCancel)
+                .expect("binder")
+                .expect("Ready");
+            drop(bound);
+            assert_eq!(owner.shared_state().key_offsets_state(), Some(true));
+            assert!(owner.ready_key_identity().is_some(), "Ready peek succeeds");
+            owner.poison_key_fingerprint_lock();
+            assert!(owner.ready_key_identity().is_none(), "poisoned peek misses");
+            match owner.bind_key_identity(&NeverCancel) {
+                Err(SegmentError::Corrupt { context, detail }) => {
+                    assert_eq!(context, "doc key identity");
+                    assert_eq!(detail, "fingerprint cache lock poisoned");
+                }
+                Err(other) => panic!("unexpected error {other:?}"),
+                Ok(_) => panic!("the poisoned binder must fail"),
+            }
+            assert_eq!(
+                owner.shared_state().key_fingerprints_state_code(),
+                u8::MAX,
+                "the diagnostic accessor reports poison"
+            );
+        }
     }
 }

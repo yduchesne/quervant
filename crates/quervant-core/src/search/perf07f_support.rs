@@ -858,17 +858,169 @@ pub(crate) fn topk_cancel_parity() -> Vec<CancelParity> {
     receipts
 }
 
-/// The X04 CountOnly arm: positional/frequency and true `Docs` details.
+/// The X04 CountOnly arm: all three reduced/full details over three geometries.
 pub(crate) fn count_cancel_parity() -> Vec<CancelParity> {
     let mut receipts = Vec::new();
-    let (_index, snapshot) = stream_index(257);
-    let schema = stream_schema();
-    for (field, label) in [("p", "count-positional"), ("d", "count-docs")] {
-        let request =
-            UnifiedRequest::count_only(stream_request(field, QueryDemand::CountOnly, 0).query);
-        receipts.push(cancel_parity(&snapshot, &schema, &request, label));
+    // (field, label) for the three persisted details of the stream schema.
+    let details = [("d", "docs"), ("f", "frequency"), ("p", "positional")];
+    for (field, detail) in details {
+        for geometry in ["full257", "partial20", "n-ne-m"] {
+            let snapshot;
+            let schema = stream_schema();
+            let (_keep_full, _keep_partial);
+            match geometry {
+                "full257" => {
+                    let (index, snap) = stream_index(257);
+                    _keep_full = Some(index);
+                    snapshot = snap;
+                }
+                "partial20" => {
+                    let (index, snap) = stream_index(20);
+                    _keep_partial = Some(index);
+                    snapshot = snap;
+                }
+                _ => {
+                    let (index, snap) = n_ne_m_index();
+                    _keep_full = Some(index);
+                    snapshot = snap;
+                }
+            }
+            let label = format!("count-{detail}-{geometry}");
+            let request =
+                UnifiedRequest::count_only(stream_request(field, QueryDemand::CountOnly, 0).query);
+            receipts.push(cancel_parity(&snapshot, &schema, &request, &label));
+        }
     }
     receipts
+}
+
+/// Install several terms sharing one POSTINGS body (ascending term order).
+pub(crate) fn install_terms_container(
+    family: Family,
+    segment_doc_count: usize,
+    terms: &[(String, u64, Vec<u8>)],
+) -> Vec<u8> {
+    let limits = SegmentLimits::default();
+    let mut builder = SegmentBuilder::new(count_schema(family), AnalyzerRegistry::builtin())
+        .expect("fixture builder")
+        .with_layout(Layout::Insertion)
+        .with_limits(limits);
+    for index in 0..segment_doc_count as u64 {
+        builder
+            .add_document(count_document(index, family))
+            .expect("fixture add");
+    }
+    let base = builder.build().expect("fixture base build").bytes;
+
+    let view = parse_container(&base, &limits).expect("fixture container");
+    let reader = SegmentReader::open(base.clone(), limits).expect("open fixture base");
+    let target_field = reader.schema().field_id("tag").expect("tag field");
+    drop(reader);
+
+    let mut payload = Vec::new();
+    let mut entries = Vec::new();
+    for (term, doc_freq, body) in terms {
+        let offset = payload.len() as u64;
+        payload.extend_from_slice(body);
+        entries.push(DictionaryEntry {
+            term: term.clone(),
+            doc_freq: *doc_freq,
+            postings_offset: offset,
+            postings_length: body.len() as u64,
+        });
+    }
+    let dictionary =
+        encode_dictionary(&[(target_field, entries)], &limits).expect("fixture dictionary");
+
+    let mut out = ContainerBuilder::new(view.kind(), view.doc_count());
+    for (feature, version) in view.required_features() {
+        if *feature == 1 && *version == 1 {
+            continue;
+        }
+        out.require_feature(*feature, *version);
+    }
+    for (feature, version) in view.optional_features() {
+        out.optional_feature(*feature, *version);
+    }
+    let mut sections: Vec<(SectionKind, u16, u64, Vec<u8>)> = Vec::new();
+    let mut replaced = false;
+    for section in view.sections() {
+        let body = match section.kind {
+            SectionKind::Dictionary => dictionary.clone(),
+            SectionKind::Postings => {
+                replaced = true;
+                payload.clone()
+            }
+            _ => {
+                let start = section.offset as usize;
+                base[start..start + section.length as usize].to_vec()
+            }
+        };
+        sections.push((section.kind, section.flags, section.aux, body));
+    }
+    if !replaced {
+        let index = sections
+            .iter()
+            .position(|(kind, ..)| *kind == SectionKind::DocKeys)
+            .unwrap_or(sections.len());
+        sections.splice(
+            index..index,
+            [
+                (SectionKind::Dictionary, 0, 0, dictionary),
+                (SectionKind::Postings, 0, 0, payload),
+            ],
+        );
+    }
+    for (kind, flags, aux, body) in sections {
+        out.section(kind, flags, aux, body);
+    }
+    out.build().expect("rebuilt multi-term container")
+}
+
+/// The literal `[(0,1),(2,2)]` postings for the FIFO fixture over four documents.
+pub(crate) fn fifo_pairs_postings() -> Vec<Posting> {
+    vec![
+        Posting {
+            doc_id: 0,
+            freq: 1,
+            occurrences: vec![Occurrence {
+                position: 1,
+                position_length: 1,
+                value_index: 0,
+                start_offset: 0,
+                end_offset: 1,
+            }],
+        },
+        Posting {
+            doc_id: 2,
+            freq: 2,
+            occurrences: vec![
+                Occurrence {
+                    position: 1,
+                    position_length: 1,
+                    value_index: 0,
+                    start_offset: 0,
+                    end_offset: 1,
+                },
+                Occurrence {
+                    position: 3,
+                    position_length: 1,
+                    value_index: 1,
+                    start_offset: 4,
+                    end_offset: 5,
+                },
+            ],
+        },
+    ]
+}
+
+/// Encode the FIFO fixture's adaptive positional payload (marker 7).
+pub(crate) fn fifo_payload() -> Vec<u8> {
+    let limits = SegmentLimits::default();
+    let payload = encode_adaptive_postings_block(4, &fifo_pairs_postings(), &limits)
+        .expect("fifo payload encode");
+    assert_eq!(payload[0], 7, "short positional marker");
+    payload
 }
 
 /// Literal uniform document `index`: identical `d`/`f`/`p` text `common` once
@@ -919,8 +1071,7 @@ pub(crate) fn uniform_index(count: usize) -> (Index, Arc<crate::index::ReaderSna
     (index, snapshot)
 }
 
-/// A document whose logical key is exactly `DocumentKey::MAX_BYTES` (1024)
-/// bytes: 1020 ASCII `x` followed by its four-digit id.
+/// A document whose logical key is exactly 1024 bytes.
 pub(crate) fn long_key_document(index: usize) -> Document {
     let mut key = "x".repeat(1020);
     key.push_str(&format!("{index:04}"));
@@ -970,8 +1121,7 @@ pub(crate) fn long_key_index(count: usize) -> (Index, Arc<crate::index::ReaderSn
     (index, snapshot)
 }
 
-/// A document whose `d`/`f`/`p` text is `other` (it does not match `common`)
-/// with the same rank rule.
+/// A document whose `d`/`f`/`p` text is `other` (it does not match `common`).
 pub(crate) fn other_document(index: usize) -> Document {
     let mut document = Document::new(DocumentKey::new(format!("doc-{index:04}")).expect("key"));
     for field in ["d", "f", "p"] {
@@ -991,9 +1141,7 @@ pub(crate) fn other_document(index: usize) -> Document {
     document
 }
 
-/// The masked `N != M` corpus: 40 physical slots, `common` only on ids `0..20`,
-/// then the ten fixed deletions `{0,3,6,9,12,15,18,20,21,22}`, so `P=20`, `M=13`
-/// and `N=30`.
+/// The masked `N != M` corpus: 40 slots, `common` on `0..20`, ten deletions.
 pub(crate) fn n_ne_m_index() -> (Index, Arc<crate::index::ReaderSnapshot>) {
     let directory: Arc<dyn Directory> = Arc::new(MemoryDirectory::new());
     let schema = stream_schema();
@@ -1044,10 +1192,114 @@ pub(crate) fn n_ne_m_index() -> (Index, Arc<crate::index::ReaderSnapshot>) {
     (reopened, snapshot)
 }
 
-/// A valid-framing mutation of the canonical EPos P257/tf1 payload.
-///
-/// Every mutation leaves the container checksum valid and the opener working, so
-/// the failure under test is the postings record/trailer validation itself.
+/// Build a fixture container for `family` and install an arbitrary payload.
+pub(crate) fn fixture_container(
+    family: Family,
+    physical_rows: usize,
+    posting_doc_count: u64,
+    payload: &[u8],
+) -> Vec<u8> {
+    let limits = SegmentLimits::default();
+    let mut builder = SegmentBuilder::new(count_schema(family), AnalyzerRegistry::builtin())
+        .expect("fixture builder")
+        .with_layout(Layout::Insertion)
+        .with_limits(limits);
+    for index in 0..physical_rows as u64 {
+        builder
+            .add_document(count_document(index, family))
+            .expect("fixture add");
+    }
+    let base = builder.build().expect("fixture base build").bytes;
+    install_tag_postings(&base, family, posting_doc_count, payload)
+}
+
+/// The compact positional EPos payload for `rows` in `1..=128`, tf1.
+pub(crate) fn compact_epos_payload(rows: usize) -> Vec<u8> {
+    let limits = SegmentLimits::default();
+    encode_adaptive_postings_block(
+        rows as u64,
+        &unit_frequency_postings(Family::EPos, rows),
+        &limits,
+    )
+    .expect("compact positional encode")
+}
+
+/// Guard and then corrupt a compact positional payload's declared position
+/// length, appending one trailing byte.
+pub(crate) fn mutate_compact_trailing_positions(payload: Vec<u8>) -> Vec<u8> {
+    let mut payload = payload;
+    match payload[0] {
+        7 => {
+            assert_eq!(payload[1], 1, "compact version");
+            assert_eq!(&payload[2..4], &[0x80, 1], "posting_doc_count 128");
+            assert_eq!(&payload[4..6], &[0x80, 1], "freq_total 128");
+            assert_eq!(&payload[6..8], &[0x80, 1], "doc stream 128");
+            assert_eq!(&payload[8..10], &[0x80, 1], "freq stream 128");
+            assert_eq!(&payload[10..12], &[0x80, 5], "position stream 640");
+            assert_eq!(payload.len(), 12 + 128 + 128 + 640, "complete extent 908");
+            payload[10..12].copy_from_slice(&[0x81, 5]);
+            payload.push(0);
+            assert_eq!(payload.len(), 909);
+        }
+        5 => {
+            assert_eq!(payload[1], 1, "compact version");
+            assert_eq!(&payload[2..3], &[1], "freq_total 1");
+            assert_eq!(&payload[3..4], &[1], "doc stream 1");
+            assert_eq!(&payload[4..5], &[1], "freq stream 1");
+            assert_eq!(&payload[5..6], &[5], "position stream 5");
+            assert_eq!(payload.len(), 13, "complete extent 13");
+            payload[5] = 6;
+            payload.push(0);
+            assert_eq!(payload.len(), 14);
+        }
+        other => panic!("unexpected compact positional marker {other}"),
+    }
+    payload
+}
+
+/// The true document-only payload for ids `0..rows`.
+pub(crate) fn docs_payload(rows: usize) -> Vec<u8> {
+    let limits = SegmentLimits::default();
+    let ids: Vec<u64> = (0..rows as u64).collect();
+    encode_doc_id_postings_block(rows as u64, &ids, &limits).expect("docs encode")
+}
+
+/// Guard and corrupt a blocked document-only payload's declared stream length.
+pub(crate) fn mutate_docs_terminal(payload: Vec<u8>) -> Vec<u8> {
+    let mut payload = payload;
+    assert_eq!(payload[0], 10, "blocked document-only marker");
+    assert_eq!(payload[1], 1, "docs version");
+    assert_eq!(payload.len(), 363, "complete extent 363");
+    assert_eq!(
+        u32::from_le_bytes(payload[8..12].try_into().unwrap()),
+        3,
+        "blocks"
+    );
+    assert_eq!(
+        u64::from_le_bytes(payload[16..24].try_into().unwrap()),
+        257,
+        "posting_doc_count"
+    );
+    assert_eq!(
+        u64::from_le_bytes(payload[24..32].try_into().unwrap()),
+        259,
+        "doc stream length"
+    );
+    payload[24..32].copy_from_slice(&260u64.to_le_bytes());
+    payload.insert(291, 0);
+    assert_eq!(payload.len(), 364);
+    payload
+}
+
+/// Guard and corrupt a short document-only payload so the second delta repeats.
+pub(crate) fn mutate_docs_latch(payload: Vec<u8>) -> Vec<u8> {
+    let mut payload = payload;
+    assert_eq!(payload, vec![9, 1, 3, 3, 0, 1, 1], "short docs layout");
+    payload[6] = 0;
+    payload
+}
+
+/// A valid-framing mutation of the canonical split EPos P257/tf1 payload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EposMutation {
     /// Replace the frequency byte of physical row `r` with zero.
@@ -1058,10 +1310,7 @@ pub(crate) enum EposMutation {
     TrailingPositionByte,
 }
 
-/// Literal framing facts of the canonical EPos P257/tf1 fixture.
-///
-/// These are guarded before every mutation so an incorrect application is a
-/// fixture defect rather than a false negative test.
+/// Literal framing facts of the canonical split EPos P257/tf1 fixture.
 pub(crate) struct EposFraming {
     pub(crate) payload: Vec<u8>,
 }
@@ -1075,8 +1324,6 @@ impl EposFraming {
         assert_eq!(framing.payload[0], 3, "split positional marker");
         assert_eq!(framing.payload[1], 1, "payload version");
         assert_eq!(framing.payload.len(), 1977, "complete extent length");
-        // Split header: marker, version, pad u16, block_docs u32, block_count u32,
-        // pad u32, then five u64 lengths.
         assert_eq!(
             u32::from_le_bytes(framing.payload[4..8].try_into().unwrap()),
             128,
@@ -1112,24 +1359,6 @@ impl EposFraming {
             1285,
             "position stream"
         );
-        // Literal derived offsets checked against the live header lengths.
-        assert_eq!(
-            56u64 + u64::from_le_bytes(framing.payload[32..40].try_into().unwrap()),
-            315,
-            "frequency start"
-        );
-        // Literal derived offsets: frequency start 315, then +257, then +1285.
-        let freq_start = 56
-            + framing.payload[32..40]
-                .iter()
-                .enumerate()
-                .fold(0u64, |acc, (index, byte)| {
-                    acc | (u64::from(*byte) << (8 * index))
-                });
-        let pos_start = freq_start + 257;
-        let dir_start = pos_start + 1285;
-        assert_eq!((freq_start, pos_start, dir_start), (315, 572, 1857));
-        assert_eq!(framing.payload.len(), (dir_start + 120) as usize);
         framing
     }
 
@@ -1158,27 +1387,12 @@ impl EposFraming {
     }
 }
 
-/// Install the canonical or mutated EPos payload as the `common` term of a fresh
-/// valid container with the canonical EPos feature set.
+/// Install the EPos payload as the `common` term of a fresh valid container.
 pub(crate) fn epos_container(payload: Vec<u8>) -> Vec<u8> {
-    let limits = SegmentLimits::default();
-    let base = {
-        let mut builder =
-            SegmentBuilder::new(count_schema(Family::EPos), AnalyzerRegistry::builtin())
-                .expect("fixture builder")
-                .with_layout(Layout::Insertion)
-                .with_limits(limits);
-        for index in 0..257u64 {
-            builder
-                .add_document(count_document(index, Family::EPos))
-                .expect("fixture add");
-        }
-        builder.build().expect("fixture base build").bytes
-    };
-    install_tag_postings(&base, Family::EPos, 257, &payload)
+    fixture_container(Family::EPos, 257, 257, &payload)
 }
 
-/// Convenience: build the canonical EPos P257 fixture container.
+/// Convenience: the canonical EPos P257 fixture container.
 pub(crate) fn epos_canonical_container() -> Vec<u8> {
     epos_container(EposFraming::canonical().payload.clone())
 }

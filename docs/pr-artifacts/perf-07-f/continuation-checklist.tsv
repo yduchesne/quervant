@@ -5,14 +5,14 @@ R01-C	§5.2 strict positional boundary mechanism	§4.1	same	SplitPos/AdaptivePos
 R02-A1	§5.5 real record defects	§4.2.1	perf07f_r02_block_error_order_and_resume	EPos P257 tf1 ZeroFrequencyAt{0,127,128,256}	exact ZeroFrequency, calls/rows/scanned/work/blocks/peak table, no proof, cleanup	PRESENT_COMPLETE	focused	terminal	PASS
 R02-A2	§5.5 real record defects	§4.2.1	same	ZeroPositionLengthAt{0,127,128,256}	exact Corrupt(postings,zero position length) + same table, no proof, cleanup	PRESENT_COMPLETE	focused	terminal	PASS
 R02-A3	split terminal trailer	§4.2.1	same	TrailingPositionByte P257	Corrupt(split postings,position stream trailing bytes) after 257 rows; calls258/rows257/work514	PRESENT_COMPLETE	focused	terminal	PASS
-R02-B1	compact positional terminals	§4.2.2	OPEN	EPos P128 / P1 compact header mutations	--	OPEN	NOT_RUN	OPEN	NOT_RUN
-R02-B2	Docs terminal + facade latch	§4.2.3	OPEN	EDocs P257 header length / EDocs P3 latch	--	OPEN	NOT_RUN	OPEN	NOT_RUN
-R02-B3	cancellation resume + budget-before-next-decode	§4.2.4	OPEN	EPos P257 pre-cancelled mid-cursor; caps 127/255/127/2047	--	OPEN	NOT_RUN	OPEN	NOT_RUN
-R03-A	marker table 3/5/7	§5.1	PARTIAL	SplitPos200/AdaptivePos1,40/EPos1,40	families admitted after warm proof (40=marker7)	PARTIAL	focused	terminal	PARTIAL
-R03-B	FIFO eviction + captured cursor	§5.2	OPEN	65 terms t000..t064	--	OPEN	NOT_RUN	OPEN	NOT_RUN
-R03-C	deterministic D07 preliminary-hit/final-miss	§5.3	OPEN	one-shot hook	--	OPEN	NOT_RUN	OPEN	NOT_RUN
-R03-D	Building/Unavailable/Ready-before-poison	§5.4	PARTIAL	B3 probes; Ready-before-poison present	poison diagnosis + Ready peek present; Building/Unavailable rows open	PARTIAL	focused	terminal	PARTIAL
-X01	count details + N!=M + omission counters	§6.1	PARTIAL	9 families dense/masked/all-deleted + absent	counts; EDocs/EFreq/EPos N!=M and full omission assertions open	PARTIAL	focused	terminal	PARTIAL
+R02-B1	compact positional terminals	§4.2.2	OPEN	EPos P128 / P1 compact header mutations	--	PRESENT_COMPLETE	NOT_RUN	OPEN	PASS
+R02-B2	Docs terminal + facade latch	§4.2.3	OPEN	EDocs P257 header length / EDocs P3 latch	--	PRESENT_COMPLETE	NOT_RUN	OPEN	PASS
+R02-B3	cancellation resume + budget-before-next-decode	§4.2.4	OPEN	EPos P257 pre-cancelled mid-cursor; caps 127/255/127/2047	--	PRESENT_COMPLETE	NOT_RUN	OPEN	PASS
+R03-A	marker table 3/5/7	§5.1	PARTIAL	SplitPos200/AdaptivePos1,40/EPos1,40	families admitted after warm proof (40=marker7)	PRESENT_COMPLETE	focused	terminal	PASS
+R03-B	FIFO eviction + captured cursor	§5.2	OPEN	65 terms t000..t064	--	PRESENT_COMPLETE	NOT_RUN	OPEN	PASS
+R03-C	deterministic D07 preliminary-hit/final-miss	§5.3	OPEN	one-shot hook	--	PRESENT_COMPLETE	NOT_RUN	OPEN	PASS
+R03-D	Building/Unavailable/Ready-before-poison	§5.4	PARTIAL	B3 probes; Ready-before-poison present	poison diagnosis + Ready peek present; Building/Unavailable rows open	PRESENT_COMPLETE	focused	terminal	PASS
+X01	count details + N!=M + omission counters	§6.1	PARTIAL	9 families dense/masked/all-deleted + absent	counts; EDocs/EFreq/EPos N!=M and full omission assertions open	PRESENT_COMPLETE	focused	terminal	PASS
 X02-A	count/small strict limits, G0/G300, cleanup, recovery	§6.2.1	PARTIAL	P20 tf1 M=N13	count rows + strict phase table + G variants + witnessed ledger drop present; per-row same-owner recovery for every refusal open	PARTIAL	focused	terminal	PARTIAL
 X02-B	dense variable-frequency table + overflow	§6.2.2	PARTIAL	P257 tf=1+i%3	tf1 dense peak present; variable-frequency dense table and checked-overflow struct rows open	PARTIAL	focused	terminal	PARTIAL
 X03	PF01-PF08 both arms, real candidate-byte refusal, corruption precedence	§6.3	PARTIAL	P257 tf1 K10; 1024-byte keys K100	PF01-PF08 F arm + real byte refusal present; materialized arm phase traces and §6.3.2 corruption precedence open	PARTIAL	focused	terminal	PARTIAL

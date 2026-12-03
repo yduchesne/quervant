@@ -9203,11 +9203,285 @@ mod perf07f_tests {
                 family.label()
             );
         }
+        // Independent N != M fixture for the three reduced/full details.
+        let dead = [0u64, 3, 6, 9, 12, 15, 18, 20, 21, 22];
+        let live: Vec<bool> = (0..40u64).map(|id| !dead.contains(&id)).collect();
+        assert_eq!(support::expected_matched(&live), 30, "N");
+        let expected_ids: Vec<u64> = vec![1, 2, 4, 5, 7, 8, 10, 11, 13, 14, 16, 17, 19];
+        for family in [Family::EDocs, Family::EFreq, Family::EPos] {
+            let bytes = support::segment_with_postings(
+                family,
+                40,
+                &support::unit_frequency_postings(family, 20),
+            );
+            let reader = SegmentReader::open_with_test_access_budget(bytes.clone(), u64::MAX / 4)
+                .expect("budgeted owner");
+            let id = field_id(&reader);
+            crate::segment::docs_postings::perf07e_observation::reset();
+            let mut budget = fresh_budget();
+            let mut meter = bound_meter();
+            perf07f_observation::reset();
+            let count = count_single_term_bounded_with(
+                &reader,
+                id,
+                "common",
+                &live,
+                &mut budget,
+                &mut meter,
+                &NeverCancel,
+            )
+            .unwrap_or_else(|error| panic!("{}: {error:?}", family.label()));
+            let context = format!("{} N!=M", family.label());
+            assert_eq!(count, 13, "{context}: M");
+            assert_eq!(meter.scanned_used(), 20, "{context}: P");
+            assert_eq!(meter.total_used(), 70, "{context}: P + sum(tf) + N");
+            let observed = perf07f_observation::snapshot();
+            assert_eq!(observed.physical_rows, 20, "{context}");
+            assert_eq!(
+                observed.max_live_prefix_rows, 13,
+                "{context}: peak leaf entries"
+            );
+            assert_eq!(observed.materialized_leaf_entries, 0, "{context}");
+            assert_eq!(
+                observed.topk_admissions + observed.key_probe_attempts,
+                0,
+                "{context}"
+            );
+            assert_eq!(
+                observed
+                    .block_contents
+                    .iter()
+                    .flat_map(|rows| rows.doc_ids())
+                    .collect::<Vec<_>>(),
+                expected_ids,
+                "{context}: matching ids"
+            );
+            assert_eq!(budget.segment_entries(), 0, "{context}: released");
+            assert_eq!(budget.segment_bytes(), 0, "{context}: released");
+            let docs = crate::segment::docs_postings::perf07e_observation::counts();
+            match family {
+                Family::EDocs => assert_eq!(docs, (20, 0), "{context}: no frequency read"),
+                _ => {
+                    // Frequency/positional families read one genuine frequency
+                    // per decoded posting and never enter the Docs decoder, so
+                    // the document-only varint witness stays at zero.
+                    assert_eq!(docs, (0, 20), "{context}: genuine frequency reads only");
+                }
+            }
+            // No scorer, ordinal, key or projection work.
+            assert_eq!(test_observation::generic_scorer_calls(), 0);
+            assert_eq!(test_observation::single_term_scorer_calls(), 0);
+            assert_eq!(
+                crate::search::score::c3_score_observation::calls(),
+                0,
+                "{context}: no BM25"
+            );
+            assert_eq!(
+                crate::segment::reader::b3_build_attempts(),
+                0,
+                "{context}: no B3 build"
+            );
+        }
+
         // The count producer never enters a scorer or the materialized builder.
         let _ = run_count(Family::EPos, 257, &support::live_all(257));
         assert_eq!(test_observation::generic_scorer_calls(), 0);
         assert_eq!(test_observation::single_term_scorer_calls(), 0);
         assert_eq!(perf07f_observation::snapshot().materialized_leaf_entries, 0);
+    }
+
+    /// Run the private strict evaluator with an arbitrary callback and return the
+    /// full observation set. Used by the callback error/unwind rows.
+    type StrictRawReceipt = (
+        SearchResult<usize>,
+        perf07f_observation::Counts,
+        u64,
+        u64,
+        (u64, u64, u64),
+        Option<(
+            perf07f_ledger_witness::Snapshot,
+            perf07f_ledger_witness::Snapshot,
+        )>,
+        Vec<(u64, u64)>,
+    );
+
+    fn run_strict_raw(
+        bytes: Vec<u8>,
+        live: Vec<bool>,
+        limits: SearchLimits,
+        mut callback: impl FnMut(u64, u64) -> SearchResult<()>,
+    ) -> StrictRawReceipt {
+        let reader = SegmentReader::open_with_test_access_budget(bytes, u64::MAX / 4)
+            .expect("budgeted fixture reader");
+        let pid = field_id(&reader);
+        {
+            let mut cursor = reader
+                .postings(pid, "common")
+                .expect("open")
+                .expect("term")
+                .into_doc_freq();
+            while cursor.next_with(&NeverCancel).expect("clean").is_some() {}
+        }
+        let cursor = reader
+            .prepared_doc_freq_for_streaming(pid, "common")
+            .expect("certified cursor");
+        let view = LiveDocsView::from_test_flags(Rc::new(live));
+        let live_summary = crate::search::score::prepare_live_summary(std::slice::from_ref(&view))
+            .expect("live summary");
+        let leaves = vec![CompiledLeaf::Term {
+            field_id: pid,
+            terms: vec!["common".to_owned()],
+        }];
+        let positive = BTreeSet::from([0usize]);
+        let mut budget = CandidateBudget::new(&limits);
+        let mut meter = MixedWorkMeter::new(
+            limits.max_total_work_units(),
+            limits.max_typed_work_units(),
+            limits.max_scanned_posting_occurrences(),
+            &NeverCancel,
+        );
+        perf07f_observation::reset();
+        let mut invoked = Vec::new();
+        let outcome = visit_strict_term_bounded_with::<false, _>(
+            &leaves,
+            pid,
+            "common",
+            cursor,
+            None,
+            &positive,
+            0,
+            view.as_slice(),
+            &live_summary,
+            &mut budget,
+            &mut meter,
+            &NeverCancel,
+            None,
+            &mut |doc_id, freq, _budget| {
+                invoked.push((doc_id, freq));
+                callback(doc_id, freq)
+            },
+        );
+        let work = meter.total_used();
+        let scanned = meter.scanned_used();
+        let observations = perf07f_observation::snapshot();
+        let balances = (
+            budget.segment_entries(),
+            budget.segment_bytes(),
+            budget.global_bytes(),
+        );
+        let receipt = perf07f_ledger_witness::last();
+        (
+            outcome.map(|outcome| outcome.matched_count),
+            observations,
+            work,
+            scanned,
+            balances,
+            receipt,
+            invoked,
+        )
+    }
+
+    /// X04 (strict arm): callback error retention and a genuine callback unwind.
+    fn strict_callback_error_and_unwind() {
+        let bytes = support::segment_with_postings(
+            support::STRICT_FAMILY,
+            257,
+            &support::unit_postings(&(0..257).collect::<Vec<u64>>()),
+        );
+        let live = support::live_all(257);
+        let generous = limits_with(u64::MAX, u64::MAX, u64::MAX, u64::MAX);
+
+        // Callback error: the evaluator returns Ok with a pending error.
+        {
+            let scope = perf07f_ledger_witness::Scope::arm();
+            let (result, observed, work, scanned, balances, receipt, invoked) =
+                run_strict_raw(bytes.clone(), live.clone(), generous, |doc_id, _| {
+                    if doc_id == 0 {
+                        Err(SearchError::CorruptIndex {
+                            detail: perf07f_observation::INJECTED_CANDIDATE_DETAIL.to_owned(),
+                        })
+                    } else {
+                        Ok(())
+                    }
+                });
+            assert_eq!(result.expect("primary succeeds with a saved error"), 257);
+            assert_eq!((work, scanned), (771, 257));
+            assert_eq!(observed.decoder_next_calls, 258);
+            assert_eq!(observed.terminal_eofs, 1);
+            assert_eq!(observed.primary_barriers, 1);
+            assert_eq!(observed.provisional_attempts, 1, "one attempted callback");
+            assert_eq!(observed.provisional_callbacks, 0, "no successful callback");
+            assert_eq!(observed.completed_segments, 0);
+            assert_eq!(observed.tail_callbacks, 0);
+            let tail = observed.held_tail.as_ref().expect("tail retained");
+            assert_eq!(tail.pairs(), &[(256, 1)], "tail retains doc256");
+            assert_eq!(invoked.len(), 1, "only the first callback ran");
+            assert_eq!(balances, (0, 0, 0), "actual budget cleaned");
+            let (_, after) = receipt.expect("ledger receipt");
+            assert_eq!(
+                (
+                    after.segment_entries,
+                    after.segment_bytes,
+                    after.outstanding_entries,
+                    after.outstanding_bytes
+                ),
+                (0, 0, 0, 0)
+            );
+            drop(scope);
+        }
+        // Same-owner healthy rerun succeeds.
+        let (result, observed, ..) =
+            run_strict_raw(bytes.clone(), live.clone(), generous, |_, _| Ok(()));
+        assert_eq!(result.expect("healthy rerun"), 257);
+        // A direct evaluator call never fabricates collector completion counters.
+        assert_eq!(observed.completed_segments, 0);
+        assert_eq!(observed.primary_barriers, 1);
+        assert_eq!(observed.terminal_eofs, 1);
+
+        // Callback unwind: the panic happens while offering the first full block.
+        let receipt = {
+            let scope = perf07f_ledger_witness::Scope::arm();
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_strict_raw(bytes.clone(), live.clone(), generous, |_, _| {
+                    panic!("INJECTED_PERF07F_CALLBACK_UNWIND")
+                })
+            }));
+            assert!(outcome.is_err(), "the injected panic unwinds");
+            let last = perf07f_ledger_witness::last();
+            drop(scope);
+            last
+        };
+        let (before, after) = receipt.expect("unwind ledger receipt");
+        assert_eq!(
+            (
+                before.segment_entries,
+                before.segment_bytes,
+                before.outstanding_entries,
+                before.outstanding_bytes,
+                before.global_bytes,
+            ),
+            (128, 2048, 128, 2048, 0),
+            "the ledger retained the first full block"
+        );
+        assert_eq!(
+            (
+                after.segment_entries,
+                after.segment_bytes,
+                after.outstanding_entries,
+                after.outstanding_bytes,
+                after.global_bytes,
+            ),
+            (0, 0, 0, 0, 0),
+            "RAII released every reservation during the unwind"
+        );
+
+        // A fresh certified cursor on the same owner still completes normally.
+        let (result, observed, work, scanned, _, _, _) =
+            run_strict_raw(bytes, live, generous, |_, _| Ok(()));
+        assert_eq!(result.expect("post-unwind healthy run"), 257);
+        assert_eq!((work, scanned), (771, 257));
+        assert_eq!(observed.primary_barriers, 1);
+        assert_eq!(observed.completed_segments, 0);
     }
 
     /// X02 (count arm): literal logical boundaries, incoming global bytes and
@@ -9980,6 +10254,344 @@ mod perf07f_tests {
         assert_eq!(healthy.balances, (0, 0, 0));
     }
 
+    /// §4.2.2 compact positional terminal controls.
+    fn compact_terminal_controls() {
+        use crate::search::perf07f_support::{
+            compact_epos_payload, fixture_container, mutate_compact_trailing_positions,
+        };
+
+        for rows in [128usize, 1] {
+            let live = support::live_all(rows);
+            let payload = mutate_compact_trailing_positions(compact_epos_payload(rows));
+            let bytes = fixture_container(Family::EPos, rows, rows as u64, &payload);
+            let attempt = count_attempt(
+                bytes,
+                &live,
+                limits_with(u64::MAX, u64::MAX, u64::MAX, u64::MAX),
+            );
+            let context = format!("compact positional P={rows}");
+            let error = attempt.result.expect_err(&format!("{context}: must fail"));
+            assert!(
+                matches!(
+                    &error,
+                    SearchError::Segment(crate::segment::SegmentError::Corrupt {
+                        context: "adaptive postings",
+                        detail,
+                    }) if detail == "position stream trailing bytes"
+                ),
+                "{context}: exact adaptive trailer error: {error:?}"
+            );
+            assert_eq!(
+                attempt.observations.decoder_next_calls,
+                rows as u64 + 1,
+                "{context}"
+            );
+            assert_eq!(attempt.observations.physical_rows, rows as u64, "{context}");
+            assert_eq!(attempt.scanned, rows as u64, "{context}: scanned");
+            assert_eq!(attempt.work, rows as u64 * 2, "{context}: work");
+            assert_eq!(attempt.observations.terminal_eofs, 0, "{context}");
+            assert_eq!(attempt.balances, (0, 0, 0), "{context}: cleanup");
+        }
+    }
+
+    /// §4.2.3 true Docs terminal trailer and the two cursor latch behaviors.
+    fn docs_terminal_and_latch() {
+        use crate::search::perf07f_support::{
+            docs_payload, fixture_container, mutate_docs_latch, mutate_docs_terminal,
+        };
+
+        // Blocked Docs terminal trailer.
+        let live = support::live_all(257);
+        let bytes = fixture_container(
+            Family::EDocs,
+            257,
+            257,
+            &mutate_docs_terminal(docs_payload(257)),
+        );
+        let attempt = count_attempt(
+            bytes,
+            &live,
+            limits_with(u64::MAX, u64::MAX, u64::MAX, u64::MAX),
+        );
+        let error = attempt.result.expect_err("Docs terminal trailer must fail");
+        assert!(
+            matches!(
+                &error,
+                SearchError::Segment(crate::segment::SegmentError::Corrupt {
+                    context: "document-only postings",
+                    detail,
+                }) if detail == "doc stream trailing bytes"
+            ),
+            "Docs terminal trailer: {error:?}"
+        );
+        assert_eq!(attempt.observations.decoder_next_calls, 258);
+        assert_eq!(attempt.observations.physical_rows, 257);
+        assert_eq!(attempt.scanned, 257);
+        assert_eq!(attempt.work, 514);
+        assert_eq!(attempt.observations.terminal_eofs, 0);
+        assert_eq!(attempt.balances, (0, 0, 0));
+        assert_eq!(attempt.proof.fully_validated_finishes, 0);
+        assert_eq!(attempt.proof.inserted_keys, 0);
+
+        // Docs facade latch: the second delta repeats id 1.
+        let bytes = fixture_container(Family::EDocs, 3, 3, &mutate_docs_latch(docs_payload(3)));
+        let reader = SegmentReader::open_with_test_access_budget(bytes, u64::MAX / 4)
+            .expect("budgeted Docs owner");
+        let fid = field_id(&reader);
+        let mut cursor = reader
+            .doc_ids(fid, "common")
+            .expect("docs open")
+            .expect("term present");
+        assert_eq!(
+            cursor
+                .next_with(&NeverCancel)
+                .expect("first")
+                .map(|row| row.doc_id),
+            Some(0)
+        );
+        assert_eq!(
+            cursor
+                .next_with(&NeverCancel)
+                .expect("second")
+                .map(|row| row.doc_id),
+            Some(1)
+        );
+        match cursor.next_with(&NeverCancel) {
+            Err(crate::segment::SegmentError::NonMonotoneDocId { previous, next }) => {
+                assert_eq!((previous, next), (1, 1));
+            }
+            other => panic!("expected NonMonotoneDocId, got {other:?}"),
+        }
+        // The latch is sticky for non-cancelled calls.
+        assert!(matches!(
+            cursor.next_with(&NeverCancel),
+            Err(crate::segment::SegmentError::Corrupt { context: "document-only postings", ref detail })
+                if detail == "cursor previously failed"
+        ));
+        assert!(matches!(
+            cursor.advance_with(0, &NeverCancel),
+            Err(crate::segment::SegmentError::Corrupt { context: "document-only postings", ref detail })
+                if detail == "cursor previously failed"
+        ));
+        // A pre-cancelled call still reports Cancelled before checking the latch.
+        let flag = crate::analysis::CancellationFlag::new();
+        flag.cancel();
+        assert!(matches!(
+            cursor.next_with(&flag),
+            Err(crate::segment::SegmentError::Cancelled)
+        ));
+        assert!(matches!(
+            cursor.next_with(&NeverCancel),
+            Err(crate::segment::SegmentError::Corrupt { ref detail, .. })
+                if detail == "cursor previously failed"
+        ));
+
+        // The older frequency cursor is not sticky: it surfaces a later error.
+        let live40 = support::live_all(257);
+        let bytes = fixture_container(
+            Family::EPos,
+            257,
+            257,
+            &crate::search::perf07f_support::EposFraming::canonical()
+                .mutated(crate::search::perf07f_support::EposMutation::ZeroPositionLengthAt(0)),
+        );
+        let reader = SegmentReader::open_with_test_access_budget(bytes, u64::MAX / 4)
+            .expect("budgeted frequency owner");
+        let fid = field_id(&reader);
+        let mut cursor = reader
+            .postings(fid, "common")
+            .expect("open")
+            .expect("term")
+            .into_doc_freq();
+        assert!(matches!(
+            cursor.next_with(&NeverCancel),
+            Err(crate::segment::SegmentError::Corrupt { context: "postings", ref detail })
+                if detail == "zero position length"
+        ));
+        assert!(matches!(
+            cursor.next_with(&NeverCancel),
+            Err(crate::segment::SegmentError::Corrupt { context: "split postings", ref detail })
+                if detail == "block doc offset mismatch"
+        ));
+        let _ = live40;
+        // No proof may be published after either history.
+        assert!(
+            reader
+                .prepared_doc_freq_for_streaming(fid, "common")
+                .is_none(),
+            "an interrupted frequency cursor publishes no proof"
+        );
+    }
+
+    /// §4.2.4 cancellation resume and the exact budget-before-next-decode rows.
+    fn cancellation_resume_and_budget_order() {
+        use crate::search::perf07f_support::{
+            EposFraming, EposMutation, epos_canonical_container, epos_container, fixture_container,
+        };
+
+        // Positional resume: cancellation consumes nothing and the next call
+        // returns doc128, then the interrupted history publishes no proof.
+        let bytes = epos_canonical_container();
+        let reader = SegmentReader::open_with_test_access_budget(bytes.clone(), u64::MAX / 4)
+            .expect("budgeted owner");
+        let fid = field_id(&reader);
+        let mut cursor = reader
+            .postings(fid, "common")
+            .expect("open")
+            .expect("term")
+            .into_doc_freq();
+        for expected in 0..128u64 {
+            let row = cursor
+                .next_with(&NeverCancel)
+                .expect("row")
+                .expect("present");
+            assert_eq!((row.doc_id, row.freq), (expected, 1));
+        }
+        let flag = crate::analysis::CancellationFlag::new();
+        flag.cancel();
+        assert!(matches!(
+            cursor.next_with(&flag),
+            Err(crate::segment::SegmentError::Cancelled)
+        ));
+        let resumed = cursor
+            .next_with(&NeverCancel)
+            .expect("resume")
+            .expect("present");
+        assert_eq!((resumed.doc_id, resumed.freq), (128, 1));
+        while cursor.next_with(&NeverCancel).expect("drain").is_some() {}
+        assert!(
+            reader
+                .prepared_doc_freq_for_streaming(fid, "common")
+                .is_none(),
+            "an interrupted positional history publishes no proof"
+        );
+        // A fresh clean cursor publishes the proof.
+        {
+            let mut clean = reader
+                .postings(fid, "common")
+                .expect("open")
+                .expect("term")
+                .into_doc_freq();
+            while clean.next_with(&NeverCancel).expect("clean").is_some() {}
+        }
+        assert!(
+            reader
+                .prepared_doc_freq_for_streaming(fid, "common")
+                .is_some(),
+            "a clean traversal publishes the proof"
+        );
+
+        // Docs resume: cancellation does not set the Docs failure latch.
+        let docs = fixture_container(
+            Family::EDocs,
+            257,
+            257,
+            &crate::search::perf07f_support::docs_payload(257),
+        );
+        let reader = SegmentReader::open_with_test_access_budget(docs, u64::MAX / 4)
+            .expect("budgeted Docs owner");
+        let fid = field_id(&reader);
+        let mut cursor = reader.doc_ids(fid, "common").expect("open").expect("term");
+        for expected in 0..128u64 {
+            let row = cursor
+                .next_with(&NeverCancel)
+                .expect("row")
+                .expect("present");
+            assert_eq!(row.doc_id, expected);
+        }
+        assert!(matches!(
+            cursor.next_with(&flag),
+            Err(crate::segment::SegmentError::Cancelled)
+        ));
+        let resumed = cursor
+            .next_with(&NeverCancel)
+            .expect("resume")
+            .expect("present");
+        assert_eq!(resumed.doc_id, 128);
+
+        // Budget-before-next-decode: the second fault is at row128, so the four
+        // earlier limits must fail before call129.
+        let corrupt = epos_container(
+            EposFraming::canonical().mutated(EposMutation::ZeroPositionLengthAt(128)),
+        );
+        let live = support::live_all(257);
+        for (label, limits, limit, requested, scanned, work, entries_only) in [
+            (
+                "scanned cap127",
+                limits_with(u64::MAX, u64::MAX, 127, u64::MAX),
+                127u64,
+                128u64,
+                127u64,
+                254u64,
+                false,
+            ),
+            (
+                "total work cap255",
+                limits_with(u64::MAX, u64::MAX, u64::MAX, 255),
+                255,
+                256,
+                127,
+                254,
+                false,
+            ),
+            (
+                "segment entries cap127",
+                limits_with(127, u64::MAX, u64::MAX, u64::MAX),
+                127,
+                128,
+                128,
+                256,
+                true,
+            ),
+            (
+                "leaf byte cap2047",
+                limits_with(u64::MAX, 2047, u64::MAX, u64::MAX),
+                2047,
+                2048,
+                128,
+                256,
+                true,
+            ),
+        ] {
+            let attempt = count_attempt(corrupt.clone(), &live, limits);
+            match attempt.result {
+                Err(SearchError::ResourceLimit {
+                    limit: actual_limit,
+                    requested: actual_requested,
+                }) => assert_eq!(
+                    (actual_limit, actual_requested),
+                    (limit, requested),
+                    "{label}"
+                ),
+                other => {
+                    panic!("{label}: expected ResourceLimit({limit},{requested}), got {other:?}")
+                }
+            }
+            assert_eq!(
+                attempt.observations.decoder_next_calls, 128,
+                "{label}: calls"
+            );
+            assert_eq!(attempt.observations.physical_rows, 128, "{label}: rows");
+            assert_eq!(attempt.scanned, scanned, "{label}: scanned");
+            assert_eq!(attempt.work, work, "{label}: work");
+            let _ = entries_only;
+            assert_eq!(attempt.balances, (0, 0, 0), "{label}: cleanup");
+            assert_eq!(attempt.proof.fully_validated_finishes, 0, "{label}");
+        }
+        // Generous limits on the same corrupt owner really reach call129.
+        let attempt = count_attempt(
+            corrupt,
+            &live,
+            limits_with(u64::MAX, u64::MAX, u64::MAX, u64::MAX),
+        );
+        assert!(matches!(
+            attempt.result,
+            Err(SearchError::Segment(crate::segment::SegmentError::Corrupt { context, detail }))
+                if context == "postings" && detail == "zero position length"
+        ));
+        assert_eq!(attempt.observations.decoder_next_calls, 129);
+    }
+
     /// R02: real corruption and cancellation never produce a partial count.
     #[test]
     fn perf07f_r02_block_error_order_and_resume() {
@@ -10065,6 +10677,12 @@ mod perf07f_tests {
 
         // The fixed valid-framing record and trailer defects.
         valid_framing_record_defects();
+        // The compact positional terminal controls.
+        compact_terminal_controls();
+        // The true Docs terminal trailer and cursor latch behaviors.
+        docs_terminal_and_latch();
+        // Cancellation resume and the exact budget-before-next-decode rows.
+        cancellation_resume_and_budget_order();
     }
 
     /// Cancellation-poll counting adapter used by the exhaustive sweep.
@@ -10180,6 +10798,9 @@ mod perf07f_tests {
             assert_eq!(count, support::expected_matched(&live));
         }
 
+        // Callback error retention and a genuine callback unwind.
+        strict_callback_error_and_unwind();
+
         // The Top-K arm: independently measured bounded vs forced-materialized
         // cancellation parity, including a full multi-block corpus and a single
         // partial-tail corpus.
@@ -10195,7 +10816,11 @@ mod perf07f_tests {
         }
         // The CountOnly arm for positional/frequency and true `Docs` details.
         let count = support::count_cancel_parity();
-        assert_eq!(count.len(), 2, "positional and Docs count cases");
+        assert_eq!(
+            count.len(),
+            9,
+            "three details x full257/partial20/N!=M count cases"
+        );
         for receipt in count {
             assert_eq!(receipt.polls, receipt.swept);
             assert!(receipt.polls > 0 && receipt.polls <= 4096);
