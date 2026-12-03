@@ -10375,25 +10375,6 @@ mod perf07f_tests {
         assert_eq!(cold.shared_state().key_fingerprints_state_code(), 0);
 
         // Marker families 3/5/7 all admit after a warm proof.
-        for family in [Family::SplitPos, Family::AdaptivePos, Family::EPos] {
-            let p = match family {
-                Family::SplitPos => 200,
-                _ => 40,
-            };
-            let owner = budgeted_reader(
-                crate::search::perf07f_support::count_segment(family, p),
-                u64::MAX / 4,
-            );
-            let fid = tag_field(&owner);
-            warm_proof(&owner);
-            assert!(
-                owner
-                    .prepared_doc_freq_for_streaming(fid, "common")
-                    .is_some(),
-                "{} admits certified streaming",
-                family.label()
-            );
-        }
         // B contention: while the validation cache lock is held, the F probe's
         // single non-blocking lookup is an ordinary miss and the canonical
         // materialized traversal still succeeds.
@@ -10501,19 +10482,89 @@ mod perf07f_tests {
             }
         }
 
-        // Marker table: real encoded markers 3/5/7 for the certified families.
-        {
-            use crate::search::perf07f_support::compact_epos_payload;
-            assert_eq!(
-                crate::search::perf07f_support::count_segment(Family::SplitPos, 200).len(),
-                crate::search::perf07f_support::count_segment(Family::SplitPos, 200).len(),
-                "split positional fixture is stable"
+        // Marker table: the five real owner/cursor histories with their actual
+        // encoded markers (3 = split, 5 = singleton compact, 7 = short compact).
+        for (family, physical, expected_marker) in [
+            (Family::SplitPos, 200usize, 3u8),
+            (Family::AdaptivePos, 1, 5),
+            (Family::AdaptivePos, 40, 7),
+            (Family::EPos, 1, 5),
+            (Family::EPos, 40, 7),
+        ] {
+            let context = format!("{}/P{physical}", family.label());
+            let owner = budgeted_reader(
+                crate::search::perf07f_support::count_segment(family, physical),
+                u64::MAX / 4,
             );
-            // Marker facts come from the real encoder for the compact shapes.
-            assert_eq!(compact_epos_payload(1)[0], 5, "singleton positional marker");
-            assert_eq!(compact_epos_payload(40)[0], 7, "short positional marker");
-            let split = crate::search::perf07f_support::count_segment(Family::SplitPos, 200);
-            assert!(!split.is_empty());
+            let fid = tag_field(&owner);
+            let entry = owner
+                .dictionary()
+                .and_then(|dictionary| dictionary.lookup(fid, "common"))
+                .expect("common extent");
+            let start = entry.postings_offset as usize;
+            assert_eq!(
+                owner.body(SectionKind::Postings).expect("postings body")[start],
+                expected_marker,
+                "{context}: real encoded marker"
+            );
+            let expected: Vec<(u64, u64)> = (0..physical as u64)
+                .map(|doc_id| {
+                    (
+                        doc_id,
+                        crate::search::perf07f_support::fixture_frequency(doc_id),
+                    )
+                })
+                .collect();
+            // Cold F probe is None; the ordinary traversal completes and publishes.
+            assert!(
+                owner
+                    .prepared_doc_freq_for_streaming(fid, "common")
+                    .is_none(),
+                "{context}: cold probe"
+            );
+            let ordinary = {
+                let mut cursor = owner
+                    .postings(fid, "common")
+                    .expect("open")
+                    .expect("term")
+                    .into_doc_freq();
+                let mut rows = Vec::new();
+                while let Some(row) = cursor.next_with(&NeverCancel).expect("clean") {
+                    rows.push((row.doc_id, row.freq));
+                }
+                rows
+            };
+            assert_eq!(ordinary, expected, "{context}: exact ordinary pairs");
+            // The certified traversal reads no positions and publishes nothing new.
+            let mut certified = owner
+                .prepared_doc_freq_for_streaming(fid, "common")
+                .expect("warm certified cursor");
+            perf07b_observation::reset();
+            let mut rows = Vec::new();
+            while let Some(row) = certified.next_with(&NeverCancel).expect("certified") {
+                rows.push((row.doc_id, row.freq));
+            }
+            let counts = perf07b_observation::counts();
+            assert_eq!(counts.position_varints, 0, "{context}: no position reads");
+            assert_eq!(counts.position_bytes, 0, "{context}: no position bytes");
+            assert_eq!(counts.inserted_keys, 0, "{context}: no new publication");
+            assert_eq!(rows, expected, "{context}: certified pairs");
+        }
+
+        // A frequency-only family is never certifiable.
+        {
+            let owner = budgeted_reader(
+                crate::search::perf07f_support::count_segment(Family::AdaptiveFreq, 40),
+                u64::MAX / 4,
+            );
+            let fid = tag_field(&owner);
+            warm_proof(&owner);
+            assert!(
+                owner
+                    .prepared_doc_freq_for_streaming(fid, "common")
+                    .is_none(),
+                "a frequency-only family is never certifiable"
+            );
         }
 
         // Genuine 64-slot FIFO eviction with a surviving captured certificate.

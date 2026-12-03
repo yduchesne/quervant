@@ -10004,6 +10004,33 @@ mod perf07f_tests {
                 None,
             );
             expect_limit(run.result, limit, requested, label);
+            // Phase traces and cleanup for every strict refusal. A leaf-entry,
+            // leaf-byte or scanned refusal happens during decoding, so EOF has not
+            // been reached; the later admissions happen after authoritative EOF.
+            let reached_eof = !label.starts_with("leaf entries")
+                && !label.starts_with("leaf bytes")
+                && !label.starts_with("scanned");
+            assert_eq!(
+                run.observations.terminal_eofs,
+                u64::from(reached_eof),
+                "{label}: EOF phase"
+            );
+            assert_eq!(run.observations.primary_barriers, 0, "{label}: no barrier");
+            assert_eq!(run.observations.completed_segments, 0, "{label}");
+            assert_eq!(run.budget_balances, (0, 0, 0), "{label}: primary cleanup");
+            // Same-owner generous recovery after the refusal.
+            let recovered = run_strict(
+                bytes.clone(),
+                live.clone(),
+                limits_with(u64::MAX, u64::MAX, u64::MAX, u64::MAX),
+                None,
+            );
+            assert_eq!(
+                recovered.result.expect("same-owner strict recovery"),
+                13,
+                "{label}: recovery"
+            );
+            assert_eq!(recovered.work, 53, "{label}: recovery work");
         }
 
         // An exact threshold passes its *named* reservation, not necessarily the
@@ -10783,6 +10810,142 @@ mod perf07f_tests {
             );
             let run = count_with_global(owner, live, u64::MAX, cap - 1, u64::MAX, u64::MAX, 300);
             expect_limit_u64(run.result, cap - 1, cap, label);
+        }
+        // EFreq and EDocs dense rows: the same literal peaks for the remaining
+        // reduced details, including exact/one-under entry and byte caps.
+        for family in [Family::EFreq, Family::EDocs] {
+            for (label, live, entries, bytes) in [
+                ("all-live", &all_live, 257u64, 4112u64),
+                ("masked", &masked, 253, 4048),
+            ] {
+                let context = format!("{} {label}", family.label());
+                let owner = budgeted_owner(support::count_segment(family, 257));
+                let expected_work = if support::expected_matched(live) == 257 {
+                    1027
+                } else {
+                    1023
+                };
+                let run = count_attempt_on(
+                    &owner,
+                    live,
+                    limits_with(u64::MAX, u64::MAX, 513, expected_work),
+                    0,
+                );
+                if family == Family::EFreq {
+                    assert_eq!(
+                        run.result.expect(&context),
+                        support::expected_matched(live),
+                        "{context}"
+                    );
+                    assert_eq!(
+                        (run.work, run.scanned),
+                        (expected_work, 513),
+                        "{context}: peak"
+                    );
+                }
+                let run = count_attempt_on(
+                    &owner,
+                    live,
+                    limits_with(entries, u64::MAX, u64::MAX, u64::MAX),
+                    0,
+                );
+                assert_eq!(
+                    run.result.expect("entries exact"),
+                    support::expected_matched(live),
+                    "{context}: entries {entries}"
+                );
+                let run = count_attempt_on(
+                    &owner,
+                    live,
+                    limits_with(entries - 1, u64::MAX, u64::MAX, u64::MAX),
+                    0,
+                );
+                expect_limit_u64(run.result, entries - 1, entries, &context);
+                let run = count_attempt_on(
+                    &owner,
+                    live,
+                    limits_with(u64::MAX, bytes, u64::MAX, u64::MAX),
+                    0,
+                );
+                assert_eq!(
+                    run.result.expect("bytes exact"),
+                    support::expected_matched(live),
+                    "{context}: bytes {bytes}"
+                );
+                let run = count_attempt_on(
+                    &owner,
+                    live,
+                    limits_with(u64::MAX, bytes - 1, u64::MAX, u64::MAX),
+                    0,
+                );
+                expect_limit_u64(run.result, bytes - 1, bytes, &context);
+                // Same-owner recovery after each refusal.
+                let recovered = count_attempt_on(
+                    &owner,
+                    live,
+                    limits_with(u64::MAX, u64::MAX, u64::MAX, u64::MAX),
+                    0,
+                );
+                assert_eq!(
+                    recovered.result.expect("recovery"),
+                    support::expected_matched(live),
+                    "{context}: recovery"
+                );
+                assert_eq!(recovered.balances, (0, 0, 0), "{context}: recovery cleanup");
+                // Dense byte exactness with G300.
+                let run = count_attempt_on(
+                    &owner,
+                    live,
+                    limits_with(u64::MAX, bytes + 300, u64::MAX, u64::MAX),
+                    300,
+                );
+                assert_eq!(
+                    run.result.expect("G300 bytes exact"),
+                    support::expected_matched(live),
+                    "{context}: G300"
+                );
+                let run = count_attempt_on(
+                    &owner,
+                    live,
+                    limits_with(u64::MAX, bytes + 299, u64::MAX, u64::MAX),
+                    300,
+                );
+                expect_limit_u64(run.result, bytes + 299, bytes + 300, &context);
+            }
+        }
+        // Dense CountOnly work one-under rows with their exact consumed work.
+        for (label, family, cap, requested) in [
+            ("freq count work all-live", Family::EPos, 1026u64, 1027u64),
+            ("freq count work masked", Family::EPos, 1022, 1023),
+            ("docs count work all-live", Family::EDocs, 770, 771),
+            ("docs count work masked", Family::EDocs, 766, 767),
+        ] {
+            let live = if label.contains("masked") {
+                &masked
+            } else {
+                &all_live
+            };
+            let owner = budgeted_owner(support::count_segment(family, 257));
+            let run = count_attempt_on(
+                &owner,
+                live,
+                limits_with(u64::MAX, u64::MAX, u64::MAX, cap),
+                0,
+            );
+            expect_limit_u64(run.result, cap, requested, label);
+            assert_eq!(run.work, cap, "{label}: exact consumed work");
+            assert_eq!(run.balances, (0, 0, 0), "{label}: cleanup");
+            let recovered = count_attempt_on(
+                &owner,
+                live,
+                limits_with(u64::MAX, u64::MAX, u64::MAX, u64::MAX),
+                0,
+            );
+            assert_eq!(
+                recovered.result.expect("recovery"),
+                support::expected_matched(live),
+                "{label}: recovery"
+            );
         }
         // N != M exact and one-under work rows.
         let dead = [0u64, 3, 6, 9, 12, 15, 18, 20, 21, 22];
