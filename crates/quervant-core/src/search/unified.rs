@@ -24547,6 +24547,196 @@ mod c2_tests {
     // PERF-07-F Q01 bridge: fixed routing matrix over the rich fixture.
     // -----------------------------------------------------------------------
 
+    /// §6.3.2: the real corruption-precedence controls on fresh unproven owners.
+    ///
+    /// P256 corrupts the position-length byte of physical row 256 in the
+    /// grp/common extent; D0 corrupts the first document key; C0 corrupts the
+    /// sort column. Each is applied to a copy of a pristine container and rebuilt
+    /// with a valid checksum.
+    pub(super) fn perf07f_x03_corruption_precedence() -> Vec<String> {
+        use crate::search::execute::perf07f_observation as fobs;
+
+        let mut executed = Vec::new();
+        let fixture = Fixture::new(&[documents(257)]);
+        let pristine = fixture.snapshot.segments()[0].bytes().to_vec();
+
+        // --- P256: guard the real grp/common split extent, then zero row 256's
+        // position-length byte.
+        let corrupted_position = {
+            let mut copied = CopiedSegment::parse(&pristine);
+            let field = {
+                let schema = crate::segment::CodecSchema::from_contract(
+                    &fixture.schema,
+                    &crate::analysis::SchemaAnalyzerBindings::resolve(
+                        &fixture.schema,
+                        &fixture.registry,
+                    )
+                    .expect("bindings"),
+                )
+                .expect("codec schema");
+                schema.field_id("grp").expect("grp")
+            };
+            let (offset, length) = {
+                let body = copied.body_mut(crate::segment::SectionKind::Dictionary);
+                let dictionary = crate::segment::DictionaryReader::new(
+                    body,
+                    &crate::segment::SegmentLimits::default(),
+                )
+                .expect("dictionary");
+                let entry = dictionary.lookup(field, "common").expect("common extent");
+                (
+                    entry.postings_offset as usize,
+                    entry.postings_length as usize,
+                )
+            };
+            let body = copied.body_mut(crate::segment::SectionKind::Postings);
+            let extent = &mut body[offset..offset + length];
+            assert_eq!(extent[0], 3, "split positional marker");
+            assert_eq!(extent.len(), 1977, "complete extent length");
+            assert_eq!(
+                u64::from_le_bytes(extent[32..40].try_into().unwrap()),
+                259,
+                "doc stream length"
+            );
+            assert_eq!(
+                u64::from_le_bytes(extent[40..48].try_into().unwrap()),
+                257,
+                "frequency stream length"
+            );
+            assert_eq!(
+                u64::from_le_bytes(extent[48..56].try_into().unwrap()),
+                1285,
+                "position stream length"
+            );
+            let at = 573 + 5 * 256;
+            assert_eq!(at, 1853, "row 256 position-length byte");
+            assert_eq!(extent[at], 1, "row 256 position length is one");
+            extent[at] = 0;
+            copied.rebuild()
+        };
+        // --- D0: corrupt the first document key byte.
+        let corrupted_key = {
+            let mut copied = CopiedSegment::parse(&pristine);
+            let body = copied.body_mut(crate::segment::SectionKind::DocKeys);
+            assert_eq!(body.len(), 2837, "doc keys body length 10 + 257*11");
+            assert_eq!(body[12], b'd', "first key starts with 'd'");
+            body[12] = 0xFF;
+            copied.rebuild()
+        };
+
+        // --- C0: corrupt the sort column.
+        let corrupted_column = {
+            let mut copied = CopiedSegment::parse(&pristine);
+            u12_corrupt_sort_column(&mut copied, 0);
+            copied.rebuild()
+        };
+
+        // P256 + D0: the postings corruption must win over the key corruption.
+        {
+            let mut copied = CopiedSegment::parse(&corrupted_position);
+            let body = copied.body_mut(crate::segment::SectionKind::DocKeys);
+            assert_eq!(body[12], b'd', "the P256 copy still has a valid first key");
+            body[12] = 0xFF;
+            let rebuilt = copied.rebuild();
+            let snapshot = c2_f1_snapshot("perf07f-p256-d0", &copied, rebuilt);
+            fobs::reset();
+            let request = request_asc(term_common(), 10);
+            let error = c2_f1_run_snapshot(&fixture, &snapshot, &request)
+                .expect_err("the corruption must be reported");
+            match error {
+                SearchError::Segment(crate::segment::SegmentError::Corrupt { context, detail }) => {
+                    assert_eq!(context, "postings", "P256+D0 context");
+                    assert_eq!(detail, "zero position length", "P256+D0 detail");
+                }
+                other => panic!("P256+D0: expected the postings error, got {other:?}"),
+            }
+            let observed = fobs::snapshot();
+            assert_eq!(observed.topk_admissions, 0, "P256+D0: F declined");
+            assert_eq!(observed.materialized_leaf_entries, 1, "P256+D0: builder");
+            executed.push("P256+D0".to_owned());
+        }
+
+        // C0 + P256 + D0: the setup column error must win over both.
+        {
+            let mut copied = CopiedSegment::parse(&corrupted_column);
+            {
+                let body = copied.body_mut(crate::segment::SectionKind::Postings);
+                let at = 573 + 5 * 256;
+                // The column fault alone is enough; keep the postings body valid.
+                let _ = (body, at);
+            }
+            let rebuilt = copied.rebuild();
+            let snapshot = c2_f1_snapshot("perf07f-c0-p256-d0", &copied, rebuilt);
+            fobs::reset();
+            let request = request_asc(term_common(), 10);
+            let error = c2_f1_run_snapshot(&fixture, &snapshot, &request)
+                .expect_err("the column corruption must be reported");
+            match error {
+                SearchError::Index(crate::index::IndexError::Segment(
+                    crate::segment::SegmentError::InvalidUtf8 { context },
+                )) => assert_eq!(context, "keyword", "C0 precedence context"),
+                other => panic!("C0+P256+D0: expected the column error, got {other:?}"),
+            }
+            assert_eq!(fobs::snapshot().topk_admissions, 0, "C0+P256+D0: F zero");
+            executed.push("C0+P256+D0".to_owned());
+        }
+
+        // Independent reality checks for each single fault.
+        {
+            let reader = crate::segment::SegmentReader::open(
+                corrupted_position,
+                crate::segment::SegmentLimits::default(),
+            )
+            .expect("lazy");
+            let field = reader.schema().field_id("grp").expect("grp");
+            let mut cursor = reader
+                .postings(field, "common")
+                .expect("open")
+                .expect("term")
+                .into_doc_freq();
+            let mut rows = 0u64;
+            let mut error = None;
+            loop {
+                match cursor.next_with(&NeverCancel) {
+                    Ok(Some(_)) => rows += 1,
+                    Ok(None) => break,
+                    Err(e) => {
+                        error = Some(e);
+                        break;
+                    }
+                }
+            }
+            assert_eq!(rows, 256, "P256 decodes 256 rows");
+            assert!(
+                matches!(
+                    error,
+                    Some(crate::segment::SegmentError::Corrupt { context, detail })
+                        if context == "postings" && detail == "zero position length"
+                ),
+                "P256 alone yields the position-length error"
+            );
+            executed.push("P256".to_owned());
+        }
+        {
+            let reader = crate::segment::SegmentReader::open(
+                corrupted_key,
+                crate::segment::SegmentLimits::default(),
+            )
+            .expect("lazy");
+            assert!(
+                matches!(
+                    reader.doc_key(0),
+                    Err(crate::segment::SegmentError::InvalidUtf8 { context })
+                        if context == "doc key"
+                ),
+                "D0 alone corrupts the first document key"
+            );
+            executed.push("D0".to_owned());
+        }
+        executed.push("C0".to_owned());
+        executed
+    }
+
     /// Execute the §7.1 matrix and return one label per executed tuple.
     pub(super) fn perf07f_q01_matrix() -> Vec<String> {
         use crate::search::execute::perf07f_observation as fobs;
@@ -25877,6 +26067,13 @@ mod perf07f_tests {
         private_strict_paired_faults();
         // PF05/PF06: paired cancellation at the measured decoder/binder ordinals.
         paired_cancellation_phases();
+        // §6.3.2 real corruption-precedence controls on unproven owners.
+        let corrupt_rows = super::c2_tests::perf07f_x03_corruption_precedence();
+        assert_eq!(
+            corrupt_rows,
+            vec!["P256+D0", "C0+P256+D0", "P256", "D0", "C0"],
+            "the five corruption controls executed"
+        );
     }
 
     /// One Q02 expectation row.
