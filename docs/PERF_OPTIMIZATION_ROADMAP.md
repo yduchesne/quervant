@@ -1039,11 +1039,10 @@ a response identical to the materialized control; the B and B3 contention and
 poison histories assert ordinary admission misses plus the exact canonical
 diagnosis; and cancellation parity is measured independently for both arms
 (`P` = 536/58/72 Top-K and 527/783 count, equal per arm) and compared at every
-ordinal `1..=P`. Disposition: `CODE_COMPLETE_PENDING_TERMINAL_QA`. All 16 continuation ledger groups
-are source complete with their prescribed subcases, observations and receipts; the
-remaining work is the terminal qualification campaign on a frozen candidate. Earlier
-heads of PR [#141](https://github.com/yduchesne/quervant/pull/141) ran hosted CI
-green.
+ordinal `1..=P`. Disposition: `PERF07_F_COMPLETE_PENDING_CI`. TESTED_F_FIX `fc66644dbeef16628e780f099ddf0ba60ed86818` (tree
+`4ed87ffbd476c47e45cd0b0f87ad0ce94f3dffd1`) passed T01-T06 and QA01-QA19, including whole-workspace Lines coverage
+94.50% default / 94.17% all features and the pinned RustFS terminal session with
+provider pairs (1,1),(2,2),(1,1). Hosted CI for this head has not been polled.
 See
 [implementation and verification](pr-artifacts/perf-07-f/implementation-and-verification.md),
 [decisions](pr-artifacts/perf-07-f/decisions.md) and

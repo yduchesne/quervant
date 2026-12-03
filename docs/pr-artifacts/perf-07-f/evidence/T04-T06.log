@@ -1,0 +1,6 @@
+argv: PERF07F_SERVICE_MODE=terminal bash docs/pr-artifacts/perf-07-f/run-rustfs.sh
+exit=0
+T04 7 passed; T05 1 passed; T06 7 passed
+PERF07F_RF01_PASS successes=48 hit_checks=1260 token_checks=32 capability_errors=4 stale_errors=1 pairs=(1, 1),(2, 2),(1, 1)
+exact_container_absent=991cb289aabc3f170869eb4ebac58672758acb8820ced5082d198725cac7fa38
+session_exit=0 cleanup_failed=0

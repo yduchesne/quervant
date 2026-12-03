@@ -1,20 +1,21 @@
-argv: cargo +stable test -p quervant-core --lib perf07f_ -- --test-threads=8
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.07s
-     Running unittests src/lib.rs (target/debug/deps/quervant_core-4bce05dee4e4fed4)
-
-running 12 tests
-test search::unified::perf07f_tests::perf07f_q03_duplicates_ties_missing_and_owned_fallback ... ok
-test search::execute::perf07f_tests::perf07f_r02_block_error_order_and_resume ... ok
-test search::execute::perf07f_tests::perf07f_x01_exact_count_all_details_and_masks ... ok
-test search::unified::perf07f_tests::perf07f_q02_warm_topk_masked_full_responses ... ok
-test search::execute::perf07f_tests::perf07f_x02_literal_resource_boundaries ... ok
-test segment::reader::perf07f_tests::perf07f_r03_certified_and_fallback_histories ... ok
-test search::unified::perf07f_tests::perf07f_q04_multisegment_failure_and_recovery ... ok
+argv: cargo +stable test -p quervant-core --lib perf07f_ -- --nocapture --test-threads=8
 test search::unified::perf07f_tests::perf07f_q05_pit_demand_and_sibling_preservation ... ok
 test search::unified::perf07f_tests::perf07f_q01_dispatch_and_low_hit_structural_guards ... ok
 test search::execute::perf07f_tests::perf07f_r01_block_boundaries_and_detail ... ok
 test search::unified::perf07f_tests::perf07f_x03_primary_vs_provisional_candidate_errors ... ok
+PERF07F_CANCEL_PARITY topk-full-block-257 polls=536 ordinals_compared=536
+PERF07F_CANCEL_PARITY topk-partial-tail-20 polls=58 ordinals_compared=58
+PERF07F_CANCEL_PARITY topk-masked-n-ne-m polls=72 ordinals_compared=72
+PERF07F_CANCEL_PARITY count-docs-full257 polls=783 ordinals_compared=783
+PERF07F_CANCEL_PARITY count-docs-partial20 polls=69 ordinals_compared=69
+PERF07F_CANCEL_PARITY count-docs-n-ne-m polls=79 ordinals_compared=79
+PERF07F_CANCEL_PARITY count-frequency-full257 polls=527 ordinals_compared=527
+PERF07F_CANCEL_PARITY count-frequency-partial20 polls=49 ordinals_compared=49
+PERF07F_CANCEL_PARITY count-frequency-n-ne-m polls=59 ordinals_compared=59
+PERF07F_CANCEL_PARITY count-positional-full257 polls=527 ordinals_compared=527
+PERF07F_CANCEL_PARITY count-positional-partial20 polls=49 ordinals_compared=49
+PERF07F_CANCEL_PARITY count-positional-n-ne-m polls=59 ordinals_compared=59
 test search::execute::perf07f_tests::perf07f_x04_cancel_poll_and_unwind ... ok
 
-test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 1311 filtered out; finished in 6.39s
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 1311 filtered out; finished in 6.52s
 

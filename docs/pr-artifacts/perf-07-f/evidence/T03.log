@@ -1,6 +1,5 @@
 argv: cargo +stable test -p quervant-core --test perf06_c2_physical perf07f_i01_real_fs_bounded_execution_lifecycle -- --exact --nocapture --test-threads=1
-   Compiling quervant-core v0.1.0 (/home/yduchesne/Dev/Github/yduchesne/quervant/crates/quervant-core)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.88s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.07s
      Running tests/perf06_c2_physical.rs (target/debug/deps/perf06_c2_physical-5e828c4a3c49f893)
 
 running 1 test

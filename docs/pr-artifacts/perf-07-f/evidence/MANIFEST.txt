@@ -1,13 +1,16 @@
 PERF-07-F continuation evidence manifest
-generated_utc=2026-12-03T04:03:50Z
-source_head=fd25b98fc125ffc318e9565f40514a8a85ded4b5
-source_tree=85ce0ec981c784cc0c1afdd67e7bf8dbb414aad9
+generated_utc=2026-12-03T05:00:35Z
+source_head=fc66644dbeef16628e780f099ddf0ba60ed86818
+source_tree=4ed87ffbd476c47e45cd0b0f87ad0ce94f3dffd1
 
-Files in this directory are the focused receipts for the candidate above:
-  T01.log   twelve frozen perf07f_ library bodies, serial
-  T02.log   the same twelve bodies with eight test threads
-  T03.log   real filesystem I01 lifecycle
-  QA04.log  stable clippy, all targets, all features, warnings denied
-  QA06.log  MSRV 1.85.0 clippy, all targets, all features, warnings denied
-  QA08.log  stable workspace tests, all targets, all features
-SHA256SUMS lists their checksums. Every file starts with the exact argv.
+Focused and terminal receipts for the candidate above:
+  T01.log      twelve frozen perf07f_ library bodies, serial
+  T02.log      the same twelve bodies with eight test threads
+  T03.log      real filesystem I01 lifecycle
+  T04-T06.log  pinned RustFS terminal session (T04/T05/T06)
+  QA04.log     stable clippy, all targets, all features, warnings denied
+  QA06.log     MSRV 1.85.0 clippy, all targets, all features, warnings denied
+  QA08.log     stable workspace tests, all targets, all features
+  QA11.log     whole-workspace Lines coverage, default features
+  QA12.log     whole-workspace Lines coverage, all features
+Each log's first line is the exact argv (or states it). SHA256SUMS lists checksums.

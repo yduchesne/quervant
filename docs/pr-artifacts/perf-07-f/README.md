@@ -10,9 +10,7 @@
 
 ## Status
 
-**Code complete.** All 16 continuation ledger groups are `PRESENT_COMPLETE` with
-their required subcases and observations implemented. The two real-boundary bodies
-(I01, RF01) are source complete with passing receipts.
+**Terminal acceptance passed on TESTED_F_FIX.** All 16 continuation ledger groups are `PRESENT_COMPLETE`, and T01-T06 plus QA01-QA19 pass, including whole-workspace Lines coverage 94.50% (default) / 94.17% (all features) and the pinned RustFS terminal session. Hosted CI for this head was not polled.
 
 Closed in the latest passes: owner-based test primitives so every recovery runs on
 the refusing owner; PF05/PF06 paired cancellation at the measured decoder-129 and
@@ -29,4 +27,4 @@ Focused receipts for this candidate: `evidence/T01-focused.log`,
 `evidence/QA04-focused.log`, `evidence/QA08-focused.log`, with
 `evidence/SHA256SUMS`.
 
-Source identity of this artifact set: HEAD `fd25b98fc125ffc318e9565f40514a8a85ded4b5` (the commit preceding this documentation-only commit).
+TESTED_F_FIX: HEAD `fc66644dbeef16628e780f099ddf0ba60ed86818`, tree `4ed87ffbd476c47e45cd0b0f87ad0ce94f3dffd1`. Every receipt in `evidence/` was produced on this candidate.
