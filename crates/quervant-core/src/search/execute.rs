@@ -10456,8 +10456,26 @@ mod perf07f_tests {
         for (mutation, calls, physical, scanned, work, blocks, peak) in rows {
             let payload = EposFraming::canonical().mutated(mutation);
             let owner = budgeted_owner(epos_container(payload));
-            let attempt = count_attempt_on(&owner, &live, generous, 0);
             let context = format!("{mutation:?}");
+            // One witnessed count ledger drop per failed traversal.
+            let ledger_scope = perf07f_ledger_witness::Scope::arm();
+            let attempt = count_attempt_on(&owner, &live, generous, 0);
+            let drop_events = perf07f_ledger_witness::events();
+            let drop_after = perf07f_ledger_witness::last().map(|(_, after)| after);
+            drop(ledger_scope);
+            assert_eq!(drop_events, 1, "{context}: one count ledger drop");
+            let drop_after = drop_after.expect("{context}: receipt");
+            assert_eq!(
+                (
+                    drop_after.segment_entries,
+                    drop_after.segment_bytes,
+                    drop_after.outstanding_entries,
+                    drop_after.outstanding_bytes,
+                    drop_after.global_bytes,
+                ),
+                (0, 0, 0, 0, 0),
+                "{context}: the failed traversal released everything"
+            );
             // `attempt.result` is consumed below, so keep the first error's exact
             // debug rendering for the repeat-traversal comparison.
             let first_error = match &attempt.result {
