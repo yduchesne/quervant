@@ -265,3 +265,7 @@ pub(crate) mod perf07f_support;
 /// validation rejection performs no bounded work.
 #[cfg(test)]
 pub(crate) use execute::perf07f_observation;
+/// PERF-07-F: the existing B2/B3 route witnesses, re-exported so the count
+/// zero-operation matrix can assert them from `search::execute`'s tests.
+#[cfg(test)]
+pub(crate) use unified::{b2_observation, b3_observation};

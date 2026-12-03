@@ -2221,6 +2221,8 @@ pub(crate) mod perf07f_observation {
         pub(crate) segment_events: Vec<(u64, SegmentEvent)>,
         /// Per-owner committed match counts as `(physical_docs, matches)`.
         pub(crate) completed_matches: Vec<(u64, u64)>,
+        /// Whether the bounded producer saved a candidate-side error.
+        pub(crate) candidate_error_saved: bool,
         /// Largest initialized live prefix observed in one completed block.
         pub(crate) max_live_block_rows: u64,
         /// Largest initialized live prefix observed immediately after a push.
@@ -2384,6 +2386,17 @@ pub(crate) mod perf07f_observation {
 
     pub(crate) fn record_segment_event(physical_docs: u64, event: SegmentEvent) {
         update(|counts| counts.segment_events.push((physical_docs, event)));
+    }
+
+    impl Counts {
+        /// Whether no candidate-side error was saved during the run.
+        pub(crate) fn pending_error_free(&self) -> bool {
+            !self.candidate_error_saved
+        }
+    }
+
+    pub(crate) fn record_candidate_error_saved() {
+        update(|counts| counts.candidate_error_saved = true);
     }
 
     pub(crate) fn record_completed_matches(physical_docs: u64, matches: u64) {
@@ -3788,6 +3801,8 @@ where
                                 // Keep only the first candidate-side error and stop
                                 // every later candidate operation.
                                 pending_candidate_error = Some(error);
+                                #[cfg(test)]
+                                perf07f_observation::record_candidate_error_saved();
                                 break;
                             }
                         }
@@ -9181,12 +9196,32 @@ mod perf07f_tests {
                         physical_rows,
                         &support::fixture_postings(family, physical_rows),
                     );
+                    let ledger_scope = perf07f_ledger_witness::Scope::arm();
                     let run = run_strict(
                         bytes,
                         live.clone(),
                         limits_with(u64::MAX, u64::MAX, u64::MAX, u64::MAX),
                         None,
                     );
+                    // Exactly one private ledger drop for this direct evaluator run.
+                    assert_eq!(
+                        perf07f_ledger_witness::events(),
+                        1,
+                        "{context}: one private accounting-copy drop"
+                    );
+                    let (_before, after) = perf07f_ledger_witness::last().expect("receipt");
+                    assert_eq!(
+                        (
+                            after.segment_entries,
+                            after.segment_bytes,
+                            after.outstanding_entries,
+                            after.outstanding_bytes,
+                            after.global_bytes,
+                        ),
+                        (0, 0, 0, 0, 0),
+                        "{context}: the primary copy released everything"
+                    );
+                    drop(ledger_scope);
                     let matched = run
                         .result
                         .unwrap_or_else(|error| panic!("{context}: strict evaluator: {error:?}"));
@@ -9197,6 +9232,43 @@ mod perf07f_tests {
                     );
                     let observed = &run.observations;
                     assert_eq!(observed.physical_rows, physical_rows as u64, "{context}");
+                    // Exact full-block geometry with literal per-block live counts.
+                    let full_blocks = physical_rows / BOUNDED_BLOCK_ROWS;
+                    let tail_rows = physical_rows % BOUNDED_BLOCK_ROWS;
+                    let live_in = |offset: usize, physical: usize| -> u64 {
+                        live[offset..offset + physical]
+                            .iter()
+                            .filter(|flag| **flag)
+                            .count() as u64
+                    };
+                    let expected_blocks: Vec<(u64, u64)> = (0..full_blocks)
+                        .map(|block| {
+                            (
+                                128u64,
+                                live_in(block * BOUNDED_BLOCK_ROWS, BOUNDED_BLOCK_ROWS),
+                            )
+                        })
+                        .collect();
+                    assert_eq!(
+                        observed.blocks, expected_blocks,
+                        "{context}: full-block geometry"
+                    );
+                    if tail_rows > 0 {
+                        assert_eq!(
+                            observed
+                                .held_tail
+                                .as_ref()
+                                .map(perf07f_observation::BlockRows::len),
+                            Some(live_in(full_blocks * BOUNDED_BLOCK_ROWS, tail_rows) as usize),
+                            "{context}: held tail length"
+                        );
+                    } else {
+                        assert!(observed.held_tail.is_none(), "{context}: empty tail");
+                    }
+                    assert!(
+                        observed.pending_error_free(),
+                        "{context}: no pending candidate error"
+                    );
                     assert_eq!(
                         observed.decoder_next_calls,
                         physical_rows as u64 + 1,
@@ -9333,6 +9405,7 @@ mod perf07f_tests {
             let mut budget = fresh_budget();
             let mut meter = bound_meter();
             perf07f_observation::reset();
+            let ledger_scope = perf07f_ledger_witness::Scope::arm();
             let count = count_single_term_bounded_with(
                 &reader,
                 id,
@@ -9343,6 +9416,9 @@ mod perf07f_tests {
                 &NeverCancel,
             )
             .unwrap_or_else(|error| panic!("{}: {error:?}", family.label()));
+            let witness_events = perf07f_ledger_witness::events();
+            let witness_after = perf07f_ledger_witness::last().map(|(_, after)| after);
+            drop(ledger_scope);
             let context = format!("{} N!=M", family.label());
             assert_eq!(count, 13, "{context}: M");
             assert_eq!(meter.scanned_used(), 20, "{context}: P");
@@ -9383,6 +9459,46 @@ mod perf07f_tests {
             // No scorer, ordinal, key or projection work.
             assert_eq!(test_observation::generic_scorer_calls(), 0);
             assert_eq!(test_observation::single_term_scorer_calls(), 0);
+            // The complete zero-operation matrix.
+            assert_eq!(observed.key_probe_attempts, 0, "{context}: no key probe");
+            assert_eq!(observed.postings_probe_attempts, 0, "{context}");
+            assert_eq!(observed.provisional_attempts, 0, "{context}");
+            assert_eq!(observed.provisional_callbacks, 0, "{context}");
+            assert_eq!(observed.tail_callbacks, 0, "{context}");
+            assert_eq!(observed.primary_barriers, 0, "{context}");
+            let b2 = (
+                crate::search::b2_observation::map_preparations(),
+                crate::search::b2_observation::bound_columns(),
+                crate::search::b2_observation::numeric_candidates(),
+            );
+            assert_eq!(b2, (0, 0, 0), "{context}: no B2 ordinal work");
+            let b3 = (
+                crate::segment::reader::b3_build_attempts(),
+                crate::segment::reader::b3_directory_builds(),
+                crate::segment::reader::b3_meta_reads(),
+                crate::segment::reader::b3_raw_key_borrows(),
+                crate::search::b3_observation::owned_key_materializations(),
+            );
+            assert_eq!(b3, (0, 0, 0, 0, 0), "{context}: no B3 identity work");
+            let a = crate::segment::reader::perf07a_observation::counts();
+            assert_eq!(
+                (a.full_decodes, a.full_owned, a.stored_calls),
+                (0, 0, 0),
+                "{context}: no stored/projection work"
+            );
+            // The count ledger drop is witnessed on this successful run.
+            assert_eq!(witness_events, 1, "{context}: one count ledger drop");
+            let after = witness_after.expect("count ledger receipt");
+            assert_eq!(
+                (
+                    after.segment_entries,
+                    after.segment_bytes,
+                    after.outstanding_entries,
+                    after.outstanding_bytes,
+                ),
+                (0, 0, 0, 0),
+                "{context}: count ledger released"
+            );
             assert_eq!(
                 crate::search::score::c3_score_observation::calls(),
                 0,
