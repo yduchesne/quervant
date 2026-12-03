@@ -991,7 +991,7 @@ report. Hosted CI and independent review remain pending. D makes no speedup
 claim; PERF-07-I owns timing. Report:
 [PERF07D_EXECUTION_REPORT.md](pr-artifacts/perf-07-d/PERF07D_EXECUTION_REPORT.md).
 
-### PERF-07-F status — bounded block execution (source implemented; verification pending)
+### PERF-07-F status — bounded block execution (verified; two nondeterministic infrastructure gates reported)
 
 **Implemented on `dev/perf-07-f` on top of the merged PERF-07-E base** (`91359db`,
 tree `ad4e2eb49529eb2936b1ab0d80fdf4ae1352263c`). F adds two admitted producers and
@@ -1023,22 +1023,26 @@ preserved. No format, storage, cursor, public-capability or dependency change is
 introduced. No timing campaign and no speedup claim: PERF-07-I owns timing, G
 owns seeking/visible counts and H owns layout pruning.
 
-Current disposition: **`SOURCE_IMPLEMENTED_VERIFICATION_PENDING`**. The
-prescribed review corrections are present in source. They complete the genuine
-route/proof experiments, real accounting and phase witnesses, shared prepared
-inputs, independent complete response oracles, and recovery/sibling assertions.
-Current focused and terminal verification remains to be recorded against the
-integrated immutable candidate; this stage is not DONE and no old tested SHA,
-coverage percentage or hosted run is assigned to the repaired source.
+Current disposition: **`VERIFICATION_INCOMPLETE` for two gates only**.
+
+TESTED_F_REVIEW_FIX `5fbae2866bd6cc608b5ee023aed8eeca54c131ea` (tree
+`86d084cdfa1979b043173de93af7b6551197b55e`) passes T01/T02/T03, the RF01
+construction session, T04/T05/T06, QA01-QA11 and QA13-QA19, with whole-workspace
+Lines coverage 94.56% default and 94.55% all features. QA12 and QA17 each failed
+once in **pre-existing non-F** test infrastructure (a process-global
+`FAIL_STORED_BLOCKS_BUILD` window in an unrelated reader test, and a fake-profiler
+benchmark fixture) and pass on every repeat and on the `af6b7fa` baseline. Both
+failures are preserved and a decision is requested rather than waived; see
+`decisions.md` D29-D31. Hosted CI was not polled, and this stage is not DONE.
 
 The prior reports and published output excerpts are preserved byte-for-byte in
 [the historical archive](pr-artifacts/perf-07-f/history/README.md). Its checksums
 establish preservation integrity, not acceptance provenance. Required current
 qualification still includes the twelve F bodies in both thread regimes, real
 filesystem and pinned RustFS lifecycles, both toolchains and feature regimes,
-whole-workspace line coverage, and the remaining repository QA gates. An isolated
-external blocker must be reported for its dependent gate while independent
-verification continues. No new hosted CI observation is claimed here.
+whole-workspace line coverage, and the remaining repository QA gates. All of those
+now have current receipts except the two nondeterministic infrastructure
+observations above. No new hosted CI observation is claimed here.
 
 See
 [implementation and verification](pr-artifacts/perf-07-f/implementation-and-verification.md),

@@ -76,3 +76,62 @@ Successful verification checkpoints authorize continued execution; the separate
 verification plan permits only its enumerated narrow repairs and stops unknown
 semantic changes. These documentation/evidence changes do not modify tested Rust
 or either runner.
+
+## D29 — Stable-clippy type-complexity repair in the R03 peek witness
+
+Trigger: the reviewer-delivered source (`af6b7fa` / `FIX_SOURCE` tree
+`5e79789`) passes MSRV 1.85.0 clippy but fails **stable 1.98.1** clippy on
+`perf07f_r03`'s `peek_activity` six-element tuple return type
+(`clippy::type_complexity`), so QA03–QA06 all exited 101 on this environment.
+Class: D06 (mechanically equivalent spelling in an allowed file).
+Action: introduce `type PeekActivity = (...)` with the identical element types and
+order in `crates/quervant-core/src/segment/reader.rs`; no value, assertion,
+observation site, ordering or error changes.
+Result: commit `5fbae28` (tree `86d084c`); all four clippy configurations clean and
+the 12-body focused set still passes. Because a source file changed, the candidate
+was refrozen and the **complete** T01–T06/QA01–QA19 campaign was rerun. The failed
+first terminal attempt at `af6b7fa` is preserved as
+`final-campaign-5fbae28.tar.gz:terminal-001/`.
+
+## D30 — Two preserved nondeterministic observations, not waived
+
+Two mandatory gates failed once and passed on repeat, in **pre-existing, non-F**
+test infrastructure. Both failures are preserved; neither is reported as a pass on
+the failing attempt.
+
+1. `terminal-002/QA12` (all-features coverage, stable): exit 101 because the
+   pre-existing `search::unified::phase4_tests::phase4_u14_cancellation_unwinds_cleanly`
+   panicked at `segment/reader.rs:1152` with `injected STORED v2 certificate failure`.
+   Mechanically, the pre-existing
+   `segment::reader::…::initializer_panic_publishes_nothing_and_poison_fails_closed`
+   body flips the **process-global** `stored_blocks::FAIL_STORED_BLOCKS_BUILD` flag
+   for a window while any other concurrently scheduled test may build a STORED v2
+   certificate; its `test_serial()` mutex is not taken by the rest of the suite.
+   Classification: demonstrated nondeterministic isolation hazard, pre-existing.
+   Evidence: 1 failure; `QA12-retry` PASS Lines 94.55%; and 0 failures in five
+   baseline (`af6b7fa`) and four candidate repeats of the same coverage command.
+2. `terminal-002/QA17` (repository script suite): exit 1 because the fake-`perf`
+   fixture reported `fake perf run did not produce perf-report.txt`.
+   Classification: environment/harness nondeterminism in a pre-existing benchmark
+   fixture. Evidence: 1 failure; `QA17-retry-1` and `QA17-retry-2` PASS 108/0; the
+   untouched `af6b7fa` baseline also passes 108/0 under the same installed
+   `perf`/`heaptrack`.
+
+Neither cause is attributable to the F delta: the F source is byte-identical across
+the failing and passing runs of the same gate, the failing bodies are unchanged
+predecessor tests, and the baseline reproduces neither. Repairing either would
+change an unrelated test body or an existing test-only hook's cross-test semantics,
+which §4/D13 do not authorize; the affected acceptance therefore stays reported as
+nondeterministic and a decision is requested.
+
+## D31 — Closeout disposition
+
+Frozen candidate `5fbae2866bd6cc608b5ee023aed8eeca54c131ea` (tree
+`86d084cdfa1979b043173de93af7b6551197b55e`). T01–T06 and the RF01 construction pass,
+as do QA01–QA11 and QA13–QA19. QA12 and QA17 are reported as nondeterministic per
+D30 rather than waived. Hosted CI was not polled.
+Disposition: `VERIFICATION_INCOMPLETE` for QA12/QA17 only, with the smallest
+requested decision being either (a) authorization to make the pre-existing
+`FAIL_STORED_BLOCKS_BUILD` hook thread-scoped or RAII-restored, and to make the
+fake-`perf` fixture robust, or (b) an explicit documented waiver for these two
+pre-existing infrastructure nondeterminisms.

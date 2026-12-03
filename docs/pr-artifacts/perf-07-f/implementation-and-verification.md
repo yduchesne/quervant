@@ -2,7 +2,7 @@
 
 ## Current source and acceptance state
 
-**Disposition: SOURCE_IMPLEMENTED_VERIFICATION_PENDING.**
+**Disposition: VERIFICATION_INCOMPLETE (two preserved nondeterministic gates).**
 
 The prescribed implementation and review corrections exist in source. Their
 current focused results and terminal qualification must be recorded against the
@@ -16,8 +16,11 @@ not assign an old TESTED_F or TESTED_F_FIX identity to newly changed tests.
 | Previous published reports | Archived exactly as of `0a05d7ee4b2c0dd69577e2623a2ace898dafc66c` |
 | Integrated repair source | `4a2379c6c97c8a031e372b0734028fe026967236`, tree `5e79789d204443f1e4c97f207dfcd4514b16ba2c`; reviewer implementation source, not a terminal-frozen campaign |
 | Focused verification of repaired source | PASS: all12 F bodies, default features, Rust1.85.0, serial; production library check PASS. See `evidence/reviewer-focused-4a2379c.tar.gz`. |
-| Terminal local and real-service acceptance | Pending current qualifying receipts |
-| Hosted CI for the repaired source | Not newly observed by this documentation change |
+| **TESTED_F_REVIEW_FIX** | **`5fbae2866bd6cc608b5ee023aed8eeca54c131ea`, tree `86d084cdfa1979b043173de93af7b6551197b55e`** — frozen terminal candidate, verified from a clean isolated worktree |
+| Terminal local acceptance | T01/T02/T03 PASS; QA01–QA11 and QA13–QA19 PASS; QA12 and QA17 each failed once in pre-existing non-F infrastructure and pass on repeat (see `decisions.md` D30) |
+| Terminal real-service acceptance | RF01 construction PASS; T04/T05/T06 PASS with pairs (1,1),(2,2),(1,1) and exact-ID cleanup |
+| Whole-workspace Lines coverage | 94.56% default (QA11), 94.55% all-features (QA12-retry) |
+| Hosted CI for the repaired source | Not polled (per the verification plan) |
 | Roadmap / PR completion | Not DONE; not ready for completion claims |
 
 The applicable authoring standard is

@@ -2,14 +2,15 @@
 
 ## Current disposition
 
-**SOURCE_IMPLEMENTED_VERIFICATION_PENDING**.
+**VERIFICATION_INCOMPLETE (two preserved nondeterministic gates).**
 
-The bounded-execution implementation and the prescribed review corrections are
-present in source. The reviewer's focused execution and immutable source/evidence
-mapping are recorded below. Complete terminal qualification remains pending.
-A source-level assertion inventory is distinct from execution and from acceptance
-in the required topology. Historical tested identities are not assigned to the
-new repairs, and hosted CI has not been observed for this source.
+TESTED_F_REVIEW_FIX is `5fbae2866bd6cc608b5ee023aed8eeca54c131ea` (tree
+`86d084cdfa1979b043173de93af7b6551197b55e`). T01/T02/T03, the RF01 construction
+session, T04/T05/T06, QA01-QA11 and QA13-QA19 pass on that tree, with
+whole-workspace Lines coverage 94.56% default and 94.55% all features. QA12 and
+QA17 each failed once in pre-existing non-F test infrastructure and pass on repeat
+and on the `af6b7fa` baseline; both failures are preserved and reported, not waived
+(`decisions.md` D29-D31). Hosted CI was not polled.
 
 ## Current files
 
