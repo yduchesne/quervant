@@ -26004,8 +26004,233 @@ mod perf07f_tests {
                 .collect::<Vec<_>>()
         );
 
+        // Eight primary tied/missing/null/MultiOne rank responses plus the
+        // owned-key ExactSet fallbacks.
+        q03_rank_shapes();
+
         // The prescribed forced-collision scenario through the bounded F path.
         forced_collision_scenario();
+    }
+
+    fn q03_rank_shapes() {
+        use crate::contract::document::FieldValues as Q03FieldValues;
+        use crate::contract::result::MissingValuePosition;
+        use crate::search::execute::perf07f_observation as fobs;
+
+        let (_index, snapshot) = crate::search::perf07f_support::rank_shape_index();
+        let schema = stream_schema();
+        // Warm the owner through real operations.
+        let warm_request = q02_request(3, true, QueryDemand::Legacy);
+        let _ = run_stream(&snapshot, &schema, &warm_request).expect("warm");
+        let _ = run_stream(
+            &snapshot,
+            &schema,
+            &q02_request(3, true, QueryDemand::NoScores),
+        )
+        .expect("warm noscores");
+
+        let rows = [
+            (
+                SortDirection::Asc,
+                MissingValuePosition::First,
+                vec![1usize, 3, 2],
+            ),
+            (
+                SortDirection::Desc,
+                MissingValuePosition::First,
+                vec![1, 3, 5],
+            ),
+            (
+                SortDirection::Asc,
+                MissingValuePosition::Last,
+                vec![2, 6, 0],
+            ),
+            (
+                SortDirection::Desc,
+                MissingValuePosition::Last,
+                vec![5, 0, 4],
+            ),
+        ];
+        // 8 documents, all matching, tf=dl=1+i%3, total field length 15.
+        let score_for =
+            |id: u64| crate::search::perf07f_support::bm25_oracle(1 + id % 3, 1 + id % 3, 8, 8, 15);
+        let fields_for = |id: usize| {
+            let text = vec!["common"; 1 + id % 3].join(" ");
+            let rank = match id {
+                0 | 4 | 7 => Q03FieldValues::Single(FieldValue::Keyword("b".to_owned())),
+                1 => Q03FieldValues::Absent,
+                2 => Q03FieldValues::Single(FieldValue::Keyword("a".to_owned())),
+                3 => Q03FieldValues::ExplicitNull,
+                5 => Q03FieldValues::Single(FieldValue::Keyword("c".to_owned())),
+                6 => Q03FieldValues::Multi(vec![FieldValue::Keyword("a".to_owned())]),
+                other => panic!("unexpected id {other}"),
+            };
+            vec![
+                (
+                    "d".to_owned(),
+                    Q03FieldValues::Single(FieldValue::Text(text.clone())),
+                ),
+                (
+                    "f".to_owned(),
+                    Q03FieldValues::Single(FieldValue::Text(text.clone())),
+                ),
+                (
+                    "p".to_owned(),
+                    Q03FieldValues::Single(FieldValue::Text(text)),
+                ),
+                ("rank".to_owned(), rank),
+            ]
+        };
+
+        let mut primary_rows = 0usize;
+        for (direction, missing, expected) in rows.clone() {
+            for demand in [QueryDemand::Legacy, QueryDemand::NoScores] {
+                let mut request = q02_request(3, direction == SortDirection::Asc, demand);
+                let mut field = SortField::new("rank", direction);
+                field.missing = missing;
+                request.sort = Sort::new(vec![field]);
+                let label = format!("rank-{direction:?}-{missing:?}-{demand:?}");
+                fobs::reset();
+                let response = run_stream(&snapshot, &schema, &request).expect("rank-shape row");
+                let observed = fobs::snapshot();
+                assert_eq!(response.total_hits, 8, "{label}: total");
+                assert_eq!(response.generation, Some(1), "{label}: generation");
+                assert_eq!(response.view_ordinal, 0, "{label}: view");
+                assert!(response.aggregation.is_none(), "{label}: aggregate");
+                assert_eq!(response.hits.len(), 3, "{label}: page");
+                for (hit, id) in response.hits.iter().zip(expected.iter()) {
+                    assert_eq!(hit.key.as_str(), format!("doc-{id:04}"), "{label}: order");
+                    assert_eq!(hit.fields, fields_for(*id), "{label}: projection");
+                    match demand {
+                        QueryDemand::NoScores => assert_eq!(hit.score, None, "{label}"),
+                        _ => assert_eq!(
+                            hit.score.expect("scored").to_bits(),
+                            score_for(*id as u64).to_bits(),
+                            "{label}: score bits"
+                        ),
+                    }
+                }
+                // F mechanism witness.
+                assert_eq!(observed.topk_admissions, 1, "{label}: admitted");
+                assert_eq!(observed.materialized_leaf_entries, 0, "{label}");
+                assert_eq!(observed.physical_rows, 8, "{label}");
+                assert_eq!(observed.decoder_next_calls, 9, "{label}");
+                assert_eq!(observed.terminal_eofs, 1, "{label}");
+                assert_eq!(observed.primary_barriers, 1, "{label}");
+                assert_eq!(observed.completed_segments, 1, "{label}");
+                assert_eq!(observed.provisional_callbacks, 0, "{label}");
+                assert_eq!(observed.tail_callbacks, 8, "{label}: all in the held tail");
+                assert!(observed.blocks.is_empty(), "{label}: no full block");
+                assert_eq!(observed.max_live_prefix_rows, 8, "{label}: peak prefix");
+                assert_eq!(
+                    observed.held_tail.as_ref().map(|rows| rows.len()),
+                    Some(8),
+                    "{label}: held tail holds every row"
+                );
+                let control = {
+                    let _guard = fobs::ForceMaterializedGuard::arm();
+                    run_stream(&snapshot, &schema, &request).expect("rank-shape control")
+                };
+                assert_eq!(response, control, "{label}: control parity");
+                primary_rows += 1;
+            }
+        }
+        assert_eq!(primary_rows, 8, "eight primary rank-shape rows");
+
+        // Eight actual ExactSet rows at threshold 1, plus two sticky B3 refusals.
+        use super::TopKDuplicateStrategy;
+        let exact_config = TopKDuplicateConfig::new(
+            std::num::NonZeroUsize::new(1).expect("nonzero"),
+            TopKDuplicateStrategy::ExactSet,
+        );
+        let registry = AnalyzerRegistry::builtin();
+        let mut exact_rows = 0usize;
+        for (direction, missing, expected) in rows {
+            for demand in [QueryDemand::Legacy, QueryDemand::NoScores] {
+                let mut request = q02_request(3, direction == SortDirection::Asc, demand);
+                let mut field = SortField::new("rank", direction);
+                field.missing = missing;
+                request.sort = Sort::new(vec![field]);
+                let label = format!("exactset-{direction:?}-{missing:?}-{demand:?}");
+                c2_observation::reset();
+                fobs::reset();
+                let searcher =
+                    UnifiedSearcher::new(&snapshot, &schema, &registry, SearchLimits::default())
+                        .with_topk_duplicate_config(exact_config);
+                let response = searcher
+                    .search(&request, &Budgets::new(), &NeverCancel)
+                    .expect("exactset row");
+                let observed = fobs::snapshot();
+                assert_eq!(response.total_hits, 8, "{label}: total");
+                for (hit, id) in response.hits.iter().zip(expected.iter()) {
+                    assert_eq!(hit.key.as_str(), format!("doc-{id:04}"), "{label}: order");
+                    assert_eq!(hit.fields, fields_for(*id), "{label}: projection");
+                }
+                assert_eq!(observed.topk_admissions, 0, "{label}: F zero");
+                assert_eq!(observed.materialized_leaf_entries, 1, "{label}: builder");
+                assert_eq!(
+                    c2_observation::owned_key_fallback_segments(),
+                    vec![0usize],
+                    "{label}: owned-key fallback"
+                );
+                exact_rows += 1;
+            }
+        }
+        assert_eq!(exact_rows, 8, "eight ExactSet rows");
+
+        // Sticky B3 Unavailable: refuse the allocation on fresh owners.
+        for demand in [QueryDemand::Legacy, QueryDemand::NoScores] {
+            let (_index, snapshot) = crate::search::perf07f_support::rank_shape_index();
+            {
+                let guard = snapshot.open_segment_reader(0).expect("guard");
+                let reader = guard.reader();
+                crate::segment::reader::reset_b3_counters();
+                crate::segment::reader::set_b3_probe(
+                    crate::segment::reader::B3Probe::BeforeHashAllocation,
+                    || Ok(crate::segment::reader::B3ProbeOutcome::RefuseAllocation),
+                );
+                let refused = reader.bind_key_identity(&NeverCancel).expect("binder");
+                assert!(refused.is_none(), "the sticky refusal returns None");
+            }
+            crate::segment::reader::clear_b3_probe();
+            let mut request = q02_request(3, true, demand);
+            let mut field = SortField::new("rank", SortDirection::Asc);
+            field.missing = MissingValuePosition::Last;
+            request.sort = Sort::new(vec![field]);
+            let label = format!("sticky-unavailable-{demand:?}");
+            c2_observation::reset();
+            fobs::reset();
+            let response = run_stream(&snapshot, &schema, &request).expect("sticky refusal row");
+            let observed = fobs::snapshot();
+            assert_eq!(response.total_hits, 8, "{label}: total");
+            let ids: Vec<String> = response
+                .hits
+                .iter()
+                .map(|hit| hit.key.as_str().to_owned())
+                .collect();
+            assert_eq!(
+                ids,
+                vec!["doc-0002", "doc-0006", "doc-0000"],
+                "{label}: literal order"
+            );
+            assert_eq!(observed.topk_admissions, 0, "{label}: F zero");
+            assert_eq!(observed.materialized_leaf_entries, 1, "{label}: builder");
+            assert_eq!(
+                c2_observation::owned_key_fallback_segments(),
+                vec![0usize],
+                "{label}: owned-key fallback"
+            );
+            assert_eq!(
+                crate::segment::reader::b3_directory_builds(),
+                0,
+                "{label}: no rebuild"
+            );
+            let control = {
+                let _guard = fobs::ForceMaterializedGuard::arm();
+                run_stream(&snapshot, &schema, &request).expect("sticky control")
+            };
+            assert_eq!(response, control, "{label}: control parity");
+        }
     }
 
     /// A forced fingerprint collision between two documents with *different*

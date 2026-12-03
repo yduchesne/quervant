@@ -1451,3 +1451,44 @@ pub(crate) fn bm25_oracle(tf: u64, dl: u64, df: u64, n: u64, total_length: u64) 
     let dl = dl as f64;
     0.0_f64 + (idf * (tf * (1.2 + 1.0)) / (tf + 1.2 * (1.0 - 0.75 + 0.75 * dl / avgdl)))
 }
+
+/// The eight-document tied/missing/null/MultiOne rank corpus.
+///
+/// Rank shapes by id: 0=`b`, 1=Absent, 2=`a`, 3=ExplicitNull, 4=`b`, 5=`c`,
+/// 6=Multi[`a`], 7=`b`. Text in d/f/p is `common` repeated `1 + i % 3`.
+pub(crate) fn rank_shape_index() -> (Index, Arc<crate::index::ReaderSnapshot>) {
+    let directory: Arc<dyn Directory> = Arc::new(MemoryDirectory::new());
+    let schema = stream_schema();
+    let registry = AnalyzerRegistry::builtin();
+    let limits = crate::index::IndexLimits::new()
+        .with_max_pending_docs(100_000)
+        .with_max_pending_bytes(64 * 1024 * 1024);
+    {
+        let index = Index::create_with_limits(
+            Arc::clone(&directory),
+            schema.clone(),
+            registry.clone(),
+            limits.clone(),
+        )
+        .expect("create");
+        let mut writer = index.writer().expect("writer");
+        for id in 0..8usize {
+            let mut document = stream_document(id);
+            let state = match id {
+                0 | 4 | 7 => FieldValues::Single(FieldValue::Keyword("b".to_owned())),
+                1 => FieldValues::Absent,
+                2 => FieldValues::Single(FieldValue::Keyword("a".to_owned())),
+                3 => FieldValues::ExplicitNull,
+                5 => FieldValues::Single(FieldValue::Keyword("c".to_owned())),
+                6 => FieldValues::Multi(vec![FieldValue::Keyword("a".to_owned())]),
+                other => panic!("unexpected id {other}"),
+            };
+            document.insert("rank", state).expect("rank");
+            writer.insert(document).expect("insert");
+        }
+        writer.commit().expect("commit");
+    }
+    let index = Index::open_with_limits(directory, schema, registry, limits).expect("reopen");
+    let snapshot = index.snapshot();
+    (index, snapshot)
+}
