@@ -1,9 +1,14 @@
 # PERF-07-G reviewer fixes and historical evidence amendments
 
-Current disposition: **`PERF07_G_REVIEW_FIXES_IMPLEMENTED_VERIFICATION_PENDING`**.
-The reviewer implemented the specified test and evidence corrections. Focused and
-terminal verification of the changed source is delegated and has not run here.
-This is an implementation/correction record, not a new acceptance report.
+Current disposition: **`PERF07_G_LOCAL_ACCEPTANCE_COMPLETE_PENDING_CI`** for the
+amendment. The reviewer implemented the specified test and evidence corrections;
+the focused and terminal verification delegated to the coding agent is now
+complete on `TESTED_G_FIX` `fc5a628bc6ef970e83ae319e634e26bf4a05e84b` (tree
+`5769314ac33609132434b69d5df0c2d7ca2bdce1`) and reported in
+[review-fix-verification.md](review-fix-verification.md) with receipts in
+[review-fix-commands.tsv](review-fix-commands.tsv). Sections below are the
+reviewer's implementation/correction record; the verification-state column was
+filled from actual receipts, not from the implementation claim.
 
 ## 1. Source identities and scope
 
@@ -15,7 +20,7 @@ This is an implementation/correction record, not a new acceptance report.
 | Historical TESTED_G tree | `287e5f20d99a75aaf1c732a93361cab7f0f1f64b` |
 | Reviewer-fix committed source | `3160f9954e7445d22336cf8cfc5cd43800ffc573` |
 | Reviewer-fix source tree | `f6a153f6d52e1a2ccc3c3641356c3475f6d68fb8` |
-| Current test/coverage result | PENDING; no new executable verification claimed |
+| Current test/coverage result | VERIFIED at `fc5a628b…`: Lines 94.62% (default) / 94.31% (all features), zero test failures |
 
 The source corrections are confined to the existing G `cfg(test)` modules in
 `search/execute.rs`, `search/unified.rs`, and `segment/postings/perf07g_tests.rs`.
@@ -27,13 +32,13 @@ counting and query routing are unchanged by this amendment. The approved
 
 | Finding | Implemented correction | Verification state |
 |---|---|---|
-| **R01 — C02 immediate recovery** | Each of the six limit failures is followed immediately by recovery on the same reader and live view with fresh generous meter/budget state. The recovery checks exact counts 257/252, work 1541/1534, scanned 513, live prefix 128/126, full block lists, route/omission observations and ledger release. The old two end-of-group recoveries are removed. The new marker is `arms=18 recovery=6`. | PENDING |
-| **R02 — S04 refusal seeks** | Each specified unavailable history executes a fresh same-owner `advance(769)`, checks `Some((769, 2))`, 257 decoded rows/polls, zero seek probes/jumps/skips, ordinary positional work, no B activity, sum 513 and no committed-skip flag. Real `Unavailable` state and unchanged metadata are checked before and after. Capacity 0/C−1, both real table fault arms and the conditional C-refusal branch use the helper; the conditional branch requires a real refusal. Existing sticky refusal checks remain. Fault budgets prove no added table charge over the owner-metadata baseline and zero total after owner drop. | PENDING |
-| **R03 — retained contended cursor** | The worker retains one cursor through both phases. Under the held cache lock it advances to `(385, 3)` with 129 rows/polls; after the lock is released it advances the same cursor to `(769, 2)` with 128 rows/polls. The mode remains ordinary DocFreq, with zero seek/B activity. Channel waits remain bounded; release and signal precede joins/assertions. | PENDING |
-| **R04 — remaining S04/S06 assertions** | Three healthy independent 769/770/767 baselines precede cancellation arms. Failed/retry poll counts are exact, retry seeks remain zero, and full pair assertions replace identifier-only checks. Captured-proof eviction also asserts zero B activity. Existing `histories=18` and `arms=9 unwind=1` summaries remain; the new assertions do not add registered test bodies. | PENDING |
-| **R05 — Q01/I01 literals** | The shared G2 fixture accepts a reason argument: Q01 supplies `perf07g-q01`, I01 supplies `perf07g-i01`. I01's warm G1 seek asserts the entire `Some((769, 2))` pair. | PENDING |
-| **R06 — lint suppression** | The unauthorized function-level `allow(clippy::too_many_arguments)` is removed. `SeekAdmission` groups the two unchanged admission booleans so the helper has seven parameters; literal values and assertions are preserved. | PENDING |
-| **R07 — evidence and status reconciliation** | Exact archive-relative manifest paths, actual QA17 counts, unsupported focused/final-check claims, explicit historical coverage amendments and current pending status are reconciled without rewriting historical raw evidence. | Artifact metadata checked; source verification PENDING |
+| **R01 — C02 immediate recovery** | Each of the six limit failures is followed immediately by recovery on the same reader and live view with fresh generous meter/budget state. The recovery checks exact counts 257/252, work 1541/1534, scanned 513, live prefix 128/126, full block lists, route/omission observations and ledger release. The old two end-of-group recoveries are removed. The new marker is `arms=18 recovery=6`. | Focused PASS `focused-001/F-C02` (`arms=18 recovery=6`); terminal QA07–QA10 PASS |
+| **R02 — S04 refusal seeks** | Each specified unavailable history executes a fresh same-owner `advance(769)`, checks `Some((769, 2))`, 257 decoded rows/polls, zero seek probes/jumps/skips, ordinary positional work, no B activity, sum 513 and no committed-skip flag. Real `Unavailable` state and unchanged metadata are checked before and after. Capacity 0/C−1, both real table fault arms and the conditional C-refusal branch use the helper; the conditional branch requires a real refusal. Existing sticky refusal checks remain. Fault budgets prove no added table charge over the owner-metadata baseline and zero total after owner drop. | Focused PASS `focused-001/F-S04`; terminal QA07–QA10 PASS |
+| **R03 — retained contended cursor** | The worker retains one cursor through both phases. Under the held cache lock it advances to `(385, 3)` with 129 rows/polls; after the lock is released it advances the same cursor to `(769, 2)` with 128 rows/polls. The mode remains ordinary DocFreq, with zero seek/B activity. Channel waits remain bounded; release and signal precede joins/assertions. | Focused PASS `focused-001/F-S04`; terminal QA07–QA10 PASS |
+| **R04 — remaining S04/S06 assertions** | Three healthy independent 769/770/767 baselines precede cancellation arms. Failed/retry poll counts are exact, retry seeks remain zero, and full pair assertions replace identifier-only checks. Captured-proof eviction also asserts zero B activity. Existing `histories=18` and `arms=9 unwind=1` summaries remain; the new assertions do not add registered test bodies. | Focused PASS `focused-001/F-S04` + `F-S06` (`arms=9 unwind=1`); terminal QA07–QA10 PASS |
+| **R05 — Q01/I01 literals** | The shared G2 fixture accepts a reason argument: Q01 supplies `perf07g-q01`, I01 supplies `perf07g-i01`. I01's warm G1 seek asserts the entire `Some((769, 2))` pair. | Focused PASS `focused-001/F-Q01` + `F-I01` (full `PERF07G_I01_PASS` marker); terminal QA07–QA10 PASS |
+| **R06 — lint suppression** | The unauthorized function-level `allow(clippy::too_many_arguments)` is removed. `SeekAdmission` groups the two unchanged admission booleans so the helper has seven parameters; literal values and assertions are preserved. | Focused PASS `focused-001/F-S03` (`rows=576`) + four `F-LINT-*` configurations; terminal QA03–QA06 PASS |
+| **R07 — evidence and status reconciliation** | Exact archive-relative manifest paths, actual QA17 counts, unsupported focused/final-check claims, explicit historical coverage amendments and current pending status are reconciled without rewriting historical raw evidence. | Independently re-verified: 287 new members, 413 historical members, all hashes; `DOC-BASE`/`DOC-FIX` clean |
 
 The [correction checklist](correction-checklist.tsv) keeps implementation,
 focused verification and terminal verification separate. `IMPLEMENTED` never
@@ -92,8 +97,12 @@ The historical implementation record incorrectly said both final post-import
 delta checks were recorded in the ledger. Its 51 rows comprise three baseline
 commands and two 24-gate campaigns. The historical DOC01 command compares
 BASE_G with TESTED_G, before final artifact import. No retained receipt supports
-the two final post-import checks against the published head. Fresh final source
-mapping and diff-check receipts for this amendment remain pending.
+the two historical post-import checks against the published head; that limitation
+is preserved. The amendment now supplies fresh receipts: `terminal-001/DOC-BASE`
+(`git diff --check BASE_G TESTED_G_FIX`) and `terminal-001/DOC-FIX`
+(`git diff --check REVIEWED_G TESTED_G_FIX`), both clean, and the
+[verification report](review-fix-verification.md) §8 records the
+documentation-only `TESTED_G_FIX..HEAD` delta.
 
 ## 4. Archive and manifest preservation
 
@@ -129,10 +138,18 @@ replace any pending formatting, lint, runtime or coverage check.
 ## 5. Verification boundaries and continuation
 
 No compilation, Rust tests, coverage, RustFS/service campaign or hosted CI polling
-was performed while applying these reviewer fixes. The reviewer environment lacks
-Cargo/rustfmt; this is why the patch carries no executable-verification claim.
-Formatting, compilation and all prescribed affected acceptance remain pending for
-the coding agent under the [verification and closeout plan](review-fix-verification-plan.md). There is no merge claim.
+was performed while the reviewer applied these fixes; the reviewer environment
+lacks Cargo/rustfmt, so the patch itself carried no executable-verification claim.
+
+That verification has since been completed by the coding agent under the
+[verification and closeout plan](review-fix-verification-plan.md) on
+`TESTED_G_FIX` `fc5a628bc6ef970e83ae319e634e26bf4a05e84b` (tree
+`5769314ac33609132434b69d5df0c2d7ca2bdce1`): formatting, compilation, the 16
+focused gates, the 19 terminal gates, both coverage regimes, the real-filesystem G
+and F lifecycles and a fresh script-suite run all pass. No local RustFS/S3,
+`--ignored`, timing or cross-engine campaign ran, hosted CI is unobserved, and
+there is no merge claim. See the
+[reviewer-fix verification report](review-fix-verification.md).
 
 The historical full rerun after a whitespace-only plan correction was unnecessary
 under §12.2/D21. Future documentation/evidence-only corrections establish complete

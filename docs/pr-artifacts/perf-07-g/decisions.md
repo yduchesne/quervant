@@ -1,5 +1,12 @@
 # PERF-07-G — decisions
 
+## Reviewer-fix verification decisions
+
+Decisions exercised while verifying R01–R07 (D00, D01, D02, D05, D13, D14, D17,
+D19, D21, D22, plus the verified-absent rows) are recorded in
+[review-fix-decisions.md](review-fix-decisions.md). They do not alter any earlier
+decision or the preserved historical evidence.
+
 ## Historical decisions and review amendments
 
 The table records decisions reported for historical `TESTED_G`

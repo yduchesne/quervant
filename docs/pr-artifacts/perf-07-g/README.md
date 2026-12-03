@@ -1,12 +1,19 @@
 # PERF-07-G — certified block seeking with conservative exact visible counts
 
-**Current disposition: `PERF07_G_REVIEW_FIXES_IMPLEMENTED_VERIFICATION_PENDING`.**
-Reviewer fixes address missing prescribed assertions and evidence inaccuracies.
-Their focused and terminal verification are pending. The historical command
-campaign passed at the source below; those results do not establish acceptance of
-the later test changes. Hosted CI is unobserved, no merge was performed and no
-performance/timing claim is made. See [reviewer fixes](reviewer-fixes.md) and the
-[current correction checklist](correction-checklist.tsv).
+**Current disposition: `PERF07_G_LOCAL_ACCEPTANCE_COMPLETE_PENDING_CI`.**
+The reviewer-supplied acceptance corrections are verified locally on
+`fc5a628bc6ef970e83ae319e634e26bf4a05e84b` (tree
+`5769314ac33609132434b69d5df0c2d7ca2bdce1`): ten G bodies serial and parallel, the
+six amended bodies individually, the C02 `arms=18 recovery=6` schedule, twenty
+PERF-07-B and twelve PERF-07-F bodies, both real-filesystem lifecycles, four Clippy
+configurations, four whole-workspace test regimes (2883/2928/2883/2928, zero
+failures), Lines coverage 94.62% / 94.31%, and a fresh 108/0 script suite. The
+amendment changed only `#[cfg(test)]` assertions in the three permitted G test
+locations; production source is byte-identical to the reviewed head. Hosted CI is
+unobserved, no merge was performed and no performance/timing claim is made. See the
+[reviewer-fix verification report](review-fix-verification.md),
+[correction checklist](correction-checklist.tsv) and
+[reviewer fixes](reviewer-fixes.md).
 
 | Identity | Value |
 |---|---|
@@ -15,8 +22,10 @@ performance/timing claim is made. See [reviewer fixes](reviewer-fixes.md) and th
 | Historical `TESTED_G` | `a5a58deadc03b09e9965b6627bbcc389101b85cd` |
 | Historical `TESTED_G` tree | `287e5f20d99a75aaf1c732a93361cab7f0f1f64b` |
 | Reviewed evidence/source head | `fe08dd0548d2323670360aeb1f03802858a49a29`; documentation/evidence-only delta from historical `TESTED_G` |
-| Reviewer-fix source | `3160f9954e7445d22336cf8cfc5cd43800ffc573` (tree `f6a153f6d52e1a2ccc3c3641356c3475f6d68fb8`); executable verification pending |
-| Evidence archive | `evidence/terminal-a5a58de.tar.gz` (413 regular members, member checksums verified) |
+| Reviewer-fix source (`FIX_SOURCE`) | `3160f9954e7445d22336cf8cfc5cd43800ffc573` (tree `f6a153f6d52e1a2ccc3c3641356c3475f6d68fb8`) |
+| Reviewer-fix `TESTED_G_FIX` | `fc5a628bc6ef970e83ae319e634e26bf4a05e84b` (tree `5769314ac33609132434b69d5df0c2d7ca2bdce1`); `D05` rustfmt commit over `START_G_FIX` `eed37e2…` |
+| Historical evidence archive | `evidence/terminal-a5a58de.tar.gz` (413 regular members; SHA-256 `0144740…`), preserved unchanged |
+| Reviewer-fix evidence archive | `evidence/review-fix-fc5a628bc6ef.tar.gz` (287 regular members; SHA-256 `8da4805eee752b200dea2fb0921898d7c3ddde87c9f4b6266e1ce7a3adc1c05b`), independently verified from a fresh extraction root |
 
 ## Scope
 

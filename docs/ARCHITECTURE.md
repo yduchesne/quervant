@@ -1376,17 +1376,25 @@ PERF-07-I owns performance qualification. Legacy-interleaved, Docs, frequency-on
 and uncertified segments keep the materialized path and therefore keep their old
 memory profile.
 
-## PERF-07-G certified block seeking (reviewer fixes implemented; verification pending)
+## PERF-07-G certified block seeking (reviewer fixes verified locally; hosted CI pending)
 
-Current disposition: `PERF07_G_REVIEW_FIXES_IMPLEMENTED_VERIFICATION_PENDING`.
-The historical command campaign passed at
-`a5a58deadc03b09e9965b6627bbcc389101b85cd` (tree
-`287e5f20d99a75aaf1c732a93361cab7f0f1f64b`), but review found missing prescribed
-test assertions. The reviewer fixes require fresh verification; historical results
-do not verify the changed tests. Hosted CI is unobserved and no merge was
-performed. G adds one additive low-level capability and reuses the existing
-conservative exact-count path; production query execution is unchanged. See the
-[implementation and verification record](pr-artifacts/perf-07-g/implementation-and-verification.md)
+Current disposition: `PERF07_G_LOCAL_ACCEPTANCE_COMPLETE_PENDING_CI`. The
+reviewer-supplied acceptance corrections (`FIX_SOURCE`
+`3160f9954e7445d22336cf8cfc5cd43800ffc573`) are verified on
+`a5a58deadc03b09e9965b6627bbcc389101b85cd`→`fc5a628bc6ef970e83ae319e634e26bf4a05e84b`
+(tree `5769314ac33609132434b69d5df0c2d7ca2bdce1`): the ten registered bodies pass
+serially and with eight threads, the six amended bodies pass individually, twenty
+PERF-07-B and twelve PERF-07-F bodies plus both real-filesystem lifecycles pass,
+four Clippy configuration/toolchain combinations are clean, four whole-workspace
+test regimes pass with zero failures (2883/2928/2883/2928), and whole-workspace
+Lines coverage is 94.62% (default) and 94.31% (all features). The corrections add
+only `#[cfg(test)]` assertions in the three permitted G test locations; the
+production implementation below is byte-identical to the previously reviewed head.
+Hosted CI is unobserved and no merge was performed. G adds one additive low-level
+capability and reuses the existing conservative exact-count path; production query
+execution is unchanged. See the
+[implementation and verification record](pr-artifacts/perf-07-g/implementation-and-verification.md),
+the [reviewer-fix verification report](pr-artifacts/perf-07-g/review-fix-verification.md)
 and the [reviewer correction record](pr-artifacts/perf-07-g/reviewer-fixes.md).
 
 **Additive API.** `DocFreqPostingsReader` (already public through

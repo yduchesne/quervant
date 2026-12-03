@@ -1,9 +1,21 @@
 # PERF-07-G — implementation and verification record
 
-Current status: **`PERF07_G_REVIEW_FIXES_IMPLEMENTED_VERIFICATION_PENDING`**.
-Reviewer fixes have a separate [correction checklist](correction-checklist.tsv);
-their focused and terminal verification are pending. Hosted CI is unobserved; no
+Current status: **`PERF07_G_LOCAL_ACCEPTANCE_COMPLETE_PENDING_CI`** for the
+reviewer-fix amendment. The reviewer-supplied corrections are verified on
+`fc5a628bc6ef970e83ae319e634e26bf4a05e84b` (tree
+`5769314ac33609132434b69d5df0c2d7ca2bdce1`); see the
+[reviewer-fix verification report](review-fix-verification.md),
+[command ledger](review-fix-commands.tsv), [decisions](review-fix-decisions.md) and
+the [correction checklist](correction-checklist.tsv). Hosted CI is unobserved; no
 merge and no timing claim.
+
+The three permitted `#[cfg(test)]` test locations gained the amended assertions;
+`segment/postings.rs`, `search/perf07g_support.rs` and the production prefixes of
+`search/execute.rs` and `search/unified.rs` are byte-identical to
+`fe08dd0548d2323670360aeb1f03802858a49a29`. The sole executable repair made under
+this contract was the D05 rustfmt commit `fc5a628` (token stream identical after
+whitespace removal). Sections 3–6 below describe the retained historical execution
+at `a5a58de…`; they are historical evidence and do not verify the amended bodies.
 
 Historical tested source: `a5a58deadc03b09e9965b6627bbcc389101b85cd`, tree
 `287e5f20d99a75aaf1c732a93361cab7f0f1f64b`, against `BASE_G`

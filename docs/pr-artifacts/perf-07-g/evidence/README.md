@@ -5,8 +5,14 @@
 `terminal-a5a58de.tar.gz` is preserved historical evidence for `TESTED_G`
 `a5a58deadc03b09e9965b6627bbcc389101b85cd` (tree
 `287e5f20d99a75aaf1c732a93361cab7f0f1f64b`) plus the preserved first attempt.
-It does not verify the later reviewer fixes. Current focused and terminal
-verification are pending; see [reviewer fixes](../reviewer-fixes.md).
+It does not verify the later reviewer fixes.
+
+`review-fix-fc5a628bc6ef.tar.gz` is the current amendment evidence for
+`TESTED_G_FIX` `fc5a628bc6ef970e83ae319e634e26bf4a05e84b` (tree
+`5769314ac33609132434b69d5df0c2d7ca2bdce1`). It contains the readiness record,
+tool/environment manifest, production-protection and historical-preservation
+checks, and the raw `focused-001` (16 gates) and `terminal-001` (19 gates) receipts.
+See the [reviewer-fix verification report](../review-fix-verification.md).
 
 | Member | Content |
 |---|---|
@@ -56,6 +62,23 @@ The former manifest omitted that prefix, so the former extraction instructions
 looked for files in the wrong directory. Only the external manifest and its
 checksum changed; archive bytes, raw receipts and the tool manifest are unchanged.
 
+`review-fix-fc5a628bc6ef-members.sha256` lists 287 regular members by their exact
+tar-relative names, including the `review-fix-evidence/` prefix. It was generated
+from the archive's own regular-file set and independently verified by extracting
+with `tar -C <fresh dir>` and running `sha256sum -c` **inside** that same directory.
+The new archive is reproduced with:
+
+```sh
+REV_DIR="$(pwd)/docs/pr-artifacts/perf-07-g/evidence"
+PERF07G_NEW_VERIFY_ROOT="$(mktemp -d /tmp/perf07g-review-fix-verify.XXXXXX)" || exit 1
+tar -xzf "$REV_DIR/review-fix-fc5a628bc6ef.tar.gz" -C "$PERF07G_NEW_VERIFY_ROOT" || exit 1
+(cd "$PERF07G_NEW_VERIFY_ROOT" && sha256sum -c "$REV_DIR/review-fix-fc5a628bc6ef-members.sha256" --quiet) || exit 1
+```
+
+`tool-versions-review-fix-fc5a628bc6ef.txt` is the pre-campaign capture for the
+amendment (Rust 1.98.1 and 1.85.0, components, `cargo-llvm-cov` 0.9.1, host tools,
+relevant environment settings and disk).
+
 ## Explicit amendments to the preserved records
 
 - The archive contains the three `focused-baseline` receipts and two terminal
@@ -70,15 +93,23 @@ checksum changed; archive bytes, raw receipts and the tool manifest are unchange
   and `QA12/output.log` TOTAL rows. The historical archive is not rewritten.
 - Both QA17 logs end with `script tests: 108 passed, 0 failed`. The command ledger
   now transcribes those actual script counts for both attempts.
-- No retained receipt establishes the two final post-import diff checks. The
-  historical `terminal-002/DOC01` checks only `BASE_G..TESTED_G`. Fresh final
-  amendment checks and their source identity remain pending.
+- No retained receipt establishes the historical post-import diff checks; the
+  historical `terminal-002/DOC01` checks only `BASE_G..TESTED_G`. The amendment
+  supplies fresh `DOC-BASE` (`BASE_G..TESTED_G_FIX`) and `DOC-FIX`
+  (`REVIEWED_G..TESTED_G_FIX`) receipts in `terminal-001`, and the report records
+  the final documentation-only `TESTED_G_FIX..HEAD` delta.
+- The historical archive remains byte-identical: `terminal-a5a58de.tar.gz`
+  `0144740…`, `tool-versions.txt` `7cc8800…`, all 413 members unchanged; only this
+  manifest and the outer `SHA256SUMS` were corrected (R07).
 
 ## Source attribution
 
 - Baseline receipts name `BASE_G` `3f0fa2d…` and its tree.
-- `terminal-001-*` receipts name `290f007d…` / `a884d8b…`.
-- `terminal-002/*` receipts name `TESTED_G` `a5a58de…` / `287e5f2…`.
+- `terminal-001-*` receipts name `290f007d…` / `a884d8b…` (historical first attempt).
+- `terminal-002/*` receipts name `TESTED_G` `a5a58de…` / `287e5f2…` (historical).
+- The amendment archive's `review-fix-evidence/focused-001/*` and
+  `review-fix-evidence/terminal-001/*` receipts name `TESTED_G_FIX` `fc5a628b…` /
+  `5769314a…`.
 - The historical artifact import through reviewed head
   `fe08dd0548d2323670360aeb1f03802858a49a29` changes documentation/evidence only
   relative to `TESTED_G`; its mode-only runner/plan changes do not change their

@@ -1,0 +1,43 @@
+captured_at_utc=2026-12-03T22:21:06Z
+workspace=/home/yduchesne/Dev/Github/yduchesne/perf07g-work.eIag2s/repo
+BASE_G=3f0fa2d6d330e2091c64d7463a9fc2251281e8aa
+HISTORICAL_TESTED_G=a5a58deadc03b09e9965b6627bbcc389101b85cd (tree 287e5f20d99a75aaf1c732a93361cab7f0f1f64b)
+REVIEWED_G=fe08dd0548d2323670360aeb1f03802858a49a29
+FIX_SOURCE=3160f9954e7445d22336cf8cfc5cd43800ffc573 (tree f6a153f6d52e1a2ccc3c3641356c3475f6d68fb8)
+START_G_FIX=eed37e22c1c1d8024da186d37921ac92d679718b (tree 6a7afad056eaf5432abf73944a0ae5684a6dee8d)
+--- toolchains ---
+cargo 1.98.1 (797e8a9bc 2026-08-05)
+rustc 1.98.1 (48a229cea 2026-09-01)
+cargo 1.85.0 (d73d2caf9 2024-12-31)
+rustc 1.85.0 (4d91de4e4 2025-02-17)
+--- components ---
+cargo-x86_64-unknown-linux-gnu (installed)
+clippy-x86_64-unknown-linux-gnu (installed)
+llvm-tools-x86_64-unknown-linux-gnu (installed)
+rust-std-x86_64-unknown-linux-gnu (installed)
+rustc-x86_64-unknown-linux-gnu (installed)
+rustfmt-x86_64-unknown-linux-gnu (installed)
+cargo-x86_64-unknown-linux-gnu (installed)
+clippy-x86_64-unknown-linux-gnu (installed)
+llvm-tools-x86_64-unknown-linux-gnu (installed)
+rust-std-x86_64-unknown-linux-gnu (installed)
+rustc-x86_64-unknown-linux-gnu (installed)
+rustfmt-x86_64-unknown-linux-gnu (installed)
+--- others ---
+cargo-llvm-cov 0.9.1
+git version 2.43.0
+GNU bash, version 5.2.21(1)-release (x86_64-pc-linux-gnu)
+Python 3.12.3
+tar (GNU tar) 1.35
+sha256sum (GNU coreutils) 9.4
+Linux MSI 6.18.33.2-microsoft-standard-WSL2 #1 SMP PREEMPT_DYNAMIC Thu Jun 18 21:54:43 UTC 2026 x86_64 x86_64 x86_64 GNU/Linux
+--- environment flags ---
+CARGO_TARGET_DIR=<unset>
+RUSTFLAGS=<unset>
+CARGO_ENCODED_RUSTFLAGS=<unset>
+RUSTDOCFLAGS=<unset>
+RUSTUP_TOOLCHAIN=<unset>
+QUERVANT_PR15I_D3C_STRATEGY=<unset>
+QUERVANT_PR15I_D3C_PREFILTER_PROFILE=<unset>
+--- disk ---
+/dev/sdd        1055762868 417617460 584441936      42% /
