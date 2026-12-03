@@ -280,6 +280,12 @@ pub struct DocFreqPostingsReader<'a> {
     inner: PostingsReader<'a>,
     /// Frozen at conversion; never re-evaluated per posting.
     detail: DecodeDetail,
+    /// Lean cached current pair (PERF-07-G); maintained by this cursor only.
+    ///
+    /// Independent of the full reader's positional `current` field, which this
+    /// cursor never populates. It exists so [`DocFreqPostingsReader::advance`]
+    /// can answer a target at or below the last decoded id with zero work.
+    current: Option<DocFreqPosting>,
 }
 
 /// Validated source shape shared by both encoders.
@@ -829,6 +835,17 @@ impl std::fmt::Debug for SplitStreams<'_> {
     }
 }
 
+/// One prepared, not yet committed forward split seek (PERF-07-G).
+///
+/// Holds only the two advanced borrowed byte readers and the selected posting
+/// ordinal: no `Vec`, `Arc`, reservation or directory copy is retained, and the
+/// value is dropped at the end of the one decoded read that prepared it.
+struct SplitSeekJump<'a> {
+    docs: ByteReader<'a>,
+    freqs: ByteReader<'a>,
+    first_posting_ordinal: u64,
+}
+
 /// One 40-byte block-directory entry, parsed on demand (never retained).
 #[derive(Debug, Clone, Copy)]
 struct SplitBlockEntry {
@@ -885,6 +902,14 @@ pub struct PostingsReader<'a> {
     /// terminal validation may publish a reusable proof. Any error, cancellation
     /// or unwind disarms it permanently, including across a later apparent EOF.
     validation_clean: bool,
+    /// Monotonic PERF-07-G witness: at least one real forward split jump was
+    /// committed on this cursor.
+    ///
+    /// Set only by the atomic jump commit. It is never cleared, so a later
+    /// interruption keeps the already captured immutable proof usable for the
+    /// terminal frequency-sum rule while disarming every future jump through
+    /// `validation_clean`.
+    certified_prefix_skipped: bool,
     /// Owner-bound proof-cache handle; present only on eligible positional
     /// cursors opened through a checked verified-owner accessor.
     validation: Option<PostingsValidationBinding<'a>>,
@@ -1233,6 +1258,7 @@ impl<'a> PostingsReader<'a> {
             current: None,
             finished: false,
             validation_clean: true,
+            certified_prefix_skipped: false,
             validation: None,
         })
     }
@@ -1392,6 +1418,7 @@ impl<'a> PostingsReader<'a> {
             current: None,
             finished: false,
             validation_clean: true,
+            certified_prefix_skipped: false,
             validation: None,
         })
     }
@@ -1520,6 +1547,7 @@ impl<'a> PostingsReader<'a> {
             current: None,
             finished: false,
             validation_clean: true,
+            certified_prefix_skipped: false,
             validation: None,
         })
     }
@@ -1627,6 +1655,7 @@ impl<'a> PostingsReader<'a> {
         DocFreqPostingsReader {
             inner: self,
             detail,
+            current: None,
         }
     }
 
@@ -1735,12 +1764,37 @@ impl<'a> PostingsReader<'a> {
         cancel: &dyn Cancellation,
         detail: DecodeDetail,
     ) -> SegmentResult<Option<(DocFreqPosting, Vec<Occurrence>)>> {
+        self.read_one_with_seek_target(cancel, detail, None)
+    }
+
+    /// The single decoder entry, optionally offering one forward seek target.
+    ///
+    /// The target is retained only for an already-frozen certified
+    /// document/frequency cursor whose history is still clean; admission is
+    /// decided from `prior_clean` *before* the shared body clears execution state.
+    /// Whether an actual jump is legal is then decided inside the body from the
+    /// real stream variant. Every other legal state therefore continues by
+    /// checked sequential decoding.
+    fn read_one_with_seek_target(
+        &mut self,
+        cancel: &dyn Cancellation,
+        detail: DecodeDetail,
+        seek_target: Option<u64>,
+    ) -> SegmentResult<Option<(DocFreqPosting, Vec<Occurrence>)>> {
         let prior_clean = self.validation_clean;
         let was_finished = self.finished;
         // Cleared before any decoding so an error, cancellation or unwind leaves
         // this cursor permanently unable to publish.
         self.validation_clean = false;
-        let result = self.read_one_body_with(cancel, detail);
+        // A jump is offered only to a clean certified cursor. The body itself
+        // additionally requires split framing; directory geometry alone is never
+        // admission.
+        let seek_target = if prior_clean && detail == DecodeDetail::CertifiedDocFreq {
+            seek_target
+        } else {
+            None
+        };
+        let result = self.read_one_body_with(cancel, detail, seek_target);
         if result.is_ok() {
             if prior_clean
                 && !was_finished
@@ -1764,6 +1818,7 @@ impl<'a> PostingsReader<'a> {
         &mut self,
         cancel: &dyn Cancellation,
         detail: DecodeDetail,
+        seek_target: Option<u64>,
     ) -> SegmentResult<Option<(DocFreqPosting, Vec<Occurrence>)>> {
         #[cfg(test)]
         {
@@ -1776,6 +1831,15 @@ impl<'a> PostingsReader<'a> {
         if self.docs_read == self.posting_doc_count {
             self.finish(detail)?;
             return Ok(None);
+        }
+        // PERF-07-G: the only site that may move a cursor forward. Preparation is
+        // entirely fallible and completes on borrowed copies before the commit;
+        // the commit itself performs no fallible operation and no cancellation
+        // callback. No extra cancellation poll is taken here.
+        if let Some(target) = seek_target {
+            if let Some(jump) = self.prepare_split_jump(target)? {
+                self.commit_split_jump(jump);
+            }
         }
         self.limits.check_entries(self.docs_read + 1)?;
         let doc_id = self.read_doc_id(detail)?;
@@ -1880,7 +1944,103 @@ impl<'a> PostingsReader<'a> {
             }
             PostingStreams::Legacy(_) => {}
         }
+        #[cfg(test)]
+        perf07g_observation::record_successful_pair();
         Ok(Some((DocFreqPosting { doc_id, freq }, occurrences)))
+    }
+
+    /// Select the rightmost validated block whose first document id is at or
+    /// below `target`.
+    ///
+    /// A target inside a block must resume at that block's start; selecting the
+    /// first block start at or above the target would skip past the wanted rows.
+    /// The candidate entry is retained from the probe, never re-read after the
+    /// search. At most `ceil(log2 B) + 1` borrowed directory probes occur for `B`
+    /// validated blocks.
+    fn seek_floor_block(
+        split: &SplitStreams<'a>,
+        target: u64,
+    ) -> SegmentResult<Option<SplitBlockEntry>> {
+        let mut lo = 0u32;
+        let mut hi = split.block_count;
+        let mut candidate: Option<SplitBlockEntry> = None;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            #[cfg(test)]
+            perf07g_observation::record_seek_directory_probe();
+            let entry = split.block_entry(mid)?;
+            if entry.first_doc_id <= target {
+                candidate = Some(entry);
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        Ok(candidate)
+    }
+
+    /// Prepare one forward split seek entirely on copied readers.
+    ///
+    /// Every fallible step (directory probe, ordinal comparison, offset
+    /// conversion, forward-delta subtraction, checked byte advance) completes
+    /// before any live cursor field is modified, so a failure here leaves the
+    /// cursor exactly where it was. A selected block that starts at or before the
+    /// already decoded prefix is not a forward jump and returns `None`.
+    fn prepare_split_jump(&mut self, target: u64) -> SegmentResult<Option<SplitSeekJump<'a>>> {
+        let PostingStreams::Split(split) = &self.streams else {
+            return Ok(None);
+        };
+        let Some(entry) = Self::seek_floor_block(split, target)? else {
+            return Ok(None);
+        };
+        if entry.first_posting_ordinal <= self.docs_read {
+            return Ok(None);
+        }
+        let mut docs = split.docs;
+        let mut freqs = split.freqs;
+        let docs_position =
+            u64::try_from(docs.position()).map_err(|_| split_corrupt("length overflow"))?;
+        let doc_delta = entry
+            .doc_byte_offset
+            .checked_sub(docs_position)
+            .ok_or_else(|| split_corrupt("certified seek doc offset precedes cursor"))?;
+        let doc_delta = usize::try_from(doc_delta).map_err(|_| split_corrupt("length overflow"))?;
+        let _ = docs.bytes(doc_delta, "certified seek doc offset")?;
+        let freqs_position =
+            u64::try_from(freqs.position()).map_err(|_| split_corrupt("length overflow"))?;
+        let freq_delta = entry
+            .freq_byte_offset
+            .checked_sub(freqs_position)
+            .ok_or_else(|| split_corrupt("certified seek frequency offset precedes cursor"))?;
+        let freq_delta =
+            usize::try_from(freq_delta).map_err(|_| split_corrupt("length overflow"))?;
+        let _ = freqs.bytes(freq_delta, "certified seek frequency offset")?;
+        Ok(Some(SplitSeekJump {
+            docs,
+            freqs,
+            first_posting_ordinal: entry.first_posting_ordinal,
+        }))
+    }
+
+    /// Publish one fully prepared split jump.
+    ///
+    /// Positional state, the current pair, the observed frequency sum, the proof
+    /// cache and the proof key are untouched. `previous_doc` intentionally stays
+    /// as decoded: the completed immutable proof establishes that the selected
+    /// block starts after every previously decoded physical id, and the ordinary
+    /// block decoder still checks the absolute first id and monotonicity.
+    fn commit_split_jump(&mut self, jump: SplitSeekJump<'a>) {
+        #[cfg(test)]
+        let skipped = jump.first_posting_ordinal.saturating_sub(self.docs_read);
+        let PostingStreams::Split(split) = &mut self.streams else {
+            return;
+        };
+        split.docs = jump.docs;
+        split.freqs = jump.freqs;
+        self.docs_read = jump.first_posting_ordinal;
+        self.certified_prefix_skipped = true;
+        #[cfg(test)]
+        perf07g_observation::record_committed_jump(skipped);
     }
 
     /// Read the next document id from the active payload.
@@ -1890,6 +2050,8 @@ impl<'a> PostingsReader<'a> {
     /// strictly positive delta otherwise; the block boundary is also verified
     /// against the validated directory entry before the posting is returned.
     fn read_doc_id(&mut self, detail: DecodeDetail) -> SegmentResult<u64> {
+        #[cfg(test)]
+        perf07g_observation::record_doc_id_call();
         match &mut self.streams {
             PostingStreams::Legacy(reader)
             | PostingStreams::Compact(CompactStreams { docs: reader, .. }) => {
@@ -2028,7 +2190,14 @@ impl<'a> PostingsReader<'a> {
                 if !certified && !split.positions.is_empty() {
                     return Err(split_corrupt("position stream trailing bytes"));
                 }
-                if split.observed_freq_total != self.freq_total {
+                // PERF-07-G: the only relaxed terminal check. A certified split
+                // cursor that actually committed a forward jump never decoded the
+                // skipped prefix, so its observed sum covers only the rows it read.
+                // The reuse requires both the frozen certified mode and a real
+                // committed jump; directory geometry or a merely certified
+                // non-skipping traversal keeps the ordinary comparison.
+                let prefix_proof_reused = certified && self.certified_prefix_skipped;
+                if !prefix_proof_reused && split.observed_freq_total != self.freq_total {
                     return Err(split_corrupt("frequency total mismatch"));
                 }
             }
@@ -2049,6 +2218,8 @@ impl<'a> PostingsReader<'a> {
         }
         self.finished = true;
         self.current = None;
+        #[cfg(test)]
+        perf07g_observation::record_terminal_finish();
         Ok(())
     }
 
@@ -2129,11 +2300,92 @@ impl DocFreqPostingsReader<'_> {
         &mut self,
         cancel: &dyn Cancellation,
     ) -> SegmentResult<Option<DocFreqPosting>> {
-        let result = self.inner.read_one_with(cancel, self.detail)?;
-        Ok(result.map(|(head, occurrences)| {
-            debug_assert!(occurrences.is_empty());
-            head
-        }))
+        self.read_lean(cancel, None)
+    }
+
+    /// Advance to the first posting whose physical document id is `>= target`.
+    ///
+    /// Forward-only and physical: effective visibility, query filters, query work
+    /// budgets and candidate accounting are **not** applied here.
+    ///
+    /// A target at or below the cached current id returns that pair without an
+    /// extra poll, directory probe or decode. A clean cursor already frozen in
+    /// certified document/frequency mode over positional split framing may reach a
+    /// later physical block through the existing validated block directory instead
+    /// of decoding the skipped prefix; every other legal cursor state, and any
+    /// history interrupted by an error, cancellation or unwind, continues by
+    /// checked sequential decoding. Skipping is bounded: one binary search over
+    /// the borrowed directory and at most 129 decoded document/frequency pairs per
+    /// admitted call.
+    ///
+    /// # Errors
+    ///
+    /// The same typed decode, limit and cancellation errors as [`Self::next`]. A
+    /// cancelled call keeps the last successfully decoded pair (if any); any other
+    /// failure clears it, and the caller should reopen a fresh cursor to recover.
+    pub fn advance(&mut self, target: u64) -> SegmentResult<Option<DocFreqPosting>> {
+        self.advance_with(target, &NeverCancel)
+    }
+
+    /// Advance with cooperative cancellation polling, otherwise identical to
+    /// [`Self::advance`].
+    ///
+    /// # Errors
+    ///
+    /// The same typed decode, limit and cancellation errors as [`Self::next`].
+    pub fn advance_with(
+        &mut self,
+        target: u64,
+        cancel: &dyn Cancellation,
+    ) -> SegmentResult<Option<DocFreqPosting>> {
+        if let Some(current) = self.current {
+            if target <= current.doc_id {
+                return Ok(Some(current));
+            }
+        }
+        // Exactly one binary search per advance call: only the first actual read
+        // offers the target, and every later read in this call is sequential.
+        let mut seek_target = Some(target);
+        loop {
+            match self.read_lean(cancel, seek_target)? {
+                Some(pair) if pair.doc_id >= target => return Ok(Some(pair)),
+                Some(_) => seek_target = None,
+                None => return Ok(None),
+            }
+        }
+    }
+
+    /// The single lean read path shared by `next_with` and `advance_with`.
+    ///
+    /// Keeps the lean `current` exactly as the fixed state table prescribes: a
+    /// successful pair becomes current, a successful EOF clears it, a cancellation
+    /// keeps the last successfully decoded pair, and any other error clears it. An
+    /// unwind runs none of this code, so the previous pair remains visible.
+    fn read_lean(
+        &mut self,
+        cancel: &dyn Cancellation,
+        seek_target: Option<u64>,
+    ) -> SegmentResult<Option<DocFreqPosting>> {
+        match self
+            .inner
+            .read_one_with_seek_target(cancel, self.detail, seek_target)
+        {
+            Ok(Some((head, occurrences))) => {
+                debug_assert!(occurrences.is_empty());
+                self.current = Some(head);
+                Ok(Some(head))
+            }
+            Ok(None) => {
+                self.current = None;
+                Ok(None)
+            }
+            Err(error) => {
+                if !matches!(error, SegmentError::Cancelled) {
+                    self.current = None;
+                }
+                Err(error)
+            }
+        }
     }
 }
 
@@ -2171,6 +2423,113 @@ pub(crate) mod decode_observation {
 
     pub(super) fn record_cached_posting_clone() {
         CACHED_POSTING_CLONES.with(|cell| cell.set(cell.get() + 1));
+    }
+}
+
+/// Test-only witnesses for PERF-07-G certified block seeking.
+///
+/// Every counter is recorded at the actual production site it names, never from a
+/// predicted work model. State is thread-local and is reset/restored by an RAII
+/// scope so a panicking body cannot leak armed observations into another test.
+/// There is no production counter, metric or tracing hook.
+#[cfg(test)]
+pub(crate) mod perf07g_observation {
+    use std::cell::Cell;
+    use std::marker::PhantomData;
+    use std::rc::Rc;
+
+    /// Observed seek work and decode sites for the current thread.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct Counts {
+        /// `block_entry` probes issued by the new floor binary search.
+        pub seek_directory_probes: u64,
+        /// Entries into the shared document-id reader.
+        pub doc_id_calls: u64,
+        /// Successfully validated `(doc_id, freq)` pairs returned by the body.
+        pub successful_pairs: u64,
+        /// Committed forward split jumps.
+        pub committed_jumps: u64,
+        /// Physical rows omitted by committed jumps.
+        pub skipped_physical_rows: u64,
+        /// Successful first finish transitions (never repeated EOF reads).
+        pub terminal_finishes: u64,
+    }
+
+    impl Counts {
+        const ZERO: Self = Self {
+            seek_directory_probes: 0,
+            doc_id_calls: 0,
+            successful_pairs: 0,
+            committed_jumps: 0,
+            skipped_physical_rows: 0,
+            terminal_finishes: 0,
+        };
+    }
+
+    thread_local! {
+        static COUNTS: Cell<Counts> = const { Cell::new(Counts::ZERO) };
+    }
+
+    /// Counters for the current thread.
+    pub(crate) fn counts() -> Counts {
+        COUNTS.with(Cell::get)
+    }
+
+    fn bump(update: impl FnOnce(&mut Counts)) {
+        COUNTS.with(|cell| {
+            let mut counts = cell.get();
+            update(&mut counts);
+            cell.set(counts);
+        });
+    }
+
+    pub(super) fn record_seek_directory_probe() {
+        bump(|counts| counts.seek_directory_probes += 1);
+    }
+
+    pub(super) fn record_doc_id_call() {
+        bump(|counts| counts.doc_id_calls += 1);
+    }
+
+    pub(super) fn record_successful_pair() {
+        bump(|counts| counts.successful_pairs += 1);
+    }
+
+    pub(super) fn record_committed_jump(skipped: u64) {
+        bump(|counts| {
+            counts.committed_jumps += 1;
+            counts.skipped_physical_rows += skipped;
+        });
+    }
+
+    pub(super) fn record_terminal_finish() {
+        bump(|counts| counts.terminal_finishes += 1);
+    }
+
+    /// Thread-bound RAII arm: zeroes the counters and restores the previous counts
+    /// on drop, including while unwinding.
+    #[derive(Debug)]
+    pub(crate) struct Scope {
+        previous: Counts,
+        _thread_bound: PhantomData<Rc<()>>,
+    }
+
+    impl Scope {
+        /// Arm observations for the current thread from a zero baseline.
+        pub(crate) fn arm() -> Self {
+            let previous = COUNTS.with(|cell| cell.replace(Counts::ZERO));
+            Self {
+                previous,
+                _thread_bound: PhantomData,
+            }
+        }
+    }
+
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            let previous = self.previous;
+            COUNTS.with(|cell| cell.set(previous));
+        }
     }
 }
 
@@ -2498,3 +2857,6 @@ pub(crate) mod encode_observation {
         )
     }
 }
+
+#[cfg(test)]
+mod perf07g_tests;

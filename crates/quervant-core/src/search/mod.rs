@@ -260,6 +260,12 @@ mod perf07e_tests;
 #[cfg(test)]
 pub(crate) mod perf07f_support;
 
+/// PERF-07-G: shared, cfg(test)-only sparse lexicographic fixtures and their
+/// literal framing/oracle tables. Compiled out of every non-test build; it
+/// exposes no production behaviour.
+#[cfg(test)]
+pub(crate) mod perf07g_support;
+
 /// PERF-07-F: the test-only bounded-execution witness, re-exported so the
 /// capability-precedence body in `index::perf07e_tests` can assert that a
 /// validation rejection performs no bounded work.

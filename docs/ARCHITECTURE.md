@@ -1375,3 +1375,80 @@ claim about F execution scratch only; it is not an RSS or latency claim, and
 PERF-07-I owns performance qualification. Legacy-interleaved, Docs, frequency-only
 and uncertified segments keep the materialized path and therefore keep their old
 memory profile.
+
+## PERF-07-G certified block seeking (source implemented; local acceptance pending CI)
+
+Current disposition: `SOURCE_IMPLEMENTED_LOCAL_VERIFICATION_PENDING`. G adds one
+additive low-level capability and reuses the existing conservative exact-count
+path; production query execution is unchanged. See the
+[implementation and verification record](pr-artifacts/perf-07-g/implementation-and-verification.md).
+
+**Additive API.** `DocFreqPostingsReader` (already public through
+`segment::postings` and returned by `PostingsReader::into_doc_freq`) gains
+`advance(target)` and `advance_with(target, cancel)`. Both operate on **physical**
+document ids: they apply no effective visibility, no query filter, no query work
+budget and no candidate accounting. `advance` delegates to `advance_with` with
+`NeverCancel`.
+
+**Admission.** A jump is prepared only for a cursor that is (a) frozen in
+`CertifiedDocFreq` mode at consuming conversion, (b) still clean (no error,
+cancellation or unwind), and (c) backed by positional **split** framing. The
+frozen mode is the existing PERF-07-B fact: a complete, error-free ordinary
+traversal of the *same immutable extent in the same verified owner*. Directory
+geometry alone is never admission — the constructor only proves that the block
+directory is structurally consistent, not that the skipped records and offsets are
+correct. Frequency-only, legacy-interleaved, compact, unbound/limited, cold,
+refused, contended, poisoned, evicted-before-conversion and interrupted histories
+all continue through checked sequential decoding. A cursor converted cold is
+ordinary for its whole life, and a captured proof stays valid after later eviction
+because no seek-time cache lookup exists.
+
+**Algorithm.** On the first actual read of one `advance` call, an upper-bound
+binary search over the existing borrowed directory selects the rightmost validated
+block whose first document id is at or below the target (a target inside a block
+must resume at that block's start). The selected entry's posting ordinal must be
+strictly greater than the rows already decoded, otherwise the read is sequential.
+Preparation copies the borrowed document-id and frequency `ByteReader`s, converts
+each directory offset with checked arithmetic, subtracts the current cursor
+position with checked subtraction, and advances the copies over the skipped bytes
+with the existing checked `bytes` call. Only after every fallible step succeeds are
+the private fields committed atomically (`split.docs`, `split.freqs`, `docs_read`,
+and a monotonic committed-skip flag); no fallible operation and no cancellation
+callback occurs between those assignments. The skipped prefix is therefore never
+decoded and no positional payload is touched, whereas the ordinary block decoder
+still verifies the absolute first id, doc-id monotonicity, the frequency, the
+applicable entry limits and its own block-boundary correspondence.
+
+**Cancellation and current state.** The existing single pre-read cancellation poll
+and the existing finished/terminal checks keep their positions; no extra poll is
+added, and skipped rows intentionally produce no polls. The lean cursor keeps its
+own `current: Option<DocFreqPosting>` (independent of the full reader's positional
+`current`, which the sibling `DocIdPostingsReader` continues to use unchanged): a
+decoded pair becomes current, a successful EOF clears it, a cancellation keeps the
+last decoded pair, and any other error clears it. A target at or below the cached
+current id is answered with zero polls, probes or decoding. After a successful EOF
+even a smaller target performs one existing EOF poll and returns `None`. Retry
+after a cancellation is forward-only.
+
+**Terminal frequency proof.** The directory stores no prefix frequency sums, so
+after a real jump the cursor's observed frequency total covers only the rows it
+decoded. The single relaxed check is the split terminal frequency comparison, and
+it is relaxed only when the cursor is frozen `CertifiedDocFreq` **and** actually
+committed a jump. A certified traversal that never skipped, every compact
+traversal, and every ordinary/full traversal keep the ordinary comparison. The
+work is `O(log B)` borrowed directory probes and at most 129 decoded
+document/frequency pairs per admitted seek after opening, where `B` is the physical
+block count; opening still validates every directory entry and first use still
+traverses the complete posting extent. No end-to-end sublinear-open, latency or
+public-query speedup claim is made.
+
+**Unchanged.** No persisted header, marker, feature, directory field, format
+version, writer layout, compaction, manifest, mutation publication, validation
+cache, visible-count cache, prefix-frequency table, block summary, search request
+mode, selector, sort, scoring, duplicate handling, K+1, projection, aggregation,
+batch or cursor/PIT contract changes. Production counting keeps the PERF-07-F
+conservative path: exact visible results come from the current effective-live view
+and actual membership, and the PERF-06-D dictionary cardinality remains an
+admission fact rather than a corruption-complete public answer. No production
+search or count call site uses the new `advance`; PERF-07-H owns any future
+query-level integration and PERF-07-I owns performance qualification.

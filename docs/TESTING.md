@@ -420,3 +420,66 @@ cargo +stable test -p quervant-core --test perf06_c2_physical perf07f_i01_real_f
 runner modes are `construction` (the single RF01 body) and `terminal` (T04, T05
 and T06); `run-rustfs.sh` also validates source identity before and after each
 gate and proves task-container absence before exiting.
+
+## PERF-07-G certified block seeking test harness (source implemented; local acceptance pending CI)
+
+The ten frozen library bodies are registered with the `perf07g_` prefix:
+
+| Body | Location |
+|---|---|
+| `perf07g_s01_sparse_seek_results_and_decode_bounds` | `segment/postings/perf07g_tests.rs` |
+| `perf07g_s02_current_conversion_and_terminal_state` | `segment/postings/perf07g_tests.rs` |
+| `perf07g_s03_family_geometry_and_sibling_fallbacks` | `segment/postings/perf07g_tests.rs` |
+| `perf07g_s04_real_proof_histories_and_identity` | `segment/postings/perf07g_tests.rs` |
+| `perf07g_s05_corrupt_prefix_tail_and_proof_refusal` | `segment/postings/perf07g_tests.rs` |
+| `perf07g_s06_cancellation_unwind_and_resume` | `segment/postings/perf07g_tests.rs` |
+| `perf07g_c01_conservative_visible_counts_and_work` | `search/execute.rs` (`perf07g_tests`) |
+| `perf07g_c02_count_limits_and_same_owner_recovery` | `search/execute.rs` |
+| `perf07g_q01_filtered_count_fallback` | `search/unified.rs` (`perf07g_tests`) |
+| `perf07g_i01_real_fs_seek_and_visibility_lifecycle` | `search/unified.rs` |
+
+Shared `cfg(test)` fixtures live in `search/perf07g_support.rs`: the literal sparse
+corpus (`N = 771` physical slots, `P = 257` postings, `doc_id(q) = 3q+1`,
+`freq(q) = 1 + q % 3`), its split framing table (`header 56`, `doc 259`, `freq 257`,
+`positions 2565`, `directory 120`, payload `3257`, header frequency total `513`,
+block tuples `(1,0,0,0,0)`, `(385,128,128,128,1275)`, `(769,256,257,256,2555)`), the
+fixed masked view, canonical stream starts, arbitrary-payload rebuilds for the six
+corruption rows, and the real-writer schema/documents. The module is compiled out
+of every non-test build, and the framing table is asserted from a real encoder with
+fixed little-endian offsets before any seek body relies on it.
+
+New test-only observations are recorded at the actual production sites and are
+thread-local with an RAII scope that restores the previous counters on drop
+(including unwinding): directory probes, document-id reads, successful pairs,
+committed jumps, skipped physical rows and first terminal finishes. Positional
+payload reads, occurrence materialization and proof publication reuse the existing
+B/E witnesses. The corruption rows rebuild outer container integrity, so each
+failure is the intended lazy postings error, never a checksum mismatch. Proof
+histories are genuine: publication always comes from a real successful traversal,
+never from a directly called publisher or a forged key.
+
+Focused commands:
+
+```sh
+cargo +1.98.1 test -p quervant-core --all-features --lib perf07g_ -- --nocapture --test-threads=1
+cargo +1.98.1 test -p quervant-core --all-features --lib perf07g_ -- --nocapture --test-threads=8
+```
+
+`perf07g_i01_real_fs_seek_and_visibility_lifecycle` is an in-crate real-boundary
+body: it writes a 771-document immutable segment through the real `Index` writer
+into an owned temporary root on `FsDirectory`, drops and reopens the index, uses
+the real guarded snapshot reader and effective-live preparation, compares the
+persisted object bytes read from disk with the retained snapshot bytes, commits a
+deletion-only generation, and replays the held generation. It is not a fake.
+
+No new local RustFS/S3 campaign applies to G: no remote adapter, segment
+materialization, cache identity, persisted format, publication path or remote query
+integration changes. The existing real-filesystem PERF-07-F lifecycle body remains
+the semantic regression for the public query path:
+
+```sh
+cargo +1.98.1 test -p quervant-core --all-features --test perf06_c2_physical perf07f_i01_real_fs_bounded_execution_lifecycle -- --exact --nocapture --test-threads=1
+```
+
+Unit and in-crate bodies do not prove remote S3 behaviour; PERF-07-I owns timing and
+cross-engine qualification.

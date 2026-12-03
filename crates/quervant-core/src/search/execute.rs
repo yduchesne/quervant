@@ -12226,3 +12226,424 @@ mod perf07f_tests {
         }
     }
 }
+
+/// PERF-07-G: conservative exact-count acceptance (C01/C02).
+#[cfg(test)]
+mod perf07g_tests {
+    use super::*;
+    use crate::analysis::NeverCancel;
+    use crate::search::perf07f_support::Family;
+    use crate::search::perf07g_support as sparse;
+    use crate::segment::postings::perf07g_observation;
+
+    /// Literal direct bounded-count work totals for the sparse corpus.
+    const WORK_ALL_LIVE: u64 = 1541;
+    const WORK_MASKED: u64 = 1534;
+    /// Literal scanned frequencies (all 257 physical postings are scanned).
+    const SCANNED: u64 = 513;
+    /// Literal cumulative retained leaf entries and bytes.
+    const PEAK_ALL_LIVE: u64 = 257;
+    const PEAK_MASKED: u64 = 252;
+    const PEAK_BYTES_ALL_LIVE: u64 = 4112;
+    const PEAK_BYTES_MASKED: u64 = 4032;
+
+    fn field_id(reader: &SegmentReader) -> u32 {
+        reader.schema().field_id("tag").expect("tag field")
+    }
+
+    /// One directly measured bounded-count arm.
+    struct CountArm {
+        result: SearchResult<u64>,
+        work: u64,
+        scanned: u64,
+        observations: perf07f_observation::Counts,
+        seek: perf07g_observation::Counts,
+        ledger: Option<(
+            perf07f_ledger_witness::Snapshot,
+            perf07f_ledger_witness::Snapshot,
+        )>,
+        ledger_events: u64,
+        balances: (u64, u64, u64),
+        positional: u64,
+        decode: (u64, u64),
+    }
+
+    /// Run one arm with fresh budget, meter and observation state.
+    fn run_arm(
+        reader: &SegmentReader,
+        live: &[bool],
+        limits: SearchLimits,
+        total_limit: u64,
+        scanned_limit: u64,
+    ) -> CountArm {
+        let mut budget = CandidateBudget::new(&limits);
+        let mut meter = MixedWorkMeter::new(total_limit, u64::MAX, scanned_limit, &NeverCancel);
+        perf07f_observation::reset();
+        let _seek_scope = perf07g_observation::Scope::arm();
+        crate::segment::postings::perf07b_observation::reset();
+        crate::segment::postings::decode_observation::reset();
+        let ledger_scope = perf07f_ledger_witness::Scope::arm();
+        let result = count_single_term_bounded_with(
+            reader,
+            field_id(reader),
+            "common",
+            live,
+            &mut budget,
+            &mut meter,
+            &NeverCancel,
+        );
+        let ledger = perf07f_ledger_witness::last();
+        let ledger_events = perf07f_ledger_witness::events();
+        drop(ledger_scope);
+        CountArm {
+            result,
+            work: meter.total_used(),
+            scanned: meter.scanned_used(),
+            observations: perf07f_observation::snapshot(),
+            seek: perf07g_observation::counts(),
+            ledger,
+            ledger_events,
+            balances: (
+                budget.segment_entries(),
+                budget.segment_bytes(),
+                budget.global_bytes(),
+            ),
+            positional: crate::segment::postings::perf07b_observation::counts().position_varints,
+            decode: crate::segment::postings::decode_observation::counts(),
+        }
+    }
+
+    /// A generous measurement limit set.
+    fn generous() -> SearchLimits {
+        SearchLimits::default()
+    }
+
+    /// The shared sparse positional owner, warmed once through a real proof.
+    fn warm_owner() -> SegmentReader {
+        let reader = SegmentReader::open_with_test_access_budget(
+            sparse::sparse_corpus(Family::SplitPos),
+            u64::MAX / 4,
+        )
+        .expect("sparse positional owner");
+        let mut cursor = reader
+            .postings(field_id(&reader), "common")
+            .expect("postings open")
+            .expect("term present")
+            .into_doc_freq();
+        while cursor.next().expect("warm traversal").is_some() {}
+        drop(cursor);
+        reader
+    }
+
+    /// Assert no occurrence materialization and no bounded candidate machinery.
+    fn assert_count_omissions(arm: &CountArm, label: &str) {
+        assert_eq!(arm.decode, (0, 0), "{label}: no occurrence materialization");
+        assert_eq!(arm.positional, 0, "{label}: no positional payload reads");
+        assert_eq!(
+            arm.observations.materialized_leaf_entries, 0,
+            "{label}: no materialized leaf"
+        );
+        assert_eq!(
+            (
+                arm.observations.topk_admissions,
+                arm.observations.key_probe_attempts,
+                arm.observations.postings_probe_attempts
+            ),
+            (0, 0, 0),
+            "{label}: no Top-K or probe machinery"
+        );
+        assert_eq!(
+            (arm.seek.seek_directory_probes, arm.seek.committed_jumps),
+            (0, 0),
+            "{label}: no PERF-07-G seek"
+        );
+        assert_eq!(
+            (
+                arm.observations.count_admissions,
+                arm.observations.decoder_creations,
+                arm.observations.terminal_eofs,
+                arm.observations.physical_rows
+            ),
+            (1, 1, 1, 257),
+            "{label}: the existing F bounded count route"
+        );
+    }
+
+    /// Assert the complete released ledger and budget balances of a passing arm.
+    fn assert_released(arm: &CountArm, label: &str) {
+        assert_eq!(arm.ledger_events, 1, "{label}: exactly one ledger Drop");
+        let (before, after) = arm.ledger.expect("ledger Drop receipt");
+        assert_eq!(
+            (
+                before.segment_entries,
+                before.segment_bytes,
+                before.global_bytes
+            ),
+            (0, 0, 0),
+            "{label}: explicit release before Drop"
+        );
+        assert_eq!(
+            (
+                after.segment_entries,
+                after.segment_bytes,
+                after.global_bytes
+            ),
+            (0, 0, 0),
+            "{label}: nothing retained after Drop"
+        );
+        assert_eq!(arm.balances, (0, 0, 0), "{label}: actual budget balance");
+    }
+
+    /// Assert one exact `ResourceLimit` refusal, its pending leaf charges and the
+    /// actual RAII release on unwind of the error.
+    fn assert_refusal_at(
+        arm: &CountArm,
+        limit: u64,
+        requested: u64,
+        rows: u64,
+        pending: (u64, u64),
+        label: &str,
+    ) {
+        match &arm.result {
+            Err(SearchError::ResourceLimit {
+                limit: actual_limit,
+                requested: actual_requested,
+            }) => assert_eq!(
+                (*actual_limit, *actual_requested),
+                (limit, requested),
+                "{label}: exact refusal values"
+            ),
+            other => {
+                panic!("{label}: expected ResourceLimit {{{limit}, {requested}}}, got {other:?}")
+            }
+        }
+        assert_eq!(
+            arm.observations.materialized_leaf_entries, 0,
+            "{label}: no partial materialization"
+        );
+        assert_eq!(
+            arm.observations.physical_rows, rows,
+            "{label}: the traversal reached this row"
+        );
+        assert_eq!(
+            (arm.seek.seek_directory_probes, arm.seek.committed_jumps),
+            (0, 0),
+            "{label}: no PERF-07-G seek"
+        );
+        assert_eq!(arm.ledger_events, 1, "{label}: exactly one ledger Drop");
+        let (before, after) = arm.ledger.expect("ledger Drop receipt");
+        assert_eq!(
+            (
+                before.segment_entries,
+                before.segment_bytes,
+                before.outstanding_entries,
+                before.outstanding_bytes,
+                before.global_bytes
+            ),
+            (pending.0, pending.1, pending.0, pending.1, 0),
+            "{label}: pending leaf charges at the failure"
+        );
+        assert_eq!(
+            (
+                after.segment_entries,
+                after.segment_bytes,
+                after.global_bytes
+            ),
+            (0, 0, 0),
+            "{label}: exact RAII release"
+        );
+        assert_eq!(arm.balances, (0, 0, 0), "{label}: actual budget balance");
+    }
+
+    // C01 — conservative visible counts and their actual work.
+    #[test]
+    fn perf07g_c01_conservative_visible_counts_and_work() {
+        let reader = warm_owner();
+        let all_live = sparse::live_all(sparse::SPARSE_N);
+        let masked = sparse::sparse_masked_live();
+        assert_eq!(all_live.len(), 771);
+        assert_eq!(masked.iter().filter(|flag| **flag).count(), 764);
+        assert_eq!(TERM_POSTING_BYTES, 16, "the fixed leaf charge");
+
+        let all = run_arm(&reader, &all_live, generous(), u64::MAX, u64::MAX);
+        assert_eq!(*all.result.as_ref().expect("all-live count"), 257);
+        assert_eq!(all.scanned, SCANNED, "all-live: scanned frequencies");
+        assert_eq!(all.work, WORK_ALL_LIVE, "all-live: exact total work");
+        assert_eq!(
+            all.observations.blocks,
+            vec![(128, 128), (128, 128), (1, 1)],
+            "all-live: physical blocks and live counts"
+        );
+        assert_eq!(
+            all.observations.max_live_prefix_rows, 128,
+            "all-live: the bounded per-block live prefix"
+        );
+        assert_count_omissions(&all, "all-live");
+        assert_released(&all, "all-live");
+
+        let masked_arm = run_arm(&reader, &masked, generous(), u64::MAX, u64::MAX);
+        assert_eq!(*masked_arm.result.as_ref().expect("masked count"), 252);
+        assert_eq!(
+            masked_arm.scanned, SCANNED,
+            "masked: every physical posting is still scanned"
+        );
+        assert_eq!(masked_arm.work, WORK_MASKED, "masked: exact total work");
+        assert_eq!(
+            masked_arm.observations.blocks,
+            vec![(128, 126), (128, 126), (1, 0)],
+            "masked: physical blocks and live counts"
+        );
+        assert_eq!(
+            masked_arm.observations.max_live_prefix_rows, 126,
+            "masked: the bounded per-block live prefix"
+        );
+        assert_count_omissions(&masked_arm, "masked");
+        assert_released(&masked_arm, "masked");
+
+        // The cumulative retained leaf peak is observable only while the ledger is
+        // still outstanding: the arm that fails at the final live-examination
+        // charge has already reserved every matched row. Asserting it here proves
+        // the plan's literal peak (257/4112 and 252/4032) and the exact release.
+        for (label, live, exact, entries, bytes) in [
+            (
+                "all-live peak",
+                &all_live,
+                WORK_ALL_LIVE,
+                PEAK_ALL_LIVE,
+                PEAK_BYTES_ALL_LIVE,
+            ),
+            (
+                "masked peak",
+                &masked,
+                WORK_MASKED,
+                PEAK_MASKED,
+                PEAK_BYTES_MASKED,
+            ),
+        ] {
+            let arm = run_arm(&reader, live, generous(), exact - 1, u64::MAX);
+            assert_refusal_at(&arm, exact - 1, exact, 257, (entries, bytes), label);
+        }
+
+        eprintln!(
+            "PERF07G C01 all_live=257 masked=252 work={WORK_ALL_LIVE}/{WORK_MASKED} \
+             scanned={SCANNED} peak={PEAK_ALL_LIVE}/{PEAK_MASKED}"
+        );
+    }
+
+    // C02 — exact refusal values and same-owner recovery.
+    #[test]
+    fn perf07g_c02_count_limits_and_same_owner_recovery() {
+        let reader = warm_owner();
+        let all_live = sparse::live_all(sparse::SPARSE_N);
+        let masked = sparse::sparse_masked_live();
+
+        // Scanned occurrences: exact at 513; one under fails on the last physical
+        // posting, even when that posting is masked.
+        for (label, live, expected, pending) in [
+            ("all-live scanned", &all_live, 257u64, (256u64, 4096u64)),
+            ("masked scanned", &masked, 252u64, (252, 4032)),
+        ] {
+            let arm = run_arm(&reader, live, generous(), u64::MAX, SCANNED);
+            assert_eq!(
+                *arm.result.as_ref().expect(label),
+                expected,
+                "{label}: exact scanned limit"
+            );
+            assert_eq!(arm.scanned, SCANNED, "{label}: scanned work");
+            assert_released(&arm, label);
+            let under = run_arm(&reader, live, generous(), u64::MAX, SCANNED - 1);
+            assert_refusal_at(&under, SCANNED - 1, SCANNED, 257, pending, label);
+        }
+
+        // Total work: exact at 1541/1534; one under fails with the exact request
+        // after every matched leaf reservation.
+        for (label, live, exact, expected, pending) in [
+            (
+                "all-live work",
+                &all_live,
+                WORK_ALL_LIVE,
+                257u64,
+                (257u64, 4112u64),
+            ),
+            ("masked work", &masked, WORK_MASKED, 252u64, (252, 4032)),
+        ] {
+            let arm = run_arm(&reader, live, generous(), exact, u64::MAX);
+            assert_eq!(
+                *arm.result.as_ref().expect(label),
+                expected,
+                "{label}: exact work limit"
+            );
+            assert_eq!(arm.work, exact, "{label}: exact work total");
+            assert_released(&arm, label);
+            let under = run_arm(&reader, live, generous(), exact - 1, u64::MAX);
+            assert_refusal_at(&under, exact - 1, exact, 257, pending, label);
+        }
+
+        // Candidate bytes: exact at 4112/4032; one under fails with the exact
+        // request.
+        // The masked byte ceiling fails on the 252nd live reservation, while the
+        // all-live ceiling fails on the 257th posting: the row literal is the
+        // actual row the traversal reached.
+        for (label, live, exact, expected, pending, rows) in [
+            (
+                "all-live bytes",
+                &all_live,
+                4112u64,
+                257u64,
+                (256u64, 4096u64),
+                257u64,
+            ),
+            (
+                "masked bytes",
+                &masked,
+                4032u64,
+                252u64,
+                (251, 4016),
+                255u64,
+            ),
+        ] {
+            let limits = SearchLimits::default()
+                .with_max_total_candidate_bytes(exact)
+                .expect("candidate byte ceiling");
+            let arm = run_arm(&reader, live, limits, u64::MAX, u64::MAX);
+            assert_eq!(
+                *arm.result.as_ref().expect(label),
+                expected,
+                "{label}: exact byte limit"
+            );
+            assert_released(&arm, label);
+            let limits = SearchLimits::default()
+                .with_max_total_candidate_bytes(exact - 1)
+                .expect("candidate byte ceiling");
+            let under = run_arm(&reader, live, limits, u64::MAX, u64::MAX);
+            assert_refusal_at(&under, exact - 1, exact, rows, pending, label);
+        }
+
+        // Same-owner recovery: the identical immutable owner and prepared live
+        // input still produce the complete count, work and ledger result.
+        for (label, live, expected, work, peak) in [
+            (
+                "all-live recovery",
+                &all_live,
+                257u64,
+                WORK_ALL_LIVE,
+                128u64,
+            ),
+            ("masked recovery", &masked, 252u64, WORK_MASKED, 126u64),
+        ] {
+            let arm = run_arm(&reader, live, generous(), u64::MAX, u64::MAX);
+            assert_eq!(
+                *arm.result.as_ref().expect(label),
+                expected,
+                "{label}: count"
+            );
+            assert_eq!(arm.work, work, "{label}: work");
+            assert_eq!(arm.scanned, SCANNED, "{label}: scanned");
+            assert_eq!(arm.observations.max_live_prefix_rows, peak, "{label}: peak");
+            assert_count_omissions(&arm, label);
+            assert_released(&arm, label);
+        }
+
+        eprintln!("PERF07G C02 arms=14 recovery=2");
+    }
+}

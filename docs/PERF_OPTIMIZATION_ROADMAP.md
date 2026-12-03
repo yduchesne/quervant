@@ -1057,3 +1057,36 @@ See
 [implementation and verification](pr-artifacts/perf-07-f/implementation-and-verification.md),
 [decisions](pr-artifacts/perf-07-f/decisions.md) and
 [command receipts](pr-artifacts/perf-07-f/commands.tsv).
+
+### PERF-07-G status — certified block seeking and conservative exact counting (source implemented; local verification pending CI)
+
+**Implemented on `dev/perf-07-g` on top of `3f0fa2d` (merged PERF-07-F).**
+G adds one additive low-level capability and validates the existing conservative
+exact-count path; it does not integrate skipping into counting or Top-K:
+
+- **Certified block seek.** `DocFreqPostingsReader::advance`/`advance_with` are
+  admitted only for a clean cursor frozen in `CertifiedDocFreq` mode over
+  positional split framing. A rightmost-floor binary search over the existing
+  validated block directory selects a later block; prepared copies of the borrowed
+  document/frequency readers are advanced with checked arithmetic and committed
+  atomically, so the skipped prefix is never decoded. Every other legal cursor
+  state — legacy, frequency-only, compact, unbound/limited, cold, refused,
+  contended, poisoned, evicted-before-conversion or interrupted — keeps checked
+  sequential decoding. The only relaxed terminal check is the split frequency-sum
+  comparison, and only for a certified cursor that actually committed a jump.
+- **Exact counting.** Production query counting is unchanged: G retains the
+  PERF-07-F bounded traversal and validates exact visible counts for all-live,
+  masked and filtered views, the literal resource boundaries, and held/current
+  snapshot differences. The PERF-06-D dictionary cardinality stays an admission
+  fact, never a corruption-complete public answer.
+
+After opening (full directory validation) and first-use certification (complete
+extent traversal), one admitted seek costs `O(log B)` borrowed directory probes and
+at most 129 decoded document/frequency pairs, and retains no postings-sized
+structure. No timing, latency or public-query speedup claim is made: PERF-07-H owns
+query-level candidate pruning/layout and logical accounting integration, and
+PERF-07-I owns qualification.
+
+Current disposition: **`PERF07_G_LOCAL_ACCEPTANCE_COMPLETE_PENDING_CI`** once the
+terminal gate table below is complete. Evidence lives in
+[the G artifacts](pr-artifacts/perf-07-g/README.md).
