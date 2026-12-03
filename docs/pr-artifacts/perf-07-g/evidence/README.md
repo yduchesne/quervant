@@ -75,6 +75,12 @@ tar -xzf "$REV_DIR/review-fix-fc5a628bc6ef.tar.gz" -C "$PERF07G_NEW_VERIFY_ROOT"
 (cd "$PERF07G_NEW_VERIFY_ROOT" && sha256sum -c "$REV_DIR/review-fix-fc5a628bc6ef-members.sha256" --quiet) || exit 1
 ```
 
+`review-fix-final-delta.txt` is the source-qualified final delta receipt: it
+records `git diff --name-status` and both `git diff --check` runs against the
+documentation/evidence commit that ships this evidence, plus the clean status of
+that head. It is retained outside the campaign archive because it necessarily
+post-dates the campaign.
+
 `tool-versions-review-fix-fc5a628bc6ef.txt` is the pre-campaign capture for the
 amendment (Rust 1.98.1 and 1.85.0, components, `cargo-llvm-cov` 0.9.1, host tools,
 relevant environment settings and disk).

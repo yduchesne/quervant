@@ -1,0 +1,34 @@
+captured_at_utc=2026-12-03T23:22:27Z
+BASE_G=3f0fa2d6d330e2091c64d7463a9fc2251281e8aa
+TESTED_G_FIX=fc5a628bc6ef970e83ae319e634e26bf4a05e84b
+TESTED_G_FIX_TREE=5769314ac33609132434b69d5df0c2d7ca2bdce1
+HEAD=df0a5c43e0697355017b1b2b6bb94ef06dcee13e
+HEAD_TREE=c3b546f79219e4613bade82c69511b6576da5787
+
+== git diff --name-status TESTED_G_FIX HEAD ==
+M	docs/ARCHITECTURE.md
+M	docs/PERF_OPTIMIZATION_ROADMAP.md
+M	docs/TESTING.md
+M	docs/pr-artifacts/perf-07-g/README.md
+M	docs/pr-artifacts/perf-07-g/checklist.tsv
+M	docs/pr-artifacts/perf-07-g/correction-checklist.tsv
+M	docs/pr-artifacts/perf-07-g/decisions.md
+M	docs/pr-artifacts/perf-07-g/evidence/README.md
+M	docs/pr-artifacts/perf-07-g/evidence/SHA256SUMS
+A	docs/pr-artifacts/perf-07-g/evidence/review-fix-fc5a628bc6ef-members.sha256
+A	docs/pr-artifacts/perf-07-g/evidence/review-fix-fc5a628bc6ef.tar.gz
+A	docs/pr-artifacts/perf-07-g/evidence/tool-versions-review-fix-fc5a628bc6ef.txt
+M	docs/pr-artifacts/perf-07-g/implementation-and-verification.md
+A	docs/pr-artifacts/perf-07-g/review-fix-commands.tsv
+A	docs/pr-artifacts/perf-07-g/review-fix-decisions.md
+A	docs/pr-artifacts/perf-07-g/review-fix-verification.md
+M	docs/pr-artifacts/perf-07-g/reviewer-fixes.md
+
+== git diff --check BASE_G HEAD ==
+exit=0
+
+== git diff --check TESTED_G_FIX HEAD ==
+exit=0
+
+== git status --porcelain=v1 --untracked-files=all ==
+(empty above = clean)
