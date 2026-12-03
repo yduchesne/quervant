@@ -28,4 +28,4 @@ QA19	cargo +1.85.0 check --locked --manifest-path benchmarks/pr15i_b/selected_pr
 DOC	git diff --check	PASS	-
 DISK	df -P .	PASS (31% used, below the 60% threshold)	no cleanup required
 PARITY	perf07f_x04 measured receipts	PASS	Top-K P=536/58/72; count P=783/69/79, 527/49/59, 527/49/59 (equal per arm)
-CI	hosted workflow on branch head	NOT RUN (not yet pushed)	gate open until push
+CI	hosted workflow on branch head	NOT POLLED for this head (delivery instruction); earlier heads 4512336/7b1f7d5 ran all five jobs green	open observation
