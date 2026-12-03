@@ -25643,7 +25643,8 @@ mod perf07f_tests {
         assert_eq!(f_obs.tail_callbacks, 0, "PF07 no tail processing");
         let _ = (m_work, m_scanned);
 
-        // PF08: no fault, both arms return the same complete typed success.
+        // PF08: no fault, both arms return the same complete typed success, and the
+        // complete healthy public response matches the control.
         let (f, f_work, f_scanned, f_hits, f_obs) = run(generous, false);
         let (m, ..) = run_control(generous, false);
         f.expect("PF08 F arm healthy");
@@ -25655,6 +25656,44 @@ mod perf07f_tests {
             f_obs.materialized_leaf_entries, 0,
             "PF08 F arm never materializes"
         );
+        {
+            let registry = AnalyzerRegistry::builtin();
+            let searcher = UnifiedSearcher::new(&snapshot, &schema, &registry, generous);
+            let public = searcher
+                .search(&request, &Budgets::new(), &NeverCancel)
+                .expect("PF08 public response");
+            assert_eq!(public.total_hits, 257, "PF08 public total");
+            assert_eq!(public.hits.len(), 10, "PF08 public K");
+            let ids: Vec<String> = public
+                .hits
+                .iter()
+                .map(|hit| hit.key.as_str().to_owned())
+                .collect();
+            assert_eq!(
+                ids,
+                vec![
+                    "doc-0256", "doc-0255", "doc-0254", "doc-0253", "doc-0252", "doc-0251",
+                    "doc-0250", "doc-0249", "doc-0248", "doc-0247"
+                ],
+                "PF08 public order"
+            );
+            for hit in &public.hits {
+                let expected = crate::search::perf07f_support::bm25_oracle(1, 1, 257, 257, 257);
+                assert_eq!(
+                    hit.score.expect("scored").to_bits(),
+                    expected.to_bits(),
+                    "PF08 public score bits for {}",
+                    hit.key.as_str()
+                );
+            }
+            let control = {
+                let _guard = fobs::ForceMaterializedGuard::arm();
+                searcher
+                    .search(&request, &Budgets::new(), &NeverCancel)
+                    .expect("PF08 public control")
+            };
+            assert_eq!(public, control, "PF08 public response matches the control");
+        }
     }
 
     /// The fixed §5.5 paired-fault schedule at the literal execution caps.
@@ -25832,36 +25871,94 @@ mod perf07f_tests {
         // 29 retained candidates hold 32799 bytes and the 30th admission requests
         // 33930. Those are exactly the observed values asserted above.
 
-        // Earlier primary limits still win over the real candidate refusal.
-        let run = private_strict_collect(
-            &long_snapshot,
-            &schema,
-            &long_request,
-            pf_limits(u64::MAX, 32896, 256, u64::MAX),
-            &NeverCancel,
+        // The same refusal in the materialized reference arm.
+        let materialized = {
+            let _guard = perf07f_observation::ForceMaterializedGuard::arm();
+            private_strict_collect(
+                &long_snapshot,
+                &schema,
+                &long_request,
+                pf_limits(u64::MAX, 32896, u64::MAX, u64::MAX),
+                &NeverCancel,
+            )
+        };
+        expect_resource_limit(
+            materialized.result,
+            32896,
+            33930,
+            "materialized arm candidate byte refusal",
         );
-        expect_resource_limit(run.result, 256, 257, "scanned cap beats candidate bytes");
-        let run = private_strict_collect(
-            &long_snapshot,
-            &schema,
-            &long_request,
-            pf_limits(u64::MAX, 32895, u64::MAX, u64::MAX),
-            &NeverCancel,
+        assert_eq!(
+            materialized.observations.topk_admissions, 0,
+            "the reference arm never admits the bounded producer"
         );
-        expect_resource_limit(run.result, 32895, 32896, "byte cap beats candidate bytes");
 
-        // Healthy recovery with a fixed 1_000_000-byte cap.
-        let run = private_strict_collect(
-            &long_snapshot,
-            &schema,
-            &long_request,
-            pf_limits(u64::MAX, 1_000_000, u64::MAX, u64::MAX),
-            &NeverCancel,
-        );
-        run.result.expect("healthy candidate recovery");
-        assert_eq!(run.total_hits, 257, "exact total");
-        assert_eq!(run.heap_len, 101, "K + 1 retained lookahead");
-        assert_eq!(run.observations.completed_segments, 1);
+        // Earlier primary limits still win over the real candidate refusal.
+        for (cap_bytes, scanned, limit, requested) in [
+            (32896u64, 256u64, 256u64, 257u64),
+            (32895, u64::MAX, 32895, 32896),
+        ] {
+            let run = private_strict_collect(
+                &long_snapshot,
+                &schema,
+                &long_request,
+                pf_limits(u64::MAX, cap_bytes, scanned, u64::MAX),
+                &NeverCancel,
+            );
+            expect_resource_limit(run.result, limit, requested, "earlier primary cap wins");
+        }
+
+        // Healthy recovery: the complete public response with the retained-byte
+        // assertion, not just a private total.
+        {
+            let run = private_strict_collect(
+                &long_snapshot,
+                &schema,
+                &long_request,
+                pf_limits(u64::MAX, 1_000_000, u64::MAX, u64::MAX),
+                &NeverCancel,
+            );
+            run.result.expect("healthy candidate recovery");
+            assert_eq!(run.total_hits, 257, "exact total");
+            assert_eq!(run.heap_len, 101, "K + 1 retained lookahead");
+            assert_eq!(run.retained_global_bytes, 114_231, "101 x 1131 bytes");
+            assert_eq!(run.observations.completed_segments, 1);
+            // The complete public response on the same pinned snapshot.
+            let registry = AnalyzerRegistry::builtin();
+            let searcher = UnifiedSearcher::new(
+                &long_snapshot,
+                &schema,
+                &registry,
+                pf_limits(u64::MAX, 1_000_000, u64::MAX, u64::MAX),
+            );
+            let public = searcher
+                .search(&long_request, &Budgets::new(), &NeverCancel)
+                .expect("healthy public response");
+            assert_eq!(public.total_hits, 257, "public total");
+            assert_eq!(public.hits.len(), 100, "public K");
+            let keys: Vec<String> = public
+                .hits
+                .iter()
+                .map(|hit| hit.key.as_str().to_owned())
+                .collect();
+            for (offset, key) in keys.iter().enumerate() {
+                assert_eq!(
+                    key,
+                    &format!("{}{:04}", "x".repeat(1020), 256 - offset),
+                    "public ordered 1024-byte key {offset}"
+                );
+            }
+            let control = {
+                let _guard = perf07f_observation::ForceMaterializedGuard::arm();
+                searcher
+                    .search(&long_request, &Budgets::new(), &NeverCancel)
+                    .expect("public control")
+            };
+            assert_eq!(
+                public, control,
+                "public response matches the materialized control"
+            );
+        }
     }
 
     /// Q02: warm streaming Top-K produces the identical complete response as the
@@ -27388,6 +27485,30 @@ mod perf07f_tests {
                 vec![(1, 1), (257, 257)],
                 "252+1 style split over the two genuine owners"
             );
+
+            // The G300 refusal in the materialized reference arm keeps the first
+            // segment's single retained candidate (1 entry / 300 bytes).
+            let materialized = {
+                let _guard = perf07f_observation::ForceMaterializedGuard::arm();
+                q04_private_two_segment(&snapshot, &schema, tight)
+            };
+            match materialized.result {
+                Err(SearchError::ResourceLimit { limit, requested }) => assert_eq!(
+                    (limit, requested),
+                    (33195, 33196),
+                    "materialized G300 refusal"
+                ),
+                other => panic!("materialized G300: expected RL(33195,33196), got {other:?}"),
+            }
+            assert_eq!(
+                materialized.retained_global_bytes, 300,
+                "the reference arm retains only the first segment's candidate"
+            );
+            assert_eq!(materialized.heap_len, 1, "one retained reference candidate");
+            assert_eq!(
+                materialized.observations.topk_admissions, 0,
+                "the reference arm never admits the bounded producer"
+            );
         }
 
         // §8.3: a later segment is never entered after an earlier failure.
@@ -27500,22 +27621,8 @@ mod perf07f_tests {
             crate::search::expand::expand_query(&readers, &synth, &limits, &mut work, &NeverCancel)
                 .expect("expansion")
         };
-        let stats = {
-            let mut work = SearchWork::shared(&mut preparation);
-            compute_stats(
-                &readers,
-                &live,
-                &plan.scoring_field_ids,
-                expansion.positive_terms(),
-                &limits,
-                &mut work,
-                &NeverCancel,
-            )
-            .expect("stats")
-        };
+        // NoScores: no statistics pass and no scoring certificate.
         let live_summary = crate::search::score::prepare_live_summary(&live).expect("live summary");
-        let certificate = UnifiedSearcher::strict_score_certificate(&plan, &stats);
-        let cert = certificate.as_ref().expect("deferred certificate");
         let mut budget = CandidateBudget::new(&limits);
         let mut meter = MixedWorkMeter::new(
             limits.max_total_work_units(),
@@ -27540,14 +27647,14 @@ mod perf07f_tests {
         // `collect_strict_term_ordinal_body` iterates every segment exactly once
         // in canonical manifest order, which is the prescribed execution order for
         // this fixture (one-document owner first, then the 257-document owner).
-        let result = collect_strict_term_ordinal_body::<true, true>(
+        let result = collect_strict_term_ordinal_body::<false, false>(
             &plan,
             &request,
             &readers,
             &guards,
             &live,
             &expansion,
-            Some(&stats),
+            None,
             &live_summary,
             &map,
             ordinal_field,
@@ -27561,7 +27668,7 @@ mod perf07f_tests {
             &mut compact_hash_audit,
             &mut experiment,
             &mut total_hits,
-            Some(cert),
+            None,
             &NeverCancel,
         );
         let retained = budget.global_bytes();
