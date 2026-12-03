@@ -26863,6 +26863,7 @@ mod perf07f_tests {
                     .expect("exactset row");
                 let observed = fobs::snapshot();
                 assert_eq!(response.total_hits, 8, "{label}: total");
+                assert_eq!(response.hits.len(), 3, "{label}: complete page");
                 for (hit, id) in response.hits.iter().zip(expected.iter()) {
                     assert_eq!(hit.key.as_str(), format!("doc-{id:04}"), "{label}: order");
                     assert_eq!(hit.fields, fields_for(*id), "{label}: projection");
@@ -26874,6 +26875,15 @@ mod perf07f_tests {
                     vec![0usize],
                     "{label}: owned-key fallback"
                 );
+                // The forced-materialized control produces the identical response.
+                let control = {
+                    let _guard = fobs::ForceMaterializedGuard::arm();
+                    UnifiedSearcher::new(&snapshot, &schema, &registry, SearchLimits::default())
+                        .with_topk_duplicate_config(exact_config)
+                        .search(&request, &Budgets::new(), &NeverCancel)
+                        .expect("exactset control")
+                };
+                assert_eq!(response, control, "{label}: control parity");
                 exact_rows += 1;
             }
         }
@@ -27068,7 +27078,8 @@ mod perf07f_tests {
         // The bounded producer must still reject the equal key even though it would
         // lose the Top-K comparison.
         fobs::reset();
-        let mut total_hits = 0u64;
+        // The incoming logical total is consistent with the two seeded candidates.
+        let mut total_hits = 2u64;
         let result = collect_strict_term_ordinal_body::<false, false>(
             &plan,
             &request,
@@ -27119,6 +27130,130 @@ mod perf07f_tests {
         assert_eq!(observed.completed_segments, 0);
         assert_eq!(heap.len(), 2, "the seeded heap is unchanged");
         assert_eq!(budget.global_bytes(), 230, "retained bytes unchanged");
+        // The seeded primary phase completes under a generous cap, which requires the
+        // private accounting copy to be anchored to the retained 230 bytes; the exact
+        // anchored-peak threshold (33125 -> RL(33125,33126)) is proven by the Q04
+        // G300 row using the same fork semantics.
+
+        // The paired reference arm: identical real seeding under the materialized
+        // route returns the same exact typed error.
+        {
+            let materialized = {
+                let _guard = fobs::ForceMaterializedGuard::arm();
+                // Rebuild the same seeded, prepared inputs for the reference arm.
+                let guards = vec![snapshot.open_segment_reader(0).expect("guard")];
+                let reader = guards[0].reader();
+                let map = ordinal_ready_from_preparation(
+                    snapshot
+                        .prepare_keyword_ordinals(ordinal_field, &guards, &NeverCancel)
+                        .expect("ordinal preparation"),
+                )
+                .expect("Ready ordinal map");
+                let readers = vec![reader];
+                let live: Vec<crate::segment::live_docs::LiveDocsView<'_>> = vec![
+                    snapshot
+                        .prepared_effective_live_docs(0, &guards[0])
+                        .expect("live view"),
+                ];
+                let mut preparation =
+                    MixedWorkMeter::new(u64::MAX, u64::MAX, u64::MAX, &NeverCancel);
+                let synth = super::plan::synthetic_query(&plan);
+                let expansion = {
+                    let mut work = SearchWork::shared(&mut preparation);
+                    crate::search::expand::expand_query(
+                        &readers,
+                        &synth,
+                        &generous,
+                        &mut work,
+                        &NeverCancel,
+                    )
+                    .expect("expansion")
+                };
+                let live_summary =
+                    crate::search::score::prepare_live_summary(&live).expect("live summary");
+                let columns = ColumnAccess::open(reader).expect("columns");
+                let bound = columns
+                    .bind_keyword_sort_ordinal(ordinal_field)
+                    .expect("bind")
+                    .expect("ordinal column");
+                let translation = map.bind_segment(&guards[0]).expect("translation");
+                let identity = reader
+                    .bind_key_identity(&NeverCancel)
+                    .expect("binder")
+                    .expect("Ready identity");
+                let mut budget = CandidateBudget::new(&generous);
+                let mut meter = MixedWorkMeter::new(u64::MAX, u64::MAX, u64::MAX, &NeverCancel);
+                let mut scope: Option<SlotMemoryScope<'_>> = None;
+                let mut heap: BinaryHeap<MixedEntry<'_>> = BinaryHeap::new();
+                let mut audit = Some(OrdinalHeapAudit::new());
+                let mut hash_audit = CompactHashAudit::new();
+                let mut experiment = super::d3c::State::for_request(
+                    request.top_k.limit,
+                    TopKDuplicateConfig::default(),
+                    &mut budget,
+                    &mut scope,
+                )
+                .expect("production experiment mode");
+                for doc_id in [256u64, 255] {
+                    consider_compact_ordinal_candidate(
+                        &columns,
+                        reader.schema(),
+                        &request,
+                        doc_id,
+                        0,
+                        0.0,
+                        false,
+                        None,
+                        &bound,
+                        &translation,
+                        &identity,
+                        audit.as_mut().expect("audit"),
+                        &mut hash_audit,
+                        &mut heap,
+                        2,
+                        &mut budget,
+                        &mut scope,
+                        &mut experiment,
+                    )
+                    .expect("reference seed");
+                }
+                let mut total_hits = 2u64;
+                let result = collect_strict_term_ordinal_body::<false, false>(
+                    &plan,
+                    &request,
+                    &readers,
+                    &guards,
+                    &live,
+                    &expansion,
+                    None,
+                    &live_summary,
+                    &map,
+                    ordinal_field,
+                    false,
+                    &generous,
+                    &mut meter,
+                    &mut budget,
+                    &mut scope,
+                    &mut heap,
+                    &mut audit,
+                    &mut hash_audit,
+                    &mut experiment,
+                    &mut total_hits,
+                    None,
+                    &NeverCancel,
+                );
+                (result, budget.global_bytes(), heap.len())
+            };
+            match materialized.0 {
+                Err(SearchError::CorruptIndex { detail }) => assert_eq!(
+                    detail, "duplicate live document key across segments",
+                    "reference arm duplicate diagnosis"
+                ),
+                other => panic!("reference arm: expected the duplicate diagnosis, got {other:?}"),
+            }
+            assert_eq!(materialized.1, 230, "reference retained bytes unchanged");
+            assert_eq!(materialized.2, 2, "reference heap unchanged");
+        }
 
         // Healthy control without seeding: the public request still succeeds.
         let healthy = run_stream(&snapshot, &schema, &request).expect("healthy request");
@@ -27134,14 +27269,13 @@ mod perf07f_tests {
     fn forced_collision_scenario() {
         use crate::segment::reader::b3_forced_hash;
 
-        b3_forced_hash::reset();
         // Ascending rank is descending document id, so the first page holds the
-        // highest ids; force the collision on two documents inside that page.
+        // highest ids; force the collision on two documents inside that page. The
+        // scoped arm restores the previous override set on drop, including unwinds.
         let (_index, snapshot) = stream_index(20);
         let schema = stream_schema();
         let shared = 0xC011_1D1A_u64;
-        b3_forced_hash::set("doc-0019", shared);
-        b3_forced_hash::set("doc-0018", shared);
+        let forced = b3_forced_hash::Scope::arm(&[("doc-0019", shared), ("doc-0018", shared)]);
         // Warm the owner so the fingerprint directory retains the forced values.
         warm(&snapshot, &schema);
         let noscores = stream_request("p", QueryDemand::NoScores, 10);
@@ -27233,7 +27367,11 @@ mod perf07f_tests {
             ),
             other => panic!("expected the duplicate diagnosis, got {other:?}"),
         }
-        b3_forced_hash::reset();
+        drop(forced);
+        assert!(
+            b3_forced_hash::lookup("doc-0019").is_none(),
+            "the forced override is restored on drop"
+        );
     }
 
     /// A document whose key is exactly 100 ASCII `s` characters.

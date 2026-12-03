@@ -352,6 +352,28 @@ pub(crate) mod b3_forced_hash {
     }
 
     /// Force `key` to retain `hash`.
+    /// Scoped arm that restores the previous override set on drop.
+    pub(crate) struct Scope {
+        previous: Vec<(String, u64)>,
+    }
+
+    impl Scope {
+        pub(crate) fn arm(overrides: &[(&str, u64)]) -> Self {
+            let previous = OVERRIDES.with(|cell| cell.borrow().clone());
+            for (key, hash) in overrides {
+                set(key, *hash);
+            }
+            Self { previous }
+        }
+    }
+
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            let previous = std::mem::take(&mut self.previous);
+            OVERRIDES.with(|cell| *cell.borrow_mut() = previous);
+        }
+    }
+
     pub(crate) fn set(key: &str, hash: u64) {
         OVERRIDES.with(|cell| {
             let mut overrides = cell.borrow_mut();
