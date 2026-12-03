@@ -713,20 +713,78 @@ pub(crate) fn cancel_parity(
     schema: &ContractSchema,
     request: &UnifiedRequest,
     label: &str,
+    count_kind: bool,
 ) -> CancelParity {
     use crate::search::SearchError;
+    use crate::search::execute::perf07f_observation as fobs;
 
+    // Route witnesses for the healthy bounded arm.
+    fobs::reset();
     let bounded = CountingCancel::new(u64::MAX);
     let bounded_healthy = run_with(snapshot, schema, request, &bounded)
         .unwrap_or_else(|error| panic!("{label}: healthy bounded request failed: {error:?}"));
     let polls = bounded.polls();
+    let bounded_observed = fobs::snapshot();
+    if count_kind {
+        assert_eq!(
+            bounded_observed.count_admissions, 1,
+            "{label}: one count admission"
+        );
+        assert_eq!(
+            bounded_observed.topk_admissions, 0,
+            "{label}: no Top-K admission"
+        );
+    } else {
+        assert_eq!(
+            bounded_observed.topk_admissions, 1,
+            "{label}: one Top-K admission"
+        );
+        assert_eq!(
+            bounded_observed.key_probe_attempts, 1,
+            "{label}: one key probe"
+        );
+        assert_eq!(
+            bounded_observed.postings_probe_attempts, 1,
+            "{label}: one proof probe"
+        );
+    }
+    assert!(bounded_observed.physical_rows > 0, "{label}: rows decoded");
+    assert_eq!(
+        bounded_observed.decoder_next_calls,
+        bounded_observed.physical_rows + 1,
+        "{label}: P+1 decoder calls"
+    );
+    assert_eq!(bounded_observed.terminal_eofs, 1, "{label}: one real EOF");
+    assert_eq!(
+        bounded_observed.completed_segments, 1,
+        "{label}: one completed segment"
+    );
+    assert_eq!(
+        bounded_observed.materialized_leaf_entries, 0,
+        "{label}: the bounded arm never materializes"
+    );
 
+    // Route witnesses for the forced-materialized arm.
+    fobs::reset();
     let materialized = CountingCancel::new(u64::MAX);
     let materialized_healthy = run_materialized_with(snapshot, schema, request, &materialized)
         .unwrap_or_else(|error| {
             panic!("{label}: healthy forced-materialized request failed: {error:?}")
         });
     let materialized_polls = materialized.polls();
+    let materialized_observed = fobs::snapshot();
+    assert_eq!(
+        materialized_observed.count_admissions, 0,
+        "{label}: control has no count admission"
+    );
+    assert_eq!(
+        materialized_observed.topk_admissions, 0,
+        "{label}: control has no Top-K admission"
+    );
+    assert_eq!(
+        materialized_observed.materialized_leaf_entries, 1,
+        "{label}: the control materializes once"
+    );
 
     assert_eq!(
         polls, materialized_polls,
@@ -835,7 +893,7 @@ pub(crate) fn topk_cancel_parity() -> Vec<CancelParity> {
         )
         .unwrap_or_else(|error| panic!("{label}: warm failed: {error:?}"));
         let request = stream_request("p", QueryDemand::NoScores, 10);
-        receipts.push(cancel_parity(&snapshot, &schema, &request, label));
+        receipts.push(cancel_parity(&snapshot, &schema, &request, label, false));
     }
     // The masked `N != M` case: 13 matches over 30 live documents.
     {
@@ -853,6 +911,7 @@ pub(crate) fn topk_cancel_parity() -> Vec<CancelParity> {
             &schema,
             &request,
             "topk-masked-n-ne-m",
+            false,
         ));
     }
     receipts
@@ -886,9 +945,15 @@ pub(crate) fn count_cancel_parity() -> Vec<CancelParity> {
                 }
             }
             let label = format!("count-{detail}-{geometry}");
+            // Warm a stable real owner before measuring both arms.
+            let _ = run_stream(
+                &snapshot,
+                &schema,
+                &stream_request(field, QueryDemand::Legacy, 10),
+            );
             let request =
                 UnifiedRequest::count_only(stream_request(field, QueryDemand::CountOnly, 0).query);
-            receipts.push(cancel_parity(&snapshot, &schema, &request, &label));
+            receipts.push(cancel_parity(&snapshot, &schema, &request, &label, true));
         }
     }
     receipts
