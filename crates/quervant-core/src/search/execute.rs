@@ -12530,6 +12530,40 @@ mod perf07g_tests {
         );
     }
 
+    /// Recover immediately after a refusal on the same owner and live input.
+    fn assert_same_owner_recovery(
+        reader: &SegmentReader,
+        live: &[bool],
+        expected: u64,
+        work: u64,
+        prefix: u64,
+        label: &str,
+    ) {
+        let arm = run_arm(reader, live, generous(), u64::MAX, u64::MAX);
+        assert_eq!(
+            *arm.result.as_ref().expect(label),
+            expected,
+            "{label}: recovery count"
+        );
+        assert_eq!(arm.work, work, "{label}: recovery work");
+        assert_eq!(arm.scanned, SCANNED, "{label}: recovery scanned");
+        assert_eq!(
+            arm.observations.max_live_prefix_rows, prefix,
+            "{label}: recovery live prefix"
+        );
+        let blocks = match expected {
+            257 => vec![(128, 128), (128, 128), (1, 1)],
+            252 => vec![(128, 126), (128, 126), (1, 0)],
+            _ => panic!("{label}: unsupported literal recovery count {expected}"),
+        };
+        assert_eq!(
+            arm.observations.blocks, blocks,
+            "{label}: recovery physical blocks and live counts"
+        );
+        assert_count_omissions(&arm, label);
+        assert_released(&arm, label);
+    }
+
     // C02 — exact refusal values and same-owner recovery.
     #[test]
     fn perf07g_c02_count_limits_and_same_owner_recovery() {
@@ -12539,9 +12573,23 @@ mod perf07g_tests {
 
         // Scanned occurrences: exact at 513; one under fails on the last physical
         // posting, even when that posting is masked.
-        for (label, live, expected, pending) in [
-            ("all-live scanned", &all_live, 257u64, (256u64, 4096u64)),
-            ("masked scanned", &masked, 252u64, (252, 4032)),
+        for (label, live, expected, work, prefix, pending) in [
+            (
+                "all-live scanned",
+                &all_live,
+                257u64,
+                WORK_ALL_LIVE,
+                128u64,
+                (256u64, 4096u64),
+            ),
+            (
+                "masked scanned",
+                &masked,
+                252u64,
+                WORK_MASKED,
+                126u64,
+                (252, 4032),
+            ),
         ] {
             let arm = run_arm(&reader, live, generous(), u64::MAX, SCANNED);
             assert_eq!(
@@ -12553,19 +12601,28 @@ mod perf07g_tests {
             assert_released(&arm, label);
             let under = run_arm(&reader, live, generous(), u64::MAX, SCANNED - 1);
             assert_refusal_at(&under, SCANNED - 1, SCANNED, 257, pending, label);
+            assert_same_owner_recovery(&reader, live, expected, work, prefix, label);
         }
 
         // Total work: exact at 1541/1534; one under fails with the exact request
         // after every matched leaf reservation.
-        for (label, live, exact, expected, pending) in [
+        for (label, live, exact, expected, prefix, pending) in [
             (
                 "all-live work",
                 &all_live,
                 WORK_ALL_LIVE,
                 257u64,
+                128u64,
                 (257u64, 4112u64),
             ),
-            ("masked work", &masked, WORK_MASKED, 252u64, (252, 4032)),
+            (
+                "masked work",
+                &masked,
+                WORK_MASKED,
+                252u64,
+                126u64,
+                (252, 4032),
+            ),
         ] {
             let arm = run_arm(&reader, live, generous(), exact, u64::MAX);
             assert_eq!(
@@ -12577,6 +12634,7 @@ mod perf07g_tests {
             assert_released(&arm, label);
             let under = run_arm(&reader, live, generous(), exact - 1, u64::MAX);
             assert_refusal_at(&under, exact - 1, exact, 257, pending, label);
+            assert_same_owner_recovery(&reader, live, expected, exact, prefix, label);
         }
 
         // Candidate bytes: exact at 4112/4032; one under fails with the exact
@@ -12584,12 +12642,14 @@ mod perf07g_tests {
         // The masked byte ceiling fails on the 252nd live reservation, while the
         // all-live ceiling fails on the 257th posting: the row literal is the
         // actual row the traversal reached.
-        for (label, live, exact, expected, pending, rows) in [
+        for (label, live, exact, expected, work, prefix, pending, rows) in [
             (
                 "all-live bytes",
                 &all_live,
                 4112u64,
                 257u64,
+                WORK_ALL_LIVE,
+                128u64,
                 (256u64, 4096u64),
                 257u64,
             ),
@@ -12598,6 +12658,8 @@ mod perf07g_tests {
                 &masked,
                 4032u64,
                 252u64,
+                WORK_MASKED,
+                126u64,
                 (251, 4016),
                 255u64,
             ),
@@ -12617,33 +12679,9 @@ mod perf07g_tests {
                 .expect("candidate byte ceiling");
             let under = run_arm(&reader, live, limits, u64::MAX, u64::MAX);
             assert_refusal_at(&under, exact - 1, exact, rows, pending, label);
+            assert_same_owner_recovery(&reader, live, expected, work, prefix, label);
         }
 
-        // Same-owner recovery: the identical immutable owner and prepared live
-        // input still produce the complete count, work and ledger result.
-        for (label, live, expected, work, peak) in [
-            (
-                "all-live recovery",
-                &all_live,
-                257u64,
-                WORK_ALL_LIVE,
-                128u64,
-            ),
-            ("masked recovery", &masked, 252u64, WORK_MASKED, 126u64),
-        ] {
-            let arm = run_arm(&reader, live, generous(), u64::MAX, u64::MAX);
-            assert_eq!(
-                *arm.result.as_ref().expect(label),
-                expected,
-                "{label}: count"
-            );
-            assert_eq!(arm.work, work, "{label}: work");
-            assert_eq!(arm.scanned, SCANNED, "{label}: scanned");
-            assert_eq!(arm.observations.max_live_prefix_rows, peak, "{label}: peak");
-            assert_count_omissions(&arm, label);
-            assert_released(&arm, label);
-        }
-
-        eprintln!("PERF07G C02 arms=14 recovery=2");
+        eprintln!("PERF07G C02 arms=18 recovery=6");
     }
 }

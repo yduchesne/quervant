@@ -30008,14 +30008,14 @@ mod perf07g_tests {
     }
 
     /// Apply the seven literal retention deletions and commit G2.
-    fn commit_g2(index: &Index) -> u64 {
+    fn commit_g2(index: &Index, reason: &str) -> u64 {
         let keys: Vec<DocumentKey> = sparse::SPARSE_DEAD_IDS
             .iter()
             .map(|doc_id| DocumentKey::new(format!("doc-{doc_id:04}")).expect("key"))
             .collect();
         let mut writer = index.writer().expect("writer");
         writer
-            .delete_keys_for_retention(&keys, "perf07g-i01")
+            .delete_keys_for_retention(&keys, reason)
             .expect("delete seven");
         let outcome = writer.commit().expect("commit G2");
         assert_eq!(
@@ -30096,7 +30096,7 @@ mod perf07g_tests {
         assert_eq!(g1_snapshot.segment_count(), 1);
         assert_eq!(g1_snapshot.segments()[0].doc_count(), 771);
         assert_eq!(g1_snapshot.document_count(), 771);
-        commit_g2(&g1_index);
+        commit_g2(&g1_index, "perf07g-q01");
         drop(g1_index);
         let g2_index = Index::open_with_limits(
             Arc::clone(&directory),
@@ -30431,8 +30431,10 @@ mod perf07g_tests {
             .into_doc_freq();
         let (reached, counts) = measure(|| last.advance_with(769, &Polls::new()));
         assert_eq!(
-            reached.expect("warm seek").map(|pair| pair.doc_id),
-            Some(769)
+            reached
+                .expect("warm seek")
+                .map(|pair| (pair.doc_id, pair.freq)),
+            Some((769, 2))
         );
         assert_eq!(
             (
@@ -30491,7 +30493,7 @@ mod perf07g_tests {
         );
 
         // 8. Commit G2 through a new writer on the reopened G1 index.
-        commit_g2(&g1_index);
+        commit_g2(&g1_index, "perf07g-i01");
         drop(g1_index);
         drop(directory);
 
