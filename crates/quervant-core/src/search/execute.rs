@@ -2206,6 +2206,8 @@ pub(crate) mod perf07f_observation {
         pub(crate) postings_probe_attempts: u64,
         /// Ordered collector events with the owner's physical document count.
         pub(crate) segment_events: Vec<(u64, SegmentEvent)>,
+        /// Per-owner committed match counts as `(physical_docs, matches)`.
+        pub(crate) completed_matches: Vec<(u64, u64)>,
         /// Largest initialized live prefix observed in one completed block.
         pub(crate) max_live_block_rows: u64,
         /// Largest initialized live prefix observed immediately after a push.
@@ -2370,6 +2372,10 @@ pub(crate) mod perf07f_observation {
 
     pub(crate) fn record_segment_event(physical_docs: u64, event: SegmentEvent) {
         update(|counts| counts.segment_events.push((physical_docs, event)));
+    }
+
+    pub(crate) fn record_completed_matches(physical_docs: u64, matches: u64) {
+        update(|counts| counts.completed_matches.push((physical_docs, matches)));
     }
 
     pub(crate) fn record_provisional_attempt() {

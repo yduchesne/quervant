@@ -1087,6 +1087,10 @@ impl<'a> UnifiedSearcher<'a> {
                         {
                             perf07f_observation::record_completed_segment();
                             perf07f_observation::record_committed_matches(matched);
+                            perf07f_observation::record_completed_matches(
+                                reader.doc_count(),
+                                matched,
+                            );
                         }
                     }
                     None => {
@@ -2180,6 +2184,10 @@ fn collect_strict_term_ordinal_body<'a, const SCORES: bool, const DEFERRED: bool
                 perf07f_observation::record_segment_event(
                     reader.doc_count(),
                     perf07f_observation::SegmentEvent::Completed,
+                );
+                perf07f_observation::record_completed_matches(
+                    reader.doc_count(),
+                    outcome.matched_count as u64,
                 );
             }
             let _ = &bounded_accept;
@@ -24914,7 +24922,7 @@ mod c2_tests {
 mod perf07f_tests {
     use super::*;
     use crate::analysis::{AnalyzerRegistry, NeverCancel};
-    use crate::contract::document::{DocumentKey, FieldValues};
+    use crate::contract::document::{Document, DocumentKey, FieldValues};
     use crate::contract::value::FieldValue as ContractFieldValue;
     use crate::contract::{QueryDemand, SortDirection, SortField};
     use crate::index::Index;
@@ -26341,61 +26349,51 @@ mod perf07f_tests {
         b3_forced_hash::reset();
     }
 
-    /// Q04: failure never publishes a partial response and the owner recovers.
-    #[test]
-    fn perf07f_q04_multisegment_failure_and_recovery() {
-        let (_index, snapshot) = stream_index(257);
-        let schema = stream_schema();
-        let warm_response = run_stream(
-            &snapshot,
-            &schema,
-            &stream_request("p", QueryDemand::Legacy, 10),
-        )
-        .expect("warm");
-        assert_eq!(warm_response.total_hits, 257);
-
-        let noscores = stream_request("p", QueryDemand::NoScores, 10);
-        let registry = AnalyzerRegistry::builtin();
-        let tight = UnifiedSearcher::new(
-            &snapshot,
-            &schema,
-            &registry,
-            SearchLimits::default()
-                .with_max_total_work_units(300)
-                .expect("valid cap"),
-        );
-        let error = tight
-            .search(&noscores, &Budgets::new(), &NeverCancel)
-            .expect_err("tight request fails");
-        assert!(
-            matches!(error, SearchError::ResourceLimit { .. }),
-            "{error:?}"
-        );
-
-        let recovered = run_stream(&snapshot, &schema, &noscores).expect("recovery");
-        assert_eq!(recovered.total_hits, 257);
-        assert_eq!(recovered.hits.len(), 10);
-
-        // Eager and streamed demands agree on identity and ordering.
-        assert_eq!(
-            warm_response
-                .hits
-                .iter()
-                .map(|hit| hit.key.as_str().to_owned())
-                .collect::<Vec<_>>(),
-            recovered
-                .hits
-                .iter()
-                .map(|hit| hit.key.as_str().to_owned())
-                .collect::<Vec<_>>()
-        );
+    /// A document whose key is exactly 100 ASCII `s` characters.
+    fn q04_seed_document() -> Document {
+        let key = "s".repeat(100);
+        let mut document = Document::new(DocumentKey::new(key).expect("seed key"));
+        for field in ["d", "f", "p"] {
+            document
+                .insert(
+                    field,
+                    FieldValues::Single(FieldValue::Text("common".to_owned())),
+                )
+                .expect("text");
+        }
+        document
+            .insert(
+                "rank",
+                FieldValues::Single(FieldValue::Keyword("z".repeat(100))),
+            )
+            .expect("rank");
+        document
     }
 
-    /// Q05: held PIT, demand siblings and capability preservation.
-    #[test]
-    fn perf07f_q05_pit_demand_and_sibling_preservation() {
-        use std::sync::Arc as StdArc;
+    /// A document with a four-byte key `{id:04}` and `common` once.
+    fn q04_short_key_document(id: usize) -> Document {
+        let mut document = Document::new(DocumentKey::new(format!("{id:04}")).expect("short key"));
+        for field in ["d", "f", "p"] {
+            document
+                .insert(
+                    field,
+                    FieldValues::Single(FieldValue::Text("common".to_owned())),
+                )
+                .expect("text");
+        }
+        document
+            .insert(
+                "rank",
+                FieldValues::Single(FieldValue::Keyword(format!("r{:06}", 512 - id))),
+            )
+            .expect("rank");
+        document
+    }
 
+    /// Build the §8.1 corpus: a 100-byte-key seed, then 257 four-byte-key
+    /// documents, and optionally a two-document tail segment for §8.3.
+    fn q04_index(with_tail: bool) -> (Index, std::sync::Arc<crate::index::ReaderSnapshot>, Schema) {
+        use std::sync::Arc as StdArc;
         let directory: StdArc<dyn crate::storage::Directory> =
             StdArc::new(crate::storage::MemoryDirectory::new());
         let schema = stream_schema();
@@ -26411,101 +26409,941 @@ mod perf07f_tests {
                 limits.clone(),
             )
             .expect("create");
+            {
+                let mut writer = index.writer().expect("writer");
+                writer.insert(q04_seed_document()).expect("seed insert");
+                writer.commit().expect("commit seed");
+            }
+            {
+                let mut writer = index.writer().expect("writer");
+                for id in 0..257usize {
+                    writer
+                        .insert(q04_short_key_document(id))
+                        .expect("short insert");
+                }
+                writer.commit().expect("commit short");
+            }
+            if with_tail {
+                let mut writer = index.writer().expect("writer");
+                for id in 0..2usize {
+                    let mut document =
+                        Document::new(DocumentKey::new(format!("tail-{id:04}")).expect("tail key"));
+                    for field in ["d", "f", "p"] {
+                        document
+                            .insert(
+                                field,
+                                FieldValues::Single(FieldValue::Text("common".to_owned())),
+                            )
+                            .expect("text");
+                    }
+                    document
+                        .insert(
+                            "rank",
+                            FieldValues::Single(FieldValue::Keyword(format!("zz-tail-{id:04}"))),
+                        )
+                        .expect("rank");
+                    writer.insert(document).expect("tail insert");
+                }
+                writer.commit().expect("commit tail");
+            }
+        }
+        let index =
+            Index::open_with_limits(directory, schema.clone(), registry, limits).expect("reopen");
+        let snapshot = index.snapshot();
+        (index, snapshot, schema)
+    }
+
+    fn q04_warm(snapshot: &crate::index::ReaderSnapshot) {
+        for index in 0..snapshot.segment_count() {
+            let guard = snapshot.open_segment_reader(index).expect("guard");
+            let reader = guard.reader();
+            let _ = reader
+                .bind_key_identity(&NeverCancel)
+                .expect("binder")
+                .expect("generous budget");
+            let fid = reader.schema().field_id("p").expect("p");
+            let mut cursor = reader
+                .postings(fid, "common")
+                .expect("open")
+                .expect("term")
+                .into_doc_freq();
+            while cursor.next_with(&NeverCancel).expect("clean").is_some() {}
+        }
+    }
+
+    /// Warm every owner's certified positional proof only (no B3 bind).
+    fn q04_warm_proof(snapshot: &crate::index::ReaderSnapshot) {
+        for index in 0..snapshot.segment_count() {
+            let guard = snapshot.open_segment_reader(index).expect("guard");
+            let reader = guard.reader();
+            let fid = reader.schema().field_id("p").expect("p");
+            let mut cursor = reader
+                .postings(fid, "common")
+                .expect("open")
+                .expect("term")
+                .into_doc_freq();
+            while cursor.next_with(&NeverCancel).expect("clean").is_some() {}
+        }
+    }
+
+    /// Bind one owner's real Ready B3 identity.
+    fn q04_bind(snapshot: &crate::index::ReaderSnapshot, index: usize) {
+        let guard = snapshot.open_segment_reader(index).expect("guard");
+        let reader = guard.reader();
+        assert!(
+            reader
+                .bind_key_identity(&NeverCancel)
+                .expect("binder")
+                .is_some(),
+            "owner {index} becomes Ready"
+        );
+    }
+
+    /// Make one owner's B3 sticky Unavailable through the real refusal probe.
+    fn q04_refuse_b3(snapshot: &crate::index::ReaderSnapshot, index: usize) {
+        let guard = snapshot.open_segment_reader(index).expect("guard");
+        let reader = guard.reader();
+        crate::segment::reader::reset_b3_counters();
+        crate::segment::reader::set_b3_probe(
+            crate::segment::reader::B3Probe::BeforeHashAllocation,
+            || Ok(crate::segment::reader::B3ProbeOutcome::RefuseAllocation),
+        );
+        assert!(
+            reader
+                .bind_key_identity(&NeverCancel)
+                .expect("binder")
+                .is_none(),
+            "owner {index} refuses"
+        );
+        crate::segment::reader::clear_b3_probe();
+    }
+
+    fn q04_request() -> UnifiedRequest {
+        let mut request = stream_request("p", QueryDemand::NoScores, 1);
+        request.projection = Projection::Fields(Vec::new());
+        request
+    }
+
+    /// §8.1 public no-partial-result and recovery, §8.2 mixed admission and the
+    /// §8.3 three-segment canary.
+    fn q04_multisegment_acceptance() {
+        use crate::search::execute::perf07f_observation as fobs;
+
+        let (_index, snapshot, schema) = q04_index(false);
+        assert_eq!(snapshot.segment_count(), 2);
+        let sizes: Vec<u64> = snapshot
+            .segments()
+            .iter()
+            .map(|segment| segment.doc_count())
+            .collect();
+        assert_eq!(sizes, vec![1, 257], "one-document then 257-document owners");
+        q04_warm(&snapshot);
+
+        fobs::reset();
+        c2_observation::reset();
+        let healthy = run_stream(&snapshot, &schema, &q04_request()).expect("healthy request");
+        let observed = fobs::snapshot();
+        assert_eq!(healthy.total_hits, 258, "exact total over both owners");
+        assert_eq!(healthy.hits.len(), 1);
+        assert_eq!(healthy.hits[0].key.as_str(), "0256", "winner key");
+        assert_eq!(
+            observed.completed_matches,
+            vec![(1, 1), (257, 257)],
+            "both genuine owners contribute"
+        );
+        assert_eq!(observed.terminal_eofs, 2, "two real EOFs");
+
+        // §8.1: a scanned cap of 256 refuses with no partial response.
+        let tight = SearchLimits::default()
+            .with_max_scanned_posting_occurrences(256)
+            .expect("valid cap");
+        let registry = AnalyzerRegistry::builtin();
+        let searcher = UnifiedSearcher::new(&snapshot, &schema, &registry, tight);
+        let error = searcher
+            .search(&q04_request(), &Budgets::new(), &NeverCancel)
+            .expect_err("scanned cap refuses the request");
+        match error {
+            SearchError::ResourceLimit { limit, requested } => {
+                assert_eq!((limit, requested), (256, 257), "exact scanned refusal")
+            }
+            other => panic!("expected ResourceLimit(256,257), got {other:?}"),
+        }
+        let recovered = run_stream(&snapshot, &schema, &q04_request()).expect("recovery");
+        assert_eq!(recovered.total_hits, 258);
+        assert_eq!(recovered.hits[0].key.as_str(), "0256");
+
+        // §8.2 case A: only the one-document owner's B3 is Unavailable.
+        {
+            let (_index, snapshot, schema) = q04_index(false);
+            q04_warm_proof(&snapshot);
+            q04_refuse_b3(&snapshot, 0);
+            q04_bind(&snapshot, 1);
+            let builds_before = crate::segment::reader::b3_directory_builds();
+            fobs::reset();
+            c2_observation::reset();
+            let response = run_stream(&snapshot, &schema, &q04_request()).expect("mixed A");
+            let observed = fobs::snapshot();
+            assert_eq!(response.total_hits, 258, "mixed A total");
+            assert_eq!(response.hits[0].key.as_str(), "0256");
+            assert_eq!(
+                observed.completed_matches,
+                vec![(257, 257)],
+                "only the Ready owner streamed: {observed:?}"
+            );
+            assert_eq!(
+                c2_observation::owned_key_fallback_segments(),
+                vec![0usize],
+                "the refused one-document owner used the owned-key fallback"
+            );
+            assert_eq!(
+                crate::segment::reader::b3_directory_builds(),
+                builds_before,
+                "no rebuild on the refused owner during the request"
+            );
+        }
+
+        // §8.2 case B: only the 257-document owner's B3 is Unavailable.
+        {
+            let (_index, snapshot, schema) = q04_index(false);
+            q04_warm_proof(&snapshot);
+            q04_refuse_b3(&snapshot, 1);
+            q04_bind(&snapshot, 0);
+            fobs::reset();
+            c2_observation::reset();
+            let response = run_stream(&snapshot, &schema, &q04_request()).expect("mixed B");
+            let observed = fobs::snapshot();
+            assert_eq!(response.total_hits, 258, "mixed B total");
+            assert_eq!(response.hits[0].key.as_str(), "0256");
+            assert_eq!(
+                observed.completed_matches,
+                vec![(1, 1)],
+                "only the one-document owner streamed: {observed:?}"
+            );
+            assert_eq!(
+                c2_observation::owned_key_fallback_segments(),
+                vec![1usize],
+                "the refused 257-document owner used the owned-key fallback"
+            );
+        }
+
+        // §8.3: a later segment is never entered after an earlier failure.
+        {
+            let (_index, snapshot, schema) = q04_index(true);
+            assert_eq!(snapshot.segment_count(), 3);
+            let sizes: Vec<u64> = snapshot
+                .segments()
+                .iter()
+                .map(|segment| segment.doc_count())
+                .collect();
+            assert_eq!(sizes, vec![1, 257, 2], "1 / 257 / 2 physical sizes");
+            q04_warm(&snapshot);
+            let tight = SearchLimits::default()
+                .with_max_scanned_posting_occurrences(257)
+                .expect("valid cap");
+            let registry = AnalyzerRegistry::builtin();
+            let searcher = UnifiedSearcher::new(&snapshot, &schema, &registry, tight);
+            fobs::reset();
+            let error = searcher
+                .search(&q04_request(), &Budgets::new(), &NeverCancel)
+                .expect_err("second owner fails");
+            match error {
+                SearchError::ResourceLimit { limit, requested } => {
+                    assert_eq!((limit, requested), (257, 258), "exact second-owner refusal")
+                }
+                other => panic!("expected ResourceLimit(257,258), got {other:?}"),
+            }
+            let observed = fobs::snapshot();
+            assert_eq!(
+                observed.completed_matches,
+                vec![(1, 1)],
+                "the first owner completed before the failure"
+            );
+            assert!(
+                !observed.segment_events.iter().any(|(size, _)| *size == 2),
+                "the third segment is never entered: {:?}",
+                observed.segment_events
+            );
+            let recovered =
+                run_stream(&snapshot, &schema, &q04_request()).expect("canary recovery");
+            assert_eq!(
+                recovered.total_hits, 260,
+                "recovery total over three owners"
+            );
+            assert_eq!(recovered.hits[0].key.as_str(), "0256");
+        }
+    }
+
+    /// Q04: genuine multisegment accounting, admission and failure.
+    #[test]
+    fn perf07f_q04_multisegment_failure_and_recovery() {
+        q04_multisegment_acceptance();
+    }
+
+    /// One Q05 view expectation.
+    struct Q05View {
+        label: &'static str,
+        generation: u64,
+        /// Ascending-rank matching ids, in order.
+        ids: Vec<u64>,
+        n: u64,
+        df: u64,
+        total_length: u64,
+        text: fn(u64) -> String,
+        tf_dl: fn(u64) -> (u64, u64),
+    }
+
+    fn q05_view(label: &'static str, generation: u64) -> Q05View {
+        match label {
+            "g1" => Q05View {
+                label,
+                generation,
+                ids: (0..=256u64).rev().collect(),
+                n: 257,
+                df: 257,
+                total_length: 513,
+                text: |id| vec!["common"; (1 + id % 3) as usize].join(" "),
+                tf_dl: |id| (1 + id % 3, 1 + id % 3),
+            },
+            _ => Q05View {
+                label,
+                generation,
+                ids: std::iter::once(257u64)
+                    .chain((1..=254u64).rev().filter(|id| !matches!(id, 127 | 128)))
+                    .collect(),
+                n: 254,
+                df: 253,
+                total_length: 508,
+                text: |id| {
+                    if id == 257 {
+                        "common common common".to_owned()
+                    } else {
+                        vec!["common"; (1 + id % 3) as usize].join(" ")
+                    }
+                },
+                tf_dl: |id| {
+                    if id == 257 {
+                        (3, 3)
+                    } else {
+                        (1 + id % 3, 1 + id % 3)
+                    }
+                },
+            },
+        }
+    }
+
+    fn q05_fields(view: &Q05View, id: u64) -> Vec<(String, FieldValues)> {
+        let text = (view.text)(id);
+        vec![
+            (
+                "d".to_owned(),
+                FieldValues::Single(FieldValue::Text(text.clone())),
+            ),
+            (
+                "f".to_owned(),
+                FieldValues::Single(FieldValue::Text(text.clone())),
+            ),
+            ("p".to_owned(), FieldValues::Single(FieldValue::Text(text))),
+            (
+                "rank".to_owned(),
+                FieldValues::Single(FieldValue::Keyword(format!("r{:06}", 512 - id))),
+            ),
+        ]
+    }
+
+    /// Verify one full Q05 view: Legacy + NoScores K10, CountOnly, continuation.
+    fn q05_verify_view(
+        snapshot: &crate::index::ReaderSnapshot,
+        schema: &Schema,
+        view: &Q05View,
+    ) -> crate::search::UnifiedResponse {
+        let mut first_legacy = None;
+        for demand in [QueryDemand::Legacy, QueryDemand::NoScores] {
+            let request = q02_request(10, true, demand);
+            perf07f_observation::reset();
+            let response = run_stream(snapshot, schema, &request)
+                .unwrap_or_else(|error| panic!("{}: {demand:?}: {error:?}", view.label));
+            let label = format!("{}-{demand:?}", view.label);
+            assert_eq!(
+                response.generation,
+                Some(view.generation),
+                "{label}: generation"
+            );
+            assert_eq!(response.view_ordinal, 0, "{label}: view");
+            assert_eq!(response.total_hits, view.df, "{label}: total");
+            assert_eq!(response.hits.len(), 10, "{label}: page");
+            for (index, hit) in response.hits.iter().enumerate() {
+                let id = view.ids[index];
+                assert_eq!(hit.key.as_str(), format!("doc-{id:04}"), "{label}: order");
+                assert_eq!(hit.fields, q05_fields(view, id), "{label}: projection");
+                match demand {
+                    QueryDemand::NoScores => assert_eq!(hit.score, None, "{label}"),
+                    _ => {
+                        let (tf, dl) = (view.tf_dl)(id);
+                        let expected = crate::search::perf07f_support::bm25_oracle(
+                            tf,
+                            dl,
+                            view.df,
+                            view.n,
+                            view.total_length,
+                        );
+                        assert_eq!(
+                            hit.score.expect("scored").to_bits(),
+                            expected.to_bits(),
+                            "{label}: score bits"
+                        );
+                    }
+                }
+            }
+            // The cursor binds this view, its last key and the rank value.
+            let cursor = response.next_cursor.as_ref().expect("token");
+            assert_eq!(cursor.snapshot_binding(), snapshot.binding_id());
+            let last = view.ids[9];
+            assert_eq!(cursor.last_key().as_str(), format!("doc-{last:04}"));
+            assert_eq!(
+                cursor.last_sort_values(),
+                &[crate::search::SortValue::Value(FieldValue::Keyword(
+                    format!("r{:06}", 512 - last)
+                ))]
+            );
+            assert_eq!(cursor.last_score(), None, "{label}: field-sorted cursor");
+            // Authentic continuation on the same pinned snapshot.
+            let mut second = request.clone();
+            second.after = response.next_cursor.clone();
+            let page2 = run_stream(snapshot, schema, &second).expect("second page");
+            let expected2: Vec<u64> = view.ids[10..20].to_vec();
+            assert_eq!(page2.hits.len(), 10, "{label}: second page");
+            for (hit, id) in page2.hits.iter().zip(expected2.iter()) {
+                assert_eq!(
+                    hit.key.as_str(),
+                    format!("doc-{id:04}"),
+                    "{label}: page2 order"
+                );
+            }
+            if demand == QueryDemand::Legacy {
+                first_legacy = Some(response.clone());
+            }
+            // Control parity on the same pinned owner.
+            let control = {
+                let _guard = perf07f_observation::ForceMaterializedGuard::arm();
+                run_stream(snapshot, schema, &request).expect("control")
+            };
+            assert_eq!(response, control, "{label}: control parity");
+            let control2 = {
+                let _guard = perf07f_observation::ForceMaterializedGuard::arm();
+                run_stream(snapshot, schema, &second).expect("control page2")
+            };
+            assert_eq!(page2, control2, "{label}: page2 control parity");
+        }
+        // CountOnly on d/f/p returns the same exact total.
+        for field in ["d", "f", "p"] {
+            let request =
+                UnifiedRequest::count_only(stream_request(field, QueryDemand::CountOnly, 0).query);
+            perf07f_observation::reset();
+            let response = run_stream(snapshot, schema, &request).expect("count");
+            assert_eq!(
+                response.total_hits, view.df,
+                "{}: {field} count",
+                view.label
+            );
+            assert!(response.hits.is_empty());
+            assert!(response.next_cursor.is_none());
+            let observed = perf07f_observation::snapshot();
+            assert_eq!(
+                observed.count_admissions,
+                snapshot.segment_count() as u64,
+                "{}: {field} count is F-routed once per segment",
+                view.label
+            );
+            assert_eq!(observed.topk_admissions, 0, "{}: {field}", view.label);
+            assert_eq!(observed.key_probe_attempts, 0, "{}: {field}", view.label);
+            assert_eq!(
+                observed.materialized_leaf_entries, 0,
+                "{}: {field}",
+                view.label
+            );
+        }
+        first_legacy.expect("legacy response")
+    }
+
+    /// §8.5: assert that a naturally excluded request performed no bounded
+    /// execution at all.
+    fn assert_no_bounded_execution(label: &str) {
+        use crate::search::execute::perf07f_observation as fobs;
+        let observed = fobs::snapshot();
+        assert_eq!(observed.count_admissions, 0, "{label}: no count admission");
+        assert_eq!(observed.topk_admissions, 0, "{label}: no Top-K admission");
+        assert_eq!(observed.key_probe_attempts, 0, "{label}: no key probe");
+        assert_eq!(
+            observed.postings_probe_attempts, 0,
+            "{label}: no postings probe"
+        );
+        assert_eq!(observed.decoder_creations, 0, "{label}: no decoder");
+        assert_eq!(observed.decoder_next_calls, 0, "{label}: no next call");
+        assert_eq!(observed.physical_rows, 0, "{label}: no rows");
+        assert!(observed.blocks.is_empty(), "{label}: no blocks");
+        assert_eq!(observed.max_live_prefix_rows, 0, "{label}: no prefix");
+        assert_eq!(observed.terminal_eofs, 0, "{label}: no EOF");
+        assert_eq!(observed.provisional_attempts, 0, "{label}: no provisional");
+        assert_eq!(observed.tail_callbacks, 0, "{label}: no tail");
+        assert_eq!(observed.primary_barriers, 0, "{label}: no barrier");
+        assert_eq!(
+            observed.completed_segments, 0,
+            "{label}: no completed segment"
+        );
+        assert_eq!(
+            observed.committed_matches, 0,
+            "{label}: no committed matches"
+        );
+    }
+
+    /// Warm every owner's real B3 identity and certified positional proof.
+    fn q05_warm(snapshot: &crate::index::ReaderSnapshot) {
+        for index in 0..snapshot.segment_count() {
+            let guard = snapshot.open_segment_reader(index).expect("guard");
+            let reader = guard.reader();
+            let _ = reader
+                .bind_key_identity(&NeverCancel)
+                .expect("binder")
+                .expect("generous budget");
+            let fid = reader.schema().field_id("p").expect("p");
+            let mut cursor = reader
+                .postings(fid, "common")
+                .expect("open")
+                .expect("term")
+                .into_doc_freq();
+            while cursor.next_with(&NeverCancel).expect("clean").is_some() {}
+        }
+    }
+
+    /// The §8.4/§8.5 exact lifecycle.
+    fn q05_lifecycle() {
+        use std::sync::Arc as StdArc;
+
+        let directory: StdArc<dyn crate::storage::Directory> =
+            StdArc::new(crate::storage::MemoryDirectory::new());
+        let schema = stream_schema();
+        let registry = AnalyzerRegistry::builtin();
+        let limits = crate::index::IndexLimits::new()
+            .with_max_pending_docs(100_000)
+            .with_max_pending_bytes(64 * 1024 * 1024);
+
+        // G1: 257 documents, one commit, one segment.
+        {
+            let index = Index::create_with_limits(
+                StdArc::clone(&directory),
+                schema.clone(),
+                registry.clone(),
+                limits.clone(),
+            )
+            .expect("create");
             let mut writer = index.writer().expect("writer");
-            for position in 0..257 {
+            for position in 0..257usize {
                 writer.insert(stream_document(position)).expect("insert");
             }
-            writer.commit().expect("commit");
+            let outcome = writer.commit().expect("commit g1");
+            assert_eq!((outcome.generation, outcome.documents), (1, 257));
         }
-        let held_index = Index::open_with_limits(
+        let g1_index = Index::open_with_limits(
             StdArc::clone(&directory),
             schema.clone(),
             registry.clone(),
             limits.clone(),
         )
-        .expect("open held");
-        let snapshot = held_index.snapshot();
-        let held_before = run_stream(
-            &snapshot,
-            &schema,
-            &stream_request("p", QueryDemand::Legacy, 10),
-        )
-        .expect("held PIT before mutation");
-        assert_eq!(held_before.total_hits, 257);
+        .expect("open g1");
+        let g1_pit = g1_index.pin().expect("pin g1");
+        let g1_snapshot = StdArc::clone(g1_pit.snapshot());
+        q05_warm(&g1_snapshot);
+        let g1_view = q05_view("g1", 1);
+        let g1_response = q05_verify_view(&g1_snapshot, &schema, &g1_view);
+        let g1_token = g1_response.next_cursor.clone().expect("G1 token");
 
-        // Mutate through a new generation by inserting one new document.
+        // G2: delete 127/128/255/256, replace key0 with `other`, insert key257.
         {
-            let mut writer = held_index.writer().expect("writer");
-            writer.insert(stream_document(300)).expect("insert");
-            writer.commit().expect("commit mutation");
+            let mut writer = g1_index.writer().expect("writer");
+            writer
+                .delete_keys_for_retention(
+                    &[127u64, 128, 255, 256]
+                        .iter()
+                        .map(|id| DocumentKey::new(format!("doc-{id:04}")).expect("key"))
+                        .collect::<Vec<_>>(),
+                    "perf07f-q05",
+                )
+                .expect("delete four");
+            let mut replaced = stream_document(0);
+            for field in ["d", "f", "p"] {
+                replaced
+                    .insert(
+                        field,
+                        FieldValues::Single(FieldValue::Text("other".to_owned())),
+                    )
+                    .expect("text");
+            }
+            writer
+                .apply(crate::contract::document::MutationRequest::upsert(replaced))
+                .expect("upsert doc-0000");
+            let mut inserted = stream_document(257);
+            for field in ["d", "f", "p"] {
+                inserted
+                    .insert(
+                        field,
+                        FieldValues::Single(FieldValue::Text("common common common".to_owned())),
+                    )
+                    .expect("text");
+            }
+            writer.insert(inserted).expect("insert doc-0257");
+            writer.commit().expect("commit g2");
         }
-        let reopened = Index::open_with_limits(
+        let g2_index = Index::open_with_limits(
             StdArc::clone(&directory),
             schema.clone(),
             registry.clone(),
-            limits,
+            limits.clone(),
         )
-        .expect("reopen");
-        let fresh = reopened.snapshot();
-        let after = run_stream(
-            &fresh,
-            &schema,
-            &stream_request("p", QueryDemand::NoScores, 10),
-        )
-        .expect("fresh snapshot");
-        assert_eq!(after.total_hits, 258, "the fresh snapshot sees the insert");
-        let held_after = run_stream(
-            &snapshot,
-            &schema,
-            &stream_request("p", QueryDemand::Legacy, 10),
-        )
-        .expect("held PIT after mutation");
-        assert_eq!(held_after.total_hits, held_before.total_hits);
+        .expect("open g2");
+        assert_eq!(g2_index.generation(), Some(2));
+        let g2_pit = g2_index.pin().expect("pin g2");
+        let g2_snapshot = StdArc::clone(g2_pit.snapshot());
+        assert_eq!(g2_snapshot.segment_count(), 2, "two genuine segments");
+        let sizes: Vec<u64> = g2_snapshot
+            .segments()
+            .iter()
+            .map(|segment| segment.doc_count())
+            .collect();
+        assert_eq!(sizes, vec![257, 2], "owners identified by physical size");
+        q05_warm(&g2_snapshot);
+
+        // Per-owner F witness: 252 + 1 matches over 257 + 1 physical common rows.
+        let g2_view = q05_view("g2", 2);
+        let request = q02_request(10, true, QueryDemand::NoScores);
+        perf07f_observation::reset();
+        let streamed = run_stream(&g2_snapshot, &schema, &request).expect("G2 Top-K");
+        let observed = perf07f_observation::snapshot();
+        assert_eq!(streamed.total_hits, 253, "G2 total");
         assert_eq!(
-            held_after
+            observed.completed_matches,
+            vec![(257, 252), (2, 1)],
+            "the two Ready owners contribute 252 + 1"
+        );
+        assert_eq!(
+            observed.segment_events,
+            vec![
+                (257, perf07f_observation::SegmentEvent::ColumnBound),
+                (257, perf07f_observation::SegmentEvent::TopKAdmitted),
+                (257, perf07f_observation::SegmentEvent::BinderRan),
+                (257, perf07f_observation::SegmentEvent::Completed),
+                (2, perf07f_observation::SegmentEvent::ColumnBound),
+                (2, perf07f_observation::SegmentEvent::TopKAdmitted),
+                (2, perf07f_observation::SegmentEvent::BinderRan),
+                (2, perf07f_observation::SegmentEvent::Completed),
+            ],
+            "both Ready owners stream in canonical order"
+        );
+        assert_eq!(observed.terminal_eofs, 2, "two real EOFs");
+        assert_eq!(observed.primary_barriers, 2);
+        assert_eq!(observed.completed_segments, 2);
+        assert_eq!(observed.physical_rows, 258, "257 + 1 physical common rows");
+        assert_eq!(observed.materialized_leaf_entries, 0);
+        // Both count details stream per owner as well.
+        for field in ["d", "f"] {
+            perf07f_observation::reset();
+            let response = run_stream(
+                &g2_snapshot,
+                &schema,
+                &UnifiedRequest::count_only(stream_request(field, QueryDemand::CountOnly, 0).query),
+            )
+            .expect("G2 count");
+            assert_eq!(response.total_hits, 253, "G2 count {field}");
+            let observed = perf07f_observation::snapshot();
+            assert_eq!(
+                observed.completed_matches,
+                vec![(257, 252), (2, 1)],
+                "G2 count {field} per-owner split"
+            );
+            assert_eq!(observed.terminal_eofs, 2, "G2 count {field}: two EOFs");
+        }
+        let g2_response = q05_verify_view(&g2_snapshot, &schema, &g2_view);
+        assert_eq!(
+            g2_response
                 .hits
                 .iter()
                 .map(|hit| hit.key.as_str().to_owned())
                 .collect::<Vec<_>>(),
-            held_before
+            vec![
+                "doc-0257", "doc-0254", "doc-0253", "doc-0252", "doc-0251", "doc-0250", "doc-0249",
+                "doc-0248", "doc-0247", "doc-0246"
+            ],
+            "G2 ascending first ten"
+        );
+
+        // §8.5 sibling routes on G2: all naturally excluded from F.
+        q05_siblings(&g2_snapshot, &schema, &g2_index);
+        // An old G1 token on the G2 snapshot is still the stale-PIT error.
+        let mut stale = q02_request(10, true, QueryDemand::Legacy);
+        stale.after = Some(g1_token);
+        let registry2 = AnalyzerRegistry::builtin();
+        let searcher =
+            UnifiedSearcher::new(&g2_snapshot, &schema, &registry2, SearchLimits::default());
+        assert!(matches!(
+            searcher.search(&stale, &Budgets::new(), &NeverCancel),
+            Err(SearchError::Query(
+                crate::contract::error::QueryError::InvalidQuery(
+                    crate::contract::error::InvalidQueryReason::CursorPitMismatch
+                )
+            ))
+        ));
+
+        // Compaction: G3 with one 254-document owner, then an ordinary no-op.
+        {
+            let mut writer = g2_index.writer().expect("writer");
+            let merged = writer.compact().expect("compact");
+            assert_eq!(
+                (
+                    merged.generation,
+                    merged.documents,
+                    merged.segments_merged,
+                    merged.no_op
+                ),
+                (3, 254, 2, false)
+            );
+            let noop = writer.commit().expect("no-op after compact");
+            assert_eq!(
+                (
+                    noop.generation,
+                    noop.documents,
+                    noop.segments_added,
+                    noop.no_op
+                ),
+                (3, 0, 0, true)
+            );
+        }
+        let g3_index = Index::open_with_limits(
+            StdArc::clone(&directory),
+            schema.clone(),
+            registry.clone(),
+            limits.clone(),
+        )
+        .expect("open g3");
+        let g3_snapshot = g3_index.snapshot();
+        assert_eq!(g3_snapshot.generation(), Some(3));
+        assert_eq!(g3_snapshot.segment_count(), 1);
+        assert_eq!(g3_snapshot.segments()[0].doc_count(), 254);
+        q05_warm(&g3_snapshot);
+        let g3_view = q05_view("g3", 3);
+        let _ = q05_verify_view(&g3_snapshot, &schema, &g3_view);
+        // Compacted decodes 253 common postings, not 254 documents.
+        perf07f_observation::reset();
+        let _ = run_stream(&g3_snapshot, &schema, &request).expect("G3 Top-K");
+        assert_eq!(perf07f_observation::snapshot().physical_rows, 253);
+
+        // Held G1 replay after both mutations and compaction.
+        let mut replay = run_stream(
+            &g1_snapshot,
+            &schema,
+            &q02_request(10, true, QueryDemand::Legacy),
+        )
+        .expect("held G1");
+        let replay_token = replay.next_cursor.clone();
+        assert_eq!(replay.generation, Some(1));
+        assert_eq!(replay.total_hits, 257);
+        assert_eq!(
+            replay
                 .hits
                 .iter()
                 .map(|hit| hit.key.as_str().to_owned())
+                .collect::<Vec<_>>(),
+            (247..=256u64)
+                .rev()
+                .map(|id| format!("doc-{id:04}"))
                 .collect::<Vec<_>>()
         );
+        replay.next_cursor = replay_token;
+    }
 
-        // CountOnly streams for p, f and d; the true Docs demand keeps its exact
-        // capability error.
-        for field in ["p", "f", "d"] {
-            let count =
-                UnifiedRequest::count_only(stream_request(field, QueryDemand::CountOnly, 0).query);
-            let response = run_stream(&fresh, &schema, &count).expect("count");
-            assert!(response.hits.is_empty());
-            assert!(response.next_cursor.is_none());
-        }
-        let docs_legacy = stream_request("d", QueryDemand::Legacy, 10);
+    /// §8.5: the fixed sibling requests and capability boundaries on G2.
+    fn q05_siblings(snapshot: &crate::index::ReaderSnapshot, schema: &Schema, index: &Index) {
+        use crate::search::execute::perf07f_observation as fobs;
         let registry = AnalyzerRegistry::builtin();
-        let searcher = UnifiedSearcher::new(&fresh, &schema, &registry, SearchLimits::default());
-        let capability = searcher
-            .search(&docs_legacy, &Budgets::new(), &NeverCancel)
-            .expect_err("Docs cannot be scored");
-        assert!(
-            matches!(capability, SearchError::Query(_)),
-            "true Docs Legacy keeps its typed capability error: {capability:?}"
-        );
 
-        // Cursor continuation still uses the existing generic continuation path.
-        let first_page = run_stream(
-            &fresh,
-            &schema,
-            &stream_request("p", QueryDemand::NoScores, 100),
+        // LEX: the direct relevance API.
+        fobs::reset();
+        let lexical = crate::search::LexicalSearcher::new(
+            snapshot,
+            schema,
+            &registry,
+            SearchLimits::default(),
         )
-        .expect("first page");
-        assert_eq!(first_page.hits.len(), 100);
-        let token = first_page.next_cursor.expect("continuation token");
-        let mut continued = stream_request("p", QueryDemand::NoScores, 100);
-        continued.after = Some(token);
-        let second_page = run_stream(&fresh, &schema, &continued).expect("second page");
-        assert_eq!(second_page.hits.len(), 100);
+        .search(
+            &Query::Term {
+                field: "p".to_owned(),
+                value: FieldValue::Text("common".to_owned()),
+            },
+            TopK { limit: 3 },
+            &Budgets::new(),
+            &NeverCancel,
+        )
+        .expect("lexical search");
+        assert_eq!(lexical.total_hits, 253, "LEX total");
+        assert_eq!(lexical.generation, Some(2));
+        assert_eq!(lexical.view_ordinal, 0);
+        assert_eq!(
+            lexical
+                .hits
+                .iter()
+                .map(|hit| hit.key.as_str().to_owned())
+                .collect::<Vec<_>>(),
+            vec!["doc-0002", "doc-0005", "doc-0008"],
+            "LEX relevance order"
+        );
+        for hit in &lexical.hits {
+            let id: u64 = hit
+                .key
+                .as_str()
+                .trim_start_matches("doc-")
+                .parse()
+                .expect("id");
+            let expected = crate::search::perf07f_support::bm25_oracle(3, 3, 253, 254, 508);
+            assert_eq!(
+                hit.score.to_bits(),
+                expected.to_bits(),
+                "LEX score bits for doc-{id:04}"
+            );
+        }
+        assert_no_bounded_execution("LEX");
+
+        // SELECT: exact and refusing complete-key selection.
+        fobs::reset();
+        let searcher = UnifiedSearcher::new(snapshot, schema, &registry, SearchLimits::default());
+        match searcher
+            .select_keys(
+                &Query::Term {
+                    field: "p".to_owned(),
+                    value: FieldValue::Text("common".to_owned()),
+                },
+                253,
+                &Budgets::new(),
+                &NeverCancel,
+            )
+            .expect("select exact")
+        {
+            crate::search::CompleteKeySelection::Complete(keys) => {
+                assert_eq!(keys.len(), 253, "SELECT exact count");
+                let ids: Vec<u64> = keys
+                    .iter()
+                    .map(|key| key.as_str().trim_start_matches("doc-").parse().expect("id"))
+                    .collect();
+                let mut expected: Vec<u64> =
+                    (1..=254u64).filter(|id| !matches!(id, 127 | 128)).collect();
+                expected.push(257);
+                expected.sort_unstable();
+                assert_eq!(ids, expected, "SELECT ascending complete keys");
+                assert!(!ids.contains(&0), "key0 is live but does not match common");
+                for excluded in [127u64, 128, 255, 256] {
+                    assert!(!ids.contains(&excluded), "deleted id excluded");
+                }
+            }
+            other => panic!("expected a complete selection, got {other:?}"),
+        }
+        assert_no_bounded_execution("SELECT exact");
+        fobs::reset();
+        match searcher
+            .select_keys(
+                &Query::Term {
+                    field: "p".to_owned(),
+                    value: FieldValue::Text("common".to_owned()),
+                },
+                252,
+                &Budgets::new(),
+                &NeverCancel,
+            )
+            .expect("select refusal")
+        {
+            crate::search::CompleteKeySelection::LimitExceeded { limit, matched } => {
+                assert_eq!((limit, matched), (252, 253), "SELECT refusal payload");
+            }
+            other => panic!("expected LimitExceeded, got {other:?}"),
+        }
+        assert_no_bounded_execution("SELECT refusal");
+
+        // CAP-DOCS: true Docs cannot be scored.
+        fobs::reset();
+        let docs_legacy = q02_request(10, true, QueryDemand::Legacy);
+        let docs_legacy = UnifiedRequest {
+            sort: docs_legacy.sort.clone(),
+            projection: docs_legacy.projection.clone(),
+            ..UnifiedRequest::new(
+                Query::Term {
+                    field: "d".to_owned(),
+                    value: FieldValue::Text("common".to_owned()),
+                },
+                TopK { limit: 10 },
+            )
+        };
+        match searcher.search(&docs_legacy, &Budgets::new(), &NeverCancel) {
+            Err(SearchError::Query(crate::contract::error::QueryError::InvalidQuery(
+                crate::contract::error::InvalidQueryReason::UnsupportedPostingsDetail {
+                    field,
+                    required,
+                    available,
+                },
+            ))) => {
+                assert_eq!(field, "d");
+                assert_eq!(
+                    required,
+                    crate::contract::schema::PostingsDetail::DocsAndFreqs
+                );
+                assert_eq!(available, crate::contract::schema::PostingsDetail::Docs);
+            }
+            other => panic!("CAP-DOCS: expected the capability error, got {other:?}"),
+        }
+        assert_no_bounded_execution("CAP-DOCS");
+
+        // CAP-PHRASE: fields d/f x three demands.
+        for field in ["d", "f"] {
+            let available = if field == "d" {
+                crate::contract::schema::PostingsDetail::Docs
+            } else {
+                crate::contract::schema::PostingsDetail::DocsAndFreqs
+            };
+            for demand in [
+                QueryDemand::Legacy,
+                QueryDemand::NoScores,
+                QueryDemand::CountOnly,
+            ] {
+                let phrase = Query::Phrase {
+                    field: field.to_owned(),
+                    terms: vec!["common".to_owned(), "common".to_owned()],
+                };
+                let request = if demand == QueryDemand::CountOnly {
+                    UnifiedRequest::count_only(phrase)
+                } else {
+                    let mut request = q02_request(10, true, demand);
+                    request.query = phrase;
+                    request
+                };
+                fobs::reset();
+                match searcher.search(&request, &Budgets::new(), &NeverCancel) {
+                    Err(SearchError::Query(crate::contract::error::QueryError::InvalidQuery(
+                        crate::contract::error::InvalidQueryReason::UnsupportedPostingsDetail {
+                            field: actual_field,
+                            required,
+                            available: actual_available,
+                        },
+                    ))) => {
+                        assert_eq!(actual_field, field);
+                        assert_eq!(required, crate::contract::schema::PostingsDetail::Positions);
+                        assert_eq!(actual_available, available);
+                    }
+                    other => panic!("CAP-PHRASE {field} {demand:?}: got {other:?}"),
+                }
+                assert_no_bounded_execution(&format!("CAP-PHRASE {field} {demand:?}"));
+            }
+        }
+        let _ = index;
+    }
+
+    /// Q05: exact G1 -> G2 -> compact -> held-PIT lifecycle and siblings.
+    #[test]
+    fn perf07f_q05_pit_demand_and_sibling_preservation() {
+        q05_lifecycle();
     }
 }
