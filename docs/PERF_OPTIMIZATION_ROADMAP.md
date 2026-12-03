@@ -1030,10 +1030,10 @@ schedule; the real RustFS `perf07f_rf01...` body passes against the pinned image
 with provider segment-request pairs `(1,1)`, `(2,2)`, `(1,1)`; the literal §5.3
 strict logical boundaries and the §5.5 PF01–PF08 paired-fault schedule (including
 the real candidate-byte refusal) pass through the private evaluator. Both pinned
-toolchains, both feature regimes, whole-workspace Lines coverage 94.25% default /
-93.92% all-features, docs and benchmark-adapter QA pass on the frozen candidate
-`7d6e563f6998bccb8af1938ad30395a43ab13f46` (tree
-`45c92c855840d2d2ec6c7833b69c263856633b00`). A forced document-key fingerprint
+toolchains, both feature regimes, whole-workspace Lines coverage 94.45% default /
+94.13% all-features, docs and benchmark-adapter QA pass on the frozen candidate
+`e38b6c3c67da5070edf14b4a0d3a01c5d8097669` (tree
+`bdfb7e94856c57ed10010c20e59d074eb608afce`). A forced document-key fingerprint
 collision is resolved by full raw-key comparison through the bounded F path with
 a response identical to the materialized control; the B and B3 contention and
 poison histories assert ordinary admission misses plus the exact canonical

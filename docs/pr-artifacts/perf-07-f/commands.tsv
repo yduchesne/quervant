@@ -3,7 +3,7 @@ B0	cargo +stable test -p quervant-core --lib perf07e_q08_lexical_api_and_route_p
 T01	cargo +stable test -p quervant-core --lib perf07f_ -- --nocapture --test-threads=1	PASS (12 selected, 12 passed, 0 failed/ignored)	exact 12 frozen suffixes
 T02	cargo +stable test -p quervant-core --lib perf07f_ -- --nocapture --test-threads=8	PASS (12 selected, 12 passed)	same selection
 T03	cargo +stable test -p quervant-core --test perf06_c2_physical perf07f_i01_real_fs_bounded_execution_lifecycle -- --exact --nocapture --test-threads=1	PASS (1 selected, 1 passed)	PERF07F_I01_PASS successes=48 hit_checks=1260 token_checks=32 capability_errors=4 stale_errors=1
-T04	cargo +stable test -p quervant-core --all-features --test pr15g_b_rustfs -- --ignored --nocapture --test-threads=1	PASS (7 passed)	PERF07F_RF01_PASS pairs=(1,1),(2,2),(1,1)
+T04	cargo +stable test -p quervant-core --all-features --test pr15g_b_rustfs -- --ignored --nocapture --test-threads=1	PASS (7 passed)	PERF07F_RF01_PASS pairs=(1,1),(2,2),(1,1); stale-token provider delta 0
 T05	cargo +stable test -p quervant-core --all-features --test perf06_b1_rustfs -- --ignored --nocapture --test-threads=1	PASS (1 passed)	PERF06_B1_R01_PASS
 T06	cargo +stable test -p quervant-core --all-features --test pr13_remote_proxy -- --ignored --nocapture --test-threads=1	PASS (7 passed)	h06-h12
 QA01	cargo +stable fmt --all -- --check	PASS	-
@@ -16,8 +16,8 @@ QA07	cargo +stable test --workspace --all-targets	PASS (0 failures)	quervant-cor
 QA08	cargo +stable test --workspace --all-targets --all-features	PASS (0 failures)	-
 QA09	cargo +1.85.0 test --workspace --all-targets	PASS (0 failures)	-
 QA10	cargo +1.85.0 test --workspace --all-targets --all-features	PASS (0 failures)	-
-QA11	cargo +stable llvm-cov --workspace --all-targets --fail-under-lines 85	PASS	Lines 94.25% (Regions 94.56%, Functions 88.87%)
-QA12	cargo +stable llvm-cov --workspace --all-targets --all-features --fail-under-lines 85	PASS	Lines 93.92% (Regions 94.30%, Functions 88.70%)
+QA11	cargo +stable llvm-cov --workspace --all-targets --fail-under-lines 85	PASS	Lines 94.45% (Regions 94.73%, Functions 89.08%)
+QA12	cargo +stable llvm-cov --workspace --all-targets --all-features --fail-under-lines 85	PASS	Lines 94.13% (Regions 94.48%, Functions 88.91%)
 QA13	cargo +stable doc --workspace --no-deps	PASS	-
 QA14	cargo +stable doc --workspace --all-features --no-deps	PASS	-
 QA15	cargo +stable bench --workspace --no-run	PASS	build only, no timing
@@ -27,5 +27,5 @@ QA18	cargo +stable check --locked --manifest-path benchmarks/pr15i_b/selected_pr
 QA19	cargo +1.85.0 check --locked --manifest-path benchmarks/pr15i_b/selected_probe/Cargo.toml	PASS	-
 DOC	git diff --check	PASS	-
 DISK	df -P .	PASS (31% used, below the 60% threshold)	no cleanup required
-CI	hosted Rust CI on pull_request head	PASS on head 4512336 (run 46965238481)	rust 24m34s, msrv 7m38s, rustfs 3m4s, benchmark-adapter-contract 1m33s, python-benchmark-framework 2m49s
-PARITY	perf07f_x04_cancel_poll_and_unwind measured receipts	PASS	P=536/58/72 (Top-K) and 527/783 (count), equal in both arms
+PARITY	perf07f_x04 measured receipts	PASS	Top-K P=536/58/72; count P=783/69/79, 527/49/59, 527/49/59 (equal per arm)
+CI	hosted workflow on branch head	NOT RUN (not yet pushed)	gate open until push

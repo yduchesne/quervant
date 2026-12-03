@@ -8,11 +8,11 @@ Execution contract: `/mnt/c/Users/yduchesne/Downloads/PERF07F_DETAILED_IMPLEMENT
 - Base: `91359dbabbb4d815920fb9c1d3d6308fe91eddcf` (tree
   `ad4e2eb49529eb2936b1ab0d80fdf4ae1352263c`), the merge commit of PR #140
   (PERF-07-E). This is the assumed post-E source baseline (D01).
-- **TESTED_F = `7d6e563f6998bccb8af1938ad30395a43ab13f46`** (tree
-  `45c92c855840d2d2ec6c7833b69c263856633b00`). Every terminal gate below ran on
-  this frozen candidate with a clean tracked worktree. The previous candidate
-  `30aa950` (tree `34eaa4d`) is superseded: the three acceptance rows below were
-  missing there and were added test-only.
+- **TESTED_F_FIX = `e38b6c3c67da5070edf14b4a0d3a01c5d8097669`** (tree
+  `bdfb7e94856c57ed10010c20e59d074eb608afce`). Every terminal gate ran on this
+  frozen candidate with a clean tracked worktree (the only untracked file is the
+  unrelated `perf-06-b` evidence, preserved on disk and removed from tracking).
+  Previous candidates `30aa950`, `7d6e563` and `1bcf281` are superseded.
 - Pre-existing unrelated untracked file left untouched:
   `docs/pr-artifacts/perf-06-b/evidence/f2-ci-status.txt` (D03).
 - The later evidence/report commit that updates this document changes only
@@ -203,6 +203,12 @@ maps to TESTED_F `7d6e563`), all five jobs passed — `rust` (24m34s), `msrv`
    by the F candidate body rather than through a hand-corrupted manifest.
 3. Cache contention/poison is injected with narrow `cfg(test)` lock helpers on a
    task-owned owner; it is not a real concurrent-writer stress campaign.
+4. §6.3's reference ("materialized") arm shares the same prepared inputs and the
+   same shared-handler candidate hook, so PF05/PF06 phase-labelled poll ordinals are
+   covered by the exhaustive X04 paired sweep rather than duplicated in that arm.
+5. A genuinely live cross-segment duplicate cannot be produced by the supported
+   writer, so §7.3's duplicate-loser row seeds the real candidate handler over valid
+   immutable bytes (documented as an incoming-retention seam).
 
 ## Source audit
 
