@@ -34,6 +34,56 @@ use crate::index::Index;
 use crate::search::{SearchLimits, UnifiedRequest};
 use crate::storage::{Directory, MemoryDirectory};
 
+/// One shared negative mechanism assertion. Materialized builders, refusal
+/// reasons and generic collector/candidate activity are legitimate fallbacks.
+pub(crate) fn assert_no_bounded_execution(label: &str) {
+    use crate::search::execute::perf07f_observation;
+    let observed = perf07f_observation::snapshot();
+    assert_eq!(
+        (
+            observed.count_admissions,
+            observed.topk_admissions,
+            observed.key_probe_attempts,
+            observed.postings_probe_attempts,
+            observed.decoder_creations,
+            observed.decoder_next_calls,
+            observed.physical_rows
+        ),
+        (0, 0, 0, 0, 0, 0, 0),
+        "{label}: no bounded admission, probe, or decoder"
+    );
+    assert!(observed.blocks.is_empty(), "{label}: no bounded blocks");
+    assert!(
+        observed.block_contents.is_empty(),
+        "{label}: no retained bounded contents"
+    );
+    assert!(observed.held_tail.is_none(), "{label}: no held tail");
+    assert_eq!(
+        (
+            observed.held_tail_physical,
+            observed.max_live_block_rows,
+            observed.max_live_prefix_rows,
+            observed.terminal_eofs,
+            observed.provisional_attempts,
+            observed.provisional_callbacks,
+            observed.tail_callbacks,
+            observed.primary_barriers,
+            observed.completed_segments,
+            observed.committed_matches
+        ),
+        (0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+        "{label}: no bounded execution/completion"
+    );
+    assert!(
+        observed.completed_matches.is_empty(),
+        "{label}: no completed owner matches"
+    );
+    assert!(
+        !observed.candidate_error_saved,
+        "{label}: no bounded pending error"
+    );
+}
+
 /// The nine persisted postings payload families PERF-07-F must handle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Family {
@@ -658,6 +708,12 @@ pub(crate) struct CancelParity {
 pub(crate) struct CountingCancel {
     polls: std::cell::Cell<u64>,
     target: u64,
+    fired: std::cell::RefCell<
+        Option<(
+            crate::search::execute::perf07f_phase::Phase,
+            crate::search::execute::perf07f_observation::Counts,
+        )>,
+    >,
 }
 
 impl CountingCancel {
@@ -666,6 +722,7 @@ impl CountingCancel {
         Self {
             polls: std::cell::Cell::new(0),
             target,
+            fired: std::cell::RefCell::new(None),
         }
     }
 
@@ -679,7 +736,15 @@ impl crate::analysis::Cancellation for CountingCancel {
     fn is_cancelled(&self) -> bool {
         let next = self.polls.get() + 1;
         self.polls.set(next);
-        next == self.target
+        if next == self.target {
+            *self.fired.borrow_mut() = Some((
+                crate::search::execute::perf07f_phase::current(),
+                crate::search::execute::perf07f_observation::snapshot(),
+            ));
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -705,170 +770,262 @@ fn run_materialized_with(
     run_with(snapshot, schema, request, cancel)
 }
 
-/// Independently measure the healthy bounded and forced-materialized
-/// cancellation counts for one warm, stable owner and request, then compare the
-/// exact typed outcome and poll count at every ordinal `1..=P`.
+fn assert_healthy_parity_route(
+    observed: &crate::search::execute::perf07f_observation::Counts,
+    physical_rows: u64,
+    count_kind: bool,
+    label: &str,
+) {
+    assert_eq!(
+        (observed.count_admissions, observed.topk_admissions),
+        if count_kind { (1, 0) } else { (0, 1) },
+        "{label}: exact admitted producer"
+    );
+    assert_eq!(
+        (
+            observed.key_probe_attempts,
+            observed.postings_probe_attempts
+        ),
+        if count_kind { (0, 0) } else { (1, 1) },
+        "{label}: exact eligibility probes"
+    );
+    assert_eq!(
+        (
+            observed.physical_rows,
+            observed.decoder_next_calls,
+            observed.terminal_eofs,
+            observed.primary_barriers,
+            observed.completed_segments,
+            observed.materialized_leaf_entries
+        ),
+        (
+            physical_rows,
+            physical_rows + 1,
+            1,
+            u64::from(!count_kind),
+            1,
+            0
+        ),
+        "{label}: fixed physical corpus and actual completed bounded route"
+    );
+}
+
+fn assert_cancelled_phase(
+    counter: &CountingCancel,
+    observed: &crate::search::execute::perf07f_observation::Counts,
+    physical_rows: u64,
+    count_kind: bool,
+    label: &str,
+) {
+    use crate::search::execute::perf07f_phase::Phase;
+    let fired = counter.fired.borrow();
+    let (phase, at_cancel) = fired
+        .as_ref()
+        .expect("the armed poll actually returned true");
+    // A cancellation after segment success belongs to response finalization;
+    // otherwise no subsequent request-local work may fabricate a committed owner.
+    assert_eq!(
+        observed.completed_segments, at_cancel.completed_segments,
+        "{label}: completed owners are unchanged after cancellation at {phase:?}"
+    );
+    assert_eq!(
+        observed.completed_matches, at_cancel.completed_matches,
+        "{label}: owner receipts are unchanged after cancellation"
+    );
+    assert_eq!(
+        observed.committed_matches, at_cancel.committed_matches,
+        "{label}: committed matches are unchanged after cancellation"
+    );
+    if at_cancel.completed_segments == 0 {
+        assert_eq!(
+            observed.committed_matches, 0,
+            "{label}: failed execution commits nothing"
+        );
+        assert!(
+            observed.completed_matches.is_empty(),
+            "{label}: no successful owner receipt"
+        );
+    } else {
+        assert_eq!(
+            *phase,
+            Phase::Other,
+            "{label}: late cancellation is finalization"
+        );
+        assert_healthy_parity_route(observed, physical_rows, count_kind, label);
+    }
+    match phase {
+        Phase::Decoder(_) => {
+            assert_eq!(
+                (observed.physical_rows, observed.decoder_next_calls),
+                (at_cancel.physical_rows, at_cancel.decoder_next_calls),
+                "{label}: decoder cancellation advances no more physical input"
+            );
+            assert_eq!(
+                (observed.terminal_eofs, observed.primary_barriers),
+                (0, 0),
+                "{label}: cancelled decoder has no primary completion"
+            );
+        }
+        Phase::ReadyBinder => {
+            assert!(!count_kind, "CountOnly never binds an identity");
+            assert_eq!(
+                (
+                    observed.physical_rows,
+                    observed.decoder_next_calls,
+                    observed.terminal_eofs,
+                    observed.primary_barriers,
+                    observed.completed_segments
+                ),
+                (physical_rows, physical_rows + 1, 1, 1, 0),
+                "{label}: binder follows primary barrier"
+            );
+        }
+        Phase::Other => {}
+    }
+}
+
+/// Independently measure both real routes, then compare every cancellation poll.
 pub(crate) fn cancel_parity(
     snapshot: &crate::index::ReaderSnapshot,
     schema: &ContractSchema,
     request: &UnifiedRequest,
     label: &str,
     count_kind: bool,
+    physical_rows: u64,
 ) -> CancelParity {
     use crate::search::SearchError;
-    use crate::search::execute::perf07f_observation as fobs;
-
-    // Route witnesses for the healthy bounded arm.
-    fobs::reset();
+    use crate::search::execute::{perf07f_observation as fobs, perf07f_phase};
+    let reset = || {
+        fobs::reset();
+        perf07f_phase::reset();
+    };
+    reset();
     let bounded = CountingCancel::new(u64::MAX);
     let bounded_healthy = run_with(snapshot, schema, request, &bounded)
-        .unwrap_or_else(|error| panic!("{label}: healthy bounded request failed: {error:?}"));
+        .unwrap_or_else(|error| panic!("{label}: healthy bounded request: {error:?}"));
     let polls = bounded.polls();
     let bounded_observed = fobs::snapshot();
-    if count_kind {
-        assert_eq!(
-            bounded_observed.count_admissions, 1,
-            "{label}: one count admission"
-        );
-        assert_eq!(
-            bounded_observed.topk_admissions, 0,
-            "{label}: no Top-K admission"
-        );
-    } else {
-        assert_eq!(
-            bounded_observed.topk_admissions, 1,
-            "{label}: one Top-K admission"
-        );
-        assert_eq!(
-            bounded_observed.key_probe_attempts, 1,
-            "{label}: one key probe"
-        );
-        assert_eq!(
-            bounded_observed.postings_probe_attempts, 1,
-            "{label}: one proof probe"
-        );
-    }
-    assert!(bounded_observed.physical_rows > 0, "{label}: rows decoded");
-    assert_eq!(
-        bounded_observed.decoder_next_calls,
-        bounded_observed.physical_rows + 1,
-        "{label}: P+1 decoder calls"
-    );
-    assert_eq!(bounded_observed.terminal_eofs, 1, "{label}: one real EOF");
-    assert_eq!(
-        bounded_observed.completed_segments, 1,
-        "{label}: one completed segment"
-    );
-    assert_eq!(
-        bounded_observed.materialized_leaf_entries, 0,
-        "{label}: the bounded arm never materializes"
-    );
+    assert_healthy_parity_route(&bounded_observed, physical_rows, count_kind, label);
 
-    // Route witnesses for the forced-materialized arm.
-    fobs::reset();
-    let materialized = CountingCancel::new(u64::MAX);
-    let materialized_healthy = run_materialized_with(snapshot, schema, request, &materialized)
-        .unwrap_or_else(|error| {
-            panic!("{label}: healthy forced-materialized request failed: {error:?}")
-        });
-    let materialized_polls = materialized.polls();
-    let materialized_observed = fobs::snapshot();
+    reset();
+    let control = CountingCancel::new(u64::MAX);
+    let materialized_healthy = run_materialized_with(snapshot, schema, request, &control)
+        .unwrap_or_else(|error| panic!("{label}: healthy materialized request: {error:?}"));
+    let materialized_polls = control.polls();
+    assert_no_bounded_execution(label);
     assert_eq!(
-        materialized_observed.count_admissions, 0,
-        "{label}: control has no count admission"
+        fobs::snapshot().materialized_leaf_entries,
+        1,
+        "{label}: real materialized builder"
     );
-    assert_eq!(
-        materialized_observed.topk_admissions, 0,
-        "{label}: control has no Top-K admission"
-    );
-    assert_eq!(
-        materialized_observed.materialized_leaf_entries, 1,
-        "{label}: the control materializes once"
-    );
-
     assert_eq!(
         polls, materialized_polls,
-        "{label}: bounded and forced-materialized poll counts must be equal"
+        "{label}: independently measured poll parity"
     );
     assert!(
         polls > 0 && polls <= 4096,
-        "{label}: bounded poll count {polls} must satisfy 0 < P <= 4096"
+        "{label}: measured poll bound {polls}"
     );
     assert_eq!(
         bounded_healthy, materialized_healthy,
-        "{label}: unarmed responses must be identical"
+        "{label}: complete healthy response parity"
     );
 
-    // Pre-cancel: a flag already cancelled before the first poll.
     let pre = crate::analysis::CancellationFlag::new();
     pre.cancel();
-    assert!(
-        matches!(
-            run_with(snapshot, schema, request, &pre),
-            Err(SearchError::Cancelled)
-        ),
-        "{label}: pre-cancel is Cancelled"
-    );
-    assert!(
-        matches!(
-            run_materialized_with(snapshot, schema, request, &pre),
-            Err(SearchError::Cancelled)
-        ),
-        "{label}: pre-cancel is Cancelled on the control too"
-    );
+    reset();
+    assert!(matches!(
+        run_with(snapshot, schema, request, &pre),
+        Err(SearchError::Cancelled)
+    ));
+    assert_no_bounded_execution("pre-cancel bounded");
+    reset();
+    assert!(matches!(
+        run_materialized_with(snapshot, schema, request, &pre),
+        Err(SearchError::Cancelled)
+    ));
+    assert_no_bounded_execution("pre-cancel materialized");
 
     for ordinal in 1..=polls {
+        reset();
         let bounded = CountingCancel::new(ordinal);
         let bounded_outcome = run_with(snapshot, schema, request, &bounded);
-        let materialized_counter = CountingCancel::new(ordinal);
-        let materialized_outcome =
-            run_materialized_with(snapshot, schema, request, &materialized_counter);
+        let bounded_observed = fobs::snapshot();
         assert_eq!(
             bounded.polls(),
             ordinal,
-            "{label}: bounded stops at its cancellation ordinal {ordinal}"
-        );
-        assert_eq!(
-            materialized_counter.polls(),
-            ordinal,
-            "{label}: control stops at its cancellation ordinal {ordinal}"
+            "{label}: bounded cancellation ordinal {ordinal}"
         );
         assert!(
             matches!(bounded_outcome, Err(SearchError::Cancelled)),
-            "{label}: ordinal {ordinal} is Cancelled, got {bounded_outcome:?}"
+            "{label}: bounded ordinal {ordinal}: {bounded_outcome:?}"
         );
+        assert_cancelled_phase(
+            &bounded,
+            &bounded_observed,
+            physical_rows,
+            count_kind,
+            label,
+        );
+        // Preserve and assert this arm before the control can reset its witnesses.
+        reset();
+        let materialized = CountingCancel::new(ordinal);
+        let materialized_outcome = run_materialized_with(snapshot, schema, request, &materialized);
+        assert_eq!(
+            materialized.polls(),
+            ordinal,
+            "{label}: control cancellation ordinal {ordinal}"
+        );
+        assert!(
+            matches!(materialized_outcome, Err(SearchError::Cancelled)),
+            "{label}: control ordinal {ordinal}: {materialized_outcome:?}"
+        );
+        assert_no_bounded_execution(label);
         assert_eq!(
             format!("{bounded_outcome:?}"),
             format!("{materialized_outcome:?}"),
-            "{label}: ordinal {ordinal} must resolve to the same typed error"
+            "{label}: exact typed outcome at ordinal {ordinal}"
         );
     }
 
-    // Healthy `P + 1`, and same-owner recovery after a refusal.
+    reset();
     let past = CountingCancel::new(polls + 1);
-    let past_response = run_with(snapshot, schema, request, &past)
-        .unwrap_or_else(|error| panic!("{label}: ordinal P+1 must succeed: {error:?}"));
-    let past_counter = CountingCancel::new(polls + 1);
-    let past_control = run_materialized_with(snapshot, schema, request, &past_counter)
-        .unwrap_or_else(|error| panic!("{label}: control ordinal P+1 must succeed: {error:?}"));
-    assert_eq!(past_response, past_control, "{label}: ordinal P+1 parity");
-    // An arm point past the end never fires, so the run repeats the healthy poll
-    // count exactly and succeeds.
+    let past_response = run_with(snapshot, schema, request, &past).expect("bounded P+1 succeeds");
+    assert_healthy_parity_route(&fobs::snapshot(), physical_rows, count_kind, label);
+    assert_eq!(past.polls(), polls);
+    reset();
+    let past_control = CountingCancel::new(polls + 1);
+    let past_reference = run_materialized_with(snapshot, schema, request, &past_control)
+        .expect("materialized P+1 succeeds");
+    assert_no_bounded_execution(label);
+    assert_eq!(past_control.polls(), polls);
     assert_eq!(
-        past.polls(),
-        polls,
-        "{label}: an arm point past P never fires and the run completes"
+        past_response, past_reference,
+        "{label}: P+1 complete response parity"
     );
 
+    reset();
     let refusing = CountingCancel::new(polls / 2);
-    assert!(run_with(snapshot, schema, request, &refusing).is_err());
+    let refused = run_with(snapshot, schema, request, &refusing);
+    assert!(
+        matches!(refused, Err(SearchError::Cancelled)),
+        "{label}: recovery setup is cancellation"
+    );
+    assert_cancelled_phase(
+        &refusing,
+        &fobs::snapshot(),
+        physical_rows,
+        count_kind,
+        label,
+    );
+    reset();
     let recovered = run_with(snapshot, schema, request, &crate::analysis::NeverCancel)
-        .unwrap_or_else(|error| panic!("{label}: recovery failed: {error:?}"));
+        .expect("same-owner unarmed recovery succeeds");
+    assert_healthy_parity_route(&fobs::snapshot(), physical_rows, count_kind, label);
     assert_eq!(
         recovered, bounded_healthy,
-        "{label}: recovery reproduces the healthy response"
+        "{label}: full same-owner recovery response"
     );
-
     println!("PERF07F_CANCEL_PARITY {label} polls={polls} ordinals_compared={polls}");
     CancelParity {
         polls,
@@ -893,7 +1050,14 @@ pub(crate) fn topk_cancel_parity() -> Vec<CancelParity> {
         )
         .unwrap_or_else(|error| panic!("{label}: warm failed: {error:?}"));
         let request = stream_request("p", QueryDemand::NoScores, 10);
-        receipts.push(cancel_parity(&snapshot, &schema, &request, label, false));
+        receipts.push(cancel_parity(
+            &snapshot,
+            &schema,
+            &request,
+            label,
+            false,
+            count as u64,
+        ));
     }
     // The masked `N != M` case: 13 matches over 30 live documents.
     {
@@ -912,6 +1076,7 @@ pub(crate) fn topk_cancel_parity() -> Vec<CancelParity> {
             &request,
             "topk-masked-n-ne-m",
             false,
+            20,
         ));
     }
     receipts
@@ -945,15 +1110,21 @@ pub(crate) fn count_cancel_parity() -> Vec<CancelParity> {
                 }
             }
             let label = format!("count-{detail}-{geometry}");
-            // Warm a stable real owner before measuring both arms.
-            let _ = run_stream(
-                &snapshot,
-                &schema,
-                &stream_request(field, QueryDemand::Legacy, 10),
-            );
             let request =
                 UnifiedRequest::count_only(stream_request(field, QueryDemand::CountOnly, 0).query);
-            receipts.push(cancel_parity(&snapshot, &schema, &request, &label, true));
+            // Warm successfully with this exact CountOnly request and same owner.
+            run_stream(&snapshot, &schema, &request).unwrap_or_else(|error| {
+                panic!("{label}: exact CountOnly warmup failed: {error:?}")
+            });
+            let physical_rows = if geometry == "full257" { 257 } else { 20 };
+            receipts.push(cancel_parity(
+                &snapshot,
+                &schema,
+                &request,
+                &label,
+                true,
+                physical_rows,
+            ));
         }
     }
     receipts

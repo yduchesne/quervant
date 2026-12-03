@@ -2989,18 +2989,7 @@ fn q03_assert_page(response: &UnifiedResponse, expected_key: &str, binding: u64)
 
 /// PERF-07-F: assert the request performed no bounded execution at all.
 fn assert_no_bounded_execution(label: &str) {
-    use crate::search::perf07f_observation as fobs;
-    let observed = fobs::snapshot();
-    assert_eq!(observed.count_admissions, 0, "{label}: no count admission");
-    assert_eq!(observed.topk_admissions, 0, "{label}: no Top-K admission");
-    assert_eq!(observed.key_probe_attempts, 0, "{label}: no key probe");
-    assert_eq!(observed.postings_probe_attempts, 0, "{label}");
-    assert_eq!(observed.decoder_creations, 0, "{label}: no decoder");
-    assert_eq!(observed.decoder_next_calls, 0, "{label}: no next call");
-    assert_eq!(observed.physical_rows, 0, "{label}: no rows");
-    assert_eq!(observed.terminal_eofs, 0, "{label}: no EOF");
-    assert_eq!(observed.primary_barriers, 0, "{label}");
-    assert_eq!(observed.completed_segments, 0, "{label}");
+    crate::search::perf07f_support::assert_no_bounded_execution(label);
 }
 
 #[test]

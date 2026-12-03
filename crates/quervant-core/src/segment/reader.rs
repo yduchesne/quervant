@@ -10233,6 +10233,35 @@ mod perf07f_tests {
         assert!(rows > 0);
     }
 
+    /// A pure Ready peek must leave every available reader-work witness and the
+    /// metadata account unchanged. No cancellation object enters the peek API.
+    fn peek_activity(
+        reader: &SegmentReader,
+    ) -> (
+        [u64; 6],
+        perf07a_observation::Counts,
+        perf07b_observation::Counts,
+        (u64, u64),
+        Option<u64>,
+        Option<usize>,
+    ) {
+        (
+            [
+                b3_build_attempts(),
+                b3_directory_builds(),
+                b3_meta_reads(),
+                b3_raw_key_borrows(),
+                b3_preflight_fallbacks(),
+                b3_cache_wait_starts(),
+            ],
+            perf07a_observation::counts(),
+            perf07b_observation::counts(),
+            crate::segment::docs_postings::perf07e_observation::counts(),
+            reader.shared_state().access_budget_used(),
+            reader.shared_state().key_offsets_ptr(),
+        )
+    }
+
     /// R03: cold -> complete -> warm proof admission, marker families, fresh vs
     /// consumed cursors, distinct owners and every optional refusal.
     #[test]
@@ -10265,11 +10294,23 @@ mod perf07f_tests {
             u64::MAX / 4,
         );
         let docs_id = tag_field(&docs);
+        crate::segment::docs_postings::perf07e_observation::reset();
+        perf07b_observation::reset();
         warm_proof(&docs);
         assert!(
             docs.prepared_doc_freq_for_streaming(docs_id, "common")
                 .is_none(),
             "a Docs field has no certifiable positional extent"
+        );
+        assert_eq!(
+            crate::segment::docs_postings::perf07e_observation::counts().1,
+            0,
+            "Docs warm traversal and refusal perform no frequency decoding"
+        );
+        assert_eq!(
+            perf07b_observation::counts(),
+            perf07b_observation::Counts::default(),
+            "Docs has no positional reads or B-cache activity"
         );
 
         // A legacy interleaved positional owner is never certifiable either.
@@ -10473,8 +10514,13 @@ mod perf07f_tests {
                 owner.ready_key_identity().is_some(),
                 "Ready before contention"
             );
-            let under_contention =
-                owner.with_key_fingerprint_lock(|| owner.ready_key_identity().is_none());
+            assert_eq!(owner.shared_state().key_offsets_state(), Some(true));
+            let before = peek_activity(&owner);
+            let under_contention = owner.with_key_fingerprint_lock(|| {
+                let missed = owner.ready_key_identity().is_none();
+                assert_eq!(peek_activity(&owner), before, "contended peek is pure");
+                missed
+            });
             assert!(
                 under_contention,
                 "B3 contention is an ordinary admission miss"
@@ -10483,6 +10529,8 @@ mod perf07f_tests {
                 owner.ready_key_identity().is_some(),
                 "the Ready directory survives a transient contention"
             );
+            assert_eq!(owner.shared_state().key_fingerprints_state_code(), 2);
+            assert_eq!(peek_activity(&owner), before, "Ready remains unchanged");
         }
 
         // B3 poison: the F peek misses and the authoritative binder reports its
@@ -10774,7 +10822,11 @@ mod perf07f_tests {
                     "the cache is Building inside the probe"
                 );
                 assert_eq!(alias.shared_state().key_offsets_state(), Some(true));
+                let before = peek_activity(&alias);
                 slot.set(Some(alias.ready_key_identity().is_none()));
+                assert_eq!(peek_activity(&alias), before, "Building peek is pure");
+                assert_eq!(alias.shared_state().key_offsets_state(), Some(true));
+                assert_eq!(alias.shared_state().key_fingerprints_state_code(), 1);
                 Ok(B3ProbeOutcome::Continue)
             });
             let bound = owner.bind_key_identity(&NeverCancel).expect("binder");
@@ -10799,13 +10851,19 @@ mod perf07f_tests {
             assert_eq!(owner.shared_state().key_fingerprints_state_code(), 3);
             assert_eq!(b3_build_attempts(), 1);
             assert_eq!(b3_directory_builds(), 0, "no directory was built");
+            assert_eq!(owner.shared_state().key_offsets_state(), Some(true));
+            let before = peek_activity(&owner);
             assert!(
                 owner.ready_key_identity().is_none(),
                 "Unavailable peek misses"
             );
+            assert_eq!(peek_activity(&owner), before, "Unavailable peek is pure");
+            assert_eq!(owner.shared_state().key_fingerprints_state_code(), 3);
+            assert_eq!(owner.shared_state().key_offsets_state(), Some(true));
             let again = owner.bind_key_identity(&NeverCancel).expect("sticky");
             assert!(again.is_none(), "the refusal is sticky");
             assert_eq!(b3_build_attempts(), 1, "no second attempt");
+            assert_eq!(peek_activity(&owner), before, "sticky binder does no work");
             assert_eq!(
                 owner.doc_key(1).expect("owned key").as_str(),
                 "doc-000001",
