@@ -1179,7 +1179,11 @@ fn assert_unavailable_seek(reader: &SegmentReader, label: &str) {
         .expect("refusal owner has an access account");
     let entry = tag_entry(reader);
     let mut cursor = lean_cursor(reader, &entry);
-    assert_eq!(cursor.detail, DecodeDetail::DocFreq, "{label}: ordinary freeze");
+    assert_eq!(
+        cursor.detail,
+        DecodeDetail::DocFreq,
+        "{label}: ordinary freeze"
+    );
     assert_eq!(
         cursor
             .inner
@@ -1220,11 +1224,25 @@ fn assert_unavailable_seek(reader: &SegmentReader, label: &str) {
         "{label}: no seek authority after refusal"
     );
     assert_eq!(measured.e.0, 0, "{label}: no document-only varints");
-    assert!(measured.b.position_varints > 0, "{label}: ordinary positional validation");
-    assert!(measured.b.position_bytes > 0, "{label}: real positional bytes read");
-    assert_eq!(measured.decode, (0, 0), "{label}: no full occurrence materialization");
+    assert!(
+        measured.b.position_varints > 0,
+        "{label}: ordinary positional validation"
+    );
+    assert!(
+        measured.b.position_bytes > 0,
+        "{label}: real positional bytes read"
+    );
+    assert_eq!(
+        measured.decode,
+        (0, 0),
+        "{label}: no full occurrence materialization"
+    );
     assert_no_cache_activity(&measured, label);
-    assert_eq!(split_state(&cursor), (513, false), "{label}: full actual frequency sum, no skip");
+    assert_eq!(
+        split_state(&cursor),
+        (513, false),
+        "{label}: full actual frequency sum, no skip"
+    );
     assert_eq!(
         cursor
             .inner
@@ -1300,7 +1318,10 @@ fn perf07g_s04_real_proof_histories_and_identity() {
         assert_eq!(fresh.detail, DecodeDetail::DocFreq, "fresh cursor ordinary");
         let polls = PollCount::never();
         let (result, measured) = measure(&polls, || fresh.advance_with(769, &polls));
-        assert_eq!(result.expect("decode").map(|pair| (pair.doc_id, pair.freq)), Some((769, 2)));
+        assert_eq!(
+            result.expect("decode").map(|pair| (pair.doc_id, pair.freq)),
+            Some((769, 2))
+        );
         assert_eq!(measured.g.committed_jumps, 0);
         assert_eq!(measured.g.successful_pairs, sparse::SPARSE_P);
         drop(fresh);
@@ -1337,7 +1358,10 @@ fn perf07g_s04_real_proof_histories_and_identity() {
         let mut fresh = lean_cursor(&reader, &entry);
         assert_eq!(fresh.detail, DecodeDetail::DocFreq);
         assert_eq!(
-            fresh.advance(769).expect("decode").map(|pair| (pair.doc_id, pair.freq)),
+            fresh
+                .advance(769)
+                .expect("decode")
+                .map(|pair| (pair.doc_id, pair.freq)),
             Some((769, 2))
         );
         drop(fresh);
@@ -1387,7 +1411,10 @@ fn perf07g_s04_real_proof_histories_and_identity() {
         assert!(reader.postings_validation_fifo().is_some());
         let polls = PollCount::never();
         let (result, measured) = measure(&polls, || early.advance_with(769, &polls));
-        assert_eq!(result.expect("decode").map(|pair| (pair.doc_id, pair.freq)), Some((769, 2)));
+        assert_eq!(
+            result.expect("decode").map(|pair| (pair.doc_id, pair.freq)),
+            Some((769, 2))
+        );
         assert_eq!(
             (
                 measured.g.seek_directory_probes,
@@ -1413,7 +1440,10 @@ fn perf07g_s04_real_proof_histories_and_identity() {
         assert_eq!(cursor.detail, DecodeDetail::DocFreq);
         let polls = PollCount::never();
         let (result, measured) = measure(&polls, || cursor.advance_with(769, &polls));
-        assert_eq!(result.expect("decode").map(|pair| (pair.doc_id, pair.freq)), Some((769, 2)));
+        assert_eq!(
+            result.expect("decode").map(|pair| (pair.doc_id, pair.freq)),
+            Some((769, 2))
+        );
         assert_eq!(
             (
                 measured.g.seek_directory_probes,
@@ -1500,7 +1530,9 @@ fn perf07g_s04_real_proof_histories_and_identity() {
                 let polls = PollCount::never();
                 let (result, measured) = measure(&polls, || fresh.advance_with(769, &polls));
                 assert_eq!(
-                    result.expect("capC decode").map(|pair| (pair.doc_id, pair.freq)),
+                    result
+                        .expect("capC decode")
+                        .map(|pair| (pair.doc_id, pair.freq)),
                     Some((769, 2))
                 );
                 assert_eq!(measured.g.committed_jumps, 1, "capC: admitted jump");
@@ -1638,7 +1670,10 @@ fn perf07g_s04_real_proof_histories_and_identity() {
         assert_eq!(certified.detail, DecodeDetail::CertifiedDocFreq);
         let polls = PollCount::never();
         let (result, measured) = measure(&polls, || certified.advance_with(769, &polls));
-        assert_eq!(result.expect("decode").map(|pair| (pair.doc_id, pair.freq)), Some((770, 2)));
+        assert_eq!(
+            result.expect("decode").map(|pair| (pair.doc_id, pair.freq)),
+            Some((770, 2))
+        );
         assert_eq!(
             measured.g.committed_jumps, 1,
             "its own extent now certified"
@@ -1663,7 +1698,10 @@ fn perf07g_s04_real_proof_histories_and_identity() {
         assert_eq!(cursor.detail, DecodeDetail::DocFreq, "no transferred proof");
         let polls = PollCount::never();
         let (result, measured) = measure(&polls, || cursor.advance_with(769, &polls));
-        assert_eq!(result.expect("decode").map(|pair| (pair.doc_id, pair.freq)), Some((769, 2)));
+        assert_eq!(
+            result.expect("decode").map(|pair| (pair.doc_id, pair.freq)),
+            Some((769, 2))
+        );
         assert_eq!(
             (measured.g.seek_directory_probes, measured.g.committed_jumps),
             (0, 0)
@@ -1735,7 +1773,10 @@ fn perf07g_s04_real_proof_histories_and_identity() {
         );
         let polls = PollCount::never();
         let (result, measured) = measure(&polls, || fresh.advance_with(769, &polls));
-        assert_eq!(result.expect("decode").map(|pair| (pair.doc_id, pair.freq)), Some((769, 2)));
+        assert_eq!(
+            result.expect("decode").map(|pair| (pair.doc_id, pair.freq)),
+            Some((769, 2))
+        );
         assert_eq!(
             (measured.g.seek_directory_probes, measured.g.committed_jumps),
             (0, 0),
@@ -1746,7 +1787,9 @@ fn perf07g_s04_real_proof_histories_and_identity() {
         let polls = PollCount::never();
         let (result, measured) = measure(&polls, || captured.advance_with(769, &polls));
         assert_eq!(
-            result.expect("captured decode").map(|pair| (pair.doc_id, pair.freq)),
+            result
+                .expect("captured decode")
+                .map(|pair| (pair.doc_id, pair.freq)),
             Some((769, 2))
         );
         assert_eq!(
@@ -1818,13 +1861,22 @@ fn perf07g_s04_real_proof_histories_and_identity() {
             ("after contention release", second, (769, 2), 128, 257),
         ] {
             let (detail, result, measured, docs_read) = observed;
-            assert_eq!(detail, DecodeDetail::DocFreq, "{label}: frozen ordinary mode");
             assert_eq!(
-                result.expect("contended cursor decode").map(|pair| (pair.doc_id, pair.freq)),
+                detail,
+                DecodeDetail::DocFreq,
+                "{label}: frozen ordinary mode"
+            );
+            assert_eq!(
+                result
+                    .expect("contended cursor decode")
+                    .map(|pair| (pair.doc_id, pair.freq)),
                 Some(expected_pair),
                 "{label}: literal pair"
             );
-            assert_eq!(docs_read, expected_docs_read, "{label}: same-cursor physical position");
+            assert_eq!(
+                docs_read, expected_docs_read,
+                "{label}: same-cursor physical position"
+            );
             assert_eq!(
                 (
                     measured.g.successful_pairs,
@@ -1845,9 +1897,19 @@ fn perf07g_s04_real_proof_histories_and_identity() {
                 "{label}: the same cursor never gains seek authority"
             );
             assert_eq!(measured.e.0, 0, "{label}: no document-only varints");
-            assert!(measured.b.position_varints > 0, "{label}: ordinary positional validation");
-            assert!(measured.b.position_bytes > 0, "{label}: real positional bytes read");
-            assert_eq!(measured.decode, (0, 0), "{label}: no occurrence materialization");
+            assert!(
+                measured.b.position_varints > 0,
+                "{label}: ordinary positional validation"
+            );
+            assert!(
+                measured.b.position_bytes > 0,
+                "{label}: real positional bytes read"
+            );
+            assert_eq!(
+                measured.decode,
+                (0, 0),
+                "{label}: no occurrence materialization"
+            );
             assert_no_cache_activity(&measured, label);
         }
         assert!(reader.postings_validation_fifo().is_some());
@@ -1875,7 +1937,10 @@ fn perf07g_s04_real_proof_histories_and_identity() {
         );
         let polls = PollCount::never();
         let (result, measured) = measure(&polls, || fresh.advance_with(769, &polls));
-        assert_eq!(result.expect("decode").map(|pair| (pair.doc_id, pair.freq)), Some((769, 2)));
+        assert_eq!(
+            result.expect("decode").map(|pair| (pair.doc_id, pair.freq)),
+            Some((769, 2))
+        );
         assert_eq!(
             (measured.g.seek_directory_probes, measured.g.committed_jumps),
             (0, 0)
@@ -1885,7 +1950,9 @@ fn perf07g_s04_real_proof_histories_and_identity() {
         let polls = PollCount::never();
         let (result, measured) = measure(&polls, || captured.advance_with(769, &polls));
         assert_eq!(
-            result.expect("captured decode").map(|pair| (pair.doc_id, pair.freq)),
+            result
+                .expect("captured decode")
+                .map(|pair| (pair.doc_id, pair.freq)),
             Some((769, 2))
         );
         assert_eq!(
@@ -2372,7 +2439,9 @@ fn perf07g_s06_cancellation_unwind_and_resume() {
             let polls = PollCount::never();
             let (result, measured) = measure(&polls, || cursor.advance_with(target, &polls));
             assert_eq!(
-                result.expect("healthy baseline").map(|pair| (pair.doc_id, pair.freq)),
+                result
+                    .expect("healthy baseline")
+                    .map(|pair| (pair.doc_id, pair.freq)),
                 expected,
                 "healthy target {target}: literal result"
             );
@@ -2385,7 +2454,10 @@ fn perf07g_s06_cancellation_unwind_and_resume() {
                 (rows, rows, rows),
                 "healthy target {target}: exact decoder work"
             );
-            assert_eq!(measured.polls, expected_polls, "healthy target {target}: exact polls");
+            assert_eq!(
+                measured.polls, expected_polls,
+                "healthy target {target}: exact polls"
+            );
             assert_eq!(
                 (
                     measured.g.seek_directory_probes,
@@ -2396,13 +2468,20 @@ fn perf07g_s06_cancellation_unwind_and_resume() {
                 (2, 1, skipped, finishes),
                 "healthy target {target}: exact seek and terminal work"
             );
-            assert_eq!(measured.e.0, 0, "healthy target {target}: no document-only varints");
+            assert_eq!(
+                measured.e.0, 0,
+                "healthy target {target}: no document-only varints"
+            );
             assert_eq!(
                 (measured.b.position_varints, measured.b.position_bytes),
                 (0, 0),
                 "healthy target {target}: captured positional proof"
             );
-            assert_eq!(measured.decode, (0, 0), "healthy target {target}: no materialization");
+            assert_eq!(
+                measured.decode,
+                (0, 0),
+                "healthy target {target}: no materialization"
+            );
             assert_no_cache_activity(&measured, "healthy seek baseline");
         }
         drop(reader);
@@ -2458,7 +2537,11 @@ fn perf07g_s06_cancellation_unwind_and_resume() {
             measured.b.position_varints, 0,
             "the frozen certified detail still omits positions"
         );
-        assert_eq!(measured.polls, sparse::SPARSE_P, "sequential retry poll count");
+        assert_eq!(
+            measured.polls,
+            sparse::SPARSE_P,
+            "sequential retry poll count"
+        );
         drop(cursor);
         drop(reader);
         drop(state);
@@ -2577,7 +2660,10 @@ fn perf07g_s06_cancellation_unwind_and_resume() {
             "the retry finishes sequentially"
         );
         assert_eq!(measured.g.successful_pairs, 128, "the retry reads 128 rows");
-        assert_eq!(measured.polls, 128, "the retry polls once per remaining row");
+        assert_eq!(
+            measured.polls, 128,
+            "the retry polls once per remaining row"
+        );
         assert_eq!(
             (
                 measured.g.seek_directory_probes,
@@ -2619,7 +2705,10 @@ fn perf07g_s06_cancellation_unwind_and_resume() {
             "the retry reads the final row"
         );
         assert_eq!(measured.g.successful_pairs, 1, "exactly one remaining row");
-        assert_eq!(measured.polls, 1, "the retry polls for the one remaining row");
+        assert_eq!(
+            measured.polls, 1,
+            "the retry polls for the one remaining row"
+        );
         assert_eq!(
             (
                 measured.g.seek_directory_probes,
@@ -2705,7 +2794,9 @@ fn perf07g_s06_cancellation_unwind_and_resume() {
         let polls = PollCount::never();
         let (resumed, measured) = measure(&polls, || cursor.advance_with(769, &polls));
         assert_eq!(
-            resumed.expect("sequential resume").map(|pair| (pair.doc_id, pair.freq)),
+            resumed
+                .expect("sequential resume")
+                .map(|pair| (pair.doc_id, pair.freq)),
             Some((769, 2))
         );
         assert_eq!(
@@ -2720,7 +2811,9 @@ fn perf07g_s06_cancellation_unwind_and_resume() {
         let polls = PollCount::never();
         let (recovered, measured) = measure(&polls, || fresh.advance_with(769, &polls));
         assert_eq!(
-            recovered.expect("recovered").map(|pair| (pair.doc_id, pair.freq)),
+            recovered
+                .expect("recovered")
+                .map(|pair| (pair.doc_id, pair.freq)),
             Some((769, 2))
         );
         assert_eq!(
