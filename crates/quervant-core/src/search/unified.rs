@@ -25153,6 +25153,152 @@ mod perf07f_tests {
         }
     }
 
+    /// §6.3: the PF limit and candidate-fault rows in both arms through the
+    /// private collector with identical prepared inputs.
+    fn private_strict_paired_faults() {
+        use crate::search::execute::perf07f_observation as fobs;
+        use crate::search::perf07f_support::{stream_request, uniform_index};
+
+        let (_index, snapshot) = uniform_index(257);
+        let schema = crate::search::perf07f_support::stream_schema();
+        let request = stream_request("p", QueryDemand::Legacy, 10);
+        let generous = pf_limits(u64::MAX, u64::MAX, u64::MAX, u64::MAX);
+
+        let run = |limits: SearchLimits, fault: bool| {
+            let _hook = fault.then(|| fobs::CandidateFaultGuard::arm(0));
+            let forward =
+                private_strict_collect(&snapshot, &schema, &request, limits, &NeverCancel);
+            (
+                forward.result.map(|_| ()),
+                forward.work,
+                forward.scanned,
+                forward.total_hits,
+                forward.observations,
+            )
+        };
+        let run_control = |limits: SearchLimits, fault: bool| {
+            let _materialized = fobs::ForceMaterializedGuard::arm();
+            let _hook = fault.then(|| fobs::CandidateFaultGuard::arm(0));
+            let forward =
+                private_strict_collect(&snapshot, &schema, &request, limits, &NeverCancel);
+            (
+                forward.result.map(|_| ()),
+                forward.work,
+                forward.scanned,
+                forward.total_hits,
+                forward.observations,
+            )
+        };
+
+        // PF01-PF04: an earlier primary limit wins over the candidate fault in both
+        // arms, with the same typed result and the same work/scan.
+        for (label, limits, limit, requested) in [
+            (
+                "PF01",
+                pf_limits(u64::MAX, u64::MAX, 256, u64::MAX),
+                256u64,
+                257u64,
+            ),
+            (
+                "PF02",
+                pf_limits(u64::MAX, u64::MAX, u64::MAX, 770),
+                770,
+                771,
+            ),
+            (
+                "PF03",
+                pf_limits(770, u64::MAX, u64::MAX, u64::MAX),
+                770,
+                771,
+            ),
+            (
+                "PF04",
+                pf_limits(u64::MAX, 32895, u64::MAX, u64::MAX),
+                32895,
+                32896,
+            ),
+        ] {
+            let (f, f_work, f_scanned, _, f_obs) = run(limits, true);
+            let (m, m_work, m_scanned, _, _) = run_control(limits, true);
+            match f {
+                Err(SearchError::ResourceLimit {
+                    limit: actual_limit,
+                    requested: actual_requested,
+                }) => assert_eq!(
+                    (actual_limit, actual_requested),
+                    (limit, requested),
+                    "{label} F arm"
+                ),
+                other => panic!("{label} F arm: expected RL({limit},{requested}), got {other:?}"),
+            }
+            assert_eq!(
+                format!("{f:?}"),
+                format!("{m:?}"),
+                "{label}: both arms resolve to the same typed error"
+            );
+            assert_eq!(
+                (f_work, f_scanned),
+                (m_work, m_scanned),
+                "{label}: work parity"
+            );
+            assert_eq!(f_obs.primary_barriers, 0, "{label}: no primary completion");
+            assert_eq!(f_obs.completed_segments, 0, "{label}: no completed segment");
+        }
+        // The literal PF01 prior work and PF02 pre-N work.
+        let (_r, work, scanned, _, _) = run(pf_limits(u64::MAX, u64::MAX, 256, u64::MAX), true);
+        assert_eq!((work, scanned), (512, 256), "PF01 prior work");
+        let (_r, work, _, _, _) = run(pf_limits(u64::MAX, u64::MAX, u64::MAX, 770), true);
+        assert_eq!(work, 514, "PF02 pre-N work");
+
+        // PF07: with generous limits the primary and binder succeed, so the held
+        // candidate error is returned identically by both arms.
+        let (f, f_work, f_scanned, _, f_obs) = run(generous, true);
+        let (m, m_work, m_scanned, _, _) = run_control(generous, true);
+        for (arm, result) in [("F", &f), ("control", &m)] {
+            match result {
+                Err(SearchError::CorruptIndex { detail }) => assert_eq!(
+                    detail,
+                    fobs::INJECTED_CANDIDATE_DETAIL,
+                    "PF07 {arm}: exact synthetic candidate error"
+                ),
+                other => panic!("PF07 {arm}: expected the synthetic error, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            format!("{f:?}"),
+            format!("{m:?}"),
+            "PF07 typed result parity"
+        );
+        assert_eq!(
+            (f_work, f_scanned),
+            (771, 257),
+            "PF07 completed primary work"
+        );
+        assert_eq!(f_obs.primary_barriers, 1, "PF07 primary barrier reached");
+        assert_eq!(f_obs.terminal_eofs, 1, "PF07 real EOF");
+        assert_eq!(f_obs.provisional_attempts, 1, "PF07 one attempted callback");
+        assert_eq!(
+            f_obs.provisional_callbacks, 0,
+            "PF07 no successful callback"
+        );
+        assert_eq!(f_obs.completed_segments, 0, "PF07 no completed segment");
+        assert_eq!(f_obs.tail_callbacks, 0, "PF07 no tail processing");
+        let _ = (m_work, m_scanned);
+
+        // PF08: no fault, both arms return the same complete typed success.
+        let (f, f_work, f_scanned, f_hits, f_obs) = run(generous, false);
+        let (m, ..) = run_control(generous, false);
+        f.expect("PF08 F arm healthy");
+        m.expect("PF08 control arm healthy");
+        assert_eq!((f_work, f_scanned, f_hits), (771, 257, 257), "PF08 totals");
+        assert_eq!(f_obs.primary_barriers, 1);
+        assert_eq!(f_obs.completed_segments, 1);
+        assert_eq!(
+            f_obs.materialized_leaf_entries, 0,
+            "PF08 F arm never materializes"
+        );
+    }
+
     /// The fixed §5.5 paired-fault schedule at the literal execution caps.
     fn paired_fault_schedule() {
         use std::cell::Cell;
@@ -25559,6 +25705,8 @@ mod perf07f_tests {
         assert_eq!(healthy.hits.len(), 10);
         // The literal §5.5 private paired-fault schedule.
         paired_fault_schedule();
+        // The §6.3 paired arms through the private collector.
+        private_strict_paired_faults();
     }
 
     /// One Q02 expectation row.
