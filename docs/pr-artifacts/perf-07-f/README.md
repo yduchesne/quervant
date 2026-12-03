@@ -1,30 +1,74 @@
 # PERF-07-F artifacts
 
-- `implementation-and-verification.md` — what was built, preserved behaviour, the
-  frozen acceptance schedules and the honest per-group status.
-- `continuation-checklist.tsv` — the continuation subcase ledger. Every group is
-  either `PRESENT_COMPLETE` or `PARTIAL` with the specific remaining item named.
-- `commands.tsv` — the gate table with the exact commands.
-- `evidence/` — focused receipts for this candidate plus `SHA256SUMS`.
-- `run-rustfs.sh` — the pinned RustFS session runner (construction and terminal).
+## Current disposition
 
-## Status
+**SOURCE_IMPLEMENTED_VERIFICATION_PENDING**.
 
-**Terminal acceptance passed on TESTED_F_FIX.** All 16 continuation ledger groups are `PRESENT_COMPLETE`, and T01-T06 plus QA01-QA19 pass, including whole-workspace Lines coverage 94.50% (default) / 94.17% (all features) and the pinned RustFS terminal session. Hosted CI for this head was not polled.
+The bounded-execution implementation and the prescribed review corrections are
+present in source. The reviewer's focused execution and immutable source/evidence
+mapping are recorded below. Complete terminal qualification remains pending.
+A source-level assertion inventory is distinct from execution and from acceptance
+in the required topology. Historical tested identities are not assigned to the
+new repairs, and hosted CI has not been observed for this source.
 
-Closed in the latest passes: owner-based test primitives so every recovery runs on
-the refusing owner; PF05/PF06 paired cancellation at the measured decoder-129 and
-both Ready-binder ordinals with phase traces; X03's real corruption-precedence
-controls (P256, D0, C0, P256+D0, C0+P256+D0); Q05's BATCH and AGG siblings.
+## Current files
 
-The production bounded-execution design is implemented and unchanged. The open
-items are additional *test subcases and observations* within the already
-authorized design — no new design decision is required. See the ledger's
-`remaining` column for each group.
+- [Implementation and verification](implementation-and-verification.md) describes
+  the fixed behavior, corrections, verification state, and remaining receipts.
+- [Continuation checklist](continuation-checklist.tsv) has exactly 16 groups and
+  separate source, focused, and terminal states.
+- [Command ledger](commands.tsv) retains the exact mandatory gate commands;
+  current outcomes remain unrecorded until they are observed.
+- [Current evidence](evidence/README.md) links the published focused results and defines the
+  provenance required for the remaining terminal receipts.
+- [Decision register](decisions.md) separates historical events from the current
+  D27 reconciliation and D28 focused repair result.
+- [RustFS harness](run-rustfs.sh) owns the pinned construction and terminal
+  service sessions.
 
-Focused receipts for this candidate: `evidence/T01-focused.log`,
-`evidence/T02-focused.log`, `evidence/T03-focused.log`,
-`evidence/QA04-focused.log`, `evidence/QA08-focused.log`, with
-`evidence/SHA256SUMS`.
+## Preserved history
 
-TESTED_F_FIX: HEAD `fc66644dbeef16628e780f099ddf0ba60ed86818`, tree `4ed87ffbd476c47e45cd0b0f87ad0ce94f3dffd1`. Every receipt in `evidence/` was produced on this candidate.
+The previous reports and all previous evidence files are preserved byte-for-byte
+in [the historical archive](history/README.md), together with member checksums
+and a verified extraction receipt. Those files include summaries and output
+excerpts with incomplete provenance. Their checksums establish integrity, not
+qualification of the repaired source. Historical PASS assertions are not reused
+as current acceptance merely because their bytes were retained.
+
+## Verification boundary
+
+Finish focused checks and the full source/assertion inventory before freezing
+terminal inputs. Execute the mandatory local and real-service gates only after
+their readiness prerequisites hold. Ordinary successful checkpoints require no
+renewed permission. A concrete isolated external blocker affects its dependent
+gates; independent authorized verification and evidence work continue.
+
+No timing, throughput, RSS, or latency claim is made by F. PERF-07-I owns
+performance qualification. The current status does not authorize merge or mark
+the roadmap stage DONE.
+
+## Reviewer focused result
+
+The completed repair source is `4a2379c6c97c8a031e372b0734028fe026967236`
+(tree `5e79789d204443f1e4c97f207dfcd4514b16ba2c`). All12 F library bodies
+passed on Rust1.85.0/default/serial, and the production core-library check passed.
+The new terminal QA, coverage, real-Fs/RustFS, all-features, parallel and CI campaign
+has not been claimed. See the [focused receipts](evidence/README.md) and the
+[local gate logger](run-local.sh). Successful checkpoints do not require a stop;
+the separate verification handoff specifies the narrow repair authority and gates.
+
+## Publication source equivalence
+
+Ordinary Git push lacked checkout credentials. The connected GitHub integration
+published equivalent source commit `4cf877b24babf1e77f1cedc065b8044a8ab18bf7`
+with exactly the same complete tree `5e79789d204443f1e4c97f207dfcd4514b16ba2c`
+as locally tested commit `4a2379c6c97c8a031e372b0734028fe026967236`. Every
+changed blob and the complete tree were checked by Git object SHA. The original
+raw receipts retain their actual local source identity; no run is falsely
+attributed to the API-created commit. The following documentation/evidence commit
+changes only the named reports/status/evidence/history paths.
+
+[Publication mapping](evidence/publication-source-equivalence.json) records that
+equivalence. [The original local commit bundle](evidence/reviewer-local-commits.bundle)
+preserves all local repair/tested-source commits and requires the existing
+`0a05d7ee4b2c0dd69577e2623a2ace898dafc66c` base.

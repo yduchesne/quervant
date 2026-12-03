@@ -1,0 +1,10 @@
+{
+  "locally_tested_commit": "4a2379c6c97c8a031e372b0734028fe026967236",
+  "published_equivalent_commit": "4cf877b24babf1e77f1cedc065b8044a8ab18bf7",
+  "exact_tree_both": "5e79789d204443f1e4c97f207dfcd4514b16ba2c",
+  "publication_transport": "GitHub connector Git data API after ordinary Git push lacked credentials",
+  "source_equivalence": "All six changed blobs matched their local Git blob SHAs; API-created complete source tree equals the locally tested tree.",
+  "raw_receipts": "reviewer-focused-4a2379c.tar.gz; actual original commit identifiers unchanged",
+  "original_local_history": "reviewer-local-commits.bundle (requires existing base0a05d7e)",
+  "terminal_acceptance": "NOT_RUN; delegated; no CI polling"
+}

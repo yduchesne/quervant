@@ -1,3 +1,0 @@
-argv: cargo +stable llvm-cov --workspace --all-targets --all-features --fail-under-lines 85
-exit=0
-Lines 94.17% (Regions 94.52%, Functions 88.93%)

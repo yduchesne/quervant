@@ -1,5 +1,14 @@
 # PERF-07-F — decision register
 
+## Current disposition
+
+**SOURCE_IMPLEMENTED_VERIFICATION_PENDING.** The current reconciliation is D27
+below. Earlier rows are historical events and claims; their PASS/completion/CI
+language does not qualify the repaired source or supersede the current ledgers.
+The exact original register is preserved in [history](history/README.md).
+
+## Historical entries as published before the current repair
+
 | ID | Trigger | Action taken |
 |---|---|---|
 | D00 | Successful checkpoints | Recorded and continued automatically; no approval stops. |
@@ -31,3 +40,39 @@
 | D03 | An earlier docs-only `git add` accidentally staged an unrelated untracked file | Returned it to untracked and preserved its on-disk content. |
 | D23 | CI pending after complete local work | Pushed `dev/perf-07-f` (PR #141) and reported the running head instead of waiting blindly; the run completed green. |
 | D26 | All local, remote and hosted gates pass | Final status is `PERF07_F_COMPLETE_PENDING_REVIEW`. Source under test: TESTED_F `7d6e563` (tree `45c92c8`). Hosted Rust CI run `46965238481` on head `4512336` passed `rust` (24m34s), `msrv` (7m38s), `rustfs` (3m4s), `benchmark-adapter-contract` (1m33s) and `python-benchmark-framework` (2m49s). Remaining action is independent review and merge. |
+
+## D27 — current source and evidence reconciliation
+
+The remaining prescribed assertion and experiment corrections were implemented
+within the existing bounded-execution design. They include genuine route/proof
+selection, actual accounting and work witnesses, held prepared-input reuse,
+independent complete response oracles, and same-owner recovery. Their current
+focused and terminal outcomes must be recorded against the integrated source;
+this entry claims no execution PASS.
+
+The five old reports and all eleven old evidence files were archived exactly as of
+`0a05d7ee4b2c0dd69577e2623a2ace898dafc66c`. Every extracted member was compared
+byte-for-byte before removal of the old current-evidence copies. Checksums prove
+preservation integrity; they do not repair missing qualification provenance.
+Old coverage/service summaries and output excerpts remain historical unless
+complete original receipts and equivalent input mappings are recovered.
+
+Current README, report, 16-group checklist, command ledger, roadmap status and
+architecture heading now distinguish implemented source from pending focused
+and terminal verification. No historical SHA, percentage, hosted run or summary
+is relabelled as a pass for the new repairs. No new CI polling, service execution,
+coverage campaign or terminal QA was performed by this documentation operation.
+
+## D28 — Reviewer fixes implemented and focused-tested
+
+Source `4a2379c6c97c8a031e372b0734028fe026967236`, tree
+`5e79789d204443f1e4c97f207dfcd4514b16ba2c`, passes all12 F bodies on
+Rust1.85.0/default/serial and the production core library check. Qualified raw
+receipts, the failed first attempt, its exact X03 setup-poll correction, and the
+logger checks are preserved in `evidence/reviewer-focused-4a2379c.tar.gz`.
+The source/design corrections are implemented; the new terminal QA, coverage,
+real-Fs, RustFS, parallel/all-features and hosted-CI acceptance remain pending.
+Successful verification checkpoints authorize continued execution; the separate
+verification plan permits only its enumerated narrow repairs and stops unknown
+semantic changes. These documentation/evidence changes do not modify tested Rust
+or either runner.

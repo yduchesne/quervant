@@ -1,5 +1,0 @@
-argv: cargo +stable clippy --workspace --all-targets --all-features -- -D warnings
-    Checking quervant-core v0.1.0 (/home/yduchesne/Dev/Github/yduchesne/quervant/crates/quervant-core)
-    Checking quervant-distributed v0.1.0 (/home/yduchesne/Dev/Github/yduchesne/quervant/crates/quervant-distributed)
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 6.83s
-exit=0

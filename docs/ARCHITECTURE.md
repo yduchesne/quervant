@@ -1315,7 +1315,13 @@ full-leaf materialization and current postings formats remain. E/F/G/H own
 storage modes, bounded blocks and pruning; I owns timing. D makes no speedup
 claim.
 
-## PERF-07-F bounded block execution (implemented; library-verified)
+## PERF-07-F bounded block execution (source implemented; verification pending)
+
+Current disposition: `SOURCE_IMPLEMENTED_VERIFICATION_PENDING`. The prescribed
+review corrections are present in source; current focused and terminal evidence
+must be recorded before completion. See the
+[current verification report](pr-artifacts/perf-07-f/implementation-and-verification.md).
+Historical results do not qualify newly changed assertions.
 
 **Problem.** After PERF-07-E, two execution paths still retained one logical entry
 per matched posting for the whole segment: CountOnly materialized leaf postings it

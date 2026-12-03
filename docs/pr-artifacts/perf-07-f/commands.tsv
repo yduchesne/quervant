@@ -1,31 +1,33 @@
-gate	command	result	evidence
-B0	cargo +stable test -p quervant-core --lib perf07e_q08_lexical_api_and_route_preservation -- --nocapture --test-threads=1	PASS (1 passed)	post-E baseline
-T01	cargo +stable test -p quervant-core --lib perf07f_ -- --nocapture --test-threads=1	PASS (12 selected, 12 passed, 0 failed/ignored)	evidence/T01.log
-T02	cargo +stable test -p quervant-core --lib perf07f_ -- --nocapture --test-threads=8	PASS (12 selected, 12 passed)	evidence/T02.log
-T03	cargo +stable test -p quervant-core --test perf06_c2_physical perf07f_i01_real_fs_bounded_execution_lifecycle -- --exact --nocapture --test-threads=1	PASS (1 passed)	PERF07F_I01_PASS successes=48 hit_checks=1260 token_checks=32 capability_errors=4 stale_errors=1
-T04	cargo +stable test -p quervant-core --all-features --test pr15g_b_rustfs -- --ignored --nocapture --test-threads=1	PASS (7 passed)	PERF07F_RF01_PASS pairs=(1,1),(2,2),(1,1)
-T05	cargo +stable test -p quervant-core --all-features --test perf06_b1_rustfs -- --ignored --nocapture --test-threads=1	PASS (1 passed)	PERF06_B1_R01_PASS
-T06	cargo +stable test -p quervant-core --all-features --test pr13_remote_proxy -- --ignored --nocapture --test-threads=1	PASS (7 passed)	h06-h12
-QA01	cargo +stable fmt --all -- --check	PASS	-
-QA02	cargo +1.85.0 fmt --all -- --check	PASS	-
-QA03	cargo +stable clippy --workspace --all-targets -- -D warnings	PASS	-
-QA04	cargo +stable clippy --workspace --all-targets --all-features -- -D warnings	PASS	evidence/QA04.log
-QA05	cargo +1.85.0 clippy --workspace --all-targets -- -D warnings	PASS	-
-QA06	cargo +1.85.0 clippy --workspace --all-targets --all-features -- -D warnings	PASS	evidence/QA06.log
-QA07	cargo +stable test --workspace --all-targets	PASS (0 failures)	quervant-core lib 1322 passed, 1 ignored
-QA08	cargo +stable test --workspace --all-targets --all-features	PASS (0 failures)	evidence/QA08.log
-QA09	cargo +1.85.0 test --workspace --all-targets	PASS (0 failures)	-
-QA10	cargo +1.85.0 test --workspace --all-targets --all-features	PASS (0 failures)	-
-QA11	cargo +stable llvm-cov --workspace --all-targets --fail-under-lines 85	PASS	Lines 94.50% (Regions 94.78%, Functions 89.10%)
-QA12	cargo +stable llvm-cov --workspace --all-targets --all-features --fail-under-lines 85	PASS	Lines 94.17% (Regions 94.52%, Functions 88.93%)
-QA13	cargo +stable doc --workspace --no-deps	PASS	-
-QA14	cargo +stable doc --workspace --all-features --no-deps	PASS	-
-QA15	cargo +stable bench --workspace --no-run	PASS	build only, no timing
-QA16	cargo +stable test --locked --manifest-path benchmarks/pr15d/adapters/quervant/Cargo.toml	PASS (6 passed)	-
-QA17	bash benchmarks/scripts/test-scripts.sh	PASS (108 passed, 0 failed)	-
-QA18	cargo +stable check --locked --manifest-path benchmarks/pr15i_b/selected_probe/Cargo.toml	PASS	-
-QA19	cargo +1.85.0 check --locked --manifest-path benchmarks/pr15i_b/selected_probe/Cargo.toml	PASS	-
-DOC	git diff --check	PASS	-
-DISK	df -P .	PASS (31% used, below the 60% threshold)	no cleanup required
-PARITY	perf07f_x04 measured receipts	PASS	Top-K P=536/58/72; count P=783/69/79, 527/49/59, 527/49/59 (equal per arm)
-CI	hosted workflow on branch head	NOT POLLED for this head (delivery instruction)	open observation
+gate	class	command	prerequisite	required_outcome	status	evidence	source_sha	source_tree
+B0	BASELINE	cargo +stable test -p quervant-core --lib perf07e_q08_lexical_api_and_route_preservation -- --nocapture --test-threads=1	Scoped predecessor check or complete equivalent receipt	1 selected and passed	NOT_RECORDED_CURRENT_CANDIDATE	-	-	-
+T01	TERMINAL	cargo +stable test -p quervant-core --lib perf07f_ -- --nocapture --test-threads=1	LOCAL_READY and immutable current candidate	12 passed; 0 failed or ignored; one test thread	NOT_RECORDED_CURRENT_CANDIDATE	-	-	-
+T02	TERMINAL	cargo +stable test -p quervant-core --lib perf07f_ -- --nocapture --test-threads=8	LOCAL_READY and immutable current candidate	Same 12 passed with eight test threads	NOT_RECORDED_CURRENT_CANDIDATE	-	-	-
+T03	TERMINAL	cargo +stable test -p quervant-core --test perf06_c2_physical perf07f_i01_real_fs_bounded_execution_lifecycle -- --exact --nocapture --test-threads=1	LOCAL_READY and immutable current candidate	1 passed; 48/1260/32/4/1; exact owned-root removal	NOT_RECORDED_CURRENT_CANDIDATE	-	-	-
+T04	TERMINAL	cargo +stable test -p quervant-core --all-features --test pr15g_b_rustfs -- --ignored --nocapture --test-threads=1	REMOTE_READY; run only inside the pinned terminal run-rustfs.sh session	7 passed; RF01 fixed summary and provider pairs; authoritative terminal service session	NOT_RECORDED_CURRENT_CANDIDATE	-	-	-
+T05	TERMINAL	cargo +stable test -p quervant-core --all-features --test perf06_b1_rustfs -- --ignored --nocapture --test-threads=1	REMOTE_READY; run only inside the pinned terminal run-rustfs.sh session	1 passed in the same terminal service session	NOT_RECORDED_CURRENT_CANDIDATE	-	-	-
+T06	TERMINAL	cargo +stable test -p quervant-core --all-features --test pr13_remote_proxy -- --ignored --nocapture --test-threads=1	REMOTE_READY; run only inside the pinned terminal run-rustfs.sh session	7 passed in the same terminal service session	NOT_RECORDED_CURRENT_CANDIDATE	-	-	-
+QA01	TERMINAL	cargo +stable fmt --all -- --check	LOCAL_READY and immutable current candidate	Command exits zero with complete provenance	NOT_RECORDED_CURRENT_CANDIDATE	-	-	-
+QA02	TERMINAL	cargo +1.85.0 fmt --all -- --check	LOCAL_READY and immutable current candidate	Command exits zero with complete provenance	NOT_RECORDED_CURRENT_CANDIDATE	-	-	-
+QA03	TERMINAL	cargo +stable clippy --workspace --all-targets -- -D warnings	LOCAL_READY and immutable current candidate	Command exits zero with complete provenance	NOT_RECORDED_CURRENT_CANDIDATE	-	-	-
+QA04	TERMINAL	cargo +stable clippy --workspace --all-targets --all-features -- -D warnings	LOCAL_READY and immutable current candidate	Command exits zero with complete provenance	NOT_RECORDED_CURRENT_CANDIDATE	-	-	-
+QA05	TERMINAL	cargo +1.85.0 clippy --workspace --all-targets -- -D warnings	LOCAL_READY and immutable current candidate	Command exits zero with complete provenance	NOT_RECORDED_CURRENT_CANDIDATE	-	-	-
+QA06	TERMINAL	cargo +1.85.0 clippy --workspace --all-targets --all-features -- -D warnings	LOCAL_READY and immutable current candidate	Command exits zero with complete provenance	NOT_RECORDED_CURRENT_CANDIDATE	-	-	-
+QA07	TERMINAL	cargo +stable test --workspace --all-targets	LOCAL_READY and immutable current candidate	All applicable selected tests pass; record actual counts	NOT_RECORDED_CURRENT_CANDIDATE	-	-	-
+QA08	TERMINAL	cargo +stable test --workspace --all-targets --all-features	LOCAL_READY and immutable current candidate	All applicable selected tests pass; record actual counts	NOT_RECORDED_CURRENT_CANDIDATE	-	-	-
+QA09	TERMINAL	cargo +1.85.0 test --workspace --all-targets	LOCAL_READY and immutable current candidate	All applicable selected tests pass; record actual counts	NOT_RECORDED_CURRENT_CANDIDATE	-	-	-
+QA10	TERMINAL	cargo +1.85.0 test --workspace --all-targets --all-features	LOCAL_READY and immutable current candidate	All applicable selected tests pass; record actual counts	NOT_RECORDED_CURRENT_CANDIDATE	-	-	-
+QA11	TERMINAL	cargo +stable llvm-cov --workspace --all-targets --fail-under-lines 85	LOCAL_READY and immutable current candidate	Whole-workspace Lines >=85%; default features; full raw coverage output	NOT_RECORDED_CURRENT_CANDIDATE	-	-	-
+QA12	TERMINAL	cargo +stable llvm-cov --workspace --all-targets --all-features --fail-under-lines 85	LOCAL_READY and immutable current candidate	Whole-workspace Lines >=85%; all features; full raw coverage output	NOT_RECORDED_CURRENT_CANDIDATE	-	-	-
+QA13	TERMINAL	cargo +stable doc --workspace --no-deps	LOCAL_READY and immutable current candidate	Command exits zero with complete provenance	NOT_RECORDED_CURRENT_CANDIDATE	-	-	-
+QA14	TERMINAL	cargo +stable doc --workspace --all-features --no-deps	LOCAL_READY and immutable current candidate	Command exits zero with complete provenance	NOT_RECORDED_CURRENT_CANDIDATE	-	-	-
+QA15	TERMINAL	cargo +stable bench --workspace --no-run	LOCAL_READY and immutable current candidate	Build succeeds; no timing claim	NOT_RECORDED_CURRENT_CANDIDATE	-	-	-
+QA16	TERMINAL	cargo +stable test --locked --manifest-path benchmarks/pr15d/adapters/quervant/Cargo.toml	LOCAL_READY and immutable current candidate	Adapter contract passes; record actual counts	NOT_RECORDED_CURRENT_CANDIDATE	-	-	-
+QA17	TERMINAL	bash benchmarks/scripts/test-scripts.sh	LOCAL_READY and immutable current candidate	Script tests pass; record actual counts	NOT_RECORDED_CURRENT_CANDIDATE	-	-	-
+QA18	TERMINAL	cargo +stable check --locked --manifest-path benchmarks/pr15i_b/selected_probe/Cargo.toml	LOCAL_READY and immutable current candidate	Command exits zero with complete provenance	NOT_RECORDED_CURRENT_CANDIDATE	-	-	-
+QA19	TERMINAL	cargo +1.85.0 check --locked --manifest-path benchmarks/pr15i_b/selected_probe/Cargo.toml	LOCAL_READY and immutable current candidate	Command exits zero with complete provenance	NOT_RECORDED_CURRENT_CANDIDATE	-	-	-
+DOC	CLOSEOUT	git diff --check	Final documentation/evidence packaging	Diff, source mapping, history integrity and link/status audit	NOT_RECORDED_CURRENT_CANDIDATE	-	-	-
+DISK	CLOSEOUT	df -P .	Final documentation/evidence packaging	Below60% record; otherwise only authorized housekeeping	NOT_RECORDED_CURRENT_CANDIDATE	-	-	-
+PARITY	FOCUSED	perf07f_x04 measured receipts	Current X04 source and held owner/prepared-input invariants	Independent healthy counts, equality and every prescribed ordinal; full per-case receipts	NOT_RECORDED_CURRENT_CANDIDATE	-	-	-
+CI	EXTERNAL	hosted workflow on branch head	Existing hosted workflow; respect current no-poll/no-wait instruction	Do not poll or wait under the current handoff instruction; no latest-head PASS inferred	NOT_OBSERVED_CURRENT_HEAD	-	-	-
+REVIEW_FOCUS12	FOCUSED_REVIEWER	cargo +1.85.0 test --locked -p quervant-core --lib perf07f_ -- --nocapture --test-threads=1	Completed repair source; committed clean tree	PASS 12/12; default features	PASS 12/12; default features	evidence/reviewer-focused-4a2379c.tar.gz:FOCUS12_FINAL/ (exact executable argv in archive)	4a2379c6c97c8a031e372b0734028fe026967236	5e79789d204443f1e4c97f207dfcd4514b16ba2c
+REVIEW_PCHECK	FOCUSED_REVIEWER	cargo +1.85.0 check --locked -p quervant-core --lib	Completed repair source; committed clean tree	PASS production library	PASS production library	evidence/reviewer-focused-4a2379c.tar.gz:PCHECK/ (exact executable argv in archive)	4a2379c6c97c8a031e372b0734028fe026967236	5e79789d204443f1e4c97f207dfcd4514b16ba2c

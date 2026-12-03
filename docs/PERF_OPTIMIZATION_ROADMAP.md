@@ -991,7 +991,7 @@ report. Hosted CI and independent review remain pending. D makes no speedup
 claim; PERF-07-I owns timing. Report:
 [PERF07D_EXECUTION_REPORT.md](pr-artifacts/perf-07-d/PERF07D_EXECUTION_REPORT.md).
 
-### PERF-07-F status — bounded block execution (implementation landed; acceptance partial)
+### PERF-07-F status — bounded block execution (source implemented; verification pending)
 
 **Implemented on `dev/perf-07-f` on top of the merged PERF-07-E base** (`91359db`,
 tree `ad4e2eb49529eb2936b1ab0d80fdf4ae1352263c`). F adds two admitted producers and
@@ -1023,26 +1023,23 @@ preserved. No format, storage, cursor, public-capability or dependency change is
 introduced. No timing campaign and no speedup claim: PERF-07-I owns timing, G
 owns seeking/visible counts and H owns layout pruning.
 
-Acceptance status: the twelve frozen library bodies pass serially and with eight
-threads; the real filesystem `perf07f_i01...` body passes with the fixed
-48-success / 1260-hit-check / 32-token-check / 4-capability-error / 1-stale-PIT
-schedule; the real RustFS `perf07f_rf01...` body passes against the pinned image
-with provider segment-request pairs `(1,1)`, `(2,2)`, `(1,1)`; the literal §5.3
-strict logical boundaries and the §5.5 PF01–PF08 paired-fault schedule (including
-the real candidate-byte refusal) pass through the private evaluator. Both pinned
-toolchains, both feature regimes, whole-workspace Lines coverage 94.45% default /
-94.13% all-features, docs and benchmark-adapter QA pass on the frozen candidate
-`e38b6c3c67da5070edf14b4a0d3a01c5d8097669` (tree
-`bdfb7e94856c57ed10010c20e59d074eb608afce`). A forced document-key fingerprint
-collision is resolved by full raw-key comparison through the bounded F path with
-a response identical to the materialized control; the B and B3 contention and
-poison histories assert ordinary admission misses plus the exact canonical
-diagnosis; and cancellation parity is measured independently for both arms
-(`P` = 536/58/72 Top-K and 527/783 count, equal per arm) and compared at every
-ordinal `1..=P`. Disposition: `PERF07_F_COMPLETE_PENDING_CI`. TESTED_F_FIX `fc66644dbeef16628e780f099ddf0ba60ed86818` (tree
-`4ed87ffbd476c47e45cd0b0f87ad0ce94f3dffd1`) passed T01-T06 and QA01-QA19, including whole-workspace Lines coverage
-94.50% default / 94.17% all features and the pinned RustFS terminal session with
-provider pairs (1,1),(2,2),(1,1). Hosted CI for this head has not been polled.
+Current disposition: **`SOURCE_IMPLEMENTED_VERIFICATION_PENDING`**. The
+prescribed review corrections are present in source. They complete the genuine
+route/proof experiments, real accounting and phase witnesses, shared prepared
+inputs, independent complete response oracles, and recovery/sibling assertions.
+Current focused and terminal verification remains to be recorded against the
+integrated immutable candidate; this stage is not DONE and no old tested SHA,
+coverage percentage or hosted run is assigned to the repaired source.
+
+The prior reports and published output excerpts are preserved byte-for-byte in
+[the historical archive](pr-artifacts/perf-07-f/history/README.md). Its checksums
+establish preservation integrity, not acceptance provenance. Required current
+qualification still includes the twelve F bodies in both thread regimes, real
+filesystem and pinned RustFS lifecycles, both toolchains and feature regimes,
+whole-workspace line coverage, and the remaining repository QA gates. An isolated
+external blocker must be reported for its dependent gate while independent
+verification continues. No new hosted CI observation is claimed here.
+
 See
 [implementation and verification](pr-artifacts/perf-07-f/implementation-and-verification.md),
 [decisions](pr-artifacts/perf-07-f/decisions.md) and
