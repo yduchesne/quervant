@@ -24522,7 +24522,391 @@ mod c2_tests {
         assert_eq!(searches as u64, 2 * p + 8, "Q03 search count 2P+8");
         eprintln!("PERF07C Q03 P={p} searches={searches}");
     }
+
+    // -----------------------------------------------------------------------
+    // PERF-07-F Q01 bridge: fixed routing matrix over the rich fixture.
+    // -----------------------------------------------------------------------
+
+    /// Execute the §7.1 matrix and return one label per executed tuple.
+    pub(super) fn perf07f_q01_matrix() -> Vec<String> {
+        use crate::search::execute::perf07f_observation as fobs;
+
+        let mut executed = Vec::new();
+        let mut total_hits_rows = 0usize;
+
+        // Twenty-four low-hit executions: K x M x history.
+        for top_k in [1usize, 10, 100] {
+            for &matches in &[0usize, 1, top_k + 1, top_k + 2] {
+                for history in ["cold", "ready"] {
+                    let fixture = if matches == 0 {
+                        Fixture::new(&[documents(8)])
+                    } else {
+                        Fixture::new(&[documents(matches)])
+                    };
+                    if history == "ready" {
+                        // Real B3 bind plus a canonical common drain to EOF.
+                        let guard = fixture.snapshot.open_segment_reader(0).expect("guard");
+                        let reader = guard.reader();
+                        let _ = reader
+                            .bind_key_identity(&NeverCancel)
+                            .expect("binder")
+                            .expect("generous budget");
+                        let fid = reader.schema().field_id("grp").expect("grp");
+                        let mut cursor = reader
+                            .postings(fid, "common")
+                            .expect("open")
+                            .expect("term")
+                            .into_doc_freq();
+                        while cursor.next_with(&NeverCancel).expect("clean").is_some() {}
+                    }
+                    let query = if matches == 0 {
+                        term_absent()
+                    } else {
+                        term_common()
+                    };
+                    let mut request = request_asc(query, top_k);
+                    request.demand = QueryDemand::NoScores;
+                    let eligible = matches > top_k + 1;
+                    fobs::reset();
+                    let response =
+                        run_with(&fixture, &request, SearchLimits::default(), linear_config())
+                            .expect("matrix row");
+                    let observed = fobs::snapshot();
+                    let label = format!("lowhit-K{top_k}-M{matches}-{history}");
+                    assert_eq!(response.total_hits, matches as u64, "{label}: total");
+                    let expected = matches.min(top_k);
+                    assert_eq!(response.hits.len(), expected, "{label}: page");
+                    for (index, hit) in response.hits.iter().enumerate() {
+                        assert_eq!(hit.key.as_str(), bounded_key(index), "{label}: key");
+                        assert_eq!(hit.score, None, "{label}: scoreless");
+                    }
+                    assert_eq!(
+                        response.next_cursor.is_some(),
+                        matches > top_k,
+                        "{label}: cursor"
+                    );
+                    if eligible {
+                        if history == "cold" {
+                            assert_eq!(observed.topk_admissions, 0, "{label}: no admission");
+                            assert_eq!(observed.key_probe_attempts, 1, "{label}: one probe");
+                            assert_eq!(observed.decoder_creations, 0, "{label}: no F decode");
+                            assert_eq!(observed.materialized_leaf_entries, 1, "{label}: builder");
+                        } else {
+                            assert_eq!(observed.topk_admissions, 1, "{label}: admitted");
+                            assert_eq!(observed.physical_rows, matches as u64, "{label}");
+                            assert_eq!(observed.decoder_next_calls, matches as u64 + 1, "{label}");
+                            assert_eq!(observed.terminal_eofs, 1, "{label}");
+                            assert_eq!(observed.primary_barriers, 1, "{label}");
+                            assert_eq!(observed.completed_segments, 1, "{label}");
+                            assert_eq!(observed.provisional_callbacks, 0, "{label}: no full block");
+                            assert_eq!(observed.tail_callbacks, matches as u64, "{label}: tail");
+                            assert_eq!(observed.materialized_leaf_entries, 0, "{label}");
+                        }
+                    } else {
+                        assert_eq!(observed.topk_admissions, 0, "{label}: below guard");
+                        assert_eq!(observed.key_probe_attempts, 0, "{label}: no probe");
+                        assert_eq!(observed.postings_probe_attempts, 0, "{label}");
+                        assert_eq!(observed.decoder_creations, 0, "{label}: no decoder");
+                        assert_eq!(observed.provisional_attempts, 0, "{label}");
+                        assert_eq!(observed.tail_callbacks, 0, "{label}");
+                        assert_eq!(observed.materialized_leaf_entries, 1, "{label}: builder");
+                    }
+                    // Same-owner forced control equality.
+                    let control = {
+                        let _guard = fobs::ForceMaterializedGuard::arm();
+                        run_with(&fixture, &request, SearchLimits::default(), linear_config())
+                            .expect("control")
+                    };
+                    assert_eq!(response, control, "{label}: control parity");
+                    executed.push(label);
+                    total_hits_rows += 1;
+                }
+            }
+        }
+        assert_eq!(total_hits_rows, 24, "24 low-hit tuples");
+
+        // Twenty-four structural executions: twelve queries x two demands.
+        let fixture = Fixture::new(&[documents(24)]);
+        let structural: Vec<(&str, Query, u64, Vec<usize>)> = vec![
+            (
+                "and-one",
+                Query::And(vec![term_common()]),
+                24,
+                vec![0, 1, 2, 3, 4],
+            ),
+            (
+                "or-absent",
+                Query::Or(vec![term_common(), term_absent()]),
+                24,
+                vec![0, 1, 2, 3, 4],
+            ),
+            (
+                "not-not",
+                Query::Not(Box::new(Query::Not(Box::new(term_common())))),
+                24,
+                vec![0, 1, 2, 3, 4],
+            ),
+            (
+                "phrase-body",
+                Query::Phrase {
+                    field: "body".to_owned(),
+                    terms: vec!["alpha".to_owned(), "beta".to_owned()],
+                },
+                12,
+                vec![0, 2, 4, 6, 8],
+            ),
+            (
+                "term-analyzed-two",
+                Query::Term {
+                    field: "body".to_owned(),
+                    value: FieldValue::Text("alpha beta".to_owned()),
+                },
+                12,
+                vec![0, 2, 4, 6, 8],
+            ),
+            (
+                "prefix",
+                Query::Prefix {
+                    field: "grp".to_owned(),
+                    prefix: "comm".to_owned(),
+                },
+                24,
+                vec![0, 1, 2, 3, 4],
+            ),
+            (
+                "glob",
+                Query::Glob {
+                    field: "grp".to_owned(),
+                    pattern: "comm*".to_owned(),
+                },
+                24,
+                vec![0, 1, 2, 3, 4],
+            ),
+            (
+                "regex",
+                Query::Regex {
+                    field: "grp".to_owned(),
+                    pattern: "comm.*".to_owned(),
+                },
+                24,
+                vec![0, 1, 2, 3, 4],
+            ),
+            (
+                "fuzzy",
+                Query::Fuzzy {
+                    field: "grp".to_owned(),
+                    value: "commom".to_owned(),
+                    max_edits: 1,
+                    transpositions: true,
+                },
+                24,
+                vec![0, 1, 2, 3, 4],
+            ),
+            (
+                "range-n",
+                Query::Range {
+                    field: "n".to_owned(),
+                    lower: crate::contract::query::Bound::Included(FieldValue::I64(0)),
+                    upper: crate::contract::query::Bound::Included(FieldValue::I64(3)),
+                },
+                4,
+                vec![0, 1, 2, 3],
+            ),
+            (
+                "and-range",
+                Query::And(vec![
+                    term_common(),
+                    Query::Range {
+                        field: "n".to_owned(),
+                        lower: crate::contract::query::Bound::Included(FieldValue::I64(0)),
+                        upper: crate::contract::query::Bound::Included(FieldValue::I64(3)),
+                    },
+                ]),
+                4,
+                vec![0, 1, 2, 3],
+            ),
+            ("match-all", Query::MatchAll, 24, vec![0, 1, 2, 3, 4]),
+        ];
+        let mut structural_rows = 0usize;
+        for (name, query, expected_total, first_ids) in structural {
+            for demand in [QueryDemand::NoScores, QueryDemand::CountOnly] {
+                let request = if demand == QueryDemand::CountOnly {
+                    UnifiedRequest::count_only(query.clone())
+                } else {
+                    let mut request = request_asc(query.clone(), 5);
+                    request.demand = QueryDemand::NoScores;
+                    request
+                };
+                fobs::reset();
+                let response =
+                    run_with(&fixture, &request, SearchLimits::default(), linear_config())
+                        .expect("structural row");
+                let observed = fobs::snapshot();
+                let label = format!("structural-{name}-{demand:?}");
+                assert_eq!(response.total_hits, expected_total, "{label}: total");
+                assert_eq!(observed.topk_admissions, 0, "{label}: F zero");
+                assert_eq!(observed.count_admissions, 0, "{label}: F zero");
+                assert_eq!(observed.decoder_next_calls, 0, "{label}: F zero");
+                assert_eq!(observed.physical_rows, 0, "{label}: F zero");
+                if demand == QueryDemand::CountOnly {
+                    assert!(response.hits.is_empty(), "{label}: no hits");
+                    assert!(response.next_cursor.is_none(), "{label}: no cursor");
+                } else {
+                    let expected_len = (expected_total as usize).min(5);
+                    assert_eq!(response.hits.len(), expected_len, "{label}: page");
+                    for (hit, id) in response.hits.iter().zip(first_ids.iter()) {
+                        assert_eq!(hit.key.as_str(), bounded_key(*id), "{label}: key");
+                        assert_eq!(hit.score, None, "{label}: scoreless");
+                    }
+                }
+                let control = {
+                    let _guard = fobs::ForceMaterializedGuard::arm();
+                    run_with(&fixture, &request, SearchLimits::default(), linear_config())
+                        .expect("structural control")
+                };
+                assert_eq!(response, control, "{label}: control parity");
+                structural_rows += 1;
+            }
+        }
+        assert_eq!(structural_rows, 24, "24 structural tuples");
+
+        // Five result-mode rows on the same rich corpus.
+        let result_modes: Vec<(&str, UnifiedRequest, Option<usize>)> = vec![
+            (
+                "legacy-relevance",
+                UnifiedRequest {
+                    demand: QueryDemand::Legacy,
+                    sort: Sort::default(),
+                    projection: Projection::Fields(vec!["doc_id".to_owned()]),
+                    ..UnifiedRequest::new(term_common(), TopK::new(5).expect("top-k"))
+                },
+                None,
+            ),
+            (
+                "native-n-asc",
+                request(
+                    term_common(),
+                    5,
+                    Sort::new(vec![SortField::new("n", SortDirection::Asc)]),
+                ),
+                None,
+            ),
+            (
+                "two-field",
+                UnifiedRequest {
+                    demand: QueryDemand::NoScores,
+                    sort: Sort::new(vec![
+                        SortField::new("doc_id", SortDirection::Asc),
+                        SortField::new("n", SortDirection::Asc),
+                    ]),
+                    projection: Projection::Fields(vec!["doc_id".to_owned()]),
+                    ..UnifiedRequest::new(term_common(), TopK::new(5).expect("top-k"))
+                },
+                None,
+            ),
+        ];
+        let mut result_rows = 0usize;
+        for (name, request, _) in result_modes {
+            fobs::reset();
+            let response = run_with(&fixture, &request, SearchLimits::default(), linear_config())
+                .expect("result-mode row");
+            let observed = fobs::snapshot();
+            assert_eq!(response.total_hits, 24, "{name}: total");
+            assert_eq!(response.hits.len(), 5, "{name}: page");
+            assert_eq!(observed.topk_admissions, 0, "{name}: F zero");
+            let control = {
+                let _guard = fobs::ForceMaterializedGuard::arm();
+                run_with(&fixture, &request, SearchLimits::default(), linear_config())
+                    .expect("result-mode control")
+            };
+            assert_eq!(response, control, "{name}: control parity");
+            result_rows += 1;
+        }
+        assert_eq!(result_rows, 3, "three result-mode rows");
+
+        // Explicit fallbacks: eager scoring and forced positional validation.
+        {
+            let fixture = Fixture::new(&[documents(24)]);
+            let guard = fixture.snapshot.open_segment_reader(0).expect("guard");
+            let reader = guard.reader();
+            let _ = reader.bind_key_identity(&NeverCancel).expect("binder");
+            let fid = reader.schema().field_id("grp").expect("grp");
+            {
+                let mut cursor = reader
+                    .postings(fid, "common")
+                    .expect("open")
+                    .expect("term")
+                    .into_doc_freq();
+                while cursor.next_with(&NeverCancel).expect("clean").is_some() {}
+            }
+            let request = UnifiedRequest {
+                demand: QueryDemand::Legacy,
+                ..request_asc(term_common(), 5)
+            };
+            let eager = c3_observation::ForceEager::apply();
+            fobs::reset();
+            let eager_response =
+                run_with(&fixture, &request, SearchLimits::default(), linear_config())
+                    .expect("eager row");
+            drop(eager);
+            let observed = fobs::snapshot();
+            assert_eq!(observed.topk_admissions, 0, "eager: F zero");
+            assert_eq!(observed.materialized_leaf_entries, 1, "eager: builder");
+            assert!(
+                observed
+                    .topk_refusals
+                    .contains(&fobs::Refusal::EagerScoring)
+            );
+            let control = {
+                let _guard = fobs::ForceMaterializedGuard::arm();
+                run_with(&fixture, &request, SearchLimits::default(), linear_config())
+                    .expect("eager control")
+            };
+            assert_eq!(eager_response, control, "eager control parity");
+
+            let noscores = UnifiedRequest {
+                demand: QueryDemand::NoScores,
+                ..request_asc(term_common(), 5)
+            };
+            let force = crate::segment::postings::perf07b_observation::ForceValidationGuard::arm();
+            fobs::reset();
+            let validated = run_with(
+                &fixture,
+                &noscores,
+                SearchLimits::default(),
+                linear_config(),
+            )
+            .expect("forced-validation row");
+            drop(force);
+            let observed = fobs::snapshot();
+            assert_eq!(observed.topk_admissions, 0, "forced validation: F zero");
+            assert_eq!(observed.materialized_leaf_entries, 1);
+            assert!(
+                observed
+                    .topk_refusals
+                    .contains(&fobs::Refusal::PostingsProof)
+            );
+            let control = {
+                let _guard = fobs::ForceMaterializedGuard::arm();
+                run_with(
+                    &fixture,
+                    &noscores,
+                    SearchLimits::default(),
+                    linear_config(),
+                )
+                .expect("forced-validation control")
+            };
+            assert_eq!(validated, control, "forced validation parity");
+        }
+
+        executed.push("structural-24".to_owned());
+        executed.push("result-modes-3".to_owned());
+        executed.push("eager".to_owned());
+        executed.push("forced-validation".to_owned());
+        executed
+    }
 }
+
 // C2_TESTS_CLOSE_MARKER
 
 /// PERF-07-F unified dispatch, streaming and differential bodies.
@@ -25085,6 +25469,21 @@ mod perf07f_tests {
             assert_eq!(observed.physical_rows, 0, "K={k}: no F execution work");
             assert_eq!(observed.provisional_attempts, 0);
         }
+
+        // The §7.1 fixed routing matrix over the rich fixture.
+        let executed = super::c2_tests::perf07f_q01_matrix();
+        assert!(
+            executed.iter().any(|label| label == "lowhit-K10-M12-ready"),
+            "the ready admitted tuple executed: {executed:?}"
+        );
+        assert_eq!(
+            executed
+                .iter()
+                .filter(|label| label.starts_with("lowhit-"))
+                .count(),
+            24,
+            "24 low-hit tuples executed"
+        );
 
         // A Boolean CountOnly keeps the existing membership visitor.
         let boolean = UnifiedRequest::count_only(Query::Or(vec![
