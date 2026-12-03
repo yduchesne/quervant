@@ -24737,6 +24737,70 @@ mod c2_tests {
         executed
     }
 
+    /// §7.1.2: rebuild the 24-document rich fixture as checksum-valid legacy
+    /// interleaved positional postings, preserving terms and document frequency.
+    pub(super) fn perf07f_legacy_interleaved_snapshot() -> (ReaderSnapshot, Schema) {
+        let fixture = Fixture::new(&[documents(24)]);
+        let pristine = fixture.snapshot.segments()[0].bytes().to_vec();
+        let mut copied = CopiedSegment::parse(&pristine);
+        // Drain every term as full postings, then re-encode with the legacy encoder.
+        let mut terms: Vec<(u32, String, u64, Vec<u8>)> = Vec::new();
+        {
+            let limits = crate::segment::SegmentLimits::default();
+            let reader = crate::segment::SegmentReader::open(pristine.clone(), limits)
+                .expect("pristine reader");
+            let dictionary = reader.dictionary().expect("dictionary");
+            for field in reader.schema().fields() {
+                let Some(entries) = dictionary.field(field.id) else {
+                    continue;
+                };
+                for entry in entries {
+                    let mut cursor = reader.postings_for_entry(entry).expect("postings");
+                    let mut postings = Vec::new();
+                    while let Some(posting) = cursor.next_with(&NeverCancel).expect("row") {
+                        postings.push(posting);
+                    }
+                    let encoded =
+                        crate::segment::postings::encode_postings_block(24, &postings, &limits)
+                            .expect("legacy encode");
+                    terms.push((field.id, entry.term.clone(), entry.doc_freq, encoded));
+                }
+            }
+        }
+        // Rebuild one POSTINGS body and its dictionary offsets, dropping the
+        // split/adaptive framing features while keeping positional.
+        let mut payload = Vec::new();
+        let mut by_field: std::collections::BTreeMap<u32, Vec<crate::segment::DictionaryEntry>> =
+            std::collections::BTreeMap::new();
+        for (field_id, term, doc_freq, body) in terms {
+            let offset = payload.len() as u64;
+            payload.extend_from_slice(&body);
+            by_field
+                .entry(field_id)
+                .or_default()
+                .push(crate::segment::DictionaryEntry {
+                    term,
+                    doc_freq,
+                    postings_offset: offset,
+                    postings_length: body.len() as u64,
+                });
+        }
+        let dictionary = crate::segment::dictionary::encode_dictionary(
+            &by_field.into_iter().collect::<Vec<_>>(),
+            &crate::segment::SegmentLimits::default(),
+        )
+        .expect("dictionary");
+        *copied.body_mut(crate::segment::SectionKind::Dictionary) = dictionary;
+        *copied.body_mut(crate::segment::SectionKind::Postings) = payload;
+        copied.required.retain(|(feature, _)| {
+            *feature != crate::segment::format::FEATURE_SPLIT_POSTINGS
+                && *feature != crate::segment::format::FEATURE_ADAPTIVE_POSTINGS
+        });
+        let rebuilt = copied.rebuild();
+        let snapshot = c2_f1_snapshot("perf07f-legacy-interleaved", &copied, rebuilt);
+        (snapshot, fixture.schema.clone())
+    }
+
     /// Execute the §7.1 matrix and return one label per executed tuple.
     pub(super) fn perf07f_q01_matrix() -> Vec<String> {
         use crate::search::execute::perf07f_observation as fobs;
@@ -26121,7 +26185,7 @@ mod perf07f_tests {
         }
 
         // The §7.1 fixed routing matrix over the rich fixture.
-        let executed = super::c2_tests::perf07f_q01_matrix();
+        let mut executed = super::c2_tests::perf07f_q01_matrix();
         assert!(
             executed.iter().any(|label| label == "lowhit-K10-M12-ready"),
             "the ready admitted tuple executed: {executed:?}"
@@ -26134,6 +26198,185 @@ mod perf07f_tests {
             24,
             "24 low-hit tuples executed"
         );
+
+        // Explicit payload-family fallbacks on the stream corpus.
+        {
+            use crate::search::execute::perf07f_observation as fobs;
+            let (_index, stream_snapshot) = stream_index(257);
+            let stream_schema_value = stream_schema();
+            q04_warm(&stream_snapshot);
+            // Frequency-only: the proof refusal keeps the materialized route.
+            let freq = q02_request(10, true, QueryDemand::NoScores);
+            let mut freq = freq;
+            freq.query = Query::Term {
+                field: "f".to_owned(),
+                value: FieldValue::Text("common".to_owned()),
+            };
+            fobs::reset();
+            let response =
+                run_stream(&stream_snapshot, &stream_schema_value, &freq).expect("frequency-only");
+            let observed = fobs::snapshot();
+            assert_eq!(response.total_hits, 257, "frequency-only total");
+            assert_eq!(
+                response
+                    .hits
+                    .iter()
+                    .map(|hit| hit.key.as_str().to_owned())
+                    .collect::<Vec<_>>(),
+                (247..=256u64)
+                    .rev()
+                    .map(|id| format!("doc-{id:04}"))
+                    .collect::<Vec<_>>(),
+                "frequency-only order"
+            );
+            for hit in &response.hits {
+                assert_eq!(hit.score, None, "frequency-only scoreless");
+            }
+            assert_eq!(observed.topk_admissions, 0, "frequency-only: F zero");
+            assert!(
+                observed
+                    .topk_refusals
+                    .contains(&fobs::Refusal::PostingsProof),
+                "frequency-only: proof refusal"
+            );
+            assert_eq!(
+                observed.materialized_leaf_entries, 1,
+                "frequency-only: builder"
+            );
+            let control = {
+                let _guard = fobs::ForceMaterializedGuard::arm();
+                run_stream(&stream_snapshot, &stream_schema_value, &freq)
+                    .expect("frequency-only control")
+            };
+            assert_eq!(response, control, "frequency-only control parity");
+            executed.push("frequency-only".to_owned());
+
+            // True Docs scoreless: the existing generic route, never F.
+            let mut docs = freq.clone();
+            docs.query = Query::Term {
+                field: "d".to_owned(),
+                value: FieldValue::Text("common".to_owned()),
+            };
+            fobs::reset();
+            let response =
+                run_stream(&stream_snapshot, &stream_schema_value, &docs).expect("true-docs");
+            let observed = fobs::snapshot();
+            assert_eq!(response.total_hits, 257, "true-docs total");
+            assert_eq!(
+                response
+                    .hits
+                    .iter()
+                    .map(|hit| hit.key.as_str().to_owned())
+                    .collect::<Vec<_>>(),
+                (247..=256u64)
+                    .rev()
+                    .map(|id| format!("doc-{id:04}"))
+                    .collect::<Vec<_>>(),
+                "true-docs order"
+            );
+            assert_eq!(observed.topk_admissions, 0, "true-docs: no F Top-K");
+            assert_eq!(observed.key_probe_attempts, 0, "true-docs: no key probe");
+            let control = {
+                let _guard = fobs::ForceMaterializedGuard::arm();
+                run_stream(&stream_snapshot, &stream_schema_value, &docs)
+                    .expect("true-docs control")
+            };
+            assert_eq!(response, control, "true-docs control parity");
+            executed.push("true-docs".to_owned());
+        }
+
+        // Legacy interleaved positional: the certified proof is absent, so the
+        // materialized route runs.
+        {
+            use crate::search::execute::perf07f_observation as fobs;
+            let legacy = super::c2_tests::perf07f_legacy_interleaved_snapshot();
+            let legacy_schema = legacy.1;
+            let legacy_snapshot = legacy.0;
+            // Warm the rich fixture's real B3 identity and grp/common proof.
+            {
+                let guard = legacy_snapshot.open_segment_reader(0).expect("guard");
+                let reader = guard.reader();
+                let _ = reader
+                    .bind_key_identity(&NeverCancel)
+                    .expect("binder")
+                    .expect("generous budget");
+                let fid = reader.schema().field_id("grp").expect("grp");
+                assert!(
+                    reader
+                        .prepared_doc_freq_for_streaming(fid, "common")
+                        .is_none(),
+                    "legacy interleaved is never certified"
+                );
+            }
+            // The rich fixture's sortable keyword is `tag`, not the stream schema's
+            // `rank`, and its lexical field is `grp`.
+            let request = UnifiedRequest {
+                demand: QueryDemand::NoScores,
+                sort: Sort::new(vec![{
+                    let mut field = SortField::new("tag", SortDirection::Asc);
+                    field.multi = Some(crate::contract::result::MultiValueSelector::Min);
+                    field
+                }]),
+                projection: Projection::Fields(vec!["doc_id".to_owned()]),
+                ..UnifiedRequest::new(
+                    Query::Term {
+                        field: "grp".to_owned(),
+                        value: FieldValue::Keyword("common".to_owned()),
+                    },
+                    TopK::new(5).expect("top-k"),
+                )
+            };
+            fobs::reset();
+            let response =
+                run_stream(&legacy_snapshot, &legacy_schema, &request).expect("legacy interleaved");
+            let observed = fobs::snapshot();
+            assert_eq!(response.total_hits, 24, "legacy total");
+            assert_eq!(response.hits.len(), 5, "legacy page");
+            assert_eq!(
+                response
+                    .hits
+                    .iter()
+                    .map(|hit| hit.key.as_str().to_owned())
+                    .collect::<Vec<_>>(),
+                vec![
+                    "doc000000",
+                    "doc000001",
+                    "doc000002",
+                    "doc000003",
+                    "doc000004"
+                ],
+                "legacy order"
+            );
+            assert_eq!(observed.topk_admissions, 0, "legacy: F zero");
+            assert_eq!(observed.count_admissions, 0, "legacy: F zero");
+            assert_eq!(observed.physical_rows, 0, "legacy: no bounded decoding");
+            assert_eq!(observed.materialized_leaf_entries, 1, "legacy: builder");
+            // The prepared certified probe itself declines on legacy bytes.
+            {
+                let guard = legacy_snapshot.open_segment_reader(0).expect("guard");
+                let reader = guard.reader();
+                let fid = reader.schema().field_id("grp").expect("grp");
+                assert!(
+                    reader
+                        .prepared_doc_freq_for_streaming(fid, "common")
+                        .is_none(),
+                    "legacy interleaved is never certified"
+                );
+            }
+            let control = {
+                let _guard = fobs::ForceMaterializedGuard::arm();
+                run_stream(&legacy_snapshot, &legacy_schema, &request).expect("legacy control")
+            };
+            assert_eq!(response, control, "legacy control parity");
+            executed.push("legacy-interleaved".to_owned());
+        }
+
+        for required in ["frequency-only", "true-docs", "legacy-interleaved"] {
+            assert!(
+                executed.iter().any(|label| label == required),
+                "the {required} fallback executed: {executed:?}"
+            );
+        }
 
         // A Boolean CountOnly keeps the existing membership visitor.
         let boolean = UnifiedRequest::count_only(Query::Or(vec![
