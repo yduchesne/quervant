@@ -2518,12 +2518,18 @@ pub(crate) mod perf07f_ledger_witness {
         pub(crate) global_bytes: u64,
     }
 
+    /// Fixed capacity for per-segment receipts in one arm.
+    pub(crate) const MAX_RECEIPTS: usize = 8;
+
     #[derive(Clone, Copy, Debug, Default)]
     struct State {
         enabled: bool,
         events: u64,
         before: Option<Snapshot>,
         after: Option<Snapshot>,
+        /// Bounded per-drop receipts, so a multi-segment run keeps one per segment.
+        receipts: [Option<(Snapshot, Snapshot)>; MAX_RECEIPTS],
+        recorded: usize,
     }
 
     thread_local! {
@@ -2532,6 +2538,8 @@ pub(crate) mod perf07f_ledger_witness {
             events: 0,
             before: None,
             after: None,
+            receipts: [None; MAX_RECEIPTS],
+            recorded: 0,
         }) };
     }
 
@@ -2572,6 +2580,10 @@ pub(crate) mod perf07f_ledger_witness {
             state.events += 1;
             state.before = Some(before);
             state.after = Some(after);
+            if state.recorded < MAX_RECEIPTS {
+                state.receipts[state.recorded] = Some((before, after));
+                state.recorded += 1;
+            }
             cell.set(state);
         });
     }
@@ -2583,6 +2595,18 @@ pub(crate) mod perf07f_ledger_witness {
     }
 
     /// The last `(before, after)` snapshots, if any.
+    /// The bounded per-drop receipts recorded in this arm, in order.
+    #[allow(dead_code)] // Consumed by the PERF-07-F cleanup-assertion bodies.
+    pub(crate) fn receipts() -> Vec<(Snapshot, Snapshot)> {
+        STATE.with(|cell| {
+            let state = cell.get();
+            state.receipts[..state.recorded]
+                .iter()
+                .filter_map(|entry| *entry)
+                .collect()
+        })
+    }
+
     #[allow(dead_code)] // Consumed by the PERF-07-F cleanup-assertion bodies.
     pub(crate) fn last() -> Option<(Snapshot, Snapshot)> {
         STATE.with(|cell| {

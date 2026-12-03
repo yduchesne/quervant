@@ -27945,6 +27945,40 @@ mod perf07f_tests {
                 vec![(1, 1), (257, 257)],
                 "252+1 style split over the two genuine owners"
             );
+            // One private accounting-copy receipt per segment, each released to zero
+            // while the incoming retained bytes progress 0 -> 300 -> 222.
+            assert_eq!(
+                run.ledger_receipts.len(),
+                2,
+                "one private ledger receipt per executed segment"
+            );
+            let incoming: Vec<u64> = run
+                .ledger_receipts
+                .iter()
+                .map(|(before, _)| before.global_bytes)
+                .collect();
+            assert_eq!(
+                incoming,
+                vec![0, 300],
+                "incoming retained bytes per segment"
+            );
+            for (index, (_, after)) in run.ledger_receipts.iter().enumerate() {
+                assert_eq!(
+                    (
+                        after.segment_entries,
+                        after.segment_bytes,
+                        after.outstanding_entries,
+                        after.outstanding_bytes,
+                    ),
+                    (0, 0, 0, 0),
+                    "segment {index}: private copy released everything"
+                );
+            }
+            assert_eq!(
+                run.ledger_receipts.last().expect("last").1.global_bytes,
+                300,
+                "the second segment's copy keeps its incoming G"
+            );
 
             // The G300 refusal in the materialized reference arm keeps the first
             // segment's single retained candidate (1 entry / 300 bytes).
@@ -28025,6 +28059,11 @@ mod perf07f_tests {
     /// second producer's accounting copy forks from the real retained `G_entry`.
     struct Q04Private {
         result: SearchResult<()>,
+        /// One private accounting-copy ledger receipt per executed segment.
+        ledger_receipts: Vec<(
+            super::execute::perf07f_ledger_witness::Snapshot,
+            super::execute::perf07f_ledger_witness::Snapshot,
+        )>,
         total_hits: u64,
         retained_global_bytes: u64,
         heap_len: usize,
@@ -28132,6 +28171,7 @@ mod perf07f_tests {
             &NeverCancel,
         );
         let retained = budget.global_bytes();
+        let ledger_receipts = super::execute::perf07f_ledger_witness::receipts();
         let ledger = super::execute::perf07f_ledger_witness::last();
         let observations = perf07f_observation::snapshot();
         let heap_len = heap.len();
@@ -28139,6 +28179,7 @@ mod perf07f_tests {
         drop(ledger_scope);
         Q04Private {
             result,
+            ledger_receipts,
             total_hits: total,
             retained_global_bytes: retained,
             heap_len,
