@@ -259,3 +259,9 @@ mod perf07e_tests;
 /// behaviour.
 #[cfg(test)]
 pub(crate) mod perf07f_support;
+
+/// PERF-07-F: the test-only bounded-execution witness, re-exported so the
+/// capability-precedence body in `index::perf07e_tests` can assert that a
+/// validation rejection performs no bounded work.
+#[cfg(test)]
+pub(crate) use execute::perf07f_observation;

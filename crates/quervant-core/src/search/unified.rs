@@ -27848,8 +27848,8 @@ mod perf07f_tests {
         snapshot: &crate::index::ReaderSnapshot,
         schema: &Schema,
         view: &Q05View,
-    ) -> crate::search::UnifiedResponse {
-        let mut first_legacy = None;
+    ) -> Vec<crate::search::UnifiedResponse> {
+        let mut responses = Vec::new();
         for demand in [QueryDemand::Legacy, QueryDemand::NoScores] {
             let request = q02_request(10, true, demand);
             perf07f_observation::reset();
@@ -27902,7 +27902,21 @@ mod perf07f_tests {
             // Authentic continuation on the same pinned snapshot.
             let mut second = request.clone();
             second.after = response.next_cursor.clone();
+            perf07f_observation::reset();
             let page2 = run_stream(snapshot, schema, &second).expect("second page");
+            let page2_observed = perf07f_observation::snapshot();
+            assert_eq!(
+                page2_observed.topk_admissions, 0,
+                "{label}: a continuation performs no F admission"
+            );
+            assert_eq!(
+                page2_observed.key_probe_attempts, 0,
+                "{label}: a continuation probes no key identity"
+            );
+            assert_eq!(
+                page2_observed.decoder_next_calls, 0,
+                "{label}: a continuation performs no bounded decoding"
+            );
             let expected2: Vec<u64> = view.ids[10..20].to_vec();
             assert_eq!(page2.hits.len(), 10, "{label}: second page");
             for (hit, id) in page2.hits.iter().zip(expected2.iter()) {
@@ -27911,9 +27925,6 @@ mod perf07f_tests {
                     format!("doc-{id:04}"),
                     "{label}: page2 order"
                 );
-            }
-            if demand == QueryDemand::Legacy {
-                first_legacy = Some(response.clone());
             }
             // Control parity on the same pinned owner.
             let control = {
@@ -27926,6 +27937,8 @@ mod perf07f_tests {
                 run_stream(snapshot, schema, &second).expect("control page2")
             };
             assert_eq!(page2, control2, "{label}: page2 control parity");
+            responses.push(response);
+            responses.push(page2);
         }
         // CountOnly on d/f/p returns the same exact total.
         for field in ["d", "f", "p"] {
@@ -27955,7 +27968,7 @@ mod perf07f_tests {
                 view.label
             );
         }
-        first_legacy.expect("legacy response")
+        responses
     }
 
     /// §8.5: assert that a naturally excluded request performed no bounded
@@ -28047,8 +28060,15 @@ mod perf07f_tests {
         let g1_snapshot = StdArc::clone(g1_pit.snapshot());
         q05_warm(&g1_snapshot);
         let g1_view = q05_view("g1", 1);
-        let g1_response = q05_verify_view(&g1_snapshot, &schema, &g1_view);
-        let g1_token = g1_response.next_cursor.clone().expect("G1 token");
+        let g1_responses = q05_verify_view(&g1_snapshot, &schema, &g1_view);
+        let g1_token = g1_responses[0].next_cursor.clone().expect("G1 token");
+
+        // Capture the original immutable segment bytes of G1.
+        let g1_bytes: Vec<Vec<u8>> = g1_snapshot
+            .segments()
+            .iter()
+            .map(|segment| segment.bytes().to_vec())
+            .collect();
 
         // G2: delete 127/128/255/256, replace key0 with `other`, insert key257.
         {
@@ -28154,9 +28174,9 @@ mod perf07f_tests {
             );
             assert_eq!(observed.terminal_eofs, 2, "G2 count {field}: two EOFs");
         }
-        let g2_response = q05_verify_view(&g2_snapshot, &schema, &g2_view);
+        let _g2_responses = q05_verify_view(&g2_snapshot, &schema, &g2_view);
         assert_eq!(
-            g2_response
+            _g2_responses[0]
                 .hits
                 .iter()
                 .map(|hit| hit.key.as_str().to_owned())
@@ -28228,18 +28248,62 @@ mod perf07f_tests {
         let _ = run_stream(&g3_snapshot, &schema, &request).expect("G3 Top-K");
         assert_eq!(perf07f_observation::snapshot().physical_rows, 253);
 
-        // Held G1 replay after both mutations and compaction.
-        let mut replay = run_stream(
-            &g1_snapshot,
-            &schema,
-            &q02_request(10, true, QueryDemand::Legacy),
-        )
-        .expect("held G1");
-        let replay_token = replay.next_cursor.clone();
-        assert_eq!(replay.generation, Some(1));
-        assert_eq!(replay.total_hits, 257);
+        // The original G1 immutable objects are byte-identical after mutation and
+        // compaction.
+        for (index, expected) in g1_bytes.iter().enumerate() {
+            assert_eq!(
+                g1_snapshot.segments()[index].bytes(),
+                expected.as_slice(),
+                "G1 immutable object {index} is unchanged"
+            );
+        }
+
+        // Held G1 after both mutations and compaction: the complete fourth view.
+        let held_responses = q05_verify_view(&g1_snapshot, &schema, &g1_view);
         assert_eq!(
-            replay
+            held_responses.len(),
+            g1_responses.len(),
+            "the held replay produces the same number of responses"
+        );
+        for (index, (held, original)) in held_responses.iter().zip(g1_responses.iter()).enumerate()
+        {
+            assert_eq!(held, original, "held G1 response {index} is unchanged");
+            // Explicit token equality, including the bound snapshot and last key.
+            assert_eq!(
+                held.next_cursor.is_some(),
+                original.next_cursor.is_some(),
+                "held G1 response {index}: token presence"
+            );
+            if let (Some(held_token), Some(original_token)) =
+                (held.next_cursor.as_ref(), original.next_cursor.as_ref())
+            {
+                assert_eq!(
+                    held_token.snapshot_binding(),
+                    original_token.snapshot_binding(),
+                    "held G1 response {index}: token binding"
+                );
+                assert_eq!(
+                    held_token.last_key().as_str(),
+                    original_token.last_key().as_str(),
+                    "held G1 response {index}: token last key"
+                );
+                assert_eq!(
+                    held_token.last_sort_values(),
+                    original_token.last_sort_values(),
+                    "held G1 response {index}: token sort values"
+                );
+                assert_eq!(
+                    held_token.last_score(),
+                    original_token.last_score(),
+                    "held G1 response {index}: token score"
+                );
+            }
+        }
+        // The held view still reports generation 1 and the original totals.
+        assert_eq!(held_responses[0].generation, Some(1));
+        assert_eq!(held_responses[0].total_hits, 257);
+        assert_eq!(
+            held_responses[0]
                 .hits
                 .iter()
                 .map(|hit| hit.key.as_str().to_owned())
@@ -28247,9 +28311,9 @@ mod perf07f_tests {
             (247..=256u64)
                 .rev()
                 .map(|id| format!("doc-{id:04}"))
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>(),
+            "held G1 ascending first ten"
         );
-        replay.next_cursor = replay_token;
     }
 
     /// §8.5: the fixed sibling requests and capability boundaries on G2.
