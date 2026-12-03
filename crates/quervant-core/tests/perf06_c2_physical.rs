@@ -4269,3 +4269,202 @@ fn perf07e_i01_real_fs_postings_detail_lifecycle() {
         counts.stale_errors
     );
 }
+
+// ---------------------------------------------------------------------------
+// PERF-07-F I01 — real filesystem bounded-execution lifecycle
+// ---------------------------------------------------------------------------
+
+#[path = "common/perf07f.rs"]
+mod perf07f;
+
+use perf07f::FCounts;
+
+#[test]
+fn perf07f_i01_real_fs_bounded_execution_lifecycle() {
+    let temp = TempDir::new("perf07f-i01");
+    let root = temp.path().to_path_buf();
+    let schema = perf07f::schema();
+    let registry = AnalyzerRegistry::builtin();
+    // Per-view counters plus the frozen lifecycle total.
+    let mut total = FCounts::default();
+    let merge = |total: &mut FCounts, view: &FCounts| {
+        total.successful_searches += view.successful_searches;
+        total.hit_checks += view.hit_checks;
+        total.token_checks += view.token_checks;
+        total.capability_errors += view.capability_errors;
+        total.stale_errors += view.stale_errors;
+    };
+
+    // Phase 1: create G1 (257 documents, one segment) in a fresh directory.
+    let index = Index::create(temp.directory(), schema.clone(), registry.clone()).expect("create");
+    let mut writer = index.writer().expect("writer");
+    for i in 0..perf07f::G1_DOCS {
+        writer.insert(perf07f::document(i)).expect("insert");
+    }
+    let g1 = writer.commit().expect("commit g1");
+    assert_eq!(
+        (g1.generation, g1.documents, g1.segments_added, g1.no_op),
+        (1, 257, 1, false)
+    );
+    drop(writer);
+    drop(index);
+
+    let reopen = |tag: &str| {
+        let directory = Arc::new(FsDirectory::open(temp.path()).expect(tag));
+        Index::open_existing(directory, schema.clone(), registry.clone())
+            .unwrap_or_else(|error| panic!("{tag}: {error:?}"))
+    };
+    let g1_index = reopen("g1");
+    // The original PIT owner stays alive for the whole lifecycle.
+    let pit = g1_index.pin().expect("pin g1");
+    let g1_snapshot = Arc::clone(pit.snapshot());
+    perf07f::assert_visibility(&g1_snapshot, 1, 1, 257, 257);
+    let g1_objects = perf07e_i01_immutable_objects(&root, &g1_snapshot, 1, 1);
+    let mut view = FCounts::default();
+    let g1_responses =
+        perf07f::verify_view(&g1_snapshot, &schema, perf07f::ViewCase::G1, 1, &mut view);
+    perf07f::assert_view_counts(perf07f::ViewCase::G1, &view);
+    merge(&mut total, &view);
+    // The saved G1 V01 token is replayed against G2 below.
+    let saved_token = g1_responses[0]
+        .next_cursor
+        .clone()
+        .expect("G1 V01 continuation token");
+
+    // Phase 2: apply the fixed G2 mutations and commit a second segment.
+    drop(g1_snapshot);
+    let mut writer = g1_index.writer().expect("writer");
+    writer
+        .delete_keys_for_retention(
+            &[127u64, 128, 255, 256]
+                .iter()
+                .map(|i| DocumentKey::new(format!("doc-{i:04}")).expect("key"))
+                .collect::<Vec<_>>(),
+            "perf07f-i01",
+        )
+        .expect("delete four");
+    writer
+        .apply(MutationRequest::upsert(perf07f::document_other_zero()))
+        .expect("upsert doc-0000");
+    writer
+        .insert(perf07f::document_257())
+        .expect("insert doc-0257");
+    let g2 = writer.commit().expect("commit g2");
+    assert_eq!(
+        (g2.generation, g2.documents, g2.segments_added, g2.no_op),
+        (2, 2, 1, false)
+    );
+    drop(writer);
+    drop(g1_index);
+
+    let g2_index = reopen("g2");
+    let g2_snapshot = g2_index.snapshot();
+    perf07f::assert_visibility(&g2_snapshot, 2, 2, 259, 254);
+    let g2_objects = perf07e_i01_immutable_objects(&root, &g2_snapshot, 2, 2);
+    // The stale G1 token is rejected before the G2 bundle.
+    let mut view = FCounts::default();
+    perf07f::expect_stale_token(&g2_snapshot, &schema, saved_token, &mut total);
+    assert_eq!(total.stale_errors, 1, "exactly one stale-PIT rejection");
+    perf07f::verify_view(&g2_snapshot, &schema, perf07f::ViewCase::G2, 2, &mut view);
+    perf07f::assert_view_counts(perf07f::ViewCase::G2, &view);
+    merge(&mut total, &view);
+    drop(g2_snapshot);
+    drop(g2_index);
+
+    // Phase 3: real local compaction to G3, then an ordinary no-op commit.
+    let directory: Arc<dyn Directory> =
+        Arc::new(FsDirectory::open(temp.path()).expect("compact directory"));
+    let compact_index =
+        Index::open_existing(Arc::clone(&directory), schema.clone(), registry.clone())
+            .expect("reopen");
+    let mut writer = compact_index.writer().expect("writer");
+    let merged = writer.compact().expect("compact");
+    assert_eq!(
+        (
+            merged.generation,
+            merged.documents,
+            merged.segments_merged,
+            merged.no_op
+        ),
+        (3, 254, 2, false),
+        "compaction merges the two segments into one"
+    );
+    let noop = writer.commit().expect("no-op commit after compact");
+    assert_eq!(
+        (
+            noop.generation,
+            noop.documents,
+            noop.segments_added,
+            noop.no_op
+        ),
+        (3, 0, 0, true)
+    );
+    drop(writer);
+    drop(compact_index);
+
+    let compacted = reopen("compacted");
+    let compacted_snapshot = compacted.snapshot();
+    perf07f::assert_visibility(&compacted_snapshot, 3, 1, 254, 254);
+    let mut view = FCounts::default();
+    perf07f::verify_view(
+        &compacted_snapshot,
+        &schema,
+        perf07f::ViewCase::G2,
+        3,
+        &mut view,
+    );
+    perf07f::assert_view_counts(perf07f::ViewCase::G2, &view);
+    merge(&mut total, &view);
+    drop(compacted_snapshot);
+    drop(compacted);
+
+    // Original immutable objects are unchanged by mutation and compaction.
+    assert_eq!((g1_objects.len(), g2_objects.len()), (2, 3));
+    for (object_key, bytes) in g1_objects.iter().chain(g2_objects.iter()) {
+        assert_eq!(
+            std::fs::read(root.join(object_key)).expect("re-read original persisted object"),
+            *bytes,
+            "original {object_key} stays byte-identical"
+        );
+    }
+
+    // Phase 4: the held G1 PIT still answers exactly as in phase 1 (this replay
+    // is the fourth fixed view).
+    let held = pit.snapshot();
+    perf07f::assert_visibility(held, 1, 1, 257, 257);
+    let mut view = FCounts::default();
+    let held_responses = perf07f::verify_view(held, &schema, perf07f::ViewCase::G1, 1, &mut view);
+    assert_eq!(
+        held_responses, g1_responses,
+        "every held-G1 response and token is unchanged"
+    );
+    perf07f::assert_view_counts(perf07f::ViewCase::G1, &view);
+    merge(&mut total, &view);
+    drop(pit);
+
+    // The frozen lifecycle counters.
+    assert_eq!(
+        (
+            total.successful_searches,
+            total.hit_checks,
+            total.token_checks,
+            total.capability_errors,
+            total.stale_errors
+        ),
+        (48, 1260, 32, 4, 1),
+        "PERF-07-F I01 fixed lifecycle counters"
+    );
+
+    drop(directory);
+    std::fs::remove_dir_all(&root).expect("remove the I01 task root after every owner");
+    assert!(!root.exists(), "I01 task root removed");
+    drop(temp);
+    println!(
+        "PERF07F_I01_PASS successes={} hit_checks={} token_checks={} capability_errors={} stale_errors={}",
+        total.successful_searches,
+        total.hit_checks,
+        total.token_checks,
+        total.capability_errors,
+        total.stale_errors
+    );
+}

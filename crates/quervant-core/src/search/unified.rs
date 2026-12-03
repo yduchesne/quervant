@@ -41,6 +41,8 @@ use super::SearchLimits;
 use super::analytics::{AggregateRequest, AggregationEngine, TimeBucket};
 use super::batch_meter::BatchExecutionMeter;
 use super::error::{SearchError, SearchResult};
+#[cfg(test)]
+use super::execute::perf07f_observation;
 use super::execute::{self, CandidateBudget, LeafData, SearchWork, VisitControl};
 use super::expand::expand_query;
 use super::memory::{MemoryCharge, SlotMemoryScope};
@@ -173,6 +175,18 @@ fn c2_legacy_forced() -> bool {
     c2_observation::legacy_forced()
 }
 
+/// PERF-07-F: the scoped test-only control that disables only the new bounded
+/// producers, or a constant `false` in every non-test build.
+#[cfg(test)]
+fn perf07f_force_materialized() -> bool {
+    perf07f_observation::force_materialized_armed()
+}
+
+#[cfg(not(test))]
+const fn perf07f_force_materialized() -> bool {
+    false
+}
+
 #[cfg(not(test))]
 const fn c2_legacy_forced() -> bool {
     false
@@ -211,6 +225,40 @@ fn single_term_postings_eligible(
         return false;
     }
     aggregation.is_none() && request.after.is_none()
+}
+
+/// PERF-07-F: the CountOnly bounded-count admission shape.
+///
+/// Deliberately separate from [`single_term_postings_eligible`] and
+/// [`UnifiedSearcher::strict_term_static_target`]: it admits true `Docs` fields
+/// (which never take part in the numeric Top-K selector) and it never widens
+/// either utility guard. It requires a standalone request, no aggregation, no
+/// cursor continuation, no typed leaf, root `Lexical(0)`, one compiled positive
+/// `Term` leaf with exactly one analyzed term and positive set `{0}`.
+fn bounded_count_target<'p>(
+    plan: &'p UnifiedPlan,
+    request: &UnifiedRequest,
+    aggregation: Option<&Aggregation>,
+    standalone: bool,
+) -> Option<(u32, &'p str)> {
+    if !standalone || aggregation.is_some() || request.after.is_some() {
+        return None;
+    }
+    if plan.root != UnifiedNode::Lexical(0)
+        || plan.lexical_leaves.len() != 1
+        || !plan.typed_leaves.is_empty()
+    {
+        return None;
+    }
+    if plan.positive_lexical.len() != 1 || !plan.positive_lexical.contains(&0) {
+        return None;
+    }
+    match &plan.lexical_leaves[0] {
+        CompiledLeaf::Term { field_id, terms } if terms.len() == 1 => {
+            Some((*field_id, terms[0].as_str()))
+        }
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -971,6 +1019,17 @@ impl<'a> UnifiedSearcher<'a> {
         let mut scope = memory.map(SlotMemoryScope::new);
         if request.demand == QueryDemand::CountOnly {
             let mut total_hits = 0u64;
+            // PERF-07-F: choose the bounded count shape once for the request,
+            // independently of the numeric Top-K selector.
+            let count_target = if perf07f_force_materialized() {
+                None
+            } else {
+                bounded_count_target(plan, request, aggregation, standalone)
+            };
+            #[cfg(test)]
+            if count_target.is_none() {
+                perf07f_observation::record_count_refusal(perf07f_observation::Refusal::CountShape);
+            }
             for (segment_index, reader) in readers.iter().enumerate() {
                 let columns = ColumnAccess::open(reader)?;
                 let json = typed::JsonAccess::open(reader)?;
@@ -999,65 +1058,102 @@ impl<'a> UnifiedSearcher<'a> {
                     typed_geo.push(membership);
                     geo_scratches.push(scratch);
                 }
-                let mut memory_sink: Option<&mut (dyn MemoryCharge + '_)> = scope
-                    .as_mut()
-                    .map(|sink| sink as &mut (dyn MemoryCharge + '_));
-                execute::visit_lexical_membership_with(
-                    reader,
-                    &plan.lexical_leaves,
-                    &expansion,
-                    segment_index,
-                    &live[segment_index],
-                    &mut budget,
-                    &mut meter,
-                    &mut memory_sink,
-                    !plan.typed_leaves.is_empty(),
-                    cancel,
-                    |doc_id, leaf_data, meter, mut memory| {
-                        let matched = {
-                            let mut typed_charge = TypedCharge::new(&mut *meter);
-                            let mut guard = ScanGuard::shared(&mut typed_charge);
-                            evaluate_unified(
-                                &plan.root,
-                                doc_id,
-                                leaf_data,
-                                &plan.typed_leaves,
-                                &columns,
-                                &json,
-                                &typed_geo,
-                                &mut guard,
-                                memory.as_deref_mut(),
-                            )?
-                        };
-                        if matched {
-                            if let Some(state) = aggregation_state.as_mut() {
-                                let mut agg_charge = TypedCharge::new(&mut *meter);
-                                let mut agg_guard = ScanGuard::shared(&mut agg_charge);
-                                typed::visit_aggregate(
-                                    &mut agg_guard,
-                                    &mut state.engine,
-                                    &state.plan,
-                                    &state.request,
-                                    state.bucket.as_ref(),
-                                    &columns,
-                                    doc_id,
-                                    memory.as_deref_mut(),
-                                )?;
-                            }
-                        }
-                        Ok(matched)
-                    },
-                    |_doc_id, _budget| {
+                match count_target {
+                    Some((field_id, term)) => {
+                        // The bounded producer owns the leaf ledger, work and
+                        // cancellation sequence for this segment.
+                        #[cfg(test)]
+                        perf07f_observation::record_segment_event(
+                            reader.doc_count(),
+                            perf07f_observation::SegmentEvent::CountAdmitted,
+                        );
+                        let matched = execute::count_single_term_bounded_with(
+                            reader,
+                            field_id,
+                            term,
+                            &live[segment_index],
+                            &mut budget,
+                            &mut meter,
+                            cancel,
+                        )?;
                         total_hits =
                             total_hits
-                                .checked_add(1)
+                                .checked_add(matched)
                                 .ok_or(SearchError::ResourceLimit {
                                     limit: u64::MAX,
                                     requested: u64::MAX,
                                 })?;
-                        Ok(VisitControl::Continue)
-                    },
-                )?;
+                        #[cfg(test)]
+                        {
+                            perf07f_observation::record_completed_segment();
+                            perf07f_observation::record_committed_matches(matched);
+                            perf07f_observation::record_completed_matches(
+                                reader.doc_count(),
+                                matched,
+                            );
+                        }
+                    }
+                    None => {
+                        let mut memory_sink: Option<&mut (dyn MemoryCharge + '_)> = scope
+                            .as_mut()
+                            .map(|sink| sink as &mut (dyn MemoryCharge + '_));
+                        execute::visit_lexical_membership_with(
+                            reader,
+                            &plan.lexical_leaves,
+                            &expansion,
+                            segment_index,
+                            &live[segment_index],
+                            &mut budget,
+                            &mut meter,
+                            &mut memory_sink,
+                            !plan.typed_leaves.is_empty(),
+                            cancel,
+                            |doc_id, leaf_data, meter, mut memory| {
+                                let matched = {
+                                    let mut typed_charge = TypedCharge::new(&mut *meter);
+                                    let mut guard = ScanGuard::shared(&mut typed_charge);
+                                    evaluate_unified(
+                                        &plan.root,
+                                        doc_id,
+                                        leaf_data,
+                                        &plan.typed_leaves,
+                                        &columns,
+                                        &json,
+                                        &typed_geo,
+                                        &mut guard,
+                                        memory.as_deref_mut(),
+                                    )?
+                                };
+                                if matched {
+                                    if let Some(state) = aggregation_state.as_mut() {
+                                        let mut agg_charge = TypedCharge::new(&mut *meter);
+                                        let mut agg_guard = ScanGuard::shared(&mut agg_charge);
+                                        typed::visit_aggregate(
+                                            &mut agg_guard,
+                                            &mut state.engine,
+                                            &state.plan,
+                                            &state.request,
+                                            state.bucket.as_ref(),
+                                            &columns,
+                                            doc_id,
+                                            memory.as_deref_mut(),
+                                        )?;
+                                    }
+                                }
+                                Ok(matched)
+                            },
+                            |_doc_id, _budget| {
+                                total_hits = total_hits.checked_add(1).ok_or(
+                                    SearchError::ResourceLimit {
+                                        limit: u64::MAX,
+                                        requested: u64::MAX,
+                                    },
+                                )?;
+                                Ok(VisitControl::Continue)
+                            },
+                        )?;
+                    }
+                }
                 drop(typed_geo);
                 for scratch in &mut geo_scratches {
                     let mut geo_memory: Option<&mut (dyn MemoryCharge + '_)> = scope
@@ -1598,6 +1694,10 @@ fn collect_mixed_legacy_body<'a, const SCORES: bool>(
                 b2_observation::record_numeric_candidate();
                 if matches!(key_binder, KeyBinder::Unattempted) {
                     key_binder = if experiment.supports_compact_key() {
+                        #[cfg(test)]
+                        let _phase = execute::perf07f_phase::Guard::enter(
+                            execute::perf07f_phase::Phase::ReadyBinder,
+                        );
                         match reader.bind_key_identity(cancel)? {
                             Some(identity) => KeyBinder::Ready(identity),
                             None => KeyBinder::Fallback,
@@ -1829,244 +1929,505 @@ fn collect_strict_term_ordinal_body<'a, const SCORES: bool, const DEFERRED: bool
     }
     let heap_limit = request.top_k.limit.saturating_add(1);
     for (segment_index, reader) in readers.iter().enumerate() {
-        let columns = ColumnAccess::open(reader)?;
-        // Accepted per-segment setup order is preserved exactly: the sort field id,
-        // the numeric ordinal accessor and this segment's rank translation are
-        // resolved here, after every preceding segment completed -- never as an
-        // eager ahead-of-time preflight that could expose a later segment's error
-        // before an earlier segment's decoding/scoring error.
-        let _keyword_field_id = if keyword_late {
-            Some(
-                reader
-                    .schema()
-                    .field_id(&request.sort.fields[0].field)
-                    .ok_or_else(|| SearchError::CorruptIndex {
-                        detail: "segment schema/analyzer bindings do not match the supplied schema"
-                            .to_owned(),
-                    })?,
-            )
-        } else {
-            None
-        };
-        let bound = columns
-            .bind_keyword_sort_ordinal(ordinal_field)?
-            .ok_or_else(ready_ordinal_column_missing)?;
         #[cfg(test)]
-        b2_observation::record_bound_column();
-        let translation = ordinal_map.bind_segment(&guards[segment_index])?;
-        // Same validation sequence as the accepted loop. The C2 selector admits no
-        // typed leaf, geo leaf or distance sort, so these structures stay empty,
-        // but opening/building them keeps the observable corrupt-section error
-        // order identical to Legacy.
-        let json = typed::JsonAccess::open(reader)?;
-        let mut typed_geo: Vec<typed::GeoMembership> = Vec::new();
-        let mut geo_scratches: Vec<typed::GeoScratchBudget> = Vec::new();
-        for typed_leaf in &plan.typed_leaves {
-            let mut scratch = typed::GeoScratchBudget::new(limits.max_total_candidate_bytes());
-            let membership = {
+        let segment_before = (
+            perf07f_observation::snapshot(),
+            meter.total_used(),
+            meter.scanned_used(),
+            budget.global_bytes(),
+        );
+        #[cfg(test)]
+        perf07f_observation::record_segment_event(
+            reader.doc_count(),
+            perf07f_observation::SegmentEvent::CollectorEntered,
+        );
+        #[cfg(test)]
+        perf07f_observation::reset_held_tail();
+        // Keep all per-owner exits in one scope so test builds can observe the
+        // actual early-return state, including the owner which failed.
+        let segment_result = (|| -> SearchResult<()> {
+            let columns = ColumnAccess::open(reader)?;
+            // Accepted per-segment setup order is preserved exactly: the sort field id,
+            // the numeric ordinal accessor and this segment's rank translation are
+            // resolved here, after every preceding segment completed -- never as an
+            // eager ahead-of-time preflight that could expose a later segment's error
+            // before an earlier segment's decoding/scoring error.
+            let _keyword_field_id = if keyword_late {
+                Some(
+                    reader
+                        .schema()
+                        .field_id(&request.sort.fields[0].field)
+                        .ok_or_else(|| SearchError::CorruptIndex {
+                            detail:
+                                "segment schema/analyzer bindings do not match the supplied schema"
+                                    .to_owned(),
+                        })?,
+                )
+            } else {
+                None
+            };
+            let bound = columns
+                .bind_keyword_sort_ordinal(ordinal_field)?
+                .ok_or_else(ready_ordinal_column_missing)?;
+            #[cfg(test)]
+            {
+                b2_observation::record_bound_column();
+                perf07f_observation::record_segment_event(
+                    reader.doc_count(),
+                    perf07f_observation::SegmentEvent::ColumnBound,
+                );
+            }
+            let translation = ordinal_map.bind_segment(&guards[segment_index])?;
+            // Same validation sequence as the accepted loop. The C2 selector admits no
+            // typed leaf, geo leaf or distance sort, so these structures stay empty,
+            // but opening/building them keeps the observable corrupt-section error
+            // order identical to Legacy.
+            let json = typed::JsonAccess::open(reader)?;
+            let mut typed_geo: Vec<typed::GeoMembership> = Vec::new();
+            let mut geo_scratches: Vec<typed::GeoScratchBudget> = Vec::new();
+            for typed_leaf in &plan.typed_leaves {
+                let mut scratch = typed::GeoScratchBudget::new(limits.max_total_candidate_bytes());
+                let membership = {
+                    let mut typed_charge = TypedCharge::new(&mut *meter);
+                    let mut guard = ScanGuard::shared(&mut typed_charge);
+                    let mut geo_memory: Option<&mut (dyn MemoryCharge + '_)> = scope
+                        .as_mut()
+                        .map(|sink| sink as &mut (dyn MemoryCharge + '_));
+                    typed::build_geo_membership_with_memory(
+                        &typed_leaf.geo_leaves,
+                        reader.spatial(),
+                        reader,
+                        &columns,
+                        &mut guard,
+                        &mut scratch,
+                        limits.max_segment_candidate_entries(),
+                        geo_memory.as_deref_mut(),
+                    )?
+                };
+                typed_geo.push(membership);
+                geo_scratches.push(scratch);
+            }
+            let mut sort_scratch = typed::GeoScratchBudget::new(limits.max_total_candidate_bytes());
+            let geo_sort = {
                 let mut typed_charge = TypedCharge::new(&mut *meter);
                 let mut guard = ScanGuard::shared(&mut typed_charge);
                 let mut geo_memory: Option<&mut (dyn MemoryCharge + '_)> = scope
                     .as_mut()
                     .map(|sink| sink as &mut (dyn MemoryCharge + '_));
-                typed::build_geo_membership_with_memory(
-                    &typed_leaf.geo_leaves,
-                    reader.spatial(),
+                typed::build_geo_sort_distances_with_memory(
+                    Some(&request.sort),
                     reader,
                     &columns,
                     &mut guard,
-                    &mut scratch,
-                    limits.max_segment_candidate_entries(),
+                    &mut sort_scratch,
                     geo_memory.as_deref_mut(),
                 )?
             };
-            typed_geo.push(membership);
-            geo_scratches.push(scratch);
-        }
-        let mut sort_scratch = typed::GeoScratchBudget::new(limits.max_total_candidate_bytes());
-        let geo_sort = {
-            let mut typed_charge = TypedCharge::new(&mut *meter);
-            let mut guard = ScanGuard::shared(&mut typed_charge);
-            let mut geo_memory: Option<&mut (dyn MemoryCharge + '_)> = scope
-                .as_mut()
-                .map(|sink| sink as &mut (dyn MemoryCharge + '_));
-            typed::build_geo_sort_distances_with_memory(
-                Some(&request.sort),
-                reader,
-                &columns,
-                &mut guard,
-                &mut sort_scratch,
-                geo_memory.as_deref_mut(),
-            )?
-        };
-        // PERF-06-B3: at most one key-identity binding attempt per segment, made on
-        // the first scored candidate exactly where the accepted loop resolves its
-        // own key. A refusal downgrades only this segment to the owned B2 path.
-        // PERF-06-C3: the shared candidate body is exactly the accepted callback
-        // body. In the certified mode `score` is the placeholder `0.0` (an unused
-        // argument of the include-score branch) and `deferred_tf` carries the
-        // positive raw frequency of this retained physical hit.
-        let mut key_binder = KeyBinder::Unattempted;
-        let mut accept = |doc_id: u64,
-                          score: f64,
-                          include_score: bool,
-                          deferred_tf: Option<std::num::NonZeroU64>,
-                          matched_count: usize,
-                          budget: &mut CandidateBudget|
-         -> SearchResult<()> {
-            *total_hits = total_hits
-                .checked_add(1)
-                .ok_or(SearchError::ResourceLimit {
-                    limit: u64::MAX,
-                    requested: u64::MAX,
-                })?;
+            // PERF-07-F: bounded streaming admission. Taken only for the already
+            // selected strict ordinal route, with a genuine `Ready` key identity and a
+            // genuinely certified positional postings proof. Every refusal keeps the
+            // accepted materialized wrapper for this segment unchanged and is an
+            // ordinary AUTO-RESOLVE, never an error.
+            let streaming_target = if (!SCORES || DEFERRED)
+                && experiment.supports_compact_key()
+                && !perf07f_force_materialized()
+            {
+                match plan.lexical_leaves.as_slice() {
+                    [CompiledLeaf::Term { field_id, terms }] if terms.len() == 1 => {
+                        Some((*field_id, terms[0].as_str()))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
             #[cfg(test)]
-            b2_observation::record_numeric_candidate();
-            if matches!(key_binder, KeyBinder::Unattempted) {
-                key_binder = if experiment.supports_compact_key() {
-                    match reader.bind_key_identity(cancel)? {
-                        Some(identity) => KeyBinder::Ready(identity),
-                        None => KeyBinder::Fallback,
+            if streaming_target.is_none() {
+                let reason = if !SCORES || DEFERRED {
+                    perf07f_observation::Refusal::CompactIdentity
+                } else {
+                    perf07f_observation::Refusal::EagerScoring
+                };
+                perf07f_observation::record_topk_refusal(reason);
+            }
+            let mut admission = None;
+            if let Some((field_id, term)) = streaming_target {
+                // Probe `Ready` key identity first, then the postings proof. Neither
+                // probe initializes, waits, polls cancellation or publishes an error;
+                // a miss routes to the canonical materialized wrapper for this segment.
+                #[cfg(test)]
+                perf07f_observation::record_key_probe_attempt();
+                if let Some(identity) = reader.ready_key_identity() {
+                    #[cfg(test)]
+                    perf07f_observation::record_postings_probe_attempt();
+                    if let Some(cursor) = reader.prepared_doc_freq_for_streaming(field_id, term) {
+                        admission = Some((field_id, term, identity, cursor));
+                    } else {
+                        #[cfg(test)]
+                        perf07f_observation::record_topk_refusal(
+                            perf07f_observation::Refusal::PostingsProof,
+                        );
                     }
                 } else {
-                    KeyBinder::Fallback
-                };
-                #[cfg(test)]
-                if matches!(key_binder, KeyBinder::Fallback) {
-                    c2_observation::record_owned_key_fallback_segment(segment_index);
+                    #[cfg(test)]
+                    perf07f_observation::record_topk_refusal(
+                        perf07f_observation::Refusal::KeyIdentity,
+                    );
                 }
             }
-            let audit = ordinal_heap_audit
-                .as_mut()
-                .ok_or_else(mixed_ordinal_heap_error)?;
-            if let KeyBinder::Ready(identity) = &key_binder {
-                consider_compact_ordinal_candidate(
-                    &columns,
-                    reader.schema(),
-                    request,
-                    doc_id,
-                    segment_index,
-                    score,
-                    include_score,
-                    deferred_tf,
-                    &bound,
-                    &translation,
-                    identity,
-                    audit,
-                    &mut *compact_hash_audit,
-                    heap,
-                    heap_limit,
-                    budget,
-                    scope,
-                    &mut *experiment,
-                )?;
-                return Ok(());
-            }
-            // PR 15E Phase 5: a large segment projecting exactly one hit decodes
-            // only that one document key; every other shape keeps the full cache.
-            let single_hit_segment = matched_count == 1 && reader.doc_count() >= 1024;
-            let key = if single_hit_segment {
-                reader.doc_key_selected(doc_id)?
+            if let Some((field_id, term, identity, cursor)) = admission {
+                #[cfg(test)]
+                {
+                    perf07f_observation::record_topk_admission();
+                    perf07f_observation::record_segment_event(
+                        reader.doc_count(),
+                        perf07f_observation::SegmentEvent::TopKAdmitted,
+                    );
+                }
+                // The compact candidate body is the accepted one; the bounded
+                // producer only changes how the (doc_id, freq) pairs reach it.
+                let mut bounded_accept =
+                    |doc_id: u64, freq: u64, budget: &mut CandidateBudget| -> SearchResult<()> {
+                        *total_hits =
+                            total_hits
+                                .checked_add(1)
+                                .ok_or(SearchError::ResourceLimit {
+                                    limit: u64::MAX,
+                                    requested: u64::MAX,
+                                })?;
+                        #[cfg(test)]
+                        b2_observation::record_numeric_candidate();
+                        let audit = ordinal_heap_audit
+                            .as_mut()
+                            .ok_or_else(mixed_ordinal_heap_error)?;
+                        let deferred_tf = if DEFERRED {
+                            Some(std::num::NonZeroU64::new(freq).ok_or(SearchError::Segment(
+                                crate::segment::SegmentError::ZeroFrequency { doc_id },
+                            ))?)
+                        } else {
+                            None
+                        };
+                        let result = consider_compact_ordinal_candidate(
+                            &columns,
+                            reader.schema(),
+                            request,
+                            doc_id,
+                            segment_index,
+                            0.0,
+                            false,
+                            deferred_tf,
+                            &bound,
+                            &translation,
+                            &identity,
+                            audit,
+                            &mut *compact_hash_audit,
+                            heap,
+                            heap_limit,
+                            budget,
+                            scope,
+                            &mut *experiment,
+                        );
+                        #[cfg(test)]
+                        if result.is_ok() {
+                            execute::c2_observation::record_callback();
+                        }
+                        result
+                    };
+                let outcome = if DEFERRED {
+                    let stats = stats.ok_or_else(|| SearchError::CorruptIndex {
+                        detail: "strict ordinal score certificate mismatch".to_owned(),
+                    })?;
+                    let cert = certificate.ok_or_else(|| SearchError::CorruptIndex {
+                        detail: "strict ordinal score certificate mismatch".to_owned(),
+                    })?;
+                    execute::visit_strict_term_bounded_with::<true, _>(
+                        &plan.lexical_leaves,
+                        field_id,
+                        term,
+                        cursor,
+                        Some(stats),
+                        &plan.positive_lexical,
+                        segment_index,
+                        &live[segment_index],
+                        live_summary,
+                        budget,
+                        meter,
+                        cancel,
+                        Some(cert),
+                        &mut bounded_accept,
+                    )?
+                } else {
+                    execute::visit_strict_term_bounded_with::<false, _>(
+                        &plan.lexical_leaves,
+                        field_id,
+                        term,
+                        cursor,
+                        None,
+                        &plan.positive_lexical,
+                        segment_index,
+                        &live[segment_index],
+                        live_summary,
+                        budget,
+                        meter,
+                        cancel,
+                        None,
+                        &mut bounded_accept,
+                    )?
+                };
+                // The authoritative binder runs exactly once for a non-empty primary
+                // phase, preserving the real `Ready`-path cancellation polls and typed
+                // errors. A binder error wins over a saved candidate error.
+                if outcome.matched_count > 0 {
+                    #[cfg(test)]
+                    perf07f_observation::record_segment_event(
+                        reader.doc_count(),
+                        perf07f_observation::SegmentEvent::BinderRan,
+                    );
+                    #[cfg(test)]
+                    let _phase = execute::perf07f_phase::Guard::enter(
+                        execute::perf07f_phase::Phase::ReadyBinder,
+                    );
+                    match reader.bind_key_identity(cancel) {
+                        Ok(Some(_same_owner)) => drop(_same_owner),
+                        Ok(None) => {
+                            return Err(SearchError::CorruptIndex {
+                                detail: "ready key identity disappeared during bounded execution"
+                                    .to_owned(),
+                            });
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                if let Some(error) = outcome.pending_candidate_error {
+                    return Err(error);
+                }
+                // Only now is the held partial tail processed, in physical order.
+                for row in outcome.tail.as_slice() {
+                    bounded_accept(row.doc_id, row.freq, budget)?;
+                    #[cfg(test)]
+                    perf07f_observation::record_tail_callback();
+                }
+                #[cfg(test)]
+                {
+                    perf07f_observation::record_completed_segment();
+                    perf07f_observation::record_segment_event(
+                        reader.doc_count(),
+                        perf07f_observation::SegmentEvent::Completed,
+                    );
+                    perf07f_observation::record_completed_matches(
+                        reader.doc_count(),
+                        outcome.matched_count as u64,
+                    );
+                }
+                let _ = &bounded_accept;
             } else {
-                reader.doc_key(doc_id)?
-            };
-            consider_ordinal_keyword_candidate(
-                &columns,
-                reader.schema(),
-                request,
-                doc_id,
-                segment_index,
-                key,
-                score,
-                include_score,
-                deferred_tf,
-                &bound,
-                &translation,
-                audit,
-                heap,
-                heap_limit,
-                budget,
-                scope,
-                &mut *experiment,
-            )
-        };
-        if !SCORES {
-            execute::visit_strict_term_unscored_with(
-                reader,
-                &plan.lexical_leaves,
-                expansion,
-                live_summary,
-                &plan.positive_lexical,
-                segment_index,
-                &live[segment_index],
-                budget,
-                meter,
-                cancel,
-                |doc_id, matched_count, budget| {
-                    accept(doc_id, 0.0, false, None, matched_count, budget)
-                },
-            )?;
-        } else {
-            let stats = stats.ok_or_else(|| SearchError::CorruptIndex {
-                detail: "strict ordinal score certificate mismatch".to_owned(),
-            })?;
-            if DEFERRED {
-                let cert = certificate.ok_or_else(|| SearchError::CorruptIndex {
-                    detail: "strict ordinal score certificate mismatch".to_owned(),
-                })?;
-                execute::visit_strict_term_deferred_with(
-                    reader,
-                    &plan.lexical_leaves,
-                    expansion,
-                    stats,
-                    &plan.positive_lexical,
-                    segment_index,
-                    &live[segment_index],
-                    budget,
-                    meter,
-                    cancel,
-                    cert,
-                    |doc_id, tf, matched_count, budget| {
-                        accept(doc_id, 0.0, false, Some(tf), matched_count, budget)
-                    },
-                )?;
-            } else {
-                execute::visit_strict_term_scored_with(
-                    reader,
-                    &plan.lexical_leaves,
-                    expansion,
-                    stats,
-                    &plan.positive_lexical,
-                    segment_index,
-                    &live[segment_index],
-                    budget,
-                    meter,
-                    cancel,
-                    |doc_id, score, matched_count, budget| {
-                        accept(doc_id, score, true, None, matched_count, budget)
-                    },
-                )?;
+                // PERF-06-B3: at most one key-identity binding attempt per segment, made
+                // on the first scored candidate exactly where the accepted loop resolves
+                // its own key. A refusal downgrades only this segment to the owned B2 path.
+                // PERF-06-C3: the shared candidate body is exactly the accepted callback
+                // body. In the certified mode `score` is the placeholder `0.0` (an unused
+                // argument of the include-score branch) and `deferred_tf` carries the
+                // positive raw frequency of this retained physical hit.
+                let mut key_binder = KeyBinder::Unattempted;
+                let mut accept = |doc_id: u64,
+                                  score: f64,
+                                  include_score: bool,
+                                  deferred_tf: Option<std::num::NonZeroU64>,
+                                  matched_count: usize,
+                                  budget: &mut CandidateBudget|
+                 -> SearchResult<()> {
+                    *total_hits = total_hits
+                        .checked_add(1)
+                        .ok_or(SearchError::ResourceLimit {
+                            limit: u64::MAX,
+                            requested: u64::MAX,
+                        })?;
+                    #[cfg(test)]
+                    b2_observation::record_numeric_candidate();
+                    if matches!(key_binder, KeyBinder::Unattempted) {
+                        key_binder = if experiment.supports_compact_key() {
+                            #[cfg(test)]
+                            let _phase = execute::perf07f_phase::Guard::enter(
+                                execute::perf07f_phase::Phase::ReadyBinder,
+                            );
+                            match reader.bind_key_identity(cancel)? {
+                                Some(identity) => KeyBinder::Ready(identity),
+                                None => KeyBinder::Fallback,
+                            }
+                        } else {
+                            KeyBinder::Fallback
+                        };
+                        #[cfg(test)]
+                        if matches!(key_binder, KeyBinder::Fallback) {
+                            c2_observation::record_owned_key_fallback_segment(segment_index);
+                        }
+                    }
+                    let audit = ordinal_heap_audit
+                        .as_mut()
+                        .ok_or_else(mixed_ordinal_heap_error)?;
+                    if let KeyBinder::Ready(identity) = &key_binder {
+                        consider_compact_ordinal_candidate(
+                            &columns,
+                            reader.schema(),
+                            request,
+                            doc_id,
+                            segment_index,
+                            score,
+                            include_score,
+                            deferred_tf,
+                            &bound,
+                            &translation,
+                            identity,
+                            audit,
+                            &mut *compact_hash_audit,
+                            heap,
+                            heap_limit,
+                            budget,
+                            scope,
+                            &mut *experiment,
+                        )?;
+                        return Ok(());
+                    }
+                    // PR 15E Phase 5: a large segment projecting exactly one hit decodes
+                    // only that one document key; every other shape keeps the full cache.
+                    let single_hit_segment = matched_count == 1 && reader.doc_count() >= 1024;
+                    let key = if single_hit_segment {
+                        reader.doc_key_selected(doc_id)?
+                    } else {
+                        reader.doc_key(doc_id)?
+                    };
+                    consider_ordinal_keyword_candidate(
+                        &columns,
+                        reader.schema(),
+                        request,
+                        doc_id,
+                        segment_index,
+                        key,
+                        score,
+                        include_score,
+                        deferred_tf,
+                        &bound,
+                        &translation,
+                        audit,
+                        heap,
+                        heap_limit,
+                        budget,
+                        scope,
+                        &mut *experiment,
+                    )
+                };
+                if !SCORES {
+                    execute::visit_strict_term_unscored_with(
+                        reader,
+                        &plan.lexical_leaves,
+                        expansion,
+                        live_summary,
+                        &plan.positive_lexical,
+                        segment_index,
+                        &live[segment_index],
+                        budget,
+                        meter,
+                        cancel,
+                        |doc_id, matched_count, budget| {
+                            accept(doc_id, 0.0, false, None, matched_count, budget)
+                        },
+                    )?;
+                } else {
+                    let stats = stats.ok_or_else(|| SearchError::CorruptIndex {
+                        detail: "strict ordinal score certificate mismatch".to_owned(),
+                    })?;
+                    if DEFERRED {
+                        let cert = certificate.ok_or_else(|| SearchError::CorruptIndex {
+                            detail: "strict ordinal score certificate mismatch".to_owned(),
+                        })?;
+                        execute::visit_strict_term_deferred_with(
+                            reader,
+                            &plan.lexical_leaves,
+                            expansion,
+                            stats,
+                            &plan.positive_lexical,
+                            segment_index,
+                            &live[segment_index],
+                            budget,
+                            meter,
+                            cancel,
+                            cert,
+                            |doc_id, tf, matched_count, budget| {
+                                accept(doc_id, 0.0, false, Some(tf), matched_count, budget)
+                            },
+                        )?;
+                    } else {
+                        execute::visit_strict_term_scored_with(
+                            reader,
+                            &plan.lexical_leaves,
+                            expansion,
+                            stats,
+                            &plan.positive_lexical,
+                            segment_index,
+                            &live[segment_index],
+                            budget,
+                            meter,
+                            cancel,
+                            |doc_id, score, matched_count, budget| {
+                                accept(doc_id, score, true, None, matched_count, budget)
+                            },
+                        )?;
+                    }
+                }
             }
-        }
+            #[cfg(test)]
+            c2_observation::record_collected_segment(segment_index, heap.len(), *total_hits);
+            // Drop the geo allocations first; their batch reservations are released
+            // only after the backing buffers are gone (accepted order).
+            drop(typed_geo);
+            drop(geo_sort);
+            for scratch in &mut geo_scratches {
+                let mut geo_memory: Option<&mut (dyn MemoryCharge + '_)> = scope
+                    .as_mut()
+                    .map(|sink| sink as &mut (dyn MemoryCharge + '_));
+                scratch.release_all_with_memory(geo_memory.as_deref_mut())?;
+            }
+            {
+                let mut geo_memory: Option<&mut (dyn MemoryCharge + '_)> = scope
+                    .as_mut()
+                    .map(|sink| sink as &mut (dyn MemoryCharge + '_));
+                sort_scratch.release_all_with_memory(geo_memory.as_deref_mut())?;
+            }
+            drop(json);
+            Ok(())
+        })();
         #[cfg(test)]
-        c2_observation::record_collected_segment(segment_index, heap.len(), *total_hits);
-        // Drop the geo allocations first; their batch reservations are released
-        // only after the backing buffers are gone (accepted order).
-        drop(typed_geo);
-        drop(geo_sort);
-        for scratch in &mut geo_scratches {
-            let mut geo_memory: Option<&mut (dyn MemoryCharge + '_)> = scope
-                .as_mut()
-                .map(|sink| sink as &mut (dyn MemoryCharge + '_));
-            scratch.release_all_with_memory(geo_memory.as_deref_mut())?;
-        }
         {
-            let mut geo_memory: Option<&mut (dyn MemoryCharge + '_)> = scope
-                .as_mut()
-                .map(|sink| sink as &mut (dyn MemoryCharge + '_));
-            sort_scratch.release_all_with_memory(geo_memory.as_deref_mut())?;
+            let after = perf07f_observation::snapshot();
+            let (before, work, scanned, incoming_global_bytes) = segment_before;
+            let held_tail_live = if after.terminal_eofs > before.terminal_eofs {
+                match after.held_tail.as_ref() {
+                    Some(perf07f_observation::BlockRows::Pairs(rows)) => rows.len() as u64,
+                    Some(perf07f_observation::BlockRows::Docs(rows)) => rows.len() as u64,
+                    None => 0,
+                }
+            } else {
+                0
+            };
+            perf07f_observation::record_segment_progress(perf07f_observation::SegmentProgress {
+                physical_docs: reader.doc_count(),
+                decoded_rows: after.physical_rows - before.physical_rows,
+                decoder_calls: after.decoder_next_calls - before.decoder_next_calls,
+                charged_scanned: meter.scanned_used() - scanned,
+                work_units: meter.total_used() - work,
+                terminal_eofs: after.terminal_eofs - before.terminal_eofs,
+                completed: segment_result.is_ok(),
+                incoming_global_bytes,
+                blocks: after.blocks[before.blocks.len()..].to_vec(),
+                held_tail_physical: if after.terminal_eofs > before.terminal_eofs {
+                    after.held_tail_physical
+                } else {
+                    0
+                },
+                held_tail_live,
+            });
         }
-        drop(json);
+        segment_result?;
     }
     Ok(())
 }
@@ -2169,6 +2530,13 @@ fn heap_preflight_insert(
     memory: Option<&(dyn MemoryCharge + '_)>,
     charge: u64,
 ) -> SearchResult<()> {
+    #[cfg(test)]
+    perf07f_observation::record_candidate_preflight_bytes(
+        budget
+            .global_bytes()
+            .saturating_add(budget.segment_bytes())
+            .saturating_add(charge),
+    );
     budget.preflight_global_bytes(charge)?;
     if let Some(sink) = memory {
         sink.preflight(charge)
@@ -2189,6 +2557,8 @@ fn heap_commit_insert(
             .map_err(|error| error.to_search_error())?;
     }
     budget.commit_global_bytes(charge);
+    #[cfg(test)]
+    perf07f_observation::record_candidate_global_bytes(budget.global_bytes());
     Ok(())
 }
 
@@ -2215,6 +2585,8 @@ fn heap_commit_release(
         sink.release(charge)?;
     }
     budget.release_global_bytes(charge)?;
+    #[cfg(test)]
+    perf07f_observation::record_candidate_global_bytes(budget.global_bytes());
     Ok(())
 }
 
@@ -2534,6 +2906,12 @@ mod d3c {
             config: super::TopKDuplicateConfig,
         ) -> (Kind, Profile) {
             Self::production_mode(k, config)
+        }
+
+        /// Test-only receipt of the mode actually constructed for this request.
+        #[cfg(test)]
+        pub(super) fn observed_mode(&self) -> (Kind, Profile) {
+            (self.kind, self.profile)
         }
 
         pub(super) fn for_request(
@@ -3655,6 +4033,14 @@ fn consider_compact_ordinal_candidate<'a>(
     scope: &mut Option<SlotMemoryScope<'_>>,
     experiment: &mut d3c::State,
 ) -> SearchResult<()> {
+    #[cfg(test)]
+    perf07f_observation::record_shared_candidate_attempt();
+    #[cfg(test)]
+    if perf07f_observation::injected_candidate_error(doc_id) {
+        return Err(SearchError::CorruptIndex {
+            detail: perf07f_observation::INJECTED_CANDIDATE_DETAIL.to_owned(),
+        });
+    }
     let key_meta = identity.meta(doc_id)?;
     let mut prepared =
         prepare_ordinal_candidate(columns, schema, request, doc_id, bound, translation)?;
@@ -3706,6 +4092,8 @@ fn consider_compact_ordinal_candidate<'a>(
             };
         if ordering != Ordering::Less {
             #[cfg(test)]
+            perf07f_observation::record_shared_candidate_callback();
+            #[cfg(test)]
             match prepared.row {
                 KeywordOrdinalValue::Value {
                     state: KeywordOrdinalState::MultiOne,
@@ -3741,11 +4129,11 @@ fn consider_compact_ordinal_candidate<'a>(
     {
         let owned_charge = candidate_charge(&hit)?;
         assert_eq!(owned_charge, charge, "compact keyword charge mismatch");
-        assert_eq!(
-            runtime_doc_key_hash(hit.key.as_str()),
-            key_meta.hash,
-            "compact key hash parity"
-        );
+        // The retained fingerprint must be the real per-process hash, unless a
+        // scoped test seam deliberately forced a collision for this key.
+        let expected_hash = crate::segment::reader::b3_forced_hash::lookup(hit.key.as_str())
+            .unwrap_or_else(|| runtime_doc_key_hash(hit.key.as_str()));
+        assert_eq!(expected_hash, key_meta.hash, "compact key hash parity");
         b3_observation::record_owned_key_materialization();
     }
     let entry = MixedEntry {
@@ -3757,7 +4145,12 @@ fn consider_compact_ordinal_candidate<'a>(
         key_hash: Some(key_meta.hash),
         deferred_tf,
     };
-    experiment.admit(entry, heap, heap_limit, budget, scope)
+    let result = experiment.admit(entry, heap, heap_limit, budget, scope);
+    #[cfg(test)]
+    if result.is_ok() {
+        perf07f_observation::record_shared_candidate_callback();
+    }
+    result
 }
 
 /// PERF-06-C3: score only the returned hits of a certified deferred request.
@@ -17146,7 +17539,7 @@ mod c2_tests {
             "numeric candidates"
         );
         assert_eq!(c2_observation::collected_segments(), Vec::new());
-        assert_eq!(c2_observation::owned_key_fallback_segments(), Vec::new());
+        assert!(c2_observation::owned_key_fallback_segments().is_empty());
         assert_eq!(b3_build_attempts(), 0, "no candidate key binding happened");
         eprintln!(
             "C2-F1-A1 U17 INJECTED_C2_ONLY — no-eager-binding structural evidence: routes=1/0 bound_columns=1 evaluators=1 membership=34 converted=0 callbacks=0 numeric=0 collected=[] fallbacks=[] attempts=0"
@@ -24230,5 +24623,5305 @@ mod c2_tests {
         assert_eq!(searches as u64, 2 * p + 8, "Q03 search count 2P+8");
         eprintln!("PERF07C Q03 P={p} searches={searches}");
     }
+
+    // -----------------------------------------------------------------------
+    // PERF-07-F Q01 bridge: fixed routing matrix over the rich fixture.
+    // -----------------------------------------------------------------------
+
+    /// §6.3.2: the real corruption-precedence controls on fresh unproven owners.
+    ///
+    /// P256 corrupts the position-length byte of physical row 256 in the
+    /// grp/common extent; D0 corrupts the first document key; C0 corrupts the
+    /// sort column. Each is applied to a copy of a pristine container and rebuilt
+    /// with a valid checksum.
+    pub(super) fn perf07f_x03_corruption_precedence() -> Vec<String> {
+        use crate::search::execute::perf07f_observation as fobs;
+
+        let mut executed = Vec::new();
+        let fixture = Fixture::new(&[documents(257)]);
+        let pristine = fixture.snapshot.segments()[0].bytes().to_vec();
+
+        // --- P256: guard the real grp/common split extent, then zero row 256's
+        // position-length byte.
+        let corrupted_position = {
+            let mut copied = CopiedSegment::parse(&pristine);
+            let field = {
+                let schema = crate::segment::CodecSchema::from_contract(
+                    &fixture.schema,
+                    &crate::analysis::SchemaAnalyzerBindings::resolve(
+                        &fixture.schema,
+                        &fixture.registry,
+                    )
+                    .expect("bindings"),
+                )
+                .expect("codec schema");
+                schema.field_id("grp").expect("grp")
+            };
+            let (offset, length) = {
+                let body = copied.body_mut(crate::segment::SectionKind::Dictionary);
+                let dictionary = crate::segment::DictionaryReader::new(
+                    body,
+                    &crate::segment::SegmentLimits::default(),
+                )
+                .expect("dictionary");
+                let entry = dictionary.lookup(field, "common").expect("common extent");
+                (
+                    entry.postings_offset as usize,
+                    entry.postings_length as usize,
+                )
+            };
+            let body = copied.body_mut(crate::segment::SectionKind::Postings);
+            let extent = &mut body[offset..offset + length];
+            assert_eq!(extent[0], 3, "split positional marker");
+            assert_eq!(extent.len(), 1977, "complete extent length");
+            assert_eq!(
+                u64::from_le_bytes(extent[32..40].try_into().unwrap()),
+                259,
+                "doc stream length"
+            );
+            assert_eq!(
+                u64::from_le_bytes(extent[40..48].try_into().unwrap()),
+                257,
+                "frequency stream length"
+            );
+            assert_eq!(
+                u64::from_le_bytes(extent[48..56].try_into().unwrap()),
+                1285,
+                "position stream length"
+            );
+            let at = 573 + 5 * 256;
+            assert_eq!(at, 1853, "row 256 position-length byte");
+            assert_eq!(extent[at], 1, "row 256 position length is one");
+            extent[at] = 0;
+            copied.rebuild()
+        };
+        // --- D0: corrupt the first document key byte.
+        let corrupted_key = {
+            let mut copied = CopiedSegment::parse(&pristine);
+            let body = copied.body_mut(crate::segment::SectionKind::DocKeys);
+            assert_eq!(body.len(), 2837, "doc keys body length 10 + 257*11");
+            assert_eq!(body[12], b'd', "first key starts with 'd'");
+            body[12] = 0xFF;
+            copied.rebuild()
+        };
+
+        // --- C0: corrupt the sort column.
+        let corrupted_column = {
+            let mut copied = CopiedSegment::parse(&pristine);
+            u12_corrupt_sort_column(&mut copied, 0);
+            copied.rebuild()
+        };
+
+        // P256 + D0: the postings corruption must win over the key corruption.
+        {
+            let mut copied = CopiedSegment::parse(&corrupted_position);
+            let body = copied.body_mut(crate::segment::SectionKind::DocKeys);
+            assert_eq!(body[12], b'd', "the P256 copy still has a valid first key");
+            body[12] = 0xFF;
+            let rebuilt = copied.rebuild();
+            let snapshot = c2_f1_snapshot("perf07f-p256-d0", &copied, rebuilt);
+            fobs::reset();
+            let request = request_asc(term_common(), 10);
+            let error = c2_f1_run_snapshot(&fixture, &snapshot, &request)
+                .expect_err("the corruption must be reported");
+            match error {
+                SearchError::Segment(crate::segment::SegmentError::Corrupt { context, detail }) => {
+                    assert_eq!(context, "postings", "P256+D0 context");
+                    assert_eq!(detail, "zero position length", "P256+D0 detail");
+                }
+                other => panic!("P256+D0: expected the postings error, got {other:?}"),
+            }
+            let observed = fobs::snapshot();
+            assert_eq!(observed.topk_admissions, 0, "P256+D0: F declined");
+            assert_eq!(observed.materialized_leaf_entries, 1, "P256+D0: builder");
+            executed.push("P256+D0".to_owned());
+        }
+
+        // C0 + P256 + D0: apply all three guarded mutations to one owner.
+        {
+            let mut copied = CopiedSegment::parse(&corrupted_position);
+            let keys = copied.body_mut(crate::segment::SectionKind::DocKeys);
+            assert_eq!(keys.len(), 2837, "unchanged P256-copy key geometry");
+            assert_eq!(keys[12], b'd', "D0 is not already corrupt");
+            keys[12] = 0xFF;
+            u12_corrupt_sort_column(&mut copied, 0);
+            let rebuilt = copied.rebuild();
+            let snapshot = c2_f1_snapshot("perf07f-c0-p256-d0", &copied, rebuilt);
+            fobs::reset();
+            let request = request_asc(term_common(), 10);
+            let error = c2_f1_run_snapshot(&fixture, &snapshot, &request)
+                .expect_err("the column corruption must be reported");
+            match error {
+                SearchError::Index(crate::index::IndexError::Segment(
+                    crate::segment::SegmentError::InvalidUtf8 { context },
+                )) => assert_eq!(context, "keyword", "C0 precedence context"),
+                other => panic!("C0+P256+D0: expected the column error, got {other:?}"),
+            }
+            assert_eq!(fobs::snapshot().topk_admissions, 0, "C0+P256+D0: F zero");
+            executed.push("C0+P256+D0".to_owned());
+        }
+
+        // Independent reality checks for each single fault.
+        {
+            let reader = crate::segment::SegmentReader::open(
+                corrupted_position,
+                crate::segment::SegmentLimits::default(),
+            )
+            .expect("lazy");
+            let field = reader.schema().field_id("grp").expect("grp");
+            let mut cursor = reader
+                .postings(field, "common")
+                .expect("open")
+                .expect("term")
+                .into_doc_freq();
+            let mut rows = 0u64;
+            let mut error = None;
+            loop {
+                match cursor.next_with(&NeverCancel) {
+                    Ok(Some(_)) => rows += 1,
+                    Ok(None) => break,
+                    Err(e) => {
+                        error = Some(e);
+                        break;
+                    }
+                }
+            }
+            assert_eq!(rows, 256, "P256 decodes 256 rows");
+            assert!(
+                matches!(
+                    error,
+                    Some(crate::segment::SegmentError::Corrupt { context, detail })
+                        if context == "postings" && detail == "zero position length"
+                ),
+                "P256 alone yields the position-length error"
+            );
+            executed.push("P256".to_owned());
+        }
+        {
+            let reader = crate::segment::SegmentReader::open(
+                corrupted_key,
+                crate::segment::SegmentLimits::default(),
+            )
+            .expect("lazy");
+            assert!(
+                matches!(
+                    reader.doc_key(0),
+                    Err(crate::segment::SegmentError::InvalidUtf8 { context })
+                        if context == "doc key"
+                ),
+                "D0 alone corrupts the first document key"
+            );
+            executed.push("D0".to_owned());
+        }
+        {
+            let copied = CopiedSegment::parse(&corrupted_column);
+            let snapshot = c2_f1_snapshot("perf07f-c0-alone", &copied, corrupted_column);
+            fobs::reset();
+            let error = c2_f1_run_snapshot(&fixture, &snapshot, &request_asc(term_common(), 10))
+                .expect_err("C0 alone must fail at column preparation");
+            assert!(
+                matches!(
+                    error,
+                    SearchError::Index(crate::index::IndexError::Segment(
+                        crate::segment::SegmentError::InvalidUtf8 { context: "keyword" }
+                    ))
+                ),
+                "independent C0 error: {error:?}"
+            );
+            let observed = fobs::snapshot();
+            assert_eq!(
+                (observed.topk_admissions, observed.materialized_leaf_entries),
+                (0, 0)
+            );
+        }
+        executed.push("C0".to_owned());
+        executed
+    }
+
+    /// §7.1.2: rebuild the 24-document rich fixture as checksum-valid legacy
+    /// interleaved positional postings, preserving terms and document frequency.
+    pub(super) fn perf07f_legacy_interleaved_snapshot() -> (ReaderSnapshot, Schema) {
+        let fixture = Fixture::new(&[documents(24)]);
+        let pristine = fixture.snapshot.segments()[0].bytes().to_vec();
+        let mut copied = CopiedSegment::parse(&pristine);
+        // Drain every term as full postings, then re-encode with the legacy encoder.
+        let mut terms: Vec<(u32, String, u64, Vec<u8>)> = Vec::new();
+        {
+            let limits = crate::segment::SegmentLimits::default();
+            let reader = crate::segment::SegmentReader::open(pristine.clone(), limits)
+                .expect("pristine reader");
+            let dictionary = reader.dictionary().expect("dictionary");
+            for field in reader.schema().fields() {
+                let Some(entries) = dictionary.field(field.id) else {
+                    continue;
+                };
+                for entry in entries {
+                    let mut cursor = reader.postings_for_entry(entry).expect("postings");
+                    let mut postings = Vec::new();
+                    while let Some(posting) = cursor.next_with(&NeverCancel).expect("row") {
+                        postings.push(posting);
+                    }
+                    let encoded =
+                        crate::segment::postings::encode_postings_block(24, &postings, &limits)
+                            .expect("legacy encode");
+                    terms.push((field.id, entry.term.clone(), entry.doc_freq, encoded));
+                }
+            }
+        }
+        // Rebuild one POSTINGS body and its dictionary offsets, dropping the
+        // split/adaptive framing features while keeping positional.
+        let mut payload = Vec::new();
+        let mut by_field: std::collections::BTreeMap<u32, Vec<crate::segment::DictionaryEntry>> =
+            std::collections::BTreeMap::new();
+        for (field_id, term, doc_freq, body) in terms {
+            let offset = payload.len() as u64;
+            payload.extend_from_slice(&body);
+            by_field
+                .entry(field_id)
+                .or_default()
+                .push(crate::segment::DictionaryEntry {
+                    term,
+                    doc_freq,
+                    postings_offset: offset,
+                    postings_length: body.len() as u64,
+                });
+        }
+        let dictionary = crate::segment::dictionary::encode_dictionary(
+            &by_field.into_iter().collect::<Vec<_>>(),
+            &crate::segment::SegmentLimits::default(),
+        )
+        .expect("dictionary");
+        *copied.body_mut(crate::segment::SectionKind::Dictionary) = dictionary;
+        *copied.body_mut(crate::segment::SectionKind::Postings) = payload;
+        copied.required.retain(|(feature, _)| {
+            *feature != crate::segment::format::FEATURE_SPLIT_POSTINGS
+                && *feature != crate::segment::format::FEATURE_ADAPTIVE_POSTINGS
+        });
+        let rebuilt = copied.rebuild();
+        let snapshot = c2_f1_snapshot("perf07f-legacy-interleaved", &copied, rebuilt);
+        (snapshot, fixture.schema.clone())
+    }
+
+    /// Execute the §7.1 matrix and return one label per executed tuple.
+    pub(super) fn perf07f_q01_matrix() -> Vec<String> {
+        use crate::search::execute::perf07f_observation as fobs;
+
+        let mut executed = Vec::new();
+        let mut total_hits_rows = 0usize;
+
+        // Twenty-four low-hit executions: K x M x history.
+        for top_k in [1usize, 10, 100] {
+            for &matches in &[0usize, 1, top_k + 1, top_k + 2] {
+                for history in ["cold", "ready"] {
+                    let fixture = if matches == 0 {
+                        Fixture::new(&[documents(8)])
+                    } else {
+                        Fixture::new(&[documents(matches)])
+                    };
+                    if history == "ready" {
+                        // Real B3 bind plus a canonical common drain to EOF.
+                        let guard = fixture.snapshot.open_segment_reader(0).expect("guard");
+                        let reader = guard.reader();
+                        let _ = reader
+                            .bind_key_identity(&NeverCancel)
+                            .expect("binder")
+                            .expect("generous budget");
+                        let fid = reader.schema().field_id("grp").expect("grp");
+                        let mut cursor = reader
+                            .postings(fid, "common")
+                            .expect("open")
+                            .expect("term")
+                            .into_doc_freq();
+                        while cursor.next_with(&NeverCancel).expect("clean").is_some() {}
+                    }
+                    let query = if matches == 0 {
+                        term_absent()
+                    } else {
+                        term_common()
+                    };
+                    let mut request = request_asc(query, top_k);
+                    request.demand = QueryDemand::NoScores;
+                    let eligible = matches > top_k + 1;
+                    fobs::reset();
+                    let response = run_with(
+                        &fixture,
+                        &request,
+                        SearchLimits::default(),
+                        TopKDuplicateConfig::default(),
+                    )
+                    .expect("matrix row");
+                    let observed = fobs::snapshot();
+                    let label = format!("lowhit-K{top_k}-M{matches}-{history}");
+                    assert_eq!(response.total_hits, matches as u64, "{label}: total");
+                    let expected = matches.min(top_k);
+                    assert_eq!(response.hits.len(), expected, "{label}: page");
+                    for (index, hit) in response.hits.iter().enumerate() {
+                        assert_eq!(hit.key.as_str(), bounded_key(index), "{label}: key");
+                        assert_eq!(
+                            hit.fields,
+                            vec![(
+                                "doc_id".to_owned(),
+                                FieldValues::Single(FieldValue::Keyword(bounded_key(index)),)
+                            )],
+                            "{label}: literal projection"
+                        );
+                        assert_eq!(hit.score, None, "{label}: scoreless");
+                    }
+                    assert_eq!(
+                        response.next_cursor.is_some(),
+                        matches > top_k,
+                        "{label}: cursor"
+                    );
+                    if eligible {
+                        if history == "cold" {
+                            assert_eq!(observed.topk_admissions, 0, "{label}: no admission");
+                            assert_eq!(observed.key_probe_attempts, 1, "{label}: one probe");
+                            assert_eq!(observed.decoder_creations, 0, "{label}: no F decode");
+                            assert_eq!(observed.materialized_leaf_entries, 1, "{label}: builder");
+                        } else {
+                            assert_eq!(observed.topk_admissions, 1, "{label}: admitted");
+                            assert_eq!(observed.physical_rows, matches as u64, "{label}");
+                            assert_eq!(observed.decoder_next_calls, matches as u64 + 1, "{label}");
+                            assert_eq!(observed.terminal_eofs, 1, "{label}");
+                            assert_eq!(observed.primary_barriers, 1, "{label}");
+                            assert_eq!(observed.completed_segments, 1, "{label}");
+                            assert_eq!(observed.provisional_callbacks, 0, "{label}: no full block");
+                            assert_eq!(observed.tail_callbacks, matches as u64, "{label}: tail");
+                            assert_eq!(observed.materialized_leaf_entries, 0, "{label}");
+                        }
+                    } else {
+                        assert_eq!(observed.topk_admissions, 0, "{label}: below guard");
+                        assert_eq!(observed.key_probe_attempts, 0, "{label}: no probe");
+                        assert_eq!(observed.postings_probe_attempts, 0, "{label}");
+                        assert_eq!(observed.decoder_creations, 0, "{label}: no decoder");
+                        assert_eq!(observed.provisional_attempts, 0, "{label}");
+                        assert_eq!(observed.tail_callbacks, 0, "{label}");
+                        assert_eq!(observed.materialized_leaf_entries, 1, "{label}: builder");
+                    }
+                    // Same-owner forced control equality.
+                    let control = {
+                        let _guard = fobs::ForceMaterializedGuard::arm();
+                        run_with(
+                            &fixture,
+                            &request,
+                            SearchLimits::default(),
+                            TopKDuplicateConfig::default(),
+                        )
+                        .expect("control")
+                    };
+                    assert_eq!(response, control, "{label}: control parity");
+                    executed.push(label);
+                    total_hits_rows += 1;
+                }
+            }
+        }
+        assert_eq!(total_hits_rows, 24, "24 low-hit tuples");
+
+        // Twenty-four structural executions: twelve queries x two demands.
+        let fixture = Fixture::new(&[documents(24)]);
+        let analyzed = unified_plan::compile(
+            &Query::Term {
+                field: "body".to_owned(),
+                value: FieldValue::Text("alpha beta".to_owned()),
+            },
+            &fixture.schema,
+            &fixture.registry,
+            &SearchLimits::default(),
+            &crate::analysis::AnalysisLimits::default(),
+            &NeverCancel,
+        )
+        .expect("compile analyzed Term");
+        match &analyzed.lexical_leaves[0] {
+            CompiledLeaf::Term { terms, .. } => {
+                assert_eq!(terms, &vec!["alpha".to_owned(), "beta".to_owned()]);
+            }
+            other => panic!("expected a two-term analyzed leaf, got {other:?}"),
+        }
+        let structural: Vec<(&str, Query, u64, Vec<usize>)> = vec![
+            (
+                "and-one",
+                Query::And(vec![term_common()]),
+                24,
+                vec![0, 1, 2, 3, 4],
+            ),
+            (
+                "or-absent",
+                Query::Or(vec![term_common(), term_absent()]),
+                24,
+                vec![0, 1, 2, 3, 4],
+            ),
+            (
+                "not-not",
+                Query::Not(Box::new(Query::Not(Box::new(term_common())))),
+                24,
+                vec![0, 1, 2, 3, 4],
+            ),
+            (
+                "phrase-body",
+                Query::Phrase {
+                    field: "body".to_owned(),
+                    terms: vec!["alpha".to_owned(), "beta".to_owned()],
+                },
+                12,
+                vec![0, 2, 4, 6, 8],
+            ),
+            (
+                "term-analyzed-two",
+                Query::Term {
+                    field: "body".to_owned(),
+                    value: FieldValue::Text("alpha beta".to_owned()),
+                },
+                12,
+                vec![0, 2, 4, 6, 8],
+            ),
+            (
+                "prefix",
+                Query::Prefix {
+                    field: "grp".to_owned(),
+                    prefix: "comm".to_owned(),
+                },
+                24,
+                vec![0, 1, 2, 3, 4],
+            ),
+            (
+                "glob",
+                Query::Glob {
+                    field: "grp".to_owned(),
+                    pattern: "comm*".to_owned(),
+                },
+                24,
+                vec![0, 1, 2, 3, 4],
+            ),
+            (
+                "regex",
+                Query::Regex {
+                    field: "grp".to_owned(),
+                    pattern: "comm.*".to_owned(),
+                },
+                24,
+                vec![0, 1, 2, 3, 4],
+            ),
+            (
+                "fuzzy",
+                Query::Fuzzy {
+                    field: "grp".to_owned(),
+                    value: "commom".to_owned(),
+                    max_edits: 1,
+                    transpositions: true,
+                },
+                24,
+                vec![0, 1, 2, 3, 4],
+            ),
+            (
+                "range-n",
+                Query::Range {
+                    field: "n".to_owned(),
+                    lower: crate::contract::query::Bound::Included(FieldValue::I64(0)),
+                    upper: crate::contract::query::Bound::Included(FieldValue::I64(3)),
+                },
+                4,
+                vec![0, 1, 2, 3],
+            ),
+            (
+                "and-range",
+                Query::And(vec![
+                    term_common(),
+                    Query::Range {
+                        field: "n".to_owned(),
+                        lower: crate::contract::query::Bound::Included(FieldValue::I64(0)),
+                        upper: crate::contract::query::Bound::Included(FieldValue::I64(3)),
+                    },
+                ]),
+                4,
+                vec![0, 1, 2, 3],
+            ),
+            ("match-all", Query::MatchAll, 24, vec![0, 1, 2, 3, 4]),
+        ];
+        let mut structural_rows = 0usize;
+        for (name, query, expected_total, first_ids) in structural {
+            for demand in [QueryDemand::NoScores, QueryDemand::CountOnly] {
+                let request = if demand == QueryDemand::CountOnly {
+                    UnifiedRequest::count_only(query.clone())
+                } else {
+                    let mut request = request_asc(query.clone(), 5);
+                    request.demand = QueryDemand::NoScores;
+                    request
+                };
+                fobs::reset();
+                let response =
+                    run_with(&fixture, &request, SearchLimits::default(), linear_config())
+                        .expect("structural row");
+                let observed = fobs::snapshot();
+                let label = format!("structural-{name}-{demand:?}");
+                assert_eq!(response.total_hits, expected_total, "{label}: total");
+                assert_eq!(observed.topk_admissions, 0, "{label}: F zero");
+                assert_eq!(observed.count_admissions, 0, "{label}: F zero");
+                assert_eq!(observed.decoder_next_calls, 0, "{label}: F zero");
+                assert_eq!(observed.physical_rows, 0, "{label}: F zero");
+                if demand == QueryDemand::CountOnly {
+                    assert!(response.hits.is_empty(), "{label}: no hits");
+                    assert!(response.next_cursor.is_none(), "{label}: no cursor");
+                } else {
+                    let expected_len = (expected_total as usize).min(5);
+                    assert_eq!(response.hits.len(), expected_len, "{label}: page");
+                    for (hit, id) in response.hits.iter().zip(first_ids.iter()) {
+                        assert_eq!(hit.key.as_str(), bounded_key(*id), "{label}: key");
+                        assert_eq!(
+                            hit.fields,
+                            vec![(
+                                "doc_id".to_owned(),
+                                FieldValues::Single(FieldValue::Keyword(bounded_key(*id)),)
+                            )],
+                            "{label}: literal projection"
+                        );
+                        assert_eq!(hit.score, None, "{label}: scoreless");
+                    }
+                }
+                let control = {
+                    let _guard = fobs::ForceMaterializedGuard::arm();
+                    run_with(&fixture, &request, SearchLimits::default(), linear_config())
+                        .expect("structural control")
+                };
+                assert_eq!(response, control, "{label}: control parity");
+                structural_rows += 1;
+            }
+        }
+        assert_eq!(structural_rows, 24, "24 structural tuples");
+
+        // Five result-mode rows on the same rich corpus.
+        let result_modes: Vec<(&str, UnifiedRequest, Option<usize>)> = vec![
+            (
+                "legacy-relevance",
+                UnifiedRequest {
+                    demand: QueryDemand::Legacy,
+                    sort: Sort::default(),
+                    projection: Projection::Fields(vec!["doc_id".to_owned()]),
+                    ..UnifiedRequest::new(term_common(), TopK::new(5).expect("top-k"))
+                },
+                None,
+            ),
+            (
+                "native-n-asc",
+                request(
+                    term_common(),
+                    5,
+                    Sort::new(vec![SortField::new("n", SortDirection::Asc)]),
+                ),
+                None,
+            ),
+            (
+                "two-field",
+                UnifiedRequest {
+                    demand: QueryDemand::NoScores,
+                    sort: Sort::new(vec![
+                        SortField::new("doc_id", SortDirection::Asc),
+                        SortField::new("n", SortDirection::Asc),
+                    ]),
+                    projection: Projection::Fields(vec!["doc_id".to_owned()]),
+                    ..UnifiedRequest::new(term_common(), TopK::new(5).expect("top-k"))
+                },
+                None,
+            ),
+        ];
+        let mut result_rows = 0usize;
+        let mut result_modes = result_modes;
+        // The native-sort row is a scoreless demand.
+        result_modes[1].1.demand = QueryDemand::NoScores;
+        // Two explicit Min-selector rows: a Single keyword and a Multi keyword.
+        result_modes.push((
+            "single-doc-id-min",
+            UnifiedRequest {
+                demand: QueryDemand::NoScores,
+                sort: Sort::new(vec![{
+                    let mut field = SortField::new("doc_id", SortDirection::Asc);
+                    field.multi = Some(crate::contract::result::MultiValueSelector::Min);
+                    field
+                }]),
+                projection: Projection::Fields(vec!["doc_id".to_owned()]),
+                ..UnifiedRequest::new(term_common(), TopK::new(5).expect("top-k"))
+            },
+            None,
+        ));
+        result_modes.push((
+            "multi-tag-min",
+            UnifiedRequest {
+                demand: QueryDemand::NoScores,
+                sort: Sort::new(vec![{
+                    let mut field = SortField::new("tag", SortDirection::Asc);
+                    field.multi = Some(crate::contract::result::MultiValueSelector::Min);
+                    field
+                }]),
+                projection: Projection::Fields(vec!["doc_id".to_owned()]),
+                ..UnifiedRequest::new(term_common(), TopK::new(5).expect("top-k"))
+            },
+            None,
+        ));
+        for (name, request, _) in result_modes {
+            fobs::reset();
+            let response = run_with(&fixture, &request, SearchLimits::default(), linear_config())
+                .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+            let observed = fobs::snapshot();
+            assert_eq!(response.total_hits, 24, "{name}: total");
+            assert_eq!(response.hits.len(), 5, "{name}: page");
+            assert_eq!(observed.topk_admissions, 0, "{name}: F zero");
+            assert_eq!(observed.count_admissions, 0, "{name}: F zero");
+            assert_eq!(observed.decoder_next_calls, 0, "{name}: F zero");
+            let relevance_score = crate::search::perf07f_support::bm25_oracle(1, 1, 24, 24, 24);
+            for (id, hit) in response.hits.iter().enumerate() {
+                assert_eq!(hit.key.as_str(), bounded_key(id), "{name}: literal order");
+                assert_eq!(
+                    hit.fields,
+                    vec![(
+                        "doc_id".to_owned(),
+                        FieldValues::Single(FieldValue::Keyword(bounded_key(id)),)
+                    )],
+                    "{name}: literal projection"
+                );
+                assert_eq!(
+                    hit.score.map(f64::to_bits),
+                    (name == "legacy-relevance").then_some(relevance_score.to_bits()),
+                    "{name}: literal score option and bits"
+                );
+            }
+            assert_eq!(response.generation, Some(1), "{name}: generation");
+            assert_eq!(response.view_ordinal, 0, "{name}: view");
+            assert!(response.aggregation.is_none(), "{name}: aggregate");
+            let cursor = response
+                .next_cursor
+                .as_ref()
+                .expect("more than five matches");
+            assert_eq!(cursor.snapshot_binding(), fixture.snapshot.binding_id());
+            assert_eq!(cursor.last_key().as_str(), bounded_key(4));
+            let expected_sort = match name {
+                "legacy-relevance" => vec![],
+                "native-n-asc" => vec![SortValue::Value(FieldValue::I64(4))],
+                "two-field" => vec![
+                    SortValue::Value(FieldValue::Keyword(bounded_key(4))),
+                    SortValue::Value(FieldValue::I64(4)),
+                ],
+                "single-doc-id-min" => vec![SortValue::Value(FieldValue::Keyword(bounded_key(4)))],
+                "multi-tag-min" => vec![SortValue::Value(FieldValue::Keyword("t".to_owned()))],
+                other => panic!("unexpected mode {other}"),
+            };
+            assert_eq!(cursor.last_sort_values(), expected_sort);
+            assert_eq!(
+                cursor.last_score().map(f64::to_bits),
+                (name == "legacy-relevance").then_some(relevance_score.to_bits()),
+                "{name}: literal cursor score"
+            );
+            let control = {
+                let _guard = fobs::ForceMaterializedGuard::arm();
+                run_with(&fixture, &request, SearchLimits::default(), linear_config())
+                    .expect("result-mode control")
+            };
+            assert_eq!(response, control, "{name}: control parity");
+            result_rows += 1;
+        }
+        assert_eq!(result_rows, 5, "five result-mode rows");
+
+        // Explicit fallbacks: eager scoring and forced positional validation.
+        {
+            let fixture = Fixture::new(&[documents(24)]);
+            let guard = fixture.snapshot.open_segment_reader(0).expect("guard");
+            let reader = guard.reader();
+            let _ = reader.bind_key_identity(&NeverCancel).expect("binder");
+            let fid = reader.schema().field_id("grp").expect("grp");
+            {
+                let mut cursor = reader
+                    .postings(fid, "common")
+                    .expect("open")
+                    .expect("term")
+                    .into_doc_freq();
+                while cursor.next_with(&NeverCancel).expect("clean").is_some() {}
+            }
+            let request = UnifiedRequest {
+                demand: QueryDemand::Legacy,
+                ..request_asc(term_common(), 5)
+            };
+            let eager = c3_observation::ForceEager::apply();
+            fobs::reset();
+            crate::search::score::c3_score_observation::reset();
+            let eager_response =
+                run_with(&fixture, &request, SearchLimits::default(), linear_config())
+                    .expect("eager row");
+            drop(eager);
+            let observed = fobs::snapshot();
+            assert_eq!(observed.topk_admissions, 0, "eager: F zero");
+            assert_eq!(observed.materialized_leaf_entries, 1, "eager: builder");
+            assert_eq!(
+                crate::search::score::c3_score_observation::calls(),
+                24,
+                "eager scores every match"
+            );
+            assert!(
+                observed
+                    .topk_refusals
+                    .contains(&fobs::Refusal::EagerScoring)
+            );
+            let control = {
+                let _guard = fobs::ForceMaterializedGuard::arm();
+                run_with(&fixture, &request, SearchLimits::default(), linear_config())
+                    .expect("eager control")
+            };
+            assert_eq!(eager_response, control, "eager control parity");
+
+            let noscores = UnifiedRequest {
+                demand: QueryDemand::NoScores,
+                ..request_asc(term_common(), 5)
+            };
+            let force = crate::segment::postings::perf07b_observation::ForceValidationGuard::arm();
+            fobs::reset();
+            crate::segment::postings::perf07b_observation::reset();
+            let validated = run_with(
+                &fixture,
+                &noscores,
+                SearchLimits::default(),
+                linear_config(),
+            )
+            .expect("forced-validation row");
+            drop(force);
+            let observed = fobs::snapshot();
+            assert_eq!(observed.topk_admissions, 0, "forced validation: F zero");
+            let validation = crate::segment::postings::perf07b_observation::counts();
+            assert!(
+                validation.position_varints > 0,
+                "forced validation reads positions"
+            );
+            assert!(
+                validation.position_bytes > 0,
+                "forced validation consumes position bytes"
+            );
+            assert_eq!(observed.materialized_leaf_entries, 1);
+            assert!(
+                observed
+                    .topk_refusals
+                    .contains(&fobs::Refusal::PostingsProof)
+            );
+            let control = {
+                let _guard = fobs::ForceMaterializedGuard::arm();
+                run_with(
+                    &fixture,
+                    &noscores,
+                    SearchLimits::default(),
+                    linear_config(),
+                )
+                .expect("forced-validation control")
+            };
+            assert_eq!(validated, control, "forced validation parity");
+        }
+
+        executed.push("structural-24".to_owned());
+        executed.push("result-modes-5".to_owned());
+        executed.push("eager".to_owned());
+        executed.push("forced-validation".to_owned());
+        executed
+    }
 }
+
 // C2_TESTS_CLOSE_MARKER
+
+/// PERF-07-F unified dispatch, streaming and differential bodies.
+#[cfg(test)]
+mod perf07f_tests {
+    use super::*;
+    use crate::analysis::{AnalyzerRegistry, NeverCancel};
+    use crate::contract::document::{Document, DocumentKey, FieldValues};
+    use crate::contract::value::FieldValue as ContractFieldValue;
+    use crate::contract::{QueryDemand, SortDirection, SortField};
+    use crate::index::Index;
+    use crate::search::perf07f_support::{
+        run_stream, stream_document, stream_index, stream_request, stream_schema,
+    };
+
+    fn rank_sort() -> Sort {
+        Sort::new(vec![SortField::new("rank", SortDirection::Asc)])
+    }
+
+    fn term(field: &str) -> Query {
+        Query::Term {
+            field: field.to_owned(),
+            value: FieldValue::Text("common".to_owned()),
+        }
+    }
+
+    fn warm(snapshot: &crate::index::ReaderSnapshot, schema: &Schema) {
+        let _ = run_stream(
+            snapshot,
+            schema,
+            &stream_request("p", QueryDemand::Legacy, 10),
+        )
+        .expect("warm legacy request");
+    }
+
+    /// One private strict-ordinal collection with a fresh zero-consumed execution
+    /// meter, so the plan's literal execution caps exclude whole-request
+    /// preparation exactly as prescribed.
+    struct PrivateStrict {
+        result: SearchResult<()>,
+        work: u64,
+        scanned: u64,
+        total_hits: u64,
+        retained_global_bytes: u64,
+        heap_len: usize,
+        observations: perf07f_observation::Counts,
+        prepared: bool,
+        ledger_receipts: Vec<(
+            execute::perf07f_ledger_witness::Snapshot,
+            execute::perf07f_ledger_witness::Snapshot,
+        )>,
+        heap_docs: Vec<u64>,
+    }
+
+    /// Literal execution limits for the tall 257-row tf=1 fixture.
+    fn pf_limits(entries: u64, bytes: u64, scanned: u64, work: u64) -> SearchLimits {
+        use crate::search::limits::{
+            HARD_MAX_SCANNED_POSTING_OCCURRENCES, HARD_MAX_SEGMENT_CANDIDATE_ENTRIES,
+            HARD_MAX_TOTAL_CANDIDATE_BYTES, HARD_MAX_TOTAL_WORK_UNITS,
+        };
+        let pick = |value: u64, ceiling: u64| if value == u64::MAX { ceiling } else { value };
+        SearchLimits::default()
+            .with_max_segment_candidate_entries(pick(entries, HARD_MAX_SEGMENT_CANDIDATE_ENTRIES))
+            .expect("entries")
+            .with_max_total_candidate_bytes(pick(bytes, HARD_MAX_TOTAL_CANDIDATE_BYTES))
+            .expect("bytes")
+            .with_max_scanned_posting_occurrences(pick(
+                scanned,
+                HARD_MAX_SCANNED_POSTING_OCCURRENCES,
+            ))
+            .expect("scanned")
+            .with_max_total_work_units(pick(work, HARD_MAX_TOTAL_WORK_UNITS))
+            .expect("work")
+    }
+
+    fn expect_resource_limit(result: SearchResult<()>, limit: u64, requested: u64, label: &str) {
+        match result {
+            Err(SearchError::ResourceLimit {
+                limit: actual_limit,
+                requested: actual_requested,
+            }) => assert_eq!(
+                (actual_limit, actual_requested),
+                (limit, requested),
+                "{label}"
+            ),
+            other => panic!("{label}: expected ResourceLimit({limit},{requested}), got {other:?}"),
+        }
+    }
+
+    /// A tracing cancellation object that records `(ordinal, phase)` for every poll.
+    struct PhaseTrace {
+        polls: std::cell::Cell<u64>,
+        target: u64,
+        trace: std::rc::Rc<std::cell::RefCell<Vec<(u64, execute::perf07f_phase::Phase)>>>,
+    }
+
+    impl crate::analysis::Cancellation for PhaseTrace {
+        fn is_cancelled(&self) -> bool {
+            let next = self.polls.get() + 1;
+            self.polls.set(next);
+            self.trace
+                .borrow_mut()
+                .push((next, execute::perf07f_phase::current()));
+            next == self.target
+        }
+    }
+
+    fn phase_of(
+        trace: &std::rc::Rc<std::cell::RefCell<Vec<(u64, execute::perf07f_phase::Phase)>>>,
+    ) -> Vec<(u64, execute::perf07f_phase::Phase)> {
+        trace.borrow().clone()
+    }
+
+    /// Every arm owns a fresh mutable ledger while borrowing the same prepared owners.
+    fn assert_private_release(run: &PrivateStrict, entries: u64, bytes: u64, label: &str) {
+        use execute::perf07f_ledger_witness::Snapshot;
+        assert_eq!(
+            run.ledger_receipts.len(),
+            1,
+            "{label}: one actual primary Drop"
+        );
+        assert_eq!(
+            run.ledger_receipts[0],
+            (
+                Snapshot {
+                    segment_entries: entries,
+                    segment_bytes: bytes,
+                    outstanding_entries: entries,
+                    outstanding_bytes: bytes,
+                    global_bytes: 0
+                },
+                Snapshot::default(),
+            ),
+            "{label}: exact balances before and after Drop"
+        );
+    }
+
+    fn assert_uniform_public(
+        response: &UnifiedResponse,
+        snapshot: &crate::index::ReaderSnapshot,
+        k: usize,
+        long_keys: bool,
+    ) {
+        assert_eq!(response.total_hits, 257);
+        assert_eq!(response.hits.len(), k);
+        assert_eq!(response.generation, Some(1));
+        assert_eq!(response.view_ordinal, 0);
+        assert!(response.aggregation.is_none());
+        let key = |id: usize| {
+            if long_keys {
+                format!("{}{:04}", "x".repeat(1020), id)
+            } else {
+                format!("doc-{id:04}")
+            }
+        };
+        let score = crate::search::perf07f_support::bm25_oracle(1, 1, 257, 257, 257);
+        for (offset, hit) in response.hits.iter().enumerate() {
+            assert_eq!(hit.key.as_str(), key(256 - offset));
+            assert_eq!(hit.score.expect("scored").to_bits(), score.to_bits());
+            let expected_fields = if long_keys {
+                Vec::new()
+            } else {
+                ["d", "f", "p"]
+                    .into_iter()
+                    .map(|field| {
+                        (
+                            field.to_owned(),
+                            FieldValues::Single(FieldValue::Text("common".to_owned())),
+                        )
+                    })
+                    .collect()
+            };
+            assert_eq!(
+                hit.fields, expected_fields,
+                "literal projection at {offset}"
+            );
+        }
+        let token = response.next_cursor.as_ref().expect("lookahead exists");
+        assert_eq!(token.snapshot_binding(), snapshot.binding_id());
+        assert_eq!(token.last_key().as_str(), key(257 - k));
+        assert_eq!(token.last_score, None);
+        assert_eq!(
+            token.last_sort,
+            vec![SortValue::Value(FieldValue::Keyword(format!(
+                "r{:06}",
+                255 + k
+            )))]
+        );
+    }
+
+    /// PF05/PF06 use independently measured real decoder/binder phases, followed
+    /// by an exhaustive absolute-poll pair over these same immutable inputs.
+    fn paired_cancellation_phases() {
+        use crate::search::execute::perf07f_observation as fobs;
+        use crate::search::perf07f_support::{stream_request, uniform_index};
+        let (_index, snapshot) = uniform_index(257);
+        let schema = crate::search::perf07f_support::stream_schema();
+        let request = stream_request("p", QueryDemand::Legacy, 10);
+        let generous = pf_limits(u64::MAX, u64::MAX, u64::MAX, u64::MAX);
+        with_prepared_strict(&snapshot, &schema, &request, generous, |prepared| {
+            let arm = |materialized: bool, target: u64, fault: bool| {
+                let trace = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+                let cancel = PhaseTrace {
+                    polls: std::cell::Cell::new(0),
+                    target,
+                    trace: std::rc::Rc::clone(&trace),
+                };
+                let _control = materialized.then(fobs::ForceMaterializedGuard::arm);
+                let _fault = fault.then(|| fobs::CandidateFaultGuard::arm(0));
+                let run = collect_prepared(prepared, &cancel);
+                (run, phase_of(&trace))
+            };
+            let (healthy_f, f_trace) = arm(false, u64::MAX, false);
+            let (healthy_m, m_trace) = arm(true, u64::MAX, false);
+            assert!(healthy_f.result.is_ok() && healthy_m.result.is_ok());
+            assert_eq!(f_trace, m_trace, "independently measured phase traces");
+            let decoder129: Vec<_> = f_trace
+                .iter()
+                .filter(|(_, phase)| *phase == execute::perf07f_phase::Phase::Decoder(129))
+                .map(|(n, _)| *n)
+                .collect();
+            assert_eq!(decoder129.len(), 1, "unique decoder-129 poll");
+            let binder: Vec<_> = f_trace
+                .iter()
+                .filter(|(_, phase)| *phase == execute::perf07f_phase::Phase::ReadyBinder)
+                .map(|(n, _)| *n)
+                .collect();
+            assert_eq!(binder.len(), 2, "both real Ready binder polls");
+            for (ordinal, is_decoder) in [
+                (decoder129[0], true),
+                (binder[0], false),
+                (binder[1], false),
+            ] {
+                let (f, ft) = arm(false, ordinal, true);
+                let (m, mt) = arm(true, ordinal, true);
+                assert_eq!(ft, mt);
+                assert_eq!(ft.len() as u64, ordinal);
+                assert_eq!(
+                    ft.last().unwrap().1,
+                    if is_decoder {
+                        execute::perf07f_phase::Phase::Decoder(129)
+                    } else {
+                        execute::perf07f_phase::Phase::ReadyBinder
+                    }
+                );
+                for (label, run) in [("F", &f), ("M", &m)] {
+                    assert!(
+                        matches!(run.result, Err(SearchError::Cancelled)),
+                        "{label}: {:?}",
+                        run.result
+                    );
+                    assert_private_release(
+                        run,
+                        if is_decoder { 128 } else { 0 },
+                        if is_decoder { 2048 } else { 0 },
+                        label,
+                    );
+                    assert_eq!(run.observations.completed_segments, 0);
+                    assert_eq!(run.observations.tail_callbacks, 0);
+                }
+                assert_eq!((f.work, f.scanned), (m.work, m.scanned));
+                assert_eq!(
+                    (f.work, f.scanned),
+                    if is_decoder { (256, 128) } else { (771, 257) }
+                );
+                assert_eq!(
+                    (
+                        f.observations.physical_rows,
+                        f.observations.decoder_next_calls,
+                        f.observations.terminal_eofs,
+                        f.observations.primary_barriers
+                    ),
+                    if is_decoder {
+                        (128, 129, 0, 0)
+                    } else {
+                        (257, 258, 1, 1)
+                    }
+                );
+                assert_eq!(
+                    (
+                        f.observations.shared_candidate_attempts,
+                        f.observations.candidate_faults,
+                        f.observations.provisional_attempts,
+                        f.observations.provisional_callbacks
+                    ),
+                    (1, 1, 1, 0)
+                );
+                assert_eq!(
+                    (
+                        m.observations.shared_candidate_attempts,
+                        m.observations.candidate_faults
+                    ),
+                    (0, 0)
+                );
+                let (recovered, _) = arm(false, u64::MAX, false);
+                assert!(recovered.result.is_ok());
+                assert_eq!(
+                    (recovered.work, recovered.scanned, recovered.total_hits),
+                    (771, 257, 257)
+                );
+                assert_private_release(&recovered, 0, 0, "phase recovery");
+            }
+            let polls = f_trace.len() as u64;
+            assert!(polls > 0 && polls <= 4096);
+            for ordinal in 1..=polls + 1 {
+                let (f, ft) = arm(false, ordinal, true);
+                let (m, mt) = arm(true, ordinal, true);
+                assert_eq!(ft, mt, "absolute ordinal {ordinal} phase/poll parity");
+                assert_eq!(
+                    format!("{:?}", f.result),
+                    format!("{:?}", m.result),
+                    "ordinal {ordinal}"
+                );
+                if ordinal <= polls {
+                    assert!(matches!(f.result, Err(SearchError::Cancelled)));
+                    assert_eq!(ft.len() as u64, ordinal);
+                } else {
+                    assert!(matches!(&f.result, Err(SearchError::CorruptIndex {detail})
+                        if detail == fobs::INJECTED_CANDIDATE_DETAIL));
+                }
+                for run in [&f, &m] {
+                    // The first poll is the inherited geo-sort setup check,
+                    // before either evaluator has created its primary ledger.
+                    if ordinal == 1 {
+                        assert_eq!(ft[0].1, execute::perf07f_phase::Phase::Other);
+                        assert!(run.ledger_receipts.is_empty());
+                        assert_eq!((run.work, run.scanned), (0, 0));
+                        assert_eq!(
+                            (
+                                run.observations.topk_admissions,
+                                run.observations.materialized_leaf_entries
+                            ),
+                            (0, 0)
+                        );
+                    } else {
+                        assert_eq!(run.ledger_receipts.len(), 1, "ordinal {ordinal}");
+                        assert_eq!(
+                            run.ledger_receipts[0].1,
+                            execute::perf07f_ledger_witness::Snapshot::default()
+                        );
+                    }
+                    assert_eq!(
+                        (
+                            run.observations.completed_segments,
+                            run.observations.tail_callbacks
+                        ),
+                        (0, 0)
+                    );
+                }
+            }
+            let (recovered, _) = arm(false, u64::MAX, false);
+            assert!(recovered.result.is_ok());
+            assert_eq!(recovered.total_hits, 257);
+        });
+    }
+
+    /// Borrowed, already-prepared inputs for one private strict experiment.
+    ///
+    /// Prepared exactly once and reused by both parity arms (§3.4); it is a plain
+    /// borrowed view over locals in the enclosing scope, never a self-referential
+    /// struct.
+    struct PreparedStrict<'a> {
+        plan: &'a crate::search::unified_plan::UnifiedPlan,
+        request: &'a UnifiedRequest,
+        guards: &'a [crate::index::GuardedSegmentReader],
+        readers: &'a [&'a crate::segment::SegmentReader],
+        live: &'a [crate::segment::live_docs::LiveDocsView<'a>],
+        expansion: &'a crate::search::expand::Expansion,
+        stats: Option<&'a crate::search::score::SnapshotStats<'a>>,
+        live_summary: &'a crate::search::score::SnapshotLiveSummary,
+        map: &'a std::sync::Arc<crate::index::SnapshotKeywordOrdinals>,
+        ordinal_field: u32,
+        limits: SearchLimits,
+        certificate: Option<crate::search::score::DeferredBm25<'a, 'a>>,
+    }
+
+    /// Prepare once, then let `body` run any number of parity arms over the same
+    /// borrowed prepared inputs.
+    fn with_prepared_strict<R>(
+        snapshot: &crate::index::ReaderSnapshot,
+        schema: &Schema,
+        request: &UnifiedRequest,
+        limits: SearchLimits,
+        body: impl FnOnce(&PreparedStrict<'_>) -> R,
+    ) -> R {
+        let plan = unified_plan::compile(
+            &request.query,
+            schema,
+            &AnalyzerRegistry::builtin(),
+            &limits,
+            &crate::analysis::AnalysisLimits::default(),
+            &NeverCancel,
+        )
+        .expect("compile");
+        let guards: Vec<_> = (0..snapshot.segment_count())
+            .map(|index| snapshot.open_segment_reader(index).expect("guard"))
+            .collect();
+        // Hold these exact owners through every measured arm and recovery.
+        for guard in &guards {
+            let reader = guard.reader();
+            drop(
+                reader
+                    .bind_key_identity(&NeverCancel)
+                    .expect("binder")
+                    .expect("Ready B3"),
+            );
+            let fid = reader.schema().field_id("p").expect("p");
+            let mut cursor = reader
+                .postings(fid, "common")
+                .expect("open")
+                .expect("term")
+                .into_doc_freq();
+            while cursor
+                .next_with(&NeverCancel)
+                .expect("warm proof")
+                .is_some()
+            {}
+            assert!(
+                reader
+                    .prepared_doc_freq_for_streaming(fid, "common")
+                    .is_some()
+            );
+        }
+        let ordinal_field = plan
+            .codec
+            .field_id(&request.sort.fields[0].field)
+            .expect("ordinal field");
+        let map = ordinal_ready_from_preparation(
+            snapshot
+                .prepare_keyword_ordinals(ordinal_field, &guards, &NeverCancel)
+                .expect("ordinal preparation"),
+        )
+        .expect("Ready ordinal map");
+        let readers: Vec<&crate::segment::SegmentReader> =
+            guards.iter().map(|guard| guard.reader()).collect();
+        let live: Vec<crate::segment::live_docs::LiveDocsView<'_>> = (0..snapshot.segment_count())
+            .map(|index| {
+                snapshot
+                    .prepared_effective_live_docs(index, &guards[index])
+                    .expect("live view")
+            })
+            .collect();
+        let mut preparation = MixedWorkMeter::new(u64::MAX, u64::MAX, u64::MAX, &NeverCancel);
+        let synth = super::plan::synthetic_query(&plan);
+        let expansion = {
+            let mut work = SearchWork::shared(&mut preparation);
+            crate::search::expand::expand_query(&readers, &synth, &limits, &mut work, &NeverCancel)
+                .expect("expansion")
+        };
+        let stats = {
+            let mut work = SearchWork::shared(&mut preparation);
+            compute_stats(
+                &readers,
+                &live,
+                &plan.scoring_field_ids,
+                expansion.positive_terms(),
+                &limits,
+                &mut work,
+                &NeverCancel,
+            )
+            .expect("stats")
+        };
+        let live_summary = crate::search::score::prepare_live_summary(&live).expect("live summary");
+        let certificate = UnifiedSearcher::strict_score_certificate(&plan, &stats);
+        let prepared = PreparedStrict {
+            plan: &plan,
+            request,
+            guards: &guards,
+            readers: &readers,
+            live: &live,
+            expansion: &expansion,
+            stats: Some(&stats),
+            live_summary: &live_summary,
+            map: &map,
+            ordinal_field,
+            limits,
+            certificate,
+        };
+        body(&prepared)
+    }
+
+    /// Run one parity arm over already-prepared inputs with a fresh meter, budget,
+    /// heap, audits, duplicate state, cancellation meter and total-hit counter.
+    fn collect_prepared(prepared: &PreparedStrict<'_>, cancel: &dyn Cancellation) -> PrivateStrict {
+        collect_prepared_limits(prepared, prepared.limits, cancel)
+    }
+
+    fn collect_prepared_limits(
+        prepared: &PreparedStrict<'_>,
+        limits: SearchLimits,
+        cancel: &dyn Cancellation,
+    ) -> PrivateStrict {
+        let plan = prepared.plan;
+        let mut budget = CandidateBudget::new(&limits);
+        let mut meter = MixedWorkMeter::new(
+            limits.max_total_work_units(),
+            limits.max_typed_work_units(),
+            limits.max_scanned_posting_occurrences(),
+            cancel,
+        );
+        let mut scope: Option<SlotMemoryScope<'_>> = None;
+        let mut heap: BinaryHeap<MixedEntry<'_>> = BinaryHeap::new();
+        let mut ordinal_heap_audit = Some(OrdinalHeapAudit::new());
+        let mut compact_hash_audit = CompactHashAudit::new();
+        let mut experiment = super::d3c::State::for_request(
+            prepared.request.top_k.limit,
+            TopKDuplicateConfig::default(),
+            &mut budget,
+            &mut scope,
+        )
+        .expect("production experiment mode");
+        let expected_mode = match prepared.request.top_k.limit {
+            10 => (d3c::Kind::Linear, d3c::Profile::P0),
+            100 => (d3c::Kind::Prefilter, d3c::Profile::P2),
+            other => panic!("unplanned private K {other}"),
+        };
+        assert_eq!(experiment.observed_mode(), expected_mode);
+        assert_eq!(budget.global_bytes(), 0);
+        let mut total_hits = 0u64;
+        perf07f_observation::reset();
+        execute::perf07f_phase::reset();
+        let _ledger = execute::perf07f_ledger_witness::Scope::arm();
+        let cert = prepared.certificate.as_ref();
+        let result = collect_strict_term_ordinal_body::<true, true>(
+            plan,
+            prepared.request,
+            prepared.readers,
+            prepared.guards,
+            prepared.live,
+            prepared.expansion,
+            prepared.stats,
+            prepared.live_summary,
+            prepared.map,
+            prepared.ordinal_field,
+            false,
+            &limits,
+            &mut meter,
+            &mut budget,
+            &mut scope,
+            &mut heap,
+            &mut ordinal_heap_audit,
+            &mut compact_hash_audit,
+            &mut experiment,
+            &mut total_hits,
+            cert,
+            cancel,
+        );
+        PrivateStrict {
+            result,
+            work: meter.total_used(),
+            scanned: meter.scanned_used(),
+            total_hits,
+            retained_global_bytes: budget.global_bytes(),
+            heap_len: heap.len(),
+            observations: perf07f_observation::snapshot(),
+            prepared: true,
+            ledger_receipts: execute::perf07f_ledger_witness::receipts(),
+            heap_docs: heap.iter().map(|entry| entry.hit.doc_id).collect(),
+        }
+    }
+
+    /// PF01-PF08, with every arm sharing one immutable prepared input set.
+    fn private_strict_paired_faults() {
+        use crate::search::execute::perf07f_observation as fobs;
+        use crate::search::perf07f_support::{stream_request, uniform_index};
+        let (_index, snapshot) = uniform_index(257);
+        let schema = crate::search::perf07f_support::stream_schema();
+        let request = stream_request("p", QueryDemand::Legacy, 10);
+        let generous = pf_limits(u64::MAX, u64::MAX, u64::MAX, u64::MAX);
+        with_prepared_strict(&snapshot, &schema, &request, generous, |prepared| {
+            let arm = |materialized: bool, limits, fault: bool| {
+                let _control = materialized.then(fobs::ForceMaterializedGuard::arm);
+                let _fault = fault.then(|| fobs::CandidateFaultGuard::arm(0));
+                collect_prepared_limits(prepared, limits, &NeverCancel)
+            };
+            for (label, limits, error, work, scanned, entries, bytes, calls, eofs) in [
+                (
+                    "PF01",
+                    pf_limits(u64::MAX, u64::MAX, 256, u64::MAX),
+                    (256, 257),
+                    512,
+                    256,
+                    256,
+                    4096,
+                    257,
+                    0,
+                ),
+                (
+                    "PF02",
+                    pf_limits(u64::MAX, u64::MAX, u64::MAX, 770),
+                    (770, 771),
+                    514,
+                    257,
+                    257,
+                    4112,
+                    258,
+                    1,
+                ),
+                (
+                    "PF03",
+                    pf_limits(770, u64::MAX, u64::MAX, u64::MAX),
+                    (770, 771),
+                    771,
+                    257,
+                    514,
+                    16448,
+                    258,
+                    1,
+                ),
+                (
+                    "PF04",
+                    pf_limits(u64::MAX, 32895, u64::MAX, u64::MAX),
+                    (32895, 32896),
+                    771,
+                    257,
+                    514,
+                    16448,
+                    258,
+                    1,
+                ),
+            ] {
+                let f = arm(false, limits, true);
+                let m = arm(true, limits, true);
+                for run in [&f, &m] {
+                    match &run.result {
+                        Err(SearchError::ResourceLimit { limit, requested }) => {
+                            assert_eq!((*limit, *requested), error, "{label}")
+                        }
+                        other => panic!("{label}: {other:?}"),
+                    }
+                    assert_eq!((run.work, run.scanned), (work, scanned), "{label}");
+                    assert_private_release(run, entries, bytes, label);
+                    assert_eq!(
+                        (
+                            run.observations.completed_segments,
+                            run.observations.tail_callbacks
+                        ),
+                        (0, 0)
+                    );
+                }
+                assert_eq!(
+                    (
+                        f.observations.physical_rows,
+                        f.observations.decoder_next_calls,
+                        f.observations.terminal_eofs
+                    ),
+                    (257, calls, eofs),
+                    "{label}: exact bounded primary phase"
+                );
+                assert_eq!(
+                    (
+                        f.observations.candidate_faults,
+                        f.observations.shared_candidate_attempts,
+                        f.observations.provisional_attempts,
+                        f.observations.provisional_callbacks
+                    ),
+                    (1, 1, 1, 0)
+                );
+                assert_eq!(
+                    (
+                        m.observations.candidate_faults,
+                        m.observations.shared_candidate_attempts
+                    ),
+                    (0, 0)
+                );
+                assert_eq!(
+                    (
+                        f.observations.topk_admissions,
+                        f.observations.materialized_leaf_entries
+                    ),
+                    (1, 0)
+                );
+                assert_eq!(
+                    (
+                        m.observations.topk_admissions,
+                        m.observations.materialized_leaf_entries
+                    ),
+                    (0, 1)
+                );
+                let recovered = arm(false, generous, false);
+                assert!(recovered.result.is_ok());
+                assert_eq!(
+                    (recovered.work, recovered.scanned, recovered.total_hits),
+                    (771, 257, 257)
+                );
+                assert_private_release(&recovered, 0, 0, "PF row same-owner recovery");
+            }
+            let f = arm(false, generous, true);
+            let m = arm(true, generous, true);
+            for run in [&f, &m] {
+                assert!(
+                    matches!(&run.result, Err(SearchError::CorruptIndex {detail})
+                    if detail == fobs::INJECTED_CANDIDATE_DETAIL)
+                );
+                assert_eq!((run.work, run.scanned), (771, 257));
+                assert_eq!(
+                    (
+                        run.observations.candidate_faults,
+                        run.observations.shared_candidate_attempts,
+                        run.observations.shared_candidate_callbacks
+                    ),
+                    (1, 1, 0)
+                );
+                assert_eq!(
+                    (
+                        run.observations.completed_segments,
+                        run.observations.tail_callbacks
+                    ),
+                    (0, 0)
+                );
+                assert_private_release(run, 0, 0, "PF07");
+            }
+            assert_eq!(
+                (
+                    f.observations.primary_barriers,
+                    f.observations.terminal_eofs,
+                    f.observations.provisional_attempts,
+                    f.observations.provisional_callbacks
+                ),
+                (1, 1, 1, 0)
+            );
+            let f = arm(false, generous, false);
+            let m = arm(true, generous, false);
+            for run in [&f, &m] {
+                assert!(run.result.is_ok());
+                assert_eq!((run.work, run.scanned, run.total_hits), (771, 257, 257));
+                assert_eq!((run.heap_len, run.retained_global_bytes), (11, 1265));
+                assert_private_release(run, 0, 0, "PF08");
+            }
+            assert_eq!(
+                f.heap_docs.iter().copied().collect::<BTreeSet<_>>(),
+                (246..=256).collect()
+            );
+            assert_eq!(
+                (
+                    f.observations.primary_barriers,
+                    f.observations.completed_segments,
+                    f.observations.provisional_attempts,
+                    f.observations.provisional_callbacks,
+                    f.observations.tail_callbacks
+                ),
+                (1, 1, 256, 256, 1)
+            );
+            assert!(f.prepared && m.prepared);
+            let registry = AnalyzerRegistry::builtin();
+            let searcher = UnifiedSearcher::new(&snapshot, &schema, &registry, generous);
+            let public = searcher
+                .search(&request, &Budgets::new(), &NeverCancel)
+                .expect("PF08 public");
+            assert_uniform_public(&public, &snapshot, 10, false);
+            let control = {
+                let _control = fobs::ForceMaterializedGuard::arm();
+                searcher
+                    .search(&request, &Budgets::new(), &NeverCancel)
+                    .expect("PF08 reference")
+            };
+            assert_eq!(public, control, "all fields and exact token parity");
+        });
+    }
+
+    /// Actual candidate-byte errors share prepared inputs with the materialized
+    /// arm, their earlier primary failures, and their full public recovery.
+    fn paired_fault_schedule() {
+        use crate::search::execute::perf07f_observation as fobs;
+        let (_index, snapshot) = crate::search::perf07f_support::long_key_index(257);
+        let schema = crate::search::perf07f_support::stream_schema();
+        let request = UnifiedRequest {
+            demand: QueryDemand::Legacy,
+            sort: rank_sort(),
+            projection: Projection::Fields(Vec::new()),
+            ..UnifiedRequest::new(term("p"), TopK { limit: 100 })
+        };
+        let generous = pf_limits(u64::MAX, 1_000_000, u64::MAX, u64::MAX);
+        with_prepared_strict(&snapshot, &schema, &request, generous, |prepared| {
+            let arm = |materialized: bool, limits| {
+                let _control = materialized.then(fobs::ForceMaterializedGuard::arm);
+                collect_prepared_limits(prepared, limits, &NeverCancel)
+            };
+            let cap = pf_limits(u64::MAX, 32896, u64::MAX, u64::MAX);
+            for materialized in [false, true] {
+                let run = arm(materialized, cap);
+                assert_private_release(&run, 0, 0, "real candidate byte refusal");
+                assert_eq!((run.work, run.scanned), (771, 257));
+                assert_eq!((run.heap_len, run.retained_global_bytes), (29, 32799));
+                assert_eq!(
+                    (
+                        run.observations.shared_candidate_attempts,
+                        run.observations.shared_candidate_callbacks
+                    ),
+                    (30, 29)
+                );
+                assert_eq!(
+                    run.observations.candidate_preflight_bytes.last(),
+                    Some(&33930)
+                );
+                assert_eq!(
+                    (
+                        run.observations.completed_segments,
+                        run.observations.tail_callbacks
+                    ),
+                    (0, 0)
+                );
+                if !materialized {
+                    assert_eq!(
+                        (
+                            run.observations.primary_barriers,
+                            run.observations.terminal_eofs,
+                            run.observations.provisional_attempts,
+                            run.observations.provisional_callbacks
+                        ),
+                        (1, 1, 30, 29)
+                    );
+                }
+                expect_resource_limit(run.result, 32896, 33930, "real candidate refusal");
+            }
+            for (bytes, scanned, limit, requested, work, entries, ledger_bytes) in [
+                (32896, 256, 256, 257, 512, 256, 4096),
+                (32895, u64::MAX, 32895, 32896, 771, 514, 16448),
+            ] {
+                for materialized in [false, true] {
+                    let run = arm(materialized, pf_limits(u64::MAX, bytes, scanned, u64::MAX));
+                    assert_eq!(run.work, work);
+                    assert_private_release(&run, entries, ledger_bytes, "earlier real primary cap");
+                    assert_eq!(run.observations.completed_segments, 0);
+                    if materialized {
+                        assert_eq!(run.observations.shared_candidate_attempts, 0);
+                    } else {
+                        assert_eq!(
+                            (
+                                run.observations.provisional_attempts,
+                                run.observations.provisional_callbacks
+                            ),
+                            (30, 29)
+                        );
+                    }
+                    expect_resource_limit(run.result, limit, requested, "earlier primary cap");
+                }
+            }
+            for materialized in [false, true] {
+                let run = arm(materialized, generous);
+                assert!(run.result.is_ok());
+                assert_private_release(&run, 0, 0, "long-key recovery");
+                assert_eq!((run.work, run.scanned, run.total_hits), (771, 257, 257));
+                assert_eq!((run.heap_len, run.retained_global_bytes), (101, 114231));
+                assert_eq!(
+                    run.heap_docs.iter().copied().collect::<BTreeSet<_>>(),
+                    (156..=256).collect(),
+                    "actual K+1 includes physical lookahead156"
+                );
+            }
+            let registry = AnalyzerRegistry::builtin();
+            let searcher = UnifiedSearcher::new(&snapshot, &schema, &registry, generous);
+            let public = searcher
+                .search(&request, &Budgets::new(), &NeverCancel)
+                .expect("long public recovery");
+            assert_uniform_public(&public, &snapshot, 100, true);
+            let control = {
+                let _control = fobs::ForceMaterializedGuard::arm();
+                searcher
+                    .search(&request, &Budgets::new(), &NeverCancel)
+                    .expect("long public control")
+            };
+            assert_eq!(
+                public, control,
+                "complete long-key public response and token"
+            );
+        });
+    }
+
+    /// Q02: warm streaming Top-K produces the identical complete response as the
+    /// forced-materialized control, with bounded execution scratch.
+    #[test]
+    fn perf07f_q02_warm_topk_masked_full_responses() {
+        let (_index, snapshot) = stream_index(257);
+        let schema = stream_schema();
+        let warmed = run_stream(
+            &snapshot,
+            &schema,
+            &stream_request("p", QueryDemand::Legacy, 10),
+        )
+        .expect("warm legacy request");
+        assert_eq!(warmed.total_hits, 257);
+        assert_eq!(warmed.hits.len(), 10);
+
+        // The full independent complete-response matrix (§7.2).
+        q02_full_matrix();
+
+        let noscores = stream_request("p", QueryDemand::NoScores, 10);
+        perf07f_observation::reset();
+        let streamed = run_stream(&snapshot, &schema, &noscores).expect("streamed NoScores");
+        let observed = perf07f_observation::snapshot();
+        assert_eq!(
+            observed.topk_admissions, 1,
+            "bounded Top-K admitted for the warm segment: {observed:?}"
+        );
+        assert_eq!(
+            observed.materialized_leaf_entries, 0,
+            "the materialized leaf builder never runs: {observed:?}"
+        );
+        assert_eq!(observed.physical_rows, 257, "one execution traversal");
+        assert!(observed.max_live_block_rows <= 128);
+        assert_eq!(observed.primary_barriers, 1);
+        assert_eq!(observed.completed_segments, 1);
+        assert!(observed.tail_callbacks > 0, "held tail processed once");
+
+        perf07f_observation::reset();
+        let forced = {
+            let _guard = perf07f_observation::ForceMaterializedGuard::arm();
+            run_stream(&snapshot, &schema, &noscores).expect("forced materialized NoScores")
+        };
+        let forced_observed = perf07f_observation::snapshot();
+        assert_eq!(
+            forced_observed.topk_admissions, 0,
+            "the control never takes the bounded producer"
+        );
+        assert!(forced_observed.materialized_leaf_entries > 0);
+
+        assert_eq!(streamed.total_hits, forced.total_hits);
+        assert_eq!(streamed.hits.len(), forced.hits.len());
+        assert_eq!(streamed.next_cursor.is_some(), forced.next_cursor.is_some());
+        for (streamed_hit, forced_hit) in streamed.hits.iter().zip(forced.hits.iter()) {
+            assert_eq!(streamed_hit.key, forced_hit.key);
+            assert_eq!(streamed_hit.score, forced_hit.score);
+            assert_eq!(streamed_hit.fields, forced_hit.fields);
+        }
+    }
+
+    /// Q01: structural dispatch guards around the bounded producers.
+    #[test]
+    fn perf07f_q01_dispatch_and_low_hit_structural_guards() {
+        let (_index, snapshot) = stream_index(257);
+        let schema = stream_schema();
+        let count =
+            UnifiedRequest::count_only(stream_request("p", QueryDemand::CountOnly, 0).query);
+        perf07f_observation::reset();
+        let response = run_stream(&snapshot, &schema, &count).expect("count request");
+        assert_eq!(response.total_hits, 257);
+        assert!(response.hits.is_empty());
+        assert!(response.next_cursor.is_none());
+        let observed = perf07f_observation::snapshot();
+        assert_eq!(observed.count_admissions, 1);
+        assert_eq!(observed.materialized_leaf_entries, 0);
+
+        // A Docs field is admissible for count and never for Top-K.
+        let docs_count =
+            UnifiedRequest::count_only(stream_request("d", QueryDemand::CountOnly, 0).query);
+        perf07f_observation::reset();
+        let response = run_stream(&snapshot, &schema, &docs_count).expect("docs count");
+        assert_eq!(response.total_hits, 257);
+        assert_eq!(perf07f_observation::snapshot().count_admissions, 1);
+
+        // A cursor continuation is not the approved count shape.
+        let mut continued =
+            UnifiedRequest::count_only(stream_request("p", QueryDemand::CountOnly, 0).query);
+        continued.after = Some(UnifiedCursor::new(
+            snapshot.binding_id(),
+            [0u8; 32],
+            Vec::new(),
+            None,
+            DocumentKey::new("doc-0000").expect("key"),
+        ));
+        perf07f_observation::reset();
+        let _ = run_stream(&snapshot, &schema, &continued);
+        let observed = perf07f_observation::snapshot();
+        assert_eq!(
+            observed.count_admissions, 0,
+            "cursor continuation refuses F"
+        );
+        assert_eq!(observed.physical_rows, 0, "no F execution work");
+
+        // Below the M > K+1 guard the accepted route is kept and the bounded
+        // Top-K producer is never probed.
+        warm(&snapshot, &schema);
+        for k in [256usize, 257] {
+            let low = stream_request("p", QueryDemand::NoScores, k);
+            perf07f_observation::reset();
+            let response = run_stream(&snapshot, &schema, &low).expect("low-hit");
+            assert_eq!(response.total_hits, 257);
+            let observed = perf07f_observation::snapshot();
+            assert_eq!(
+                observed.topk_admissions, 0,
+                "K={k}: no F Top-K probe below the guard"
+            );
+            assert_eq!(observed.physical_rows, 0, "K={k}: no F execution work");
+            assert_eq!(observed.provisional_attempts, 0);
+        }
+
+        // The §7.1 fixed routing matrix over the rich fixture.
+        let mut executed = super::c2_tests::perf07f_q01_matrix();
+        assert!(
+            executed.iter().any(|label| label == "lowhit-K10-M12-ready"),
+            "the ready admitted tuple executed: {executed:?}"
+        );
+        assert_eq!(
+            executed
+                .iter()
+                .filter(|label| label.starts_with("lowhit-"))
+                .count(),
+            24,
+            "24 low-hit tuples executed"
+        );
+
+        // Explicit payload-family fallbacks on the stream corpus.
+        {
+            use crate::search::execute::perf07f_observation as fobs;
+            let (_index, stream_snapshot) = stream_index(257);
+            let stream_schema_value = stream_schema();
+            q04_warm(&stream_snapshot);
+            // Frequency-only: the proof refusal keeps the materialized route.
+            let freq = q02_request(10, true, QueryDemand::NoScores);
+            let mut freq = freq;
+            freq.query = Query::Term {
+                field: "f".to_owned(),
+                value: FieldValue::Text("common".to_owned()),
+            };
+            fobs::reset();
+            let response =
+                run_stream(&stream_snapshot, &stream_schema_value, &freq).expect("frequency-only");
+            let observed = fobs::snapshot();
+            assert_eq!(response.total_hits, 257, "frequency-only total");
+            assert_eq!(
+                response
+                    .hits
+                    .iter()
+                    .map(|hit| hit.key.as_str().to_owned())
+                    .collect::<Vec<_>>(),
+                (247..=256u64)
+                    .rev()
+                    .map(|id| format!("doc-{id:04}"))
+                    .collect::<Vec<_>>(),
+                "frequency-only order"
+            );
+            for hit in &response.hits {
+                assert_eq!(hit.score, None, "frequency-only scoreless");
+            }
+            assert_eq!(observed.topk_admissions, 0, "frequency-only: F zero");
+            assert!(
+                observed
+                    .topk_refusals
+                    .contains(&fobs::Refusal::PostingsProof),
+                "frequency-only: proof refusal"
+            );
+            assert_eq!(
+                observed.materialized_leaf_entries, 1,
+                "frequency-only: builder"
+            );
+            let control = {
+                let _guard = fobs::ForceMaterializedGuard::arm();
+                run_stream(&stream_snapshot, &stream_schema_value, &freq)
+                    .expect("frequency-only control")
+            };
+            assert_eq!(response, control, "frequency-only control parity");
+            executed.push("frequency-only".to_owned());
+
+            // True Docs scoreless: the existing generic route, never F.
+            let mut docs = freq.clone();
+            docs.query = Query::Term {
+                field: "d".to_owned(),
+                value: FieldValue::Text("common".to_owned()),
+            };
+            fobs::reset();
+            let response =
+                run_stream(&stream_snapshot, &stream_schema_value, &docs).expect("true-docs");
+            let observed = fobs::snapshot();
+            assert_eq!(response.total_hits, 257, "true-docs total");
+            assert_eq!(
+                response
+                    .hits
+                    .iter()
+                    .map(|hit| hit.key.as_str().to_owned())
+                    .collect::<Vec<_>>(),
+                (247..=256u64)
+                    .rev()
+                    .map(|id| format!("doc-{id:04}"))
+                    .collect::<Vec<_>>(),
+                "true-docs order"
+            );
+            assert_eq!(observed.topk_admissions, 0, "true-docs: no F Top-K");
+            assert_eq!(observed.key_probe_attempts, 0, "true-docs: no key probe");
+            let control = {
+                let _guard = fobs::ForceMaterializedGuard::arm();
+                run_stream(&stream_snapshot, &stream_schema_value, &docs)
+                    .expect("true-docs control")
+            };
+            assert_eq!(response, control, "true-docs control parity");
+            executed.push("true-docs".to_owned());
+        }
+
+        // Legacy interleaved positional: the certified proof is absent, so the
+        // materialized route runs.
+        {
+            use crate::search::execute::perf07f_observation as fobs;
+            let legacy = super::c2_tests::perf07f_legacy_interleaved_snapshot();
+            let legacy_schema = legacy.1;
+            let legacy_snapshot = legacy.0;
+            // Warm the rich fixture's real B3 identity and grp/common proof.
+            {
+                let guard = legacy_snapshot.open_segment_reader(0).expect("guard");
+                let reader = guard.reader();
+                let _ = reader
+                    .bind_key_identity(&NeverCancel)
+                    .expect("binder")
+                    .expect("generous budget");
+                let fid = reader.schema().field_id("grp").expect("grp");
+                let mut cursor = reader
+                    .postings(fid, "common")
+                    .expect("open")
+                    .expect("term")
+                    .into_doc_freq();
+                let mut physical = 0u64;
+                while cursor
+                    .next_with(&NeverCancel)
+                    .expect("canonical legacy validation")
+                    .is_some()
+                {
+                    physical += 1;
+                }
+                assert_eq!(physical, 24, "canonical owner traversal reaches EOF");
+                assert!(
+                    reader
+                        .prepared_doc_freq_for_streaming(fid, "common")
+                        .is_none(),
+                    "legacy interleaved is never certified"
+                );
+            }
+            // Single doc_id with no selector passes the strict-ordinal structural
+            // guard, isolating legacy interleaving as the proof refusal.
+            let request = UnifiedRequest {
+                demand: QueryDemand::NoScores,
+                sort: Sort::new(vec![SortField::new("doc_id", SortDirection::Asc)]),
+                projection: Projection::Fields(vec!["doc_id".to_owned()]),
+                ..UnifiedRequest::new(
+                    Query::Term {
+                        field: "grp".to_owned(),
+                        value: FieldValue::Keyword("common".to_owned()),
+                    },
+                    TopK::new(5).expect("top-k"),
+                )
+            };
+            fobs::reset();
+            let response =
+                run_stream(&legacy_snapshot, &legacy_schema, &request).expect("legacy interleaved");
+            let observed = fobs::snapshot();
+            assert_eq!(response.total_hits, 24, "legacy total");
+            assert_eq!(response.hits.len(), 5, "legacy page");
+            assert_eq!(
+                response
+                    .hits
+                    .iter()
+                    .map(|hit| hit.key.as_str().to_owned())
+                    .collect::<Vec<_>>(),
+                vec![
+                    "doc000000",
+                    "doc000001",
+                    "doc000002",
+                    "doc000003",
+                    "doc000004"
+                ],
+                "legacy order"
+            );
+            assert_eq!(observed.topk_admissions, 0, "legacy: F zero");
+            assert_eq!(observed.count_admissions, 0, "legacy: F zero");
+            assert_eq!(observed.physical_rows, 0, "legacy: no bounded decoding");
+            assert_eq!(observed.materialized_leaf_entries, 1, "legacy: builder");
+            assert_eq!(
+                observed.key_probe_attempts, 1,
+                "legacy: Ready identity reached"
+            );
+            assert_eq!(
+                observed.postings_probe_attempts, 1,
+                "legacy: proof probe reached"
+            );
+            assert!(
+                observed
+                    .topk_refusals
+                    .contains(&fobs::Refusal::PostingsProof),
+                "legacy payload must be the specific refusal"
+            );
+            for (id, hit) in response.hits.iter().enumerate() {
+                assert_eq!(hit.score, None, "legacy: scoreless");
+                assert_eq!(
+                    hit.fields,
+                    vec![(
+                        "doc_id".to_owned(),
+                        FieldValues::Single(FieldValue::Keyword(format!("doc{id:06}")),)
+                    )],
+                    "legacy: literal projection"
+                );
+            }
+            assert_eq!(
+                response.generation, None,
+                "copied test snapshot has no committed generation"
+            );
+            assert_eq!(response.view_ordinal, 0);
+            assert!(response.aggregation.is_none());
+            let token = response.next_cursor.as_ref().expect("legacy continuation");
+            assert_eq!(token.snapshot_binding(), legacy_snapshot.binding_id());
+            assert_eq!(token.last_key().as_str(), "doc000004");
+            assert_eq!(
+                token.last_sort_values(),
+                &[SortValue::Value(FieldValue::Keyword(
+                    "doc000004".to_owned()
+                ))]
+            );
+            assert_eq!(token.last_score(), None);
+            // The prepared certified probe itself declines on legacy bytes.
+            {
+                let guard = legacy_snapshot.open_segment_reader(0).expect("guard");
+                let reader = guard.reader();
+                let fid = reader.schema().field_id("grp").expect("grp");
+                assert!(
+                    reader
+                        .prepared_doc_freq_for_streaming(fid, "common")
+                        .is_none(),
+                    "legacy interleaved is never certified"
+                );
+            }
+            let control = {
+                let _guard = fobs::ForceMaterializedGuard::arm();
+                run_stream(&legacy_snapshot, &legacy_schema, &request).expect("legacy control")
+            };
+            assert_eq!(response, control, "legacy control parity");
+            executed.push("legacy-interleaved".to_owned());
+        }
+
+        for required in ["frequency-only", "true-docs", "legacy-interleaved"] {
+            assert!(
+                executed.iter().any(|label| label == required),
+                "the {required} fallback executed: {executed:?}"
+            );
+        }
+
+        // A Boolean CountOnly keeps the existing membership visitor.
+        let boolean = UnifiedRequest::count_only(Query::Or(vec![
+            stream_request("p", QueryDemand::CountOnly, 0).query,
+            stream_request("d", QueryDemand::CountOnly, 0).query,
+        ]));
+        perf07f_observation::reset();
+        let response = run_stream(&snapshot, &schema, &boolean).expect("boolean count");
+        assert_eq!(response.total_hits, 257);
+        let observed = perf07f_observation::snapshot();
+        assert_eq!(
+            observed.count_admissions, 0,
+            "Boolean is not the F count shape"
+        );
+        assert!(observed.materialized_leaf_entries > 0);
+    }
+
+    /// X03: earlier primary errors beat tentative candidate errors.
+    #[test]
+    fn perf07f_x03_primary_vs_provisional_candidate_errors() {
+        let (_index, snapshot) = stream_index(257);
+        let schema = stream_schema();
+        warm(&snapshot, &schema);
+        let registry = AnalyzerRegistry::builtin();
+
+        for (label, limits) in [
+            (
+                "PF01 scanned cap",
+                SearchLimits::default()
+                    .with_max_scanned_posting_occurrences(256)
+                    .expect("valid cap"),
+            ),
+            (
+                "PF02 total-work cap",
+                SearchLimits::default()
+                    .with_max_total_work_units(256)
+                    .expect("valid cap"),
+            ),
+        ] {
+            let noscores = stream_request("p", QueryDemand::NoScores, 10);
+            let searcher = UnifiedSearcher::new(&snapshot, &schema, &registry, limits);
+            let _hook = perf07f_observation::CandidateFaultGuard::arm(0);
+            let error = searcher
+                .search(&noscores, &Budgets::new(), &NeverCancel)
+                .expect_err(label);
+            assert!(
+                matches!(error, SearchError::ResourceLimit { .. }),
+                "{label}: the primary limit wins: {error:?}"
+            );
+        }
+
+        let noscores = stream_request("p", QueryDemand::NoScores, 10);
+        {
+            let _hook = perf07f_observation::CandidateFaultGuard::arm(0);
+            let error =
+                run_stream(&snapshot, &schema, &noscores).expect_err("PF07 synthetic candidate");
+            assert!(
+                matches!(&error, SearchError::CorruptIndex { detail }
+                    if detail == perf07f_observation::INJECTED_CANDIDATE_DETAIL),
+                "PF07: exact synthetic candidate error: {error:?}"
+            );
+        }
+        let healthy = run_stream(&snapshot, &schema, &noscores).expect("PF08 healthy recovery");
+        assert_eq!(healthy.total_hits, 257);
+        assert_eq!(healthy.hits.len(), 10);
+        // The literal §5.5 private paired-fault schedule.
+        paired_fault_schedule();
+        // The §6.3 paired arms through the private collector.
+        private_strict_paired_faults();
+        // PF05/PF06: paired cancellation at the measured decoder/binder ordinals.
+        paired_cancellation_phases();
+        // §6.3.2 real corruption-precedence controls on unproven owners.
+        let corrupt_rows = super::c2_tests::perf07f_x03_corruption_precedence();
+        assert_eq!(
+            corrupt_rows,
+            vec!["P256+D0", "C0+P256+D0", "P256", "D0", "C0"],
+            "the five corruption controls executed"
+        );
+    }
+
+    /// One Q02 expectation row.
+    struct Q02Expectation {
+        ids: Vec<u64>,
+        /// Physical common postings decoded by the producer.
+        p_rows: u64,
+        /// The committed generation this fixture view belongs to.
+        generation: u64,
+        n: u64,
+        df: u64,
+        total_length: u64,
+        tf_dl: fn(u64) -> (u64, u64),
+        text: fn(u64) -> String,
+        /// Whether physical row `id` is effective-live in this view.
+        live: fn(u64) -> bool,
+    }
+
+    fn dense_expectation(deleted: bool) -> Q02Expectation {
+        Q02Expectation {
+            ids: (0..257u64)
+                .filter(|id| !(deleted && matches!(id, 127 | 128 | 255 | 256)))
+                .collect(),
+            p_rows: 257,
+            generation: if deleted { 2 } else { 1 },
+            n: if deleted { 253 } else { 257 },
+            df: if deleted { 253 } else { 257 },
+            total_length: if deleted { 505 } else { 513 },
+            tf_dl: |id| (1 + id % 3, 1 + id % 3),
+            text: |id| vec!["common"; (1 + id % 3) as usize].join(" "),
+            live: if deleted {
+                |id| !matches!(id, 127 | 128 | 255 | 256)
+            } else {
+                |_| true
+            },
+        }
+    }
+
+    fn n_ne_m_expectation() -> Q02Expectation {
+        Q02Expectation {
+            ids: vec![1, 2, 4, 5, 7, 8, 10, 11, 13, 14, 16, 17, 19],
+            p_rows: 20,
+            generation: 2,
+            n: 30,
+            df: 13,
+            total_length: 30,
+            tf_dl: |_| (1, 1),
+            text: |_| "common".to_owned(),
+            live: |id| !matches!(id, 0 | 3 | 6 | 9 | 12 | 15 | 18 | 20 | 21 | 22),
+        }
+    }
+
+    fn q02_request(k: usize, ascending: bool, demand: QueryDemand) -> UnifiedRequest {
+        let mut request = stream_request("p", demand, k);
+        request.sort = Sort::new(vec![SortField::new(
+            "rank",
+            if ascending {
+                SortDirection::Asc
+            } else {
+                SortDirection::Desc
+            },
+        )]);
+        request.projection = Projection::Fields(vec![
+            "d".to_owned(),
+            "f".to_owned(),
+            "p".to_owned(),
+            "rank".to_owned(),
+        ]);
+        request
+    }
+
+    fn q02_expected_fields(expectation: &Q02Expectation, id: u64) -> Vec<(String, FieldValues)> {
+        let text = (expectation.text)(id);
+        vec![
+            (
+                "d".to_owned(),
+                FieldValues::Single(FieldValue::Text(text.clone())),
+            ),
+            (
+                "f".to_owned(),
+                FieldValues::Single(FieldValue::Text(text.clone())),
+            ),
+            ("p".to_owned(), FieldValues::Single(FieldValue::Text(text))),
+            (
+                "rank".to_owned(),
+                FieldValues::Single(FieldValue::Keyword(format!("r{:06}", 512 - id))),
+            ),
+        ]
+    }
+
+    /// Execute and verify one complete Q02 response against the literal oracle.
+    #[allow(clippy::too_many_arguments)]
+    fn q02_row(
+        snapshot: &crate::index::ReaderSnapshot,
+        schema: &Schema,
+        expectation: &Q02Expectation,
+        k: usize,
+        ascending: bool,
+        demand: QueryDemand,
+        streamed: bool,
+        label: &str,
+    ) -> crate::search::UnifiedResponse {
+        let request = q02_request(k, ascending, demand);
+        let mut ordered = expectation.ids.clone();
+        ordered.sort_unstable();
+        if ascending {
+            ordered.reverse();
+        }
+        let expected: Vec<u64> = ordered.iter().copied().take(k).collect();
+
+        perf07f_observation::reset();
+        crate::segment::postings::perf07b_observation::reset();
+        crate::search::score::c3_score_observation::reset();
+        let response = run_stream(snapshot, schema, &request)
+            .unwrap_or_else(|error| panic!("{label}: request failed: {error:?}"));
+        let observed = perf07f_observation::snapshot();
+        if streamed {
+            assert_eq!(
+                crate::search::score::c3_score_observation::calls(),
+                if demand == QueryDemand::Legacy { k } else { 0 },
+                "{label}: actual final-page BM25 calls"
+            );
+            assert_eq!(observed.topk_admissions, 1, "{label}: F admission");
+            assert_eq!(observed.key_probe_attempts, 1, "{label}: one key probe");
+            assert_eq!(
+                observed.postings_probe_attempts, 1,
+                "{label}: one proof probe"
+            );
+            assert_eq!(observed.materialized_leaf_entries, 0, "{label}: no builder");
+            assert_eq!(
+                observed.physical_rows, expectation.p_rows,
+                "{label}: P physical rows"
+            );
+            // Exact geometry: every full 128-row block plus the held partial tail.
+            let live_in = |offset: u64, physical: u64| -> u64 {
+                (offset..offset + physical)
+                    .filter(|id| (expectation.live)(*id))
+                    .count() as u64
+            };
+            let full_blocks = expectation.p_rows / 128;
+            let tail_rows = expectation.p_rows % 128;
+            let expected_blocks: Vec<(u64, u64)> = (0..full_blocks)
+                .map(|block| (128u64, live_in(block * 128, 128)))
+                .collect();
+            assert_eq!(
+                observed.blocks, expected_blocks,
+                "{label}: full-block geometry"
+            );
+            if tail_rows > 0 {
+                let expected_tail = live_in(full_blocks * 128, tail_rows);
+                assert_eq!(
+                    observed.held_tail.as_ref().map(|rows| rows.len() as u64),
+                    Some(expected_tail),
+                    "{label}: held tail length"
+                );
+            } else {
+                assert!(observed.held_tail.is_none(), "{label}: empty tail");
+            }
+            assert_eq!(
+                observed.decoder_next_calls,
+                expectation.p_rows + 1,
+                "{label}: P+1 calls"
+            );
+            assert_eq!(observed.terminal_eofs, 1, "{label}: one EOF");
+            assert_eq!(observed.primary_barriers, 1, "{label}: barrier");
+            assert_eq!(observed.completed_segments, 1, "{label}: completed");
+            assert!(
+                observed.max_live_block_rows <= 128,
+                "{label}: bounded block"
+            );
+            let positions = crate::segment::postings::perf07b_observation::counts();
+            assert_eq!(
+                positions.position_varints, 0,
+                "{label}: zero position reads"
+            );
+            assert_eq!(positions.position_bytes, 0);
+        } else {
+            assert_eq!(observed.topk_admissions, 0, "{label}: no F admission");
+            assert_eq!(
+                observed.materialized_leaf_entries, 1,
+                "{label}: materialized builder"
+            );
+            assert_eq!(observed.key_probe_attempts, 0, "{label}: no key probe");
+            assert_eq!(
+                observed.postings_probe_attempts, 0,
+                "{label}: no proof probe"
+            );
+            assert_eq!(observed.decoder_creations, 0, "{label}: no bounded decoder");
+            assert_eq!(observed.decoder_next_calls, 0, "{label}: no bounded next");
+            assert_eq!(observed.physical_rows, 0, "{label}: no bounded rows");
+        }
+
+        // Literal generation/view/total and no aggregation.
+        assert_eq!(
+            response.generation,
+            Some(expectation.generation),
+            "{label}: generation"
+        );
+        assert_eq!(response.view_ordinal, 0, "{label}: view");
+        assert!(response.aggregation.is_none(), "{label}: aggregate");
+        assert_eq!(response.total_hits, expectation.df, "{label}: total");
+        assert_eq!(response.hits.len(), expected.len(), "{label}: page size");
+
+        for (hit, id) in response.hits.iter().zip(expected.iter()) {
+            assert_eq!(
+                hit.key.as_str(),
+                format!("doc-{id:04}"),
+                "{label}: identity"
+            );
+            assert_eq!(
+                hit.fields,
+                q02_expected_fields(expectation, *id),
+                "{label}: projection"
+            );
+            match demand {
+                QueryDemand::NoScores => assert_eq!(hit.score, None, "{label}: no score"),
+                _ => {
+                    let (tf, dl) = (expectation.tf_dl)(*id);
+                    let expected_score = crate::search::perf07f_support::bm25_oracle(
+                        tf,
+                        dl,
+                        expectation.df,
+                        expectation.n,
+                        expectation.total_length,
+                    );
+                    assert_eq!(
+                        hit.score.expect("scored").to_bits(),
+                        expected_score.to_bits(),
+                        "{label}: score bits"
+                    );
+                }
+            }
+        }
+
+        // Cursor semantics: presence only when more hits remain.
+        if expected.len() == k && (k as u64) < expectation.df {
+            let cursor = response.next_cursor.as_ref().expect("token");
+            assert_eq!(cursor.snapshot_binding(), snapshot.binding_id());
+            let last_id = *expected.last().expect("non-empty");
+            assert_eq!(cursor.last_key().as_str(), format!("doc-{last_id:04}"));
+            assert_eq!(
+                cursor.last_sort_values(),
+                &[crate::search::SortValue::Value(FieldValue::Keyword(
+                    format!("r{:06}", 512 - last_id)
+                ))]
+            );
+            assert_eq!(cursor.last_score(), None, "{label}: field-sorted cursor");
+        } else {
+            assert!(response.next_cursor.is_none(), "{label}: no token");
+        }
+        response
+    }
+
+    /// Q02: the full independent complete-response matrix.
+    fn q02_full_matrix() {
+        // Dense: 24 F rows + controls.
+        for (deleted, corpus_label) in [(false, "dense"), (true, "deleted")] {
+            let (index, snapshot) = if deleted {
+                crate::search::perf07f_support::stream_deleted_index()
+            } else {
+                stream_index(257)
+            };
+            let _keep = index;
+            let schema = stream_schema();
+            // Warm the owner through real operations.
+            let _ = run_stream(
+                &snapshot,
+                &schema,
+                &stream_request("p", QueryDemand::Legacy, 10),
+            )
+            .expect("warm");
+            let _ = run_stream(
+                &snapshot,
+                &schema,
+                &stream_request("p", QueryDemand::NoScores, 10),
+            )
+            .expect("warm noscores");
+            let expectation = dense_expectation(deleted);
+            let mut rows = 0usize;
+            for k in [1usize, 10, 100] {
+                for ascending in [true, false] {
+                    for demand in [QueryDemand::Legacy, QueryDemand::NoScores] {
+                        let label = format!("dense-{corpus_label}-K{k}-{ascending}-{demand:?}");
+                        let streamed = q02_row(
+                            &snapshot,
+                            &schema,
+                            &expectation,
+                            k,
+                            ascending,
+                            demand,
+                            true,
+                            &label,
+                        );
+                        let control = {
+                            let _guard = perf07f_observation::ForceMaterializedGuard::arm();
+                            q02_row(
+                                &snapshot,
+                                &schema,
+                                &expectation,
+                                k,
+                                ascending,
+                                demand,
+                                false,
+                                &format!("{label}-control"),
+                            )
+                        };
+                        assert_eq!(streamed, control, "{label}: control parity");
+                        rows += 1;
+                    }
+                }
+            }
+            assert_eq!(rows, 12, "12 dense rows per corpus");
+        }
+
+        // N != M: 8 F rows plus 4 K100 fallback rows.
+        let (_index, snapshot) = crate::search::perf07f_support::n_ne_m_index();
+        let schema = stream_schema();
+        let _ = run_stream(
+            &snapshot,
+            &schema,
+            &stream_request("p", QueryDemand::Legacy, 10),
+        )
+        .expect("warm");
+        let _ = run_stream(
+            &snapshot,
+            &schema,
+            &stream_request("p", QueryDemand::NoScores, 10),
+        )
+        .expect("warm noscores");
+        let expectation = n_ne_m_expectation();
+        let mut rows = 0usize;
+        for k in [1usize, 10] {
+            for ascending in [true, false] {
+                for demand in [QueryDemand::Legacy, QueryDemand::NoScores] {
+                    let label = format!("n-ne-m-K{k}-{ascending}-{demand:?}");
+                    let streamed = q02_row(
+                        &snapshot,
+                        &schema,
+                        &expectation,
+                        k,
+                        ascending,
+                        demand,
+                        true,
+                        &label,
+                    );
+                    let control = {
+                        let _guard = perf07f_observation::ForceMaterializedGuard::arm();
+                        q02_row(
+                            &snapshot,
+                            &schema,
+                            &expectation,
+                            k,
+                            ascending,
+                            demand,
+                            false,
+                            &format!("{label}-control"),
+                        )
+                    };
+                    assert_eq!(streamed, control, "{label}: control parity");
+                    rows += 1;
+                }
+            }
+        }
+        assert_eq!(rows, 8, "8 N != M rows");
+        // K100 cannot satisfy M > K+1 for M13, so it keeps the existing route.
+        for ascending in [true, false] {
+            for demand in [QueryDemand::Legacy, QueryDemand::NoScores] {
+                let label = format!("n-ne-m-K100-fallback-{ascending}-{demand:?}");
+                q02_row(
+                    &snapshot,
+                    &schema,
+                    &expectation,
+                    100,
+                    ascending,
+                    demand,
+                    false,
+                    &label,
+                );
+            }
+        }
+    }
+
+    /// Q03: ties, missing ranks, duplicate strategies and the owned-key control.
+    #[test]
+    fn perf07f_q03_duplicates_ties_missing_and_owned_fallback() {
+        let (_index, snapshot) = stream_index(257);
+        let schema = stream_schema();
+        warm(&snapshot, &schema);
+        let noscores = stream_request("p", QueryDemand::NoScores, 10);
+        let streamed = run_stream(&snapshot, &schema, &noscores).expect("streamed");
+        // Stable rank ties never change identity or ordering between the bounded
+        // producer and the owned-key materialized control.
+        let owned = {
+            let _guard = perf07f_observation::ForceMaterializedGuard::arm();
+            run_stream(&snapshot, &schema, &noscores).expect("owned control")
+        };
+        assert_eq!(streamed.total_hits, owned.total_hits);
+        assert_eq!(
+            streamed
+                .hits
+                .iter()
+                .map(|hit| hit.key.as_str().to_owned())
+                .collect::<Vec<_>>(),
+            owned
+                .hits
+                .iter()
+                .map(|hit| hit.key.as_str().to_owned())
+                .collect::<Vec<_>>()
+        );
+
+        // Missing / null ranks fall to the configured order and stay identical.
+        let directory: std::sync::Arc<dyn crate::storage::Directory> =
+            std::sync::Arc::new(crate::storage::MemoryDirectory::new());
+        let schema2 = stream_schema();
+        let registry = AnalyzerRegistry::builtin();
+        let index = Index::create(
+            std::sync::Arc::clone(&directory),
+            schema2.clone(),
+            registry.clone(),
+        )
+        .expect("create");
+        {
+            let mut writer = index.writer().expect("writer");
+            for position in 0..8 {
+                let mut document = stream_document(position);
+                match position % 3 {
+                    0 => {
+                        document
+                            .insert("rank", FieldValues::Absent)
+                            .expect("absent rank");
+                    }
+                    1 => {
+                        document
+                            .insert("rank", FieldValues::ExplicitNull)
+                            .expect("null rank");
+                    }
+                    _ => {}
+                }
+                writer.insert(document).expect("insert");
+            }
+            writer.commit().expect("commit");
+        }
+        let index = Index::open_with_limits(
+            directory,
+            schema2.clone(),
+            registry,
+            crate::index::IndexLimits::default(),
+        )
+        .expect("reopen");
+        let snapshot2 = index.snapshot();
+        let small = stream_request("p", QueryDemand::NoScores, 3);
+        let _ = run_stream(
+            &snapshot2,
+            &schema2,
+            &stream_request("p", QueryDemand::Legacy, 3),
+        )
+        .expect("warm small");
+        let first = run_stream(&snapshot2, &schema2, &small).expect("small streamed");
+        let second = {
+            let _guard = perf07f_observation::ForceMaterializedGuard::arm();
+            run_stream(&snapshot2, &schema2, &small).expect("small owned")
+        };
+        assert_eq!(first.total_hits, second.total_hits);
+        assert_eq!(
+            first
+                .hits
+                .iter()
+                .map(|hit| hit.key.as_str().to_owned())
+                .collect::<Vec<_>>(),
+            second
+                .hits
+                .iter()
+                .map(|hit| hit.key.as_str().to_owned())
+                .collect::<Vec<_>>()
+        );
+
+        // Both duplicate strategies resolve to the same complete response.
+        let registry = AnalyzerRegistry::builtin();
+        let prefilter =
+            UnifiedSearcher::new(&snapshot, &schema, &registry, SearchLimits::default())
+                .with_topk_duplicate_config(TopKDuplicateConfig::new(
+                    std::num::NonZeroUsize::new(1).expect("nonzero"),
+                    TopKDuplicateStrategy::Prefilter,
+                ));
+        let exact = UnifiedSearcher::new(&snapshot, &schema, &registry, SearchLimits::default())
+            .with_topk_duplicate_config(TopKDuplicateConfig::new(
+                std::num::NonZeroUsize::new(1).expect("nonzero"),
+                TopKDuplicateStrategy::ExactSet,
+            ));
+        let prefilter_response = prefilter
+            .search(&noscores, &Budgets::new(), &NeverCancel)
+            .expect("prefilter");
+        let exact_response = exact
+            .search(&noscores, &Budgets::new(), &NeverCancel)
+            .expect("exact set");
+        assert_eq!(prefilter_response.total_hits, exact_response.total_hits);
+        assert_eq!(
+            prefilter_response
+                .hits
+                .iter()
+                .map(|hit| hit.key.as_str().to_owned())
+                .collect::<Vec<_>>(),
+            exact_response
+                .hits
+                .iter()
+                .map(|hit| hit.key.as_str().to_owned())
+                .collect::<Vec<_>>()
+        );
+
+        // Eight primary tied/missing/null/MultiOne rank responses plus the
+        // owned-key ExactSet fallbacks.
+        q03_rank_shapes();
+        // The duplicate that would otherwise lose Top-K.
+        q03_duplicate_loser();
+
+        // The prescribed forced-collision scenario through the bounded F path.
+        forced_collision_scenario();
+    }
+
+    fn q03_rank_shapes() {
+        use crate::contract::document::FieldValues as Q03FieldValues;
+        use crate::contract::result::MissingValuePosition;
+        use crate::search::execute::perf07f_observation as fobs;
+
+        let (_index, snapshot) = crate::search::perf07f_support::rank_shape_index();
+        let schema = stream_schema();
+        // Warm the owner through real operations.
+        let warm_request = q02_request(3, true, QueryDemand::Legacy);
+        let _ = run_stream(&snapshot, &schema, &warm_request).expect("warm");
+        let _ = run_stream(
+            &snapshot,
+            &schema,
+            &q02_request(3, true, QueryDemand::NoScores),
+        )
+        .expect("warm noscores");
+
+        let rows = [
+            (
+                SortDirection::Asc,
+                MissingValuePosition::First,
+                vec![1usize, 3, 2],
+            ),
+            (
+                SortDirection::Desc,
+                MissingValuePosition::First,
+                vec![1, 3, 5],
+            ),
+            (
+                SortDirection::Asc,
+                MissingValuePosition::Last,
+                vec![2, 6, 0],
+            ),
+            (
+                SortDirection::Desc,
+                MissingValuePosition::Last,
+                vec![5, 0, 4],
+            ),
+        ];
+        // 8 documents, all matching, tf=dl=1+i%3, total field length 15.
+        let score_for =
+            |id: u64| crate::search::perf07f_support::bm25_oracle(1 + id % 3, 1 + id % 3, 8, 8, 15);
+        let fields_for = |id: usize| {
+            let text = vec!["common"; 1 + id % 3].join(" ");
+            let rank = match id {
+                0 | 4 | 7 => Q03FieldValues::Single(FieldValue::Keyword("b".to_owned())),
+                1 => Q03FieldValues::Absent,
+                2 => Q03FieldValues::Single(FieldValue::Keyword("a".to_owned())),
+                3 => Q03FieldValues::ExplicitNull,
+                5 => Q03FieldValues::Single(FieldValue::Keyword("c".to_owned())),
+                6 => Q03FieldValues::Multi(vec![FieldValue::Keyword("a".to_owned())]),
+                other => panic!("unexpected id {other}"),
+            };
+            vec![
+                (
+                    "d".to_owned(),
+                    Q03FieldValues::Single(FieldValue::Text(text.clone())),
+                ),
+                (
+                    "f".to_owned(),
+                    Q03FieldValues::Single(FieldValue::Text(text.clone())),
+                ),
+                (
+                    "p".to_owned(),
+                    Q03FieldValues::Single(FieldValue::Text(text)),
+                ),
+                ("rank".to_owned(), rank),
+            ]
+        };
+
+        let assert_response = |owner: &crate::index::ReaderSnapshot,
+                               response: &UnifiedResponse,
+                               expected: &[usize],
+                               demand: QueryDemand,
+                               label: &str| {
+            assert_eq!(response.total_hits, 8, "{label}: total");
+            assert_eq!(response.generation, Some(1), "{label}: generation");
+            assert_eq!(response.view_ordinal, 0, "{label}: view");
+            assert!(response.aggregation.is_none(), "{label}: aggregate");
+            assert_eq!(response.hits.len(), 3, "{label}: complete page");
+            for (hit, id) in response.hits.iter().zip(expected.iter()) {
+                assert_eq!(
+                    hit.key.as_str(),
+                    format!("doc-{id:04}"),
+                    "{label}: literal order"
+                );
+                assert_eq!(hit.fields, fields_for(*id), "{label}: literal projection");
+                assert_eq!(
+                    hit.score.map(f64::to_bits),
+                    (demand == QueryDemand::Legacy).then(|| score_for(*id as u64).to_bits()),
+                    "{label}: score option and literal bits"
+                );
+            }
+            let last = *expected.last().expect("three expected hits");
+            let rank = match last {
+                0 | 4 | 7 => "b",
+                2 | 6 => "a",
+                5 => "c",
+                other => panic!("unexpected last id {other}"),
+            };
+            let token = response.next_cursor.as_ref().expect("8 matches exceed K3");
+            assert_eq!(
+                token.snapshot_binding(),
+                owner.binding_id(),
+                "{label}: binding"
+            );
+            assert_eq!(
+                token.last_key().as_str(),
+                format!("doc-{last:04}"),
+                "{label}: cursor key"
+            );
+            assert_eq!(
+                token.last_sort_values(),
+                &[SortValue::Value(FieldValue::Keyword(rank.to_owned()))],
+                "{label}: literal cursor sort value"
+            );
+            assert_eq!(token.last_score(), None, "{label}: field-sort cursor score");
+        };
+
+        let mut primary_rows = 0usize;
+        for (direction, missing, expected) in rows.clone() {
+            for demand in [QueryDemand::Legacy, QueryDemand::NoScores] {
+                let mut request = q02_request(3, direction == SortDirection::Asc, demand);
+                let mut field = SortField::new("rank", direction);
+                field.missing = missing;
+                request.sort = Sort::new(vec![field]);
+                let label = format!("rank-{direction:?}-{missing:?}-{demand:?}");
+                fobs::reset();
+                b2_observation::reset();
+                crate::search::score::c3_score_observation::reset();
+                let response = run_stream(&snapshot, &schema, &request).expect("rank-shape row");
+                let observed = fobs::snapshot();
+                assert_response(&snapshot, &response, &expected, demand, &label);
+                assert_eq!(
+                    crate::search::score::c3_score_observation::calls(),
+                    if demand == QueryDemand::Legacy { 3 } else { 0 },
+                    "{label}: actual BM25 calls"
+                );
+                assert_eq!(
+                    b2_observation::multi_one_legacy_decodes(),
+                    1,
+                    "{label}: one real MultiOne tuple decode"
+                );
+                // F mechanism witness.
+                assert_eq!(observed.topk_admissions, 1, "{label}: admitted");
+                assert_eq!(observed.materialized_leaf_entries, 0, "{label}");
+                assert_eq!(observed.physical_rows, 8, "{label}");
+                assert_eq!(observed.decoder_next_calls, 9, "{label}");
+                assert_eq!(observed.terminal_eofs, 1, "{label}");
+                assert_eq!(observed.primary_barriers, 1, "{label}");
+                assert_eq!(observed.completed_segments, 1, "{label}");
+                assert_eq!(observed.provisional_callbacks, 0, "{label}");
+                assert_eq!(observed.tail_callbacks, 8, "{label}: all in the held tail");
+                assert!(observed.blocks.is_empty(), "{label}: no full block");
+                assert_eq!(observed.max_live_prefix_rows, 8, "{label}: peak prefix");
+                assert_eq!(
+                    observed.held_tail.as_ref().map(|rows| rows.len()),
+                    Some(8),
+                    "{label}: held tail holds every row"
+                );
+                fobs::reset();
+                let control = {
+                    let _guard = fobs::ForceMaterializedGuard::arm();
+                    run_stream(&snapshot, &schema, &request).expect("rank-shape control")
+                };
+                let control_route = fobs::snapshot();
+                assert_eq!(control_route.topk_admissions, 0, "{label}: control F zero");
+                assert_eq!(
+                    control_route.materialized_leaf_entries, 1,
+                    "{label}: control builder"
+                );
+                assert_response(&snapshot, &control, &expected, demand, &label);
+                assert_eq!(response, control, "{label}: control parity");
+                primary_rows += 1;
+            }
+        }
+        assert_eq!(primary_rows, 8, "eight primary rank-shape rows");
+
+        // Eight actual ExactSet rows at threshold 1, plus two sticky B3 refusals.
+        use super::TopKDuplicateStrategy;
+        let exact_config = TopKDuplicateConfig::new(
+            std::num::NonZeroUsize::new(1).expect("nonzero"),
+            TopKDuplicateStrategy::ExactSet,
+        );
+        assert_eq!(
+            d3c::State::production_mode_for_test(3, exact_config),
+            (d3c::Kind::ExactSet, d3c::Profile::P2),
+            "K3 resolves to actual ExactSet"
+        );
+        let registry = AnalyzerRegistry::builtin();
+        let mut exact_rows = 0usize;
+        for (direction, missing, expected) in rows {
+            for demand in [QueryDemand::Legacy, QueryDemand::NoScores] {
+                let mut request = q02_request(3, direction == SortDirection::Asc, demand);
+                let mut field = SortField::new("rank", direction);
+                field.missing = missing;
+                request.sort = Sort::new(vec![field]);
+                let label = format!("exactset-{direction:?}-{missing:?}-{demand:?}");
+                c2_observation::reset();
+                fobs::reset();
+                crate::segment::reader::reset_b3_counters();
+                let searcher =
+                    UnifiedSearcher::new(&snapshot, &schema, &registry, SearchLimits::default())
+                        .with_topk_duplicate_config(exact_config);
+                let response = searcher
+                    .search(&request, &Budgets::new(), &NeverCancel)
+                    .expect("exactset row");
+                let observed = fobs::snapshot();
+                assert_response(&snapshot, &response, &expected, demand, &label);
+                assert_eq!(
+                    crate::segment::reader::b3_build_attempts(),
+                    0,
+                    "{label}: no B3 attempt"
+                );
+                assert_eq!(
+                    crate::segment::reader::b3_directory_builds(),
+                    0,
+                    "{label}: no B3 directory"
+                );
+                assert_eq!(
+                    crate::segment::reader::b3_meta_reads(),
+                    0,
+                    "{label}: no B3 metadata read"
+                );
+                assert_eq!(observed.topk_admissions, 0, "{label}: F zero");
+                assert_eq!(observed.materialized_leaf_entries, 1, "{label}: builder");
+                assert_eq!(
+                    c2_observation::owned_key_fallback_segments(),
+                    vec![0usize],
+                    "{label}: owned-key fallback"
+                );
+                // The forced-materialized control produces the identical response.
+                let control = {
+                    let _guard = fobs::ForceMaterializedGuard::arm();
+                    UnifiedSearcher::new(&snapshot, &schema, &registry, SearchLimits::default())
+                        .with_topk_duplicate_config(exact_config)
+                        .search(&request, &Budgets::new(), &NeverCancel)
+                        .expect("exactset control")
+                };
+                assert_eq!(response, control, "{label}: control parity");
+                exact_rows += 1;
+            }
+        }
+        assert_eq!(exact_rows, 8, "eight ExactSet rows");
+
+        // Sticky B3 Unavailable: refuse the allocation on fresh owners.
+        for demand in [QueryDemand::Legacy, QueryDemand::NoScores] {
+            let (_index, snapshot) = crate::search::perf07f_support::rank_shape_index();
+            {
+                let guard = snapshot.open_segment_reader(0).expect("guard");
+                let reader = guard.reader();
+                // Warm only the B proof. A public search would also bind B3 and
+                // could hide whether this row exercises a sticky refusal.
+                let fid = reader.schema().field_id("p").expect("p");
+                let mut cursor = reader
+                    .postings(fid, "common")
+                    .expect("open")
+                    .expect("term")
+                    .into_doc_freq();
+                let mut physical = 0;
+                while cursor
+                    .next_with(&NeverCancel)
+                    .expect("warm only B")
+                    .is_some()
+                {
+                    physical += 1;
+                }
+                assert_eq!(physical, 8);
+                assert!(
+                    reader
+                        .prepared_doc_freq_for_streaming(fid, "common")
+                        .is_some(),
+                    "the postings proof is independently Ready"
+                );
+                assert_eq!(
+                    reader.shared_state().key_fingerprints_state_code(),
+                    0,
+                    "B3 remains Empty before the injected refusal"
+                );
+                crate::segment::reader::reset_b3_counters();
+                crate::segment::reader::set_b3_probe(
+                    crate::segment::reader::B3Probe::BeforeHashAllocation,
+                    || Ok(crate::segment::reader::B3ProbeOutcome::RefuseAllocation),
+                );
+                let refused = reader.bind_key_identity(&NeverCancel).expect("binder");
+                assert!(refused.is_none(), "the sticky refusal returns None");
+                assert_eq!(reader.shared_state().key_fingerprints_state_code(), 3);
+                assert_eq!(reader.shared_state().key_offsets_state(), Some(true));
+                assert_eq!(crate::segment::reader::b3_build_attempts(), 1);
+            }
+            crate::segment::reader::clear_b3_probe();
+            let before_attempts = crate::segment::reader::b3_build_attempts();
+            let before_meta = crate::segment::reader::b3_meta_reads();
+            let mut request = q02_request(3, true, demand);
+            let mut field = SortField::new("rank", SortDirection::Asc);
+            field.missing = MissingValuePosition::Last;
+            request.sort = Sort::new(vec![field]);
+            let label = format!("sticky-unavailable-{demand:?}");
+            c2_observation::reset();
+            fobs::reset();
+            let response = run_stream(&snapshot, &schema, &request).expect("sticky refusal row");
+            let observed = fobs::snapshot();
+            assert_response(&snapshot, &response, &[2, 6, 0], demand, &label);
+            assert!(
+                observed.topk_refusals.contains(&fobs::Refusal::KeyIdentity),
+                "{label}: the identity refusal selects the fallback"
+            );
+            assert_eq!(
+                crate::segment::reader::b3_build_attempts(),
+                before_attempts,
+                "{label}: no repeated B3 build attempt"
+            );
+            assert_eq!(
+                crate::segment::reader::b3_meta_reads(),
+                before_meta,
+                "{label}: no B3 metadata reads after refusal"
+            );
+            assert_eq!(observed.topk_admissions, 0, "{label}: F zero");
+            assert_eq!(observed.materialized_leaf_entries, 1, "{label}: builder");
+            assert_eq!(
+                c2_observation::owned_key_fallback_segments(),
+                vec![0usize],
+                "{label}: owned-key fallback"
+            );
+            assert_eq!(
+                crate::segment::reader::b3_directory_builds(),
+                0,
+                "{label}: no rebuild"
+            );
+            let control = {
+                let _guard = fobs::ForceMaterializedGuard::arm();
+                run_stream(&snapshot, &schema, &request).expect("sticky control")
+            };
+            assert_response(&snapshot, &control, &[2, 6, 0], demand, &label);
+            assert_eq!(response, control, "{label}: control parity");
+            assert_eq!(
+                crate::segment::reader::b3_build_attempts(),
+                before_attempts,
+                "{label}: control also preserves sticky refusal"
+            );
+            assert_eq!(
+                crate::segment::reader::b3_meta_reads(),
+                before_meta,
+                "{label}: control performs no B3 metadata reads"
+            );
+        }
+    }
+
+    /// §7.3.3: a duplicate that would otherwise lose Top-K must still be rejected.
+    fn q03_duplicate_loser() {
+        use crate::search::execute::perf07f_observation as fobs;
+
+        let (_index, snapshot) = stream_index(257);
+        let schema = stream_schema();
+        // Warm the real B proof and B3 identity, and verify the physical key order.
+        {
+            let guard = snapshot.open_segment_reader(0).expect("guard");
+            let reader = guard.reader();
+            let _ = reader
+                .bind_key_identity(&NeverCancel)
+                .expect("binder")
+                .expect("generous budget");
+            let fid = reader.schema().field_id("p").expect("p");
+            let mut cursor = reader
+                .postings(fid, "common")
+                .expect("open")
+                .expect("term")
+                .into_doc_freq();
+            while cursor.next_with(&NeverCancel).expect("clean").is_some() {}
+            for id in 0..257u64 {
+                assert_eq!(
+                    reader.doc_key(id).expect("key").as_str(),
+                    format!("doc-{id:04}"),
+                    "physical key order"
+                );
+            }
+        }
+        let request = q02_request(1, true, QueryDemand::NoScores);
+        let generous = SearchLimits::default();
+
+        // Seed the real private heap through the real compact handler.
+        let plan = unified_plan::compile(
+            &request.query,
+            &schema,
+            &AnalyzerRegistry::builtin(),
+            &generous,
+            &crate::analysis::AnalysisLimits::default(),
+            &NeverCancel,
+        )
+        .expect("compile");
+        let guards = vec![snapshot.open_segment_reader(0).expect("guard")];
+        let reader = guards[0].reader();
+        let ordinal_field = plan
+            .codec
+            .field_id(&request.sort.fields[0].field)
+            .expect("ordinal field");
+        let map = ordinal_ready_from_preparation(
+            snapshot
+                .prepare_keyword_ordinals(ordinal_field, &guards, &NeverCancel)
+                .expect("ordinal preparation"),
+        )
+        .expect("Ready ordinal map");
+        let readers = vec![reader];
+        let live: Vec<crate::segment::live_docs::LiveDocsView<'_>> = vec![
+            snapshot
+                .prepared_effective_live_docs(0, &guards[0])
+                .expect("live view"),
+        ];
+        let mut preparation = MixedWorkMeter::new(u64::MAX, u64::MAX, u64::MAX, &NeverCancel);
+        let synth = super::plan::synthetic_query(&plan);
+        let expansion = {
+            let mut work = SearchWork::shared(&mut preparation);
+            crate::search::expand::expand_query(
+                &readers,
+                &synth,
+                &generous,
+                &mut work,
+                &NeverCancel,
+            )
+            .expect("expansion")
+        };
+        // NoScores needs only the live summary; no statistics pass is required.
+        let live_summary = crate::search::score::prepare_live_summary(&live).expect("live summary");
+        let _ = &plan.scoring_field_ids;
+        let columns = ColumnAccess::open(reader).expect("columns");
+        let bound = columns
+            .bind_keyword_sort_ordinal(ordinal_field)
+            .expect("bind")
+            .expect("ordinal column");
+        let translation = map.bind_segment(&guards[0]).expect("translation");
+        let identity = reader
+            .bind_key_identity(&NeverCancel)
+            .expect("binder")
+            .expect("Ready identity");
+        // All immutable prepared inputs above stay borrowed across both arms.
+        // Only mutable execution state is constructed afresh per arm.
+        let run_arm = |materialized: bool| {
+            let mut budget = CandidateBudget::new(&generous);
+            let mut meter = MixedWorkMeter::new(u64::MAX, u64::MAX, u64::MAX, &NeverCancel);
+            let mut scope: Option<SlotMemoryScope<'_>> = None;
+            let mut heap: BinaryHeap<MixedEntry<'_>> = BinaryHeap::new();
+            let mut ordinal_heap_audit = Some(OrdinalHeapAudit::new());
+            let mut compact_hash_audit = CompactHashAudit::new();
+            let mut experiment = super::d3c::State::for_request(
+                request.top_k.limit,
+                TopKDuplicateConfig::default(),
+                &mut budget,
+                &mut scope,
+            )
+            .expect("production duplicate mode");
+            assert_eq!(
+                experiment.observed_mode(),
+                (d3c::Kind::Linear, d3c::Profile::P0),
+                "K1 uses the actual production linear mode"
+            );
+            for doc_id in [256u64, 255] {
+                consider_compact_ordinal_candidate(
+                    &columns,
+                    reader.schema(),
+                    &request,
+                    doc_id,
+                    0,
+                    0.0,
+                    false,
+                    None,
+                    &bound,
+                    &translation,
+                    &identity,
+                    ordinal_heap_audit.as_mut().expect("audit"),
+                    &mut compact_hash_audit,
+                    &mut heap,
+                    2,
+                    &mut budget,
+                    &mut scope,
+                    &mut experiment,
+                )
+                .expect("real seed candidate");
+            }
+            assert_eq!(heap.len(), 2, "two genuine seeded candidates");
+            assert_eq!(budget.global_bytes(), 230, "2 x 115 retained bytes");
+            assert_eq!(
+                heap.peek().expect("worst").hit.key.as_str(),
+                "doc-0255",
+                "the worst retained candidate is doc255"
+            );
+            assert_eq!(meter.total_used(), 0, "fresh zero-consumed execution meter");
+            assert_eq!(meter.scanned_used(), 0, "fresh scanned meter");
+            fobs::reset();
+            let _forced = materialized.then(fobs::ForceMaterializedGuard::arm);
+            // Incoming total is consistent with the two genuine seeded hits.
+            let mut total_hits = 2u64;
+            let result = collect_strict_term_ordinal_body::<false, false>(
+                &plan,
+                &request,
+                &readers,
+                &guards,
+                &live,
+                &expansion,
+                None,
+                &live_summary,
+                &map,
+                ordinal_field,
+                false,
+                &generous,
+                &mut meter,
+                &mut budget,
+                &mut scope,
+                &mut heap,
+                &mut ordinal_heap_audit,
+                &mut compact_hash_audit,
+                &mut experiment,
+                &mut total_hits,
+                None,
+                &NeverCancel,
+            );
+            (result, budget.global_bytes(), heap.len(), fobs::snapshot())
+        };
+        let (result, retained, heap_len, observed) = run_arm(false);
+        match result {
+            Err(SearchError::CorruptIndex { detail }) => assert_eq!(
+                detail, "duplicate live document key across segments",
+                "exact duplicate diagnosis"
+            ),
+            other => panic!("expected the duplicate diagnosis, got {other:?}"),
+        }
+        assert_eq!(observed.topk_admissions, 1, "bounded primary arm admitted");
+        assert_eq!(observed.materialized_leaf_entries, 0);
+        assert_eq!(observed.physical_rows, 257, "all rows decoded");
+        assert_eq!(observed.decoder_next_calls, 258, "all rows plus real EOF");
+        assert_eq!(
+            observed.terminal_eofs, 1,
+            "real EOF before the error returns"
+        );
+        assert_eq!(observed.primary_barriers, 1, "primary completed");
+        assert_eq!(
+            observed
+                .segment_events
+                .iter()
+                .filter(|event| **event == (257, fobs::SegmentEvent::BinderRan))
+                .count(),
+            1,
+            "authoritative binder runs once after the primary barrier"
+        );
+        assert_eq!(
+            observed.primary_preflight_bytes.iter().copied().max(),
+            Some(33126),
+            "actual anchored primary peak: G_entry230 + 128*257"
+        );
+        assert_eq!(
+            observed.provisional_attempts, 256,
+            "docs 0..=255 attempted, then suppressed"
+        );
+        assert_eq!(
+            observed.provisional_callbacks, 255,
+            "255 successful callbacks"
+        );
+        assert_eq!(observed.tail_callbacks, 0, "no tail after the saved error");
+        assert_eq!(observed.completed_segments, 0);
+        assert!(
+            observed.candidate_error_saved,
+            "duplicate failure retained until after primary/binder"
+        );
+        assert_eq!(heap_len, 2, "the seeded heap is unchanged");
+        assert_eq!(retained, 230, "retained bytes unchanged");
+
+        let (reference, retained, heap_len, reference_observed) = run_arm(true);
+        match reference {
+            Err(SearchError::CorruptIndex { detail }) => assert_eq!(
+                detail, "duplicate live document key across segments",
+                "same prepared inputs give the same materialized diagnosis"
+            ),
+            other => panic!("reference arm: expected duplicate diagnosis, got {other:?}"),
+        }
+        assert_eq!(reference_observed.topk_admissions, 0, "reference F zero");
+        assert_eq!(
+            reference_observed.materialized_leaf_entries, 1,
+            "reference builder one"
+        );
+        assert_eq!(
+            reference_observed
+                .primary_preflight_bytes
+                .iter()
+                .copied()
+                .max(),
+            Some(33126),
+            "materialized arm has the same actual primary peak"
+        );
+        assert_eq!(retained, 230, "reference retained bytes unchanged");
+        assert_eq!(heap_len, 2, "reference heap unchanged");
+
+        // Healthy control without seeding: the public request still succeeds.
+        let healthy = run_stream(&snapshot, &schema, &request).expect("healthy request");
+        assert_eq!(healthy.total_hits, 257);
+        assert_eq!(healthy.hits.len(), 1);
+        assert_eq!(healthy.hits[0].key.as_str(), "doc-0256", "winner");
+        assert_eq!(healthy.hits[0].score, None);
+        assert_eq!(healthy.generation, Some(1));
+        assert_eq!(healthy.view_ordinal, 0);
+        assert!(healthy.aggregation.is_none());
+        assert_eq!(
+            healthy.hits[0].fields,
+            q02_expected_fields(&dense_expectation(false), 256),
+            "healthy public recovery projects the complete literal winner"
+        );
+        let token = healthy.next_cursor.as_ref().expect("healthy continuation");
+        assert_eq!(token.snapshot_binding(), snapshot.binding_id());
+        assert_eq!(token.last_key().as_str(), "doc-0256");
+        assert_eq!(
+            token.last_sort_values(),
+            &[SortValue::Value(FieldValue::Keyword("r000256".to_owned()))]
+        );
+        assert_eq!(token.last_score(), None);
+        let control = {
+            let _forced = fobs::ForceMaterializedGuard::arm();
+            run_stream(&snapshot, &schema, &request).expect("healthy materialized recovery")
+        };
+        assert_eq!(healthy, control, "complete healthy recovery parity");
+    }
+
+    /// A forced fingerprint collision between two documents with *different*
+    /// bytes must be resolved by a full raw-key comparison, never by the retained
+    /// hash, through the bounded F path.
+    fn forced_collision_scenario() {
+        use crate::segment::reader::b3_forced_hash;
+
+        for variable in [
+            "QUERVANT_PR15I_D3C_STRATEGY",
+            "QUERVANT_PR15I_D3C_PREFILTER_PROFILE",
+        ] {
+            assert!(
+                std::env::var_os(variable).is_none(),
+                "{variable} must be absent"
+            );
+        }
+        let config = TopKDuplicateConfig::new(
+            std::num::NonZeroUsize::new(32).expect("threshold 32"),
+            TopKDuplicateStrategy::Prefilter,
+        );
+        assert_eq!(
+            d3c::State::production_mode_for_test(10, config),
+            (d3c::Kind::Linear, d3c::Profile::P0),
+            "explicit K10 production mode"
+        );
+
+        // Ascending rank is descending document id, so the first page holds the
+        // highest ids; force the collision on two documents inside that page. The
+        // scoped arm restores the previous override set on drop, including unwinds.
+        let (_index, snapshot) = stream_index(20);
+        let schema = stream_schema();
+        let shared = 0xC011_1D1A_u64;
+        let forced = b3_forced_hash::Scope::arm(&[("doc-0019", shared), ("doc-0018", shared)]);
+        // Warm the owner so the fingerprint directory retains the forced values.
+        warm(&snapshot, &schema);
+        let noscores = q02_request(10, true, QueryDemand::NoScores);
+        let registry = AnalyzerRegistry::builtin();
+        let run = || {
+            UnifiedSearcher::new(&snapshot, &schema, &registry, SearchLimits::default())
+                .with_topk_duplicate_config(config)
+                .search(&noscores, &Budgets::new(), &NeverCancel)
+        };
+
+        // The bounded producer must be admitted, and the exact comparison must
+        // run for the colliding pair.
+        b3_observation::reset();
+        perf07f_observation::reset();
+        let streamed = run().expect("streamed collision run");
+        let observed = perf07f_observation::snapshot();
+        assert_eq!(observed.topk_admissions, 1, "bounded producer admitted");
+        assert_eq!(observed.materialized_leaf_entries, 0);
+        assert!(
+            b3_observation::hash_collision_exact_checks() > 0,
+            "the collision is resolved by a full raw-key comparison"
+        );
+        let keys: Vec<String> = streamed
+            .hits
+            .iter()
+            .map(|hit| hit.key.as_str().to_owned())
+            .collect();
+        assert!(
+            keys.contains(&"doc-0019".to_owned()),
+            "collision is not identity"
+        );
+        assert!(
+            keys.contains(&"doc-0018".to_owned()),
+            "collision is not identity"
+        );
+        assert_eq!(
+            streamed.total_hits, 20,
+            "both colliding docs remain matches"
+        );
+
+        // The materialized control produces the identical complete response.
+        let owned = {
+            let _guard = perf07f_observation::ForceMaterializedGuard::arm();
+            b3_observation::reset();
+            run().expect("materialized collision run")
+        };
+        assert!(
+            b3_observation::hash_collision_exact_checks() > 0,
+            "the control also compares full identity"
+        );
+        assert_eq!(streamed, owned, "complete collision response parity");
+        assert_eq!(streamed.generation, Some(1));
+        assert_eq!(streamed.view_ordinal, 0);
+        assert!(streamed.aggregation.is_none());
+        assert_eq!(streamed.hits.len(), 10);
+        let expectation = Q02Expectation {
+            ids: (0..20).collect(),
+            p_rows: 20,
+            generation: 1,
+            n: 20,
+            df: 20,
+            total_length: 39,
+            tf_dl: |id| (1 + id % 3, 1 + id % 3),
+            text: |id| vec!["common"; (1 + id % 3) as usize].join(" "),
+            live: |_| true,
+        };
+        for (hit, id) in streamed.hits.iter().zip((10..20u64).rev()) {
+            assert_eq!(hit.key.as_str(), format!("doc-{id:04}"));
+            assert_eq!(hit.fields, q02_expected_fields(&expectation, id));
+            assert_eq!(hit.score, None);
+        }
+        let token = streamed
+            .next_cursor
+            .as_ref()
+            .expect("collision continuation");
+        assert_eq!(token.snapshot_binding(), snapshot.binding_id());
+        assert_eq!(token.last_key().as_str(), "doc-0010");
+        assert_eq!(
+            token.last_sort_values(),
+            &[SortValue::Value(FieldValue::Keyword("r000502".to_owned()))]
+        );
+        assert_eq!(token.last_score(), None);
+
+        // Duplicate handling remains exact through the same policy: an identical
+        // retained hash with *identical* bytes is still rejected, and the error is
+        // byte-identical to the accepted duplicate diagnosis.
+        let duplicate_state =
+            super::d3c::State::for_test(super::d3c::Kind::Linear, super::d3c::Profile::P0, 8);
+        fn collision_entry(key: &str, hash: u64) -> MixedEntry<'static> {
+            let sort: &'static Sort = Box::leak(Box::new(rank_sort()));
+            MixedEntry {
+                hit: SelectedHit {
+                    segment_index: 0,
+                    doc_id: 0,
+                    key: DocumentKey::new(key).expect("key"),
+                    score: None,
+                    sort_tuple: vec![SortValue::Value(ContractFieldValue::Keyword(
+                        key.to_owned(),
+                    ))],
+                },
+                charge: 100,
+                sort,
+                relevance: false,
+                ordinal_sort: Some(OrdinalSortKey::Value(1)),
+                key_hash: Some(hash),
+                deferred_tf: Some(std::num::NonZeroU64::new(7).expect("positive")),
+            }
+        }
+        let mut heap: BinaryHeap<MixedEntry<'_>> = BinaryHeap::new();
+        heap.push(collision_entry("collision-retained", shared));
+        duplicate_state
+            .check_compact(&heap, shared, || Ok("different-bytes"))
+            .expect("equal hash with different bytes is not a duplicate");
+        match duplicate_state.check_compact(&heap, shared, || Ok("collision-retained")) {
+            Err(SearchError::CorruptIndex { detail }) => assert_eq!(
+                detail, "duplicate live document key across segments",
+                "exact duplicate diagnosis"
+            ),
+            other => panic!("expected the duplicate diagnosis, got {other:?}"),
+        }
+        drop(forced);
+        assert!(
+            b3_forced_hash::lookup("doc-0019").is_none(),
+            "the forced override is restored on drop"
+        );
+    }
+
+    /// A document whose key is exactly 100 ASCII `s` characters.
+    fn q04_seed_document() -> Document {
+        let key = "s".repeat(100);
+        let mut document = Document::new(DocumentKey::new(key).expect("seed key"));
+        for field in ["d", "f", "p"] {
+            document
+                .insert(
+                    field,
+                    FieldValues::Single(FieldValue::Text("common".to_owned())),
+                )
+                .expect("text");
+        }
+        document
+            .insert(
+                "rank",
+                FieldValues::Single(FieldValue::Keyword("z".repeat(100))),
+            )
+            .expect("rank");
+        document
+    }
+
+    /// A document with a four-byte key `{id:04}` and `common` once.
+    fn q04_short_key_document(id: usize) -> Document {
+        let mut document = Document::new(DocumentKey::new(format!("{id:04}")).expect("short key"));
+        for field in ["d", "f", "p"] {
+            document
+                .insert(
+                    field,
+                    FieldValues::Single(FieldValue::Text("common".to_owned())),
+                )
+                .expect("text");
+        }
+        document
+            .insert(
+                "rank",
+                FieldValues::Single(FieldValue::Keyword(format!("r{:06}", 512 - id))),
+            )
+            .expect("rank");
+        document
+    }
+
+    /// Build the §8.1 corpus: a 100-byte-key seed, then 257 four-byte-key
+    /// documents, and optionally a two-document tail segment for §8.3.
+    fn q04_index(with_tail: bool) -> (Index, std::sync::Arc<crate::index::ReaderSnapshot>, Schema) {
+        use std::sync::Arc as StdArc;
+        let directory: StdArc<dyn crate::storage::Directory> =
+            StdArc::new(crate::storage::MemoryDirectory::new());
+        let schema = stream_schema();
+        let registry = AnalyzerRegistry::builtin();
+        let limits = crate::index::IndexLimits::new()
+            .with_max_pending_docs(100_000)
+            .with_max_pending_bytes(64 * 1024 * 1024);
+        {
+            let index = Index::create_with_limits(
+                StdArc::clone(&directory),
+                schema.clone(),
+                registry.clone(),
+                limits.clone(),
+            )
+            .expect("create");
+            {
+                let mut writer = index.writer().expect("writer");
+                writer.insert(q04_seed_document()).expect("seed insert");
+                writer.commit().expect("commit seed");
+            }
+            {
+                let mut writer = index.writer().expect("writer");
+                for id in 0..257usize {
+                    writer
+                        .insert(q04_short_key_document(id))
+                        .expect("short insert");
+                }
+                writer.commit().expect("commit short");
+            }
+            if with_tail {
+                let mut writer = index.writer().expect("writer");
+                for id in 0..2usize {
+                    let mut document =
+                        Document::new(DocumentKey::new(format!("tail-{id:04}")).expect("tail key"));
+                    for field in ["d", "f", "p"] {
+                        document
+                            .insert(
+                                field,
+                                FieldValues::Single(FieldValue::Text("common".to_owned())),
+                            )
+                            .expect("text");
+                    }
+                    document
+                        .insert(
+                            "rank",
+                            FieldValues::Single(FieldValue::Keyword(format!("zz-tail-{id:04}"))),
+                        )
+                        .expect("rank");
+                    writer.insert(document).expect("tail insert");
+                }
+                writer.commit().expect("commit tail");
+            }
+        }
+        let index =
+            Index::open_with_limits(directory, schema.clone(), registry, limits).expect("reopen");
+        let snapshot = index.snapshot();
+        (index, snapshot, schema)
+    }
+
+    fn q04_warm(snapshot: &crate::index::ReaderSnapshot) {
+        for index in 0..snapshot.segment_count() {
+            let guard = snapshot.open_segment_reader(index).expect("guard");
+            let reader = guard.reader();
+            let _ = reader
+                .bind_key_identity(&NeverCancel)
+                .expect("binder")
+                .expect("generous budget");
+            let fid = reader.schema().field_id("p").expect("p");
+            let mut cursor = reader
+                .postings(fid, "common")
+                .expect("open")
+                .expect("term")
+                .into_doc_freq();
+            while cursor.next_with(&NeverCancel).expect("clean").is_some() {}
+        }
+    }
+
+    /// Warm every owner's certified positional proof only (no B3 bind).
+    fn q04_warm_proof(snapshot: &crate::index::ReaderSnapshot) {
+        for index in 0..snapshot.segment_count() {
+            let guard = snapshot.open_segment_reader(index).expect("guard");
+            let reader = guard.reader();
+            let fid = reader.schema().field_id("p").expect("p");
+            let mut cursor = reader
+                .postings(fid, "common")
+                .expect("open")
+                .expect("term")
+                .into_doc_freq();
+            while cursor.next_with(&NeverCancel).expect("clean").is_some() {}
+        }
+    }
+
+    /// Bind one owner's real Ready B3 identity.
+    fn q04_bind(snapshot: &crate::index::ReaderSnapshot, index: usize) {
+        let guard = snapshot.open_segment_reader(index).expect("guard");
+        let reader = guard.reader();
+        assert!(
+            reader
+                .bind_key_identity(&NeverCancel)
+                .expect("binder")
+                .is_some(),
+            "owner {index} becomes Ready"
+        );
+    }
+
+    /// Make one owner's B3 sticky Unavailable through the real refusal probe.
+    fn q04_refuse_b3(snapshot: &crate::index::ReaderSnapshot, index: usize) {
+        let guard = snapshot.open_segment_reader(index).expect("guard");
+        let reader = guard.reader();
+        struct RestoreProbe;
+        impl Drop for RestoreProbe {
+            fn drop(&mut self) {
+                crate::segment::reader::clear_b3_probe();
+            }
+        }
+        crate::segment::reader::clear_b3_probe();
+        let _restore = RestoreProbe;
+        crate::segment::reader::reset_b3_counters();
+        crate::segment::reader::set_b3_probe(
+            crate::segment::reader::B3Probe::BeforeHashAllocation,
+            || Ok(crate::segment::reader::B3ProbeOutcome::RefuseAllocation),
+        );
+        assert!(
+            reader
+                .bind_key_identity(&NeverCancel)
+                .expect("binder")
+                .is_none(),
+            "owner {index} refuses"
+        );
+        assert_eq!(
+            crate::segment::reader::b3_build_attempts(),
+            1,
+            "real refusal attempts one build"
+        );
+        assert_eq!(
+            crate::segment::reader::b3_directory_builds(),
+            0,
+            "refusal publishes no directory"
+        );
+    }
+
+    fn q04_request() -> UnifiedRequest {
+        let mut request = stream_request("p", QueryDemand::NoScores, 1);
+        request.projection = Projection::Fields(Vec::new());
+        request
+    }
+
+    fn q04_assert_resource(result: &SearchResult<()>, limit: u64, requested: u64, label: &str) {
+        match result {
+            Err(SearchError::ResourceLimit {
+                limit: actual,
+                requested: need,
+            }) => {
+                assert_eq!(
+                    (*actual, *need),
+                    (limit, requested),
+                    "{label}: exact typed refusal"
+                );
+            }
+            other => panic!("{label}: expected ResourceLimit({limit},{requested}), got {other:?}"),
+        }
+    }
+
+    fn q04_assert_response(
+        snapshot: &crate::index::ReaderSnapshot,
+        response: &crate::search::UnifiedResponse,
+        total: u64,
+    ) {
+        assert_eq!(response.generation, snapshot.generation());
+        assert_eq!(response.view_ordinal, 0);
+        assert_eq!(response.total_hits, total);
+        assert!(response.aggregation.is_none());
+        assert_eq!(response.hits.len(), 1);
+        assert_eq!(response.hits[0].key.as_str(), "0256");
+        assert_eq!(response.hits[0].score, None);
+        assert!(response.hits[0].fields.is_empty());
+        let cursor = response
+            .next_cursor
+            .as_ref()
+            .expect("one result plus lookahead has cursor");
+        assert_eq!(cursor.snapshot_binding(), snapshot.binding_id());
+        assert_eq!(cursor.last_key().as_str(), "0256");
+        assert_eq!(cursor.last_score(), None);
+        assert_eq!(
+            cursor.last_sort_values(),
+            &[crate::search::SortValue::Value(FieldValue::Keyword(
+                "r000256".to_owned()
+            ))]
+        );
+    }
+
+    /// Complete literal response followed by complete same-owner forced control.
+    fn q04_public_pair(
+        snapshot: &crate::index::ReaderSnapshot,
+        schema: &Schema,
+        total: u64,
+    ) -> (perf07f_observation::Counts, Vec<usize>) {
+        perf07f_observation::reset();
+        c2_observation::reset();
+        let response = run_stream(snapshot, schema, &q04_request()).expect("healthy Q04 response");
+        let observed = perf07f_observation::snapshot();
+        let owned_fallbacks = c2_observation::owned_key_fallback_segments();
+        q04_assert_response(snapshot, &response, total);
+        let control = {
+            let _force = perf07f_observation::ForceMaterializedGuard::arm();
+            run_stream(snapshot, schema, &q04_request()).expect("healthy Q04 materialized control")
+        };
+        assert_eq!(response, control, "complete response and cursor parity");
+        (observed, owned_fallbacks)
+    }
+
+    fn q04_assert_ledger(run: &Q04Private, incoming: &[u64], label: &str) {
+        assert_eq!(
+            run.ledger_receipts.len(),
+            incoming.len(),
+            "{label}: one receipt per entered owner"
+        );
+        for (index, ((before, after), &global)) in
+            run.ledger_receipts.iter().zip(incoming).enumerate()
+        {
+            assert_eq!(
+                before.global_bytes, global,
+                "{label}: owner {index} incoming G"
+            );
+            assert_eq!(
+                after.global_bytes, global,
+                "{label}: owner {index} preserves incoming G"
+            );
+            assert_eq!(
+                (
+                    after.segment_entries,
+                    after.segment_bytes,
+                    after.outstanding_entries,
+                    after.outstanding_bytes
+                ),
+                (0, 0, 0, 0),
+                "{label}: owner {index} releases every primary reservation",
+            );
+        }
+    }
+
+    fn q04_assert_replacement(run: &Q04Private, label: &str) {
+        assert!(
+            run.observations
+                .candidate_global_bytes
+                .windows(4)
+                .any(|values| values == [300, 411, 522, 222]),
+            "{label}: actual seed, first candidate and post-replacement retained bytes: {:?}",
+            run.observations.candidate_global_bytes,
+        );
+        assert!(
+            run.observations.candidate_preflight_bytes.contains(&522),
+            "{label}: real replacement preflight asks 411+111 before releasing the seed",
+        );
+    }
+
+    fn q04_assert_seed_progress(observed: &perf07f_observation::Counts) {
+        let seed = &observed.segment_progress[0];
+        assert_eq!(
+            (
+                seed.physical_docs,
+                seed.decoded_rows,
+                seed.decoder_calls,
+                seed.charged_scanned,
+                seed.work_units,
+                seed.terminal_eofs,
+                seed.completed,
+                seed.incoming_global_bytes
+            ),
+            (1, 1, 2, 1, 3, 1, true, 0),
+            "seed completed before the next owner entered",
+        );
+        assert!(seed.blocks.is_empty());
+        assert_eq!((seed.held_tail_physical, seed.held_tail_live), (1, 1));
+    }
+
+    /// §8.1 paired retained-G300 rows, public refusal/recovery, §8.2 actual mixed
+    /// admission and §8.3 the private three-owner canary.
+    fn q04_multisegment_acceptance() {
+        use crate::search::execute::perf07f_observation as fobs;
+        use fobs::SegmentEvent;
+
+        let (_index, snapshot, schema) = q04_index(false);
+        assert_eq!(snapshot.generation(), Some(2));
+        q04_warm(&snapshot);
+        with_q04_prepared(&snapshot, &schema, &[1, 257], |prepared| {
+            // All six arms borrow the same canonical-prepared inputs and use the
+            // private seed-first order. Only the fresh execution limit changes.
+            for (label, cap) in [
+                ("refusal", 33195),
+                ("exact", 33196),
+                ("generous", 1_000_000),
+            ] {
+                let limits = SearchLimits::default()
+                    .with_max_total_candidate_bytes(cap)
+                    .expect("byte cap");
+                let bounded = q04_collect_prepared(prepared, limits);
+                let control = {
+                    let _force = fobs::ForceMaterializedGuard::arm();
+                    q04_collect_prepared(prepared, limits)
+                };
+                q04_assert_ledger(&bounded, &[0, 300], label);
+                q04_assert_ledger(&control, &[0, 300], label);
+                assert_eq!(
+                    (bounded.work, bounded.scanned),
+                    (774, 258),
+                    "{label}: F execution meter"
+                );
+                assert_eq!(
+                    (control.work, control.scanned),
+                    (774, 258),
+                    "{label}: reference execution meter"
+                );
+                assert_eq!(
+                    control.observations.topk_admissions, 0,
+                    "reference disables only F"
+                );
+                assert_eq!(bounded.observations.topk_admissions, 2);
+                assert_eq!(bounded.observations.segment_progress.len(), 2);
+                q04_assert_seed_progress(&bounded.observations);
+                let second = &bounded.observations.segment_progress[1];
+                assert_eq!(
+                    (
+                        second.physical_docs,
+                        second.decoded_rows,
+                        second.decoder_calls,
+                        second.charged_scanned,
+                        second.work_units,
+                        second.terminal_eofs,
+                        second.incoming_global_bytes
+                    ),
+                    (257, 257, 258, 257, 771, 1, 300),
+                    "{label}: the second primary stays anchored to incoming G300",
+                );
+                assert_eq!(second.blocks, vec![(128, 128), (128, 128)]);
+                assert_eq!((second.held_tail_physical, second.held_tail_live), (1, 1));
+                q04_assert_replacement(&bounded, label);
+                assert_eq!(
+                    bounded.retained_global_bytes, 222,
+                    "actual heap retains two normal keys"
+                );
+                let entries: Vec<u64> = bounded
+                    .observations
+                    .segment_events
+                    .iter()
+                    .filter_map(|&(size, event)| {
+                        (event == SegmentEvent::CollectorEntered).then_some(size)
+                    })
+                    .collect();
+                assert_eq!(
+                    entries,
+                    vec![1, 257],
+                    "private order follows owner size, not manifest order"
+                );
+                for size in [1, 257] {
+                    assert!(
+                        bounded
+                            .observations
+                            .segment_events
+                            .contains(&(size, SegmentEvent::ColumnBound))
+                    );
+                    assert!(
+                        bounded
+                            .observations
+                            .segment_events
+                            .contains(&(size, SegmentEvent::TopKAdmitted))
+                    );
+                }
+                if cap == 33195 {
+                    q04_assert_resource(&bounded.result, 33195, 33196, "F retained-G300 refusal");
+                    q04_assert_resource(
+                        &control.result,
+                        33195,
+                        33196,
+                        "reference retained-G300 refusal",
+                    );
+                    assert!(
+                        !second.completed,
+                        "the second primary failed before collection completion"
+                    );
+                    assert_eq!(bounded.observations.completed_matches, vec![(1, 1)]);
+                    assert_eq!(
+                        bounded.heap_keys,
+                        vec!["0254", "0255"],
+                        "two provisional replacements, held tail unvisited"
+                    );
+                    assert_eq!(
+                        control.heap_keys,
+                        vec!["s".repeat(100)],
+                        "reference never called a second-owner candidate"
+                    );
+                    assert_eq!(
+                        control.retained_global_bytes, 300,
+                        "reference retains only the seed"
+                    );
+                    assert_eq!(control.total_hits, 1);
+                    assert_eq!(
+                        bounded.observations.tail_callbacks, 1,
+                        "only the seed tail ran"
+                    );
+                } else {
+                    assert!(bounded.result.is_ok(), "{label}: {:?}", bounded.result);
+                    assert!(
+                        control.result.is_ok(),
+                        "{label} reference: {:?}",
+                        control.result
+                    );
+                    assert!(second.completed);
+                    assert_eq!((bounded.total_hits, control.total_hits), (258, 258));
+                    assert_eq!(bounded.heap_keys, vec!["0255", "0256"]);
+                    assert_eq!(bounded.heap_keys, control.heap_keys);
+                    assert_eq!(control.retained_global_bytes, 222);
+                    assert_eq!(
+                        bounded.observations.completed_matches,
+                        vec![(1, 1), (257, 257)]
+                    );
+                    assert_eq!(bounded.observations.tail_callbacks, 2);
+                    for size in [1, 257] {
+                        assert!(
+                            bounded
+                                .observations
+                                .segment_events
+                                .contains(&(size, SegmentEvent::BinderRan))
+                        );
+                        assert!(
+                            bounded
+                                .observations
+                                .segment_events
+                                .contains(&(size, SegmentEvent::Completed))
+                        );
+                    }
+                    q04_assert_replacement(&control, label);
+                }
+            }
+        });
+        q04_public_pair(&snapshot, &schema, 258);
+
+        // A public request keeps canonical order; its order-independent scanned
+        // refusal is compared exactly before complete same-snapshot recovery.
+        let limits = SearchLimits::default()
+            .with_max_scanned_posting_occurrences(256)
+            .expect("scanned cap");
+        let registry = AnalyzerRegistry::builtin();
+        let searcher = UnifiedSearcher::new(&snapshot, &schema, &registry, limits);
+        let failed = searcher
+            .search(&q04_request(), &Budgets::new(), &NeverCancel)
+            .map(|_| ());
+        let control = {
+            let _force = fobs::ForceMaterializedGuard::arm();
+            searcher
+                .search(&q04_request(), &Budgets::new(), &NeverCancel)
+                .map(|_| ())
+        };
+        q04_assert_resource(&failed, 256, 257, "public refusal");
+        q04_assert_resource(&control, 256, 257, "public control refusal");
+        q04_public_pair(&snapshot, &schema, 258);
+
+        // Two fresh corpora establish sticky Unavailable on one actual owner.
+        // Both private arms and both public arms retain that exact history.
+        for refused_size in [1, 257] {
+            let (_index, snapshot, schema) = q04_index(false);
+            q04_warm_proof(&snapshot);
+            let refused_index = snapshot
+                .segments()
+                .iter()
+                .position(|owner| owner.doc_count() == refused_size)
+                .expect("refused owner");
+            let ready_index = snapshot
+                .segments()
+                .iter()
+                .position(|owner| owner.doc_count() != refused_size)
+                .expect("Ready owner");
+            let ready_size = snapshot.segments()[ready_index].doc_count();
+            q04_refuse_b3(&snapshot, refused_index);
+            q04_bind(&snapshot, ready_index);
+            let refused_private_index = usize::from(refused_size == 257);
+            with_q04_prepared(&snapshot, &schema, &[1, 257], |prepared| {
+                crate::segment::reader::reset_b3_counters();
+                let run = q04_collect_prepared(prepared, SearchLimits::default());
+                assert!(run.result.is_ok(), "mixed {refused_size}: {:?}", run.result);
+                assert_eq!(run.total_hits, 258);
+                assert_eq!(run.heap_keys, vec!["0255", "0256"]);
+                assert_eq!(run.retained_global_bytes, 222);
+                assert_eq!(run.observations.topk_admissions, 1);
+                assert_eq!(
+                    run.observations.completed_matches,
+                    vec![(ready_size, ready_size)]
+                );
+                assert_eq!(
+                    run.owned_fallbacks,
+                    vec![refused_private_index],
+                    "actual private execution index of refused owner"
+                );
+                assert_eq!(
+                    run.observations
+                        .segment_progress
+                        .iter()
+                        .map(|row| row.physical_docs)
+                        .collect::<Vec<_>>(),
+                    vec![1, 257]
+                );
+                assert!(
+                    run.observations
+                        .segment_events
+                        .contains(&(ready_size, SegmentEvent::TopKAdmitted))
+                );
+                assert!(
+                    !run.observations
+                        .segment_events
+                        .contains(&(refused_size, SegmentEvent::TopKAdmitted))
+                );
+                q04_assert_ledger(&run, &[0, 300], "mixed private");
+                let control = {
+                    let _force = fobs::ForceMaterializedGuard::arm();
+                    q04_collect_prepared(prepared, SearchLimits::default())
+                };
+                assert!(control.result.is_ok());
+                assert_eq!(
+                    (control.total_hits, control.retained_global_bytes),
+                    (258, 222)
+                );
+                assert_eq!(control.heap_keys, run.heap_keys);
+                assert_eq!(
+                    crate::segment::reader::b3_build_attempts(),
+                    0,
+                    "sticky refusal is not retried in private arms"
+                );
+                assert_eq!(crate::segment::reader::b3_directory_builds(), 0);
+            });
+            crate::segment::reader::reset_b3_counters();
+            let (observed, owned_fallbacks) = q04_public_pair(&snapshot, &schema, 258);
+            assert_eq!(observed.topk_admissions, 1);
+            assert_eq!(observed.completed_matches, vec![(ready_size, ready_size)]);
+            assert_eq!(
+                owned_fallbacks,
+                vec![refused_index],
+                "actual canonical index of refused owner"
+            );
+            assert_eq!(
+                crate::segment::reader::b3_build_attempts(),
+                0,
+                "sticky refusal is not retried in public arms"
+            );
+            assert_eq!(crate::segment::reader::b3_directory_builds(), 0);
+        }
+
+        // Third-owner canary: setup may open all owners; collection must stop at
+        // the second owner's first rejected scanned charge without entering #3.
+        let (_index, snapshot, schema) = q04_index(true);
+        assert_eq!(snapshot.generation(), Some(3));
+        q04_warm(&snapshot);
+        with_q04_prepared(&snapshot, &schema, &[1, 257, 2], |prepared| {
+            let limits = SearchLimits::default()
+                .with_max_scanned_posting_occurrences(257)
+                .expect("canary cap");
+            let run = q04_collect_prepared(prepared, limits);
+            q04_assert_resource(&run.result, 257, 258, "private three-owner canary");
+            assert_eq!((run.work, run.scanned), (515, 257));
+            assert_eq!(
+                run.observations.segment_progress.len(),
+                2,
+                "third owner has no collection receipt"
+            );
+            q04_assert_seed_progress(&run.observations);
+            let second = &run.observations.segment_progress[1];
+            assert_eq!(
+                (
+                    second.physical_docs,
+                    second.decoded_rows,
+                    second.decoder_calls,
+                    second.charged_scanned,
+                    second.work_units,
+                    second.terminal_eofs,
+                    second.completed,
+                    second.incoming_global_bytes
+                ),
+                (257, 257, 257, 256, 512, 0, false, 300),
+                "failed decoded row is neither charged nor accepted as EOF",
+            );
+            assert_eq!(second.blocks, vec![(128, 128), (128, 128)]);
+            assert_eq!((second.held_tail_physical, second.held_tail_live), (0, 0));
+            assert_eq!(run.observations.completed_matches, vec![(1, 1)]);
+            assert!(
+                !run.observations
+                    .segment_events
+                    .iter()
+                    .any(|&(size, _)| size == 2),
+                "no third collector, column, decoder, candidate or completion event"
+            );
+            assert_eq!(
+                run.observations
+                    .segment_events
+                    .iter()
+                    .filter(|(_, event)| *event == SegmentEvent::CollectorEntered)
+                    .count(),
+                2
+            );
+            assert_eq!(run.observations.topk_admissions, 2);
+            assert_eq!(run.observations.terminal_eofs, 1);
+            assert_eq!(run.observations.completed_segments, 1);
+            assert_eq!(
+                run.observations.physical_rows, 258,
+                "only seed and second-owner decoder rows"
+            );
+            assert_eq!(
+                run.observations.decoder_next_calls, 259,
+                "seed EOF plus rejected second-owner row, no third decoder call"
+            );
+            assert_eq!(
+                run.observations.provisional_attempts, 256,
+                "only second-owner full blocks enter candidate work"
+            );
+            assert_eq!(
+                run.observations.tail_callbacks, 1,
+                "only the seed tail reached the collector"
+            );
+            q04_assert_ledger(&run, &[0, 300], "canary cleanup");
+            let control = {
+                let _force = fobs::ForceMaterializedGuard::arm();
+                q04_collect_prepared(prepared, limits)
+            };
+            q04_assert_resource(&control.result, 257, 258, "canary materialized error");
+            assert_eq!((control.work, control.scanned), (515, 257));
+            q04_assert_ledger(&control, &[0, 300], "canary reference cleanup");
+            let recovered = q04_collect_prepared(prepared, SearchLimits::default());
+            let recovery_control = {
+                let _force = fobs::ForceMaterializedGuard::arm();
+                q04_collect_prepared(prepared, SearchLimits::default())
+            };
+            assert!(recovered.result.is_ok() && recovery_control.result.is_ok());
+            assert_eq!(
+                (recovered.total_hits, recovery_control.total_hits),
+                (260, 260)
+            );
+            assert_eq!(recovered.heap_keys, vec!["0255", "0256"]);
+            assert_eq!(recovered.heap_keys, recovery_control.heap_keys);
+            assert_eq!(
+                (
+                    recovered.retained_global_bytes,
+                    recovery_control.retained_global_bytes
+                ),
+                (222, 222)
+            );
+            assert_eq!(
+                recovered.observations.completed_matches,
+                vec![(1, 1), (257, 257), (2, 2)]
+            );
+            q04_assert_ledger(&recovered, &[0, 300, 222], "canary recovery cleanup");
+        });
+        q04_public_pair(&snapshot, &schema, 260);
+    }
+
+    /// Private collector observations; all arms borrow identical prepared owners.
+    struct Q04Private {
+        result: SearchResult<()>,
+        ledger_receipts: Vec<(
+            super::execute::perf07f_ledger_witness::Snapshot,
+            super::execute::perf07f_ledger_witness::Snapshot,
+        )>,
+        work: u64,
+        scanned: u64,
+        total_hits: u64,
+        retained_global_bytes: u64,
+        heap_keys: Vec<String>,
+        observations: perf07f_observation::Counts,
+        owned_fallbacks: Vec<usize>,
+    }
+
+    /// Prepare once in canonical manifest order, then move the real guards into
+    /// the prescribed private order. Original indices remain paired with guards.
+    /// No B/B3 warmup occurs here: a caller's real refused owner stays refused.
+    fn with_q04_prepared<R>(
+        snapshot: &crate::index::ReaderSnapshot,
+        schema: &Schema,
+        ordered_sizes: &[u64],
+        body: impl FnOnce(&PreparedStrict<'_>) -> R,
+    ) -> R {
+        let request = q04_request();
+        let limits = SearchLimits::default();
+        let plan = unified_plan::compile(
+            &request.query,
+            schema,
+            &AnalyzerRegistry::builtin(),
+            &limits,
+            &crate::analysis::AnalysisLimits::default(),
+            &NeverCancel,
+        )
+        .expect("compile");
+        assert_eq!(
+            snapshot.segment_count(),
+            ordered_sizes.len(),
+            "genuine owner count"
+        );
+        let mut canonical_guards = Vec::new();
+        for index in 0..snapshot.segment_count() {
+            canonical_guards.push(
+                snapshot
+                    .open_segment_reader(index)
+                    .expect("canonical guard"),
+            );
+        }
+        let ordinal_field = plan.codec.field_id("rank").expect("rank field");
+        let map = ordinal_ready_from_preparation(
+            snapshot
+                .prepare_keyword_ordinals(ordinal_field, &canonical_guards, &NeverCancel)
+                .expect("canonical ordinal preparation"),
+        )
+        .expect("Ready ordinal map");
+        let original_indices: Vec<usize> = ordered_sizes
+            .iter()
+            .map(|&size| {
+                let matching: Vec<usize> = canonical_guards
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, guard)| {
+                        (guard.reader().doc_count() == size).then_some(index)
+                    })
+                    .collect();
+                assert_eq!(matching.len(), 1, "one genuine physical-size {size} owner");
+                matching[0]
+            })
+            .collect();
+        let mut available: Vec<Option<crate::index::GuardedSegmentReader>> =
+            canonical_guards.into_iter().map(Some).collect();
+        let guards: Vec<crate::index::GuardedSegmentReader> = original_indices
+            .iter()
+            .map(|&index| {
+                available[index]
+                    .take()
+                    .expect("each real guard moves exactly once")
+            })
+            .collect();
+        assert!(
+            available.iter().all(Option::is_none),
+            "every owner is retained"
+        );
+        let readers: Vec<&crate::segment::SegmentReader> =
+            guards.iter().map(|guard| guard.reader()).collect();
+        let live: Vec<crate::segment::live_docs::LiveDocsView<'_>> = original_indices
+            .iter()
+            .zip(&guards)
+            .map(|(&index, guard)| {
+                snapshot
+                    .prepared_effective_live_docs(index, guard)
+                    .expect("live view")
+            })
+            .collect();
+        let mut preparation = MixedWorkMeter::new(u64::MAX, u64::MAX, u64::MAX, &NeverCancel);
+        let synth = super::plan::synthetic_query(&plan);
+        let expansion = {
+            let mut work = SearchWork::shared(&mut preparation);
+            crate::search::expand::expand_query(&readers, &synth, &limits, &mut work, &NeverCancel)
+                .expect("expansion")
+        };
+        let live_summary = crate::search::score::prepare_live_summary(&live).expect("live summary");
+        let prepared = PreparedStrict {
+            plan: &plan,
+            request: &request,
+            guards: &guards,
+            readers: &readers,
+            live: &live,
+            expansion: &expansion,
+            stats: None,
+            live_summary: &live_summary,
+            map: &map,
+            ordinal_field,
+            limits,
+            certificate: None,
+        };
+        body(&prepared)
+    }
+
+    /// Fresh execution state only. No compile, reader acquisition, B1/B3 setup,
+    /// expansion or live-summary computation is repeated between parity arms.
+    fn q04_collect_prepared(prepared: &PreparedStrict<'_>, limits: SearchLimits) -> Q04Private {
+        assert_eq!(prepared.request.demand, QueryDemand::NoScores);
+        assert!(prepared.stats.is_none() && prepared.certificate.is_none());
+        assert!(std::env::var_os("QUERVANT_PR15I_D3C_STRATEGY").is_none());
+        assert!(std::env::var_os("QUERVANT_PR15I_D3C_PREFILTER_PROFILE").is_none());
+        let mut budget = CandidateBudget::new(&limits);
+        let mut meter = MixedWorkMeter::new(
+            limits.max_total_work_units(),
+            limits.max_typed_work_units(),
+            limits.max_scanned_posting_occurrences(),
+            &NeverCancel,
+        );
+        let mut scope: Option<SlotMemoryScope<'_>> = None;
+        let mut heap: BinaryHeap<MixedEntry<'_>> = BinaryHeap::new();
+        let mut ordinal_heap_audit = Some(OrdinalHeapAudit::new());
+        let mut compact_hash_audit = CompactHashAudit::new();
+        let mut experiment = super::d3c::State::for_request(
+            prepared.request.top_k.limit,
+            TopKDuplicateConfig::default(),
+            &mut budget,
+            &mut scope,
+        )
+        .expect("production duplicate mode");
+        assert!(
+            experiment.supports_compact_key(),
+            "default K1 uses compact-compatible duplicate checks"
+        );
+        assert_eq!(
+            budget.global_bytes(),
+            0,
+            "fresh heap, no initial global reservation"
+        );
+        assert_eq!((meter.total_used(), meter.scanned_used()), (0, 0));
+        let mut total_hits = 0u64;
+        perf07f_observation::reset();
+        c2_observation::reset();
+        let ledger_scope = super::execute::perf07f_ledger_witness::Scope::arm();
+        let result = collect_strict_term_ordinal_body::<false, false>(
+            prepared.plan,
+            prepared.request,
+            prepared.readers,
+            prepared.guards,
+            prepared.live,
+            prepared.expansion,
+            None,
+            prepared.live_summary,
+            prepared.map,
+            prepared.ordinal_field,
+            false,
+            &limits,
+            &mut meter,
+            &mut budget,
+            &mut scope,
+            &mut heap,
+            &mut ordinal_heap_audit,
+            &mut compact_hash_audit,
+            &mut experiment,
+            &mut total_hits,
+            None,
+            &NeverCancel,
+        );
+        assert_eq!(
+            (budget.segment_entries(), budget.segment_bytes()),
+            (0, 0),
+            "real request budget has no live segment reservation"
+        );
+        let ledger_receipts = super::execute::perf07f_ledger_witness::receipts();
+        let observations = perf07f_observation::snapshot();
+        let owned_fallbacks = c2_observation::owned_key_fallback_segments();
+        let mut heap_keys: Vec<String> = heap
+            .iter()
+            .map(|entry| entry.hit.key.as_str().to_owned())
+            .collect();
+        heap_keys.sort();
+        drop(ledger_scope);
+        Q04Private {
+            result,
+            ledger_receipts,
+            work: meter.total_used(),
+            scanned: meter.scanned_used(),
+            total_hits,
+            retained_global_bytes: budget.global_bytes(),
+            heap_keys,
+            observations,
+            owned_fallbacks,
+        }
+    }
+
+    /// Q04: genuine multisegment accounting, admission and failure.
+    #[test]
+    fn perf07f_q04_multisegment_failure_and_recovery() {
+        q04_multisegment_acceptance();
+    }
+
+    /// One Q05 view expectation.
+    struct Q05View {
+        label: &'static str,
+        generation: u64,
+        /// Ascending-rank matching ids, in order.
+        ids: Vec<u64>,
+        n: u64,
+        df: u64,
+        total_length: u64,
+        text: fn(u64) -> String,
+        tf_dl: fn(u64) -> (u64, u64),
+    }
+
+    fn q05_view(label: &'static str, generation: u64) -> Q05View {
+        match label {
+            "g1" => Q05View {
+                label,
+                generation,
+                ids: (0..=256u64).rev().collect(),
+                n: 257,
+                df: 257,
+                total_length: 513,
+                text: |id| vec!["common"; (1 + id % 3) as usize].join(" "),
+                tf_dl: |id| (1 + id % 3, 1 + id % 3),
+            },
+            _ => Q05View {
+                label,
+                generation,
+                ids: std::iter::once(257u64)
+                    .chain((1..=254u64).rev().filter(|id| !matches!(id, 127 | 128)))
+                    .collect(),
+                n: 254,
+                df: 253,
+                total_length: 508,
+                text: |id| {
+                    if id == 257 {
+                        "common common common".to_owned()
+                    } else {
+                        vec!["common"; (1 + id % 3) as usize].join(" ")
+                    }
+                },
+                tf_dl: |id| {
+                    if id == 257 {
+                        (3, 3)
+                    } else {
+                        (1 + id % 3, 1 + id % 3)
+                    }
+                },
+            },
+        }
+    }
+
+    fn q05_fields(view: &Q05View, id: u64) -> Vec<(String, FieldValues)> {
+        let text = (view.text)(id);
+        vec![
+            (
+                "d".to_owned(),
+                FieldValues::Single(FieldValue::Text(text.clone())),
+            ),
+            (
+                "f".to_owned(),
+                FieldValues::Single(FieldValue::Text(text.clone())),
+            ),
+            ("p".to_owned(), FieldValues::Single(FieldValue::Text(text))),
+            (
+                "rank".to_owned(),
+                FieldValues::Single(FieldValue::Keyword(format!("r{:06}", 512 - id))),
+            ),
+        ]
+    }
+
+    /// Input-derived complete page oracle; no search result supplies an expectation.
+    fn q05_assert_page(
+        snapshot: &crate::index::ReaderSnapshot,
+        view: &Q05View,
+        demand: QueryDemand,
+        response: &crate::search::UnifiedResponse,
+        offset: usize,
+        label: &str,
+    ) {
+        assert_eq!(
+            response.generation,
+            Some(view.generation),
+            "{label}: generation"
+        );
+        assert_eq!(response.view_ordinal, 0, "{label}: view");
+        assert_eq!(response.total_hits, view.df, "{label}: total");
+        assert!(response.aggregation.is_none(), "{label}: no aggregation");
+        assert_eq!(response.hits.len(), 10, "{label}: page length");
+        for (hit, &id) in response.hits.iter().zip(&view.ids[offset..offset + 10]) {
+            assert_eq!(hit.key.as_str(), format!("doc-{id:04}"), "{label}: order");
+            assert_eq!(hit.fields, q05_fields(view, id), "{label}: projection");
+            match demand {
+                QueryDemand::NoScores => assert_eq!(hit.score, None, "{label}: scoreless"),
+                QueryDemand::Legacy => {
+                    let (tf, dl) = (view.tf_dl)(id);
+                    let expected = crate::search::perf07f_support::bm25_oracle(
+                        tf,
+                        dl,
+                        view.df,
+                        view.n,
+                        view.total_length,
+                    );
+                    assert_eq!(
+                        hit.score.expect("scored").to_bits(),
+                        expected.to_bits(),
+                        "{label}: score bits",
+                    );
+                }
+                _ => panic!("page oracle only admits Legacy or NoScores"),
+            }
+        }
+        let cursor = response.next_cursor.as_ref().expect("full page has token");
+        assert_eq!(
+            cursor.snapshot_binding(),
+            snapshot.binding_id(),
+            "{label}: binding"
+        );
+        let last = view.ids[offset + 9];
+        assert_eq!(
+            cursor.last_key().as_str(),
+            format!("doc-{last:04}"),
+            "{label}: last key"
+        );
+        assert_eq!(
+            cursor.last_sort_values(),
+            &[crate::search::SortValue::Value(FieldValue::Keyword(
+                format!("r{:06}", 512 - last)
+            ))],
+            "{label}: last rank",
+        );
+        assert_eq!(
+            cursor.last_score(),
+            None,
+            "{label}: field-sorted token score"
+        );
+    }
+
+    /// Verify one full Q05 view: Legacy + NoScores K10, CountOnly, continuation.
+    fn q05_verify_view(
+        snapshot: &crate::index::ReaderSnapshot,
+        schema: &Schema,
+        view: &Q05View,
+    ) -> Vec<crate::search::UnifiedResponse> {
+        let mut responses = Vec::new();
+        for demand in [QueryDemand::Legacy, QueryDemand::NoScores] {
+            let request = q02_request(10, true, demand);
+            perf07f_observation::reset();
+            let response = run_stream(snapshot, schema, &request)
+                .unwrap_or_else(|error| panic!("{}: {demand:?}: {error:?}", view.label));
+            let label = format!("{}-{demand:?}", view.label);
+            q05_assert_page(snapshot, view, demand, &response, 0, &label);
+
+            // The actual first-page token and pinned owner supply the continuation.
+            let mut second = request.clone();
+            second.after = response.next_cursor.clone();
+            perf07f_observation::reset();
+            let page2 = run_stream(snapshot, schema, &second).expect("second page");
+            assert_no_bounded_execution(&format!("{label}: continuation"));
+            q05_assert_page(
+                snapshot,
+                view,
+                demand,
+                &page2,
+                10,
+                &format!("{label}: page2"),
+            );
+
+            let control = {
+                let _guard = perf07f_observation::ForceMaterializedGuard::arm();
+                run_stream(snapshot, schema, &request).expect("control")
+            };
+            assert_eq!(response, control, "{label}: complete control parity");
+            let control2 = {
+                let _guard = perf07f_observation::ForceMaterializedGuard::arm();
+                run_stream(snapshot, schema, &second).expect("control page2")
+            };
+            assert_eq!(page2, control2, "{label}: complete page2 control parity");
+            responses.push(response);
+            responses.push(page2);
+        }
+        for field in ["d", "f", "p"] {
+            let request =
+                UnifiedRequest::count_only(stream_request(field, QueryDemand::CountOnly, 0).query);
+            perf07f_observation::reset();
+            let response = run_stream(snapshot, schema, &request).expect("count");
+            let label = format!("{}: {field} count", view.label);
+            assert_eq!(
+                response.generation,
+                Some(view.generation),
+                "{label}: generation"
+            );
+            assert_eq!(response.view_ordinal, 0, "{label}: view");
+            assert_eq!(response.total_hits, view.df, "{label}: total");
+            assert!(response.hits.is_empty(), "{label}: no hits");
+            assert!(response.aggregation.is_none(), "{label}: no aggregation");
+            assert!(response.next_cursor.is_none(), "{label}: no cursor");
+            let observed = perf07f_observation::snapshot();
+            assert_eq!(
+                observed.count_admissions,
+                snapshot.segment_count() as u64,
+                "{label}: F-routed once per segment",
+            );
+            assert_eq!(observed.topk_admissions, 0, "{label}");
+            assert_eq!(observed.key_probe_attempts, 0, "{label}");
+            assert_eq!(observed.materialized_leaf_entries, 0, "{label}");
+            let control = {
+                let _guard = perf07f_observation::ForceMaterializedGuard::arm();
+                run_stream(snapshot, schema, &request).expect("count control")
+            };
+            assert_eq!(response, control, "{label}: complete control parity");
+            responses.push(response);
+        }
+        responses
+    }
+
+    /// Naturally excluded requests must perform zero bounded activity.
+    fn assert_no_bounded_execution(label: &str) {
+        crate::search::perf07f_support::assert_no_bounded_execution(label);
+    }
+
+    /// Warm every owner's real B3 identity and certified positional proof.
+    fn q05_warm(snapshot: &crate::index::ReaderSnapshot) {
+        for index in 0..snapshot.segment_count() {
+            let guard = snapshot.open_segment_reader(index).expect("guard");
+            let reader = guard.reader();
+            let _ = reader
+                .bind_key_identity(&NeverCancel)
+                .expect("binder")
+                .expect("generous budget");
+            let fid = reader.schema().field_id("p").expect("p");
+            let mut cursor = reader
+                .postings(fid, "common")
+                .expect("open")
+                .expect("term")
+                .into_doc_freq();
+            while cursor.next_with(&NeverCancel).expect("clean").is_some() {}
+        }
+    }
+
+    /// The §8.4/§8.5 exact lifecycle.
+    fn q05_lifecycle() {
+        use std::sync::Arc as StdArc;
+
+        let directory: StdArc<dyn crate::storage::Directory> =
+            StdArc::new(crate::storage::MemoryDirectory::new());
+        let schema = stream_schema();
+        let registry = AnalyzerRegistry::builtin();
+        let limits = crate::index::IndexLimits::new()
+            .with_max_pending_docs(100_000)
+            .with_max_pending_bytes(64 * 1024 * 1024);
+
+        // G1: 257 documents, one commit, one segment.
+        {
+            let index = Index::create_with_limits(
+                StdArc::clone(&directory),
+                schema.clone(),
+                registry.clone(),
+                limits.clone(),
+            )
+            .expect("create");
+            let mut writer = index.writer().expect("writer");
+            for position in 0..257usize {
+                writer.insert(stream_document(position)).expect("insert");
+            }
+            let outcome = writer.commit().expect("commit g1");
+            assert_eq!((outcome.generation, outcome.documents), (1, 257));
+        }
+        let g1_index = Index::open_with_limits(
+            StdArc::clone(&directory),
+            schema.clone(),
+            registry.clone(),
+            limits.clone(),
+        )
+        .expect("open g1");
+        let g1_pit = g1_index.pin().expect("pin g1");
+        let g1_snapshot = StdArc::clone(g1_pit.snapshot());
+        q05_warm(&g1_snapshot);
+        let g1_view = q05_view("g1", 1);
+        let g1_responses = q05_verify_view(&g1_snapshot, &schema, &g1_view);
+        let g1_token = g1_responses[0].next_cursor.clone().expect("G1 token");
+
+        // Capture the original immutable segment bytes of G1.
+        let g1_bytes: Vec<Vec<u8>> = g1_snapshot
+            .segments()
+            .iter()
+            .map(|segment| segment.bytes().to_vec())
+            .collect();
+
+        // G2: delete 127/128/255/256, replace key0 with `other`, insert key257.
+        {
+            let mut writer = g1_index.writer().expect("writer");
+            writer
+                .delete_keys_for_retention(
+                    &[127u64, 128, 255, 256]
+                        .iter()
+                        .map(|id| DocumentKey::new(format!("doc-{id:04}")).expect("key"))
+                        .collect::<Vec<_>>(),
+                    "perf07f-q05",
+                )
+                .expect("delete four");
+            let mut replaced = stream_document(0);
+            for field in ["d", "f", "p"] {
+                replaced
+                    .insert(
+                        field,
+                        FieldValues::Single(FieldValue::Text("other".to_owned())),
+                    )
+                    .expect("text");
+            }
+            writer
+                .apply(crate::contract::document::MutationRequest::upsert(replaced))
+                .expect("upsert doc-0000");
+            let mut inserted = stream_document(257);
+            for field in ["d", "f", "p"] {
+                inserted
+                    .insert(
+                        field,
+                        FieldValues::Single(FieldValue::Text("common common common".to_owned())),
+                    )
+                    .expect("text");
+            }
+            writer.insert(inserted).expect("insert doc-0257");
+            writer.commit().expect("commit g2");
+        }
+        let g2_index = Index::open_with_limits(
+            StdArc::clone(&directory),
+            schema.clone(),
+            registry.clone(),
+            limits.clone(),
+        )
+        .expect("open g2");
+        assert_eq!(g2_index.generation(), Some(2));
+        let g2_pit = g2_index.pin().expect("pin g2");
+        let g2_snapshot = StdArc::clone(g2_pit.snapshot());
+        assert_eq!(g2_snapshot.segment_count(), 2, "two genuine segments");
+        let sizes: Vec<u64> = g2_snapshot
+            .segments()
+            .iter()
+            .map(|segment| segment.doc_count())
+            .collect();
+        let mut sorted_sizes = sizes.clone();
+        sorted_sizes.sort_unstable();
+        assert_eq!(
+            sorted_sizes,
+            vec![2, 257],
+            "owners identified by size, independently of canonical order"
+        );
+        q05_warm(&g2_snapshot);
+
+        let g2_view = q05_view("g2", 2);
+        let expected_matches: Vec<(u64, u64)> = sizes
+            .iter()
+            .map(|&size| (size, if size == 257 { 252 } else { 1 }))
+            .collect();
+        for demand in [QueryDemand::Legacy, QueryDemand::NoScores] {
+            let request = q02_request(10, true, demand);
+            perf07f_observation::reset();
+            let streamed = run_stream(&g2_snapshot, &schema, &request).expect("G2 Top-K");
+            let observed = perf07f_observation::snapshot();
+            q05_assert_page(
+                &g2_snapshot,
+                &g2_view,
+                demand,
+                &streamed,
+                0,
+                "G2 per-owner Top-K",
+            );
+            assert_eq!(
+                observed.completed_matches, expected_matches,
+                "{demand:?}: 252+1 owner contributions"
+            );
+            assert_eq!(
+                observed.topk_admissions, 2,
+                "{demand:?}: both owners really stream"
+            );
+            let expected_events: Vec<(u64, perf07f_observation::SegmentEvent)> = sizes
+                .iter()
+                .flat_map(|&size| {
+                    use perf07f_observation::SegmentEvent;
+                    [
+                        SegmentEvent::CollectorEntered,
+                        SegmentEvent::ColumnBound,
+                        SegmentEvent::TopKAdmitted,
+                        SegmentEvent::BinderRan,
+                        SegmentEvent::Completed,
+                    ]
+                    .map(|event| (size, event))
+                })
+                .collect();
+            assert_eq!(
+                observed.segment_events, expected_events,
+                "{demand:?}: exact canonical owner paths"
+            );
+            assert_eq!(observed.segment_progress.len(), 2);
+            for (&size, progress) in sizes.iter().zip(&observed.segment_progress) {
+                assert_eq!(progress.physical_docs, size);
+                assert!(progress.completed);
+                assert_eq!(progress.terminal_eofs, 1);
+                if size == 257 {
+                    assert_eq!((progress.decoded_rows, progress.decoder_calls), (257, 258));
+                    assert_eq!(
+                        progress.blocks,
+                        vec![(128, 126), (128, 126)],
+                        "dead0/127 and128/255 occupy physical blocks"
+                    );
+                    assert_eq!(
+                        (progress.held_tail_physical, progress.held_tail_live),
+                        (1, 0),
+                        "dead256 remains the final physical row"
+                    );
+                } else {
+                    assert_eq!((progress.decoded_rows, progress.decoder_calls), (1, 2));
+                    assert!(progress.blocks.is_empty());
+                    assert_eq!(
+                        (progress.held_tail_physical, progress.held_tail_live),
+                        (1, 1)
+                    );
+                }
+            }
+            assert_eq!(observed.terminal_eofs, 2);
+            assert_eq!(observed.primary_barriers, 2);
+            assert_eq!(observed.completed_segments, 2);
+            assert_eq!(observed.physical_rows, 258, "257+1 physical common rows");
+            assert_eq!(observed.materialized_leaf_entries, 0);
+            let control = {
+                let _force = perf07f_observation::ForceMaterializedGuard::arm();
+                run_stream(&g2_snapshot, &schema, &request).expect("G2 per-owner Top-K control")
+            };
+            assert_eq!(
+                streamed, control,
+                "{demand:?}: complete per-owner response parity"
+            );
+        }
+        let expected_count_blocks: Vec<(u64, u64)> = sizes
+            .iter()
+            .flat_map(|&size| {
+                if size == 257 {
+                    vec![(128, 126), (128, 126), (1, 0)]
+                } else {
+                    vec![(1, 1)]
+                }
+            })
+            .collect();
+        for field in ["d", "f", "p"] {
+            let request =
+                UnifiedRequest::count_only(stream_request(field, QueryDemand::CountOnly, 0).query);
+            perf07f_observation::reset();
+            let response = run_stream(&g2_snapshot, &schema, &request).expect("G2 count");
+            let observed = perf07f_observation::snapshot();
+            assert_eq!(
+                (
+                    response.generation,
+                    response.view_ordinal,
+                    response.total_hits
+                ),
+                (Some(2), 0, 253)
+            );
+            assert!(
+                response.hits.is_empty()
+                    && response.aggregation.is_none()
+                    && response.next_cursor.is_none()
+            );
+            assert_eq!(
+                observed.count_admissions, 2,
+                "G2 count {field}: both real owners admitted"
+            );
+            assert_eq!(
+                observed.completed_matches, expected_matches,
+                "G2 count {field}: 252+1 owner split"
+            );
+            assert_eq!(
+                observed.blocks, expected_count_blocks,
+                "G2 count {field}: exact owner geometry in canonical order"
+            );
+            assert_eq!(
+                observed.physical_rows, 258,
+                "G2 count {field}: physical common rows"
+            );
+            assert_eq!(
+                observed.decoder_next_calls, 260,
+                "G2 count {field}: rows plus both EOF calls"
+            );
+            assert_eq!(observed.terminal_eofs, 2, "G2 count {field}: two EOFs");
+            assert_eq!(observed.materialized_leaf_entries, 0);
+            let control = {
+                let _force = perf07f_observation::ForceMaterializedGuard::arm();
+                run_stream(&g2_snapshot, &schema, &request).expect("G2 count control")
+            };
+            assert_eq!(
+                response, control,
+                "G2 count {field}: complete per-owner response parity"
+            );
+        }
+        let _g2_responses = q05_verify_view(&g2_snapshot, &schema, &g2_view);
+        assert_eq!(
+            _g2_responses[0]
+                .hits
+                .iter()
+                .map(|hit| hit.key.as_str().to_owned())
+                .collect::<Vec<_>>(),
+            vec![
+                "doc-0257", "doc-0254", "doc-0253", "doc-0252", "doc-0251", "doc-0250", "doc-0249",
+                "doc-0248", "doc-0247", "doc-0246"
+            ],
+            "G2 ascending first ten"
+        );
+
+        // §8.5 sibling routes on G2: all naturally excluded from F.
+        q05_siblings(&g2_snapshot, &schema, &g2_index);
+        // An old G1 token on the G2 snapshot is still the stale-PIT error.
+        let mut stale = q02_request(10, true, QueryDemand::Legacy);
+        stale.after = Some(g1_token);
+        let registry2 = AnalyzerRegistry::builtin();
+        let searcher =
+            UnifiedSearcher::new(&g2_snapshot, &schema, &registry2, SearchLimits::default());
+        assert!(matches!(
+            searcher.search(&stale, &Budgets::new(), &NeverCancel),
+            Err(SearchError::Query(
+                crate::contract::error::QueryError::InvalidQuery(
+                    crate::contract::error::InvalidQueryReason::CursorPitMismatch
+                )
+            ))
+        ));
+
+        // Compaction: G3 with one 254-document owner, then an ordinary no-op.
+        {
+            let mut writer = g2_index.writer().expect("writer");
+            let merged = writer.compact().expect("compact");
+            assert_eq!(
+                (
+                    merged.generation,
+                    merged.documents,
+                    merged.segments_merged,
+                    merged.no_op
+                ),
+                (3, 254, 2, false)
+            );
+            let noop = writer.commit().expect("no-op after compact");
+            assert_eq!(
+                (
+                    noop.generation,
+                    noop.documents,
+                    noop.segments_added,
+                    noop.no_op
+                ),
+                (3, 0, 0, true)
+            );
+        }
+        let g3_index = Index::open_with_limits(
+            StdArc::clone(&directory),
+            schema.clone(),
+            registry.clone(),
+            limits.clone(),
+        )
+        .expect("open g3");
+        let g3_pit = g3_index.pin().expect("pin g3");
+        let g3_snapshot = StdArc::clone(g3_pit.snapshot());
+        assert_eq!(g3_snapshot.generation(), Some(3));
+        assert_eq!(g3_snapshot.segment_count(), 1);
+        assert_eq!(g3_snapshot.segments()[0].doc_count(), 254);
+        q05_warm(&g3_snapshot);
+        let g3_view = q05_view("g3", 3);
+        let _ = q05_verify_view(&g3_snapshot, &schema, &g3_view);
+        // Compacted decodes 253 common postings, not 254 documents.
+        perf07f_observation::reset();
+        let _ = run_stream(
+            &g3_snapshot,
+            &schema,
+            &q02_request(10, true, QueryDemand::NoScores),
+        )
+        .expect("G3 Top-K");
+        assert_eq!(perf07f_observation::snapshot().physical_rows, 253);
+
+        // The original G1 immutable objects are byte-identical after mutation and
+        // compaction.
+        for (index, expected) in g1_bytes.iter().enumerate() {
+            assert_eq!(
+                g1_snapshot.segments()[index].bytes(),
+                expected.as_slice(),
+                "G1 immutable object {index} is unchanged"
+            );
+        }
+
+        // Held G1 after both mutations and compaction: the complete fourth view.
+        let held_responses = q05_verify_view(&g1_snapshot, &schema, &g1_view);
+        assert_eq!(
+            held_responses.len(),
+            g1_responses.len(),
+            "the held replay produces the same number of responses"
+        );
+        for (index, (held, original)) in held_responses.iter().zip(g1_responses.iter()).enumerate()
+        {
+            assert_eq!(held, original, "held G1 response {index} is unchanged");
+            // Explicit token equality, including the bound snapshot and last key.
+            assert_eq!(
+                held.next_cursor.is_some(),
+                original.next_cursor.is_some(),
+                "held G1 response {index}: token presence"
+            );
+            if let (Some(held_token), Some(original_token)) =
+                (held.next_cursor.as_ref(), original.next_cursor.as_ref())
+            {
+                assert_eq!(
+                    held_token.snapshot_binding(),
+                    original_token.snapshot_binding(),
+                    "held G1 response {index}: token binding"
+                );
+                assert_eq!(
+                    held_token.last_key().as_str(),
+                    original_token.last_key().as_str(),
+                    "held G1 response {index}: token last key"
+                );
+                assert_eq!(
+                    held_token.last_sort_values(),
+                    original_token.last_sort_values(),
+                    "held G1 response {index}: token sort values"
+                );
+                assert_eq!(
+                    held_token.last_score(),
+                    original_token.last_score(),
+                    "held G1 response {index}: token score"
+                );
+            }
+        }
+        // The held view still reports generation 1 and the original totals.
+        assert_eq!(held_responses[0].generation, Some(1));
+        assert_eq!(held_responses[0].total_hits, 257);
+        assert_eq!(
+            held_responses[0]
+                .hits
+                .iter()
+                .map(|hit| hit.key.as_str().to_owned())
+                .collect::<Vec<_>>(),
+            (247..=256u64)
+                .rev()
+                .map(|id| format!("doc-{id:04}"))
+                .collect::<Vec<_>>(),
+            "held G1 ascending first ten"
+        );
+    }
+
+    /// §8.5: the fixed sibling requests and capability boundaries on G2.
+    fn q05_siblings(snapshot: &crate::index::ReaderSnapshot, schema: &Schema, index: &Index) {
+        use crate::search::execute::perf07f_observation as fobs;
+        let registry = AnalyzerRegistry::builtin();
+
+        // BATCH: the real two-slot batch executor.
+        {
+            use crate::contract::batch::{BatchBudget, BatchQueryRequest, PerQueryOutcome};
+            use crate::contract::budget::BudgetKind;
+            let limits = crate::contract::budget::Budgets::new()
+                .with(BudgetKind::QueriesPerBatch, 2)
+                .expect("queries per batch")
+                .with(BudgetKind::BatchAggregate, 1_000_000_000)
+                .expect("batch aggregate")
+                .with(BudgetKind::BatchMemoryBytes, 1_000_000_000)
+                .expect("batch memory")
+                .with(BudgetKind::BatchResponseBytes, 1_000_000_000)
+                .expect("batch response");
+            let policy = crate::contract::budget::BudgetPolicy::new(
+                limits.clone(),
+                Budgets::new(),
+                Budgets::new(),
+                Budgets::new(),
+            );
+            let mut scored = crate::contract::batch::QueryRequest::new(
+                stream_request("p", QueryDemand::NoScores, 10).query,
+            );
+            scored.demand = QueryDemand::NoScores;
+            scored.sort = Sort::new(vec![SortField::new("rank", SortDirection::Asc)]);
+            scored.projection = Projection::Fields(vec![
+                "d".to_owned(),
+                "f".to_owned(),
+                "p".to_owned(),
+                "rank".to_owned(),
+            ]);
+            // A CountOnly slot requires a zero result window.
+            let mut counted = crate::contract::batch::QueryRequest::new(
+                stream_request("p", QueryDemand::CountOnly, 0).query,
+            );
+            counted.demand = QueryDemand::CountOnly;
+            counted.top_k = TopK { limit: 0 };
+            counted.projection = Projection::Fields(Vec::new());
+            let batch = BatchQueryRequest::new(
+                vec![scored, counted],
+                None,
+                BatchBudget::new(2).with_limits(limits),
+            );
+            fobs::reset();
+            let response = crate::search::batch::execute_batch(
+                snapshot,
+                schema,
+                &registry,
+                SearchLimits::default(),
+                &batch,
+                &policy,
+                &crate::contract::capability::CapabilitySet::new(),
+                &NeverCancel,
+            )
+            .expect("batch request");
+            let results = response.results();
+            assert_eq!(results.len(), 2, "two batch slots");
+            let mut totals = Vec::new();
+            for (index, outcome) in results.iter().enumerate() {
+                match outcome {
+                    PerQueryOutcome::Success(slot) => {
+                        assert_eq!(slot.total_hits, 253, "batch slot {index} total");
+                        totals.push(slot.total_hits);
+                    }
+                    other => panic!("batch slot {index}: expected success, got {other:?}"),
+                }
+            }
+            assert_eq!(totals, vec![253, 253], "both slots match the exact total");
+            match &results[0] {
+                PerQueryOutcome::Success(slot) => {
+                    assert_eq!(slot.hits.len(), 10, "slot 0 page");
+                    assert_eq!(
+                        slot.hits
+                            .iter()
+                            .map(|hit| hit.key.as_str().to_owned())
+                            .collect::<Vec<_>>(),
+                        vec![
+                            "doc-0257", "doc-0254", "doc-0253", "doc-0252", "doc-0251", "doc-0250",
+                            "doc-0249", "doc-0248", "doc-0247", "doc-0246"
+                        ],
+                        "slot 0 first ten"
+                    );
+                    let view = q05_view("g2", 2);
+                    for (hit, &id) in slot.hits.iter().zip(&view.ids[..10]) {
+                        assert_eq!(hit.score, None, "slot 0 scoreless");
+                        assert_eq!(hit.fields, q05_fields(&view, id), "slot 0 literal fields");
+                    }
+                    assert!(slot.aggregation.is_none(), "slot 0 aggregate");
+                    assert!(slot.next_cursor.is_none(), "naked batch has no cursor");
+                }
+                other => panic!("slot 0: {other:?}"),
+            }
+            match &results[1] {
+                PerQueryOutcome::Success(slot) => {
+                    assert!(slot.hits.is_empty(), "slot 1 no hits");
+                    assert!(slot.next_cursor.is_none(), "slot 1 no cursor");
+                    assert!(slot.aggregation.is_none(), "slot 1 aggregate");
+                }
+                other => panic!("slot 1: {other:?}"),
+            }
+            assert_no_bounded_execution("BATCH");
+        }
+
+        // AGG: retained Count aggregation over the same G2 snapshot.
+        {
+            use crate::contract::aggregation::{Aggregate, Aggregation, AggregationMetricValue};
+            let aggregation = Aggregation {
+                aggregates: vec![Aggregate::count()],
+                ..Aggregation::default()
+            };
+            let request =
+                UnifiedRequest::count_only(stream_request("p", QueryDemand::CountOnly, 0).query);
+            let searcher =
+                UnifiedSearcher::new(snapshot, schema, &registry, SearchLimits::default());
+            let mut meter = crate::search::batch_meter::BatchExecutionMeter::new(
+                1_000_000_000,
+                1_000_000_000,
+                1_000_000_000,
+            );
+            fobs::reset();
+            let (response, retained) = searcher
+                .search_with_batch_aggregation_retained(
+                    &request,
+                    Some(&aggregation),
+                    &Budgets::new(),
+                    &NeverCancel,
+                    &mut meter,
+                )
+                .expect("aggregation search");
+            assert_eq!(response.total_hits, 253, "AGG total");
+            assert_eq!(response.generation, Some(2), "AGG generation");
+            assert_eq!(response.view_ordinal, 0, "AGG view");
+            assert!(response.hits.is_empty(), "AGG no hits");
+            assert!(response.next_cursor.is_none(), "AGG no cursor");
+            let groups = response
+                .aggregation
+                .as_ref()
+                .expect("AGG result")
+                .groups
+                .as_slice();
+            assert_eq!(groups.len(), 1, "AGG exactly one group");
+            assert_eq!(groups[0].key, vec![0u8], "AGG canonical empty key");
+            assert!(groups[0].components.is_empty(), "AGG no components");
+            assert!(groups[0].frequencies.is_none(), "AGG no frequencies");
+            assert_eq!(
+                groups[0].metrics,
+                vec![AggregationMetricValue::Count(253)],
+                "AGG exact Count(253)"
+            );
+            assert!(retained > 0, "AGG retained bytes are positive");
+            meter.memory.release_memory(retained).expect("release");
+            assert_eq!(
+                meter.memory.current(),
+                0,
+                "AGG retained memory returns to zero"
+            );
+            assert_no_bounded_execution("AGG");
+        }
+
+        // LEX: the direct relevance API.
+        fobs::reset();
+        let lexical = crate::search::LexicalSearcher::new(
+            snapshot,
+            schema,
+            &registry,
+            SearchLimits::default(),
+        )
+        .search(
+            &Query::Term {
+                field: "p".to_owned(),
+                value: FieldValue::Text("common".to_owned()),
+            },
+            TopK { limit: 3 },
+            &Budgets::new(),
+            &NeverCancel,
+        )
+        .expect("lexical search");
+        assert_eq!(lexical.total_hits, 253, "LEX total");
+        assert_eq!(lexical.generation, Some(2));
+        assert_eq!(lexical.view_ordinal, 0);
+        assert_eq!(
+            lexical
+                .hits
+                .iter()
+                .map(|hit| hit.key.as_str().to_owned())
+                .collect::<Vec<_>>(),
+            vec!["doc-0002", "doc-0005", "doc-0008"],
+            "LEX relevance order"
+        );
+        for hit in &lexical.hits {
+            let id: u64 = hit
+                .key
+                .as_str()
+                .trim_start_matches("doc-")
+                .parse()
+                .expect("id");
+            let expected = crate::search::perf07f_support::bm25_oracle(3, 3, 253, 254, 508);
+            assert_eq!(
+                hit.score.to_bits(),
+                expected.to_bits(),
+                "LEX score bits for doc-{id:04}"
+            );
+        }
+        assert_no_bounded_execution("LEX");
+
+        // SELECT: exact and refusing complete-key selection.
+        fobs::reset();
+        let searcher = UnifiedSearcher::new(snapshot, schema, &registry, SearchLimits::default());
+        match searcher
+            .select_keys(
+                &Query::Term {
+                    field: "p".to_owned(),
+                    value: FieldValue::Text("common".to_owned()),
+                },
+                253,
+                &Budgets::new(),
+                &NeverCancel,
+            )
+            .expect("select exact")
+        {
+            crate::search::CompleteKeySelection::Complete(keys) => {
+                assert_eq!(keys.len(), 253, "SELECT exact count");
+                let ids: Vec<u64> = keys
+                    .iter()
+                    .map(|key| key.as_str().trim_start_matches("doc-").parse().expect("id"))
+                    .collect();
+                let mut expected: Vec<u64> =
+                    (1..=254u64).filter(|id| !matches!(id, 127 | 128)).collect();
+                expected.push(257);
+                expected.sort_unstable();
+                assert_eq!(ids, expected, "SELECT ascending complete keys");
+                assert!(!ids.contains(&0), "key0 is live but does not match common");
+                for excluded in [127u64, 128, 255, 256] {
+                    assert!(!ids.contains(&excluded), "deleted id excluded");
+                }
+            }
+            other => panic!("expected a complete selection, got {other:?}"),
+        }
+        assert_no_bounded_execution("SELECT exact");
+        fobs::reset();
+        match searcher
+            .select_keys(
+                &Query::Term {
+                    field: "p".to_owned(),
+                    value: FieldValue::Text("common".to_owned()),
+                },
+                252,
+                &Budgets::new(),
+                &NeverCancel,
+            )
+            .expect("select refusal")
+        {
+            crate::search::CompleteKeySelection::LimitExceeded { limit, matched } => {
+                assert_eq!((limit, matched), (252, 253), "SELECT refusal payload");
+            }
+            other => panic!("expected LimitExceeded, got {other:?}"),
+        }
+        assert_no_bounded_execution("SELECT refusal");
+
+        // CAP-DOCS: true Docs cannot be scored.
+        fobs::reset();
+        let docs_legacy = q02_request(10, true, QueryDemand::Legacy);
+        let docs_legacy = UnifiedRequest {
+            sort: docs_legacy.sort.clone(),
+            projection: docs_legacy.projection.clone(),
+            ..UnifiedRequest::new(
+                Query::Term {
+                    field: "d".to_owned(),
+                    value: FieldValue::Text("common".to_owned()),
+                },
+                TopK { limit: 10 },
+            )
+        };
+        match searcher.search(&docs_legacy, &Budgets::new(), &NeverCancel) {
+            Err(SearchError::Query(crate::contract::error::QueryError::InvalidQuery(
+                crate::contract::error::InvalidQueryReason::UnsupportedPostingsDetail {
+                    field,
+                    required,
+                    available,
+                },
+            ))) => {
+                assert_eq!(field, "d");
+                assert_eq!(
+                    required,
+                    crate::contract::schema::PostingsDetail::DocsAndFreqs
+                );
+                assert_eq!(available, crate::contract::schema::PostingsDetail::Docs);
+            }
+            other => panic!("CAP-DOCS: expected the capability error, got {other:?}"),
+        }
+        assert_no_bounded_execution("CAP-DOCS");
+
+        // CAP-PHRASE: fields d/f x three demands.
+        for field in ["d", "f"] {
+            let available = if field == "d" {
+                crate::contract::schema::PostingsDetail::Docs
+            } else {
+                crate::contract::schema::PostingsDetail::DocsAndFreqs
+            };
+            for demand in [
+                QueryDemand::Legacy,
+                QueryDemand::NoScores,
+                QueryDemand::CountOnly,
+            ] {
+                let phrase = Query::Phrase {
+                    field: field.to_owned(),
+                    terms: vec!["common".to_owned(), "common".to_owned()],
+                };
+                let request = if demand == QueryDemand::CountOnly {
+                    UnifiedRequest::count_only(phrase)
+                } else {
+                    let mut request = q02_request(10, true, demand);
+                    request.query = phrase;
+                    request
+                };
+                fobs::reset();
+                match searcher.search(&request, &Budgets::new(), &NeverCancel) {
+                    Err(SearchError::Query(crate::contract::error::QueryError::InvalidQuery(
+                        crate::contract::error::InvalidQueryReason::UnsupportedPostingsDetail {
+                            field: actual_field,
+                            required,
+                            available: actual_available,
+                        },
+                    ))) => {
+                        assert_eq!(actual_field, field);
+                        assert_eq!(required, crate::contract::schema::PostingsDetail::Positions);
+                        assert_eq!(actual_available, available);
+                    }
+                    other => panic!("CAP-PHRASE {field} {demand:?}: got {other:?}"),
+                }
+                assert_no_bounded_execution(&format!("CAP-PHRASE {field} {demand:?}"));
+            }
+        }
+        let _ = index;
+    }
+
+    /// Q05: exact G1 -> G2 -> compact -> held-PIT lifecycle and siblings.
+    #[test]
+    fn perf07f_q05_pit_demand_and_sibling_preservation() {
+        q05_lifecycle();
+    }
+}

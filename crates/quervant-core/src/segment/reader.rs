@@ -53,7 +53,9 @@ use super::metadata::{
     element_bytes,
 };
 use super::norms::{FieldNorms, FieldNormsReader};
-use super::postings::{DocIdPostingsReader, PostingsReader, PostingsValidationCache};
+use super::postings::{
+    DocFreqPostingsReader, DocIdPostingsReader, PostingsReader, PostingsValidationCache,
+};
 use super::remap::DocRemap;
 use super::schema::{CodecField, CodecSchema};
 use super::spatial::{SpatialField, SpatialIndex, SpatialNode};
@@ -285,6 +287,112 @@ impl Drop for KeyFingerprintBuildGuard<'_> {
     }
 }
 
+/// PERF-07-F test-only one-shot hook for the deterministic D07 interleaving.
+///
+/// The callback runs exactly once, between the preliminary exact-completed-extent
+/// lookup and the real checked opener/conversion inside
+/// [`SegmentReader::prepared_doc_freq_for_streaming`]. It exists only in test
+/// builds, is taken out of its `RefCell` before invocation, and never changes the
+/// opener, lock policy or cursor mode.
+#[cfg(test)]
+pub(crate) mod perf07f_final_miss {
+    use std::cell::RefCell;
+
+    type Callback = Box<dyn FnOnce()>;
+
+    thread_local! {
+        static PENDING: RefCell<Option<Callback>> = const { RefCell::new(None) };
+    }
+
+    /// Scoped arm that restores the previous pending callback on drop.
+    pub(crate) struct Scope {
+        previous: Option<Callback>,
+    }
+
+    impl Scope {
+        pub(crate) fn arm(callback: impl FnOnce() + 'static) -> Self {
+            let previous = PENDING.with(|cell| cell.borrow_mut().replace(Box::new(callback)));
+            Self { previous }
+        }
+    }
+
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            let previous = self.previous.take();
+            PENDING.with(|cell| *cell.borrow_mut() = previous);
+        }
+    }
+
+    pub(crate) fn fire() {
+        let callback = PENDING.with(|cell| cell.borrow_mut().take());
+        if let Some(callback) = callback {
+            callback();
+        }
+    }
+}
+
+/// PERF-07-F test-only forced document-key fingerprint override.
+///
+/// This exists solely so a test can create the prescribed forced hash collision
+/// between two documents whose bytes differ. It never changes key bytes, offsets
+/// or identity: only the retained 64-bit prefilter value is replaced, so the
+/// duplicate decision still has to borrow and compare the full raw key. Compiled
+/// out of every non-test build.
+#[cfg(test)]
+pub(crate) mod b3_forced_hash {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static OVERRIDES: RefCell<Vec<(String, u64)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Clear every forced override for this thread.
+    #[allow(dead_code)] // Used by scoped arms that do not go through `Scope`.
+    pub(crate) fn reset() {
+        OVERRIDES.with(|cell| cell.borrow_mut().clear());
+    }
+
+    /// Force `key` to retain `hash`.
+    /// Scoped arm that restores the previous override set on drop.
+    pub(crate) struct Scope {
+        previous: Vec<(String, u64)>,
+    }
+
+    impl Scope {
+        pub(crate) fn arm(overrides: &[(&str, u64)]) -> Self {
+            let previous = OVERRIDES.with(|cell| cell.borrow().clone());
+            for (key, hash) in overrides {
+                set(key, *hash);
+            }
+            Self { previous }
+        }
+    }
+
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            let previous = std::mem::take(&mut self.previous);
+            OVERRIDES.with(|cell| *cell.borrow_mut() = previous);
+        }
+    }
+
+    pub(crate) fn set(key: &str, hash: u64) {
+        OVERRIDES.with(|cell| {
+            let mut overrides = cell.borrow_mut();
+            overrides.retain(|(existing, _)| existing != key);
+            overrides.push((key.to_owned(), hash));
+        });
+    }
+
+    pub(crate) fn lookup(key: &str) -> Option<u64> {
+        OVERRIDES.with(|cell| {
+            cell.borrow()
+                .iter()
+                .find(|(existing, _)| existing == key)
+                .map(|(_, hash)| *hash)
+        })
+    }
+}
+
 /// Validate one already-offset DOC_KEYS record and return its exact runtime hash.
 fn hash_one_doc_key(body: &[u8], offsets: &ValidatedOffsets, doc_id: u64) -> SegmentResult<u64> {
     let range = offsets.range(doc_id)?;
@@ -300,6 +408,10 @@ fn hash_one_doc_key(body: &[u8], offsets: &ValidatedOffsets, doc_id: u64) -> Seg
         });
     }
     bytes.expect_end("doc keys")?;
+    #[cfg(test)]
+    if let Some(forced) = b3_forced_hash::lookup(key_ref) {
+        return Ok(forced);
+    }
     Ok(runtime_doc_key_hash(key_ref))
 }
 
@@ -1035,8 +1147,7 @@ impl VerifiedSegmentState {
             return Ok(true);
         }
         #[cfg(test)]
-        if super::stored_blocks::FAIL_STORED_BLOCKS_BUILD.load(std::sync::atomic::Ordering::SeqCst)
-        {
+        if super::stored_blocks::fail_stored_blocks_build() {
             panic!("injected STORED v2 certificate failure");
         }
         let Some(access_budget) = self.access_budget.as_ref() else {
@@ -1339,6 +1450,25 @@ impl SegmentReader {
     pub fn open(bytes: Vec<u8>, limits: SegmentLimits) -> SegmentResult<Self> {
         let shared = VerifiedSegmentState::validate(Arc::new(bytes), limits)?;
         Ok(Self::from_shared(shared))
+    }
+
+    /// PERF-07-F test-only: open arbitrary container bytes with an access
+    /// budget so the production proof cache, key-identity directory and prepared
+    /// live views are all available to the private bounded-evaluator bodies.
+    ///
+    /// Never compiled outside tests; it adds no production behaviour.
+    #[cfg(test)]
+    pub(crate) fn open_with_test_access_budget(bytes: Vec<u8>, cap: u64) -> SegmentResult<Self> {
+        let budget = MetadataBudget::new(cap);
+        let generous = MetadataBudget::new(u64::MAX / 4);
+        let mut state = VerifiedSegmentState::build_cached(
+            Arc::new(bytes),
+            SegmentLimits::default(),
+            &generous,
+        )?
+        .expect("admitted");
+        Arc::get_mut(&mut state).expect("unique").access_budget = Some(budget);
+        Ok(Self::from_shared(state))
     }
 
     /// Read an entire segment from a `Directory` with bounded positional reads.
@@ -1907,6 +2037,150 @@ impl SegmentReader {
             offsets,
             hashes,
         }))
+    }
+
+    /// PERF-07-F test-only: `(occupancy, next, capacity)` of the postings
+    /// validation FIFO, or `None` when the table is not `Ready`.
+    #[cfg(test)]
+    pub(crate) fn postings_validation_fifo(&self) -> Option<(usize, usize, usize)> {
+        match self.shared.postings_validation.snapshot() {
+            super::postings::PostingsValidationSnapshot::Ready {
+                keys,
+                next,
+                capacity,
+            } => Some((keys.len(), next, capacity)),
+            _ => None,
+        }
+    }
+
+    /// PERF-07-F test-only: run `f` while holding the key-fingerprint lock.
+    #[cfg(test)]
+    pub(crate) fn with_key_fingerprint_lock<R>(&self, f: impl FnOnce() -> R) -> R {
+        let guard = self
+            .shared
+            .key_fingerprints
+            .state
+            .lock()
+            .expect("key fingerprint lock");
+        let result = f();
+        drop(guard);
+        result
+    }
+
+    /// PERF-07-F test-only: leave the key-fingerprint mutex permanently poisoned.
+    #[cfg(test)]
+    pub(crate) fn poison_key_fingerprint_lock(&self) {
+        let state = &self.shared.key_fingerprints.state;
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = state.lock().expect("key fingerprint lock");
+            panic!("PERF07F poison key fingerprint lock");
+        }));
+        assert!(state.is_poisoned(), "the fingerprint mutex is poisoned");
+    }
+
+    /// PERF-07-F test-only: run `f` while holding the postings-validation lock.
+    #[cfg(test)]
+    pub(crate) fn with_postings_validation_lock<R>(&self, f: impl FnOnce() -> R) -> R {
+        self.shared.postings_validation.with_state_lock(f)
+    }
+
+    /// PERF-07-F test-only: leave the postings-validation mutex poisoned.
+    #[cfg(test)]
+    pub(crate) fn poison_postings_validation_lock(&self) {
+        self.shared.postings_validation.poison_lock();
+    }
+
+    /// PERF-07-F: nonblocking peek at an already `Ready` key-identity directory.
+    ///
+    /// This is the pure predicate form of [`Self::bind_key_identity`]: it borrows
+    /// the existing `DOC_KEYS` body, requires an already initialized validated
+    /// offset directory, takes one non-blocking look at the existing fingerprint
+    /// cache and accepts only [`KeyFingerprintState::Ready`]. Every other state
+    /// (`Empty`, `Building`, `Unavailable`, contention, poison, a missing access
+    /// account, a missing/absent offset cell or a size mismatch) returns `None`.
+    ///
+    /// No initialization, hash computation, UTF-8 scan, allocation, cancellation
+    /// poll or public error happens here. `None` is an admission miss, never an
+    /// assertion about the document keys.
+    pub(crate) fn ready_key_identity(&self) -> Option<BoundKeyIdentity<'_>> {
+        let body = self.body(SectionKind::DocKeys)?;
+        let shared = &self.shared;
+        let offsets = shared.key_offsets.get()?.as_ref()?;
+        let state = shared.key_fingerprints.state.try_lock().ok()?;
+        let KeyFingerprintState::Ready(hashes) = &*state else {
+            return None;
+        };
+        let count = usize::try_from(shared.doc_count).ok()?;
+        if offsets.ends.len().checked_sub(1) != Some(count) {
+            return None;
+        }
+        if hashes.hashes.len() != count {
+            return None;
+        }
+        let hashes = Arc::clone(hashes);
+        drop(state);
+        Some(BoundKeyIdentity {
+            body,
+            offsets,
+            hashes,
+        })
+    }
+
+    /// PERF-07-F: prepare a fresh certified document/frequency cursor for bounded
+    /// streaming admission.
+    ///
+    /// Admission requires all of: a `Positions` schema detail, an eligible
+    /// verified postings family (split, adaptive or the E detail family), an
+    /// owner metadata account, a dictionary entry and an exact completed
+    /// postings-validation extent for that entry. Only then does the existing
+    /// checked opener run, and only a fresh certified cursor is returned.
+    ///
+    /// The final conversion performs its normal nonblocking cache lookup and
+    /// freezes the mode, so an eviction/contention race between the preliminary
+    /// presence check and the conversion is an ordinary `None`. A miss here is an
+    /// admission miss: the canonical executor must run and surface its own
+    /// authoritative error. It never means an empty posting list.
+    pub(crate) fn prepared_doc_freq_for_streaming(
+        &self,
+        field_id: u32,
+        term: &str,
+    ) -> Option<DocFreqPostingsReader<'_>> {
+        // Only a positional field has positions that an owner proof can omit.
+        let field = self.shared.schema.field(field_id)?;
+        if field.postings_detail != PostingsDetail::Positions {
+            return None;
+        }
+        // Legacy interleaving always decodes positions adjacent to the
+        // document/frequency records, so it is never certifiable.
+        let eligible_family = self.shared.has_postings_detail()
+            || self
+                .shared
+                .required
+                .contains(&(FEATURE_ADAPTIVE_POSTINGS, 1))
+            || self.shared.required.contains(&(FEATURE_SPLIT_POSTINGS, 1));
+        if !eligible_family {
+            return None;
+        }
+        // An owner-bound proof needs the optional metadata account.
+        self.shared.access_budget.as_ref()?;
+        let dictionary = self.shared.dictionary.as_ref()?;
+        let entry = dictionary.lookup(field_id, term)?;
+        if !self.shared.postings_validation.contains_completed_extent(
+            entry.postings_offset,
+            entry.postings_length,
+            entry.doc_freq,
+        ) {
+            return None;
+        }
+        // PERF-07-F test-only: a deterministic interleaving point between the
+        // preliminary hit above and the final frozen conversion below.
+        #[cfg(test)]
+        perf07f_final_miss::fire();
+        // The existing checked opener stays authoritative; any failure is an
+        // admission miss so the canonical path reports its own typed error.
+        let reader = self.open_postings_entry(entry).ok()?;
+        let cursor = reader.into_doc_freq();
+        cursor.is_certified_for_streaming().then_some(cursor)
     }
 
     /// Lazily decode and cache the live-doc bitmap.
@@ -3463,7 +3737,7 @@ mod stored_blocks_reader_tests {
     fn state_with_budget(bytes: Vec<u8>, budget: Arc<MetadataBudget>) -> Arc<VerifiedSegmentState> {
         let mut state = VerifiedSegmentState::validate(Arc::new(bytes), SegmentLimits::default())
             .expect("state");
-        Arc::get_mut(&mut state).expect("unique").access_budget = Some(budget);
+        Arc::get_mut(&mut state).expect("unique").access_budget = Some(budget.clone());
         state
     }
 
@@ -3694,16 +3968,106 @@ mod stored_blocks_reader_tests {
         let bytes = v2_bytes(300);
         let (state, _budget) = admitted_state(bytes);
         let reader = SegmentReader::from_shared(Arc::clone(&state));
-        crate::segment::stored_blocks::set_fail_stored_blocks_build(true);
+        // The guard is armed on this thread only and restores on unwinding.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _fault = crate::segment::stored_blocks::StoredBlocksBuildFaultGuard::new(true);
             let _ = reader.stored_docs_selected(&[0]);
         }));
-        crate::segment::stored_blocks::set_fail_stored_blocks_build(false);
         assert!(result.is_err());
         assert_eq!(state.stored_blocks_state(), None);
         // The initialization mutex is poisoned: retry fails closed, no cert.
         assert!(reader.stored_docs_selected(&[0]).is_err());
         assert_eq!(state.stored_blocks_state(), None);
+    }
+
+    /// The STORED-blocks fault is thread-local, nests, and restores on unwind.
+    ///
+    /// A worker thread must complete a real selected read while the parent is
+    /// armed; the parent must then observe the injected panic through the real
+    /// reader path and recover a working owner after unwinding.
+    #[test]
+    fn stored_blocks_fault_scope_is_thread_local_and_restores() {
+        let _serial = serial();
+        let bytes = v2_bytes(300);
+        let expected_ids = [0u64, 299];
+        let expected_keys = ["v000000", "v000299"];
+        // Every healthy read must return exactly these physical rows in this order.
+        let assert_rows = |selected: &[(u64, StoredRecord)], context: &str| {
+            assert_eq!(selected.len(), 2, "{context}: two rows");
+            for ((doc_id, row), (want_id, want_key)) in selected
+                .iter()
+                .zip(expected_ids.iter().zip(expected_keys.iter()))
+            {
+                assert_eq!(doc_id, want_id, "{context}: physical doc id");
+                assert_eq!(row.key.as_str(), *want_key, "{context}: logical key");
+                assert!(
+                    row.fields.is_empty(),
+                    "{context}: key-only fixture document"
+                );
+            }
+        };
+
+        // The parent owner that will be poisoned. It must stay uninitialized until
+        // the injected panic, so every other read uses an independent owner.
+        let (parent_state, _parent_budget) = admitted_state(bytes.clone());
+        let parent = SegmentReader::from_shared(Arc::clone(&parent_state));
+
+        let injected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _outer = crate::segment::stored_blocks::StoredBlocksBuildFaultGuard::new(true);
+            {
+                // A nested disabled scope restores the armed outer value on drop.
+                let _inner = crate::segment::stored_blocks::StoredBlocksBuildFaultGuard::new(false);
+                let (nested_state, _nested_budget) = admitted_state(bytes.clone());
+                let nested = SegmentReader::from_shared(Arc::clone(&nested_state));
+                let selected = nested
+                    .stored_docs_selected(&[0, 299])
+                    .expect("nested disabled scope reads");
+                assert_rows(&selected, "nested disabled scope");
+                assert_eq!(nested_state.stored_blocks_state(), Some(true));
+            }
+            // Dropping the inner guard restored the armed outer value.
+            assert!(
+                crate::segment::stored_blocks::fail_stored_blocks_build(),
+                "the inner guard restored the armed outer value"
+            );
+            // The outer guard is armed again: a worker thread is unaffected.
+            std::thread::scope(|scope| {
+                let worker_bytes = bytes.clone();
+                scope
+                    .spawn(move || {
+                        let (worker_state, _worker_budget) = admitted_state(worker_bytes);
+                        let worker = SegmentReader::from_shared(Arc::clone(&worker_state));
+                        let selected = worker
+                            .stored_docs_selected(&[0, 299])
+                            .expect("worker thread reads while the parent is armed");
+                        assert_rows(&selected, "worker thread");
+                        assert_eq!(worker_state.stored_blocks_state(), Some(true));
+                    })
+                    .join()
+                    .expect("worker thread must succeed with a thread-local fault");
+            });
+            // The parent's original, still-uninitialized owner must panic.
+            let _ = parent.stored_docs_selected(&[0]);
+        }));
+
+        let payload = injected.expect_err("the parent must observe the injected panic");
+        let message = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("");
+        assert_eq!(message, "injected STORED v2 certificate failure");
+        // Unwinding restored the parent hook and left the parent owner poisoned.
+        assert!(!crate::segment::stored_blocks::fail_stored_blocks_build());
+        assert!(parent.stored_docs_selected(&[0]).is_err());
+        assert_eq!(parent_state.stored_blocks_state(), None);
+
+        // A fresh owner on the same thread publishes normally through the reader.
+        let (fresh_state, _fresh_budget) = admitted_state(bytes);
+        let fresh = SegmentReader::from_shared(Arc::clone(&fresh_state));
+        let selected = fresh.stored_docs_selected(&[0, 299]).expect("fresh owner");
+        assert_rows(&selected, "fresh owner after unwind");
+        assert_eq!(fresh_state.stored_blocks_state(), Some(true));
     }
 }
 
@@ -6106,7 +6470,7 @@ mod b3_key_identity_tests {
         )
         .expect("candidate")
         .expect("admitted");
-        Arc::get_mut(&mut state).expect("unique").access_budget = Some(budget);
+        Arc::get_mut(&mut state).expect("unique").access_budget = Some(budget.clone());
         state
     }
 
@@ -8432,7 +8796,7 @@ mod perf07b_tests {
     fn isolated_owner(bytes: Vec<u8>, budget: Arc<MetadataBudget>) -> Arc<VerifiedSegmentState> {
         let mut state = VerifiedSegmentState::validate(Arc::new(bytes), SegmentLimits::default())
             .expect("validated state");
-        Arc::get_mut(&mut state).expect("unique").access_budget = Some(budget);
+        Arc::get_mut(&mut state).expect("unique").access_budget = Some(budget.clone());
         state
     }
 
@@ -9891,5 +10255,737 @@ mod perf07b_tests {
             warm.position_bytes, 0,
             "PERF07B R01 warm positional bytes must be zero"
         );
+    }
+}
+
+/// PERF-07-F: certified-streaming admission histories.
+#[cfg(test)]
+mod perf07f_tests {
+    use super::*;
+    use crate::analysis::NeverCancel;
+    use crate::search::perf07f_support::{Family, open_reader};
+    use crate::segment::postings::perf07b_observation;
+
+    fn budgeted_reader(bytes: Vec<u8>, cap: u64) -> SegmentReader {
+        let budget = MetadataBudget::new(cap);
+        let generous = MetadataBudget::new(u64::MAX / 4);
+        let mut state = VerifiedSegmentState::build_cached(
+            Arc::new(bytes),
+            SegmentLimits::default(),
+            &generous,
+        )
+        .expect("candidate")
+        .expect("admitted");
+        Arc::get_mut(&mut state).expect("unique").access_budget = Some(budget.clone());
+        SegmentReader::from_shared(state)
+    }
+
+    fn tag_field(reader: &SegmentReader) -> u32 {
+        reader.schema().field_id("tag").expect("tag field")
+    }
+
+    /// Drain one ordinary document/frequency traversal to authoritative EOF so
+    /// the owner may publish its completed-validation proof.
+    fn warm_proof(reader: &SegmentReader) {
+        let id = tag_field(reader);
+        let mut rows = 0u64;
+        let docs = reader
+            .schema()
+            .field(id)
+            .is_some_and(|field| field.postings_detail == PostingsDetail::Docs);
+        if docs {
+            let mut cursor = reader
+                .doc_ids(id, "common")
+                .expect("doc ids open")
+                .expect("term present");
+            while cursor
+                .next_with(&NeverCancel)
+                .expect("clean traversal")
+                .is_some()
+            {
+                rows += 1;
+            }
+        } else {
+            let mut cursor = reader
+                .postings(id, "common")
+                .expect("postings open")
+                .expect("term present")
+                .into_doc_freq();
+            while cursor
+                .next_with(&NeverCancel)
+                .expect("clean traversal")
+                .is_some()
+            {
+                rows += 1;
+            }
+        }
+        assert!(rows > 0);
+    }
+
+    /// The full reader-work witness tuple captured around a pure Ready peek.
+    type PeekActivity = (
+        [u64; 6],
+        perf07a_observation::Counts,
+        perf07b_observation::Counts,
+        (u64, u64),
+        Option<u64>,
+        Option<usize>,
+    );
+
+    /// A pure Ready peek must leave every available reader-work witness and the
+    /// metadata account unchanged. No cancellation object enters the peek API.
+    fn peek_activity(reader: &SegmentReader) -> PeekActivity {
+        (
+            [
+                b3_build_attempts(),
+                b3_directory_builds(),
+                b3_meta_reads(),
+                b3_raw_key_borrows(),
+                b3_preflight_fallbacks(),
+                b3_cache_wait_starts(),
+            ],
+            perf07a_observation::counts(),
+            perf07b_observation::counts(),
+            crate::segment::docs_postings::perf07e_observation::counts(),
+            reader.shared_state().access_budget_used(),
+            reader.shared_state().key_offsets_ptr(),
+        )
+    }
+
+    /// R03: cold -> complete -> warm proof admission, marker families, fresh vs
+    /// consumed cursors, distinct owners and every optional refusal.
+    #[test]
+    fn perf07f_r03_certified_and_fallback_histories() {
+        // Cold: no proof and no identity are admitted, and neither probe
+        // initializes the lazy B3 directory.
+        let bytes = crate::search::perf07f_support::count_segment(Family::EPos, 40);
+        let reader = budgeted_reader(bytes.clone(), u64::MAX / 4);
+        let id = tag_field(&reader);
+        assert!(
+            reader
+                .prepared_doc_freq_for_streaming(id, "common")
+                .is_none()
+        );
+        assert!(reader.ready_key_identity().is_none());
+        assert_eq!(
+            reader.shared_state().key_offsets_state(),
+            None,
+            "no eager offset init"
+        );
+        assert_eq!(
+            reader.shared_state().key_fingerprints_state_code(),
+            0,
+            "no eager fingerprint init"
+        );
+
+        // A frequency-only or docs field is never certifiable.
+        let docs = budgeted_reader(
+            crate::search::perf07f_support::count_segment(Family::EDocs, 8),
+            u64::MAX / 4,
+        );
+        let docs_id = tag_field(&docs);
+        crate::segment::docs_postings::perf07e_observation::reset();
+        perf07b_observation::reset();
+        warm_proof(&docs);
+        assert!(
+            docs.prepared_doc_freq_for_streaming(docs_id, "common")
+                .is_none(),
+            "a Docs field has no certifiable positional extent"
+        );
+        assert_eq!(
+            crate::segment::docs_postings::perf07e_observation::counts().1,
+            0,
+            "Docs warm traversal and refusal perform no frequency decoding"
+        );
+        assert_eq!(
+            perf07b_observation::counts(),
+            perf07b_observation::Counts::default(),
+            "Docs has no positional reads or B-cache activity"
+        );
+
+        // A legacy interleaved positional owner is never certifiable either.
+        let legacy = budgeted_reader(
+            crate::search::perf07f_support::count_segment(Family::LegacyPos, 8),
+            u64::MAX / 4,
+        );
+        let legacy_id = tag_field(&legacy);
+        warm_proof(&legacy);
+        assert!(
+            legacy
+                .prepared_doc_freq_for_streaming(legacy_id, "common")
+                .is_none(),
+            "legacy interleaving always decodes positions"
+        );
+
+        // Warm proof on the adaptive positional owner.
+        perf07b_observation::reset();
+        let reader = budgeted_reader(bytes.clone(), u64::MAX / 4);
+        let id = tag_field(&reader);
+        warm_proof(&reader);
+        let counts = perf07b_observation::counts();
+        assert_eq!(counts.fully_validated_finishes, 1, "{counts:?}");
+        assert_eq!(counts.inserted_keys, 1, "{counts:?}");
+
+        let fresh = reader
+            .prepared_doc_freq_for_streaming(id, "common")
+            .expect("warm proof admitted");
+        assert!(fresh.is_certified_for_streaming());
+
+        // A consumed cursor is no longer a fresh streaming cursor.
+        let mut consumed = reader
+            .prepared_doc_freq_for_streaming(id, "common")
+            .expect("second fresh cursor");
+        assert!(consumed.is_certified_for_streaming());
+        let _ = consumed.next_with(&NeverCancel).expect("one row");
+        assert!(!consumed.is_certified_for_streaming(), "consumed cursor");
+
+        // A cursor interrupted by cancellation never qualifies.
+        let mut interrupted = reader
+            .prepared_doc_freq_for_streaming(id, "common")
+            .expect("third fresh cursor");
+        let flag = crate::analysis::CancellationFlag::new();
+        flag.cancel();
+        let _ = interrupted.next_with(&flag).expect_err("cancelled");
+        assert!(!interrupted.is_certified_for_streaming());
+
+        // Equal bytes in a distinct owner do not inherit the proof.
+        let other = budgeted_reader(bytes.clone(), u64::MAX / 4);
+        let other_id = tag_field(&other);
+        assert!(
+            other
+                .prepared_doc_freq_for_streaming(other_id, "common")
+                .is_none(),
+            "a proof is owner-bound, never byte-bound"
+        );
+
+        // Force-validation disables certified admission on an otherwise warm owner.
+        {
+            let _guard = perf07b_observation::ForceValidationGuard::arm();
+            assert!(
+                reader
+                    .prepared_doc_freq_for_streaming(id, "common")
+                    .is_none(),
+                "forced ordinary validation refuses certified streaming"
+            );
+        }
+        // A zero metadata account has no proof cache at all.
+        let unbudgeted = budgeted_reader(bytes.clone(), 0);
+        assert!(
+            unbudgeted
+                .prepared_doc_freq_for_streaming(tag_field(&unbudgeted), "common")
+                .is_none()
+        );
+
+        // Optional table refusal keeps the canonical path working and never
+        // fabricates a proof.
+        {
+            let refused = budgeted_reader(bytes.clone(), u64::MAX / 4);
+            let refused_id = tag_field(&refused);
+            let _guard = perf07b_observation::FaultGuard::refuse_before_table_allocate();
+            warm_proof(&refused);
+            drop(_guard);
+            assert!(
+                refused
+                    .prepared_doc_freq_for_streaming(refused_id, "common")
+                    .is_none(),
+                "a refused optional table never publishes"
+            );
+            // The canonical materialized traversal still succeeds.
+            let mut cursor = refused
+                .postings(refused_id, "common")
+                .expect("open")
+                .expect("term")
+                .into_doc_freq();
+            let mut rows = 0u64;
+            while cursor.next_with(&NeverCancel).expect("clean").is_some() {
+                rows += 1;
+            }
+            assert_eq!(rows, 40);
+        }
+
+        // B3 identity: Empty -> Ready, then contention/poison-free peek succeeds.
+        assert!(reader.ready_key_identity().is_none(), "still Empty");
+        let bound = reader
+            .bind_key_identity(&NeverCancel)
+            .expect("binder")
+            .expect("generous budget admits the directory");
+        drop(bound);
+        assert_eq!(
+            reader.shared_state().key_fingerprints_state_code(),
+            2,
+            "Ready"
+        );
+        let peek = reader.ready_key_identity().expect("Ready peek");
+        // The peek is read-only: a second peek sees the same owner directory.
+        let before = reader.shared_state().key_fingerprints_ptr();
+        let second = reader.ready_key_identity().expect("second Ready peek");
+        drop(second);
+        assert_eq!(reader.shared_state().key_fingerprints_ptr(), before);
+        drop(peek);
+
+        // A brand-new owner is Empty again.
+        let cold = budgeted_reader(bytes.clone(), u64::MAX / 4);
+        assert!(cold.ready_key_identity().is_none());
+        assert_eq!(cold.shared_state().key_fingerprints_state_code(), 0);
+
+        // Marker families 3/5/7 all admit after a warm proof.
+        // B contention: while the validation cache lock is held, the F probe's
+        // single non-blocking lookup is an ordinary miss and the canonical
+        // materialized traversal still succeeds.
+        {
+            let owner = budgeted_reader(
+                crate::search::perf07f_support::count_segment(Family::EPos, 40),
+                u64::MAX / 4,
+            );
+            let fid = tag_field(&owner);
+            warm_proof(&owner);
+            let under_contention = owner.with_postings_validation_lock(|| {
+                owner
+                    .prepared_doc_freq_for_streaming(fid, "common")
+                    .is_none()
+            });
+            assert!(
+                under_contention,
+                "B contention is an ordinary admission miss"
+            );
+            // Canonical diagnosis: the ordinary materialized traversal still runs.
+            let mut cursor = owner
+                .postings(fid, "common")
+                .expect("open")
+                .expect("term")
+                .into_doc_freq();
+            let mut rows = 0u64;
+            while cursor.next_with(&NeverCancel).expect("clean").is_some() {
+                rows += 1;
+            }
+            assert_eq!(rows, 40, "canonical traversal unaffected by contention");
+        }
+
+        // B poison: still an ordinary miss for the F probe, never recovered, and
+        // the canonical path keeps producing the authoritative result.
+        {
+            let owner = budgeted_reader(
+                crate::search::perf07f_support::count_segment(Family::EPos, 40),
+                u64::MAX / 4,
+            );
+            let fid = tag_field(&owner);
+            warm_proof(&owner);
+            owner.poison_postings_validation_lock();
+            assert!(
+                owner
+                    .prepared_doc_freq_for_streaming(fid, "common")
+                    .is_none(),
+                "B poison is an ordinary admission miss"
+            );
+            let mut cursor = owner
+                .postings(fid, "common")
+                .expect("open")
+                .expect("term")
+                .into_doc_freq();
+            let mut rows = 0u64;
+            while cursor
+                .next_with(&NeverCancel)
+                .expect("clean poisoned")
+                .is_some()
+            {
+                rows += 1;
+            }
+            assert_eq!(rows, 40, "canonical traversal survives a poisoned cache");
+        }
+
+        // B3 contention: the F peek is a miss while the fingerprint lock is held.
+        {
+            let owner = budgeted_reader(bytes.clone(), u64::MAX / 4);
+            let _ = owner
+                .bind_key_identity(&NeverCancel)
+                .expect("binder")
+                .expect("Ready directory");
+            assert!(
+                owner.ready_key_identity().is_some(),
+                "Ready before contention"
+            );
+            assert_eq!(owner.shared_state().key_offsets_state(), Some(true));
+            let before = peek_activity(&owner);
+            let under_contention = owner.with_key_fingerprint_lock(|| {
+                let missed = owner.ready_key_identity().is_none();
+                assert_eq!(peek_activity(&owner), before, "contended peek is pure");
+                missed
+            });
+            assert!(
+                under_contention,
+                "B3 contention is an ordinary admission miss"
+            );
+            assert!(
+                owner.ready_key_identity().is_some(),
+                "the Ready directory survives a transient contention"
+            );
+            assert_eq!(owner.shared_state().key_fingerprints_state_code(), 2);
+            assert_eq!(peek_activity(&owner), before, "Ready remains unchanged");
+        }
+
+        // B3 poison: the F peek misses and the authoritative binder reports its
+        // exact canonical diagnosis instead of silently falling back.
+        {
+            let owner = budgeted_reader(bytes.clone(), u64::MAX / 4);
+            owner.poison_key_fingerprint_lock();
+            assert!(
+                owner.ready_key_identity().is_none(),
+                "B3 poison is an ordinary admission miss for the F probe"
+            );
+            let poisoned = owner.bind_key_identity(&NeverCancel);
+            match poisoned {
+                Err(SegmentError::Corrupt { context, detail }) => {
+                    assert_eq!(context, "doc key identity");
+                    assert_eq!(detail, "fingerprint cache lock poisoned");
+                }
+                Err(other) => panic!("B3 poison: unexpected error {other:?}"),
+                Ok(_) => panic!("B3 poison must surface the canonical diagnosis"),
+            }
+        }
+
+        // Marker table: the five real owner/cursor histories with their actual
+        // encoded markers (3 = split, 5 = singleton compact, 7 = short compact).
+        for (family, physical, expected_marker) in [
+            (Family::SplitPos, 200usize, 3u8),
+            (Family::AdaptivePos, 1, 5),
+            (Family::AdaptivePos, 40, 7),
+            (Family::EPos, 1, 5),
+            (Family::EPos, 40, 7),
+        ] {
+            let context = format!("{}/P{physical}", family.label());
+            let owner = budgeted_reader(
+                crate::search::perf07f_support::count_segment(family, physical),
+                u64::MAX / 4,
+            );
+            let fid = tag_field(&owner);
+            let entry = owner
+                .dictionary()
+                .and_then(|dictionary| dictionary.lookup(fid, "common"))
+                .expect("common extent");
+            let start = entry.postings_offset as usize;
+            assert_eq!(
+                owner.body(SectionKind::Postings).expect("postings body")[start],
+                expected_marker,
+                "{context}: real encoded marker"
+            );
+            let expected: Vec<(u64, u64)> = (0..physical as u64)
+                .map(|doc_id| {
+                    (
+                        doc_id,
+                        crate::search::perf07f_support::fixture_frequency(doc_id),
+                    )
+                })
+                .collect();
+            // Cold F probe is None; the ordinary traversal completes and publishes.
+            assert!(
+                owner
+                    .prepared_doc_freq_for_streaming(fid, "common")
+                    .is_none(),
+                "{context}: cold probe"
+            );
+            let ordinary = {
+                let mut cursor = owner
+                    .postings(fid, "common")
+                    .expect("open")
+                    .expect("term")
+                    .into_doc_freq();
+                let mut rows = Vec::new();
+                while let Some(row) = cursor.next_with(&NeverCancel).expect("clean") {
+                    rows.push((row.doc_id, row.freq));
+                }
+                rows
+            };
+            assert_eq!(ordinary, expected, "{context}: exact ordinary pairs");
+            // The certified traversal reads no positions and publishes nothing new.
+            let mut certified = owner
+                .prepared_doc_freq_for_streaming(fid, "common")
+                .expect("warm certified cursor");
+            perf07b_observation::reset();
+            let mut rows = Vec::new();
+            while let Some(row) = certified.next_with(&NeverCancel).expect("certified") {
+                rows.push((row.doc_id, row.freq));
+            }
+            let counts = perf07b_observation::counts();
+            assert_eq!(counts.position_varints, 0, "{context}: no position reads");
+            assert_eq!(counts.position_bytes, 0, "{context}: no position bytes");
+            assert_eq!(counts.inserted_keys, 0, "{context}: no new publication");
+            assert_eq!(rows, expected, "{context}: certified pairs");
+        }
+
+        // A frequency-only family is never certifiable.
+        {
+            let owner = budgeted_reader(
+                crate::search::perf07f_support::count_segment(Family::AdaptiveFreq, 40),
+                u64::MAX / 4,
+            );
+            let fid = tag_field(&owner);
+            warm_proof(&owner);
+            assert!(
+                owner
+                    .prepared_doc_freq_for_streaming(fid, "common")
+                    .is_none(),
+                "a frequency-only family is never certifiable"
+            );
+        }
+
+        // Genuine 64-slot FIFO eviction with a surviving captured certificate.
+        fifo_eviction_and_captured_proof();
+
+        // Deterministic D07: preliminary hit, final conversion miss.
+        preliminary_hit_final_conversion_miss();
+
+        // B3 Building / Unavailable / Ready-before-poison histories.
+        b3_building_unavailable_and_poison();
+
+        // An `open` (unbudgeted) reader never admits.
+        let plain = open_reader(crate::search::perf07f_support::count_segment(
+            Family::EPos,
+            8,
+        ));
+        assert!(
+            plain
+                .prepared_doc_freq_for_streaming(tag_field(&plain), "common")
+                .is_none()
+        );
+    }
+
+    /// The 65-term fixture used by the FIFO/D07 rows.
+    fn fifo_fixture() -> (Vec<u8>, u64) {
+        use crate::search::perf07f_support::{Family, fifo_payload, install_terms_container};
+        let payload = fifo_payload();
+        let length = payload.len() as u64;
+        let terms: Vec<(String, u64, Vec<u8>)> = (0..65)
+            .map(|index| (format!("t{index:03}"), 2, payload.clone()))
+            .collect();
+        let bytes = install_terms_container(Family::AdaptivePos, 4, &terms);
+        (bytes, length)
+    }
+
+    fn drain_term(reader: &SegmentReader, term: &str) -> Vec<(u64, u64)> {
+        let mut cursor = reader
+            .postings(tag_field(reader), term)
+            .expect("open")
+            .expect("term")
+            .into_doc_freq();
+        let mut rows = Vec::new();
+        while let Some(row) = cursor.next_with(&NeverCancel).expect("clean") {
+            rows.push((row.doc_id, row.freq));
+        }
+        rows
+    }
+
+    /// §5.2: genuine 64-slot FIFO eviction; a captured certified cursor survives.
+    fn fifo_eviction_and_captured_proof() {
+        use crate::search::perf07f_support::Family;
+        let (bytes, _length) = fifo_fixture();
+        let owner = budgeted_reader(bytes, u64::MAX / 4);
+        let fid = tag_field(&owner);
+        let expected = vec![(0u64, 1u64), (2, 2)];
+
+        perf07b_observation::reset();
+        for index in 0..64u64 {
+            assert_eq!(drain_term(&owner, &format!("t{index:03}")), expected);
+        }
+        let counts = perf07b_observation::counts();
+        assert_eq!(counts.cache_admissions, 1, "one table allocation");
+        assert_eq!(counts.inserted_keys, 64);
+        assert_eq!(counts.cache_evictions, 0);
+        assert_eq!(
+            owner.postings_validation_fifo(),
+            Some((64, 0, 64)),
+            "full table with FIFO next 0"
+        );
+
+        // Capture a fresh certified cursor for t000 without consuming it.
+        let captured = owner
+            .prepared_doc_freq_for_streaming(fid, "t000")
+            .expect("t000 is certified");
+        assert!(captured.is_certified_for_streaming());
+
+        // Draining t064 evicts t000.
+        perf07b_observation::reset();
+        assert_eq!(drain_term(&owner, "t064"), expected);
+        let counts = perf07b_observation::counts();
+        assert_eq!(counts.cache_evictions, 1, "one FIFO eviction");
+        assert_eq!(counts.inserted_keys, 1);
+        assert_eq!(
+            owner.postings_validation_fifo(),
+            Some((64, 1, 64)),
+            "FIFO next advanced to 1"
+        );
+        assert!(
+            owner.prepared_doc_freq_for_streaming(fid, "t000").is_none(),
+            "t000 evicted"
+        );
+        assert!(
+            owner.prepared_doc_freq_for_streaming(fid, "t001").is_some(),
+            "t001 still resident"
+        );
+        assert!(
+            owner.prepared_doc_freq_for_streaming(fid, "t064").is_some(),
+            "t064 resident"
+        );
+
+        // The captured cursor still reads exactly, with no positions, no insertion.
+        let mut captured = captured;
+        perf07b_observation::reset();
+        let mut rows = Vec::new();
+        while let Some(row) = captured.next_with(&NeverCancel).expect("certified") {
+            rows.push((row.doc_id, row.freq));
+        }
+        assert_eq!(rows, expected, "captured certificate survives eviction");
+        let after = perf07b_observation::counts();
+        assert_eq!(after.position_varints, 0, "no position reads");
+        assert_eq!(after.position_bytes, 0);
+        assert_eq!(after.inserted_keys, 0, "no new publication");
+
+        // A canonical re-drain of t000 republishes one proof.
+        perf07b_observation::reset();
+        assert_eq!(drain_term(&owner, "t000"), expected);
+        let again = perf07b_observation::counts();
+        assert_eq!(
+            again.position_varints, 15,
+            "three occurrences x five varints"
+        );
+        assert_eq!(again.inserted_keys, 1, "one new proof insertion");
+        assert!(
+            owner.prepared_doc_freq_for_streaming(fid, "t000").is_some(),
+            "t000 admitted again"
+        );
+        let _ = Family::AdaptivePos;
+    }
+
+    /// §5.3: deterministic preliminary-hit / final-conversion miss (D07).
+    fn preliminary_hit_final_conversion_miss() {
+        let (bytes, _length) = fifo_fixture();
+        let owner = budgeted_reader(bytes, u64::MAX / 4);
+        let fid = tag_field(&owner);
+        let expected = vec![(0u64, 1u64), (2, 2)];
+        for index in 0..64u64 {
+            assert_eq!(drain_term(&owner, &format!("t{index:03}")), expected);
+        }
+        assert_eq!(owner.postings_validation_fifo(), Some((64, 0, 64)));
+
+        // A same-owner alias evicts t000 inside the one-shot hook.
+        let alias = SegmentReader::from_shared(Arc::clone(owner.shared_state()));
+        perf07b_observation::reset();
+        let hook_expected = expected.clone();
+        let scope = perf07f_final_miss::Scope::arm(move || {
+            assert_eq!(drain_term(&alias, "t064"), hook_expected);
+        });
+        let miss = owner.prepared_doc_freq_for_streaming(fid, "t000");
+        drop(scope);
+        assert!(
+            miss.is_none(),
+            "the final conversion misses after the preliminary hit"
+        );
+        let counts = perf07b_observation::counts();
+        assert_eq!(counts.cache_evictions, 1, "the hook evicted t000");
+        assert_eq!(counts.inserted_keys, 1, "t064 inserted");
+        assert!(owner.prepared_doc_freq_for_streaming(fid, "t000").is_none());
+        assert!(owner.prepared_doc_freq_for_streaming(fid, "t064").is_some());
+
+        // Canonical recovery republishes one proof.
+        perf07b_observation::reset();
+        assert_eq!(drain_term(&owner, "t000"), expected);
+        let again = perf07b_observation::counts();
+        assert_eq!(again.position_varints, 15);
+        assert_eq!(again.inserted_keys, 1);
+        assert!(owner.prepared_doc_freq_for_streaming(fid, "t000").is_some());
+    }
+
+    /// §5.4: Building, Unavailable, and Ready-before-poison histories.
+    fn b3_building_unavailable_and_poison() {
+        let bytes = crate::search::perf07f_support::count_segment(Family::EPos, 40);
+
+        // Building: the peek runs inside the real BeforeHashAllocation probe.
+        {
+            let owner = budgeted_reader(bytes.clone(), u64::MAX / 4);
+            let alias = SegmentReader::from_shared(Arc::clone(owner.shared_state()));
+            reset_b3_counters();
+            let peeked = Rc::new(std::cell::Cell::new(None::<bool>));
+            let slot = Rc::clone(&peeked);
+            set_b3_probe(B3Probe::BeforeHashAllocation, move || {
+                assert_eq!(
+                    alias.shared_state().key_fingerprints_state_code(),
+                    1,
+                    "the cache is Building inside the probe"
+                );
+                assert_eq!(alias.shared_state().key_offsets_state(), Some(true));
+                let before = peek_activity(&alias);
+                slot.set(Some(alias.ready_key_identity().is_none()));
+                assert_eq!(peek_activity(&alias), before, "Building peek is pure");
+                assert_eq!(alias.shared_state().key_offsets_state(), Some(true));
+                assert_eq!(alias.shared_state().key_fingerprints_state_code(), 1);
+                Ok(B3ProbeOutcome::Continue)
+            });
+            let bound = owner.bind_key_identity(&NeverCancel).expect("binder");
+            clear_b3_probe();
+            assert_eq!(peeked.get(), Some(true), "the Building peek misses");
+            assert!(bound.is_some(), "the original binder completes Ready");
+            assert_eq!(owner.shared_state().key_fingerprints_state_code(), 2);
+            assert_eq!(b3_build_attempts(), 1, "one build attempt");
+            assert_eq!(b3_directory_builds(), 1, "one directory build");
+        }
+
+        // Unavailable: the probe refuses the allocation.
+        {
+            let owner = budgeted_reader(bytes.clone(), u64::MAX / 4);
+            reset_b3_counters();
+            set_b3_probe(B3Probe::BeforeHashAllocation, || {
+                Ok(B3ProbeOutcome::RefuseAllocation)
+            });
+            let refused = owner.bind_key_identity(&NeverCancel).expect("binder");
+            clear_b3_probe();
+            assert!(refused.is_none(), "the binder reports a documented refusal");
+            assert_eq!(owner.shared_state().key_fingerprints_state_code(), 3);
+            assert_eq!(b3_build_attempts(), 1);
+            assert_eq!(b3_directory_builds(), 0, "no directory was built");
+            assert_eq!(owner.shared_state().key_offsets_state(), Some(true));
+            let before = peek_activity(&owner);
+            assert!(
+                owner.ready_key_identity().is_none(),
+                "Unavailable peek misses"
+            );
+            assert_eq!(peek_activity(&owner), before, "Unavailable peek is pure");
+            assert_eq!(owner.shared_state().key_fingerprints_state_code(), 3);
+            assert_eq!(owner.shared_state().key_offsets_state(), Some(true));
+            let again = owner.bind_key_identity(&NeverCancel).expect("sticky");
+            assert!(again.is_none(), "the refusal is sticky");
+            assert_eq!(b3_build_attempts(), 1, "no second attempt");
+            assert_eq!(peek_activity(&owner), before, "sticky binder does no work");
+            assert_eq!(
+                owner.doc_key(1).expect("owned key").as_str(),
+                "doc-000001",
+                "the owned key path still works"
+            );
+        }
+
+        // Ready before poison: offsets really initialized, then the poison lands.
+        {
+            let owner = budgeted_reader(bytes, u64::MAX / 4);
+            let bound = owner
+                .bind_key_identity(&NeverCancel)
+                .expect("binder")
+                .expect("Ready");
+            drop(bound);
+            assert_eq!(owner.shared_state().key_offsets_state(), Some(true));
+            assert!(owner.ready_key_identity().is_some(), "Ready peek succeeds");
+            owner.poison_key_fingerprint_lock();
+            assert!(owner.ready_key_identity().is_none(), "poisoned peek misses");
+            match owner.bind_key_identity(&NeverCancel) {
+                Err(SegmentError::Corrupt { context, detail }) => {
+                    assert_eq!(context, "doc key identity");
+                    assert_eq!(detail, "fingerprint cache lock poisoned");
+                }
+                Err(other) => panic!("unexpected error {other:?}"),
+                Ok(_) => panic!("the poisoned binder must fail"),
+            }
+            assert_eq!(
+                owner.shared_state().key_fingerprints_state_code(),
+                u8::MAX,
+                "the diagnostic accessor reports poison"
+            );
+        }
     }
 }

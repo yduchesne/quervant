@@ -1,0 +1,9 @@
+archive=historical-0a05d7e.tar.gz
+source_commit=0a05d7ee4b2c0dd69577e2623a2ace898dafc66c
+archive_sha256=c0eb141420cc758a09729f6254e4d80c1f0d08de5fdbf5c2f0f40e451ab96942
+member_count=16
+source_comparison=all members byte-equal to git source_commit:path
+extraction_comparison=all extracted members byte-equal to original working files
+determinism=two independent in-memory builds byte-equal
+archive_metadata=sorted USTAR members; uid/gid/mtime zero; mode 0644; empty owner names; gzip filename empty and mtime zero
+qualification=historical preservation only; no execution or acceptance claim

@@ -253,3 +253,19 @@ mod tests {
 
 #[cfg(test)]
 mod perf07e_tests;
+
+/// PERF-07-F: shared, cfg(test)-only fixture builders for the bounded-execution
+/// bodies. Compiled out of every non-test build; it exposes no production
+/// behaviour.
+#[cfg(test)]
+pub(crate) mod perf07f_support;
+
+/// PERF-07-F: the test-only bounded-execution witness, re-exported so the
+/// capability-precedence body in `index::perf07e_tests` can assert that a
+/// validation rejection performs no bounded work.
+#[cfg(test)]
+pub(crate) use execute::perf07f_observation;
+/// PERF-07-F: the existing B2/B3 route witnesses, re-exported so the count
+/// zero-operation matrix can assert them from `search::execute`'s tests.
+#[cfg(test)]
+pub(crate) use unified::{b2_observation, b3_observation};

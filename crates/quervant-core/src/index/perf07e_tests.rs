@@ -2987,6 +2987,11 @@ fn q03_assert_page(response: &UnifiedResponse, expected_key: &str, binding: u64)
     assert_eq!(token.last_score(), None);
 }
 
+/// PERF-07-F: assert the request performed no bounded execution at all.
+fn assert_no_bounded_execution(label: &str) {
+    crate::search::perf07f_support::assert_no_bounded_execution(label);
+}
+
 #[test]
 fn perf07e_q03_validation_precedence_before_io() {
     use crate::contract::error::{InvalidQueryReason, QueryError};
@@ -3076,7 +3081,10 @@ fn perf07e_q03_validation_precedence_before_io() {
         } else {
             &NeverCancel
         };
+        // PERF-07-F: a validation precedence rejection performs no bounded work.
+        crate::search::perf07f_observation::reset();
         expected.assert(searcher.search(&request, &Budgets::new(), cancel), label);
+        assert_no_bounded_execution(label);
         assert_no_io(&snapshot, label);
         drop(guard);
         q03_recover(&snapshot, &schema, false);
@@ -3152,10 +3160,12 @@ fn perf07e_q03_validation_precedence_before_io() {
         let (snapshot, guard) = cold_snapshot(&source);
         let registry = registry();
         let searcher = UnifiedSearcher::new(&snapshot, &schema, &registry, SearchLimits::default());
+        crate::search::perf07f_observation::reset();
         expected.assert(
             searcher.search(request, &Budgets::new(), &NeverCancel),
             "standalone capability",
         );
+        assert_no_bounded_execution("standalone capability");
         assert_no_io(&snapshot, "standalone capability");
         drop(guard);
         q03_recover(&snapshot, &schema, false);
@@ -3170,10 +3180,12 @@ fn perf07e_q03_validation_precedence_before_io() {
     for (request, expected) in &capabilities {
         let registry = registry();
         let searcher = UnifiedSearcher::new(&empty, &schema, &registry, SearchLimits::default());
+        crate::search::perf07f_observation::reset();
         expected.assert(
             searcher.search(request, &Budgets::new(), &NeverCancel),
             "empty capability",
         );
+        assert_no_bounded_execution("empty capability");
         assert_no_io(&empty, "empty capability");
     }
     drop(empty_guard);

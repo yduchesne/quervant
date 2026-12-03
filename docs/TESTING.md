@@ -369,3 +369,54 @@ real-boundary bodies are `perf07e_i01_real_fs_postings_detail_lifecycle`,
 `tests/common/perf07e.rs` (fixture V plus the literal oracle). `RF01` is ignored
 by default and runs only against the pinned RustFS image through the documented
 service script.
+
+## PERF-07-F bounded execution test harness
+
+The twelve frozen library bodies are registered with the `perf07f_` prefix:
+
+| Body | Location |
+|---|---|
+| `perf07f_r01_block_boundaries_and_detail` | `search/execute.rs` (`perf07f_tests`) |
+| `perf07f_r02_block_error_order_and_resume` | `search/execute.rs` |
+| `perf07f_x01_exact_count_all_details_and_masks` | `search/execute.rs` |
+| `perf07f_x02_literal_resource_boundaries` | `search/execute.rs` |
+| `perf07f_x04_cancel_poll_and_unwind` | `search/execute.rs` (count + Top-K arms) |
+| `perf07f_r03_certified_and_fallback_histories` | `segment/reader.rs` (`perf07f_tests`) |
+| `perf07f_x03_primary_vs_provisional_candidate_errors` | `search/unified.rs` (`perf07f_tests`) |
+| `perf07f_q01_dispatch_and_low_hit_structural_guards` | `search/unified.rs` |
+| `perf07f_q02_warm_topk_masked_full_responses` | `search/unified.rs` |
+| `perf07f_q03_duplicates_ties_missing_and_owned_fallback` | `search/unified.rs` |
+| `perf07f_q04_multisegment_failure_and_recovery` | `search/unified.rs` |
+| `perf07f_q05_pit_demand_and_sibling_preservation` | `search/unified.rs` |
+
+Shared `cfg(test)` fixture builders live in `search/perf07f_support.rs`: they
+construct genuinely encoded immutable segments for all nine persisted postings
+families, the P ∈ {0,1,127,128,129,255,256,257} boundary corpus, the fixed
+`{127,128,255,256}` deletion mask, the streaming corpus and one checksum-valid
+corruption helper. They are compiled out of every non-test build.
+
+Differential controls are scoped and thread-local: `ForceMaterializedGuard`
+disables only the new F producers (the same request then runs the accepted
+executor), and `CandidateFaultGuard` injects one explicitly synthetic candidate
+error (`INJECTED_PERF07F_CANDIDATE`) at a chosen document id.
+
+Focused commands:
+
+```sh
+cargo +stable test -p quervant-core --lib perf07f_ -- --nocapture --test-threads=1
+cargo +stable test -p quervant-core --lib perf07f_ -- --nocapture --test-threads=8
+```
+
+The real-boundary bodies share `tests/common/perf07f.rs` (fixed corpus, literal
+oracle, the V01–V12 request bundle) and share only that file:
+
+```sh
+cargo +stable test -p quervant-core --test perf06_c2_physical perf07f_i01_real_fs_bounded_execution_lifecycle -- --exact --nocapture --test-threads=1
+```
+
+`perf07f_rf01_real_rustfs_bounded_execution_lifecycle` lives in
+`tests/pr15g_b_rustfs.rs`, is ignored by default and runs only through
+`docs/pr-artifacts/perf-07-f/run-rustfs.sh` against the pinned RustFS image. The
+runner modes are `construction` (the single RF01 body) and `terminal` (T04, T05
+and T06); `run-rustfs.sh` also validates source identity before and after each
+gate and proves task-container absence before exiting.

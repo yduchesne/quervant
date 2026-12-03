@@ -88,6 +88,13 @@ impl<'a> MixedWorkMeter<'a> {
         self.total_used
     }
 
+    /// PERF-07-F test-only observed scanned occurrences.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn scanned_used(&self) -> u64 {
+        self.scanned_used
+    }
+
     pub(crate) fn check_cancelled(&self) -> SearchResult<()> {
         if self.cancel.is_cancelled() {
             Err(SearchError::Cancelled)
