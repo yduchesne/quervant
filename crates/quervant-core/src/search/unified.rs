@@ -25016,14 +25016,55 @@ mod c2_tests {
             ),
         ];
         let mut result_rows = 0usize;
+        let mut result_modes = result_modes;
+        // The native-sort row is a scoreless demand.
+        result_modes[1].1.demand = QueryDemand::NoScores;
+        // Two explicit Min-selector rows: a Single keyword and a Multi keyword.
+        result_modes.push((
+            "single-doc-id-min",
+            UnifiedRequest {
+                demand: QueryDemand::NoScores,
+                sort: Sort::new(vec![{
+                    let mut field = SortField::new("doc_id", SortDirection::Asc);
+                    field.multi = Some(crate::contract::result::MultiValueSelector::Min);
+                    field
+                }]),
+                projection: Projection::Fields(vec!["doc_id".to_owned()]),
+                ..UnifiedRequest::new(term_common(), TopK::new(5).expect("top-k"))
+            },
+            None,
+        ));
+        result_modes.push((
+            "multi-tag-min",
+            UnifiedRequest {
+                demand: QueryDemand::NoScores,
+                sort: Sort::new(vec![{
+                    let mut field = SortField::new("tag", SortDirection::Asc);
+                    field.multi = Some(crate::contract::result::MultiValueSelector::Min);
+                    field
+                }]),
+                projection: Projection::Fields(vec!["doc_id".to_owned()]),
+                ..UnifiedRequest::new(term_common(), TopK::new(5).expect("top-k"))
+            },
+            None,
+        ));
         for (name, request, _) in result_modes {
             fobs::reset();
             let response = run_with(&fixture, &request, SearchLimits::default(), linear_config())
-                .expect("result-mode row");
+                .unwrap_or_else(|error| panic!("{name}: {error:?}"));
             let observed = fobs::snapshot();
             assert_eq!(response.total_hits, 24, "{name}: total");
             assert_eq!(response.hits.len(), 5, "{name}: page");
             assert_eq!(observed.topk_admissions, 0, "{name}: F zero");
+            assert_eq!(observed.count_admissions, 0, "{name}: F zero");
+            assert_eq!(observed.decoder_next_calls, 0, "{name}: F zero");
+            if name == "multi-tag-min" {
+                assert_eq!(
+                    response.hits[0].key.as_str(),
+                    bounded_key(0),
+                    "{name}: Min selector order"
+                );
+            }
             let control = {
                 let _guard = fobs::ForceMaterializedGuard::arm();
                 run_with(&fixture, &request, SearchLimits::default(), linear_config())
@@ -25032,7 +25073,7 @@ mod c2_tests {
             assert_eq!(response, control, "{name}: control parity");
             result_rows += 1;
         }
-        assert_eq!(result_rows, 3, "three result-mode rows");
+        assert_eq!(result_rows, 5, "five result-mode rows");
 
         // Explicit fallbacks: eager scoring and forced positional validation.
         {
@@ -26185,6 +26226,8 @@ mod perf07f_tests {
         total_length: u64,
         tf_dl: fn(u64) -> (u64, u64),
         text: fn(u64) -> String,
+        /// Whether physical row `id` is effective-live in this view.
+        live: fn(u64) -> bool,
     }
 
     fn dense_expectation(deleted: bool) -> Q02Expectation {
@@ -26199,6 +26242,11 @@ mod perf07f_tests {
             total_length: if deleted { 505 } else { 513 },
             tf_dl: |id| (1 + id % 3, 1 + id % 3),
             text: |id| vec!["common"; (1 + id % 3) as usize].join(" "),
+            live: if deleted {
+                |id| !matches!(id, 127 | 128 | 255 | 256)
+            } else {
+                |_| true
+            },
         }
     }
 
@@ -26212,6 +26260,7 @@ mod perf07f_tests {
             total_length: 30,
             tf_dl: |_| (1, 1),
             text: |_| "common".to_owned(),
+            live: |id| !matches!(id, 0 | 3 | 6 | 9 | 12 | 15 | 18 | 20 | 21 | 22),
         }
     }
 
@@ -26280,11 +26329,41 @@ mod perf07f_tests {
         let observed = perf07f_observation::snapshot();
         if streamed {
             assert_eq!(observed.topk_admissions, 1, "{label}: F admission");
+            assert_eq!(observed.key_probe_attempts, 1, "{label}: one key probe");
+            assert_eq!(
+                observed.postings_probe_attempts, 1,
+                "{label}: one proof probe"
+            );
             assert_eq!(observed.materialized_leaf_entries, 0, "{label}: no builder");
             assert_eq!(
                 observed.physical_rows, expectation.p_rows,
                 "{label}: P physical rows"
             );
+            // Exact geometry: every full 128-row block plus the held partial tail.
+            let live_in = |offset: u64, physical: u64| -> u64 {
+                (offset..offset + physical)
+                    .filter(|id| (expectation.live)(*id))
+                    .count() as u64
+            };
+            let full_blocks = expectation.p_rows / 128;
+            let tail_rows = expectation.p_rows % 128;
+            let expected_blocks: Vec<(u64, u64)> = (0..full_blocks)
+                .map(|block| (128u64, live_in(block * 128, 128)))
+                .collect();
+            assert_eq!(
+                observed.blocks, expected_blocks,
+                "{label}: full-block geometry"
+            );
+            if tail_rows > 0 {
+                let expected_tail = live_in(full_blocks * 128, tail_rows);
+                assert_eq!(
+                    observed.held_tail.as_ref().map(|rows| rows.len() as u64),
+                    Some(expected_tail),
+                    "{label}: held tail length"
+                );
+            } else {
+                assert!(observed.held_tail.is_none(), "{label}: empty tail");
+            }
             assert_eq!(
                 observed.decoder_next_calls,
                 expectation.p_rows + 1,
