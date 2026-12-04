@@ -65,7 +65,7 @@ Prefer READY replicas with verified required generation and compatible capabilit
 
 One Aggregator-owned query budget; non-overlapping per-attempt work reservations enforced by the core mixed work meter. All phases (expansion, stats, scoring, analytics, retries) consume the same allowance. Unused reservations return only on confirmed termination; retries never reset work. Nodes cannot self-allocate global budget. Separate caps for CPU, memory, network, intermediate cardinality, scanned documents, deadline and cancellation. Admission classes: interactive, analytical, background, with fairness and explicit overload categories.
 
-Execution identity: `(query_id, stage_id, shard_id, attempt_id)`. Late/superseded responses cannot alter finalized results. Trace stage and attempt costs without double counting.
+Within a cluster, bind each attempt to `(query_id, stage_id, index_id, shard_id, attempt_id)` or a plan-local identifier with an unambiguous mapping to that tuple. Two selected indexes can both contain shard 0. Use that binding for reservations, cancellation, retry deduplication and late-frame rejection. Accept each logical shard's contribution once per stage and charge work spent by every attempt. See the [W0 acceptance case](W0-CONTRACT-REVIEW.md#ig-01-names-identity-and-reuse).
 
 ## DS-001 — Protocol-neutral service interfaces
 

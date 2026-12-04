@@ -46,7 +46,7 @@ A replay/cursor token must bind index-set identity, schema/plan/query fingerprin
 
 ## XJ-001-05 — Global combination and scoring
 
-For `UnionAll`, duplicates across different source indexes remain distinct; duplicates of the same shard/replica attempt never count twice. Global deterministic sort adds source index identity and stable document key to the total tie-breaker (with shard identity as needed for unambiguous canonical identity). Ordering of missing/null values and multivalued typed fields follows the compiled canonical comparator. Limit is applied **after** global merging.
+For `UnionAll`, duplicates across different source indexes remain distinct; duplicates of the same shard/replica attempt never count twice. For ordered document hits, the final tie-break compares stable index ID and then byte-exact document key. Shard identity qualifies routing, attempts and continuation positions. The materialized and streaming paths share a comparator and cursor order. Ordering of missing/null values and multivalued typed fields follows the compiled canonical comparator. Limit is applied **after** global merging.
 
 Exact supported count, sum, min, max, avg, group-by, distinct and time buckets merge all relevant source contributions under C3 and C5; do not pre-truncate per-index data in a way that changes the aggregate. `Distinct` identity/value projection must be explicit; `UNION ALL` does not deduplicate.
 
