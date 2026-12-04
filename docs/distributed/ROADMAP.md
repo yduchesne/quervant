@@ -4,6 +4,8 @@
 
 The [cross-subsystem integration roadmap](../INTEGRATION_ROADMAP.md) coordinates D01–D15 with standalone graph G0–G9 and future ontology work. It does **not** add graph, distributed joins or ontology to v0.2; shared manifest/IR changes require explicit ownership and requalification before overlapping PRs.
 
+**Pre-D01 prerequisites:** land the single Rust 1.98.1 policy and [PRE-D01-QA change-aware verification](../QA_EXECUTION_POLICY.md) before D01 implementation. D01 requires local package and real two-process RPC acceptance, hosted workspace/Distributed coverage, and no unrelated storage or timing campaign when admitted by the closed RPC classifier. Later packages must extend routing before introducing executable real-service boundaries.
+
 ## Baseline and design authorities
 
 The [W0 contract review](W0-CONTRACT-REVIEW.md) identifies which v0.1 APIs D01 can rely on and which identity, publication, query and snapshot decisions belong to later packages.

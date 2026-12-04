@@ -84,8 +84,7 @@ bash tests/toolchain/test-install.sh
 ```
 
 The checker proves the engineering boundary; Cargo itself has no built-in mechanism
-to enforce an exact compiler release. The authoritative local gates remain those in
-[AGENTS.md](../AGENTS.md), executed on this single pinned toolchain.
+to enforce an exact compiler release. Local/hosted gate assignment follows [QA_EXECUTION_POLICY.md](QA_EXECUTION_POLICY.md) after PRE-D01-QA merges, and [AGENTS.md](../AGENTS.md). All selected Rust gates use this pin.
 
 ## Upgrade procedure
 

@@ -116,17 +116,12 @@ A fake ObjectStore validates core failure handling; only the real RustFS integra
 
 ## Mandatory coverage and CI gates
 
-- **Single supported toolchain.** All Rust gates run on exactly Rust **1.98.1**, pinned by
-  `rust-toolchain.toml` (plus `rustfmt`, `clippy`, `llvm-tools-preview`). There is no separate
-  MSRV policy and no second compiler dimension: default and all-feature runs are feature
-  regimes of the same compiler. Verify `rustc --version`/`cargo --version` report `1.98.1`
-  before recording evidence, and never substitute a floating channel. See
-  [RUST_TOOLCHAIN.md](RUST_TOOLCHAIN.md).
-- **At least 85% automated line coverage** across applicable production Rust workspace code. Enforce the threshold in CI with `cargo llvm-cov --workspace --all-targets --fail-under-lines 85` (installed via the installer action declared in the workflow and the Rust `llvm-tools-preview` component). The command measures workspace line coverage and fails when it falls below 85%.
-- Exclude generated or test-only code only with explicit, reviewed, documented rationale. Do not omit hard-to-test production modules or crates to inflate coverage.
-- Coverage is necessary but insufficient: targeted unit tests, relevant integration tests, negative/failure cases, and correctness assertions are separate mandatory gates.
-- Record coverage scope, tool/version, command, exclusions, environment and measured percentage. Required tests must actually execute and pass; merely compiling a test or adding it to the repository is not evidence.
-- The coverage gate is configured in `.github/workflows/ci.yml`; verify it actually passes in GitHub Actions before declaring enforcement operational. Real-service integration harnesses remain planned until individually implemented and verified.
+[QA execution policy](QA_EXECUTION_POLICY.md) defines PRE-D01-QA's local/hosted split, conservative classifier, single compiler, required check and full qualification schedule. Until implemented and merged, existing gates remain mandatory.
+
+- Rust 1.98.1 only; distinct feature regimes remain. Local >=85% line coverage for each changed production Rust crate; hosted >=85% full production workspace coverage and a separate Distributed >=85% report from the same profiles when Rust validation is selected.
+- Coverage replaces an ordinary run only for identical test inventory, features, configuration and topology. Prove required tests executed. No new coverage exclusions without review.
+- Execute relevant unit/integration and adversarial real-boundary tests locally. Hosted broad regression is canonical, not a duplicate local workspace campaign. Full standard CI on schedule/dispatch/release; applicable real-service safety gates remain pre-merge obligations.
+- Record source, counts, actual coverage, tool version, exclusions, feature regime, topology, commands and result. Selected jobs must succeed. Documentation-only changes need relevant documentation validation, not fictitious code-test evidence.
 
 ## Deterministic fault and state cases
 
@@ -232,7 +227,7 @@ Separate **baseline**, **regression**, and **feature-acceptance** evidence. A te
 
 Classify each mandatory failure as introduced regression, feature defect, verified pre-existing deterministic failure, evidenced nondeterministic/flaky failure, or environment/harness failure. Missing infrastructure is **BLOCKED**, not PASS. Report unresolved failures explicitly; retries cannot erase a failed required stability run.
 
-Before marking an implementation PR DONE, verify: the 85% workspace coverage gate, relevant unit tests, relevant production-path integration tests, required fault/recovery scenarios, repository QA, and documentation updates have passed. The detailed plan must name the authoritative commands/topology and acceptance evidence. Do not weaken the policy to make a PR pass.
+Before marking an implementation PR DONE, verify every applicable local and hosted gate under [QA execution policy](QA_EXECUTION_POLICY.md), including both coverage floors, relevant unit tests, production-path integration, fault/recovery scenarios and documentation. The detailed plan must name the authoritative commands/topology and acceptance evidence. Do not weaken the policy to make a PR pass.
 
 ## Instructions for coding agents
 

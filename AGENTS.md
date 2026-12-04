@@ -115,41 +115,15 @@ These instructions apply across the Quervant repository.
 - Use workflow `concurrency` and `cancel-in-progress` where appropriate to cancel obsolete runs after newer commits arrive; **concurrency is not a substitute for removing overlapping event triggers**. Do not cancel distinct required validations with different semantics (such as a required merge-integration check versus an explicitly requested head-only check).
 - When editing `.github/workflows/`, inspect all relevant `push`, `pull_request`, `workflow_dispatch`, `workflow_run`, and reusable-workflow entry points. State which events trigger each required job and confirm a single PR update does not launch redundant equivalent full suites. Preserve mandatory checks, coverage, security controls, and branch-protection-required statuses; do not eliminate required coverage simply to reduce CI usage.
 
-## Mandatory local validation before completion
+## Verification responsibilities and mandatory acceptance
 
-For every code-bearing task, **the coding agent must execute all applicable checks locally after its final changes and before claiming the work is DONE, ready for review, or complete**. A passing remote CI run does not replace local verification; local verification does not replace required CI or real-service acceptance. Do not use “where feasible” to waive a required gate.
+Follow [docs/QA_EXECUTION_POLICY.md](docs/QA_EXECUTION_POLICY.md) for the change-aware local/hosted split after PRE-D01-QA merges; until then existing executable gates apply. Use Rust **1.98.1** only ([docs/RUST_TOOLCHAIN.md](docs/RUST_TOOLCHAIN.md)). Plans name affected crates, distinct feature regimes, exact commands, real boundaries and hosted jobs, with an explicit decision matrix.
 
-Run from the workspace root (using the project's supported toolchain):
-
-```sh
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace --all-targets
-cargo llvm-cov --workspace --all-targets --fail-under-lines 85
-cargo doc --workspace --no-deps
-```
-
-- **Toolchain:** this repository supports exactly one compiler, Rust **1.98.1**, pinned by `rust-toolchain.toml` and installed with its `rustfmt`, `clippy` and `llvm-tools-preview` components. There is no separate minimum-version (MSRV) policy and no older-compiler test matrix; run the commands above with ordinary `cargo`/`cargo +1.98.1` only. Verify `rustc --version` and `cargo --version` report `1.98.1` before claiming qualification, and do not substitute a floating channel. Default and all-feature runs are feature regimes of this same compiler, not compiler variants. See [docs/RUST_TOOLCHAIN.md](docs/RUST_TOOLCHAIN.md).
-
-- **Unit tests:** run the complete applicable unit-test suite and add meaningful tests for new/changed behavior, edge cases, invalid inputs and failure paths. Do not add assertion-free tests or tests that merely invoke functions to inflate coverage.
-- **Integration and conformance tests:** run every applicable existing integration/contract/regression suite and the real production-path tests required by the task's PR plan. As new filesystem, RustFS, or distributed integration harnesses become available, execute them when their functionality is affected. Do not substitute mocks/fakes for mandatory real-boundary tests.
-- **Lint and static analysis:** run Clippy with warnings denied, plus any additional repository-configured or PR-mandated static/security analysis (for example dependency, unsafe-code, license, or secret checks) when applicable. Report exact commands and results; do not claim checks that do not exist.
-- **Coverage:** measure line coverage of **all applicable production Rust workspace code**, with a hard floor of **85%**, using the exact command above. Both unit and integration tests may contribute to the combined metric; there is no invented separate numeric unit-test-only threshold. Inspect coverage output for uncovered new/changed behavior, not just the aggregate percentage. Add or improve behavior-focused tests for uncovered areas and rerun coverage until the threshold passes. Never lower the floor, omit production crates/modules, or manipulate exclusions to force a pass. Any exclusions require explicit human review and documentation.
-- **Final rerun:** after the last source, test, manifest, or CI-related change, rerun every affected mandatory check, including workspace coverage for code/test changes. Do not rely on a result from before the final patch.
-- **Unavailable or failing checks:** if required tools, permissions, containers, services, or other prerequisites prevent local execution, attempt reasonable setup without unsafe system changes. Report the exact blocker, commands attempted, and impact; mark the task **BLOCKED / NOT VERIFIED**, not DONE. Do not silently substitute CI results, alternate commands, or fabricated evidence. A human may explicitly authorize a documented exception; absent that approval, the completion gate remains open.
-- **Documentation-only tasks:** explicitly record why code/test/coverage checks are not applicable. Run any relevant documentation/link/format validation and do not claim code tests were executed.
-
-The final coding-agent report must include the tested commit/working-tree state; a per-command PASS/FAIL/BLOCKED/NOT APPLICABLE table; actual test counts and measured line-coverage percentage when applicable; required integration topology; unresolved failures; and any authorized exceptions. **A green CI status alone is insufficient evidence for a local-completion claim.**
-
-## Mandatory test coverage and integration gates
-
-- **Minimum 85% automated line coverage** for the Rust workspace's production code, measured by an explicitly documented, reproducible coverage tool and CI command (for example `cargo llvm-cov`). Coverage must be computed across all applicable production crates, not selectively reported from well-tested modules; exclude generated code and test-only code only through documented, reviewed exclusions.
-- Every implementation PR must add or update **relevant unit tests and integration tests**. Unit tests alone do not satisfy acceptance when the change crosses real component, filesystem, network, or service boundaries. A PR limited to documentation or other non-executable changes may state that code tests are not applicable.
-- Integration tests must exercise the actual production path appropriate to the change: local filesystem commit/restart/recovery; RustFS S3 adapter, segment materialization/cache, and cold bootstrap; analyzer→writer→commit→reader→query; or distributed service integration in v0.2. Use deterministic fixtures and fault injection, but do not substitute a fake adapter for a required real-boundary integration test.
-- CI must enforce the 85% coverage floor and required integration suites. Coverage is necessary but **not sufficient**: correctness, negative/failure cases, persistence invariants, and required integration acceptance must pass independently.
-- Plans must specify coverage command, scope, exclusions, test topology, integration scenarios, and exact evidence. Do not mark a PR DONE when coverage is below 85%, a mandatory integration test has not run, or a required gate fails. If required infrastructure is unavailable, report BLOCKED rather than silently omitting the gate.
-
-- **Authoritative testing philosophy:** read [docs/TESTING.md](docs/TESTING.md). Prefer real algorithm implementations, stateful deterministic fakes at external boundaries, and `mockall` for narrow interaction assertions. Require relevant unit AND integration tests and the 85% workspace coverage gate; fake-based unit tests do not replace RustFS/filesystem production-path integration.
+- Locally run formatting, warnings-denied Clippy, docs, complete affected package tests under coverage and real-boundary acceptance of changed functionality. Require >=85% line coverage of each changed production Rust crate. Coverage replaces equivalent ordinary execution; keep distinct feature regimes and required real-service tests.
+- Hosted CI owns broad workspace regression and >=85% workspace coverage plus >=85% Distributed report from the same profiles. Preserve required `rust` context on all PRs; never skip selected jobs or treat cancelled/skipped jobs as PASS.
+- Follow [docs/TESTING.md](docs/TESTING.md) for independent oracles, real boundaries, fakes and coverage exclusions. Never weaken assertions or thresholds.
+- Freeze and record exact local tested SHA and hosted merge/commit SHA. Repeat affected gates after invalidating changes, not each partial edit. Report local and hosted evidence separately (counts, coverage, selected/skipped gates and reasons). Local acceptance may precede CI; DONE requires selected hosted gates and owning-plan acceptance. Missing required infrastructure is BLOCKED.
+- Docs-only changes run applicable documentation/diff checks. Historical plans and immutable receipts remain source-qualified records; do not copy obsolete command matrices into new plans.
 
 ## Testing direction
 
