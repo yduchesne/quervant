@@ -690,6 +690,57 @@ def _with_additive(text: str) -> str:
 
 
 class LockProofTests(unittest.TestCase):
+    def _check_rpc_lock_with_docs(self, lock_text: str, expected: tuple[str, str]) -> None:
+        repo = Repo()
+        self.addCleanup(repo.cleanup)
+        manifest = (
+            "[package]\n"
+            'name = "quervant-distributed"\n'
+            'version = "0.1.0"\n'
+        )
+        repo.write("Cargo.lock", LOCK_TEMPLATE)
+        repo.write("crates/quervant-distributed/Cargo.toml", manifest)
+        repo.write("crates/quervant-distributed/src/rpc/x.rs", "// rpc\n")
+        repo.write("docs/distributed/ROADMAP.md", "# Roadmap\n")
+        base = repo.commit("old")
+        git(repo.root, "checkout", "-q", "-b", "feature")
+        repo.write("Cargo.lock", lock_text)
+        repo.write(
+            "crates/quervant-distributed/Cargo.toml",
+            manifest + '\n[dependencies]\nnewdep = "2.0.0"\n',
+        )
+        repo.write("crates/quervant-distributed/src/rpc/x.rs", "// rpc changed\n")
+        repo.write("docs/distributed/ROADMAP.md", "# Roadmap\n\n[Overview](../../README.md)\n")
+        feature = repo.commit("new")
+        git(repo.root, "checkout", "-q", "main")
+        git(repo.root, "merge", "--no-ff", "--no-edit", "feature")
+        merge = repo.head()
+        events = (
+            ("push", push_event(base, merge)),
+            ("pull_request", {"pull_request": {
+                "base": {"ref": "main", "sha": base},
+                "head": {"sha": feature},
+            }}),
+        )
+        for name, event in events:
+            with self.subTest(event=name):
+                decision = classify.decide(repo.root, name, event, merge)
+                self.assertEqual((decision.scope, decision.reason), expected)
+                self.assertIn("docs/distributed/ROADMAP.md", decision.paths)
+                self.assertEqual(decision.base, base)
+                self.assertEqual(decision.head, merge)
+
+    def test_f1_additive_rpc_lock_with_docs(self) -> None:
+        self._check_rpc_lock_with_docs(
+            _with_additive(LOCK_TEMPLATE), (classify.SCOPE_RPC, "RPC_ADDITIVE_LOCK")
+        )
+
+    def test_f1_non_additive_rpc_lock_with_docs(self) -> None:
+        self._check_rpc_lock_with_docs(
+            _with_additive(LOCK_TEMPLATE).replace('checksum = "aaaaaaaa"', 'checksum = "cccccccc"'),
+            (classify.SCOPE_FULL, "LOCK_UNPROVEN"),
+        )
+
     def test_l01_actual_git_additive_lock(self) -> None:
         repo = Repo()
         self.addCleanup(repo.cleanup)

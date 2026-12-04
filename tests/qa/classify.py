@@ -660,6 +660,7 @@ def decide(
 
     proof: bool | None = None
     kinds = {path_kind(change.path) for change in changes}
+    kinds.discard(KIND_DOCS)
     if kinds == {KIND_RPC, KIND_LOCK}:
         proof = lock_proof_for_delta(root, base, head)
     scope, reason = reduce_scope(changes, proof)
