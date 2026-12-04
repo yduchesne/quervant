@@ -1,0 +1,78 @@
+path_or_family	scan	class	rule_id	disposition	dependent_test_or_proof
+rust-toolchain.toml	selector	A	§6.1.1	replaced with exact pin 1.98.1 + minimal + 3 components	F01/T01: check_policy.py; rustup show active-toolchain
+Cargo.toml	policy	A	§6.1.2	removed workspace.package.rust-version	F02 MANIFEST_PARITY; T02
+crates/quervant-core/Cargo.toml	policy	A	§6.1.2/4	removed inherited rust-version; 3 comments de-policied	F02 parity proves only field+comment delta
+crates/quervant-objectstore/Cargo.toml	policy	A	§6.1.2/4	removed inherited rust-version; 'default MSRV build' -> 'default build'	F02 parity; T02
+crates/quervant-distributed/Cargo.toml	policy	A	§6.1.2	removed inherited rust-version	F02 parity
+benchmarks/pr15d/adapters/quervant/Cargo.toml	policy	A	§6.1.3	removed direct rust-version = 1.85 (12 isolated manifests)	F02: locked metadata rc=0 for all 12
+benchmarks/pr15d/adapters/tantivy/Cargo.toml	policy	A	§6.1.3	removed direct rust-version = 1.85 (12 isolated manifests)	F02: locked metadata rc=0 for all 12
+benchmarks/pr15f/reopen_probe/Cargo.toml	policy	A	§6.1.3	removed direct rust-version = 1.85 (12 isolated manifests)	F02: locked metadata rc=0 for all 12
+benchmarks/pr15i_0/mutation_probe/Cargo.toml	policy	A	§6.1.3	removed direct rust-version = 1.85 (12 isolated manifests)	F02: locked metadata rc=0 for all 12
+benchmarks/pr15i_a/remote_probe/Cargo.toml	policy	A	§6.1.3	removed direct rust-version = 1.85 (12 isolated manifests)	F02: locked metadata rc=0 for all 12
+benchmarks/pr15i_a/reopen_probe/Cargo.toml	policy	A	§6.1.3	removed direct rust-version = 1.85 (12 isolated manifests)	F02: locked metadata rc=0 for all 12
+benchmarks/pr15i_b/codec_lab/Cargo.toml	policy	A	§6.1.3	removed direct rust-version = 1.85 (12 isolated manifests)	F02: locked metadata rc=0 for all 12
+benchmarks/pr15i_b/remote_probe/Cargo.toml	policy	A	§6.1.3	removed direct rust-version = 1.85 (12 isolated manifests)	F02: locked metadata rc=0 for all 12
+benchmarks/pr15i_b/reopen_probe/Cargo.toml	policy	A	§6.1.3	removed direct rust-version = 1.85 (12 isolated manifests)	F02: locked metadata rc=0 for all 12
+benchmarks/pr15i_b/selected_probe/Cargo.toml	policy	A	§6.1.3	removed direct rust-version = 1.85 (12 isolated manifests)	F02: locked metadata rc=0 for all 12
+benchmarks/pr15i_c/score_probe/Cargo.toml	policy	A	§6.1.3	removed direct rust-version = 1.85 (12 isolated manifests)	F02: locked metadata rc=0 for all 12
+benchmarks/pr15i_c/stage_probe/Cargo.toml	policy	A	§6.1.3	removed direct rust-version = 1.85 (12 isolated manifests)	F02: locked metadata rc=0 for all 12
+.github/workflows/ci.yml	policy,selector,old_ci	A	§6.2	deleted jobs.msrv; added toolchain+installer contract step to jobs.rust	test_pr15d ComparativeWorkflowContractTests (4 job names, pinned toolchain, no msrv)
+install.sh	policy,selector	A	§6.3	single pinned install; --default-toolchain none; exact token match; cargo +1.98.1 tools; skip-rust pin guard	tests/toolchain/test-install.sh U01-U09 (84 assertions)
+benchmarks/pr15i_d3_c_t7_f2/acceptance_gate.py	t7,policy	A	§6.5	QA_COMMANDS 7 entries on +1.98.1; ACCEPTANCE_SCHEMA v2; validate_qa_receipts	test_single_toolchain_qa_roster; test_qa_receipt_rejects_wrong_entries
+benchmarks/pr15i_d3_c_t7_f2/freeze_gate.py	t7	A	§6.5	validate_final_acceptance helper; v2 schema + exact roster/digests	test_current_final_acceptance_schema; test_final_acceptance_source_stale
+benchmarks/pr15i_d3_c_t7_f2/test_acceptance_gate.py	t7	A/B	§6.5	added U09-U11 regressions; 60-name roster unchanged	F03 focused: Ran 17 OK
+benchmarks/pr15i_d3_c_t7_f2/test_freeze_gate.py	t7	A/B	§6.5	added U12-U13 regressions; FILES roster unchanged	F03 focused: Ran 17 OK
+benchmarks/pr15i_0/verify.py	policy,selector,t7	A	§6.4.1	deleted 4 redundant MSRV QA commands + controller msrv run	pr15i_0 suite: Ran 123 OK
+benchmarks/pr15f/run.py	policy,selector	A	§6.4.1	deleted obsolete rustc_msrv identity capture	pr15f suite: Ran 54 (3 pre-existing errors)
+benchmarks/pr15i_d1_f/run.py	policy,selector	A	§6.4.1	deleted obsolete cargo_1_85_0 identity capture	no test asserts the key; suites unchanged vs BASE
+benchmarks/pr15i_d3_b/run.py	policy,selector	A	§6.4.1	deleted obsolete cargo_1_85_0 identity capture	no test asserts the key; suites unchanged vs BASE
+benchmarks/pr15i_d3_b_f1/run.py	policy,selector	A	§6.4.1	deleted obsolete cargo_1_85_0 identity capture	no test asserts the key; suites unchanged vs BASE
+benchmarks/pr15i_d3_b_f1_1/run.py	policy,selector	A	§6.4.1	deleted obsolete cargo_1_85_0 identity capture	no test asserts the key; suites unchanged vs BASE
+benchmarks/pr15i_d3_b_f1_2/run.py	policy,selector	A	§6.4.1	deleted obsolete cargo_1_85_0 identity capture	no test asserts the key; suites unchanged vs BASE
+benchmarks/pr15d/harness/test_pr15d.py	policy,old_ci	B	D05	CI job roster now rust/rustfs/benchmark-adapter-contract/python-benchmark-framework; no rust-version field; msrv assertions removed	ComparativeWorkflowContractTests: 13 tests OK
+crates/quervant-core/src/index/pit.rs	policy	B	D05	comment-only: MSRV rationale replaced (2 sites)	git diff proves comment-only
+README.md	policy/selector	B	D05/D09	Development section now pins 1.98.1 + link to docs/RUST_TOOLCHAIN.md	link audit + git diff --check; see commands.tsv
+AGENTS.md	policy/selector	B	D05/D09	two-toolchain bullet replaced by single pinned-toolchain bullet; all other gates retained	link audit + git diff --check; see commands.tsv
+docs/RUST_TOOLCHAIN.md	policy/selector	B	D05/D09	NEW normative policy document	link audit + git diff --check; see commands.tsv
+docs/DETAILED_PR_PLAN_AUTHORING_GUIDE.md	policy/selector	B	D05/D09	§3G terminal example + current-main inspection requirement	link audit + git diff --check; see commands.tsv
+docs/TESTING.md	policy/selector	B	D05/D09	single-toolchain policy added; 10 cargo +stable examples -> +1.98.1	link audit + git diff --check; see commands.tsv
+docs/ROADMAP_V01.md	policy/selector	B	D05/D09	15A/15F gates -> pinned toolchain / no msrv job; precedence note added	link audit + git diff --check; see commands.tsv
+docs/PERF_OPTIMIZATION_ROADMAP.md	policy/selector	B	D05/D09	prospective acceptance/milestone rules -> pinned toolchain; precedence note; historical outcomes retained	link audit + git diff --check; see commands.tsv
+docs/PERF_OPTIMIZATION_PLAN.md	policy/selector	B	D05/D09	prospective QA bullet -> pinned toolchain	link audit + git diff --check; see commands.tsv
+docs/PR14_PR15_COMPLETION_SERIES.md	policy/selector	B	D05/D09	14C gate -> pinned compiler	link audit + git diff --check; see commands.tsv
+docs/benchmarking/BENCHMARKING_ARCHITECTURE.md	policy/selector	B	D05/D09	source/build qualification example -> pinned Rust toolchain checks	link audit + git diff --check; see commands.tsv
+docs/benchmarking/BENCHMARKING_ROADMAP.md	policy/selector	B	D05/D09	precedence note only; numeric/test outcomes unchanged	link audit + git diff --check; see commands.tsv
+benchmarks/README.md	policy/selector	B	D05/D09	requirements section: single pinned toolchain	link audit + git diff --check; see commands.tsv
+benchmarks/pr15d/README.md	policy/selector	B	D05/D09	adapter state + A1 note; required checks renamed to rust/rustfs	link audit + git diff --check; see commands.tsv
+benchmarks/pr15f/README.md	policy/selector	B	D05/D09	removed redundant +1.85.0 command	link audit + git diff --check; see commands.tsv
+benchmarks/pr15i_0/README.md	policy/selector	B	D05/D09	removed redundant +1.85.0 command	link audit + git diff --check; see commands.tsv
+docs/decisions/PR04_ANALYZER_PARAMETER_DECISIONS.md	policy/selector	B	D05/D09	dated precedence note; approved pins unchanged	link audit + git diff --check; see commands.tsv
+docs/decisions/PR04_ANALYZER_PARAMETER_APPROVAL_AMENDMENT.md	policy/selector	B	D05/D09	dated precedence note; icu_casemap/rust-stemmers pins unchanged	link audit + git diff --check; see commands.tsv
+docs/decisions/PR03_STORAGE_CONTRACT_DECISIONS.md	policy/selector	B	D05/D09	dated precedence note; decision table unchanged	link audit + git diff --check; see commands.tsv
+docs/decisions/PR05_SEGMENT_FORMAT_DECISIONS.md	policy/selector	B	D05/D09	dated precedence note; F01-F12 unchanged	link audit + git diff --check; see commands.tsv
+docs/decisions/QMA-001_MUTATION_ARCHITECTURE.md	policy/selector	B	D05/D09	dated precedence note; contracts unchanged	link audit + git diff --check; see commands.tsv
+docs/architecture/VERIFIED_SEGMENT_READER_REUSE.md	policy/selector	B	D05/D09	dated precedence note; VSR contracts unchanged	link audit + git diff --check; see commands.tsv
+docs/distributed/ROADMAP.md	policy/selector	B	D05/D09	pre-D01 link to toolchain policy; D01-D15/W0 gates unchanged	link audit + git diff --check; see commands.tsv
+tests/toolchain/check_policy.py	policy/selector	B	D05/D09	NEW policy guard	link audit + git diff --check; see commands.tsv
+tests/toolchain/test_policy.py	policy/selector	B	D05/D09	NEW 26 unit tests	link audit + git diff --check; see commands.tsv
+tests/toolchain/test-install.sh	policy/selector	B	D05/D09	NEW installer contract tests	link audit + git diff --check; see commands.tsv
+docs/pr-artifacts/pre-d01-rust-toolchain/DETAILED_PLAN.md	policy/selector	B	D05/D09	NEW verbatim approved-plan copy	link audit + git diff --check; see commands.tsv
+docs/pr-artifacts/** (2280 policy / 3094 selector / 10 t7 / 224 compatibility / 11 old_ci matches)	all	C	D09	retained byte-identically; historical compiler/job strings remain accurate for their runs	git diff --exit-code BASE HEAD -- docs/pr-artifacts -> clean
+benchmarks/studies/** + benchmarks/reports/** + benchmarks/datasets/** + benchmarks/workloads/** + crates/quervant-core/tests/fixtures/**	all	C	D09	retained byte-identically (configurations, results, datasets, goldens)	git diff --exit-code BASE HEAD -- <those paths> -> clean
+benchmarks/pr15i_d3_c/test_run.py:92	policy	D	D09	synthetic relabelled-host fixture value, not a compiler selection	test still asserts the known publication-integrity behaviour
+docs/decisions/PR03_STORAGE_ADR_AMENDMENT_01.md:57	policy	D	D09	third-party dependency-compatibility wording in a dated amendment	precedence noted at the PR03 record family level
+docs/integrations/iceberg/SYNC.md:93	policy	D	D09	prospective instruction to audit an upstream crate's declared MSRV	not a Quervant build instruction
+crates/**/*.rs 'beta'/'nightly'/'channel' substring matches	selector	D	D09	ordinary prose/test data (e.g. document text 'beta'), not toolchain selection	F01 scan classification; no selector argv
+crates/quervant-core/tests/perf06_c2_physical.rs, pr15g_b_rustfs.rs, *_tests.rs (cargo --version / --manifest-path matches)	compatibility	D	D09	test/benchmark helpers invoking present-day cargo without an old selector	T04a/T04b pass
+.github/workflows/comparative-adapters.yml	compatibility	D	§6.2	already pinned to 1.98.1; left unchanged	T10 diff review
+docs/PERF_OPTIMIZATION_ROADMAP.md:640,699,853,881,900,990,1036,1055	policy	C	D09	dated execution-time acceptance records	precedence note at document head
+docs/ROADMAP_V01.md historical implementation-status clauses	policy	C	D09	dated status history (compiler/job/memory of past runs)	precedence note at document head
+docs/benchmarking/BENCHMARKING_ROADMAP.md status entries	policy	C	D09	dated BM acceptance records	precedence note at document head
+benchmarks/pr15e/README.md	old_ci	D	D09	historical CI job-list wording in a dated benchmark README	no current selector or gate
+benchmarks/scripts/bm-contract-inventory.py: t7 symbols	t7	D	D09	legacy inventory of historical receipt paths	inventory data, not a live receipt consumer
+docs/benchmarking/BENCHMARKING_MIGRATION.md t7 symbol	t7	D	D09	historical migration specification	superseded for BM-10+ per BENCHMARKING_ROADMAP
+tests/toolchain/test_policy.py	policy	E	§8.1	negative assertions that old/floating/mismatching selectors are rejected	Ran 26 OK
+tests/toolchain/test-install.sh	selector	E	§8.2	rejects legacy/floating selection in emitted argv	84 assertions passed
+benchmarks/pr15i_d3_c_t7_f2/test_acceptance_gate.py	t7,policy	E	§6.5	assertNotIn +1.85.0/+stable; mutations reject old argv	Ran 17 OK
+benchmarks/pr15i_d3_c_t7_f2/test_freeze_gate.py	t7	E	§6.5	old v1 schema and old argv rejected as current acceptance	Ran 17 OK
+benchmarks/pr15d/harness/test_pr15d.py	policy,old_ci	E	D05	assertNotIn('rust-version'/'msrv') negative guards	13 contract tests OK

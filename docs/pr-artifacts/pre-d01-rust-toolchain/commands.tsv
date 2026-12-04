@@ -1,0 +1,51 @@
+gate	status	command	cwd	toolchain	evidence_sha256	note
+B01	PASS	git rev-parse base / git ls-tree -r HEAD	<clone>	n/a		base=66cd0d61654c54aad32ca9d98d3eca62919718d7; tree=8c0202a8d055c327c9432db81d5be92358076d94; 3478 tracked files; before-scans recorded
+B02	PASS	rustup run 1.98.1 rustc --version --verbose; rustup run 1.98.1 cargo --version	<clone>	1.98.1		rustc 1.98.1 (48a229cea 2026-09-01); cargo 1.98.1 (797e8a9bc 2026-08-05); rustfmt+clippy+llvm-tools installed
+B03	PASS	bash -n install.sh; python3 -c 'import tomllib'	<task-worktree>	n/a		prerequisites mapped; no comprehensive baseline suite run per cost discipline
+B03b	FAIL(pre-existing)	python3 -m unittest discover -s benchmarks/pr15i_d3_c_t7_f2 -p 'test_*.py'	<baseline-worktree>	python3		BASE: Ran 47, 5 errors (external official-v3r3 archive absent). Identical 5 errors after change: Ran 52
+B03c	FAIL(pre-existing)	python3 -m unittest discover -s benchmarks/pr15d/harness/test_pr15d.py	<baseline-worktree>	python3		BASE: Ran 83, 4 failures, 3 skips. Candidate: Ran 83, 3 failures, 3 skips (CI-roster assertion corrected; others pre-existing)
+F01	PASS	python3 tests/toolchain/check_policy.py	<task-worktree>	1.98.1		QUERVANT_TOOLCHAIN_POLICY_PASS version=1.98.1 manifests=16
+F01b	PASS	python3 -m unittest discover -s tests/toolchain -p 'test_*.py' -v	<task-worktree>	python3		Ran 26 tests OK
+F01c	PASS	bash tests/toolchain/test-install.sh	<task-worktree>	bash		U01-U09: 84 assertions passed, 0 failed
+F01d	PASS	bash -n install.sh ; bash -n tests/toolchain/test-install.sh	<task-worktree>	bash		separate invocations, both exit 0
+F02	PASS	python3 evidence/manifest_parity.py <base> <evidence>	<task-worktree>	1.98.1	114b56fa67cf44d18598a9cd898dde4bd2f202acfb056fb1d5ed374921f23322	16/16 manifest parity; 12/12 locked metadata rc=0; 0 failures
+F03	PASS	python3 -m unittest -v benchmarks.pr15i_d3_c_t7_f2.test_acceptance_gate benchmarks.pr15i_d3_c_t7_f2.test_freeze_gate	<task-worktree>	python3		Ran 17 tests OK
+F03b	PASS	python3 -m unittest discover -s benchmarks/pr15f -p 'test_*.py'	<task-worktree>	python3		Ran 54, 3 errors - identical on BASE
+F03c	PASS	python3 -m unittest discover -s benchmarks/pr15i_0 -p 'test_*.py'	<task-worktree>	python3		Ran 123 tests OK (removed MSRV QA entries)
+F03d	PASS	python3 -m unittest discover -s benchmarks/pr15i_d3_c -p 'test_*.py'	<task-worktree>	python3		Ran 60, 2 failures+1 error+3 skips - identical on BASE
+T01	PASS	rustup show active-toolchain; rustc --version --verbose; cargo --version; rustup component list --installed --toolchain 1.98.1	<task-worktree>	1.98.1		ordinary selection via rust-toolchain.toml = 1.98.1-<host>; all three components installed
+T03a	PASS	cargo fmt --all -- --check	<task-worktree>	1.98.1	e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855	
+T03b	FAIL	cargo clippy --locked --workspace --all-targets -- -D warnings	<task-worktree>	1.98.1	7ce58a2098e401d786766cc32e78c52e2b7b186678218413f8358ab1242d6dfe	108 new lints (collapsible_if 88, manual_is_multiple_of 17, chunks_exact_to_as_chunks 1) - plan conflict, HARD STOP D18
+T03c	FAIL	cargo clippy --locked --workspace --all-targets --all-features -- -D warnings	<task-worktree>	1.98.1	cd9df0856eb9ef82edbc2bbd65b0f73458961661e0987d17c8d374d6af61e529	same lint families as T03b
+T04a	PASS	cargo test --locked --workspace --all-targets	<task-worktree>	1.98.1	fcbc968edb6c696a98c941036f0ca092362de0db8a3a344a9c31e35964b12554	
+T04b	PASS	cargo test --locked --workspace --all-targets --all-features	<task-worktree>	1.98.1	8cbc39e29daf2eeba9f40861cc4805153f1c835d762c2005e4c7a5cc59654a34	
+T05a	PASS	cargo llvm-cov --locked --workspace --all-targets --fail-under-lines 85	<task-worktree>	1.98.1	806fa68f7262f020cb8c60d3f05fd9ebdafe50ab492877a49b0f0469ecb1352c	
+T05b	PASS	cargo llvm-cov --locked --workspace --all-targets --all-features --fail-under-lines 85	<task-worktree>	1.98.1	fbfca6d652a4bd0037699eae20756ff1c8d5aaf930b78234ebffc0f8837e4f52	
+T05c	PASS	cargo doc --locked --workspace --no-deps	<task-worktree>	1.98.1	6cdf3db6be80f95ae08d3bd12987d226d140a636d96c7f9678c88281abd37d2f	
+T05d	PASS	cargo doc --locked --workspace --all-features --no-deps	<task-worktree>	1.98.1	bf336b9359957b42f611c108873ac89adc82b2ad4fbf4d1fa6d2891052fa1f83	
+T05e	PASS	cargo bench --locked --workspace --no-run	<task-worktree>	1.98.1	6d282e2d715b44774b58a7d9ff009ef05e8cc0d225d3e3fb8a14ffb4b01110c4	
+T07-adapters-quervant	PASS	cargo test --locked --manifest-path benchmarks/pr15d/adapters/quervant/Cargo.toml	<task-worktree>	1.98.1	742768ab55b43a6420572b09f24b360e0191d85e756ddc49a71ed15cf7c88979	
+T07-adapters-tantivy	PASS	cargo test --locked --manifest-path benchmarks/pr15d/adapters/tantivy/Cargo.toml	<task-worktree>	1.98.1	23f955459633f1357b0c3fa78f7ddebeb5464587649497d7ebce94b1ffacdbed	
+T07-probe-1	FAIL(pre-existing)	cargo check --locked --manifest-path <probe>/Cargo.toml	<task-worktree>	1.98.1	e859b7224c54b41df11d71422f069241cad48fd69015ff50c8cf0bb9b471a34c	stale standalone lockfile; identical failure reproduced on detached BASE (D07)
+T07-probe-2	FAIL(pre-existing)	cargo check --locked --manifest-path <probe>/Cargo.toml	<task-worktree>	1.98.1	6df98aefbf4564d616890dd8cfbc977fd2e99f4c478108dd86d0cc3d26dc6eaf	stale standalone lockfile; identical failure reproduced on detached BASE (D07)
+T07-probe-3	FAIL(pre-existing)	cargo check --locked --manifest-path <probe>/Cargo.toml	<task-worktree>	1.98.1	a64d48e3e50091eea48663d3d7c94556311a3e0ae7129da72beb103f2e797ccf	stale standalone lockfile; identical failure reproduced on detached BASE (D07)
+T07-probe-4	FAIL(pre-existing)	cargo check --locked --manifest-path <probe>/Cargo.toml	<task-worktree>	1.98.1	47b51942a7c72234c8ca051b3319623b2b024a9bcd5c81895d0c6b615ba9ba44	stale standalone lockfile; identical failure reproduced on detached BASE (D07)
+T07-probe-5	FAIL(pre-existing)	cargo check --locked --manifest-path <probe>/Cargo.toml	<task-worktree>	1.98.1	0e53cbac4c6cc4259a6299d5bdf2f64f52c434f9838b2b38862639d3e3d6064b	stale standalone lockfile; identical failure reproduced on detached BASE (D07)
+T07-probe-6	FAIL(pre-existing)	cargo check --locked --manifest-path <probe>/Cargo.toml	<task-worktree>	1.98.1	cc8b0c40757b6eb1235d7bd440c8f1a636ab4387e79a9cc1cce6b52bb5324afb	stale standalone lockfile; identical failure reproduced on detached BASE (D07)
+T07-probe-7	FAIL(pre-existing)	cargo check --locked --manifest-path <probe>/Cargo.toml	<task-worktree>	1.98.1	2a87e404cf68f0e07013ce5b328f8bde0cd395a96e0cabdd8d0119fcd8e62534	stale standalone lockfile; identical failure reproduced on detached BASE (D07)
+T07-probe-8	FAIL(pre-existing)	cargo check --locked --manifest-path <probe>/Cargo.toml	<task-worktree>	1.98.1	448c7ca8b4a9f4c7b8d0b839dab66548670b1f54a799fe256ef64f3702ecf302	stale standalone lockfile; identical failure reproduced on detached BASE (D07)
+T07-probe-9	FAIL(pre-existing)	cargo check --locked --manifest-path <probe>/Cargo.toml	<task-worktree>	1.98.1	3f374d6959263462592fc156c61773f829f4cc38a832faad81f5b6b8bbb6713d	stale standalone lockfile; identical failure reproduced on detached BASE (D07)
+T07-probe-10	FAIL(pre-existing)	cargo check --locked --manifest-path <probe>/Cargo.toml	<task-worktree>	1.98.1	5e168bfb9d084b39823f2b5f6c52846a52d83b72ab620dfed7c63ba53b0362a6	stale standalone lockfile; identical failure reproduced on detached BASE (D07)
+T05a-lines	PASS	TOTAL line coverage (default)	<task-worktree>	1.98.1	806fa68f7262f020cb8c60d3f05fd9ebdafe50ab492877a49b0f0469ecb1352c	Lines 94.91% (>=85)
+T05b-lines	PASS	TOTAL line coverage (all features)	<task-worktree>	1.98.1	fbfca6d652a4bd0037699eae20756ff1c8d5aaf930b78234ebffc0f8837e4f52	Lines 94.67% (>=85)
+T04a-counts	PASS	cargo test --locked --workspace --all-targets	<task-worktree>	1.98.1	fcbc968edb6c696a98c941036f0ca092362de0db8a3a344a9c31e35964b12554	146 binaries: 2902 passed, 0 failed, 16 ignored
+T04b-counts	PASS	cargo test --locked --workspace --all-targets --all-features	<task-worktree>	1.98.1	8cbc39e29daf2eeba9f40861cc4805153f1c835d762c2005e4c7a5cc59654a34	2947 passed, 0 failed, 107 ignored
+T06d	PASS	bash benchmarks/scripts/test-scripts.sh	<task-worktree>	1.98.1	d84746a6db84b01263abe46f56762371e08ec8ef1c63f0bc744be3f554a5b449	script tests: 108 passed, 0 failed
+T06pytest	PASS	python -m pytest -q benchmarks/quervant_bench/lean/tests	<task-venv>	python3.12	a19802a04c652b92ad00eaca93bc38a1069e75e9d38cf1f1c53633d2f70d0602	310 passed
+T06cov	PASS	coverage run --branch --source=quervant_bench.lean -m pytest; coverage report --fail-under=85	<task-venv>	python3.12	6ecf394020300fbbbc4d28d26a9c2e58cbfce4a78381ce1afa45bd41e10dd68c	branch coverage TOTAL 87% (>=85)
+T06help	PASS	python -m quervant_bench --help; quervant-bench --help	<task-venv>	python3.12	ddfec1bfa0f198cb2f05d822d90e88cd6c759e0d5d501e61850040d3fb685de5	both exit 0
+T06e	FAIL(pre-existing)	python3 -m unittest discover -s benchmarks/pr15i_d3_c_t7_f2 -p 'test_*.py'	<task-worktree>	python3		Ran 52, 5 errors - same 5 as BASE (external archive unavailable)
+T08	N/A(local)	no new local real-service session	n/a	n/a		policy-only delta: no storage/ObjectStore/provider code changed; hosted `rustfs` job remains mandatory and unchanged
+T09	PENDING	gh pr checks <PR>	GitHub	n/a		hosted CI observed separately after publish; see report
+T10	PASS	markdown link audit + git diff --check	<task-worktree>	n/a		23 changed markdown files; only the retained plan copy's placeholder link is unresolvable (verbatim artifact)
+D11-check	PASS	gh api repos/yduchesne/quervant/rulesets/24886640	GitHub	n/a		required status checks = ['rust']; no obsolete msrv context
