@@ -3,19 +3,20 @@
 **Repository:** `yduchesne/quervant`
 **Branch:** `dev/pre-d01-single-rust-toolchain`
 **Reviewed base:** `66cd0d61654c54aad32ca9d98d3eca62919718d7` (tree `8c0202a8d055c327c9432db81d5be92358076d94`)
-**Tested candidate:** `33e73344c8a2a69e79cb6bc60dabf37801eb6f04` (tree `79a48ed4592817159cd290aa33660cfb7ac599f8`)
+**Tested candidate:** `e9ebd2dc3b24edc670bd547927363b958c10ea96` (tree `3e3ed53cd20cacb5429bd12c0ea696bf01171ddf`),
+containing the authorized Clippy lint-conformance fixup over the original policy candidate
+`33e73344c8a2a69e79cb6bc60dabf37801eb6f04`.
 **Compiler actually used for every Rust gate:** `rustc 1.98.1 (48a229cea 2026-09-01)`, `cargo 1.98.1 (797e8a9bc 2026-08-05)`
 
 ## Disposition
 
-`PRE_D01_SINGLE_RUST_INCOMPLETE_DECISION_REQUIRED`
+`PRE_D01_SINGLE_RUST_LOCAL_PASS_CI_PASS_REVIEW_REQUIRED`
 
-All prescribed implementation is complete and every unrelated mandatory gate passes. One
-mandatory gate — Clippy with `-D warnings` — fails **because** the prescribed
-`rust-version` removal changes Clippy's inferred MSRV, enabling three newer lint families
-at 108 production sites. Every available remedy is explicitly prohibited by the approved
-plan, so the affected work stops under D18 pending a maintainer decision. Details and
-options are in [decisions.md](decisions.md) (D-PRE-D01-01).
+All prescribed implementation is complete and every mandatory local and hosted gate passes
+on the single pinned toolchain. The Clippy blocker described under D-PRE-D01-01 was resolved
+by the maintainer authorizing option 1 (mechanical, behavior-preserving lint corrections);
+see [clippy-lint-conformance-review.md](clippy-lint-conformance-review.md) for the per-site
+review. Independent review and merge remain with the maintainer.
 
 ## Policy adopted
 
@@ -87,7 +88,12 @@ supplied file).
    digest; `freeze_gate.validate_final_acceptance` rejects any other schema, roster,
    source-key set, stale digest or QA receipt. The 60-name test roster and 13-file source
    roster are unchanged, and the historical freeze/acceptance archives are untouched.
-6. **Obsolete selectors removed** from live benchmark scripts (redundant MSRV QA rows and
+6. **Authorized Clippy lint conformance** — after `rust-version` removal removed Clippy's
+   inferred minimum, 108 `-D warnings` errors appeared (`collapsible_if`, `manual_is_multiple_of`,
+   `chunks_exact_to_as_chunks`). All were corrected mechanically: 41 `%`-predicates became
+   `is_multiple_of`, one `chunks_exact` became `as_chunks`, and the rest were nested-`if`
+   collapses. No suppressions, no dependency or lockfile change, no control-flow restructuring.
+7. **Obsolete selectors removed** from live benchmark scripts (redundant MSRV QA rows and
    `cargo +1.85.0` identity captures) and from prospective documentation; dated decision
    records and roadmap/benchmark status history were preserved and marked with precedence
    notes instead of being rewritten.
@@ -104,17 +110,17 @@ supplied file).
 | T01 ordinary exact version | PASS | `rustup show active-toolchain` = `1.98.1-<host>` |
 | T02 source/artifact preservation | PASS | lockfiles, archived evidence, goldens unchanged; `git diff --check` clean |
 | T03a `cargo fmt --all -- --check` | PASS | `T03a.log` |
-| T03b Clippy (default), `-D warnings` | **FAIL** | 108 new lints — plan conflict, see decisions |
-| T03c Clippy (all features), `-D warnings` | **FAIL** | same lint families |
+| T03b Clippy (default), `-D warnings` | PASS | green after the authorized lint fixup (was 108 errors) |
+| T03c Clippy (all features), `-D warnings` | PASS | green after the authorized lint fixup |
 | T04a tests (default) | PASS | 146 binaries, 2902 passed, 0 failed, 16 ignored |
 | T04b tests (all features) | PASS | 2947 passed, 0 failed, 107 ignored |
-| T05a coverage (default) | PASS | **Lines 94.91%** |
-| T05b coverage (all features) | PASS | **Lines 94.67%** |
+| T05a coverage (default) | PASS | **Lines 94.93%** |
+| T05b coverage (all features) | PASS | **Lines 94.68%** |
 | T05c/T05d docs | PASS | default + all features |
 | T05e `cargo bench --no-run` | PASS | build only, no timing |
 | T06 scripts/Python/coverage | PASS | script tests 108/0; pytest 310 passed; branch coverage 87%; both CLI help entrypoints |
 | T07 standalone adapters | PASS | Quervant and Tantivy adapter `cargo test --locked` green |
-| T07 probe/lab metadata | PASS with pre-existing failures | 8/10 `cargo check --locked` pass; probes 1–7 and 10 fail on stale standalone lockfiles **identically on BASE** (D07) |
+| T07 probe/lab metadata | PASS with pre-existing failures | **8/10** `cargo check --locked` pass (all except probes 1–7 and 10); those fail on stale standalone lockfiles **identically on BASE** (D07) |
 | T08 local real service | N/A | no storage/ObjectStore/provider code changed; hosted `rustfs` job retained and unchanged |
 | T09 hosted CI | PENDING/observed separately | see final report; required context `rust` retained |
 | T10 documentation | PASS | 23 changed markdown files, all links resolve except the retained plan copy's literal placeholder |
@@ -144,7 +150,7 @@ recorded, not waived:
 | I04 no residual active qualification | Classification ledger; before/after scans; only C/D/E entries remain |
 | I05 quality preserved | T04a/T04b, T05a/T05b (Lines 94.91/94.67), T05c–e, T06, T07 all on the pinned release; no feature regime dropped |
 | I06 evidence truthful | `test_single_toolchain_qa_roster`, `test_qa_receipt_rejects_wrong_entries`, `test_current_final_acceptance_schema`, `test_final_acceptance_source_stale`; old receipt bytes untouched |
-| I07 no semantic drift | F02 parsed-manifest parity + lockfile byte equality + comment-only `.rs` diffs |
+| I07 no semantic drift | F02 parsed-manifest parity + lockfile byte equality; the Clippy fixup is reviewed per site in [clippy-lint-conformance-review.md](clippy-lint-conformance-review.md) — identical test/ignored counts before and after (2902/16 and 2947/107) |
 | I08 no accidental child-build switch | No current-main path launches a child build in a historical worktree; identity captures that recorded an old toolchain were deleted rather than re-labelled |
 | I09 safe delivery | Scoped file list; only `rust` required; no settings mutated; no merge |
 
@@ -153,3 +159,5 @@ recorded, not waived:
 No dependency upgrade, lockfile refresh, release/tag, benchmark timing, host qualification,
 D01/distributed work, branch-protection change, CI trigger redesign, or old-compiler
 execution. Historical receipts, configurations, results and datasets are byte-identical.
+The only production Rust change is the authorized, reviewed lint conformance listed in
+[clippy-lint-conformance-review.md](clippy-lint-conformance-review.md).

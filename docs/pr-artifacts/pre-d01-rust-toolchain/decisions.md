@@ -3,7 +3,7 @@
 Rule IDs refer to §12 of the approved plan
 ([DETAILED_PLAN.md](DETAILED_PLAN.md)).
 
-## D-PRE-D01-01 — HARD STOP (D18/D06): Clippy lint set changes when `rust-version` is removed
+## D-PRE-D01-01 — RESOLVED (D18 → maintainer authorization, option 1): Clippy lint set changes when `rust-version` is removed
 
 **Trigger.** After the prescribed manifest edit (§6.1: delete every first-party
 `rust-version`), the mandatory gate fails on the frozen candidate:
@@ -60,7 +60,25 @@ the same frozen candidate: formatting, tests (2902/2947 passed, 0 failed), line 
 94.91%/94.67%, documentation, benchmark build, standalone adapters, policy tests, installer
 contract tests, benchmark script tests and Python suites.
 
-**Decision required (choose one):**
+**Resolution (maintainer authorization, option 1).** The maintainer authorized the mechanical
+lint corrections inside this PR, rejecting both an artificial MSRV via `clippy.toml` and any
+lint suppression. Authorized scope and the required verification were stated explicitly:
+behavior-preserving corrections for `collapsible_if` (let-chains preserving evaluation order,
+temporary/lock lifetimes and short-circuiting), `manual_is_multiple_of` (native method where
+zero-divisor and arithmetic semantics are preserved) and `chunks_exact_to_as_chunks`
+(fixed-size chunks preserving remainder handling and boundary validation), with no new
+suppressions, no dependency or lockfile changes, preserved error/cancellation/resource/
+concurrency semantics, per-modification review, and a full QA matrix on 1.98.1 only.
+
+**Applied.** 41 `%`-predicates became `is_multiple_of`, one `chunks_exact` became `as_chunks`,
+the remainder were nested-`if` collapses (139 fixes across 53 files). Every divisor is a
+non-zero compile-time constant; no collapsed branch had an `else`; all `lock()` guards are
+pre-bound `let` values; no comment, `unwrap`, `panic!`, `unsafe` or arithmetic operator changed.
+Test and ignored-test counts are identical before and after the fixup (2902/16 and 2947/107),
+line coverage rose marginally to 94.93% / 94.68%, and both Clippy regimes are green.
+Per-site review: [clippy-lint-conformance-review.md](clippy-lint-conformance-review.md).
+
+**Historical options considered (superseded by the resolution above):**
 
 1. **Authorize a mechanical lint-conformance pass** of exactly these three lint families
    (108 sites) as part of this PR, with the full local matrix re-run afterwards. This
