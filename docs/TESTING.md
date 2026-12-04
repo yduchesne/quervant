@@ -495,7 +495,7 @@ cargo +1.98.1 test -p quervant-core --all-features --test perf06_c2_physical per
 Unit and in-crate bodies do not prove remote S3 behaviour; PERF-07-I owns timing and
 cross-engine qualification.
 
-## PERF-07-H verified sort-bound pruning test harness (reviewer amendment awaiting local verification)
+## PERF-07-H verified sort-bound pruning test harness (local acceptance complete; hosted CI unobserved)
 
 Eleven library bodies are registered under the `perf07h_` prefix:
 
@@ -516,7 +516,11 @@ with `SegmentBuilder`) and assert the literal 384-vs-512, 192-vs-256 and
 real `for_test` duplicate-live topology. Q05 reuses the frozen PERF-07-F resource
 literals. Q06 captures identical private H-on/H-off poll/phase traces and sweeps
 absolute cancellation targets 1..=527. Q07/Q08 cover dispatch, sibling routes,
-generation mutation and a held point-in-time vector.
+generation mutation, a held point-in-time vector, typed/geo, aggregation and a
+three-slot batch. Q08 also runs the compacted K1 descending probe and prints
+`PERF07H_Q08_COMPACTED_PASS pruned=128 ordinary_on=377 ordinary_off=505
+total=505`. A01–A15 in `docs/pr-artifacts/perf-07-h/review-fix-verification.md`
+map every promised subcase to its focused or terminal receipt.
 
 Scoped controls are thread-local `cfg(test)` RAII guards: the H-disable guard (F
 stays active), `BoundsFault::Allocate`, `BoundsFault::Retain`, the existing F

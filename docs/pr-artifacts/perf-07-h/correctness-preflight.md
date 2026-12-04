@@ -52,6 +52,9 @@
   `IndexLimits::segment_limits().block_docs_default()` to a fresh commit. Library
   fixtures build real segments directly with `SegmentBuilder::with_block_docs`, and
   local compaction already honours `block_docs_default`. This is recorded as D03
-  evidence and does not change the correctness design.
+  evidence and does not change the correctness design. The reviewer-amended
+  fixtures commit a sentinel row, delete it, and compact once to obtain genuine
+  128-row persisted geometry; the compacted K1 descending probe then exercises
+  the public pages through Q08, I01 and RF01.
 - All expected values are input-derived; no expected value is read from a
   production comparator, decoder, counter or sort key.

@@ -10,7 +10,12 @@
 | `BASE_H` | `5241f1be92ee54d81cf8af4f75bf0fdf6a93cf47` (tree `53c78600b4304105b551e956e41176d22c9683b3`) |
 | Execution branch | `dev/perf-07-h` |
 | `TESTED_H` | `9009563ca8ed86cd3347820b88ba1337832c4e57` (tree `7ec2c3274b9c286ba59e9846c344f88a7389e7a3`) |
-| `FINAL_H` | `ea0bd812d46335e2ff76a8e0de06d368aa5a36eb`, historical reviewed head; its production, test, harness and Cargo inputs are byte-identical to `TESTED_H` (`git diff --name-status TESTED_H FINAL_H` contains only `docs/pr-artifacts/perf-07-h/**` and the four documentation files). |
+| `REVIEWED_H` | `ea0bd812d46335e2ff76a8e0de06d368aa5a36eb` (tree `a37bae989ccf33d9e5baf20469f0e719b7df9f15`) |
+| `FIX_SOURCE` | `6c8faaab660b9a7bf7e5d5ff94749ea9e10f3c70` (tree `b149639041dbd9f3f7784175014a6e360f04b76e`); direct child of `REVIEWED_H` |
+| `START` / `TESTED` | `db24d6cd2d43cc12500c6ab7a11af9bca194e9be` (tree `2651dd2b276355a71d06a06d2ef49f677f059216`); `FIX_SOURCE -> START` adds only the reviewer-fix plan document |
+| `FINAL` | The tip commit containing only the documentation/evidence delta; its production, test, harness and Cargo inputs are byte-identical to `TESTED` (`git diff --name-status TESTED FINAL` contains only `docs/pr-artifacts/perf-07-h/**` and the H documentation passages). |
+| Narrow executable repairs | None required; all focused checks passed unchanged on `START`, so `TESTED = START`. |
+| Historical evidence archive | `d562af0ffe5c720a1f8f871b894d5b249fb34d36dd22c0a4e20b922adadc225a`, blob `196e9970371d3d5500a568f9b1be372342a502cb`, preserved byte-for-byte. |
 
 ## Toolchain and tool provenance
 

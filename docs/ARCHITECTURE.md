@@ -1467,9 +1467,10 @@ admission fact rather than a corruption-complete public answer. No production
 search or count call site uses the new `advance`; PERF-07-H owns any future
 query-level integration and PERF-07-I owns performance qualification.
 
-## PERF-07-H verified sort-bound pruning (reviewer amendment awaiting local verification)
+## PERF-07-H verified sort-bound pruning (local acceptance complete; hosted CI unobserved)
 
-The reviewer amendment awaits local verification. H adds one
+Current disposition: `PERF07_H_LOCAL_ACCEPTANCE_COMPLETE_PENDING_CI` on TESTED
+`db24d6cd2d43cc12500c6ab7a11af9bca194e9be`. H adds one
 optional, **fully derived and metered** metadata payload to the existing verified
 column geometry and a per-segment query-local decision inside the already admitted
 PERF-07-F strict Keyword Top-K route. It does not persist bounds, add a feature
@@ -1525,11 +1526,11 @@ or compact candidate handler. Measurement uses the `perf07h_` library bodies,
 [docs/TESTING.md](TESTING.md) and
 [docs/pr-artifacts/perf-07-h/implementation-and-verification.md](pr-artifacts/perf-07-h/implementation-and-verification.md).
 
-**Known fixture boundary.** The current writer's initial `support::build_segment`
-does not pass `IndexLimits::segment_limits` to `SegmentBuilder`; persisted
-`block_docs` therefore stays at the builder default for a fresh commit, while local
-compaction already honours `block_docs_default`. The library H fixtures build real
-segments through `SegmentBuilder` with the prescribed 128-row blocks; the
-real-boundary lifecycles use the public create/open APIs and obtain 128-row blocks
-on the compacted generation. This is recorded as a scope note, not a claimed
-writer change.
+**Compacted positive probe.** A fresh public writer commit keeps the builder's
+default `block_docs`; local compaction honours the configured 128-row width. The
+reviewer-fix campaign therefore exercises a real compacted generation: p:common,
+NoScores, `rank` Desc, MissingLast, K1, N506/M505 yields first `doc-0382/r2116`
+and next `doc-0381/r2115`. Q08 observes 128 pruned rows in physical IDs 128..255,
+377 ordinary preparations on versus 505 off, and zero prunes on the continuation.
+I01 observes the same pages through real `FsDirectory`; RF01 observes generation 4
+on RustFS. The writer's first-commit geometry is intentionally unchanged.

@@ -27,3 +27,36 @@ T04	cargo +1.98.1 test -p quervant-core --all-features --test pr15g_b_rustfs -- 
 T05	cargo +1.98.1 test -p quervant-core --all-features --test perf06_b1_rustfs -- --ignored --nocapture --test-threads=1	9009563ca8ed86cd3347820b88ba1337832c4e57	1.98.1	RustFS	0	1 passed PERF06_B1_R01_PASS	PASS
 T06	cargo +1.98.1 test -p quervant-core --all-features --test pr13_remote_proxy -- --ignored --nocapture --test-threads=1	9009563ca8ed86cd3347820b88ba1337832c4e57	1.98.1	RustFS	0	7 passed	PASS
 SERVICE	PERF07H_SERVICE_MODE=terminal bash docs/pr-artifacts/perf-07-h/run-rustfs.sh	9009563ca8ed86cd3347820b88ba1337832c4e57	1.98.1	RustFS/Podman	0	session_exit=0 cleanup_failed=0 exact_container_absent	PASS
+REVIEW-RUNNER-LOCAL	bash -n docs/pr-artifacts/perf-07-h/run-local.sh	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	1.98.1	local	0	syntax ok	focused-001/RUNNER-LOCAL
+REVIEW-RUNNER-SERVICE	bash -n docs/pr-artifacts/perf-07-h/run-rustfs.sh	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	1.98.1	local	0	syntax ok	focused-001/RUNNER-SERVICE
+REVIEW-H-LIST	cargo +1.98.1 test -p quervant-core --lib perf07h_ -- --list	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	1.98.1	local	0	11 registered bodies	focused-001/H-LIST
+REVIEW-H-SERIAL	cargo +1.98.1 test -p quervant-core --lib perf07h_ -- --test-threads=1 --nocapture	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	1.98.1	local	0	11 passed; Q08 compacted marker	focused-001/H-SERIAL
+REVIEW-H-PARALLEL	cargo +1.98.1 test -p quervant-core --all-features --lib perf07h_ -- --test-threads=8 --nocapture	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	1.98.1	local	0	11 passed; Q08 compacted marker	focused-001/H-PARALLEL
+REVIEW-REG-F	cargo +1.98.1 test -p quervant-core --lib perf07f_ -- --test-threads=1	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	1.98.1	local	0	12 passed	focused-001/REG-F
+REVIEW-REG-G	cargo +1.98.1 test -p quervant-core --lib perf07g_ -- --test-threads=1	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	1.98.1	local	0	10 passed	focused-001/REG-G
+REVIEW-REG-B	cargo +1.98.1 test -p quervant-core --lib perf07b_ -- --test-threads=1	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	1.98.1	local	0	20 passed	focused-001/REG-B
+REVIEW-H-FS	cargo +1.98.1 test -p quervant-core --test perf06_c2_physical perf07h_i01_real_fs_sort_bound_lifecycle -- --exact --test-threads=1 --nocapture	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	1.98.1	FsDirectory	0	PERF07H_COMPACTED_PROBE_PASS generation=3 total=505 first=doc-0382:r2116 next=doc-0381:r2115; PERF07H_I01_PASS 40/360/36/1 root_removed=true	focused-001/H-FS
+REVIEW-F-LINT-S	cargo +1.98.1 clippy -p quervant-core --all-targets --all-features -- -D warnings	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	1.98.1	local	0	clean	focused-001/F-LINT-S
+REVIEW-F-LINT-M	cargo +1.85.0 clippy -p quervant-core --all-targets --all-features -- -D warnings	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	1.85.0	local	0	clean	focused-001/F-LINT-M
+REVIEW-RF-COMPILE	cargo +1.98.1 test -p quervant-core --all-features --test pr15g_b_rustfs --no-run	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	1.98.1	compile	0	compiled	focused-001/RF-COMPILE
+REVIEW-RF-LIST	cargo +1.98.1 test -p quervant-core --all-features --test pr15g_b_rustfs perf07h_rf01_real_rustfs_sort_bound_lifecycle -- --ignored --exact --list	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	1.98.1	local	0	1 registered ignored body	focused-001/RF-LIST
+REVIEW-QA01	cargo +1.98.1 fmt --all -- --check	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	1.98.1	local	0	clean	terminal-001/QA01
+REVIEW-QA02	cargo +1.85.0 fmt --all -- --check	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	1.85.0	local	0	clean	terminal-001/QA02
+REVIEW-QA03	cargo +1.98.1 clippy --workspace --all-targets -- -D warnings	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	1.98.1	local	0	clean	terminal-001/QA03
+REVIEW-QA04	cargo +1.98.1 clippy --workspace --all-targets --all-features -- -D warnings	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	1.98.1	local	0	clean	terminal-001/QA04
+REVIEW-QA05	cargo +1.85.0 clippy --workspace --all-targets -- -D warnings	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	1.85.0	local	0	clean	terminal-001/QA05
+REVIEW-QA06	cargo +1.85.0 clippy --workspace --all-targets --all-features -- -D warnings	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	1.85.0	local	0	clean	terminal-001/QA06
+REVIEW-QA07	cargo +1.98.1 test --workspace --all-targets	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	1.98.1	local	0	2895 passed 0 failed 16 ignored	terminal-001/QA07
+REVIEW-QA08	cargo +1.98.1 test --workspace --all-targets --all-features	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	1.98.1	local	0	2940 passed 0 failed 107 ignored	terminal-001/QA08
+REVIEW-QA09	cargo +1.85.0 test --workspace --all-targets	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	1.85.0	local	0	2895 passed 0 failed 16 ignored	terminal-001/QA09
+REVIEW-QA10	cargo +1.85.0 test --workspace --all-targets --all-features	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	1.85.0	local	0	2940 passed 0 failed 107 ignored	terminal-001/QA10
+REVIEW-QA11	cargo +1.98.1 llvm-cov --workspace --all-targets --fail-under-lines 85	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	1.98.1	local	0	Regions 94.90% Functions 89.43% Lines 94.66%	terminal-001/QA11
+REVIEW-QA12	cargo +1.98.1 llvm-cov --workspace --all-targets --all-features --fail-under-lines 85	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	1.98.1	local	0	Regions 94.64% Functions 89.26% Lines 94.34%	terminal-001/QA12
+REVIEW-QA13	cargo +1.98.1 doc --workspace --no-deps	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	1.98.1	local	0	pass	terminal-001/QA13
+REVIEW-QA14	cargo +1.98.1 doc --workspace --all-features --no-deps	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	1.98.1	local	0	pass	terminal-001/QA14
+REVIEW-QA15	cargo +1.98.1 bench --workspace --no-run	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	1.98.1	local	0	compiled	terminal-001/QA15
+REVIEW-QA17	env RUSTUP_TOOLCHAIN=1.98.1 bash benchmarks/scripts/test-scripts.sh	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	1.98.1	local	0	108 passed 0 failed; five fixture classifications	terminal-001/QA17
+REVIEW-T04	cargo +1.98.1 test -p quervant-core --all-features --test pr15g_b_rustfs -- --ignored --nocapture --test-threads=1	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	1.98.1	RustFS	0	8 passed; generation=4 compacted marker; RF01 40/360/36/1 pairs=(1,1),(2,2),(1,1)	remote-001/T04
+REVIEW-T05	cargo +1.98.1 test -p quervant-core --all-features --test perf06_b1_rustfs -- --ignored --nocapture --test-threads=1	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	1.98.1	RustFS	0	1 passed PERF06_B1_R01_PASS	remote-001/T05
+REVIEW-T06	cargo +1.98.1 test -p quervant-core --all-features --test pr13_remote_proxy -- --ignored --nocapture --test-threads=1	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	1.98.1	RustFS	0	7 passed	remote-001/T06
+REVIEW-SERVICE	PERF07H_SERVICE_MODE=terminal bash docs/pr-artifacts/perf-07-h/run-rustfs.sh	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	1.98.1	RustFS/Podman	0	session_exit=0 cleanup_failed=0 exact_container_absent=ef2658cc…	remote-001/

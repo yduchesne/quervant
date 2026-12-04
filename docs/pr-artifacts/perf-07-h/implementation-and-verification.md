@@ -1,9 +1,9 @@
 # PERF-07-H implementation and verification
 
-**PERF07_H_REVIEW_FIX_VERIFICATION_PENDING**. The amendment adds acceptance
-checks for the original optional bounds implementation. The coding agent owns
-focused execution, terminal qualification and evidence publication on the
-amended source.
+**PERF07_H_LOCAL_ACCEPTANCE_COMPLETE_PENDING_CI**. The reviewer-fix campaign
+qualified TESTED `db24d6cd2d43cc12500c6ab7a11af9bca194e9be` with no narrow
+source repair; `review-fix-verification.md` maps A01–A15 to the focused and
+terminal receipts. Hosted CI is unobserved.
 
 ## Historical campaign
 
@@ -32,4 +32,14 @@ preparations inside the library. I01 and RF01 independently exercise the
 public two-page result after their existing four-view schedule has reached
 compaction. Only Q08 has the private H-disable and mechanism witnesses.
 
-Hosted CI remains unobserved. PERF-07-I owns timing and throughput qualification.
+## Current-source qualification
+
+Focused: H 11/11 serial and parallel, F/G/B 12/10/20, I01 both compacted/I01
+markers, core Clippy clean on both toolchains, RF compiled/listed. Terminal:
+QA07/QA09 2895 passed (0 failed, 16 ignored), QA08/QA10 2940 passed (0 failed,
+107 ignored), QA01–QA06/QA13–QA15/QA17 exit 0 (QA17 108/0), QA11 Lines 94.66%
+(Regions 94.90%, Functions 89.43%), QA12 Lines 94.34% (Regions 94.64%,
+Functions 89.26%). Real service: T04 8/8 with generation-4 compacted probe and
+RF01 40/360/36/1 pairs (1,1),(2,2),(1,1); T05 1/1; T06 7/7; session exit 0,
+cleanup_failed 0, exact container absent. Hosted CI remains unobserved.
+PERF-07-I owns timing and throughput qualification.

@@ -32,8 +32,9 @@ ordinal is strictly worse than the full `K+1` heap skips detailed sort
 preparation; every posting is still traversed, exact totals and duplicate policy
 are unchanged, and equal/mixed/proofless blocks keep the ordinary path. No
 persisted format, feature flag, public request option or dependency is added.
-The reviewer amendment awaits local verification;
-hosted CI is unobserved and PERF-07-I owns any latency/throughput claim. See
+Local acceptance is complete on TESTED `db24d6cd2d43` and the real compacted
+probe is exercised through FsDirectory and RustFS; hosted CI is unobserved and
+PERF-07-I owns any latency/throughput claim. See
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/TESTING.md](docs/TESTING.md).
 
 ### Per-field postings detail (PERF-07-E)

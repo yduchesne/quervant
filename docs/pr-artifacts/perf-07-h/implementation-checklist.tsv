@@ -1,59 +1,74 @@
 id	area	implementation_status	focused_status	terminal_status	topology	source	receipt	disposition
-S00	source-and-work-ledger	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-S01	correctness-preflight	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-S02	optional-immutable-bounds	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-S03	safe-binding	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-S04	query-integration	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-S05	adversarial-acceptance	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-S06	real-boundaries-and-harness	PRESENT	PENDING	PENDING	local+RustFS	reviewer amendment	pending	acceptance awaits source-qualified verification
-S07	audit-readiness-and-freeze	SCHEDULED	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-S08	acceptance-and-publication	SCHEDULED	PENDING	PENDING	local+RustFS	reviewer amendment	pending	acceptance awaits source-qualified verification
-B01.1	27 geometry cells	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-B01.2	binding/no-scan/shared-backing	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-B01.3	lifetime/owner-drop	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-B01.4	ineligible tail row / UTF-8 bytes	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-B01.5	unmetered/v1/owned/zero columns	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-B02.1	A and A+W-1 refusal	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-B02.2	generous retention/reuse/release	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-B02.3	A+W conditional capacity	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-B02.4	Allocate/Retain faults	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-B02.5	bounds-specific ceiling	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-B02.6	corruption equivalence	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-B02.7	nested/unwind/thread isolation	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-B03.1	ceiling 80 admits	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-B03.2	single-allocation 79	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-B03.3	section-decode 79	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-B03.4	late/dead long value	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-B03.5	Missing/Null/MultiOne decline	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-Q01	positive pruning/parity	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-Q02.1	K/K+1 boundary	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-Q02.2	equal endpoint/tie-break	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-Q02.3	MissingFirst/Last orders	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-Q02.4	ineligible row variants	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-Q02.5	two-segment class order	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-Q02.6	long decode errors	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-Q03	sparse/masks/block sizes	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-Q03.1-mask	192 live / 0 prunes	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-Q03.2-mask	254 live / 62 prunes	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-Q03.3-mask	H512 best deleted	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-Q03.4	dead ineligible row	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-Q03.5	block sizes 31/1024	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-Q04.1	losing duplicate Linear	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-Q04.2	Prefilter duplicate	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-Q04.3	collision + ExactSet	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-Q04.4	local ordinal collision	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-Q05.L01-L08	refusals	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-Q05.L09	incoming global 300	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-Q05.L10	paired saved candidate	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-Q05.L11	real candidate-byte refusal	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-Q05.L12	complete recovery	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-Q06.C01-C07	cancellation/binder/tail	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-Q07.D01-D09	dispatch/refusals/siblings	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-Q07.D10	aggregation/batch	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-Q07.D11	typed/geo siblings	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-Q08	generation/held PIT	PRESENT	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-I01	real Fs lifecycle	PRESENT	PENDING	PENDING	FsDirectory	reviewer amendment	pending	acceptance awaits source-qualified verification
-RF01	real RustFS lifecycle	PRESENT	PENDING	PENDING	RustFS	reviewer amendment	pending	acceptance awaits source-qualified verification
-QA01-QA15	workspace gates	SCHEDULED	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-QA17	script tests	SCHEDULED	PENDING	PENDING	local	reviewer amendment	pending	acceptance awaits source-qualified verification
-T04-T06	real service	SCHEDULED	PENDING	PENDING	RustFS	reviewer amendment	pending	acceptance awaits source-qualified verification
+S00	source-and-work-ledger	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	docs/pr-artifacts/perf-07-h/review-fix-verification.md	PASS — see review-fix-verification.md
+S01	correctness-preflight	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	docs/pr-artifacts/perf-07-h/review-fix-verification.md	PASS — see review-fix-verification.md
+S02	optional-immutable-bounds	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	docs/pr-artifacts/perf-07-h/review-fix-verification.md	PASS — see review-fix-verification.md
+S03	safe-binding	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	docs/pr-artifacts/perf-07-h/review-fix-verification.md	PASS — see review-fix-verification.md
+S04	query-integration	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	docs/pr-artifacts/perf-07-h/review-fix-verification.md	PASS — see review-fix-verification.md
+S05	adversarial-acceptance	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	docs/pr-artifacts/perf-07-h/review-fix-verification.md	PASS — see review-fix-verification.md
+S06	real-boundaries-and-harness	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	docs/pr-artifacts/perf-07-h/review-fix-verification.md	PASS — see review-fix-verification.md
+S07	audit-readiness-and-freeze	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	docs/pr-artifacts/perf-07-h/review-fix-verification.md	PASS — see review-fix-verification.md
+S08	acceptance-and-publication	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	docs/pr-artifacts/perf-07-h/review-fix-verification.md	PASS — see review-fix-verification.md
+B01.1	27 geometry cells	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+B01.2	binding/no-scan/shared-backing	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+B01.3	lifetime/owner-drop	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+B01.4	ineligible tail row / UTF-8 bytes	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+B01.5	unmetered/v1/owned/zero columns	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+B02.1	A and A+W-1 refusal	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+B02.2	generous retention/reuse/release	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+B02.3	A+W conditional capacity	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+B02.4	Allocate/Retain faults	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+B02.5	bounds-specific ceiling	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+B02.6	corruption equivalence	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+B02.7	nested/unwind/thread isolation	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+B03.1	ceiling 80 admits	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+B03.2	single-allocation 79	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+B03.3	section-decode 79	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+B03.4	late/dead long value	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+B03.5	Missing/Null/MultiOne decline	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+Q01	positive pruning/parity	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+Q02.1	K/K+1 boundary	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+Q02.2	equal endpoint/tie-break	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+Q02.3	MissingFirst/Last orders	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+Q02.4	ineligible row variants	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+Q02.5	two-segment class order	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+Q02.6	long decode errors	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+Q03	sparse/masks/block sizes	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+Q03.1-mask	192 live / 0 prunes	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+Q03.2-mask	254 live / 62 prunes	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+Q03.3-mask	H512 best deleted	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+Q03.4	dead ineligible row	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+Q03.5	block sizes 31/1024	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+Q04.1	losing duplicate Linear	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+Q04.2	Prefilter duplicate	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+Q04.3	collision + ExactSet	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+Q04.4	local ordinal collision	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+Q05.L01-L08	refusals	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+Q05.L09	incoming global 300	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+Q05.L10	paired saved candidate	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+Q05.L11	real candidate-byte refusal	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+Q05.L12	complete recovery	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+Q06.C01-C07	cancellation/binder/tail	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+Q07.D01-D09	dispatch/refusals/siblings	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+Q07.D10	aggregation/batch	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+Q07.D11	typed/geo siblings	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+Q08	generation/held PIT	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+I01	real Fs lifecycle	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-FS	PASS — see review-fix-verification.md
+RF01	real RustFS lifecycle	COMPLETE	PASS	PASS	RustFS	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	remote-001/T04	PASS — see review-fix-verification.md
+QA01-QA15	workspace gates	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	terminal-001	PASS — see review-fix-verification.md
+QA17	script tests	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	terminal-001	PASS — see review-fix-verification.md
+T04-T06	real service	COMPLETE	PASS	PASS	RustFS	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	remote-001	PASS — see review-fix-verification.md
+A01	B01/B02 geometry, budget, corruption	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+A02	B03/Q02.6 long-value proof and errors	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+A03	Q01 positive pages and controls	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+A04	Q02.1-.5 thresholds/classes	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+A05	Q03 sparse/masks/widths	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+A06	Q04 duplicates/rank translation	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+A07	Q05 L01-L10 resource rows	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+A08	Q05 L11/L12 long-key recovery	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+A09	Q06 cancellation sweep	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+A10	Q07 D01-D06 dispatch/refusals	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+A11	Q07 D07-D11 siblings/batch	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+A12	Q08 lifecycle/held/batch	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL	PASS — see review-fix-verification.md
+A13	compacted probe and I01	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	focused-001/H-SERIAL+H-PARALLEL + H-FS	PASS — see review-fix-verification.md
+A14	RF01 real RustFS	COMPLETE	PASS	PASS	RustFS	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	remote-001/T04-T06	PASS — see review-fix-verification.md
+A15	evidence/coverage/archive	COMPLETE	PASS	PASS	local	db24d6cd2d43cc12500c6ab7a11af9bca194e9be	terminal-001/QA11-QA12 + evidence archive	PASS — see review-fix-verification.md
