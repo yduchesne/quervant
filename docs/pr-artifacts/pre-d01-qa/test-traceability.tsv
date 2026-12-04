@@ -1,0 +1,13 @@
+invariant	test_ids	source	tests_evidence
+I01	U20	tests/qa/test_workflow.py::test_toolchain_pin_matches_workflow; tests/toolchain	Pinned 1.98.1 and components asserted; policy/installer tests PASS (26 + 84 assertions)
+I02	U01-U16, L01-L12, U08	tests/qa/test_classifier.py	Unknown/mixed/malformed/unsupported/stale input selects FULL; closed reduction and lock proof
+I03	U01-U07, U19	tests/qa/test_classifier.py; tests/qa/test_workflow.py	DOCS/RPC/BENCHMARK/FULL path behavior and exact job guards/roster
+I04	L01-L12	tests/qa/test_classifier.py::LockProofTests	Additive lock accepted only when parsed records prove no existing drift; actual Git pair tested
+I05	A01-A13	tests/qa/test_gate.py	Required rust aggregator fails on selected skip/fail/cancel, omitted-run, bad scope, malformed needs
+I06	U19, workflow tests	tests/qa/test_workflow.py::test_workspace_guard_and_commands; test_python_job_runs_once_under_coverage	One default workspace test; all-feature only under coverage; Python once under branch coverage
+I07	C01-C11	tests/qa/test_coverage.py; real report structure log	Integer-count 85% floors, zero/duplicate/sibling/traversal rejection, line aggregation
+I08	U19, rustfs/adapter/python tests; comparative class	tests/qa/test_workflow.py::test_rustfs_roster_is_preserved; test_adapter_job_is_unchanged_in_substance; ComparativeWorkflowContractTests	Existing real-service/adapter/Python rosters retained; comparative workflow hash unchanged
+I09	Evidence ledger; T01/T02 docs/pr-artifacts/pre-d01-qa/*	Local identity/test evidence; hosted IDs to be recorded in PR description (CI_PENDING at freeze)
+I10	T02 diff/protected-path log	Only allowlisted paths differ from BASE; protected diff and comparative hash equality pass
+I11	docs/QA_EXECUTION_POLICY.md router extension obligation; ROADMAP	Future distributed real-service boundaries must revisit admission/roster; no D01/D02 work marked done
+U/L/A/C/DCT	all	implemented	84 QA tests PASS; 13 comparative contract tests PASS; 26 toolchain tests PASS; installer 84 assertions PASS

@@ -1507,20 +1507,40 @@ class ComparativeWorkflowContractTests(unittest.TestCase):
         text = _workflow_text(STANDARD_WORKFLOW)
         self.assertEqual(
             _job_names(text),
-            ["rust", "rustfs", "benchmark-adapter-contract", "python-benchmark-framework"],
+            [
+                "scope",
+                "workspace",
+                "rustfs",
+                "benchmark-adapter-contract",
+                "python-benchmark-framework",
+                "rust",
+            ],
         )
         self.assertNotIn("comparative", text)
         self.assertNotIn("comparative-smoke", text)
         self.assertNotIn("comparative-full-correctness", text)
 
     def test_t01_standard_ci_required_gates_are_unchanged(self):
-        rust = _job_block(_workflow_text(STANDARD_WORKFLOW), "rust")
-        self.assertIn("cargo llvm-cov --workspace --all-targets --all-features --fail-under-lines 85", rust)
-        self.assertIn("cargo fmt --all -- --check", rust)
-        self.assertIn("bash benchmarks/scripts/test-scripts.sh", rust)
-        self.assertIn("toolchain: 1.98.1", rust)
-        self.assertNotIn("msrv", _job_names(_workflow_text(STANDARD_WORKFLOW)))
-        rustfs = _job_block(_workflow_text(STANDARD_WORKFLOW), "rustfs")
+        text = _workflow_text(STANDARD_WORKFLOW)
+        workspace = _job_block(text, "workspace")
+        self.assertIn(
+            "cargo llvm-cov --workspace --all-targets --all-features --locked "
+            "--no-cfg-coverage --fail-under-lines 85",
+            workspace,
+        )
+        self.assertIn("cargo fmt --all -- --check", workspace)
+        self.assertIn("bash benchmarks/scripts/test-scripts.sh", workspace)
+        self.assertIn("toolchain: 1.98.1", workspace)
+        self.assertNotIn("msrv", _job_names(text))
+        rust = _job_block(text, "rust")
+        self.assertIn(
+            "needs: [scope, workspace, rustfs, benchmark-adapter-contract, "
+            "python-benchmark-framework]",
+            rust,
+        )
+        self.assertIn("if: ${{ always() }}", rust)
+        self.assertIn("python3 tests/qa/check_gate.py", rust)
+        rustfs = _job_block(text, "rustfs")
         self.assertIn("rustfs/rustfs@sha256:", rustfs)
 
     def test_comparative_workflow_declares_exactly_two_jobs(self):

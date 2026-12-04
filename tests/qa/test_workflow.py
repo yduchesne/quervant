@@ -1,0 +1,311 @@
+#!/usr/bin/env python3
+"""Text-level contract tests for the standard CI workflow (no YAML dependency)."""
+
+from __future__ import annotations
+
+import re
+import tomllib
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
+COMPARATIVE = ROOT / ".github" / "workflows" / "comparative-adapters.yml"
+
+JOB_ORDER = (
+    "scope",
+    "workspace",
+    "rustfs",
+    "benchmark-adapter-contract",
+    "python-benchmark-framework",
+    "rust",
+)
+WORKSPACE_GUARD = (
+    "if: ${{ needs.scope.result == 'success' && "
+    "(needs.scope.outputs.scope == 'RPC' || "
+    "needs.scope.outputs.scope == 'BENCHMARK' || "
+    "needs.scope.outputs.scope == 'FULL') }}"
+)
+FULL_GUARD = (
+    "if: ${{ needs.scope.result == 'success' && "
+    "needs.scope.outputs.scope == 'FULL' }}"
+)
+BOUNDARY_GUARD = (
+    "if: ${{ needs.scope.result == 'success' && "
+    "(needs.scope.outputs.scope == 'BENCHMARK' || "
+    "needs.scope.outputs.scope == 'FULL') }}"
+)
+BENCH_GUARD = (
+    "if: ${{ needs.scope.outputs.scope == 'BENCHMARK' || "
+    "needs.scope.outputs.scope == 'FULL' }}"
+)
+
+
+def text() -> str:
+    return WORKFLOW.read_text(encoding="utf-8")
+
+
+def job_names(workflow: str) -> list[str]:
+    marker = "\njobs:\n"
+    start = workflow.index(marker) + len(marker)
+    return re.findall(r"(?m)^  ([A-Za-z0-9_-]+):$", workflow[start:])
+
+
+def job_block(workflow: str, name: str) -> str:
+    marker = f"\n  {name}:\n"
+    try:
+        start = workflow.index(marker) + 1
+    except ValueError:
+        return ""
+    remainder = workflow[start:]
+    following = [
+        match.start()
+        for match in re.finditer(r"(?m)^ {0,2}[A-Za-z0-9_-]+:$", remainder)
+        if match.start() > 0
+    ]
+    end = start + (following[0] if following else len(remainder))
+    return workflow[start:end]
+
+
+class StandardWorkflowContractTests(unittest.TestCase):
+    def test_job_roster_and_order(self) -> None:
+        workflow = text()
+        self.assertEqual(tuple(job_names(workflow)), JOB_ORDER)
+        for name in JOB_ORDER:
+            self.assertTrue(job_block(workflow, name), name)
+
+    def test_trigger_contract(self) -> None:
+        workflow = text()
+        self.assertIn("name: Rust CI\n", workflow)
+        self.assertIn(
+            "on:\n"
+            "  push:\n"
+            "    branches: [main]\n"
+            "  pull_request:\n"
+            "  schedule:\n"
+            "    - cron: '23 9 * * 0'\n"
+            "  workflow_dispatch:\n",
+            workflow,
+        )
+        on_block = workflow.split("\npermissions:", 1)[0]
+        self.assertNotIn("paths:", on_block)
+        self.assertNotIn("pull_request_target", workflow)
+        self.assertNotIn("branches:", job_block(on_block, "pull_request"))
+        self.assertNotIn("concurrency:", workflow)
+        self.assertNotIn("continue-on-error", workflow)
+        self.assertNotIn("secrets.", workflow)
+        self.assertNotIn("run.py", workflow)
+
+    def test_read_only_permissions(self) -> None:
+        workflow = text()
+        self.assertIn("permissions:\n  contents: read\n", workflow)
+        for forbidden in (
+            "contents: write",
+            "pull-requests: write",
+            "id-token: write",
+            "actions: write",
+        ):
+            self.assertNotIn(forbidden, workflow)
+
+    def test_scope_job(self) -> None:
+        scope = job_block(text(), "scope")
+        self.assertIn("outputs:\n      scope: ${{ steps.classify.outputs.scope }}", scope)
+        self.assertIn("fetch-depth: 0", scope)
+        self.assertIn("persist-credentials: false", scope)
+        self.assertIn("python-version: '3.12'", scope)
+        self.assertIn("python3 -m unittest discover -s tests/qa -p 'test_*.py' -v", scope)
+        self.assertIn(
+            'python3 tests/qa/classify.py --root "$PWD" --event-name "$GITHUB_EVENT_NAME"',
+            scope,
+        )
+        self.assertIn('--event-path "$GITHUB_EVENT_PATH"', scope)
+        self.assertIn('--expected-head "$GITHUB_SHA"', scope)
+        self.assertIn('--github-output "$GITHUB_OUTPUT"', scope)
+        self.assertIn("id: classify", scope)
+        self.assertNotIn("dtolnay/rust-toolchain", scope)
+        self.assertNotIn("cargo ", scope)
+        self.assertEqual(scope.count("scope="), 0)
+
+    def test_workspace_guard_and_commands(self) -> None:
+        workspace = job_block(text(), "workspace")
+        self.assertIn("needs: scope", workspace)
+        self.assertIn(WORKSPACE_GUARD, workspace)
+        self.assertIn("fetch-depth: 0", workspace)
+        self.assertIn("persist-credentials: false", workspace)
+        self.assertIn("toolchain: 1.98.1", workspace)
+        self.assertIn("components: clippy, rustfmt, llvm-tools-preview", workspace)
+        self.assertIn("python-version: '3.12'", workspace)
+        self.assertIn("python3 tests/toolchain/check_policy.py", workspace)
+        self.assertIn(
+            "python3 -m unittest discover -s tests/toolchain -p 'test_*.py' -v", workspace
+        )
+        self.assertIn("bash tests/toolchain/test-install.sh", workspace)
+        self.assertIn("cargo fmt --all -- --check", workspace)
+        self.assertIn(
+            "cargo clippy --locked --workspace --all-targets -- -D warnings", workspace
+        )
+        self.assertIn(
+            "cargo clippy --locked --workspace --all-targets --all-features -- -D warnings",
+            workspace,
+        )
+        self.assertEqual(
+            workspace.count("cargo test --locked --workspace --all-targets\n"), 1
+        )
+        self.assertNotIn(
+            "cargo test --locked --workspace --all-targets --all-features", workspace
+        )
+        self.assertIn(
+            "cargo llvm-cov --workspace --all-targets --all-features --locked "
+            "--no-cfg-coverage --fail-under-lines 85",
+            workspace,
+        )
+        self.assertIn(
+            'cargo llvm-cov report --workspace --locked --json --summary-only '
+            '--output-path "$RUNNER_TEMP/quervant-coverage.json"',
+            workspace,
+        )
+        self.assertIn(
+            "python3 tests/qa/check_coverage.py --root \"$PWD\" "
+            "--report \"$RUNNER_TEMP/quervant-coverage.json\" "
+            "--package quervant-distributed",
+            workspace,
+        )
+        # ``report`` only reads profiles; build-only feature flags are invalid.
+        report_line = next(
+            line for line in workspace.splitlines() if "llvm-cov report" in line
+        )
+        self.assertNotIn("--all-features", report_line)
+        self.assertIn("cargo doc --locked --workspace --all-features --no-deps", workspace)
+        self.assertIn("cargo bench --locked --workspace --no-run", workspace)
+        self.assertIn("bash benchmarks/scripts/test-scripts.sh", workspace)
+        self.assertIn("git diff --check", workspace)
+        self.assertIn(
+            "git diff --exit-code -- Cargo.lock ':(glob)**/Cargo.lock'", workspace
+        )
+        self.assertEqual(workspace.count(BENCH_GUARD), 2)
+        bench_at = workspace.index("cargo bench --locked --workspace --no-run")
+        scripts_at = workspace.index("bash benchmarks/scripts/test-scripts.sh")
+        self.assertLess(workspace.index(BENCH_GUARD), bench_at)
+        self.assertLess(workspace.rindex(BENCH_GUARD), scripts_at)
+
+    def test_boundary_job_guards(self) -> None:
+        workflow = text()
+        rustfs = job_block(workflow, "rustfs")
+        adapter = job_block(workflow, "benchmark-adapter-contract")
+        python = job_block(workflow, "python-benchmark-framework")
+        for block, guard in (
+            (rustfs, FULL_GUARD),
+            (adapter, BOUNDARY_GUARD),
+            (python, BOUNDARY_GUARD),
+        ):
+            self.assertIn("needs: scope", block)
+            self.assertIn(guard, block)
+            self.assertIn("persist-credentials: false", block)
+            self.assertNotIn("continue-on-error", block)
+
+    def test_rustfs_roster_is_preserved(self) -> None:
+        rustfs = job_block(text(), "rustfs")
+        self.assertIn(
+            "rustfs/rustfs@sha256:"
+            "1803faef57627e2d9c2e7d89d655d712ddded5389040054987163043fecb6a3c",
+            rustfs,
+        )
+        self.assertIn("--health-cmd \"curl -fsS http://localhost:9000/health || exit 1\"", rustfs)
+        for target in (
+            "pr13_s3_rustfs",
+            "pr13_proxy_rustfs",
+            "pr13_remote",
+            "pr13_oracle",
+            "pr13_oracle_geo",
+            "pr15g_a_rustfs",
+            "pr15g_b_rustfs",
+            "pr15g_c_rustfs",
+            "pr15g_d_rustfs",
+            "perf06_b1_rustfs",
+            "m1_batches",
+            "pr15i_a_rustfs",
+            "pr15i_b_rustfs",
+            "m2_patches",
+            "m3_delete_by_query",
+            "m5_mutation_qualification",
+            "pr13_remote_proxy",
+            "pr13_crash_rustfs",
+        ):
+            self.assertIn(target, rustfs)
+        self.assertEqual(rustfs.count("for i in $(seq 1 3); do"), 2)
+        self.assertEqual(rustfs.count("for i in $(seq 1 10); do"), 1)
+        self.assertIn("k0", rustfs)
+        self.assertIn("k05", rustfs)
+        self.assertGreaterEqual(rustfs.count("--ignored --test-threads=1"), 18)
+
+    def test_python_job_runs_once_under_coverage(self) -> None:
+        python = job_block(text(), "python-benchmark-framework")
+        self.assertIn("python -m pip install -e ./benchmarks", python)
+        self.assertIn("python -m pip install pytest coverage", python)
+        self.assertIn("python -m compileall -q benchmarks/quervant_bench", python)
+        self.assertNotIn(
+            "run: python -m pytest -q benchmarks/quervant_bench/lean/tests", python
+        )
+        self.assertEqual(
+            python.count(
+                "coverage run --branch --source=quervant_bench.lean -m pytest -q "
+                "benchmarks/quervant_bench/lean/tests"
+            ),
+            1,
+        )
+        self.assertEqual(python.count("coverage report --fail-under=85"), 1)
+        self.assertIn("python -m quervant_bench --help", python)
+        self.assertIn("quervant-bench --help", python)
+        self.assertIn("benchmarks/studies", python)
+        self.assertIn("validate_configuration(load_configuration(path))", python)
+
+    def test_adapter_job_is_unchanged_in_substance(self) -> None:
+        adapter = job_block(text(), "benchmark-adapter-contract")
+        self.assertIn("toolchain: 1.98.1", adapter)
+        self.assertIn("java-version: '21'", adapter)
+        self.assertIn(
+            "cargo test --locked --manifest-path benchmarks/pr15d/adapters/quervant/Cargo.toml",
+            adapter,
+        )
+        self.assertIn(
+            "cargo test --locked --manifest-path benchmarks/pr15d/adapters/tantivy/Cargo.toml",
+            adapter,
+        )
+        self.assertIn("compileJava", adapter)
+        self.assertNotIn("run.py", adapter)
+
+    def test_final_rust_aggregator(self) -> None:
+        rust = job_block(text(), "rust")
+        self.assertIn(
+            "needs: [scope, workspace, rustfs, benchmark-adapter-contract, "
+            "python-benchmark-framework]",
+            rust,
+        )
+        self.assertIn("if: ${{ always() }}", rust)
+        self.assertIn("persist-credentials: false", rust)
+        self.assertIn("python-version: '3.12'", rust)
+        self.assertIn("env:\n          NEEDS_JSON: ${{ toJSON(needs) }}", rust)
+        self.assertIn("run: python3 tests/qa/check_gate.py", rust)
+        self.assertNotIn("dtolnay/rust-toolchain", rust)
+        self.assertNotIn("cargo ", rust)
+        self.assertNotIn("llvm-cov", rust)
+        self.assertNotIn("tests/qa/test_", rust)
+
+    def test_comparative_workflow_remains_separate(self) -> None:
+        workflow = text()
+        comparative = COMPARATIVE.read_text(encoding="utf-8")
+        self.assertIn("name: Comparative Adapters", comparative)
+        self.assertNotIn("comparative", workflow)
+        self.assertNotIn("comparative", job_names(workflow))
+
+    def test_toolchain_pin_matches_workflow(self) -> None:
+        pin = tomllib.loads((ROOT / "rust-toolchain.toml").read_text(encoding="utf-8"))
+        self.assertEqual(pin["toolchain"]["channel"], "1.98.1")
+        self.assertEqual(
+            pin["toolchain"]["components"], ["rustfmt", "clippy", "llvm-tools-preview"]
+        )
+        self.assertNotIn("msrv", job_names(text()))
+
+
+if __name__ == "__main__":
+    unittest.main()

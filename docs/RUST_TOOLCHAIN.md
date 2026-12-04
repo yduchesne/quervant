@@ -74,8 +74,11 @@ repository pin.
 `tests/toolchain/check_policy.py` is a narrow, dependency-free guard. It verifies the
 pin file, rejects any `rust-version` field in a tracked first-party manifest, checks
 that `install.sh` declares the same release, and validates the actual `rustc` and
-`cargo` version output. The `rust` CI job runs it, the policy unit tests and the
-installer contract tests before formatting, Clippy, tests, coverage and docs.
+`cargo` version output. The broad CI `workspace` job runs it, the policy unit tests
+and the installer contract tests before formatting, Clippy, tests, coverage and
+docs; the final required `rust` job aggregates the selected jobs. Change-aware
+selection is owned by [QA_EXECUTION_POLICY.md](QA_EXECUTION_POLICY.md), which keeps
+the exact compiler pin and never permits an older compiler.
 
 ```sh
 python3 tests/toolchain/check_policy.py
@@ -84,8 +87,10 @@ bash tests/toolchain/test-install.sh
 ```
 
 The checker proves the engineering boundary; Cargo itself has no built-in mechanism
-to enforce an exact compiler release. The authoritative local gates remain those in
-[AGENTS.md](../AGENTS.md), executed on this single pinned toolchain.
+to enforce an exact compiler release. Local/hosted gate assignment follows
+[QA_EXECUTION_POLICY.md](QA_EXECUTION_POLICY.md) and [AGENTS.md](../AGENTS.md). All
+selected Rust gates use this pin; scope selection can omit jobs but never changes the
+compiler or the toolchain-policy guard.
 
 ## Upgrade procedure
 

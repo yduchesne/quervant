@@ -2,7 +2,7 @@
 
 > **Quervant-specific precedence:** [ARCHITECTURE.md](ARCHITECTURE.md), [ROADMAP.md](ROADMAP.md), [BENCHMARKING.md](BENCHMARKING.md), and [../AGENTS.md](../AGENTS.md) define the authoritative design and gates. Use the current repository's actual Rust crate names and commands, not illustrative examples. For v0.1, support local-only and RustFS-backed indexes, one logical writer and concurrent readers; keep distributed services and vectors out of scope. Compare Quervant local-only with Lucene and Tantivy under correctness-gated workloads, and benchmark RustFS caching separately.
 
-See [TESTING.md](TESTING.md) for the required mocking/faking policy, 85% coverage gate, and unit plus real-boundary integration testing requirements.
+See [TESTING.md](TESTING.md) for required mocking/faking, coverage and real-boundary testing. [QA_EXECUTION_POLICY.md](QA_EXECUTION_POLICY.md) governs new-work gate assignment after PRE-D01-QA merges; do not copy historical broad local matrices into new plans.
 
 ## Purpose
 
@@ -372,6 +372,8 @@ The plan author MUST include a gate schedule (table or equivalent) that supplies
 | **Invalidation / rerun policy** | Which changes or failures require repeating this gate, its dependent gates or the whole acceptance matrix. |
 | **Outcome and disposition** | PASS/FAIL/BLOCKED/NOT APPLICABLE rules, required evidence and the next authorized action. |
 
+Assign gates explicitly to local focused/package, hosted broad, selected real-service, full milestone or N/A. State the owning policy/gate for each acceptance claim, classifier admission and scope proof (a complete verified delta, conservative `FULL` fallback, and a final aggregator that requires every selected job while omitted jobs skip), manifest/lock impact, real-service dependencies and conservative fallback. Explain distinct feature regimes and equivalent coverage substitution. CI owns broad workspace regression; do not duplicate it locally solely because CI runs it. Path selection never waives owning-plan real-boundary acceptance.
+
 Use a **two-stage validation cadence** in the generated implementation sequence:
 
 1. **Implement and validate incrementally.** Execute scoped, inexpensive checks after affected edits; finish all mandatory behavior and tests. Before any expensive final sweep, perform an explicit source-level inventory audit. Do not freeze a candidate while known mandatory rows are unfinished.
@@ -610,7 +612,7 @@ Tables are particularly effective for low-reasoning coding agents because they c
 
 ## Mandatory coverage and integration acceptance
 
-Every executable-code PR plan must require **at least 85% automated line coverage of applicable production Rust workspace code**, enforced in CI with a reproducible documented command (e.g. `cargo llvm-cov`). Specify the measurement scope, exclusions, and whether the plan introduces code not yet covered by the workspace-wide gate. Do not treat a selective per-file percentage as proof of workspace compliance. For a documentation-only PR, explicitly mark code coverage and test execution not applicable.
+Every production Rust PR plan requires >=85% line coverage of each changed production crate locally and of the full production workspace in hosted CI, including a separate Distributed report. Follow [QA execution policy](QA_EXECUTION_POLICY.md) for reproducible commands and equivalence constraints. Specify scope, exclusions, feature regimes and uncovered new code. Package coverage is not workspace compliance. Non-Rust executable tooling requires applicable tests; docs-only changes mark code gates N/A.
 
 Specify **both relevant unit tests and relevant integration tests**. Integration tests must exercise real production boundaries wherever the PR affects them; examples include filesystem durability/restart, RustFS S3 interactions, cache eviction/reload, commit/reader visibility, and end-to-end lexical indexing/search. Deterministic fakes and fault injection supplement but do not replace required real-boundary acceptance. A feature is not complete merely because unit tests pass or the coverage threshold is met.
 
@@ -966,7 +968,7 @@ Before delivering a detailed PR plan, verify:
 - [ ] Required stability/stress evidence is explicit where relevant.
 - [ ] Required-gate failures must be classified with evidence before being called pre-existing/flaky/unrelated.
 - [ ] Roadmap/DONE status is explicitly downstream of successful acceptance gates.
-- [ ] Full repository QA gates are named.
+- [ ] Local, hosted broad, selected real-boundary and full milestone gates are assigned; coverage equivalence and classifier impact are explicit.
 - [ ] Baseline, incremental and terminal gates are classified, with task-specific timing, readiness and evidence.
 - [ ] Known unfinished required work prevents premature terminal acceptance; normal-case full verification is scheduled after completion, not after each partial fix.
 - [ ] Terminal reruns are tied to concrete failures or invalidating changes; no required gate is skipped and premature CI is not mistaken for acceptance.

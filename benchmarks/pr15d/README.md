@@ -102,9 +102,16 @@ Rust 1.98.1, with no separate minimum-release dimension.
 
 ## Comparative CI (PR15D-B)
 
+For new work after PRE-D01-QA merges, [QA execution policy](../../docs/QA_EXECUTION_POLICY.md) owns standard CI routing and the required rust context. The comparative workflow's separate smoke and opt-in full correctness remain unchanged. Earlier job rosters describe historical execution, not a second mandatory standard workflow.
+
 Correctness for the three standalone adapters no longer lives in `ci.yml`. It
-runs in `.github/workflows/comparative-adapters.yml`, so the required `rust` and
-`rustfs` checks keep their exact previous design:
+runs in `.github/workflows/comparative-adapters.yml`, separate from the standard
+workflow. For new work, the standard workflow routes a verified change through
+`scope` and the broad `workspace` job and ends in the required `rust` aggregator;
+the `rustfs`, adapter-contract and Python jobs keep their previous bodies and are
+selected by scope. Historical execution records that describe the earlier
+`rust`/`rustfs`-only roster remain accurate for their runs, not as a second current
+standard workflow:
 
 | Job | Trigger | Scope |
 |---|---|---|

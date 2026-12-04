@@ -3,21 +3,51 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: '23 9 * * 0'
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  rust:
+  scope:
+    runs-on: ubuntu-latest
+    outputs:
+      scope: ${{ steps.classify.outputs.scope }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: QA policy contract tests
+        run: python3 -m unittest discover -s tests/qa -p 'test_*.py' -v
+      - name: Classify verified change and check documentation/diff
+        id: classify
+        run: |
+          python3 tests/qa/classify.py --root "$PWD" --event-name "$GITHUB_EVENT_NAME" \
+            --event-path "$GITHUB_EVENT_PATH" --expected-head "$GITHUB_SHA" \
+            --github-output "$GITHUB_OUTPUT"
+
+  workspace:
+    needs: scope
+    if: ${{ needs.scope.result == 'success' && (needs.scope.outputs.scope == 'RPC' || needs.scope.outputs.scope == 'BENCHMARK' || needs.scope.outputs.scope == 'FULL') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.98.1
           components: clippy, rustfmt, llvm-tools-preview
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - name: Repository toolchain and installer contract
         run: |
           python3 tests/toolchain/check_policy.py
@@ -26,27 +56,36 @@ jobs:
       - name: Formatting
         run: cargo fmt --all -- --check
       - name: Clippy (default)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Clippy (all features)
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - name: Tests (default)
-        run: cargo test --workspace --all-targets
-      - name: Tests (all features)
-        run: cargo test --workspace --all-targets --all-features
+        run: cargo test --locked --workspace --all-targets
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov
-      - name: Production Rust line coverage (minimum 85%)
-        run: cargo llvm-cov --workspace --all-targets --all-features --fail-under-lines 85
+      - name: All-feature tests and line coverage (workspace and Distributed)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo llvm-cov --workspace --all-targets --all-features --locked --no-cfg-coverage --fail-under-lines 85
+          cargo llvm-cov report --workspace --locked --json --summary-only --output-path "$RUNNER_TEMP/quervant-coverage.json"
+          python3 tests/qa/check_coverage.py --root "$PWD" --report "$RUNNER_TEMP/quervant-coverage.json" --package quervant-distributed
       - name: Documentation
-        run: cargo doc --workspace --all-features --no-deps
+        run: cargo doc --locked --workspace --all-features --no-deps
       - name: Benchmark build
-        run: cargo bench --workspace --no-run
+        if: ${{ needs.scope.outputs.scope == 'BENCHMARK' || needs.scope.outputs.scope == 'FULL' }}
+        run: cargo bench --locked --workspace --no-run
       - name: Benchmark scripts
+        if: ${{ needs.scope.outputs.scope == 'BENCHMARK' || needs.scope.outputs.scope == 'FULL' }}
         run: bash benchmarks/scripts/test-scripts.sh
       - name: Whitespace check
         run: git diff --check
+      - name: Lockfile must not drift
+        run: git diff --exit-code -- Cargo.lock ':(glob)**/Cargo.lock'
 
   rustfs:
+    needs: scope
+    if: ${{ needs.scope.result == 'success' && needs.scope.outputs.scope == 'FULL' }}
     runs-on: ubuntu-latest
     services:
       rustfs:
@@ -69,6 +108,8 @@ jobs:
       QUERVANT_RUSTFS_SECRET_KEY: quervantsecret
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.98.1
@@ -117,9 +158,13 @@ jobs:
           done
 
   benchmark-adapter-contract:
+    needs: scope
+    if: ${{ needs.scope.result == 'success' && (needs.scope.outputs.scope == 'BENCHMARK' || needs.scope.outputs.scope == 'FULL') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.98.1
@@ -139,9 +184,13 @@ jobs:
           ./benchmarks/pr15d/adapters/lucene/gradlew --no-daemon -p benchmarks/pr15d/adapters/lucene compileJava
 
   python-benchmark-framework:
+    needs: scope
+    if: ${{ needs.scope.result == 'success' && (needs.scope.outputs.scope == 'BENCHMARK' || needs.scope.outputs.scope == 'FULL') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -151,8 +200,6 @@ jobs:
           python -m pip install pytest coverage
       - name: Compile benchmark package
         run: python -m compileall -q benchmarks/quervant_bench
-      - name: BM-10 deterministic framework and mocked-adapter tests (no real timing)
-        run: python -m pytest -q benchmarks/quervant_bench/lean/tests
       - name: BM-10 branch coverage (minimum 85%)
         run: |
           coverage run --branch --source=quervant_bench.lean -m pytest -q benchmarks/quervant_bench/lean/tests
@@ -180,3 +227,19 @@ jobs:
 
           print(f"Validated {len(configurations)} benchmark configurations", flush=True)
           PY
+
+  rust:
+    needs: [scope, workspace, rustfs, benchmark-adapter-contract, python-benchmark-framework]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Require every selected gate to pass
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: python3 tests/qa/check_gate.py
