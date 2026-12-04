@@ -1005,6 +1005,10 @@ pub(crate) struct KeywordSortBlockBound {
     max_local_ordinal: u64,
     max_single_len: u64,
     single_only: bool,
+    // Only the final record describes the whole field. Dictionary validation
+    // limits each UTF-8 term to u16::MAX bytes.
+    field_in_physical_order: bool,
+    field_max_single_len: u16,
 }
 
 impl KeywordSortBlockBound {
@@ -1016,6 +1020,8 @@ impl KeywordSortBlockBound {
             max_local_ordinal: 0,
             max_single_len: 0,
             single_only: true,
+            field_in_physical_order: false,
+            field_max_single_len: 0,
         }
     }
 
@@ -1320,6 +1326,20 @@ impl<'a> KeywordSortOrdinalColumn<'a> {
     /// verified owner retained a usable proof for this field.
     pub(crate) fn pruning_view(&self) -> Option<KeywordSortBlockView<'a>> {
         self.pruning
+    }
+
+    /// Every physical row is Single and its local ordinal equals its physical
+    /// document ID. The longest Single is affordable under this query's limits.
+    pub(crate) fn certifies_physical_ascending(&self) -> bool {
+        let Some(view) = self.pruning else {
+            return false;
+        };
+        view.bounds.last().is_some_and(|last| {
+            last.field_in_physical_order
+                && DecodeBudget::new(&view.limits)
+                    .reserve_string(u64::from(last.field_max_single_len))
+                    .is_ok()
+        })
     }
 
     /// Read one document row and apply the legacy logical string admission for
@@ -1929,6 +1949,8 @@ impl<'a> ColumnReader<'a> {
                 dw = width;
                 dictionary = Some(dictionary_geometry(bytes, meta.data_base)?);
             }
+            let mut field_in_physical_order = true;
+            let mut field_longest_len = 0;
             for block_index in 0..meta.block_count {
                 let mut block_bound = match (&dictionary, keyword_sort_bounds.is_some()) {
                     (Some(_), true) => Some(KeywordSortBlockBound::new(meta.field_id, block_index)),
@@ -2027,6 +2049,9 @@ impl<'a> ColumnReader<'a> {
                             // The row is authoritative now: record its physical
                             // bound contribution without a second traversal.
                             if let Some(bound) = block_bound.as_mut() {
+                                field_in_physical_order = field_in_physical_order
+                                    && *state == STATE_SINGLE
+                                    && ordinal == first_doc + index as u64;
                                 if *state == STATE_SINGLE {
                                     let dict = dictionary.as_ref().ok_or_else(|| {
                                         invalid_geometry("keyword dictionary geometry missing")
@@ -2073,8 +2098,17 @@ impl<'a> ColumnReader<'a> {
                     }
                 }
                 cursor = values_end;
-                if let Some(record) = block_bound.take() {
+                if let Some(mut record) = block_bound.take() {
                     if let Some(bounds) = keyword_sort_bounds.as_mut() {
+                        if field_in_physical_order {
+                            field_longest_len = field_longest_len.max(record.max_single_len);
+                            if block_index + 1 == meta.block_count {
+                                if let Ok(len) = u16::try_from(field_longest_len) {
+                                    record.field_in_physical_order = true;
+                                    record.field_max_single_len = len;
+                                }
+                            }
+                        }
                         bounds.push(record);
                         #[cfg(test)]
                         perf07h_bounds_observation::record_record();
@@ -5346,6 +5380,92 @@ mod b2_accessor_tests {
             .bind_keyword_sort_ordinal(schema.field_id("city").expect("city"))
             .expect("bind")
             .expect("ordinal accessor")
+    }
+
+    #[test]
+    fn physical_sort_order_requires_every_single_and_admits_the_longest_term() {
+        use crate::segment::metadata::MetadataBudget;
+
+        let schema = codec();
+        let limits = SegmentLimits::default();
+        assert_eq!(
+            std::mem::size_of::<KeywordSortBlockBound>(),
+            std::mem::size_of::<(u32, u32, u64, u64, u64, bool)>(),
+            "retain the original H bound charge"
+        );
+        let long_b = "b".repeat(80);
+        for (values, eligible) in [
+            (
+                vec![Some(single("a")), Some(single(&long_b)), Some(single("c"))],
+                true,
+            ),
+            (
+                vec![Some(single("a")), Some(single("a")), Some(single("c"))],
+                false,
+            ),
+            (
+                vec![Some(single("a")), Some(single("c")), Some(single("b"))],
+                false,
+            ),
+            (
+                vec![Some(single("a")), Some(single("b")), Some(multi_one("c"))],
+                false,
+            ),
+            (
+                vec![
+                    Some(single("a")),
+                    Some(single("b")),
+                    Some(FieldValues::ExplicitNull),
+                ],
+                false,
+            ),
+            (vec![Some(single("a")), Some(single("b")), None], false),
+        ] {
+            let docs: Vec<_> = values
+                .into_iter()
+                .enumerate()
+                .map(|(i, v)| document(&format!("k{i}"), v))
+                .collect();
+            let body = encode_columns_with_ordinals(
+                &schema,
+                ColumnDocuments::Documents(&docs),
+                2,
+                &limits,
+            )
+            .expect("encode")
+            .bytes;
+            let cold = ColumnReader::open(&schema, &body, &limits).expect("unmetered");
+            assert!(!bound(&cold, &schema).certifies_physical_ascending());
+            let budget = MetadataBudget::new(1 << 20);
+            let mut meter = MetadataMeter::reserve(&budget, 1 << 16).expect("reserve");
+            let geometry = ColumnReader::open_with_doc_count_metered(
+                &schema, &body, &limits, None, &mut meter,
+            )
+            .expect("metered")
+            .into_geometry();
+            let reader = ColumnReader::from_validated_geometry(&schema, &body, &limits, &geometry);
+            assert_eq!(
+                bound(&reader, &schema).certifies_physical_ascending(),
+                eligible
+            );
+            if eligible {
+                // The longest value is in the first block; the final block has
+                // just a one-byte term. A query limit applies across both.
+                for (cap, admitted) in [(79, false), (80, true)] {
+                    let cap_limits = limits.with_max_section_decode_bytes(cap);
+                    let reader = ColumnReader::from_validated_geometry(
+                        &schema,
+                        &body,
+                        &cap_limits,
+                        &geometry,
+                    );
+                    assert_eq!(
+                        bound(&reader, &schema).certifies_physical_ascending(),
+                        admitted
+                    );
+                }
+            }
+        }
     }
 
     /// B2-U21: one row read per document, no allocation for missing/null, and

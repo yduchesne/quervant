@@ -371,6 +371,97 @@ fn expected_lane_keys(class: &str, count: usize, top_k: usize, ascending: bool) 
     ids
 }
 
+#[test]
+fn ordered_prefix_first_page_and_continuation_survive_deletes_and_reopen() {
+    use quervant_core::contract::document::MutationRequest;
+
+    let corpus = Corpus::single("ordered-prefix", 8_256);
+    let check = |snapshot: &ReaderSnapshot, deleted: bool| {
+        let searcher = UnifiedSearcher::new(
+            snapshot,
+            &corpus.schema,
+            &corpus.registry,
+            SearchLimits::default(),
+        );
+        let run = |request: &UnifiedRequest| {
+            searcher
+                .search(request, &Budgets::new(), &NeverCancel)
+                .expect("search ordered index")
+        };
+        let mut pages = Vec::new();
+        for demand in [QueryDemand::Legacy, QueryDemand::NoScores] {
+            let mut term = request(
+                term_query("key", "common"),
+                10,
+                doc_id_sort(SortDirection::Asc),
+                Projection::Fields(vec!["doc_id".into(), "payload".into()]),
+            );
+            term.demand = demand;
+            let mut reference = term.clone();
+            reference.query = legacy_query("key", "common");
+            let cold = run(&term);
+            for page in 0..2 {
+                let actual = run(&term);
+                let expected = run(&reference);
+                if page == 0 {
+                    assert_eq!(cold, actual, "cold and warm first-page results");
+                }
+                assert_response_except_cursor_fingerprint(&actual, &expected, "ordered prefix");
+                assert_eq!(actual.total_hits, if deleted { 4_125 } else { 4_127 });
+                assert_eq!(actual.hits.len(), 10);
+                for (rank, hit) in actual.hits.iter().enumerate() {
+                    // The term matches even rows starting at 2. Deleting the first
+                    // match advances both pages; deleting the last changes only total.
+                    let index = 2 * (page * 10 + rank + if deleted { 2 } else { 1 });
+                    let (id, _, _, _, payload) = row_values(index);
+                    assert_eq!(hit.key.as_str(), id);
+                    assert_eq!(hit.score.is_some(), demand == QueryDemand::Legacy);
+                    assert_eq!(
+                        hit.fields,
+                        [
+                            (
+                                "doc_id".into(),
+                                FieldValues::Single(FieldValue::Keyword(id))
+                            ),
+                            (
+                                "payload".into(),
+                                FieldValues::Single(FieldValue::Keyword(payload))
+                            ),
+                        ]
+                    );
+                }
+                term.after = Some(actual.next_cursor.clone().expect("next page"));
+                reference.after = Some(expected.next_cursor.expect("reference next page"));
+                pages.push(actual);
+            }
+        }
+        pages
+    };
+    let before = check(&corpus.snapshot, false);
+    {
+        let mut writer = corpus._index.writer().expect("open writer");
+        for index in [2, 8_254] {
+            let key = DocumentKey::new(row_values(index).0).expect("key");
+            writer.apply(MutationRequest::delete(key)).expect("delete");
+        }
+        writer.commit().expect("commit deletes");
+    }
+    let reopened = Index::open_with_limits(
+        corpus._temp.directory(),
+        corpus.schema.clone(),
+        corpus.registry.clone(),
+        large_index_limits(),
+    )
+    .expect("reopen masked index");
+    let masked = check(&reopened.snapshot(), true);
+    assert_ne!(before[0].generation, masked[0].generation);
+    assert_eq!(
+        before,
+        check(&corpus.snapshot, false),
+        "held snapshot pages"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // C2-I01 / C2-I10 — real writer/commit/reopen, 10K and 100K, exact-term lanes
 // ---------------------------------------------------------------------------

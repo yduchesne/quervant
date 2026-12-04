@@ -154,7 +154,8 @@ pub(crate) fn runtime_doc_key_hash(key: &str) -> u64 {
 /// no query-local `DocumentKey`. The `MetadataReservation` keeps the accounted
 /// charge alive exactly as long as this directory is reachable.
 struct KeyFingerprints {
-    hashes: Vec<u64>,
+    hashes: Box<[u64]>,
+    keys_strictly_increasing: bool,
     _reservation: MetadataReservation,
 }
 
@@ -393,8 +394,12 @@ pub(crate) mod b3_forced_hash {
     }
 }
 
-/// Validate one already-offset DOC_KEYS record and return its exact runtime hash.
-fn hash_one_doc_key(body: &[u8], offsets: &ValidatedOffsets, doc_id: u64) -> SegmentResult<u64> {
+/// Borrow the validated raw key for hashing and exact physical-order comparison.
+fn validated_doc_key<'a>(
+    body: &'a [u8],
+    offsets: &ValidatedOffsets,
+    doc_id: u64,
+) -> SegmentResult<&'a str> {
     let range = offsets.range(doc_id)?;
     let slice = body.get(range).ok_or_else(invalid_key_span)?;
     let mut bytes = ByteReader::new(slice);
@@ -408,14 +413,23 @@ fn hash_one_doc_key(body: &[u8], offsets: &ValidatedOffsets, doc_id: u64) -> Seg
         });
     }
     bytes.expect_end("doc keys")?;
+    Ok(key_ref)
+}
+
+fn fingerprint_doc_key(key: &str) -> u64 {
     #[cfg(test)]
-    if let Some(forced) = b3_forced_hash::lookup(key_ref) {
-        return Ok(forced);
+    if let Some(forced) = b3_forced_hash::lookup(key) {
+        return forced;
     }
-    Ok(runtime_doc_key_hash(key_ref))
+    runtime_doc_key_hash(key)
 }
 
 impl<'a> BoundKeyIdentity<'a> {
+    /// Every physical row has a distinct logical key in ascending byte order.
+    pub(crate) fn keys_strictly_increasing(&self) -> bool {
+        self.hashes.keys_strictly_increasing
+    }
+
     /// Checked record range and logical key length for `doc_id`.
     fn key_span(&self, doc_id: u64) -> SegmentResult<(Range<usize>, u64)> {
         let range = self.offsets.range(doc_id)?;
@@ -1398,11 +1412,18 @@ impl VerifiedSegmentState {
         {
             let _unused = b3_probe(B3Probe::AfterHashAllocation)?;
         }
+        let mut keys_strictly_increasing = true;
+        let mut previous_key = None;
         for doc_id in 0..count {
             if doc_id % KEY_FINGERPRINT_POLL_ROWS == 0 {
                 poll_cancel(cancel)?;
             }
-            hashes.push(hash_one_doc_key(body, offsets, doc_id)?);
+            let key = validated_doc_key(body, offsets, doc_id)?;
+            if keys_strictly_increasing {
+                keys_strictly_increasing = previous_key.is_none_or(|previous: &str| previous < key);
+                previous_key = Some(key);
+            }
+            hashes.push(fingerprint_doc_key(key));
             if (doc_id + 1) % KEY_FINGERPRINT_POLL_ROWS == 0 {
                 poll_hash_index(cancel)?;
             }
@@ -1424,8 +1445,11 @@ impl VerifiedSegmentState {
         };
         #[cfg(test)]
         B3_DIRECTORY_BUILDS.with(|cell| cell.set(cell.get() + 1));
+        // The measured capacity is exactly count. Boxing reuses the allocation
+        // and frees the owner's Vec capacity word for the order certificate.
         Ok(Some(Arc::new(KeyFingerprints {
-            hashes,
+            hashes: hashes.into_boxed_slice(),
+            keys_strictly_increasing,
             _reservation: reservation,
         })))
     }
@@ -6472,6 +6496,44 @@ mod b3_key_identity_tests {
         .expect("admitted");
         Arc::get_mut(&mut state).expect("unique").access_budget = Some(budget.clone());
         state
+    }
+
+    #[test]
+    fn physical_key_order_requires_strictly_increasing_raw_keys() {
+        assert_eq!(
+            std::mem::size_of::<KeyFingerprints>(),
+            std::mem::size_of::<(Vec<u64>, MetadataReservation)>(),
+            "retain the original B3 directory charge"
+        );
+        let _collision = b3_forced_hash::Scope::arm(&[("alpha", 7), ("alphabet", 7), ("z", 7)]);
+        for (keys, expected) in [
+            (["alpha", "alphabet", "z"], true),
+            (["alpha", "alpha", "z"], false),
+            (["alpha", "z", "beta"], false),
+        ] {
+            let mut builder = SegmentBuilder::new(fixture_schema(), AnalyzerRegistry::builtin())
+                .expect("builder")
+                .with_layout(Layout::Insertion);
+            for key in keys {
+                builder.add_document(doc(key)).expect("document");
+            }
+            let bytes = builder.build().expect("segment").bytes;
+            let (state, _budget) = super::column_geometry_tests::admitted_state(bytes);
+            let reader = SegmentReader::from_shared(state);
+            assert!(reader.ready_key_identity().is_none());
+            let bound = reader
+                .bind_key_identity(&NeverCancel)
+                .expect("bind")
+                .expect("ready");
+            assert_eq!(bound.keys_strictly_increasing(), expected);
+            assert_eq!(
+                reader
+                    .ready_key_identity()
+                    .expect("warm")
+                    .keys_strictly_increasing(),
+                expected
+            );
+        }
     }
 
     #[test]

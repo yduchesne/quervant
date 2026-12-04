@@ -649,14 +649,12 @@ impl<'a> UnifiedSearcher<'a> {
     ) -> SearchResult<(UnifiedResponse, u64)> {
         // Cursor binding/fingerprint validation happens before plan compilation
         // and before any segment is opened.
-        let bindings =
-            crate::analysis::SchemaAnalyzerBindings::resolve(self.schema, self.registry)?;
-        let codec = crate::segment::CodecSchema::from_contract(self.schema, &bindings)?;
+        let resolved = unified_plan::ResolvedSchema::new(self.schema, self.registry)?;
         let scoring = request.demand == QueryDemand::Legacy && has_positive_lexical(&request.query);
         let fingerprint = unified_cursor::fingerprint_for_demand(
             request.demand,
             &request.query,
-            &codec,
+            &resolved.codec,
             &request.sort,
         );
         if let Some(cursor) = &request.after {
@@ -668,10 +666,9 @@ impl<'a> UnifiedSearcher<'a> {
                 scoring,
             )?;
         }
-        let plan = unified_plan::compile(
+        let plan = unified_plan::compile_resolved(
             &request.query,
-            self.schema,
-            self.registry,
+            resolved,
             &self.limits,
             &AnalysisLimits::default(),
             cancel,
@@ -2103,6 +2100,24 @@ fn collect_strict_term_ordinal_body<'a, const SCORES: bool, const DEFERRED: bool
                 } else {
                     None
                 };
+                // The cursor yields increasing physical ids. If each one is its own
+                // sort rank and all logical keys are distinct, the first K+1 live
+                // postings are exactly the page and lookahead. Keep the ordinary
+                // route whenever any part of that proof is unavailable.
+                let segment_live = &live[segment_index];
+                let ranking_prefix = (readers.len() == 1
+                    && heap.is_empty()
+                    && *total_hits == 0
+                    && request.after.is_none()
+                    && request.sort.fields[0].direction == SortDirection::Asc
+                    && segment_live.all_live()
+                    && cursor
+                        .certified_unit_frequency_count(segment_live.slot_count())
+                        .is_some_and(|count| count > heap_limit as u64)
+                    && translation.has_identity_ranks(reader.doc_count())
+                    && identity.keys_strictly_increasing()
+                    && bound.certifies_physical_ascending())
+                .then_some(heap_limit);
                 let mut bounded_accept =
                     |doc_id: u64, freq: u64, budget: &mut CandidateBudget| -> SearchResult<()> {
                         *total_hits =
@@ -2151,47 +2166,28 @@ fn collect_strict_term_ordinal_body<'a, const SCORES: bool, const DEFERRED: bool
                         }
                         result
                     };
-                let outcome = if DEFERRED {
-                    let stats = stats.ok_or_else(|| SearchError::CorruptIndex {
+                if DEFERRED && stats.is_none() {
+                    return Err(SearchError::CorruptIndex {
                         detail: "strict ordinal score certificate mismatch".to_owned(),
-                    })?;
-                    let cert = certificate.ok_or_else(|| SearchError::CorruptIndex {
-                        detail: "strict ordinal score certificate mismatch".to_owned(),
-                    })?;
-                    execute::visit_strict_term_bounded_with::<true, _>(
-                        &plan.lexical_leaves,
-                        field_id,
-                        term,
-                        cursor,
-                        Some(stats),
-                        &plan.positive_lexical,
-                        segment_index,
-                        &live[segment_index],
-                        live_summary,
-                        budget,
-                        meter,
-                        cancel,
-                        Some(cert),
-                        &mut bounded_accept,
-                    )?
-                } else {
-                    execute::visit_strict_term_bounded_with::<false, _>(
-                        &plan.lexical_leaves,
-                        field_id,
-                        term,
-                        cursor,
-                        None,
-                        &plan.positive_lexical,
-                        segment_index,
-                        &live[segment_index],
-                        live_summary,
-                        budget,
-                        meter,
-                        cancel,
-                        None,
-                        &mut bounded_accept,
-                    )?
-                };
+                    });
+                }
+                let outcome = execute::visit_strict_term_bounded_with::<DEFERRED, _>(
+                    &plan.lexical_leaves,
+                    field_id,
+                    term,
+                    cursor,
+                    stats,
+                    &plan.positive_lexical,
+                    segment_index,
+                    segment_live,
+                    live_summary,
+                    budget,
+                    meter,
+                    cancel,
+                    certificate,
+                    ranking_prefix,
+                    &mut bounded_accept,
+                )?;
                 // The authoritative binder runs exactly once for a non-empty primary
                 // phase, preserving the real `Ready`-path cancellation polls and typed
                 // errors. A binder error wins over a saved candidate error.
@@ -2225,6 +2221,14 @@ fn collect_strict_term_ordinal_body<'a, const SCORES: bool, const DEFERRED: bool
                     #[cfg(test)]
                     perf07f_observation::record_tail_callback();
                 }
+                // Attribute the certified suffix only after the primary, binder
+                // and candidate-error barriers have all succeeded.
+                *total_hits = total_hits.checked_add(outcome.skipped_candidates).ok_or(
+                    SearchError::ResourceLimit {
+                        limit: u64::MAX,
+                        requested: u64::MAX,
+                    },
+                )?;
                 #[cfg(test)]
                 {
                     perf07f_observation::record_completed_segment();
@@ -2237,7 +2241,6 @@ fn collect_strict_term_ordinal_body<'a, const SCORES: bool, const DEFERRED: bool
                         outcome.matched_count as u64,
                     );
                 }
-                let _ = &bounded_accept;
             } else {
                 // PERF-06-B3: at most one key-identity binding attempt per segment, made
                 // on the first scored candidate exactly where the accepted loop resolves
@@ -8272,7 +8275,9 @@ mod b_tests {
         });
         let snapshot = index.snapshot();
 
-        for top_k in [10usize, 100] {
+        // The first request builds the proofs. Subsequent ascending requests
+        // on this snapshot rank the first K+1 candidates, including lookahead.
+        for (top_k, ranked) in [(10usize, 50_000), (10, 11), (100, 101)] {
             b_observation::reset();
             b2_observation::reset();
             let eligible = search(
@@ -8300,7 +8305,7 @@ mod b_tests {
             assert_eq!(b2_observation::ready_uses(), 1);
             assert_eq!(b2_observation::optional_fallbacks(), 0);
             assert_eq!(b2_observation::bound_columns(), 1);
-            assert_eq!(b2_observation::numeric_candidates(), 50_000);
+            assert_eq!(b2_observation::numeric_candidates(), ranked);
             // Only the K+1 heap entries (and replacements) own a string.
             assert!(
                 b2_observation::owned_single_strings() <= top_k + 1,
@@ -8309,7 +8314,7 @@ mod b_tests {
             );
             assert_eq!(
                 b2_observation::single_rejected_without_copy(),
-                50_000 - b2_observation::owned_single_strings()
+                ranked - b2_observation::owned_single_strings()
             );
             assert_eq!(b2_observation::multi_one_legacy_decodes(), 0);
             let fallback = search(
@@ -30260,6 +30265,10 @@ mod perf07f_tests {
 #[cfg(test)]
 #[path = "unified/perf07h_tests.rs"]
 mod perf07h_tests;
+
+#[cfg(test)]
+#[path = "unified/ordered_prefix_tests.rs"]
+mod ordered_prefix_tests;
 
 #[cfg(test)]
 mod perf07g_tests {
