@@ -22,6 +22,21 @@ The crates share one Git repository but may be versioned and distributed separat
 
 These are planned milestones, not shipped releases or committed dates. See [docs/ROADMAP.md](docs/ROADMAP.md).
 
+### Optional sort-bound pruning (PERF-07-H)
+
+For the already admitted strict single-term Keyword Top-K route (no-score or
+certified deferred scoring with a certified positional postings proof), the
+verified segment owner may retain optional, metered per-block sort bounds derived
+from the validated column geometry. A physical block whose best possible keyword
+ordinal is strictly worse than the full `K+1` heap skips detailed sort
+preparation; every posting is still traversed, exact totals and duplicate policy
+are unchanged, and equal/mixed/proofless blocks keep the ordinary path. No
+persisted format, feature flag, public request option or dependency is added.
+Local acceptance is complete on TESTED `db24d6cd2d43` and the real compacted
+probe is exercised through FsDirectory and RustFS; hosted CI is unobserved and
+PERF-07-I owns any latency/throughput claim. See
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/TESTING.md](docs/TESTING.md).
+
 ### Per-field postings detail (PERF-07-E)
 
 Indexed `Text`/`Keyword` fields declare how much postings detail they retain:

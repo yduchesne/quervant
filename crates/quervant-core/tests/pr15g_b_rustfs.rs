@@ -2543,3 +2543,321 @@ fn perf07f_rf01_real_rustfs_bounded_execution_lifecycle() {
         );
     });
 }
+
+// ---------------------------------------------------------------------------
+// PERF-07-H RF01 — real RustFS sort-bound cold lifecycle
+// ---------------------------------------------------------------------------
+
+#[path = "common/perf07h.rs"]
+mod perf07h;
+
+use perf07h::HCounts;
+
+#[test]
+#[ignore = "requires a running pinned RustFS instance"]
+fn perf07h_rf01_real_rustfs_sort_bound_lifecycle() {
+    run(async {
+        use quervant_objectstore::ObjectStore;
+        let (endpoint, bucket, access, secret, region) = require_env();
+        let store = Arc::new(
+            S3ObjectStore::new(S3Config::rustfs(endpoint, region, bucket, access, secret))
+                .expect("config"),
+        );
+        store.create_bucket_if_absent().await.expect("bucket");
+        let run_tag = format!("{}-{}", std::process::id(), run_id());
+        let prefix = format!("perf07h/rf01-{run_tag}");
+        let workspace = |suffix: &str| {
+            std::env::temp_dir().join(format!("quervant-perf07h-rf01-{run_tag}-{suffix}"))
+        };
+        let config = |suffix: &str| {
+            RemoteConfig::new(
+                RemoteKeyPrefix::parse(prefix.clone()).expect("prefix"),
+                workspace(suffix),
+            )
+        };
+        let schema = perf07h::schema();
+        let registry = AnalyzerRegistry::builtin();
+        let limits = perf07h::limits();
+        let mut total = HCounts::default();
+        let merge = |total: &mut HCounts, view: &HCounts| {
+            total.successful_searches += view.successful_searches;
+            total.hit_checks += view.hit_checks;
+            total.token_checks += view.token_checks;
+            total.stale_errors += view.stale_errors;
+        };
+
+        // 1. Publish G1 from an initial workspace that is then removed.
+        let initial = config("initial");
+        assert!(!initial.workspace_root().exists());
+        let index = RemoteIndex::create(
+            Arc::clone(&store),
+            initial.clone(),
+            schema.clone(),
+            registry.clone(),
+            limits.clone(),
+        )
+        .await
+        .expect("create");
+        {
+            let mut writer = index.writer().await.expect("writer");
+            for i in 0..512u64 {
+                writer
+                    .apply(quervant_core::contract::document::MutationRequest::insert(
+                        perf07h::document(i),
+                    ))
+                    .expect("insert");
+            }
+            let outcome = writer.commit().await.expect("commit g1");
+            assert_eq!(
+                (
+                    outcome.generation,
+                    outcome.documents,
+                    outcome.segments_added,
+                    outcome.no_op
+                ),
+                (1, 512, 1, false)
+            );
+        }
+        drop(index);
+        std::fs::remove_dir_all(initial.workspace_root()).expect("remove initial");
+        assert!(!initial.workspace_root().exists());
+
+        // 2. Cold G1 bootstrap from RustFS.
+        let g1_config = config("g1");
+        assert!(!g1_config.workspace_root().exists());
+        let g1_index = RemoteIndex::open_existing(
+            Arc::clone(&store),
+            g1_config.clone(),
+            schema.clone(),
+            registry.clone(),
+            limits.clone(),
+        )
+        .await
+        .expect("cold g1");
+        assert_eq!(g1_index.generation(), Some(1));
+        let pit = g1_index.pin().expect("pin g1");
+        let g1_snapshot = Arc::clone(pit.snapshot());
+        perf07h::assert_visibility(&g1_snapshot, 1, 1, 512, 512);
+        let mut before = 0u64;
+        let mut after = 0u64;
+        let mut view = HCounts::default();
+        let g1_responses = perf07h::verify_view_with_hook(
+            &g1_snapshot,
+            &schema,
+            perf07h::ViewCase::G1,
+            1,
+            &mut view,
+            |phase| match phase {
+                "after_v01" => before = g1_index.transfer_stats().requests(),
+                "after_v02" => after = g1_index.transfer_stats().requests(),
+                _ => {}
+            },
+        );
+        perf07h::assert_view_counts(&view);
+        merge(&mut total, &view);
+        let pair_g1 = (before, after);
+        assert_eq!(pair_g1, (1, 1), "G1 V02 provider pair");
+        let saved_token = g1_responses[2].next_cursor.clone().expect("G1 V03 token");
+        // Original immutable remote segment bytes.
+        let mut originals = Vec::new();
+        for segment in g1_snapshot.segments() {
+            let key = g1_config
+                .prefix()
+                .object_key(segment.meta().object_key())
+                .expect("object key");
+            let bytes = ObjectStore::get(
+                store.as_ref(),
+                &key,
+                None,
+                &quervant_objectstore::TransferLimits::new(segment.meta().descriptor().length),
+            )
+            .await
+            .expect("get original");
+            assert!(segment.meta().descriptor().matches(&bytes));
+            originals.push((key, segment.meta().descriptor(), bytes));
+        }
+        assert!(!originals.is_empty());
+        drop(g1_snapshot);
+
+        // 3. Publish G2 through the retained G1 owner, then cold-open it.
+        {
+            let mut writer = g1_index.writer().await.expect("writer");
+            for i in [0u64, 1, 127, 128, 256, 383, 511] {
+                writer
+                    .apply(quervant_core::contract::document::MutationRequest::delete(
+                        DocumentKey::new(format!("doc-{i:04}")).expect("key"),
+                    ))
+                    .expect("delete");
+            }
+            writer
+                .apply(quervant_core::contract::document::MutationRequest::upsert(
+                    perf07h::document_other_20(),
+                ))
+                .expect("upsert");
+            writer
+                .apply(quervant_core::contract::document::MutationRequest::insert(
+                    perf07h::document_512(),
+                ))
+                .expect("insert");
+            let outcome = writer.commit().await.expect("commit g2");
+            assert_eq!(
+                (
+                    outcome.generation,
+                    outcome.documents,
+                    outcome.segments_added,
+                    outcome.no_op
+                ),
+                (2, 2, 1, false)
+            );
+        }
+        drop(g1_index);
+        let g2_config = config("g2");
+        assert!(!g2_config.workspace_root().exists());
+        let g2_index = RemoteIndex::open_existing(
+            Arc::clone(&store),
+            g2_config.clone(),
+            schema.clone(),
+            registry.clone(),
+            limits.clone(),
+        )
+        .await
+        .expect("cold g2");
+        assert_eq!(g2_index.generation(), Some(2));
+        let g2_snapshot = g2_index.snapshot();
+        perf07h::assert_visibility(&g2_snapshot, 2, 2, 514, 506);
+        let requests_before_stale = g2_index.transfer_stats().requests();
+        perf07h::expect_stale_token(&g2_snapshot, &schema, saved_token, &mut total);
+        assert_eq!(
+            g2_index.transfer_stats().requests(),
+            requests_before_stale,
+            "stale token performs no provider request"
+        );
+        let mut before = 0u64;
+        let mut after = 0u64;
+        let mut view = HCounts::default();
+        perf07h::verify_view_with_hook(
+            &g2_snapshot,
+            &schema,
+            perf07h::ViewCase::G2,
+            2,
+            &mut view,
+            |phase| match phase {
+                "after_v01" => before = g2_index.transfer_stats().requests(),
+                "after_v02" => after = g2_index.transfer_stats().requests(),
+                _ => {}
+            },
+        );
+        perf07h::assert_view_counts(&view);
+        merge(&mut total, &view);
+        let pair_g2 = (before, after);
+        assert_eq!(pair_g2, (2, 2), "G2 V02 provider pair");
+        drop(g2_snapshot);
+
+        // 4. Local compaction published with the existing absent-key tombstone.
+        {
+            let mut writer = g2_index.writer().await.expect("writer");
+            let merged = writer.compact().expect("compact");
+            assert_eq!(
+                (
+                    merged.generation,
+                    merged.documents,
+                    merged.segments_merged,
+                    merged.no_op
+                ),
+                (3, 506, 2, false)
+            );
+            let sentinel = DocumentKey::new("perf07h-rf01-absent-publish").expect("key");
+            writer
+                .apply(quervant_core::contract::document::MutationRequest::delete(
+                    sentinel,
+                ))
+                .expect("tombstone");
+            let outcome = writer.commit().await.expect("publish g4");
+            assert_eq!(
+                (
+                    outcome.generation,
+                    outcome.documents,
+                    outcome.segments_added,
+                    outcome.no_op
+                ),
+                (4, 0, 0, false)
+            );
+        }
+        drop(g2_index);
+
+        // 5. Cold-open the published compacted generation 4.
+        let compacted_config = config("compacted");
+        assert!(!compacted_config.workspace_root().exists());
+        let compacted = RemoteIndex::open_existing(
+            Arc::clone(&store),
+            compacted_config.clone(),
+            schema.clone(),
+            registry.clone(),
+            limits.clone(),
+        )
+        .await
+        .expect("cold g4");
+        assert_eq!(compacted.generation(), Some(4));
+        let compacted_snapshot = compacted.snapshot();
+        perf07h::assert_visibility(&compacted_snapshot, 4, 1, 506, 506);
+        let mut before = 0u64;
+        let mut after = 0u64;
+        let mut view = HCounts::default();
+        perf07h::verify_view_with_hook(
+            &compacted_snapshot,
+            &schema,
+            perf07h::ViewCase::G2,
+            4,
+            &mut view,
+            |phase| match phase {
+                "after_v01" => before = compacted.transfer_stats().requests(),
+                "after_v02" => after = compacted.transfer_stats().requests(),
+                _ => {}
+            },
+        );
+        perf07h::assert_view_counts(&view);
+        merge(&mut total, &view);
+        let pair_compacted = (before, after);
+        assert_eq!(pair_compacted, (1, 1), "compacted V02 provider pair");
+        perf07h::verify_compacted_probe(&compacted_snapshot, &schema, 4);
+        drop(compacted_snapshot);
+        drop(compacted);
+
+        // 6. Held G1 replay and unchanged original remote bytes.
+        let held = pit.snapshot();
+        perf07h::assert_visibility(held, 1, 1, 512, 512);
+        let mut view = HCounts::default();
+        let held_responses =
+            perf07h::verify_view(held, &schema, perf07h::ViewCase::G1, 1, &mut view);
+        assert_eq!(held_responses, g1_responses, "held G1 vector unchanged");
+        perf07h::assert_view_counts(&view);
+        merge(&mut total, &view);
+        drop(pit);
+        for (key, descriptor, bytes) in &originals {
+            let reread = ObjectStore::get(
+                store.as_ref(),
+                key,
+                None,
+                &quervant_objectstore::TransferLimits::new(descriptor.length),
+            )
+            .await
+            .expect("re-read original");
+            assert!(descriptor.matches(&reread));
+            assert_eq!(&reread, bytes, "original remote object unchanged");
+        }
+        perf07h::assert_bundle_counts(&total);
+        assert_eq!((pair_g1, pair_g2, pair_compacted), ((1, 1), (2, 2), (1, 1)));
+        drop(store);
+        for suffix in ["initial", "g1", "g2", "compacted"] {
+            let path = workspace(suffix);
+            if path.exists() {
+                std::fs::remove_dir_all(&path).expect("remove workspace");
+            }
+            assert!(!path.exists(), "{suffix} workspace removed");
+        }
+        println!(
+            "PERF07H_RF01_PASS successes={} hit_checks={} token_checks={} stale_errors={} pairs={pair_g1:?},{pair_g2:?},{pair_compacted:?}",
+            total.successful_searches, total.hit_checks, total.token_checks, total.stale_errors
+        );
+    });
+}

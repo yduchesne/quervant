@@ -991,26 +991,153 @@ struct ColumnMeta {
     data_base: usize,
 }
 
+/// PERF-07-H: one immutable physical column block's validated sort bound.
+///
+/// One record is retained for **every** physical block of every layout-3 field,
+/// including ineligible (`single_only == false`) blocks, ordered by
+/// `(field_id, block_index)`. The extrema describe physical rows only: they are
+/// independent of a request, a live mask or a generation.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct KeywordSortBlockBound {
+    field_id: u32,
+    block_index: u32,
+    min_local_ordinal: u64,
+    max_local_ordinal: u64,
+    max_single_len: u64,
+    single_only: bool,
+}
+
+impl KeywordSortBlockBound {
+    fn new(field_id: u32, block_index: u32) -> Self {
+        Self {
+            field_id,
+            block_index,
+            min_local_ordinal: u64::MAX,
+            max_local_ordinal: 0,
+            max_single_len: 0,
+            single_only: true,
+        }
+    }
+
+    fn note_single(&mut self, ordinal: u64, term_len: u64) {
+        self.min_local_ordinal = self.min_local_ordinal.min(ordinal);
+        self.max_local_ordinal = self.max_local_ordinal.max(ordinal);
+        self.max_single_len = self.max_single_len.max(term_len);
+    }
+
+    fn note_unsupported(&mut self) {
+        self.single_only = false;
+    }
+}
+
+/// PERF-07-H: the copied, allocation-free per-segment pruning view.
+///
+/// It borrows the immutable bounds slice retained by the exact verified owner
+/// and copies only the persisted `block_docs`/`doc_count` geometry. Field
+/// resolution happened once at binding, so a lookup never searches the schema or
+/// the global bounds inventory.
+#[derive(Clone, Copy)]
+pub(crate) struct KeywordSortBlockView<'a> {
+    doc_count: u64,
+    block_docs: u32,
+    bounds: &'a [KeywordSortBlockBound],
+    limits: SegmentLimits,
+}
+
+impl KeywordSortBlockView<'_> {
+    /// Physical block index of `doc_id`, or `None` when the row is out of range.
+    pub(crate) fn block_index(&self, doc_id: u64) -> Option<u32> {
+        if doc_id >= self.doc_count {
+            return None;
+        }
+        let block = doc_id / u64::from(self.block_docs);
+        u32::try_from(block).ok()
+    }
+
+    /// The admitted Single-only endpoints of one physical block.
+    ///
+    /// `None` covers an absent/foreign record, any ineligible row state and a
+    /// maximum raw term length the ordinary logical decode would refuse. It is a
+    /// pure optional refusal: it never errors or allocates.
+    #[cfg(test)]
+    pub(crate) fn debug_backing_ptr(&self) -> usize {
+        self.bounds.as_ptr() as usize
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_record(&self, block_index: u32) -> Option<(u32, bool, u64, u64, u64)> {
+        self.bounds.get(block_index as usize).map(|record| {
+            (
+                record.block_index,
+                record.single_only,
+                record.min_local_ordinal,
+                record.max_local_ordinal,
+                record.max_single_len,
+            )
+        })
+    }
+
+    pub(crate) fn admitted_bound(&self, block_index: u32) -> Option<KeywordSortBlockEndpoints> {
+        let record = self.bounds.get(block_index as usize)?;
+        if record.block_index != block_index || !record.single_only {
+            return None;
+        }
+        let mut budget = DecodeBudget::new(&self.limits);
+        budget.reserve_string(record.max_single_len).ok()?;
+        Some(KeywordSortBlockEndpoints {
+            block_index,
+            min_local_ordinal: record.min_local_ordinal,
+            max_local_ordinal: record.max_local_ordinal,
+        })
+    }
+}
+
+/// PERF-07-H: copied local-ordinal endpoints of one admitted physical block.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct KeywordSortBlockEndpoints {
+    /// Physical block index this record was read for.
+    pub(crate) block_index: u32,
+    /// Smallest validated Single local ordinal in the block.
+    pub(crate) min_local_ordinal: u64,
+    /// Largest validated Single local ordinal in the block.
+    pub(crate) max_local_ordinal: u64,
+}
+
 /// Immutable per-field column geometry retained by a verified segment state.
 ///
-/// Holds only the parsed fixed-size [`ColumnMeta`] table. Block directories,
+/// Holds the parsed fixed-size [`ColumnMeta`] table plus, when this parser could
+/// admit it, the optional layout-3 physical sort bounds. Block directories,
 /// variable-offset tables and decoded values are always read from the immutable
 /// section bytes; nothing borrows a temporary container view.
 #[derive(Debug)]
 pub(crate) struct ColumnGeometry {
     columns: Vec<ColumnMeta>,
+    keyword_sort_bounds: Option<Vec<KeywordSortBlockBound>>,
 }
 
 impl ColumnGeometry {
-    /// Measured retained charge of the parsed column table.
+    /// Measured retained charge of the parsed column table and optional bounds.
     pub(crate) fn metadata_charge(&self) -> SegmentResult<u64> {
-        capacity_bytes::<ColumnMeta>(self.columns.capacity())
+        let mut total = capacity_bytes::<ColumnMeta>(self.columns.capacity())?;
+        if let Some(bounds) = &self.keyword_sort_bounds {
+            total = accumulate(
+                total,
+                capacity_bytes::<KeywordSortBlockBound>(bounds.capacity())?,
+            )?;
+        }
+        Ok(total)
     }
 
     /// Test-only identity witness for the retained column table buffer.
     #[cfg(test)]
     pub(crate) fn buffer_ptr(&self) -> usize {
         self.columns.as_ptr() as usize
+    }
+
+    /// Test-only retained physical-bound record count, if a proof exists.
+    #[cfg(test)]
+    pub(crate) fn keyword_sort_bound_records(&self) -> Option<usize> {
+        self.keyword_sort_bounds.as_ref().map(Vec::len)
     }
 }
 
@@ -1185,9 +1312,16 @@ impl<'a> KeywordOrdinalColumn<'a> {
 pub(crate) struct KeywordSortOrdinalColumn<'a> {
     column: KeywordOrdinalColumn<'a>,
     limits: SegmentLimits,
+    pruning: Option<KeywordSortBlockView<'a>>,
 }
 
-impl KeywordSortOrdinalColumn<'_> {
+impl<'a> KeywordSortOrdinalColumn<'a> {
+    /// PERF-07-H: the copied per-segment physical sort-bound view, if the exact
+    /// verified owner retained a usable proof for this field.
+    pub(crate) fn pruning_view(&self) -> Option<KeywordSortBlockView<'a>> {
+        self.pruning
+    }
+
     /// Read one document row and apply the legacy logical string admission for
     /// a `Single` value. `Missing`/`Null` never allocate or decode a term.
     pub(crate) fn read_sort_row(&self, doc_id: u64) -> SegmentResult<KeywordOrdinalValue> {
@@ -1227,6 +1361,13 @@ pub(crate) enum ColumnKeywordView<'a> {
 }
 
 impl<'a> ColumnReader<'a> {
+    /// Set per-query decoding limits on a handle opened over validated owner bytes.
+    #[cfg(test)]
+    pub(crate) fn with_perf07h_query_limits(mut self, limits: SegmentLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
     /// Parse and validate the COLUMNS section body geometry.
     pub fn open(
         schema: &'a CodecSchema,
@@ -1582,7 +1723,10 @@ impl<'a> ColumnReader<'a> {
             bytes,
             schema,
             limits: *limits,
-            geometry: GeometrySource::Owned(ColumnGeometry { columns }),
+            geometry: GeometrySource::Owned(ColumnGeometry {
+                columns,
+                keyword_sort_bounds: None,
+            }),
             blocks_read: Cell::new(0),
         })
     }
@@ -1748,6 +1892,20 @@ impl<'a> ColumnReader<'a> {
             return Err(invalid_geometry("v2 columns require keyword ordinals"));
         }
 
+        // PERF-07-H: one optional retained allocation for every physical block of
+        // every layout-3 field. A refused/inapplicable admission keeps `None` and
+        // the authoritative validation below runs unchanged.
+        let keyword_block_count = columns
+            .iter()
+            .filter(|meta| meta.layout == LAYOUT_KEYWORD_ORDINAL_SINGLE)
+            .try_fold(0u64, |total, meta| {
+                total.checked_add(u64::from(meta.block_count))
+            });
+        let mut keyword_sort_bounds = match keyword_block_count {
+            Some(count) => try_allocate_keyword_sort_bounds(limits, meter, count),
+            None => None,
+        };
+
         let mut expected_start = header_end_u64;
         for meta in &columns {
             if meta.dir_offset as u64 != expected_start {
@@ -1762,14 +1920,20 @@ impl<'a> ColumnReader<'a> {
             let mut cursor = data_base;
             let mut dictionary_terms = 0u64;
             let mut dw = 0usize;
+            let mut dictionary: Option<DictionaryGeometry> = None;
             if meta.layout == LAYOUT_KEYWORD_ORDINAL_SINGLE {
                 let (dictionary_end, terms, width) =
                     validate_keyword_dictionary(bytes, meta, limits)?;
                 cursor = dictionary_end;
                 dictionary_terms = terms;
                 dw = width;
+                dictionary = Some(dictionary_geometry(bytes, meta.data_base)?);
             }
             for block_index in 0..meta.block_count {
+                let mut block_bound = match (&dictionary, keyword_sort_bounds.is_some()) {
+                    (Some(_), true) => Some(KeywordSortBlockBound::new(meta.field_id, block_index)),
+                    _ => None,
+                };
                 let entry_offset = meta.dir_offset + block_index as usize * BLOCK_ENTRY_LEN;
                 let slice = bytes
                     .get(entry_offset..entry_offset + BLOCK_ENTRY_LEN)
@@ -1860,6 +2024,20 @@ impl<'a> ColumnReader<'a> {
                                     }
                                 }
                             }
+                            // The row is authoritative now: record its physical
+                            // bound contribution without a second traversal.
+                            if let Some(bound) = block_bound.as_mut() {
+                                if *state == STATE_SINGLE {
+                                    let dict = dictionary.as_ref().ok_or_else(|| {
+                                        invalid_geometry("keyword dictionary geometry missing")
+                                    })?;
+                                    let term_len =
+                                        keyword_dictionary_term_len(bytes, dict, ordinal)?;
+                                    bound.note_single(ordinal, term_len);
+                                } else {
+                                    bound.note_unsupported();
+                                }
+                            }
                         }
                     }
                     LAYOUT_FIXED_SINGLE => {}
@@ -1895,6 +2073,13 @@ impl<'a> ColumnReader<'a> {
                     }
                 }
                 cursor = values_end;
+                if let Some(record) = block_bound.take() {
+                    if let Some(bounds) = keyword_sort_bounds.as_mut() {
+                        bounds.push(record);
+                        #[cfg(test)]
+                        perf07h_bounds_observation::record_record();
+                    }
+                }
             }
             expected_start = cursor;
         }
@@ -1906,7 +2091,10 @@ impl<'a> ColumnReader<'a> {
             bytes,
             schema,
             limits: *limits,
-            geometry: GeometrySource::Owned(ColumnGeometry { columns }),
+            geometry: GeometrySource::Owned(ColumnGeometry {
+                columns,
+                keyword_sort_bounds,
+            }),
             blocks_read: Cell::new(0),
         })
     }
@@ -2326,12 +2514,56 @@ impl<'a> ColumnReader<'a> {
         &self,
         field_id: u32,
     ) -> SegmentResult<Option<KeywordSortOrdinalColumn<'a>>> {
-        Ok(self
-            .bind_keyword_ordinals(field_id)?
-            .map(|column| KeywordSortOrdinalColumn {
-                column,
-                limits: self.limits,
-            }))
+        let Some(column) = self.bind_keyword_ordinals(field_id)? else {
+            return Ok(None);
+        };
+        let pruning = self.keyword_sort_block_view(field_id);
+        Ok(Some(KeywordSortOrdinalColumn {
+            column,
+            limits: self.limits,
+            pruning,
+        }))
+    }
+
+    /// PERF-07-H: bind this field's contiguous retained-bound slice, once.
+    ///
+    /// Only a borrowed geometry may hand out a view: an owned temporary reader can
+    /// be dropped while the returned sort handle (and its `'a` section borrow)
+    /// outlive it. The two `partition_point` boundaries are the only search; the
+    /// record-count and first/last identities are O(1) checks against the already
+    /// validated `ColumnMeta`.
+    fn keyword_sort_block_view(&self, field_id: u32) -> Option<KeywordSortBlockView<'a>> {
+        let GeometrySource::Borrowed(geometry) = &self.geometry else {
+            return None;
+        };
+        let bounds = geometry.keyword_sort_bounds.as_deref()?;
+        let meta = geometry
+            .columns
+            .iter()
+            .find(|column| column.field_id == field_id)?;
+        if meta.layout != LAYOUT_KEYWORD_ORDINAL_SINGLE || meta.doc_count == 0 {
+            return None;
+        }
+        let start = bounds.partition_point(|bound| bound.field_id < field_id);
+        let end = bounds.partition_point(|bound| bound.field_id <= field_id);
+        let slice = bounds.get(start..end)?;
+        if slice.len() != meta.block_count as usize {
+            return None;
+        }
+        let first = slice.first()?;
+        let last = slice.last()?;
+        if first.field_id != field_id || first.block_index != 0 {
+            return None;
+        }
+        if last.field_id != field_id || last.block_index != meta.block_count - 1 {
+            return None;
+        }
+        Some(KeywordSortBlockView {
+            doc_count: meta.doc_count,
+            block_docs: meta.block_docs,
+            bounds: slice,
+            limits: self.limits,
+        })
     }
 
     /// The shared private constructor: copies only the small validated geometry.
@@ -2630,6 +2862,131 @@ fn validate_keyword_dictionary(
     ))
 }
 
+/// PERF-07-H: optional retained allocation of every physical layout-3 block bound.
+///
+/// Returns `None` for an unmetered parse, a zero inventory, any count/size/
+/// capacity refusal, or a refused metadata extension/allocation. Every refusal is
+/// optional: the authoritative parser still runs and publishes no partial proof.
+fn try_allocate_keyword_sort_bounds(
+    limits: &SegmentLimits,
+    meter: &mut Option<&mut MetadataMeter>,
+    count: u64,
+) -> Option<Vec<KeywordSortBlockBound>> {
+    if count == 0 {
+        return None;
+    }
+    let meter = meter.as_deref_mut()?;
+    #[cfg(test)]
+    perf07h_bounds_observation::record_construction_attempt();
+    let capacity = match usize::try_from(count) {
+        Ok(capacity) => capacity,
+        Err(_) => {
+            #[cfg(test)]
+            perf07h_bounds_observation::record_refusal("count conversion");
+            return None;
+        }
+    };
+    let wanted = match element_bytes::<KeywordSortBlockBound>(count) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            #[cfg(test)]
+            perf07h_bounds_observation::record_refusal("size overflow");
+            return None;
+        }
+    };
+    if limits.check_entries(count).is_err() {
+        #[cfg(test)]
+        perf07h_bounds_observation::record_refusal("entry ceiling");
+        return None;
+    }
+    if limits.check_alloc::<KeywordSortBlockBound>(count).is_err() {
+        #[cfg(test)]
+        perf07h_bounds_observation::record_refusal("allocation ceiling");
+        return None;
+    }
+    if meter.extend(wanted).is_err() {
+        #[cfg(test)]
+        perf07h_bounds_observation::record_refusal("metadata extension");
+        return None;
+    }
+    if meter.charge(wanted).is_err() {
+        #[cfg(test)]
+        perf07h_bounds_observation::record_refusal("metadata charge");
+        return None;
+    }
+    #[cfg(test)]
+    if perf07h_controls::take(perf07h_controls::BoundsFault::Allocate) {
+        perf07h_bounds_observation::record_refusal("allocate fault");
+        return None;
+    }
+    #[cfg(test)]
+    perf07h_bounds_observation::record_allocation_attempt(wanted);
+    let mut bounds: Vec<KeywordSortBlockBound> = Vec::new();
+    if bounds.try_reserve_exact(capacity).is_err() {
+        #[cfg(test)]
+        perf07h_bounds_observation::record_refusal("allocation failure");
+        return None;
+    }
+    // `try_reserve_exact` is not a portable exact-capacity promise: measure the
+    // real capacity and fund only a genuine excess under the same ceilings.
+    let actual = match capacity_bytes::<KeywordSortBlockBound>(bounds.capacity()) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            #[cfg(test)]
+            perf07h_bounds_observation::record_refusal("capacity overflow");
+            return None;
+        }
+    };
+    #[cfg(test)]
+    perf07h_bounds_observation::record_actual_bytes(actual);
+    if actual > wanted {
+        if limits
+            .check_alloc::<KeywordSortBlockBound>(bounds.capacity() as u64)
+            .is_err()
+        {
+            #[cfg(test)]
+            perf07h_bounds_observation::record_refusal("actual allocation ceiling");
+            return None;
+        }
+        let extra = actual - wanted;
+        if meter.extend(extra).is_err() || meter.charge(extra).is_err() {
+            #[cfg(test)]
+            perf07h_bounds_observation::record_refusal("capacity extension");
+            return None;
+        }
+    }
+    #[cfg(test)]
+    if perf07h_controls::take(perf07h_controls::BoundsFault::Retain) {
+        perf07h_bounds_observation::record_refusal("retain fault");
+        return None;
+    }
+    Some(bounds)
+}
+
+/// Raw byte length of one already validated layout-3 dictionary term.
+///
+/// The dictionary pass has proved both offsets and their order; a failure here
+/// would be an internal inconsistency and is never swallowed as an optional
+/// refusal.
+fn keyword_dictionary_term_len(
+    bytes: &[u8],
+    dictionary: &DictionaryGeometry,
+    ordinal: u64,
+) -> SegmentResult<u64> {
+    let width = dictionary.offset_width;
+    let at = |index: u64| {
+        read_packed_at(
+            bytes,
+            dictionary.offsets_base + index as usize * width as usize,
+            width,
+        )
+    };
+    let start = at(ordinal)?;
+    let end = at(ordinal + 1)?;
+    end.checked_sub(start)
+        .ok_or_else(|| invalid_geometry("keyword dictionary offsets descend"))
+}
+
 fn read_u64_at(bytes: &[u8], offset: usize) -> SegmentResult<u64> {
     let slice = bytes
         .get(offset..offset + 8)
@@ -2639,6 +2996,133 @@ fn read_u64_at(bytes: &[u8], offset: usize) -> SegmentResult<u64> {
     let mut reader = ByteReader::new(slice);
     reader.u64("offset table")
 }
+
+/// PERF-07-H structural witnesses for the optional retained bounds. Test-only;
+/// compiled out of every non-test build.
+#[cfg(test)]
+pub(crate) mod perf07h_bounds_observation {
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        static CONSTRUCTION_ATTEMPTS: Cell<usize> = const { Cell::new(0) };
+        static ALLOCATION_ATTEMPTS: Cell<usize> = const { Cell::new(0) };
+        static REQUESTED_BYTES: Cell<u64> = const { Cell::new(0) };
+        static ACTUAL_BYTES: Cell<u64> = const { Cell::new(0) };
+        static RECORDS: Cell<usize> = const { Cell::new(0) };
+        static REFUSALS: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(crate) fn reset() {
+        CONSTRUCTION_ATTEMPTS.with(|value| value.set(0));
+        ALLOCATION_ATTEMPTS.with(|value| value.set(0));
+        REQUESTED_BYTES.with(|value| value.set(0));
+        ACTUAL_BYTES.with(|value| value.set(0));
+        RECORDS.with(|value| value.set(0));
+        REFUSALS.with(|value| value.borrow_mut().clear());
+    }
+
+    pub(crate) fn construction_attempts() -> usize {
+        CONSTRUCTION_ATTEMPTS.with(Cell::get)
+    }
+    pub(crate) fn allocation_attempts() -> usize {
+        ALLOCATION_ATTEMPTS.with(Cell::get)
+    }
+    pub(crate) fn requested_bytes() -> u64 {
+        REQUESTED_BYTES.with(Cell::get)
+    }
+    pub(crate) fn actual_bytes() -> u64 {
+        ACTUAL_BYTES.with(Cell::get)
+    }
+    pub(crate) fn records() -> usize {
+        RECORDS.with(Cell::get)
+    }
+    pub(crate) fn refusals() -> Vec<&'static str> {
+        REFUSALS.with(|value| value.borrow().clone())
+    }
+
+    pub(crate) fn record_construction_attempt() {
+        CONSTRUCTION_ATTEMPTS.with(|value| value.set(value.get() + 1));
+    }
+    pub(crate) fn record_allocation_attempt(requested: u64) {
+        ALLOCATION_ATTEMPTS.with(|value| value.set(value.get() + 1));
+        REQUESTED_BYTES.with(|value| value.set(requested));
+    }
+    pub(crate) fn record_actual_bytes(actual: u64) {
+        ACTUAL_BYTES.with(|value| value.set(actual));
+    }
+    pub(crate) fn record_record() {
+        RECORDS.with(|value| value.set(value.get() + 1));
+    }
+    pub(crate) fn record_refusal(reason: &'static str) {
+        REFUSALS.with(|value| value.borrow_mut().push(reason));
+    }
+}
+
+/// PERF-07-H scoped, one-shot test seams for optional-bounds allocation.
+#[cfg(test)]
+pub(crate) mod perf07h_controls {
+    use std::cell::Cell;
+    use std::marker::PhantomData;
+    use std::rc::Rc;
+
+    /// One-shot optional-bounds refusal points.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum BoundsFault {
+        /// Refuse immediately before the sole `try_reserve_exact` attempt.
+        Allocate,
+        /// Refuse after a real allocation and capacity measurement, before retention.
+        Retain,
+    }
+
+    thread_local! {
+        static FAULT: Cell<Option<BoundsFault>> = const { Cell::new(None) };
+    }
+
+    /// Scoped one-shot fault that restores the exact prior value on drop.
+    pub(crate) struct BoundsFaultGuard {
+        previous: Option<BoundsFault>,
+        _not_send_sync: PhantomData<Rc<()>>,
+    }
+
+    impl BoundsFaultGuard {
+        pub(crate) fn arm(fault: BoundsFault) -> Self {
+            let previous = FAULT.with(|value| value.replace(Some(fault)));
+            Self {
+                previous,
+                _not_send_sync: PhantomData,
+            }
+        }
+    }
+
+    impl Drop for BoundsFaultGuard {
+        fn drop(&mut self) {
+            FAULT.with(|value| {
+                let _ = value.replace(self.previous);
+            });
+        }
+    }
+
+    /// Consume the armed fault when it matches, returning whether it fired.
+    pub(crate) fn take(fault: BoundsFault) -> bool {
+        FAULT.with(|value| {
+            if value.get() == Some(fault) {
+                value.set(None);
+                true
+            } else {
+                false
+            }
+        })
+    }
+
+    /// Test-only: whether a fault of this kind is currently armed.
+    pub(crate) fn is_armed(fault: BoundsFault) -> bool {
+        FAULT.with(|value| value.get() == Some(fault))
+    }
+}
+
+#[cfg(test)]
+#[path = "column/perf07h_tests.rs"]
+pub(super) mod perf07h_tests;
 
 #[cfg(test)]
 mod tests {

@@ -4468,3 +4468,186 @@ fn perf07f_i01_real_fs_bounded_execution_lifecycle() {
         total.stale_errors
     );
 }
+
+// ---------------------------------------------------------------------------
+// PERF-07-H I01 — real filesystem sort-bound lifecycle
+// ---------------------------------------------------------------------------
+
+#[path = "common/perf07h.rs"]
+mod perf07h;
+
+use perf07h::HCounts;
+
+#[test]
+fn perf07h_i01_real_fs_sort_bound_lifecycle() {
+    let temp = TempDir::new("perf07h-i01");
+    let root = temp.path().to_path_buf();
+    assert!(root.exists(), "task-owned fresh root");
+    let schema = perf07h::schema();
+    let registry = AnalyzerRegistry::builtin();
+    let limits = perf07h::limits();
+    let mut total = HCounts::default();
+    let merge = |total: &mut HCounts, view: &HCounts| {
+        total.successful_searches += view.successful_searches;
+        total.hit_checks += view.hit_checks;
+        total.token_checks += view.token_checks;
+        total.stale_errors += view.stale_errors;
+    };
+
+    // 1. Write G1 and commit.
+    {
+        let index = Index::create_with_limits(
+            Arc::new(FsDirectory::open(temp.path()).expect("fs")),
+            schema.clone(),
+            registry.clone(),
+            limits.clone(),
+        )
+        .expect("create");
+        let mut writer = index.writer().expect("writer");
+        for i in 0..512u64 {
+            writer.insert(perf07h::document(i)).expect("insert");
+        }
+        let g1 = writer.commit().expect("commit g1");
+        assert_eq!(
+            (g1.generation, g1.documents, g1.segments_added, g1.no_op),
+            (1, 512, 1, false)
+        );
+    }
+    // 2. Reopen from disk and pin the actual G1 point-in-time view.
+    let reopen = |tag: &str| {
+        Index::open_with_limits(
+            Arc::new(FsDirectory::open(temp.path()).expect(tag)),
+            schema.clone(),
+            registry.clone(),
+            limits.clone(),
+        )
+        .unwrap_or_else(|error| panic!("{tag}: {error:?}"))
+    };
+    let g1_index = reopen("g1");
+    let pit = g1_index.pin().expect("pin g1");
+    let g1_snapshot = Arc::clone(pit.snapshot());
+    perf07h::assert_visibility(&g1_snapshot, 1, 1, 512, 512);
+    let g1_objects = perf07e_i01_immutable_objects(&root, &g1_snapshot, 1, 1);
+    // 3. G1 bundle.
+    let mut view = HCounts::default();
+    let g1_responses =
+        perf07h::verify_view(&g1_snapshot, &schema, perf07h::ViewCase::G1, 1, &mut view);
+    perf07h::assert_view_counts(&view);
+    merge(&mut total, &view);
+    let saved_token = g1_responses[2].next_cursor.clone().expect("G1 V03 token");
+
+    // 4. Exact mutation schedule and G2 commit.
+    let mut writer = g1_index.writer().expect("writer");
+    writer
+        .delete_keys_for_retention(
+            &[0u64, 1, 127, 128, 256, 383, 511]
+                .iter()
+                .map(|i| DocumentKey::new(format!("doc-{i:04}")).expect("key"))
+                .collect::<Vec<_>>(),
+            "perf07h-i01",
+        )
+        .expect("delete seven");
+    writer
+        .apply(quervant_core::contract::document::MutationRequest::upsert(
+            perf07h::document_other_20(),
+        ))
+        .expect("upsert doc-0020");
+    writer
+        .insert(perf07h::document_512())
+        .expect("insert doc-0512");
+    let g2 = writer.commit().expect("commit g2");
+    assert_eq!(
+        (g2.generation, g2.documents, g2.segments_added, g2.no_op),
+        (2, 2, 1, false)
+    );
+    drop(writer);
+    drop(g1_index);
+    let g2_index = reopen("g2");
+    let g2_snapshot = g2_index.snapshot();
+    perf07h::assert_visibility(&g2_snapshot, 2, 2, 514, 506);
+    let g2_objects = perf07e_i01_immutable_objects(&root, &g2_snapshot, 2, 2);
+    // 5. Stale G1 token on G2.
+    let mut view = HCounts::default();
+    perf07h::expect_stale_token(&g2_snapshot, &schema, saved_token, &mut total);
+    // 6. G2 bundle, compaction, no-op commit.
+    perf07h::verify_view(&g2_snapshot, &schema, perf07h::ViewCase::G2, 2, &mut view);
+    perf07h::assert_view_counts(&view);
+    merge(&mut total, &view);
+    drop(g2_snapshot);
+    let directory: Arc<dyn Directory> = Arc::new(FsDirectory::open(temp.path()).expect("compact"));
+    let compact_index = Index::open_with_limits(
+        Arc::clone(&directory),
+        schema.clone(),
+        registry.clone(),
+        limits.clone(),
+    )
+    .expect("reopen compact");
+    let mut writer = compact_index.writer().expect("writer");
+    let merged = writer.compact().expect("compact");
+    assert_eq!(
+        (
+            merged.generation,
+            merged.documents,
+            merged.segments_merged,
+            merged.no_op
+        ),
+        (3, 506, 2, false)
+    );
+    let noop = writer.commit().expect("no-op");
+    assert_eq!(
+        (
+            noop.generation,
+            noop.documents,
+            noop.segments_added,
+            noop.no_op
+        ),
+        (3, 0, 0, true)
+    );
+    drop(writer);
+    drop(compact_index);
+    drop(g2_index);
+    let compacted = reopen("compacted");
+    let compacted_snapshot = compacted.snapshot();
+    perf07h::assert_visibility(&compacted_snapshot, 3, 1, 506, 506);
+    let mut view = HCounts::default();
+    perf07h::verify_view(
+        &compacted_snapshot,
+        &schema,
+        perf07h::ViewCase::G2,
+        3,
+        &mut view,
+    );
+    perf07h::assert_view_counts(&view);
+    merge(&mut total, &view);
+    perf07h::verify_compacted_probe(&compacted_snapshot, &schema, 3);
+    drop(compacted_snapshot);
+    drop(compacted);
+    // 7. Original immutable objects unchanged.
+    assert_eq!((g1_objects.len(), g2_objects.len()), (2, 3));
+    for (object_key, bytes) in g1_objects.iter().chain(g2_objects.iter()) {
+        assert_eq!(
+            std::fs::read(root.join(object_key)).expect("re-read object"),
+            *bytes,
+            "original {object_key} stays byte-identical"
+        );
+    }
+    // 8. Held G1 replay equals the original vector.
+    let held = pit.snapshot();
+    perf07h::assert_visibility(held, 1, 1, 512, 512);
+    let mut view = HCounts::default();
+    let held_responses = perf07h::verify_view(held, &schema, perf07h::ViewCase::G1, 1, &mut view);
+    assert_eq!(held_responses, g1_responses, "held G1 vector unchanged");
+    perf07h::assert_view_counts(&view);
+    merge(&mut total, &view);
+    drop(pit);
+    perf07h::assert_bundle_counts(&total);
+    // 9. Exact task-owned cleanup.
+    drop(directory);
+    std::fs::remove_dir_all(&root).expect("remove I01 root");
+    assert!(!root.exists(), "I01 task root removed");
+    drop(temp);
+    println!(
+        "PERF07H_I01_PASS successes={} hit_checks={} token_checks={} stale_errors={} root_removed=true",
+        total.successful_searches, total.hit_checks, total.token_checks, total.stale_errors
+    );
+}

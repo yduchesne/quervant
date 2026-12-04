@@ -25,7 +25,9 @@ use crate::contract::budget::Budgets;
 use crate::contract::document::{Cardinality, DocumentKey, FieldValues};
 use crate::contract::error::{InvalidQueryReason, QueryError};
 use crate::contract::query::Query;
-use crate::contract::result::{Projection, QueryDemand, Sort, TopK, has_positive_lexical};
+use crate::contract::result::{
+    Projection, QueryDemand, Sort, SortDirection, TopK, has_positive_lexical,
+};
 use crate::contract::schema::{PostingsDetail, Schema};
 use crate::contract::value::{FieldType, FieldValue};
 use crate::index::{
@@ -33,7 +35,8 @@ use crate::index::{
 };
 use crate::segment::SegmentReader;
 use crate::segment::column::{
-    ColumnKeywordView, KeywordOrdinalState, KeywordOrdinalValue, KeywordSortOrdinalColumn,
+    ColumnKeywordView, KeywordOrdinalState, KeywordOrdinalValue, KeywordSortBlockView,
+    KeywordSortOrdinalColumn,
 };
 use crate::segment::reader::{BoundKeyIdentity, runtime_doc_key_hash};
 
@@ -1710,7 +1713,7 @@ fn collect_mixed_legacy_body<'a, const SCORES: bool>(
                     .as_mut()
                     .ok_or_else(mixed_ordinal_heap_error)?;
                 if let KeyBinder::Ready(identity) = &key_binder {
-                    consider_compact_ordinal_candidate(
+                    consider_compact_ordinal_candidate::<false>(
                         &columns,
                         reader.schema(),
                         request,
@@ -1729,6 +1732,7 @@ fn collect_mixed_legacy_body<'a, const SCORES: bool>(
                         &mut budget,
                         &mut scope,
                         &mut experiment,
+                        None,
                     )?;
                     continue;
                 }
@@ -2086,6 +2090,19 @@ fn collect_strict_term_ordinal_body<'a, const SCORES: bool, const DEFERRED: bool
                 }
                 // The compact candidate body is the accepted one; the bounded
                 // producer only changes how the (doc_id, freq) pairs reach it.
+                //
+                // PERF-07-H: the pruner exists only inside this admitted F segment
+                // and only when the exact immutable owner retained a usable borrowed
+                // proof. A missing view keeps the ordinary compact handler.
+                #[cfg(test)]
+                let prune_enabled = !perf07h_observation::h_disabled();
+                #[cfg(not(test))]
+                let prune_enabled = true;
+                let mut pruner = if prune_enabled {
+                    bound.pruning_view().map(KeywordBlockPruner::new)
+                } else {
+                    None
+                };
                 let mut bounded_accept =
                     |doc_id: u64, freq: u64, budget: &mut CandidateBudget| -> SearchResult<()> {
                         *total_hits =
@@ -2107,7 +2124,7 @@ fn collect_strict_term_ordinal_body<'a, const SCORES: bool, const DEFERRED: bool
                         } else {
                             None
                         };
-                        let result = consider_compact_ordinal_candidate(
+                        let result = consider_compact_ordinal_candidate::<true>(
                             &columns,
                             reader.schema(),
                             request,
@@ -2126,6 +2143,7 @@ fn collect_strict_term_ordinal_body<'a, const SCORES: bool, const DEFERRED: bool
                             budget,
                             scope,
                             &mut *experiment,
+                            pruner.as_mut(),
                         );
                         #[cfg(test)]
                         if result.is_ok() {
@@ -2266,7 +2284,7 @@ fn collect_strict_term_ordinal_body<'a, const SCORES: bool, const DEFERRED: bool
                         .as_mut()
                         .ok_or_else(mixed_ordinal_heap_error)?;
                     if let KeyBinder::Ready(identity) = &key_binder {
-                        consider_compact_ordinal_candidate(
+                        consider_compact_ordinal_candidate::<false>(
                             &columns,
                             reader.schema(),
                             request,
@@ -2285,6 +2303,7 @@ fn collect_strict_term_ordinal_body<'a, const SCORES: bool, const DEFERRED: bool
                             budget,
                             scope,
                             &mut *experiment,
+                            None,
                         )?;
                         return Ok(());
                     }
@@ -4004,6 +4023,125 @@ fn owned_document_key(raw: &str) -> SearchResult<DocumentKey> {
     DocumentKey::new(owned).map_err(|_| overflow())
 }
 
+/// PERF-07-H: the query-local decision for one physical column block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeywordBlockDecision {
+    /// Do the ordinary per-candidate sort preparation.
+    Ordinary,
+    /// Every live candidate in the block is strictly worse than the full heap.
+    Rejected,
+}
+
+/// PERF-07-H: one copied per-segment physical-block pruner.
+///
+/// It owns no allocation and caches exactly one `(block_index, decision)` pair.
+/// Postings arrive in ascending physical document order, so a block is never
+/// revisited; a new block discards the previous decision.
+struct KeywordBlockPruner<'a> {
+    view: KeywordSortBlockView<'a>,
+    cached: Option<(u32, KeywordBlockDecision)>,
+}
+
+impl<'a> KeywordBlockPruner<'a> {
+    fn new(view: KeywordSortBlockView<'a>) -> Self {
+        Self { view, cached: None }
+    }
+
+    /// Whether this candidate's physical block is a proven loser.
+    ///
+    /// The decision is pure: no cancellation poll, work charge, reservation,
+    /// heap mutation, stored-field access or I/O. An absent/inconsistent proof
+    /// always declines.
+    fn rejects(
+        &mut self,
+        doc_id: u64,
+        heap: &BinaryHeap<MixedEntry<'_>>,
+        heap_limit: usize,
+        translation: &SegmentOrdinalMap<'_>,
+        sort: &Sort,
+    ) -> bool {
+        let Some(block_index) = self.view.block_index(doc_id) else {
+            return false;
+        };
+        if let Some((cached_block, decision)) = self.cached {
+            if cached_block == block_index {
+                return decision == KeywordBlockDecision::Rejected;
+            }
+        }
+        let decision = self.evaluate(block_index, heap, heap_limit, translation, sort);
+        self.cached = Some((block_index, decision));
+        #[cfg(test)]
+        perf07h_observation::record_block_decision(matches!(
+            decision,
+            KeywordBlockDecision::Rejected
+        ));
+        decision == KeywordBlockDecision::Rejected
+    }
+
+    fn evaluate(
+        &self,
+        block_index: u32,
+        heap: &BinaryHeap<MixedEntry<'_>>,
+        heap_limit: usize,
+        translation: &SegmentOrdinalMap<'_>,
+        sort: &Sort,
+    ) -> KeywordBlockDecision {
+        let Some(endpoints) = self.view.admitted_bound(block_index) else {
+            return KeywordBlockDecision::Ordinary;
+        };
+        debug_assert_eq!(endpoints.block_index, block_index);
+        if heap.len() < heap_limit {
+            return KeywordBlockDecision::Ordinary;
+        }
+        let Some(worst) = heap.peek() else {
+            return KeywordBlockDecision::Ordinary;
+        };
+        let Some(worst_rank) = worst.ordinal_sort else {
+            return KeywordBlockDecision::Ordinary;
+        };
+        let field = &sort.fields[0];
+        let local = match field.direction {
+            SortDirection::Asc => endpoints.min_local_ordinal,
+            SortDirection::Desc => endpoints.max_local_ordinal,
+        };
+        #[cfg(test)]
+        perf07h_observation::record_endpoint_translation_attempt();
+        let Ok(rank) = translation.translate(local) else {
+            return KeywordBlockDecision::Ordinary;
+        };
+        match ordinal_sort_key_cmp(
+            OrdinalSortKey::Value(rank),
+            worst_rank,
+            field.direction,
+            field.missing,
+        ) {
+            Ordering::Greater => KeywordBlockDecision::Rejected,
+            Ordering::Equal | Ordering::Less => KeywordBlockDecision::Ordinary,
+        }
+    }
+}
+
+/// PERF-07-H: the shared key-metadata, hash-audit, exact duplicate policy and
+/// ordinal-audit sequence required for every live compact candidate, including a
+/// proven loser.
+fn check_compact_before_competition(
+    heap: &BinaryHeap<MixedEntry<'_>>,
+    identity: &BoundKeyIdentity<'_>,
+    doc_id: u64,
+    key_hash: u64,
+    hash_audit: &mut CompactHashAudit,
+    ordinal_audit: &mut OrdinalHeapAudit,
+    experiment: &d3c::State,
+) -> SearchResult<()> {
+    hash_audit.verify_once(heap)?;
+    #[cfg(test)]
+    perf07h_observation::record_duplicate_check();
+    experiment.check_compact(heap, key_hash, || {
+        identity.key_str(doc_id).map_err(SearchError::from)
+    })?;
+    ordinal_audit.verify_once(heap)
+}
+
 /// PERF-06-B3: process one scored candidate through the compact key directory.
 ///
 /// The frozen decision order is: constant-size identity metadata, the shared
@@ -4012,8 +4150,13 @@ fn owned_document_key(raw: &str) -> SearchResult<DocumentKey> {
 /// competitiveness decision (borrowing raw key bytes only on an equal numeric
 /// rank), and only then one fallibly owned `DocumentKey` plus the owned sort
 /// tuple. A losing `Single` candidate therefore owns nothing.
+///
+/// PERF-07-H: when `PRUNE` is true and the optional physical-block proof is
+/// present, a proven-loser block skips only the shared numeric preparation and
+/// charge. Every identity, hash-audit, exact duplicate and ordinal-audit
+/// obligation still runs, in the ordinary order.
 #[allow(clippy::too_many_arguments)]
-fn consider_compact_ordinal_candidate<'a>(
+fn consider_compact_ordinal_candidate<'a, const PRUNE: bool>(
     columns: &ColumnAccess<'_>,
     schema: &crate::segment::CodecSchema,
     request: &'a UnifiedRequest,
@@ -4032,6 +4175,7 @@ fn consider_compact_ordinal_candidate<'a>(
     budget: &mut CandidateBudget,
     scope: &mut Option<SlotMemoryScope<'_>>,
     experiment: &mut d3c::State,
+    mut pruner: Option<&mut KeywordBlockPruner<'_>>,
 ) -> SearchResult<()> {
     #[cfg(test)]
     perf07f_observation::record_shared_candidate_attempt();
@@ -4042,6 +4186,32 @@ fn consider_compact_ordinal_candidate<'a>(
         });
     }
     let key_meta = identity.meta(doc_id)?;
+    if PRUNE {
+        if let Some(pruner) = pruner.as_mut() {
+            if pruner.rejects(doc_id, heap, heap_limit, translation, &request.sort) {
+                #[cfg(test)]
+                perf07h_observation::record_proven_loser_attempt();
+                check_compact_before_competition(
+                    heap,
+                    identity,
+                    doc_id,
+                    key_meta.hash,
+                    hash_audit,
+                    audit,
+                    experiment,
+                )?;
+                #[cfg(test)]
+                perf07f_observation::record_shared_candidate_callback();
+                #[cfg(test)]
+                b2_observation::record_single_rejected();
+                #[cfg(test)]
+                perf07h_observation::record_pruned_row(doc_id);
+                return Ok(());
+            }
+        }
+    }
+    #[cfg(test)]
+    perf07h_observation::record_ordinary_preparation();
     let mut prepared =
         prepare_ordinal_candidate(columns, schema, request, doc_id, bound, translation)?;
     let charge = match prepared.row {
@@ -4067,11 +4237,15 @@ fn consider_compact_ordinal_candidate<'a>(
     };
     // The retained fingerprint invariant is proved once, before the first
     // compact duplicate decision, and maintained inductively thereafter.
-    hash_audit.verify_once(heap)?;
-    experiment.check_compact(heap, key_meta.hash, || {
-        identity.key_str(doc_id).map_err(SearchError::from)
-    })?;
-    audit.verify_once(heap)?;
+    check_compact_before_competition(
+        heap,
+        identity,
+        doc_id,
+        key_meta.hash,
+        hash_audit,
+        audit,
+        experiment,
+    )?;
     if heap.len() >= heap_limit {
         let worst = heap.peek().expect("heap is nonempty");
         let Some(worst_key) = worst.ordinal_sort else {
@@ -4653,6 +4827,113 @@ pub(crate) mod b2_observation {
     }
     pub(crate) fn record_full_heap_audit() {
         FULL_HEAP_AUDITS.with(|value| value.set(value.get() + 1));
+    }
+}
+
+/// PERF-07-H structural witnesses and the scoped H-disable control. Test-only;
+/// compiled out of every non-test build.
+#[cfg(test)]
+pub(crate) mod perf07h_observation {
+    use std::cell::{Cell, RefCell};
+    use std::marker::PhantomData;
+    use std::rc::Rc;
+
+    thread_local! {
+        static H_DISABLED: Cell<bool> = const { Cell::new(false) };
+        static BLOCK_DECISIONS: Cell<usize> = const { Cell::new(0) };
+        static REJECTED_BLOCKS: Cell<usize> = const { Cell::new(0) };
+        static ENDPOINT_TRANSLATIONS: Cell<usize> = const { Cell::new(0) };
+        static PRUNED_ROWS: Cell<usize> = const { Cell::new(0) };
+        static DUPLICATE_CHECKS: Cell<usize> = const { Cell::new(0) };
+        static PROVEN_LOSER_ATTEMPTS: Cell<usize> = const { Cell::new(0) };
+        static ORDINARY_PREPARATIONS: Cell<usize> = const { Cell::new(0) };
+        static PRUNED_DOC_IDS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Scoped H-disable guard: declines only the optional bounds proof, leaving
+    /// the admitted F route fully active. Restores the exact prior value.
+    pub(crate) struct DisableGuard {
+        previous: bool,
+        _not_send_sync: PhantomData<Rc<()>>,
+    }
+
+    impl DisableGuard {
+        pub(crate) fn arm() -> Self {
+            let previous = H_DISABLED.with(|value| value.replace(true));
+            Self {
+                previous,
+                _not_send_sync: PhantomData,
+            }
+        }
+    }
+
+    impl Drop for DisableGuard {
+        fn drop(&mut self) {
+            H_DISABLED.with(|value| value.set(self.previous));
+        }
+    }
+
+    pub(crate) fn h_disabled() -> bool {
+        H_DISABLED.with(Cell::get)
+    }
+
+    pub(crate) fn reset() {
+        BLOCK_DECISIONS.with(|value| value.set(0));
+        REJECTED_BLOCKS.with(|value| value.set(0));
+        ENDPOINT_TRANSLATIONS.with(|value| value.set(0));
+        PRUNED_ROWS.with(|value| value.set(0));
+        DUPLICATE_CHECKS.with(|value| value.set(0));
+        PROVEN_LOSER_ATTEMPTS.with(|value| value.set(0));
+        ORDINARY_PREPARATIONS.with(|value| value.set(0));
+        PRUNED_DOC_IDS.with(|value| value.borrow_mut().clear());
+    }
+
+    pub(crate) fn block_decisions() -> usize {
+        BLOCK_DECISIONS.with(Cell::get)
+    }
+    pub(crate) fn rejected_blocks() -> usize {
+        REJECTED_BLOCKS.with(Cell::get)
+    }
+    pub(crate) fn endpoint_translations() -> usize {
+        ENDPOINT_TRANSLATIONS.with(Cell::get)
+    }
+    pub(crate) fn pruned_rows() -> usize {
+        PRUNED_ROWS.with(Cell::get)
+    }
+    pub(crate) fn duplicate_checks() -> usize {
+        DUPLICATE_CHECKS.with(Cell::get)
+    }
+    pub(crate) fn record_duplicate_check() {
+        DUPLICATE_CHECKS.with(|value| value.set(value.get() + 1));
+    }
+    pub(crate) fn proven_loser_attempts() -> usize {
+        PROVEN_LOSER_ATTEMPTS.with(Cell::get)
+    }
+    pub(crate) fn ordinary_preparations() -> usize {
+        ORDINARY_PREPARATIONS.with(Cell::get)
+    }
+    pub(crate) fn pruned_doc_ids() -> Vec<u64> {
+        PRUNED_DOC_IDS.with(|value| value.borrow().clone())
+    }
+
+    pub(crate) fn record_block_decision(rejected: bool) {
+        BLOCK_DECISIONS.with(|value| value.set(value.get() + 1));
+        if rejected {
+            REJECTED_BLOCKS.with(|value| value.set(value.get() + 1));
+        }
+    }
+    pub(crate) fn record_endpoint_translation_attempt() {
+        ENDPOINT_TRANSLATIONS.with(|value| value.set(value.get() + 1));
+    }
+    pub(crate) fn record_pruned_row(doc_id: u64) {
+        PRUNED_ROWS.with(|value| value.set(value.get() + 1));
+        PRUNED_DOC_IDS.with(|value| value.borrow_mut().push(doc_id));
+    }
+    pub(crate) fn record_proven_loser_attempt() {
+        PROVEN_LOSER_ATTEMPTS.with(|value| value.set(value.get() + 1));
+    }
+    pub(crate) fn record_ordinary_preparation() {
+        ORDINARY_PREPARATIONS.with(|value| value.set(value.get() + 1));
     }
 }
 
@@ -5826,6 +6107,42 @@ mod tests {
             projection: Projection::Source,
             after: None,
             demand: QueryDemand::Legacy,
+        }
+    }
+
+    pub(super) fn perf07h_typed_geo_controls() {
+        let (schema, registry, index) = d_index(vec![
+            d_doc("a", 0.0, 0.0, 1),
+            d_doc("b", 0.1, 0.1, 1),
+            d_doc("c", 50.0, 50.0, 1),
+        ]);
+        let snapshot = index.snapshot();
+        let searcher = UnifiedSearcher::new(&snapshot, &schema, &registry, SearchLimits::default());
+        for (query, keys) in [
+            (d_geo_query(), vec!["a", "b"]),
+            (d_json_query(), vec!["a", "b", "c"]),
+        ] {
+            let request = d_request(query, 10);
+            perf07h_observation::reset();
+            let page = searcher
+                .search(&request, &Budgets::new(), &NeverCancel)
+                .expect("typed sibling");
+            assert_eq!(perf07h_observation::block_decisions(), 0);
+            assert_eq!(page.total_hits, keys.len() as u64);
+            assert_eq!(
+                page.hits
+                    .iter()
+                    .map(|hit| hit.key.as_str())
+                    .collect::<Vec<_>>(),
+                keys
+            );
+            let _control = execute::perf07f_observation::ForceMaterializedGuard::arm();
+            assert_eq!(
+                page,
+                searcher
+                    .search(&request, &Budgets::new(), &NeverCancel)
+                    .expect("typed control")
+            );
         }
     }
 
@@ -25473,7 +25790,7 @@ mod perf07f_tests {
     }
 
     /// Literal execution limits for the tall 257-row tf=1 fixture.
-    fn pf_limits(entries: u64, bytes: u64, scanned: u64, work: u64) -> SearchLimits {
+    pub(super) fn pf_limits(entries: u64, bytes: u64, scanned: u64, work: u64) -> SearchLimits {
         use crate::search::limits::{
             HARD_MAX_SCANNED_POSTING_OCCURRENCES, HARD_MAX_SEGMENT_CANDIDATE_ENTRIES,
             HARD_MAX_TOTAL_CANDIDATE_BYTES, HARD_MAX_TOTAL_WORK_UNITS,
@@ -25508,10 +25825,11 @@ mod perf07f_tests {
     }
 
     /// A tracing cancellation object that records `(ordinal, phase)` for every poll.
-    struct PhaseTrace {
-        polls: std::cell::Cell<u64>,
-        target: u64,
-        trace: std::rc::Rc<std::cell::RefCell<Vec<(u64, execute::perf07f_phase::Phase)>>>,
+    pub(super) struct PhaseTrace {
+        pub(super) polls: std::cell::Cell<u64>,
+        pub(super) target: u64,
+        pub(super) trace:
+            std::rc::Rc<std::cell::RefCell<Vec<(u64, execute::perf07f_phase::Phase)>>>,
     }
 
     impl crate::analysis::Cancellation for PhaseTrace {
@@ -25525,7 +25843,7 @@ mod perf07f_tests {
         }
     }
 
-    fn phase_of(
+    pub(super) fn phase_of(
         trace: &std::rc::Rc<std::cell::RefCell<Vec<(u64, execute::perf07f_phase::Phase)>>>,
     ) -> Vec<(u64, execute::perf07f_phase::Phase)> {
         trace.borrow().clone()
@@ -25779,24 +26097,24 @@ mod perf07f_tests {
     /// Prepared exactly once and reused by both parity arms (§3.4); it is a plain
     /// borrowed view over locals in the enclosing scope, never a self-referential
     /// struct.
-    struct PreparedStrict<'a> {
-        plan: &'a crate::search::unified_plan::UnifiedPlan,
-        request: &'a UnifiedRequest,
-        guards: &'a [crate::index::GuardedSegmentReader],
-        readers: &'a [&'a crate::segment::SegmentReader],
-        live: &'a [crate::segment::live_docs::LiveDocsView<'a>],
-        expansion: &'a crate::search::expand::Expansion,
-        stats: Option<&'a crate::search::score::SnapshotStats<'a>>,
-        live_summary: &'a crate::search::score::SnapshotLiveSummary,
-        map: &'a std::sync::Arc<crate::index::SnapshotKeywordOrdinals>,
-        ordinal_field: u32,
-        limits: SearchLimits,
-        certificate: Option<crate::search::score::DeferredBm25<'a, 'a>>,
+    pub(super) struct PreparedStrict<'a> {
+        pub(super) plan: &'a crate::search::unified_plan::UnifiedPlan,
+        pub(super) request: &'a UnifiedRequest,
+        pub(super) guards: &'a [crate::index::GuardedSegmentReader],
+        pub(super) readers: &'a [&'a crate::segment::SegmentReader],
+        pub(super) live: &'a [crate::segment::live_docs::LiveDocsView<'a>],
+        pub(super) expansion: &'a crate::search::expand::Expansion,
+        pub(super) stats: Option<&'a crate::search::score::SnapshotStats<'a>>,
+        pub(super) live_summary: &'a crate::search::score::SnapshotLiveSummary,
+        pub(super) map: &'a std::sync::Arc<crate::index::SnapshotKeywordOrdinals>,
+        pub(super) ordinal_field: u32,
+        pub(super) limits: SearchLimits,
+        pub(super) certificate: Option<crate::search::score::DeferredBm25<'a, 'a>>,
     }
 
     /// Prepare once, then let `body` run any number of parity arms over the same
     /// borrowed prepared inputs.
-    fn with_prepared_strict<R>(
+    pub(super) fn with_prepared_strict<R>(
         snapshot: &crate::index::ReaderSnapshot,
         schema: &Schema,
         request: &UnifiedRequest,
@@ -26291,6 +26609,8 @@ mod perf07f_tests {
     /// forced-materialized control, with bounded execution scratch.
     #[test]
     fn perf07f_q02_warm_topk_masked_full_responses() {
+        // PERF-07-H: this body remains a reference check of F's own mechanisms.
+        let _h_disabled = perf07h_observation::DisableGuard::arm();
         let (_index, snapshot) = stream_index(257);
         let schema = stream_schema();
         let warmed = run_stream(
@@ -26348,6 +26668,8 @@ mod perf07f_tests {
     /// Q01: structural dispatch guards around the bounded producers.
     #[test]
     fn perf07f_q01_dispatch_and_low_hit_structural_guards() {
+        // PERF-07-H: this body remains a reference check of F's own mechanisms.
+        let _h_disabled = perf07h_observation::DisableGuard::arm();
         let (_index, snapshot) = stream_index(257);
         let schema = stream_schema();
         let count =
@@ -27112,6 +27434,8 @@ mod perf07f_tests {
     /// Q03: ties, missing ranks, duplicate strategies and the owned-key control.
     #[test]
     fn perf07f_q03_duplicates_ties_missing_and_owned_fallback() {
+        // PERF-07-H: this body remains a reference check of F's own mechanisms.
+        let _h_disabled = perf07h_observation::DisableGuard::arm();
         let (_index, snapshot) = stream_index(257);
         let schema = stream_schema();
         warm(&snapshot, &schema);
@@ -27702,7 +28026,7 @@ mod perf07f_tests {
                 "K1 uses the actual production linear mode"
             );
             for doc_id in [256u64, 255] {
-                consider_compact_ordinal_candidate(
+                consider_compact_ordinal_candidate::<false>(
                     &columns,
                     reader.schema(),
                     &request,
@@ -27721,6 +28045,7 @@ mod perf07f_tests {
                     &mut budget,
                     &mut scope,
                     &mut experiment,
+                    None,
                 )
                 .expect("real seed candidate");
             }
@@ -28934,6 +29259,8 @@ mod perf07f_tests {
     /// Q04: genuine multisegment accounting, admission and failure.
     #[test]
     fn perf07f_q04_multisegment_failure_and_recovery() {
+        // PERF-07-H: this body remains a reference check of F's own mechanisms.
+        let _h_disabled = perf07h_observation::DisableGuard::arm();
         q04_multisegment_acceptance();
     }
 
@@ -29922,12 +30249,18 @@ mod perf07f_tests {
     /// Q05: exact G1 -> G2 -> compact -> held-PIT lifecycle and siblings.
     #[test]
     fn perf07f_q05_pit_demand_and_sibling_preservation() {
+        // PERF-07-H: this body remains a reference check of F's own mechanisms.
+        let _h_disabled = perf07h_observation::DisableGuard::arm();
         q05_lifecycle();
     }
 }
 
 /// PERF-07-G: filtered public CountOnly (Q01) and the real filesystem seek and
 /// visibility lifecycle (I01).
+#[cfg(test)]
+#[path = "unified/perf07h_tests.rs"]
+mod perf07h_tests;
+
 #[cfg(test)]
 mod perf07g_tests {
     use super::*;

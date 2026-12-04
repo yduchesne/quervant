@@ -10989,3 +10989,7 @@ mod perf07f_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "reader/perf07h_tests.rs"]
+mod perf07h_tests;
