@@ -227,10 +227,10 @@ impl<'a> DocIdPostingsReader<'a> {
         target: u64,
         cancel: &dyn Cancellation,
     ) -> SegmentResult<Option<DocIdPosting>> {
-        if let Some(current) = self.current {
-            if target <= current {
-                return Ok(Some(DocIdPosting { doc_id: current }));
-            }
+        if let Some(current) = self.current
+            && target <= current
+        {
+            return Ok(Some(DocIdPosting { doc_id: current }));
         }
         let result = self.advance_loop(target, cancel);
         if let Err(error) = &result {
@@ -400,13 +400,13 @@ fn validate_source_postings<const MEASURE_COMPACT: bool>(
                 doc_id: posting.doc_id,
             });
         }
-        if let Some(previous) = previous_doc {
-            if posting.doc_id <= previous {
-                return Err(SegmentError::NonMonotoneDocId {
-                    previous,
-                    next: posting.doc_id,
-                });
-            }
+        if let Some(previous) = previous_doc
+            && posting.doc_id <= previous
+        {
+            return Err(SegmentError::NonMonotoneDocId {
+                previous,
+                next: posting.doc_id,
+            });
         }
         if positional && posting.freq != posting.occurrences.len() as u64 {
             return Err(SegmentError::Corrupt {
@@ -453,12 +453,12 @@ fn validate_source_postings<const MEASURE_COMPACT: bool>(
                     });
                 }
                 previous_value_index = occurrence.value_index;
-                if let Some(previous) = previous_position {
-                    if occurrence.position <= previous {
-                        return Err(SegmentError::NonMonotonePosition {
-                            doc_id: posting.doc_id,
-                        });
-                    }
+                if let Some(previous) = previous_position
+                    && occurrence.position <= previous
+                {
+                    return Err(SegmentError::NonMonotonePosition {
+                        doc_id: posting.doc_id,
+                    });
                 }
                 if MEASURE_COMPACT {
                     let position_delta = match previous_position {
@@ -579,7 +579,7 @@ pub fn encode_split_postings_block(
 
     for (index, posting) in postings.iter().enumerate() {
         let ordinal = index as u64;
-        if ordinal % SPLIT_BLOCK_DOCS_U64 == 0 {
+        if ordinal.is_multiple_of(SPLIT_BLOCK_DOCS_U64) {
             directory.u64(posting.doc_id);
             directory.u64(ordinal);
             directory.u64(doc_stream.len() as u64);
@@ -1836,10 +1836,10 @@ impl<'a> PostingsReader<'a> {
         // entirely fallible and completes on borrowed copies before the commit;
         // the commit itself performs no fallible operation and no cancellation
         // callback. No extra cancellation poll is taken here.
-        if let Some(target) = seek_target {
-            if let Some(jump) = self.prepare_split_jump(target)? {
-                self.commit_split_jump(jump);
-            }
+        if let Some(target) = seek_target
+            && let Some(jump) = self.prepare_split_jump(target)?
+        {
+            self.commit_split_jump(jump);
         }
         self.limits.check_entries(self.docs_read + 1)?;
         let doc_id = self.read_doc_id(detail)?;
@@ -2075,7 +2075,7 @@ impl<'a> PostingsReader<'a> {
                 }
             }
             PostingStreams::Split(split) => {
-                let at_block_start = self.docs_read % SPLIT_BLOCK_DOCS_U64 == 0;
+                let at_block_start = self.docs_read.is_multiple_of(SPLIT_BLOCK_DOCS_U64);
                 if at_block_start {
                     let block_index = u32::try_from(self.docs_read / SPLIT_BLOCK_DOCS_U64)
                         .map_err(|_| split_corrupt("block index overflow"))?;
@@ -2103,13 +2103,13 @@ impl<'a> PostingsReader<'a> {
                     if absolute != entry.first_doc_id {
                         return Err(split_corrupt("block first doc id mismatch"));
                     }
-                    if let Some(previous) = self.previous_doc {
-                        if absolute <= previous {
-                            return Err(SegmentError::NonMonotoneDocId {
-                                previous,
-                                next: absolute,
-                            });
-                        }
+                    if let Some(previous) = self.previous_doc
+                        && absolute <= previous
+                    {
+                        return Err(SegmentError::NonMonotoneDocId {
+                            previous,
+                            next: absolute,
+                        });
                     }
                     Ok(absolute)
                 } else {
@@ -2238,10 +2238,10 @@ impl<'a> PostingsReader<'a> {
         target: u64,
         cancel: &dyn Cancellation,
     ) -> SegmentResult<Option<Posting>> {
-        if let Some(current) = &self.current {
-            if target <= current.doc_id {
-                return Ok(Some(current.clone()));
-            }
+        if let Some(current) = &self.current
+            && target <= current.doc_id
+        {
+            return Ok(Some(current.clone()));
         }
         loop {
             match self.next_with(cancel)? {
@@ -2353,10 +2353,10 @@ impl DocFreqPostingsReader<'_> {
         target: u64,
         cancel: &dyn Cancellation,
     ) -> SegmentResult<Option<DocFreqPosting>> {
-        if let Some(current) = self.current {
-            if target <= current.doc_id {
-                return Ok(Some(current));
-            }
+        if let Some(current) = self.current
+            && target <= current.doc_id
+        {
+            return Ok(Some(current));
         }
         // Exactly one binary search per advance call: only the first actual read
         // offers the target, and every later read in this call is sequential.

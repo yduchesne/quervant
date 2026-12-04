@@ -612,7 +612,7 @@ mod tests {
         document
             .insert(
                 "body",
-                FieldValues::Single(FieldValue::Text(if index % 2 == 0 {
+                FieldValues::Single(FieldValue::Text(if index.is_multiple_of(2) {
                     "alpha beta".to_owned()
                 } else {
                     "gamma delta".to_owned()

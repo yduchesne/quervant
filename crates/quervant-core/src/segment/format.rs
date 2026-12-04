@@ -972,10 +972,10 @@ pub fn parse_container<'a>(
             context: "section kind",
             detail: format!("unknown kind 0x{raw_kind:04x}"),
         })?;
-        if let Some(previous) = previous_kind {
-            if (kind as u16) <= previous {
-                return Err(SegmentError::DuplicateSection { kind: raw_kind });
-            }
+        if let Some(previous) = previous_kind
+            && (kind as u16) <= previous
+        {
+            return Err(SegmentError::DuplicateSection { kind: raw_kind });
         }
         previous_kind = Some(kind as u16);
         let flags = footer.u16("section flags")?;

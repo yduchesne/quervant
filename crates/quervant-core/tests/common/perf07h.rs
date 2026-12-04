@@ -107,7 +107,7 @@ pub fn text_for(i: u64) -> String {
 fn rank_state(i: u64) -> FieldValues {
     match rank_for(i) {
         Some(value) => FieldValues::Single(FieldValue::Keyword(value)),
-        None if i % 2 == 0 => FieldValues::Absent,
+        None if i.is_multiple_of(2) => FieldValues::Absent,
         None => FieldValues::ExplicitNull,
     }
 }
@@ -115,7 +115,7 @@ fn rank_state(i: u64) -> FieldValues {
 fn reverse_state(i: u64) -> FieldValues {
     match rank_rev_for(i) {
         Some(value) => FieldValues::Single(FieldValue::Keyword(value)),
-        None if i % 2 == 0 => FieldValues::Absent,
+        None if i.is_multiple_of(2) => FieldValues::Absent,
         None => FieldValues::ExplicitNull,
     }
 }

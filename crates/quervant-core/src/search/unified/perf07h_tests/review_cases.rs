@@ -182,17 +182,17 @@ pub(super) fn committed_shaped_mask(
                 doc.insert(field, text.clone()).expect("text");
             }
         }
-        if let Some((id, shape)) = changed {
-            if id == i {
-                let rank = match shape {
-                    RankShape::Missing => FieldValues::Absent,
-                    RankShape::Null => FieldValues::ExplicitNull,
-                    RankShape::MultiOne => {
-                        FieldValues::Multi(vec![FieldValue::Keyword("r000000".into())])
-                    }
-                };
-                doc.insert("rank", rank).expect("physical sort state");
-            }
+        if let Some((id, shape)) = changed
+            && id == i
+        {
+            let rank = match shape {
+                RankShape::Missing => FieldValues::Absent,
+                RankShape::Null => FieldValues::ExplicitNull,
+                RankShape::MultiOne => {
+                    FieldValues::Multi(vec![FieldValue::Keyword("r000000".into())])
+                }
+            };
+            doc.insert("rank", rank).expect("physical sort state");
         }
         writer.insert(doc).expect("physical row");
     }

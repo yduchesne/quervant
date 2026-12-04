@@ -199,10 +199,10 @@ impl SpatialIndex {
         let mut total_decoded: u64 = 0;
         for _ in 0..field_count {
             let field_id = reader.u32("spatial field id")?;
-            if let Some(previous) = previous_field {
-                if field_id <= previous {
-                    return Err(spatial_corrupt("field ids are not strictly increasing"));
-                }
+            if let Some(previous) = previous_field
+                && field_id <= previous
+            {
+                return Err(spatial_corrupt("field ids are not strictly increasing"));
             }
             previous_field = Some(field_id);
             let field = schema

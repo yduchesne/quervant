@@ -90,17 +90,17 @@ fn pr15d_document(index: usize) -> Document {
     let doc_id = format!("d{index:08}");
     let key = if index == 0 {
         "singleton"
-    } else if index % 2 == 0 {
+    } else if index.is_multiple_of(2) {
         "common"
     } else {
         "other"
     };
-    let group = if index % 8 == 0 {
+    let group = if index.is_multiple_of(8) {
         "medium"
     } else {
         "different"
     };
-    let body = if index % 2 == 0 {
+    let body = if index.is_multiple_of(2) {
         "alpha beta"
     } else {
         "gamma delta"

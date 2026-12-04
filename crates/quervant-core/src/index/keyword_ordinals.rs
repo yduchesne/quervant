@@ -860,12 +860,11 @@ impl Drop for FieldBuildGuard<'_> {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let RegistryState::Ready(registry) = &mut *state {
-            if let Some(entry) = registry.entries.get_mut(self.index) {
-                if matches!(entry.state, EntryState::Building) {
-                    entry.state = EntryState::Empty;
-                }
-            }
+        if let RegistryState::Ready(registry) = &mut *state
+            && let Some(entry) = registry.entries.get_mut(self.index)
+            && matches!(entry.state, EntryState::Building)
+        {
+            entry.state = EntryState::Empty;
         }
         drop(state);
         self.cache.ready.notify_all();
@@ -884,7 +883,7 @@ fn initialize_registry(
     };
     let schema: &CodecSchema = first.reader().schema();
     for (index, guard) in guards.iter().skip(1).enumerate() {
-        if index as u64 % CANCELLATION_INTERVAL == 0 {
+        if (index as u64).is_multiple_of(CANCELLATION_INTERVAL) {
             poll(cancellation)?;
         }
         if guard.reader().schema() != schema {
@@ -899,7 +898,7 @@ fn initialize_registry(
         if index == CANCELLATION_INTERVAL as usize {
             f2_probe(F2Probe::RegistryEligibilityIndex256)?;
         }
-        if index as u64 % CANCELLATION_INTERVAL == 0 {
+        if (index as u64).is_multiple_of(CANCELLATION_INTERVAL) {
             poll(cancellation)?;
         }
         if is_eligible_field(field) {
@@ -941,7 +940,7 @@ fn initialize_registry(
         if index == CANCELLATION_INTERVAL as usize {
             f2_probe(F2Probe::RegistryFillIndex256)?;
         }
-        if index as u64 % CANCELLATION_INTERVAL == 0 {
+        if (index as u64).is_multiple_of(CANCELLATION_INTERVAL) {
             poll(cancellation)?;
         }
         if is_eligible_field(field) {
@@ -1148,7 +1147,7 @@ fn build_field_map(
         return Ok(Err(reason));
     }
     for (index, guard) in guards.iter().enumerate() {
-        if index as u64 % CANCELLATION_INTERVAL == 0 {
+        if (index as u64).is_multiple_of(CANCELLATION_INTERVAL) {
             poll(cancellation)?;
         }
         let Some(handle) = bind_source(guard, field_id)? else {
@@ -1261,7 +1260,7 @@ fn build_field_map(
             std::collections::binary_heap::PeekMut::pop(head);
         }
         emitted += 1;
-        if emitted % CANCELLATION_INTERVAL == 0 {
+        if emitted.is_multiple_of(CANCELLATION_INTERVAL) {
             poll(cancellation)?;
         }
     }

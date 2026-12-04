@@ -699,7 +699,7 @@ mod real {
 
     fn a5_title(ordinal: usize) -> String {
         let group = a5_group_of(ordinal);
-        if ordinal % 4 != 0 {
+        if !ordinal.is_multiple_of(4) {
             format!("{group} alpha beta")
         } else {
             format!("{group} alpha gamma")

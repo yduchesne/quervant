@@ -80,21 +80,21 @@ fn tokens_for(seed: u64, doc: usize) -> Vec<String> {
         .map(|slot| token_for(seed, doc, slot))
         .collect();
     // Disjoint special-token slots keep expected counts exact and recomputable.
-    if doc % 100 == 0 {
+    if doc.is_multiple_of(100) {
         tokens[0] = MEDIUM_TERM.to_owned();
     }
-    if doc % 2 == 0 {
+    if doc.is_multiple_of(2) {
         tokens[1] = COMMON_TERM.to_owned();
     }
     if doc == 0 {
         tokens[2] = RARE_SENTINEL.to_owned();
     }
-    if doc % 250 == 0 {
+    if doc.is_multiple_of(250) {
         tokens[3] = PHRASE_TOKENS[0].to_owned();
         tokens[4] = PHRASE_TOKENS[1].to_owned();
         tokens[5] = PHRASE_TOKENS[2].to_owned();
     }
-    if doc % 125 == 0 {
+    if doc.is_multiple_of(125) {
         tokens[6] = REPEATED_TOKEN.to_owned();
         tokens[7] = REPEATED_TOKEN.to_owned();
     }

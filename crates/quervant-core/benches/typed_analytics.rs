@@ -196,10 +196,10 @@ fn typed_bench(c: &mut Criterion) {
     } else {
         vec![10_000usize, 100_000]
     };
-    if let Ok(value) = std::env::var("QUERVANT_PR10_BENCH_SIZE") {
-        if let Ok(size) = value.parse::<usize>() {
-            sizes = vec![size];
-        }
+    if let Ok(value) = std::env::var("QUERVANT_PR10_BENCH_SIZE")
+        && let Ok(size) = value.parse::<usize>()
+    {
+        sizes = vec![size];
     }
     if std::env::var("QUERVANT_PR10_BENCH_LARGE").is_ok() {
         sizes.push(1_000_000);

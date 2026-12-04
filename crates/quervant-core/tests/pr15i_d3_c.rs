@@ -94,13 +94,17 @@ fn pr15d(i: usize) -> Document {
     let doc_id = format!("d{i:08}");
     let key = if i == 0 {
         "singleton"
-    } else if i % 2 == 0 {
+    } else if i.is_multiple_of(2) {
         "common"
     } else {
         "other"
     };
-    let group = if i % 8 == 0 { "medium" } else { "different" };
-    let body = if i % 2 == 0 {
+    let group = if i.is_multiple_of(8) {
+        "medium"
+    } else {
+        "different"
+    };
+    let body = if i.is_multiple_of(2) {
         "alpha beta"
     } else {
         "gamma delta"

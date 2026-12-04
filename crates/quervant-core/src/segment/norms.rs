@@ -192,13 +192,13 @@ impl FieldNormsReader {
         let mut previous: Option<u32> = None;
         for _ in 0..field_count {
             let field_id = reader.u32("field norms field id")?;
-            if let Some(previous) = previous {
-                if field_id <= previous {
-                    return Err(SegmentError::Corrupt {
-                        context: "field norms",
-                        detail: "field ids are not strictly increasing".to_owned(),
-                    });
-                }
+            if let Some(previous) = previous
+                && field_id <= previous
+            {
+                return Err(SegmentError::Corrupt {
+                    context: "field norms",
+                    detail: "field ids are not strictly increasing".to_owned(),
+                });
             }
             previous = Some(field_id);
             let codec_field = schema.field(field_id).ok_or(SegmentError::Corrupt {
@@ -334,13 +334,13 @@ pub fn encode_field_norms(
     );
     let mut previous: Option<u32> = None;
     for (field_id, lengths) in fields {
-        if let Some(previous) = previous {
-            if *field_id <= previous {
-                return Err(SegmentError::Corrupt {
-                    context: "field norms",
-                    detail: "field ids are not strictly increasing".to_owned(),
-                });
-            }
+        if let Some(previous) = previous
+            && *field_id <= previous
+        {
+            return Err(SegmentError::Corrupt {
+                context: "field norms",
+                detail: "field ids are not strictly increasing".to_owned(),
+            });
         }
         previous = Some(*field_id);
         let mut total: u64 = 0;

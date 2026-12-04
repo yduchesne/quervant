@@ -125,10 +125,11 @@ impl Proxy {
         let state = self.state.lock().expect("proxy state");
         let mut total = 0;
         for (name, count) in &state.observed {
-            if let Some((m, k)) = name.split_once(' ') {
-                if m.eq_ignore_ascii_case(method) && k.contains(key) {
-                    total += count;
-                }
+            if let Some((m, k)) = name.split_once(' ')
+                && m.eq_ignore_ascii_case(method)
+                && k.contains(key)
+            {
+                total += count;
             }
         }
         total

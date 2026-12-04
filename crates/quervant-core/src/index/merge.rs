@@ -339,10 +339,10 @@ pub(crate) fn compact(
                 Some(columns) => columns.value(field.id, *old_doc)?,
                 None => None,
             };
-            if let Some(values) = column_values {
-                if !values.is_absent() {
-                    doc.insert(field.name.clone(), values)?;
-                }
+            if let Some(values) = column_values
+                && !values.is_absent()
+            {
+                doc.insert(field.name.clone(), values)?;
             }
         }
         out_docs.push(doc);

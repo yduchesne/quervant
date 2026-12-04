@@ -597,13 +597,13 @@ pub(crate) fn validate_all_blocks(
     } else {
         None
     };
-    if let Some(flat) = captured.as_deref() {
-        if !flat.is_empty() || flat.capacity() < expected_total.unwrap_or(0) as usize {
-            return Err(corrupt(
-                "stored blocks offsets",
-                "offset table must be empty with sufficient capacity",
-            ));
-        }
+    if let Some(flat) = captured.as_deref()
+        && (!flat.is_empty() || flat.capacity() < expected_total.unwrap_or(0) as usize)
+    {
+        return Err(corrupt(
+            "stored blocks offsets",
+            "offset table must be empty with sufficient capacity",
+        ));
     }
     for entry in &parsed.entries {
         let before = captured.as_deref().map_or(0, Vec::len);
@@ -653,13 +653,13 @@ pub(crate) fn validate_all_blocks(
             ));
         }
     }
-    if let (Some(flat), Some(expected)) = (captured.as_deref(), expected_total) {
-        if flat.len() as u64 != expected {
-            return Err(corrupt(
-                "stored blocks offsets",
-                "captured offset count is not N + block_count",
-            ));
-        }
+    if let (Some(flat), Some(expected)) = (captured.as_deref(), expected_total)
+        && flat.len() as u64 != expected
+    {
+        return Err(corrupt(
+            "stored blocks offsets",
+            "captured offset count is not N + block_count",
+        ));
     }
     Ok(())
 }

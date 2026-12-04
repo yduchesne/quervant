@@ -123,17 +123,17 @@ fn b4_schema() -> Schema {
 fn row_values(index: usize) -> (String, &'static str, &'static str, &'static str, String) {
     let key = if index == 0 {
         "singleton"
-    } else if index % 2 == 0 {
+    } else if index.is_multiple_of(2) {
         "common"
     } else {
         "other"
     };
-    let group = if index % 8 == 0 {
+    let group = if index.is_multiple_of(8) {
         "medium"
     } else {
         "different"
     };
-    let body = if index % 2 == 0 {
+    let body = if index.is_multiple_of(2) {
         "alpha beta"
     } else {
         "gamma delta"

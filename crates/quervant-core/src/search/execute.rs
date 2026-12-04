@@ -6615,15 +6615,15 @@ mod budget_tests {
                         let new_global = model.global.checked_add(b);
                         let new_seg_b = model.seg_b - b;
                         let total = new_global.and_then(|g| g.checked_add(new_seg_b));
-                        if let (Some(g), Some(t)) = (new_global, total) {
-                            if t <= MAX_B {
-                                model.global = g;
-                                model.seg_e -= e;
-                                model.seg_b = new_seg_b;
-                                model.out_e -= e;
-                                model.out_b -= b;
-                                return true;
-                            }
+                        if let (Some(g), Some(t)) = (new_global, total)
+                            && t <= MAX_B
+                        {
+                            model.global = g;
+                            model.seg_e -= e;
+                            model.seg_b = new_seg_b;
+                            model.out_e -= e;
+                            model.out_b -= b;
+                            return true;
                         }
                         false
                     } else {

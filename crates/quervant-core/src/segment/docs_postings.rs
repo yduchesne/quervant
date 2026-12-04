@@ -105,15 +105,15 @@ pub(crate) fn encode_doc_id_postings_block(
         // Global strict ordering is independent of the encoding width. A block
         // restart re-encodes an absolute id but must still be strictly greater
         // than its predecessor, so the guard applies at every non-first ordinal.
-        if let Some(previous) = previous {
-            if doc_id <= previous {
-                return Err(SegmentError::NonMonotoneDocId {
-                    previous,
-                    next: doc_id,
-                });
-            }
+        if let Some(previous) = previous
+            && doc_id <= previous
+        {
+            return Err(SegmentError::NonMonotoneDocId {
+                previous,
+                next: doc_id,
+            });
         }
-        let at_block_start = blocked && (index as u64) % DOCS_BLOCK_DOCS_U64 == 0;
+        let at_block_start = blocked && (index as u64).is_multiple_of(DOCS_BLOCK_DOCS_U64);
         let encoded_value = match previous {
             None => doc_id,
             Some(_) if at_block_start => doc_id,
@@ -186,7 +186,7 @@ pub(crate) fn encode_doc_id_postings_block(
 
     previous = None;
     for (index, &doc_id) in doc_ids.iter().enumerate() {
-        let at_block_start = blocked && (index as u64) % DOCS_BLOCK_DOCS_U64 == 0;
+        let at_block_start = blocked && (index as u64).is_multiple_of(DOCS_BLOCK_DOCS_U64);
         match (at_block_start, previous) {
             (false, Some(previous)) => writer.varint(doc_id - previous),
             _ => writer.varint(doc_id),
@@ -510,7 +510,7 @@ impl<'a> DocIdPostingsDecoder<'a> {
         if cancel.is_cancelled() {
             return Err(SegmentError::Cancelled);
         }
-        let at_block_start = self.blocked && self.docs_read % DOCS_BLOCK_DOCS_U64 == 0;
+        let at_block_start = self.blocked && self.docs_read.is_multiple_of(DOCS_BLOCK_DOCS_U64);
         let doc_id = if at_block_start {
             let block_index = u32::try_from(self.docs_read / DOCS_BLOCK_DOCS_U64)
                 .map_err(|_| docs_corrupt("length overflow"))?;
@@ -535,13 +535,13 @@ impl<'a> DocIdPostingsDecoder<'a> {
             if absolute != entry.first_doc_id {
                 return Err(docs_corrupt("block first doc id mismatch"));
             }
-            if let Some(previous) = self.previous_doc {
-                if absolute <= previous {
-                    return Err(SegmentError::NonMonotoneDocId {
-                        previous,
-                        next: absolute,
-                    });
-                }
+            if let Some(previous) = self.previous_doc
+                && absolute <= previous
+            {
+                return Err(SegmentError::NonMonotoneDocId {
+                    previous,
+                    next: absolute,
+                });
             }
             absolute
         } else {
@@ -566,13 +566,13 @@ impl<'a> DocIdPostingsDecoder<'a> {
         if doc_id >= self.segment_doc_count {
             return Err(docs_corrupt("doc id out of range"));
         }
-        if let Some(previous) = self.previous_doc {
-            if doc_id <= previous {
-                return Err(SegmentError::NonMonotoneDocId {
-                    previous,
-                    next: doc_id,
-                });
-            }
+        if let Some(previous) = self.previous_doc
+            && doc_id <= previous
+        {
+            return Err(SegmentError::NonMonotoneDocId {
+                previous,
+                next: doc_id,
+            });
         }
         self.docs_read += 1;
         self.previous_doc = Some(doc_id);

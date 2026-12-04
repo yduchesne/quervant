@@ -1124,21 +1124,19 @@ impl<'a> UnifiedSearcher<'a> {
                                         memory.as_deref_mut(),
                                     )?
                                 };
-                                if matched {
-                                    if let Some(state) = aggregation_state.as_mut() {
-                                        let mut agg_charge = TypedCharge::new(&mut *meter);
-                                        let mut agg_guard = ScanGuard::shared(&mut agg_charge);
-                                        typed::visit_aggregate(
-                                            &mut agg_guard,
-                                            &mut state.engine,
-                                            &state.plan,
-                                            &state.request,
-                                            state.bucket.as_ref(),
-                                            &columns,
-                                            doc_id,
-                                            memory.as_deref_mut(),
-                                        )?;
-                                    }
+                                if matched && let Some(state) = aggregation_state.as_mut() {
+                                    let mut agg_charge = TypedCharge::new(&mut *meter);
+                                    let mut agg_guard = ScanGuard::shared(&mut agg_charge);
+                                    typed::visit_aggregate(
+                                        &mut agg_guard,
+                                        &mut state.engine,
+                                        &state.plan,
+                                        &state.request,
+                                        state.bucket.as_ref(),
+                                        &columns,
+                                        doc_id,
+                                        memory.as_deref_mut(),
+                                    )?;
                                 }
                                 Ok(matched)
                             },
@@ -1618,21 +1616,19 @@ fn collect_mixed_legacy_body<'a, const SCORES: bool>(
                     )?
                 }
             };
-            if matched {
-                if let Some(state) = aggregation_state.as_mut() {
-                    let mut agg_charge = TypedCharge::new(&mut *meter);
-                    let mut agg_guard = ScanGuard::shared(&mut agg_charge);
-                    typed::visit_aggregate(
-                        &mut agg_guard,
-                        &mut state.engine,
-                        &state.plan,
-                        &state.request,
-                        state.bucket.as_ref(),
-                        &columns,
-                        doc_id,
-                        memory.as_deref_mut(),
-                    )?;
-                }
+            if matched && let Some(state) = aggregation_state.as_mut() {
+                let mut agg_charge = TypedCharge::new(&mut *meter);
+                let mut agg_guard = ScanGuard::shared(&mut agg_charge);
+                typed::visit_aggregate(
+                    &mut agg_guard,
+                    &mut state.engine,
+                    &state.plan,
+                    &state.request,
+                    state.bucket.as_ref(),
+                    &columns,
+                    doc_id,
+                    memory.as_deref_mut(),
+                )?;
             }
             Ok(matched)
         };
@@ -4066,10 +4062,10 @@ impl<'a> KeywordBlockPruner<'a> {
         let Some(block_index) = self.view.block_index(doc_id) else {
             return false;
         };
-        if let Some((cached_block, decision)) = self.cached {
-            if cached_block == block_index {
-                return decision == KeywordBlockDecision::Rejected;
-            }
+        if let Some((cached_block, decision)) = self.cached
+            && cached_block == block_index
+        {
+            return decision == KeywordBlockDecision::Rejected;
         }
         let decision = self.evaluate(block_index, heap, heap_limit, translation, sort);
         self.cached = Some((block_index, decision));
@@ -4189,29 +4185,28 @@ fn consider_compact_ordinal_candidate<'a, const PRUNE: bool>(
         });
     }
     let key_meta = identity.meta(doc_id)?;
-    if PRUNE {
-        if let Some(pruner) = pruner.as_mut() {
-            if pruner.rejects(doc_id, heap, heap_limit, translation, &request.sort) {
-                #[cfg(test)]
-                perf07h_observation::record_proven_loser_attempt();
-                check_compact_before_competition(
-                    heap,
-                    identity,
-                    doc_id,
-                    key_meta.hash,
-                    hash_audit,
-                    audit,
-                    experiment,
-                )?;
-                #[cfg(test)]
-                perf07f_observation::record_shared_candidate_callback();
-                #[cfg(test)]
-                b2_observation::record_single_rejected();
-                #[cfg(test)]
-                perf07h_observation::record_pruned_row(doc_id);
-                return Ok(());
-            }
-        }
+    if PRUNE
+        && let Some(pruner) = pruner.as_mut()
+        && pruner.rejects(doc_id, heap, heap_limit, translation, &request.sort)
+    {
+        #[cfg(test)]
+        perf07h_observation::record_proven_loser_attempt();
+        check_compact_before_competition(
+            heap,
+            identity,
+            doc_id,
+            key_meta.hash,
+            hash_audit,
+            audit,
+            experiment,
+        )?;
+        #[cfg(test)]
+        perf07f_observation::record_shared_candidate_callback();
+        #[cfg(test)]
+        b2_observation::record_single_rejected();
+        #[cfg(test)]
+        perf07h_observation::record_pruned_row(doc_id);
+        return Ok(());
     }
     #[cfg(test)]
     perf07h_observation::record_ordinary_preparation();
@@ -13166,7 +13161,7 @@ mod c2_tests {
         document
             .insert(
                 "body",
-                FieldValues::Single(FieldValue::Text(if index % 2 == 0 {
+                FieldValues::Single(FieldValue::Text(if index.is_multiple_of(2) {
                     "alpha beta".to_owned()
                 } else {
                     "gamma delta".to_owned()
@@ -14047,7 +14042,7 @@ mod c2_tests {
             ),
             (
                 "body".to_owned(),
-                FieldValues::Single(FieldValue::Text(if index % 2 == 0 {
+                FieldValues::Single(FieldValue::Text(if index.is_multiple_of(2) {
                     "alpha beta".to_owned()
                 } else {
                     "gamma delta".to_owned()

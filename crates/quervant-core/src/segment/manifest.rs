@@ -118,12 +118,12 @@ impl Manifest {
         let mut previous: Option<&str> = None;
         let mut object_keys: BTreeSet<&str> = BTreeSet::new();
         for segment in &self.segments {
-            if let Some(previous) = previous {
-                if previous.as_bytes() >= segment.segment_id.as_bytes() {
-                    return Err(SegmentError::InvalidManifest {
-                        detail: "segment ids not strictly ascending".to_owned(),
-                    });
-                }
+            if let Some(previous) = previous
+                && previous.as_bytes() >= segment.segment_id.as_bytes()
+            {
+                return Err(SegmentError::InvalidManifest {
+                    detail: "segment ids not strictly ascending".to_owned(),
+                });
             }
             if !object_keys.insert(segment.object_key.as_str()) {
                 return Err(SegmentError::InvalidManifest {
@@ -243,12 +243,12 @@ impl Manifest {
                 std::str::from_utf8(id_bytes).map_err(|_| SegmentError::InvalidUtf8 {
                     context: "segment id",
                 })?;
-            if let Some(previous) = segments.last() {
-                if previous.segment_id.as_bytes() >= segment_id_ref.as_bytes() {
-                    return Err(SegmentError::InvalidManifest {
-                        detail: "segment ids not strictly ascending".to_owned(),
-                    });
-                }
+            if let Some(previous) = segments.last()
+                && previous.segment_id.as_bytes() >= segment_id_ref.as_bytes()
+            {
+                return Err(SegmentError::InvalidManifest {
+                    detail: "segment ids not strictly ascending".to_owned(),
+                });
             }
             quervant_objectstore::validate_key(segment_id_ref).map_err(|_| {
                 SegmentError::InvalidManifest {
@@ -521,12 +521,12 @@ fn decode_features_budgeted(
     for _ in 0..count {
         let id = reader.u16("feature id")?;
         let version = reader.u16("feature version")?;
-        if let Some(previous) = previous {
-            if (id, version) <= previous {
-                return Err(SegmentError::InvalidManifest {
-                    detail: "feature sets must be strictly ascending and duplicate-free".to_owned(),
-                });
-            }
+        if let Some(previous) = previous
+            && (id, version) <= previous
+        {
+            return Err(SegmentError::InvalidManifest {
+                detail: "feature sets must be strictly ascending and duplicate-free".to_owned(),
+            });
         }
         previous = Some((id, version));
         features.push((id, version));

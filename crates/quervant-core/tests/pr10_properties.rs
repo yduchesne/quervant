@@ -214,7 +214,7 @@ fn t64_seeded_oracle() {
         for op in 0..250u64 {
             let key = format!("r{:02}", op % 30);
             revision += 1;
-            let delete = rng.next() % 10 == 0;
+            let delete = rng.next().is_multiple_of(10);
             if delete {
                 writer
                     .apply(MutationRequest::delete(DocumentKey::new(&key).unwrap()))

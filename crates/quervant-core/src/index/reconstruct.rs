@@ -193,14 +193,14 @@ pub(crate) fn reconstruct_from_segment(
     } else {
         None
     };
-    if let Some(record) = &stored {
-        if &record.key != expected_key {
-            return Err(reconstruction_unavailable(
-                expected_key.clone(),
-                None,
-                ReconstructionFailure::SourceMismatch,
-            ));
-        }
+    if let Some(record) = &stored
+        && &record.key != expected_key
+    {
+        return Err(reconstruction_unavailable(
+            expected_key.clone(),
+            None,
+            ReconstructionFailure::SourceMismatch,
+        ));
     }
 
     let needs_columns = codec.fields().iter().any(|field| field.is_columnar());

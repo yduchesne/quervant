@@ -446,12 +446,12 @@ impl ReaderSnapshot {
             });
         }
         for (segment, mask) in segments.iter().zip(&masks) {
-            if let Some(mask) = mask {
-                if mask.len() as u64 != segment.doc_count() {
-                    return Err(IndexError::CorruptCommittedState {
-                        detail: "snapshot mask length does not match segment doc count".to_owned(),
-                    });
-                }
+            if let Some(mask) = mask
+                && mask.len() as u64 != segment.doc_count()
+            {
+                return Err(IndexError::CorruptCommittedState {
+                    detail: "snapshot mask length does not match segment doc count".to_owned(),
+                });
             }
         }
         Ok(Self::build(

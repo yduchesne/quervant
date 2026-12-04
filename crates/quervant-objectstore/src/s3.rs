@@ -374,13 +374,13 @@ impl S3ObjectStore {
                         detail: "ranged GET returned no Content-Range".to_owned(),
                     })?;
             validate_content_range(content_range, range)?;
-            if let Some(length) = content_length {
-                if length as u64 != range.length {
-                    return Err(ObjectStoreError::RangeLengthMismatch {
-                        expected: range.length,
-                        actual: length as u64,
-                    });
-                }
+            if let Some(length) = content_length
+                && length as u64 != range.length
+            {
+                return Err(ObjectStoreError::RangeLengthMismatch {
+                    expected: range.length,
+                    actual: length as u64,
+                });
             }
         }
         let mut reader = output.body.into_async_read();
@@ -405,13 +405,13 @@ impl S3ObjectStore {
             }
             buffer.extend_from_slice(&chunk[..read]);
         }
-        if let Some(range) = range {
-            if buffer.len() as u64 != range.length {
-                return Err(ObjectStoreError::RangeLengthMismatch {
-                    expected: range.length,
-                    actual: buffer.len() as u64,
-                });
-            }
+        if let Some(range) = range
+            && buffer.len() as u64 != range.length
+        {
+            return Err(ObjectStoreError::RangeLengthMismatch {
+                expected: range.length,
+                actual: buffer.len() as u64,
+            });
         }
         Ok(buffer)
     }

@@ -1035,12 +1035,12 @@ fn validate_glob_boundary_safety(
         if index == 0 {
             continue;
         }
-        if let GlobSegment::Literal(text) = segment {
-            if first_scalar_combining_class(text) != 0 {
-                return Err(unsupported_regex(
-                    "a combining mark following a wildcard could compose across the glob boundary",
-                ));
-            }
+        if let GlobSegment::Literal(text) = segment
+            && first_scalar_combining_class(text) != 0
+        {
+            return Err(unsupported_regex(
+                "a combining mark following a wildcard could compose across the glob boundary",
+            ));
         }
     }
     Ok(())
