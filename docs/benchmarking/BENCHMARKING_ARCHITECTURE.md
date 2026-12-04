@@ -161,7 +161,7 @@ Five **logical** gates, rather than five required full re-executions:
 
 Gate D MUST distinguish:
 - **framework QA** (unit, mutation, API, contract and integration suites run when framework source/affected dependencies change);
-- **source/build qualification** (e.g. relevant Rust/MSRV checks, tied to source/toolchain identity);
+- **source/build qualification** (e.g. relevant pinned Rust toolchain checks, tied to source/toolchain identity);
 - **experiment acceptance** (receipt dependencies, protocol-specific correctness, evidence and decision checks).
 
 Do not rerun unchanged, content-bound QA for every derivation. Conversely, do not cache live readiness results across executions: host readiness is time-bound and acquired anew whenever the protocol requires it. Do not cache a past A/A control as authorization for a new official series unless the frozen protocol explicitly permits it.

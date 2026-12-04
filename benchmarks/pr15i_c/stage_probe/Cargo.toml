@@ -2,7 +2,6 @@
 name = "pr15i-c-stage-probe"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
 publish = false
 description = "PR 15I-C benchmark-only stage probe (opt-in pr15ic-probe feature)"
 

@@ -7,6 +7,13 @@
 (2026-10-12) — T01–T08 approved **in principle only**; the concrete parameters below are
 the open items the parent document explicitly left unresolved.
 
+> **Toolchain precedence (2026-12-04):** toolchain policy for new work is defined in
+> [Rust toolchain policy](../RUST_TOOLCHAIN.md). The compiler constraints and commands
+> recorded in this decision are historical/execution-time facts and are superseded for
+> new work by that policy. The approved exact dependency selections, Unicode identity,
+> licensing and all analyzer/format semantics below remain binding; no dependency
+> upgrade is authorized by this note.
+
 **Prepared:** Phase 0 preflight, `dev/analyzer-contract`, base SHA
 `040b6a945e9e02c26bbf13660744ddceed177797`.
 

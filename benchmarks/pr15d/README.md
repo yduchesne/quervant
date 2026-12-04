@@ -72,8 +72,8 @@ Raw corpora, indexes, logs and contention probes stay under untracked
 
 | Engine | Source | Backend | State |
 |---|---|---|---|
-| Quervant | `adapters/quervant` (standalone, locked Cargo project) | `FsDirectory` | Builds; exact-term smoke passes (stable and MSRV) |
-| Tantivy | `adapters/tantivy` (standalone, locked `=0.22.1`) | on-disk `MmapDirectory` | Builds; exact-term smoke passes at 16/10K/100K (stable and MSRV) |
+| Quervant | `adapters/quervant` (standalone, locked Cargo project) | `FsDirectory` | Builds; exact-term smoke passes on the pinned toolchain |
+| Tantivy | `adapters/tantivy` (standalone, locked `=0.22.1`) | on-disk `MmapDirectory` | Builds; exact-term smoke passes at 16/10K/100K on the pinned toolchain |
 | Lucene | `adapters/lucene` (verified Gradle 8.14.3 wrapper) | `FSDirectory` | Source complete; local build **BLOCKED-ENVIRONMENT** (no JDK 21), CI job added |
 
 All adapters speak `pr15d-adapter-v1` on stdin/stdout: one JSON request/response
@@ -81,10 +81,15 @@ per line, `stderr` for diagnostics, `engine_ns` measured internally around only
 the public engine operation, typed error records and nonzero exit on terminal
 failure. Index build, commit, reopen and index size are separate measurements.
 
-## A1 dependency/toolchain correction
+## A1 dependency/toolchain correction (historical)
+
+The following records the A1 correction as executed at the time. Current toolchain
+policy is defined in [`docs/RUST_TOOLCHAIN.md`](../../docs/RUST_TOOLCHAIN.md): exactly
+Rust 1.98.1, with no separate minimum-release dimension.
 
 - Tantivy is pinned exactly at `=0.22.1` with a standalone `Cargo.lock`
-  (`resolver = "3"`, `rust-version = "1.85"`); `0.22.0` is not used.
+  (carrying `resolver = "3"`); `0.22.0` is not used. A `rust-version` field is no
+  longer declared, per the single-toolchain policy.
 - The Lucene adapter carries the standard verified Gradle 8.14.3 wrapper
   (`gradlew`, `gradlew.bat`, `gradle-wrapper.jar`), with checksums recorded in
   `adapters/lucene/A1-CHECKSUMS.sha256` and provenance in
@@ -98,8 +103,8 @@ failure. Index build, commit, reopen and index size are separate measurements.
 ## Comparative CI (PR15D-B)
 
 Correctness for the three standalone adapters no longer lives in `ci.yml`. It
-runs in `.github/workflows/comparative-adapters.yml`, so the required `rust`,
-`msrv` and `rustfs` checks keep their exact previous design:
+runs in `.github/workflows/comparative-adapters.yml`, so the required `rust` and
+`rustfs` checks keep their exact previous design:
 
 | Job | Trigger | Scope |
 |---|---|---|

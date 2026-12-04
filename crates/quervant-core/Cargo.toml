@@ -2,7 +2,6 @@
 name = "quervant-core"
 version = "0.1.0"
 edition.workspace = true
-rust-version.workspace = true
 repository.workspace = true
 license = "Apache-2.0"
 description = "Standalone single-index search engine foundation for Quervant"
@@ -79,7 +78,7 @@ lz4_flex = { version = "=0.11.6", optional = true }
 unicode-normalization = "0.1.25"
 # Unicode word/grapheme segmentation (UAX #29) for the Unicode word tokenizer.
 unicode-segmentation = "1.13.3"
-# Full Unicode case folding (opt-in). Pinned: 2.3.0 requires Rust 1.88 > MSRV 1.85.
+# Full Unicode case folding (opt-in); retain the approved, pinned Unicode semantics.
 icu_casemap = "=2.0.1"
 # Snowball English stemming (opt-in). Pinned to the reviewed 1.2.0 release.
 rust-stemmers = "=1.2.0"
@@ -104,8 +103,8 @@ futures-timer = "3.0"
 # Audited SHA-256 (RustCrypto) for canonical analyzer fingerprints. No custom crypto.
 sha2 = "0.11"
 # Adaptive exact `orient2d` (Shewchuk, GeoRust/Spade; MIT OR Apache-2.0) for exact
-# polygon boundary classification without epsilon logic (PR 12). Verified to
-# build on the workspace MSRV (Rust 1.85); no in-crate orientation predicate.
+# polygon boundary classification without epsilon logic (PR 12); no in-crate
+# orientation predicate.
 robust = "1.2.0"
 
 [dev-dependencies]
@@ -113,8 +112,7 @@ robust = "1.2.0"
 futures = "0.3"
 # Reused for golden-fixture digest assertions (already a normal dependency).
 sha2 = "0.11"
-# Statistical microbenchmark harness. Pinned to the newest release verified to
-# build on the workspace MSRV (Rust 1.85); see docs/pr-artifacts/pr-7/amendment-04-preflight.md.
+# Statistical microbenchmark harness; keep the qualified benchmark dependency pinned.
 criterion = { version = "=0.7.0", default-features = false, features = ["cargo_bench_support"] }
 # Independent whole-term regex oracle for PR 8 property tests (dev only).
 regex = "1"

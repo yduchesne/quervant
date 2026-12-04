@@ -164,14 +164,20 @@ Quervant's [QOS ontology design register](docs/ontology/README.md) describes a f
 
 ## Development
 
-Install a stable Rust toolchain supporting edition 2024, then:
+Install and use the pinned Rust 1.98.1 toolchain (there is no separate minimum-release
+policy), then from the repository root:
 
 ```sh
+rustc --version   # must be 1.98.1
+cargo --version   # must be 1.98.1
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --all-targets
 cargo doc --workspace --no-deps
 ```
+
+`rust-toolchain.toml` selects the compiler; `./install.sh` installs exactly that
+release plus its components. See [docs/RUST_TOOLCHAIN.md](docs/RUST_TOOLCHAIN.md).
 
 The foundation requires no async runtime or remote service for local mode; content digests use the audited RustCrypto `sha2` crate rather than project-authored cryptography. The opt-in remote S3/RustFS adapter and its real-backend acceptance tests are described above.
 

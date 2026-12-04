@@ -604,7 +604,7 @@ impl Directory for DeleteFailingDirectory {
         self.inner.exists(key)
     }
 
-    // MSRV compatibility: retain fetch_update until the minimum supported Rust version supports its replacement.
+    // Retain `fetch_update` with a narrowly scoped allowance; do not replace it in this change.
     #[allow(deprecated)]
     fn delete(&self, key: &StorageKey) -> Result<(), StorageError> {
         self.deletes.fetch_add(1, Ordering::SeqCst);

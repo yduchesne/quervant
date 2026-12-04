@@ -4,6 +4,13 @@ Status: **Approved architectural direction; M0 audit complete, contracts NOT fro
 Baseline: `main` at `585a1eed033a9328c46872c505fe5aece9a735de` (M0 re-verification, 2026-10-21; the original approval baseline was `f1efd5f377353561191b0d8a3a10ae6c86226e8d`).
 Scope: single-index/single-writer v0.1, no distributed transaction or new WAL.
 
+> **Toolchain precedence (2026-12-04):** toolchain policy for new work is defined in
+> [Rust toolchain policy](../RUST_TOOLCHAIN.md). Compiler-version constraints, commands and job
+> names recorded in this document are execution-time facts and are superseded for new
+> work by that policy; every other decision, contract and semantic recorded here
+> remains binding, and no dependency upgrade is authorized by this note.
+
+
 M0 verification evidence: [`pr-artifacts/m0/verification-report.md`](../pr-artifacts/m0/verification-report.md),
 [`capability-matrix.md`](../pr-artifacts/m0/capability-matrix.md),
 [`contract-proposals.md`](../pr-artifacts/m0/contract-proposals.md),

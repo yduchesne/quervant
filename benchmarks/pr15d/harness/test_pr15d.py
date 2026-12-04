@@ -735,7 +735,7 @@ class A1DependencyTests(unittest.TestCase):
         with open(os.path.join(directory, "Cargo.lock"), encoding="utf-8") as handle:
             lock = handle.read()
         self.assertRegex(lock, r'name = "tantivy"\nversion = "0.22\.1"')
-        self.assertIn('version = "1.85"', manifest)
+        self.assertNotIn("rust-version", manifest)
         self.assertIn('resolver = "3"', manifest)
 
     def test_a1_quervant_adapter_lock_exists(self):
@@ -1505,17 +1505,21 @@ class ComparativeWorkflowContractTests(unittest.TestCase):
 
     def test_t01_standard_ci_keeps_only_the_required_jobs(self):
         text = _workflow_text(STANDARD_WORKFLOW)
-        self.assertEqual(_job_names(text), ["rust", "msrv", "rustfs"])
-        self.assertNotIn("pr15d", text)
+        self.assertEqual(
+            _job_names(text),
+            ["rust", "rustfs", "benchmark-adapter-contract", "python-benchmark-framework"],
+        )
         self.assertNotIn("comparative", text)
+        self.assertNotIn("comparative-smoke", text)
+        self.assertNotIn("comparative-full-correctness", text)
 
     def test_t01_standard_ci_required_gates_are_unchanged(self):
         rust = _job_block(_workflow_text(STANDARD_WORKFLOW), "rust")
         self.assertIn("cargo llvm-cov --workspace --all-targets --all-features --fail-under-lines 85", rust)
         self.assertIn("cargo fmt --all -- --check", rust)
         self.assertIn("bash benchmarks/scripts/test-scripts.sh", rust)
-        msrv = _job_block(_workflow_text(STANDARD_WORKFLOW), "msrv")
-        self.assertIn("cargo +1.85.0 clippy --workspace --all-targets --all-features -- -D warnings", msrv)
+        self.assertIn("toolchain: 1.98.1", rust)
+        self.assertNotIn("msrv", _job_names(_workflow_text(STANDARD_WORKFLOW)))
         rustfs = _job_block(_workflow_text(STANDARD_WORKFLOW), "rustfs")
         self.assertIn("rustfs/rustfs@sha256:", rustfs)
 

@@ -5,6 +5,14 @@
 **Precedence:** This amendment supersedes inconsistent draft/proposed language in `PR04_ANALYZER_PARAMETER_DECISIONS.md` and the downloadable PR 4 detailed plan. The original plan's acceptance, evidence, artifact and STOP rules otherwise remain binding.
 **Authorization:** Coding agent may resume PR 4 Phases 1–6 on `dev/analyzer-contract` after completing verification gates below. **Do not merge.** No PR 5 format freeze is authorized.
 
+> **Toolchain precedence (2026-12-04):** toolchain policy for new work is defined in
+> [Rust toolchain policy](../RUST_TOOLCHAIN.md). The compiler-specific constraints and
+> commands recorded below (including the Rust 1.85 gates) are historical/execution-time
+> facts and are superseded for new work by that policy. The approved exact dependency
+> selections (`icu_casemap =2.0.1`, `rust-stemmers =1.2.0`), Unicode identity, licensing
+> and all analyzer/format semantics remain binding; no dependency upgrade is authorized
+> by this note.
+
 ## Approved selections and implementation rules
 
 | ID | Approved decision | Binding detail |

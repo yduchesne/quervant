@@ -998,8 +998,8 @@ impl<'a> UnifiedSearcher<'a> {
         #[cfg(test)]
         let prepared = match prepared {
             PreparedExecutionStats::Scored(mut stats) => {
-                // The nested `match` keeps this lint-clean on the pinned 1.85 MSRV
-                // without a let-chain.
+                // This nested `match` is retained as-is; it is not converted
+                // to a let-chain in this change.
                 let target = match plan.lexical_leaves.as_slice() {
                     [CompiledLeaf::Term { field_id, terms }] => match terms.as_slice() {
                         [term] => Some((*field_id, term)),

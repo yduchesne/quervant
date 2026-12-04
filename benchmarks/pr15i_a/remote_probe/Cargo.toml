@@ -2,7 +2,6 @@
 name = "pr15i-a-remote-probe"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
 publish = false
 description = "PR 15I-A benchmark-only real-RustFS cold-bootstrap probe (public APIs only)"
 

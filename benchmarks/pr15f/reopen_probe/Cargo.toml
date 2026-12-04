@@ -2,7 +2,6 @@
 name = "pr15f-reopen-probe"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
 publish = false
 description = "PR15F benchmark-only reopen and read-only index-layout probe (public APIs only)"
 

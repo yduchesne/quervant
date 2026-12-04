@@ -35,7 +35,7 @@ impl PinCounter {
     ///
     /// Returns [`IndexError::PitIdExhausted`] if the session id space is
     /// exhausted; it never wraps.
-    // MSRV compatibility: retain fetch_update until the minimum supported Rust version supports its replacement.
+    // Retain `fetch_update` with a narrowly scoped allowance; do not replace it in this change.
     #[allow(deprecated)]
     pub(crate) fn new(max: u64) -> IndexResult<Arc<Self>> {
         let session = NEXT_SESSION
@@ -57,7 +57,7 @@ impl PinCounter {
     /// exhaustion the reserved pin is rolled back exactly once and
     /// [`IndexError::PitIdExhausted`] is returned. The pin count and ordinal
     /// never wrap.
-    // MSRV compatibility: retain fetch_update until the minimum supported Rust version supports its replacement.
+    // Retain `fetch_update` with a narrowly scoped allowance; do not replace it in this change.
     #[allow(deprecated)]
     pub(crate) fn try_pin(&self) -> IndexResult<Option<String>> {
         loop {

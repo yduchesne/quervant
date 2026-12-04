@@ -3,6 +3,7 @@
 > **Status: APPROVED — FORMAT FROZEN FOR PR 5 IMPLEMENTATION. AMENDMENT 01 APPLIED.**
 >
 > This document records the approved F01–F12 byte-level format for PR 5.
+
 > The user explicitly approved the reviewed architecture after Amendment 01
 > and the F05 dictionary-lookup clarification. Production codec implementation
 > is now authorized **within the approved PR 5 plan and its gates only**;
@@ -11,6 +12,12 @@
 > The approved source revision is commit `111e464a74b0664c005c5f2adc2b0cd66ffb28b6` on
 > `dev/segment-codecs`. This approval-record update is administrative and does
 > not alter F01–F12 format semantics.
+>
+> **Toolchain precedence (2026-12-04):** toolchain policy for new work is defined in
+> [Rust toolchain policy](../RUST_TOOLCHAIN.md). Compiler-version constraints, commands and job
+> names recorded in this document are execution-time facts and are superseded for new
+> work by that policy; every other decision, contract and semantic recorded here
+> remains binding, and no dependency upgrade is authorized by this note.
 
 ## Amendment history
 

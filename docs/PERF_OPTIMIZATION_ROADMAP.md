@@ -5,6 +5,8 @@
 > **Current status (2026-11-27, America/Los_Angeles):** PERF-01 and PERF-02-A are DONE; PERF-02-B remains MERGED with its historical `PERF02B_BLOCKED` disposition. PERF-05 and the PERF-06 A/B/C implementation lineage are merged. **PERF-06-C4 merged in [PR #133](https://github.com/yduchesne/quervant/pull/133)** at `44caa511f6e147836c446b970845f03de45eb515`; its targets-not-met and exploratory statistical outcomes are unchanged. **PERF-07 is the next PLANNED series**, owning all newly identified structural query optimizations, including the remaining PERF-04 projection/reader-state work and postings detail/validation lifetime. PERF-03 heap tuning stays deferred.
 >
 > **Authority boundary:** This is an ordered work register and research agenda, **not** blanket authorization to implement a proposed fast path, change a segment format, relax correctness rules, or run an unapproved benchmark. Each future PR requires a detailed execution plan and explicit acceptance gates under [DETAILED_PR_PLAN_AUTHORING_GUIDE.md](DETAILED_PR_PLAN_AUTHORING_GUIDE.md).
+>
+> **Toolchain precedence:** toolchain policy for new work is defined in [Rust toolchain policy](RUST_TOOLCHAIN.md) (exactly Rust 1.98.1). Dated implementation and qualification entries below retain the conditions and outcomes recorded at the time — including older compiler names — and do not impose additional compiler support today.
 
 ## Purpose and sequencing
 
@@ -238,7 +240,7 @@ option with a reasoned no-change disposition and qualify the completed core stac
   returned score bits, physical/logical key parity, projection, duplicates,
   cursor/PIT visibility, typed corruption/error precedence and logical work/memory
   limits. Explicit new request/field capabilities have their own frozen contracts.
-- **Repository validation:** future code PR plans name actual stable/MSRV checks,
+- **Repository validation:** future code PR plans name actual pinned-toolchain checks,
   relevant integration topology and the repository's 85% production coverage
   requirement. This documentation-only PR runs document/diff/link checks; code
   tests, coverage and benchmarks are not applicable to it.
@@ -506,7 +508,7 @@ The [benchmark methodology](BENCHMARKING.md) is normative for terms such as lane
 
 ## Milestone exit and documentation rules
 
-`v0.1-perf` is **not DONE** merely because PERF-01 and PERF-05 have been merged. An approved set of remaining investigations must receive reviewable dispositions. Each adopted A/B/C subseries must satisfy independent correctness, **same-run stability controls and the chosen approved warm qualification methodology**, applicable Rust stable/MSRV/coverage/CI and relevant storage tests, immutable data, and read-only reanalysis. A qualified **historical B-only** comparison does not equal a same-session paired A/B result. RustFS is required only for work whose affected storage/remote contracts justify it, not automatically for unrelated query or documentation changes. Cold-start and index build metrics are separate diagnostics. Preserve failures and no-change outcomes without relabeling them.
+`v0.1-perf` is **not DONE** merely because PERF-01 and PERF-05 have been merged. An approved set of remaining investigations must receive reviewable dispositions. Each adopted A/B/C subseries must satisfy independent correctness, **same-run stability controls and the chosen approved warm qualification methodology**, applicable pinned-toolchain/coverage/CI and relevant storage tests, immutable data, and read-only reanalysis. A qualified **historical B-only** comparison does not equal a same-session paired A/B result. RustFS is required only for work whose affected storage/remote contracts justify it, not automatically for unrelated query or documentation changes. Cold-start and index build metrics are separate diagnostics. Preserve failures and no-change outcomes without relabeling them.
 
 Advance each table status only after its required gate and human review. Keep `docs/ROADMAP.md` and this register aligned at milestone boundaries; leave earlier immutable qualification and historical PR reports unchanged.
 

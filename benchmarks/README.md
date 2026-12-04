@@ -151,8 +151,10 @@ quervant-bench report   --run <run-uuid> --offline
 ## Requirements
 
 - Linux or WSL2, ideally on a native Linux filesystem (not `/mnt/c` or `drvfs`).
-- Rust stable (1.98.1 measured) and the MSRV toolchain (1.85.0) for compile gates.
-- `criterion` 0.7.0 is pinned in `Cargo.lock` and builds on Rust 1.85.
+- Rust 1.98.1 only, as pinned by `rust-toolchain.toml`; there is no separate MSRV
+  toolchain. Compile gates run on that single release. See
+  [`docs/RUST_TOOLCHAIN.md`](../docs/RUST_TOOLCHAIN.md).
+- `criterion` 0.7.0 is pinned in `Cargo.lock`.
 - Optional profiling: `perf` (Linux tools / `linux-tools-generic`), `cargo install
   flamegraph`, `heaptrack`. If they are missing the profile script exits nonzero
   with `UNAVAILABLE`; it never fabricates a report and never escalates privileges.

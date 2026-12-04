@@ -12,6 +12,7 @@ The [W0 contract review](W0-CONTRACT-REVIEW.md) identifies which v0.1 APIs D01 c
 - [01 placement](01-TOPOLOGY-PLACEMENT.md), [02 ingestion](02-INGESTION.md), [03 query C1–C6](03-QUERYING.md), [04 operations](04-AVAILABILITY-OPERATIONS.md), [05 storage](05-STORAGE-GC.md), [06 safety](06-SAFETY-PROTOCOLS.md), [07 C7 streaming](07-STREAMING.md), [08 B2 mutation](08-BATCH-MUTATIONS.md), [09 DS-001 protocols](09-SERVICE-PROTOCOLS.md).
 - [XJ-001 cross-index foundation](10-CROSS-INDEX-FOUNDATION.md) is the v0.2 multi-index design proposal. [QGS-005](../graph/QGS-005.md) sets higher-level relational/graph/ontology query semantics; [QGS-006](../graph/QGS-006.md) governs later graph distribution. Neither authorizes a join engine in v0.2.
 - Existing standalone [core streaming](../STREAMING_SEARCH.md), mutation contracts and core query operators remain authoritative locally.
+- [Pre-D01 Rust toolchain policy](../RUST_TOOLCHAIN.md): every component uses exactly Rust 1.98.1 with no separate minimum-release policy. Prepare and merge this policy change before D01 implementation; it changes no D01–D15 dependency, W0 gate, feature scope or status.
 - Use [detailed PR plan authoring guide](../DETAILED_PR_PLAN_AUTHORING_GUIDE.md) for every coding-agent implementation PR. Acceptance must be executed, independently reproduced and recorded; documentation status does not mean delivered.
 
 ## Release boundary

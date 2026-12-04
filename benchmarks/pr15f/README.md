@@ -80,7 +80,6 @@ ignored `target/` tree and are never published.
 
 ```bash
 python3 -m unittest discover -s benchmarks/pr15f -p 'test_*.py' -v
-cargo +1.85.0 test --locked --manifest-path benchmarks/pr15f/reopen_probe/Cargo.toml
 cargo test --locked --manifest-path benchmarks/pr15f/reopen_probe/Cargo.toml
 ```
 
