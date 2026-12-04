@@ -1466,3 +1466,70 @@ and actual membership, and the PERF-06-D dictionary cardinality remains an
 admission fact rather than a corruption-complete public answer. No production
 search or count call site uses the new `advance`; PERF-07-H owns any future
 query-level integration and PERF-07-I owns performance qualification.
+
+## PERF-07-H verified sort-bound pruning (local acceptance complete; hosted CI unobserved)
+
+Current disposition: `PERF07_H_LOCAL_ACCEPTANCE_COMPLETE_PENDING_CI`. H adds one
+optional, **fully derived and metered** metadata payload to the existing verified
+column geometry and a per-segment query-local decision inside the already admitted
+PERF-07-F strict Keyword Top-K route. It does not persist bounds, add a feature
+bit, change `COLUMNS` v1/v2 bytes, or introduce a cache, lock, background task or
+public option.
+
+**Retained ownership.** The authoritative metered v2 `COLUMNS` parser records one
+`KeywordSortBlockBound` for every physical block of every layout-3 field, ordered
+by `(field_id, block_index)`, using each field's persisted `block_docs`. A block is
+`single_only` only when every authoritative row is `STATE_SINGLE`; any `Absent`,
+`ExplicitNull` or `MultiOne` row makes it ineligible. Extrema are physical-row
+min/max **local ordinal** and the maximum validated raw term byte length; they are
+independent of a request, live mask or generation. The optional vector is charged
+through the existing `MetadataMeter` (`extend`/`charge`/`finalize`), measured from
+its real capacity, and is retained only together with the complete verified
+geometry. Any count/size/entry/allocation/extension refusal drops the vector and
+keeps the otherwise admissible base owner; genuine corruption keeps its original
+typed error and publishes no partial owner.
+
+**Binding and execution.** A query handle copies a `KeywordSortBlockView` only from
+`GeometrySource::Borrowed`; owned/unmetered/v1 geometry exposes no proof, because
+the returned sort handle may outlive a temporary reader. Field binding locates the
+field's contiguous record slice with two `partition_point` boundaries once; a
+candidate lookup divides by the persisted `block_docs` and indexes directly. At the
+first live candidate of a physical block the pruner caches exactly one
+`Ordinary`/`Rejected` decision for that block. It translates the ascending minimum
+(or descending maximum) local ordinal through the actual segment's
+`SegmentOrdinalMap`, requires the maximum raw term length to pass the ordinary
+logical `DecodeBudget`, and rejects only when the existing
+`ordinal_sort_key_cmp` reports the best possible endpoint **strictly worse** than
+the full `K+1` heap. Equal endpoints, a not-yet-full heap, mixed-state/absent
+proof, a failed optional translation or an out-of-range lookup all take the
+ordinary path. A negative decision is frozen for the whole block.
+
+**Preserved obligations.** A proven loser still performs the one-time hash audit,
+the exact duplicate policy (including the real raw-key comparison) and the ordinal
+audit in the ordinary order, and still reaches authoritative posting EOF. H changes
+only the shared `prepare_ordinal_candidate`/charge work for strictly losing blocks;
+it does not change physical traversal, decoded frequencies, exact totals, the
+private execution ledger, cancellation phases, the primary barrier, binder
+precedence, the held partial tail, deferred final-page scoring, K+1 ordering or
+projection. No persisted format, writer, compaction, manifest, posting, scoring,
+cursor/PIT, aggregation, batch, public request/result/configuration, dependency or
+feature change. PERF-07-I owns every latency/throughput/allocation qualification.
+
+**Eligibility and fallback.** H runs only inside the existing admitted F route
+(NoScores or certified DeferredBm25, compact-compatible duplicate strategy, genuine
+`Ready` B3 identity, genuine certified positional posting proof) and only when the
+borrowed owner retained a proof. Every other route keeps its ordinary materialized
+or compact candidate handler. Measurement uses the `perf07h_` library bodies,
+`perf07h_i01_real_fs_sort_bound_lifecycle` and the ignored real-RustFS
+`perf07h_rf01_real_rustfs_sort_bound_lifecycle`; see
+[docs/TESTING.md](TESTING.md) and
+[docs/pr-artifacts/perf-07-h/implementation-and-verification.md](pr-artifacts/perf-07-h/implementation-and-verification.md).
+
+**Known fixture boundary.** The current writer's initial `support::build_segment`
+does not pass `IndexLimits::segment_limits` to `SegmentBuilder`; persisted
+`block_docs` therefore stays at the builder default for a fresh commit, while local
+compaction already honours `block_docs_default`. The library H fixtures build real
+segments through `SegmentBuilder` with the prescribed 128-row blocks; the
+real-boundary lifecycles use the public create/open APIs and obtain 128-row blocks
+on the compacted generation. This is recorded as a scope note, not a claimed
+writer change.

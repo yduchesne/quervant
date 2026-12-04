@@ -494,3 +494,56 @@ cargo +1.98.1 test -p quervant-core --all-features --test perf06_c2_physical per
 
 Unit and in-crate bodies do not prove remote S3 behaviour; PERF-07-I owns timing and
 cross-engine qualification.
+
+## PERF-07-H verified sort-bound pruning test harness (local acceptance complete; hosted CI unobserved)
+
+Eleven library bodies are registered under the `perf07h_` prefix:
+
+| Body | Location |
+| --- | --- |
+| `perf07h_b01_geometry_binding_and_lifetime` | `segment/column/perf07h_tests.rs` |
+| `perf07h_b03_logical_decode_guard` | `segment/column/perf07h_tests.rs` |
+| `perf07h_b02_optional_budget_validation_and_release` | `segment/reader/perf07h_tests.rs` |
+| `perf07h_q01_pruning_and_complete_response_parity` … `perf07h_q08_snapshot_lifecycle_and_owner_reuse` | `search/unified/perf07h_tests.rs` |
+
+The fixtures are real encoded segments/verified owners. B01 derives every block
+endpoint from literal input terms across 27 persisted-size/row-count cells; B02
+uses the actual `VerifiedSegmentState::build_cached` budget plus one-shot
+allocate/retain test seams; B03 proves the skipped logical decode with the actual
+borrowed accessor. Q01/Q03 use real 128-row column-block segments (constructed
+with `SegmentBuilder`) and assert the literal 384-vs-512, 192-vs-256 and
+128-vs-257 preparation counts. Q04 builds genuine writer-produced segments and a
+real `for_test` duplicate-live topology. Q05 reuses the frozen PERF-07-F resource
+literals. Q06 captures identical private H-on/H-off poll/phase traces and sweeps
+absolute cancellation targets 1..=527. Q07/Q08 cover dispatch, sibling routes,
+generation mutation and a held point-in-time vector.
+
+Scoped controls are thread-local `cfg(test)` RAII guards: the H-disable guard (F
+stays active), `BoundsFault::Allocate`, `BoundsFault::Retain`, the existing F
+force-materialized and candidate-fault seams, and the existing forced-hash/exact
+strategy seams. No process-global toggle or environment variable is used.
+
+Real boundaries:
+
+- `perf06_c2_physical::perf07h_i01_real_fs_sort_bound_lifecycle` — real
+  `FsDirectory`, writer, commit, disk reopen, pinned G1, exact deletion/upsert/
+  insert mutation, real compaction, no-op commit, held-G1 replay, byte-identical
+  original objects and task-root removal. Marker:
+  `PERF07H_I01_PASS successes=40 hit_checks=360 token_checks=36 stale_errors=1 root_removed=true`.
+- `pr15g_b_rustfs::perf07h_rf01_real_rustfs_sort_bound_lifecycle` — ignored; the
+  four-workspace cold-bootstrap lifecycle with provider pairs `(1,1),(2,2),(1,1)`,
+  remote generations `1,2,4,1`, re-read original objects and exact workspace
+  cleanup. Marker:
+  `PERF07H_RF01_PASS successes=40 hit_checks=360 token_checks=36 stale_errors=1 pairs=(1,1),(2,2),(1,1)`.
+
+Focused commands:
+
+```sh
+cargo +1.98.1 test -p quervant-core --lib perf07h_ -- --test-threads=1
+cargo +1.98.1 test -p quervant-core --all-features --lib perf07h_ -- --test-threads=8
+cargo +1.98.1 test -p quervant-core --test perf06_c2_physical perf07h_i01_real_fs_sort_bound_lifecycle -- --exact --test-threads=1 --nocapture
+```
+
+The five existing F reference bodies arm the scoped H-disable guard so they keep
+asserting F's own mechanism counts. H-on/H-off parity is tested separately by the
+Q bodies. No fake adapter substitutes for the real filesystem or RustFS paths.

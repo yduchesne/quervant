@@ -1,0 +1,26 @@
+gate	command	source	toolchain	topology	exit	actual	result
+QA01	cargo fmt --all -- --check	working tree	1.98.1	local	0	pass	PASS
+QA02	cargo fmt --all -- --check	working tree	1.85.0	local	0	pass	PASS
+QA03	cargo clippy --workspace --all-targets -- -D warnings	working tree	1.98.1	local	0	no warnings	PASS
+QA04	cargo clippy --workspace --all-targets --all-features -- -D warnings	working tree	1.98.1	local	0	no warnings	PASS
+QA05	cargo clippy --workspace --all-targets -- -D warnings	working tree	1.85.0	local	0	no warnings	PASS
+QA06	cargo clippy --workspace --all-targets --all-features -- -D warnings	working tree	1.85.0	local	0	no warnings	PASS
+QA07	cargo test --workspace --all-targets	working tree	1.98.1	local	0	2895 passed	PASS
+QA08	cargo test --workspace --all-targets --all-features	working tree	1.98.1	local	0	2940 passed	PASS
+QA09	cargo test --workspace --all-targets	working tree	1.85.0	local	0	2895 passed	PASS
+QA10	cargo test --workspace --all-targets --all-features	working tree	1.85.0	local	0	2940 passed	PASS
+QA11	cargo llvm-cov --workspace --all-targets --fail-under-lines 85	working tree	1.98.1	local	0	Lines 94.84% Regions 89.37% Functions 94.61%	PASS
+QA12	cargo llvm-cov --workspace --all-targets --all-features --fail-under-lines 85	working tree	1.98.1	local	0	Lines 94.60% Regions 89.20% Functions 94.30%	PASS
+QA13	cargo doc --workspace --no-deps	working tree	1.98.1	local	0	pass	PASS
+QA14	cargo doc --workspace --all-features --no-deps	working tree	1.98.1	local	0	pass	PASS
+QA15	cargo bench --workspace --no-run	working tree	1.98.1	local	0	compiled	PASS
+QA17	RUSTUP_TOOLCHAIN=1.98.1 bash benchmarks/scripts/test-scripts.sh	working tree	1.98.1	local	0	108 passed 0 failed	PASS
+H-SERIAL	cargo test -p quervant-core --lib perf07h_ -- --test-threads=1	working tree	1.98.1	local	0	11 passed	PASS
+H-PARALLEL	cargo test -p quervant-core --all-features --lib perf07h_ -- --test-threads=8	working tree	1.98.1	local	0	11 passed	PASS
+REG-F	cargo test -p quervant-core --lib perf07f_ -- --test-threads=1	working tree	1.98.1	local	0	12 passed	PASS
+REG-G	cargo test -p quervant-core --lib perf07g_ -- --test-threads=1	working tree	1.98.1	local	0	10 passed	PASS
+REG-B	cargo test -p quervant-core --lib perf07b_ -- --test-threads=1	working tree	1.98.1	local	0	20 passed	PASS
+H-FS	cargo test -p quervant-core --test perf06_c2_physical perf07h_i01_real_fs_sort_bound_lifecycle -- --exact --test-threads=1 --nocapture	working tree	1.98.1	FsDirectory	0	40/360/36/1 root_removed=true	PASS
+RF-COMPILE	cargo test -p quervant-core --all-features --test pr15g_b_rustfs --no-run	working tree	1.98.1	compile	0	compiled	PASS
+RF-LIST	cargo test -p quervant-core --all-features --test pr15g_b_rustfs perf07h_rf01... -- --ignored --exact --list	working tree	1.98.1	local	0	1 registered ignored body	PASS
+T04-T06	bash docs/pr-artifacts/perf-07-h/run-rustfs.sh	working tree	1.98.1	RustFS	NOT_RUN	service not started	BLOCKED

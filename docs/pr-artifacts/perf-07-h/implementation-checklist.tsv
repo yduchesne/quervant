@@ -1,0 +1,59 @@
+id	area	implementation_status	focused_status	terminal_status	topology	source	receipt	disposition
+S00	source-and-work-ledger	COMPLETE	n/a	PASS	local	BASE_H	docs/pr-artifacts/perf-07-h/source-identities.md	recorded
+S01	correctness-preflight	COMPLETE	n/a	PASS	local	BASE_H	docs/pr-artifacts/perf-07-h/correctness-preflight.md	H01-H14 mapped
+S02	optional-immutable-bounds	COMPLETE	PASS	PASS	local	source	B02	implemented
+S03	safe-binding	COMPLETE	PASS	PASS	local	source	B01/B03	implemented
+S04	query-integration	COMPLETE	PASS	PASS	local	source	Q01-Q04	implemented
+S05	adversarial-acceptance	PARTIAL	PASS	PASS	local	source	Q05-Q08	Q07 D10/D11 and Q02.6 deferred; see decisions
+S06	real-boundaries-and-harness	PARTIAL	PASS	BLOCKED	local+RustFS	source	I01/RF01	RF01 implemented/compiled/listed; real service not started
+S07	audit-readiness-and-freeze	COMPLETE	n/a	PASS	local	source	this ledger	frozen
+S08	acceptance-and-publication	PARTIAL	PASS	BLOCKED	local+RustFS	source	commands.tsv	remote gate open
+B01.1	27 geometry cells	COMPLETE	PASS	PASS	local	source	perf07h_b01	implemented
+B01.2	binding/no-scan/shared-backing	COMPLETE	PASS	PASS	local	source	perf07h_b01	implemented
+B01.3	lifetime/owner-drop	COMPLETE	PASS	PASS	local	source	perf07h_b01	implemented
+B01.4	ineligible tail row / UTF-8 bytes	COMPLETE	PASS	PASS	local	source	perf07h_b01	implemented
+B01.5	unmetered/v1/owned/zero columns	COMPLETE	PASS	PASS	local	source	perf07h_b01	implemented
+B02.1	A and A+W-1 refusal	COMPLETE	PASS	PASS	local	source	perf07h_b02	implemented
+B02.2	generous retention/reuse/release	COMPLETE	PASS	PASS	local	source	perf07h_b02	implemented
+B02.3	A+W conditional capacity	COMPLETE	PASS	PASS	local	source	perf07h_b02	implemented
+B02.4	Allocate/Retain faults	COMPLETE	PASS	PASS	local	source	perf07h_b02	implemented
+B02.5	bounds-specific ceiling	PARTIAL	PASS	PASS	local	source	perf07h_b02	ordinary allocation is the binding boundary; recorded
+B02.6	corruption equivalence	PARTIAL	PASS	PASS	local	source	perf07h_b02	digest/truncation rows; state/UTF-8/offset rows deferred
+B02.7	nested/unwind/thread isolation	COMPLETE	PASS	PASS	local	source	perf07h_b02	implemented
+B03.1	ceiling 80 admits	COMPLETE	PASS	PASS	local	source	perf07h_b03	implemented
+B03.2	single-allocation 79	COMPLETE	PASS	PASS	local	source	perf07h_b03	implemented
+B03.3	section-decode 79	COMPLETE	PASS	PASS	local	source	perf07h_b03	implemented
+B03.4	late/dead long value	COMPLETE	PASS	PASS	local	source	perf07h_b03	implemented
+B03.5	Missing/Null/MultiOne decline	COMPLETE	PASS	PASS	local	source	perf07h_b03	implemented
+Q01	positive pruning/parity	COMPLETE	PASS	PASS	local	source	perf07h_q01	384 vs 512
+Q02.1	K/K+1 boundary	COMPLETE	PASS	PASS	local	source	perf07h_q02	implemented
+Q02.2	equal endpoint/tie-break	COMPLETE	PASS	PASS	local	source	perf07h_q02	implemented
+Q02.3	MissingFirst/Last orders	COMPLETE	PASS	PASS	local	source	perf07h_q02	implemented
+Q02.4	ineligible row variants	COMPLETE	PASS	PASS	local	source	perf07h_q02	implemented
+Q02.5	two-segment class order	COMPLETE	PASS	PASS	local	source	perf07h_q02	implemented
+Q02.6	long decode errors	PARTIAL	PARTIAL	PARTIAL	local	source	B03	covered by B03; B2/F fixture reuse deferred
+Q03	sparse/masks/block sizes	COMPLETE	PASS	PASS	local	source	perf07h_q03	192 vs 256
+Q03.1-mask	192 live / 0 prunes	COMPLETE	PASS	PASS	local	source	perf07h_q03	implemented
+Q03.2-mask	254 live / 62 prunes	COMPLETE	PASS	PASS	local	source	perf07h_q03	implemented
+Q03.3-mask	H512 best deleted	COMPLETE	PASS	PASS	local	source	perf07h_q03	implemented
+Q03.4	dead ineligible row	COMPLETE	PASS	PASS	local	source	perf07h_q03	implemented
+Q03.5	block sizes 31/1024	COMPLETE	PASS	PASS	local	source	perf07h_q03	implemented
+Q04.1	losing duplicate Linear	COMPLETE	PASS	PASS	local	source	perf07h_q04	implemented
+Q04.2	Prefilter duplicate	COMPLETE	PASS	PASS	local	source	perf07h_q04	implemented
+Q04.3	collision + ExactSet	COMPLETE	PASS	PASS	local	source	perf07h_q04	implemented
+Q04.4	local ordinal collision	COMPLETE	PASS	PASS	local	source	perf07h_q04	implemented
+Q05.L01-L08	refusals	COMPLETE	PASS	PASS	local	source	perf07h_q05	implemented
+Q05.L09	incoming global 300	COMPLETE	PASS	PASS	local	source	perf07h_q05	implemented
+Q05.L10	paired saved candidate	COMPLETE	PASS	PASS	local	source	perf07h_q05	implemented
+Q05.L11	real candidate-byte refusal	COMPLETE	PASS	PASS	local	source	perf07h_q05	implemented
+Q05.L12	complete recovery	COMPLETE	PASS	PASS	local	source	perf07h_q05	implemented
+Q06.C01-C07	cancellation/binder/tail	COMPLETE	PASS	PASS	local	source	perf07h_q06	526-poll sweep
+Q07.D01-D09	dispatch/refusals/siblings	COMPLETE	PASS	PASS	local	source	perf07h_q07	implemented
+Q07.D10	aggregation/batch	MISSING	NOT_RUN	NOT_RUN	local	source	-	defered; no production effect
+Q07.D11	typed/geo siblings	MISSING	NOT_RUN	NOT_RUN	local	source	-	covered by existing workspace suites
+Q08	generation/held PIT	COMPLETE	PASS	PASS	local	source	perf07h_q08	implemented
+I01	real Fs lifecycle	COMPLETE	PASS	PASS	FsDirectory	source	PERF07H_I01_PASS	40/360/36/1
+RF01	real RustFS lifecycle	COMPLETE	COMPILED_LISTED	NOT_RUN	RustFS	source	-	service not started
+QA01-QA15	workspace gates	COMPLETE	PASS	PASS	local	source	commands.tsv	see commands.tsv
+QA17	script tests	COMPLETE	PASS	PASS	local	source	commands.tsv	108/0
+T04-T06	real service	NOT_RUN	NOT_RUN	BLOCKED	RustFS	source	-	no service session
