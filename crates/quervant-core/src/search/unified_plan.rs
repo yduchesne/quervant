@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::analysis::{AnalysisLimits, AnalyzerRegistry, Cancellation};
+use crate::analysis::{AnalysisLimits, AnalyzerRegistry, Cancellation, SchemaAnalyzerBindings};
 use crate::contract::query::Query;
 use crate::contract::schema::Schema;
 use crate::segment::CodecSchema;
@@ -63,12 +63,33 @@ struct Compiler<'a> {
     analysis_limits: &'a AnalysisLimits,
     cancel: &'a dyn Cancellation,
     codec: CodecSchema,
-    bindings: crate::analysis::SchemaAnalyzerBindings,
+    bindings: SchemaAnalyzerBindings,
     typed_plan: typed::TypedPlan,
     lexical_leaves: Vec<CompiledLeaf>,
     lexical_index: BTreeMap<String, usize>,
     typed_leaves: Vec<typed::Compiled>,
     typed_index: BTreeMap<String, usize>,
+}
+
+/// Schema inputs shared by cursor fingerprinting and query compilation.
+pub(super) struct ResolvedSchema<'a> {
+    schema: &'a Schema,
+    registry: &'a AnalyzerRegistry,
+    bindings: SchemaAnalyzerBindings,
+    pub(super) codec: CodecSchema,
+}
+
+impl<'a> ResolvedSchema<'a> {
+    pub(super) fn new(schema: &'a Schema, registry: &'a AnalyzerRegistry) -> SearchResult<Self> {
+        let bindings = SchemaAnalyzerBindings::resolve(schema, registry)?;
+        let codec = CodecSchema::from_contract(schema, &bindings)?;
+        Ok(Self {
+            schema,
+            registry,
+            bindings,
+            codec,
+        })
+    }
 }
 
 /// Compiles a validated query into a unified predicate tree.
@@ -80,8 +101,28 @@ pub(crate) fn compile(
     analysis_limits: &AnalysisLimits,
     cancel: &dyn Cancellation,
 ) -> SearchResult<UnifiedPlan> {
-    let bindings = crate::analysis::SchemaAnalyzerBindings::resolve(schema, registry)?;
-    let codec = CodecSchema::from_contract(schema, &bindings)?;
+    compile_resolved(
+        query,
+        ResolvedSchema::new(schema, registry)?,
+        search_limits,
+        analysis_limits,
+        cancel,
+    )
+}
+
+pub(super) fn compile_resolved(
+    query: &Query,
+    resolved: ResolvedSchema<'_>,
+    search_limits: &SearchLimits,
+    analysis_limits: &AnalysisLimits,
+    cancel: &dyn Cancellation,
+) -> SearchResult<UnifiedPlan> {
+    let ResolvedSchema {
+        schema,
+        registry,
+        bindings,
+        codec,
+    } = resolved;
     let typed_plan = typed::TypedPlan::build(schema);
     let mut compiler = Compiler {
         schema,
@@ -145,8 +186,8 @@ impl Compiler<'_> {
                     query,
                     self.schema,
                     self.registry,
-                    self.codec.clone(),
-                    self.bindings.clone(),
+                    &self.codec,
+                    &self.bindings,
                     self.search_limits,
                     self.analysis_limits,
                     self.cancel,

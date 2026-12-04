@@ -3014,6 +3014,9 @@ impl DocFreqBlock {
 /// before the primary barrier (and the authoritative key binder) succeeded. The
 /// struct is neither `Clone` nor `Copy`, so the sole array is moved exactly once.
 pub(super) struct BoundedStrictOutcome {
+    /// Exact matches excluded only from ranking by the caller’s ordered and
+    /// unique physical-key proof. All of their primary accounting was applied.
+    pub(super) skipped_candidates: u64,
     pub(super) matched_count: usize,
     pub(super) tail: DocFreqBlock,
     pub(super) pending_candidate_error: Option<SearchError>,
@@ -3796,8 +3799,9 @@ where
 /// PERF-07-F: bounded strict-term Top-K evaluator.
 ///
 /// This is the ``primary'' phase of the already-selected strict ordinal route. It
-/// decodes the admitted certified document/frequency cursor exactly once, through
-/// authoritative terminal EOF, while one fixed block retains at most
+/// ordinarily decodes the certified document/frequency cursor through terminal
+/// EOF. A certified ordered prefix can reuse a previously verified tail.
+/// One fixed block retains at most
 /// [`BOUNDED_BLOCK_ROWS`] live pairs. Full physical blocks are handed to
 /// `on_candidate` in ascending physical order as *tentative* candidates; a later
 /// primary failure discards them with the request.
@@ -3812,10 +3816,12 @@ where
 /// certificate agreement, the matched/scored admissions, the release order
 /// (matched, leaf, scored), ledger finish, then the `M -> usize` conversion. A
 /// saved candidate error is returned only after the primary barrier.
-#[allow(clippy::too_many_arguments)]
-// See `count_single_term_bounded_with`: the pre-call observation dictates the
-// `loop`/`let ... else` shape.
-#[allow(clippy::while_let_loop)]
+///
+/// The caller may prove that only the first `ranking_prefix` matches can
+/// enter the heap. Independently require all-live membership and a fully
+/// validated unit-frequency posting list before retiring a physical suffix.
+/// An unavailable proof leaves the ordinary bounded traversal in place.
+#[allow(clippy::too_many_arguments, clippy::while_let_loop)]
 pub(crate) fn visit_strict_term_bounded_with<const DEFERRED: bool, F>(
     leaves: &[CompiledLeaf],
     field_id: u32,
@@ -3830,6 +3836,7 @@ pub(crate) fn visit_strict_term_bounded_with<const DEFERRED: bool, F>(
     meter: &mut MixedWorkMeter<'_>,
     cancel: &dyn Cancellation,
     certificate: Option<&DeferredBm25<'_, '_>>,
+    ranking_prefix: Option<usize>,
     on_candidate: &mut F,
 ) -> SearchResult<BoundedStrictOutcome>
 where
@@ -3850,10 +3857,25 @@ where
     let mut block = DocFreqBlock::new();
     let mut physical_in_block = 0usize;
     let mut pending_candidate_error: Option<SearchError> = None;
+    let mut skipped_candidates = 0;
+    // Refusing here is silent; the original checked summary read stays after
+    // decoding. Cutting over at a real block boundary preserves tentative
+    // callback timing, and decodes at most 127 postings beyond the ranking prefix.
+    let early_end = ranking_prefix.and_then(|prefix| {
+        let prefix = u64::try_from(prefix).ok()?;
+        let count = cursor.certified_unit_frequency_count(live.len())?;
+        let live_count = live_summary
+            .verified_segment_live_count(segment_index, live.len())
+            .ok()?;
+        let width = BOUNDED_BLOCK_ROWS as u64;
+        let decoded_prefix = prefix.checked_next_multiple_of(width)?;
+        (prefix > 0 && live_count == u64::try_from(live.len()).ok()? && decoded_prefix < count)
+            .then_some((prefix, decoded_prefix, count))
+    });
     {
         let mut work = SearchWork::shared(meter);
-        // Authoritative EOF: never stop at a dictionary count, a full block, K
-        // hits or an empty live block.
+        // The ordinary path requires fresh terminal EOF. Only the qualified
+        // unit-frequency prefix may reuse a completed immutable EOF proof.
         loop {
             #[cfg(test)]
             perf07f_observation::record_decoder_next_call();
@@ -3900,8 +3922,14 @@ where
                     ),
                 );
                 // Full block: tentative candidates in ascending physical order.
+                let cutoff =
+                    early_end.filter(|&(_, decoded_prefix, _)| decoded_prefix == charges.entries);
+                let ranked_rows = match cutoff {
+                    Some((prefix, _, _)) => ((prefix - 1) % BOUNDED_BLOCK_ROWS as u64 + 1) as usize,
+                    None => block.len(),
+                };
                 if pending_candidate_error.is_none() {
-                    for row in block.as_slice() {
+                    for row in &block.as_slice()[..ranked_rows] {
                         #[cfg(test)]
                         perf07f_observation::record_provisional_attempt();
                         match on_candidate(row.doc_id, row.freq, &mut *budget) {
@@ -3922,6 +3950,29 @@ where
                 }
                 block.finish_block(physical_in_block);
                 physical_in_block = 0;
+                if let Some((prefix, decoded_prefix, count)) = cutoff {
+                    // The frozen owner proof includes positive frequencies,
+                    // every doc-id bound, decode limits and successful EOF.
+                    // Replay the permitted *logical* work in the very same
+                    // order as each decoder boundary. Bulk charging would
+                    // report different first-failure totals or poll ordering.
+                    // The final iteration is the original EOF cancellation poll.
+                    let mut remaining = count - decoded_prefix;
+                    loop {
+                        if cancel.is_cancelled() {
+                            return Err(SearchError::Cancelled);
+                        }
+                        if remaining == 0 {
+                            break;
+                        }
+                        work.charge_scanned(1)?;
+                        ledger.reserve(1, TERM_POSTING_BYTES)?;
+                        charges = charges.add(1, TERM_POSTING_BYTES)?;
+                        remaining -= 1;
+                    }
+                    skipped_candidates = count - prefix;
+                    break;
+                }
             }
         }
         // The nonempty final partial block is observed but not cleared, moved or
@@ -4012,6 +4063,7 @@ where
     #[cfg(test)]
     perf07f_observation::record_primary_barrier();
     Ok(BoundedStrictOutcome {
+        skipped_candidates,
         matched_count,
         tail: block,
         pending_candidate_error,
@@ -9750,6 +9802,7 @@ mod perf07f_tests {
             meter,
             &NeverCancel,
             None,
+            None,
             &mut |doc_id, freq, _budget| {
                 invoked.push((doc_id, freq));
                 callback(doc_id, freq)
@@ -10281,6 +10334,7 @@ mod perf07f_tests {
             &mut budget,
             &mut meter,
             &NeverCancel,
+            None,
             None,
             &mut |doc_id, freq, _budget| {
                 invoked.push((doc_id, freq));
@@ -12683,5 +12737,210 @@ mod perf07g_tests {
         }
 
         eprintln!("PERF07G C02 arms=18 recovery=6");
+    }
+}
+
+#[cfg(test)]
+mod ordered_unit_prefix_tests {
+    use std::collections::BTreeSet;
+    use std::rc::Rc;
+
+    use super::*;
+    use crate::analysis::NeverCancel;
+    use crate::search::perf07f_support as support;
+    use crate::search::score::prepare_live_summary;
+
+    fn warm_reader(postings: &[crate::segment::Posting]) -> SegmentReader {
+        let bytes =
+            support::segment_with_postings(support::STRICT_FAMILY, postings.len(), postings);
+        let reader = SegmentReader::open_with_test_access_budget(bytes, u64::MAX / 4)
+            .expect("open unit-prefix fixture");
+        let field = reader.schema().field_id("tag").expect("tag field");
+        let mut ordinary = reader
+            .postings(field, "common")
+            .unwrap()
+            .unwrap()
+            .into_doc_freq();
+        while ordinary.next_with(&NeverCancel).unwrap().is_some() {}
+        reader
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct Logical {
+        count: Result<usize, String>,
+        work: u64,
+        scanned: u64,
+        polls: u64,
+    }
+
+    struct Run {
+        logical: Logical,
+        invoked: Vec<u64>,
+        skipped: u64,
+        decoded: u64,
+    }
+
+    fn run(
+        reader: &SegmentReader,
+        live: &[bool],
+        prefix: Option<usize>,
+        cap: u64,
+        cancel_at: u64,
+    ) -> Run {
+        run_with_limits(
+            reader,
+            live,
+            prefix,
+            cap,
+            cancel_at,
+            &SearchLimits::default(),
+        )
+    }
+
+    fn run_with_limits(
+        reader: &SegmentReader,
+        live: &[bool],
+        prefix: Option<usize>,
+        cap: u64,
+        cancel_at: u64,
+        limits: &SearchLimits,
+    ) -> Run {
+        let field = reader.schema().field_id("tag").unwrap();
+        let cursor = reader
+            .prepared_doc_freq_for_streaming(field, "common")
+            .unwrap();
+        let view = LiveDocsView::from_test_flags(Rc::new(live.to_vec()));
+        let summary = prepare_live_summary(std::slice::from_ref(&view)).unwrap();
+        let cancel = support::CountingCancel::new(cancel_at);
+        let mut meter = MixedWorkMeter::new(u64::MAX, u64::MAX, cap, &cancel);
+        let mut budget = CandidateBudget::new(limits);
+        let mut invoked = Vec::new();
+        perf07f_observation::reset();
+        let outcome = visit_strict_term_bounded_with::<false, _>(
+            &[CompiledLeaf::Term {
+                field_id: field,
+                terms: vec!["common".to_owned()],
+            }],
+            field,
+            "common",
+            cursor,
+            None,
+            &BTreeSet::from([0]),
+            0,
+            view.as_slice(),
+            &summary,
+            &mut budget,
+            &mut meter,
+            &cancel,
+            None,
+            prefix,
+            &mut |doc_id, _, _| {
+                invoked.push(doc_id);
+                Ok(())
+            },
+        );
+        let mut skipped = 0;
+        let count = outcome
+            .map(|outcome| {
+                assert!(outcome.pending_candidate_error.is_none());
+                invoked.extend(outcome.tail.as_slice().iter().map(|p| p.doc_id));
+                skipped = outcome.skipped_candidates;
+                outcome.matched_count
+            })
+            .map_err(|error| format!("{error:?}"));
+        assert_eq!(
+            (
+                budget.segment_entries(),
+                budget.segment_bytes(),
+                budget.global_bytes()
+            ),
+            (0, 0, 0)
+        );
+        Run {
+            logical: Logical {
+                count,
+                work: meter.total_used(),
+                scanned: meter.scanned_used(),
+                polls: cancel.polls(),
+            },
+            invoked,
+            skipped,
+            decoded: perf07f_observation::snapshot().physical_rows,
+        }
+    }
+
+    #[test]
+    fn certified_unit_prefix_preserves_counts_cancellation_and_first_refusal() {
+        const N: usize = 4097;
+        let reader = warm_reader(&support::unit_frequency_postings(support::STRICT_FAMILY, N));
+        let live = vec![true; N];
+        let full = run(&reader, &live, None, u64::MAX, u64::MAX);
+        assert_eq!(full.logical.count, Ok(N));
+        assert_eq!(full.logical.work, 3 * N as u64);
+        assert_eq!(full.logical.scanned, N as u64);
+        assert_eq!(full.decoded, N as u64);
+        for (prefix, physical) in [(11, 128), (128, 128), (129, 256)] {
+            let cut = run(&reader, &live, Some(prefix), u64::MAX, u64::MAX);
+            assert_eq!(full.logical, cut.logical);
+            assert_eq!(cut.invoked, full.invoked[..prefix]);
+            assert_eq!(cut.decoded, physical);
+            assert_eq!(cut.skipped, (N - prefix) as u64);
+        }
+        for (cap, target) in [(1500, u64::MAX), (u64::MAX, 1500), (u64::MAX, 5000)] {
+            let full = run(&reader, &live, None, cap, target);
+            let cut = run(&reader, &live, Some(11), cap, target);
+            assert!(full.logical.count.is_err());
+            assert_eq!(cut.logical, full.logical);
+        }
+        // With all 1s the scanned and logical work counters are observable on
+        // failure. Compare the exact first overflowing admission inside the
+        // skipped suffix for both ledger dimensions.
+        for (limits, expected_limit, expected_requested) in [
+            (
+                SearchLimits::default()
+                    .with_max_segment_candidate_entries(1500)
+                    .unwrap(),
+                1500,
+                1501,
+            ),
+            (
+                SearchLimits::default()
+                    .with_max_total_candidate_bytes(1500 * TERM_POSTING_BYTES)
+                    .unwrap(),
+                1500 * TERM_POSTING_BYTES,
+                1501 * TERM_POSTING_BYTES,
+            ),
+        ] {
+            let full = run_with_limits(&reader, &live, None, u64::MAX, u64::MAX, &limits);
+            let cut = run_with_limits(&reader, &live, Some(11), u64::MAX, u64::MAX, &limits);
+            let expected = SearchError::ResourceLimit {
+                limit: expected_limit,
+                requested: expected_requested,
+            };
+            assert_eq!(cut.logical.count, Err(format!("{expected:?}")));
+            assert_eq!(cut.logical, full.logical);
+        }
+        let mut masked = live;
+        masked[N - 2] = false;
+        let full = run(&reader, &masked, None, u64::MAX, u64::MAX);
+        let cut = run(&reader, &masked, Some(11), u64::MAX, u64::MAX);
+        assert_eq!(cut.logical, full.logical);
+        assert_eq!(cut.invoked, full.invoked);
+        assert_eq!(cut.skipped, 0);
+        assert_eq!(cut.decoded, N as u64);
+    }
+
+    #[test]
+    fn certified_unit_prefix_requires_all_positive_frequencies_to_be_one() {
+        const N: usize = 4096;
+        let postings = support::fixture_postings(support::STRICT_FAMILY, N);
+        let reader = warm_reader(&postings);
+        let live = vec![true; N];
+        let full = run(&reader, &live, None, u64::MAX, u64::MAX);
+        let cut = run(&reader, &live, Some(11), u64::MAX, u64::MAX);
+        assert_eq!(cut.logical, full.logical);
+        assert_eq!(cut.invoked, full.invoked);
+        assert_eq!(cut.skipped, 0);
+        assert_eq!(cut.decoded, N as u64);
     }
 }

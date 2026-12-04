@@ -224,6 +224,11 @@ pub struct SegmentOrdinalMap<'a> {
 }
 
 impl SegmentOrdinalMap<'_> {
+    /// Every physical document ordinal in this segment translates to itself.
+    pub(crate) fn has_identity_ranks(&self, document_count: u64) -> bool {
+        matches!(self.map.payload, MapPayload::Identity { terms } if terms == document_count)
+    }
+
     /// Translate one segment-local ordinal into the snapshot-wide numeric space.
     ///
     /// # Errors

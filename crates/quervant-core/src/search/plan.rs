@@ -155,8 +155,8 @@ pub(crate) fn compile(
     let mut compiler = Compiler {
         schema,
         registry,
-        codec,
-        bindings,
+        codec: &codec,
+        bindings: &bindings,
         search_limits,
         analysis_limits,
         cancel,
@@ -188,7 +188,7 @@ pub(crate) fn compile(
         leaves: compiler.leaves,
         positive_leaf_indices,
         scoring_field_ids,
-        codec: compiler.codec,
+        codec,
     })
 }
 
@@ -272,8 +272,8 @@ pub(crate) fn compile_lexical_leaf(
     query: &Query,
     schema: &Schema,
     registry: &AnalyzerRegistry,
-    codec: CodecSchema,
-    bindings: SchemaAnalyzerBindings,
+    codec: &CodecSchema,
+    bindings: &SchemaAnalyzerBindings,
     search_limits: &SearchLimits,
     analysis_limits: &AnalysisLimits,
     cancel: &dyn Cancellation,
@@ -312,8 +312,8 @@ pub(crate) fn compile_lexical_leaf(
 struct Compiler<'a> {
     schema: &'a Schema,
     registry: &'a AnalyzerRegistry,
-    codec: CodecSchema,
-    bindings: SchemaAnalyzerBindings,
+    codec: &'a CodecSchema,
+    bindings: &'a SchemaAnalyzerBindings,
     search_limits: &'a SearchLimits,
     analysis_limits: &'a AnalysisLimits,
     cancel: &'a dyn Cancellation,

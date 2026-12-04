@@ -2283,6 +2283,21 @@ impl DocFreqPostingsReader<'_> {
             && !self.inner.finished
     }
 
+    /// Exact logical length of an eligible unit-frequency posting list. The
+    /// frozen, completed validation belongs to these immutable bytes and these
+    /// segment limits, including the stream ends and the positive frequencies.
+    /// Their sum can equal the posting count only if every frequency is one.
+    /// Require the effective-live view to describe this exact physical domain.
+    pub(crate) fn certified_unit_frequency_count(&self, physical_docs: usize) -> Option<u64> {
+        const MIN_ORDERED_POSTINGS: u64 = 4096;
+        let count = self.inner.posting_doc_count;
+        (count >= MIN_ORDERED_POSTINGS
+            && self.is_certified_for_streaming()
+            && self.inner.segment_doc_count == u64::try_from(physical_docs).ok()?
+            && self.inner.freq_total == count)
+            .then_some(count)
+    }
+
     /// Return the next `(doc_id, freq)` pair without materializing occurrences.
     ///
     /// Ordinary traversal parses and validates all positional fields before

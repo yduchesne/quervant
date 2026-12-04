@@ -240,6 +240,42 @@ fn p06_different_snapshot_rejected() {
     ));
 }
 
+#[test]
+fn stale_cursor_precedes_lexical_compilation_cancellation() {
+    use quervant_core::contract::error::{InvalidQueryReason, QueryError};
+
+    let index = committed(tie_docs());
+    let first = index.snapshot();
+    let sort = Sort::new(vec![SortField::new("n", SortDirection::Asc)]);
+    let query = Query::Term {
+        field: "host".into(),
+        value: FieldValue::Keyword("h1".into()),
+    };
+    let page = run(&index, &first, query.clone(), sort.clone(), 1, None);
+    let cursor = page.next_cursor.expect("multiple h1 documents");
+    let second = index.snapshot();
+    let cancel = CancellationFlag::new();
+    cancel.cancel();
+    let mut request = UnifiedRequest::new(query, TopK::new(1).unwrap());
+    request.sort = sort;
+    request.after = Some(cursor);
+
+    let schema = schema();
+    let registry = registry();
+    let searcher = UnifiedSearcher::new(&second, &schema, &registry, SearchLimits::default());
+    assert!(matches!(
+        searcher.search(&request, &Budgets::new(), &cancel),
+        Err(SearchError::Query(QueryError::InvalidQuery(
+            InvalidQueryReason::CursorPitMismatch
+        )))
+    ));
+    request.after = None;
+    assert!(matches!(
+        searcher.search(&request, &Budgets::new(), &cancel),
+        Err(SearchError::Cancelled)
+    ));
+}
+
 // P07 — changed query or sort fingerprint is rejected.
 #[test]
 fn p07_changed_query_or_sort_rejected() {
