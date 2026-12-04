@@ -14,6 +14,9 @@ use crate::contract::{MissingValuePosition, QueryDemand, SortDirection, SortFiel
 use crate::index::Index;
 use crate::segment::SegmentLimits;
 
+#[path = "perf07h_tests/review_cases.rs"]
+mod review_cases;
+
 const COMMON: &str = "common";
 
 fn h_limits_with(block_docs: u32) -> crate::index::IndexLimits {
@@ -413,7 +416,7 @@ fn collect_h_with(
         ),
         other => panic!("unplanned private demand {other:?}"),
     };
-    HRun {
+    let run = HRun {
         result,
         work: meter.total_used(),
         scanned: meter.scanned_used(),
@@ -429,7 +432,34 @@ fn collect_h_with(
         h_preparations: perf07h_observation::ordinary_preparations(),
         h_proven_loser_attempts: perf07h_observation::proven_loser_attempts(),
         h_pruned_doc_ids: perf07h_observation::pruned_doc_ids(),
+    };
+    if precharge_global > 0 {
+        // The observer above captures the real post-collection heap and fork ledger.
+        // The harness owns both the heap charges and the independent incoming bytes.
+        for entry in heap.drain() {
+            budget
+                .release_global_bytes(entry.charge)
+                .expect("release retained candidate");
+        }
+        assert_eq!(
+            budget.global_bytes(),
+            precharge_global,
+            "only incoming bytes remain"
+        );
+        budget
+            .release_global_bytes(precharge_global)
+            .expect("release incoming reservation");
+        assert_eq!(
+            (
+                budget.segment_entries(),
+                budget.segment_bytes(),
+                budget.global_bytes()
+            ),
+            (0, 0, 0),
+            "all owned reservations released"
+        );
     }
+    run
 }
 
 fn paid_ids(response: &UnifiedResponse) -> Vec<usize> {
@@ -471,7 +501,14 @@ fn assert_page(
         assert_eq!(hit.fields, oracle_projection(expected[offset]));
     }
     assert_eq!(response.next_cursor.is_some(), !expected.is_empty());
-    let _ = snapshot;
+    if let Some(token) = &response.next_cursor {
+        assert_eq!(token.snapshot_binding(), snapshot.binding_id());
+        assert_eq!(
+            token.last_key(),
+            &response.hits.last().expect("last hit").key
+        );
+        assert_eq!(token.last_score(), None);
+    }
 }
 
 #[test]
@@ -502,6 +539,16 @@ fn perf07h_q01_pruning_and_complete_response_parity() {
                     assert_eq!(on.observations.physical_rows, 512);
                     assert_eq!(on.observations.decoder_next_calls, 513);
                     assert_eq!(on.observations.terminal_eofs, 1);
+                    assert_eq!(on.h_block_decisions, 4);
+                    assert_eq!(
+                        on.observations.primary_preflight_bytes.iter().max(),
+                        Some(&65536)
+                    );
+                    assert_eq!(on.ledger_receipts, off.ledger_receipts);
+                    assert_eq!(
+                        (on.work, on.scanned, on.total_hits),
+                        (off.work, off.scanned, off.total_hits)
+                    );
                     assert_eq!(on.h_pruned_rows, 128, "positive prunes");
                     assert_eq!(on.h_rejected_blocks, 1, "one strictly losing block");
                     assert_eq!(on.h_preparations, 512 - 128);
@@ -565,31 +612,7 @@ fn perf07h_q01_pruning_and_complete_response_parity() {
             reverse_eleven.iter().copied().collect()
         );
     });
-    // Public parity for the fixed positive rows.
-    let registry = AnalyzerRegistry::builtin();
-    let searcher = UnifiedSearcher::new(&snapshot, &schema, &registry, SearchLimits::default());
-    for demand in [QueryDemand::NoScores, QueryDemand::Legacy] {
-        for (sort_field, direction) in [
-            ("rank", SortDirection::Asc),
-            ("rank_rev", SortDirection::Desc),
-        ] {
-            let request = positive_request(sort_field, direction, demand, 10);
-            let on = searcher
-                .search(&request, &Budgets::new(), &NeverCancel)
-                .expect("public H-on");
-            assert_page(&on, &snapshot, None, 512, &first_eleven[..10]);
-            let off = {
-                let _disabled = perf07h_observation::DisableGuard::arm();
-                searcher
-                    .search(&request, &Budgets::new(), &NeverCancel)
-                    .expect("public H-off")
-            };
-            assert_eq!(on, off, "whole-response parity {sort_field} {demand:?}");
-            if demand == QueryDemand::NoScores {
-                assert!(on.hits.iter().all(|hit| hit.score.is_none()));
-            }
-        }
-    }
+    review_cases::positive_pages(&snapshot, &schema);
 }
 
 fn snapshot_with_masks(
@@ -801,19 +824,7 @@ fn perf07h_q02_threshold_ties_and_state_fallbacks() {
             let registry = AnalyzerRegistry::builtin();
             let searcher =
                 UnifiedSearcher::new(&snapshot, &schema, &registry, SearchLimits::default());
-            let response = searcher
-                .search(&request, &Budgets::new(), &NeverCancel)
-                .expect("equal-bound response");
-            assert_eq!(response.hits[0].key.as_str(), "aa-00000");
-            assert_eq!(
-                response
-                    .next_cursor
-                    .as_ref()
-                    .expect("lookahead")
-                    .last_key()
-                    .as_str(),
-                "aa-00000"
-            );
+            review_cases::assert_first_and_next(&searcher, &request, "aa-00000", "aa-00001", 131);
         }
     }
     // Q02.3 — literal MissingFirst/MissingLast orders; Null is distinct.
@@ -907,11 +918,16 @@ fn perf07h_q02_threshold_ties_and_state_fallbacks() {
                 for direction in [SortDirection::Asc, SortDirection::Desc] {
                     let request =
                         keyword_request("p", "rank", direction, position, QueryDemand::NoScores, 1);
+                    let a_is_best = match &a_state {
+                        FieldValues::Single(_) => direction == SortDirection::Asc,
+                        _ => position == MissingValuePosition::First,
+                    };
                     let generous = pf_limits(u64::MAX, u64::MAX, u64::MAX, u64::MAX);
                     with_prepared_strict(&snapshot, &schema, &request, generous, |prepared| {
                         let run =
                             collect_h(prepared, QueryDemand::NoScores, generous, &NeverCancel);
                         assert!(run.result.is_ok());
+                        assert_eq!(run.h_pruned_rows, if a_is_best { 129 } else { 0 });
                     });
                     let registry = AnalyzerRegistry::builtin();
                     let searcher = UnifiedSearcher::new(
@@ -920,61 +936,19 @@ fn perf07h_q02_threshold_ties_and_state_fallbacks() {
                         &registry,
                         SearchLimits::default(),
                     );
-                    let response = searcher
-                        .search(&request, &Budgets::new(), &NeverCancel)
-                        .expect("class response");
-                    let best = response.hits[0].key.as_str().to_owned();
-                    let lookahead = response
-                        .next_cursor
-                        .as_ref()
-                        .expect("lookahead")
-                        .last_key()
-                        .as_str()
-                        .to_owned();
-                    let a_is_best = match (&a_state, direction, position) {
-                        (FieldValues::Single(_), SortDirection::Asc, _) => true,
-                        (FieldValues::Single(_), SortDirection::Desc, _) => false,
-                        (_, _, MissingValuePosition::First) => true,
-                        (_, _, MissingValuePosition::Last) => false,
-                    };
-                    let (first, second) = if a_is_best {
-                        ("aa-00000".to_owned(), "aa-00001".to_owned())
+                    let (first, next) = if a_is_best {
+                        ("aa-00000", "aa-00001")
                     } else {
-                        ("bb-00000".to_owned(), "bb-00001".to_owned())
+                        ("bb-00000", "bb-00001")
                     };
-                    assert_eq!(best, first, "{a_state:?} {direction:?} {position:?}");
-                    assert_eq!(lookahead, first, "cursor boundary is the last returned hit");
-                    let _ = second;
+                    review_cases::assert_first_and_next(&searcher, &request, first, next, 131);
                 }
             }
         }
     }
+    review_cases::losing_decode_errors();
 }
 
-fn sparse_snapshot_masked(
-    dead: &[usize],
-    block_docs: u32,
-) -> std::sync::Arc<crate::index::ReaderSnapshot> {
-    let limits = segment_limits(block_docs);
-    let part = build_segment_bytes(limits, sparse_segment_document, 512);
-    let mut mask = vec![true; 512];
-    for id in dead {
-        mask[*id] = false;
-    }
-    snapshot_with_masks(vec![part], vec![Some(std::sync::Arc::new(mask))], limits)
-}
-
-fn h512_snapshot_masked(dead: &[usize]) -> std::sync::Arc<crate::index::ReaderSnapshot> {
-    let limits = segment_limits(128);
-    let part = build_segment_bytes(limits, h_segment_document, 512);
-    let mut mask = vec![true; 512];
-    for id in dead {
-        mask[*id] = false;
-    }
-    snapshot_with_masks(vec![part], vec![Some(std::sync::Arc::new(mask))], limits)
-}
-
-/// Q03: sparse boundaries, masks and block-size geometry.
 #[test]
 fn perf07h_q03_sparse_geometry_and_masks() {
     let sparse_eleven = [256usize, 126, 258, 124, 260, 122, 262, 120, 264, 118, 116];
@@ -1024,6 +998,7 @@ fn perf07h_q03_sparse_geometry_and_masks() {
                 .search(&request, &Budgets::new(), &NeverCancel)
                 .expect("sparse public");
             assert_page(&response, &snapshot, None, 256, sparse_ten);
+            review_cases::public_parity(&searcher, &request, &response);
             let materialized = {
                 let _control = execute::perf07f_observation::ForceMaterializedGuard::arm();
                 searcher
@@ -1043,7 +1018,7 @@ fn perf07h_q03_sparse_geometry_and_masks() {
         ),
         (vec![128usize, 130], 254, 1277, 62),
     ] {
-        let snapshot = sparse_snapshot_masked(&dead, 128);
+        let snapshot = review_cases::committed_mask(true, &dead);
         let schema = h_schema();
         let request = positive_request("rank", SortDirection::Asc, QueryDemand::NoScores, 10);
         let generous = pf_limits(u64::MAX, u64::MAX, u64::MAX, u64::MAX);
@@ -1055,17 +1030,25 @@ fn perf07h_q03_sparse_geometry_and_masks() {
             assert_eq!(run.work, work);
             assert_eq!(run.h_pruned_rows, prunes);
             assert_eq!(run.h_preparations, total as usize - prunes);
+            review_cases::mask_accounting(prepared, &run, 256, total);
         });
         let registry = AnalyzerRegistry::builtin();
         let searcher = UnifiedSearcher::new(&snapshot, &schema, &registry, SearchLimits::default());
         let response = searcher
             .search(&request, &Budgets::new(), &NeverCancel)
             .expect("masked sparse");
-        assert_page(&response, &snapshot, None, total, sparse_ten);
+        assert_page(
+            &response,
+            &snapshot,
+            snapshot.generation(),
+            total,
+            sparse_ten,
+        );
+        review_cases::public_parity(&searcher, &request, &response);
     }
     // Q03.3 — H512 masked best-valued id: bounds are not tightened.
     {
-        let snapshot = h512_snapshot_masked(&[256]);
+        let snapshot = review_cases::committed_mask(false, &[256]);
         let schema = h_schema();
         let request = positive_request("rank", SortDirection::Asc, QueryDemand::NoScores, 10);
         let generous = pf_limits(u64::MAX, u64::MAX, u64::MAX, u64::MAX);
@@ -1076,16 +1059,18 @@ fn perf07h_q03_sparse_geometry_and_masks() {
             assert_eq!(run.work, 2046);
             assert_eq!(run.h_pruned_rows, 128);
             assert_eq!(run.h_preparations, 383);
+            review_cases::mask_accounting(prepared, &run, 512, 511);
         });
         let registry = AnalyzerRegistry::builtin();
         let searcher = UnifiedSearcher::new(&snapshot, &schema, &registry, SearchLimits::default());
         let response = searcher
             .search(&request, &Budgets::new(), &NeverCancel)
             .expect("masked H512");
+        review_cases::public_parity(&searcher, &request, &response);
         assert_page(
             &response,
             &snapshot,
-            None,
+            snapshot.generation(),
             511,
             &[127usize, 126, 257, 125, 258, 124, 259, 123, 260, 122],
         );
@@ -1125,6 +1110,29 @@ fn perf07h_q03_sparse_geometry_and_masks() {
                 );
                 assert_eq!(run.total_hits, 256);
             });
+            let registry = AnalyzerRegistry::builtin();
+            let searcher =
+                UnifiedSearcher::new(&snapshot, &schema, &registry, SearchLimits::default());
+            let unmatched = searcher
+                .search(&request, &Budgets::new(), &NeverCancel)
+                .expect("unmatched state");
+            assert_page(&unmatched, &snapshot, None, 256, sparse_ten);
+            review_cases::public_parity(&searcher, &request, &unmatched);
+
+            let masked = review_cases::committed_shaped_mask(true, &[128], Some((128, shape)));
+            with_prepared_strict(&masked, &schema, &request, generous, |prepared| {
+                let run = collect_h(prepared, QueryDemand::NoScores, generous, &NeverCancel);
+                assert!(run.result.is_ok());
+                assert_eq!((run.h_pruned_rows, run.h_preparations), (0, 255));
+                assert_eq!(run.total_hits, 255);
+            });
+            let searcher =
+                UnifiedSearcher::new(&masked, &schema, &registry, SearchLimits::default());
+            let page = searcher
+                .search(&request, &Budgets::new(), &NeverCancel)
+                .expect("dead state");
+            assert_page(&page, &masked, masked.generation(), 255, sparse_ten);
+            review_cases::public_parity(&searcher, &request, &page);
         }
     }
     // Q03.5 — persisted block sizes 31 and 1024.
@@ -1140,6 +1148,11 @@ fn perf07h_q03_sparse_geometry_and_masks() {
             assert_eq!(run.h_rejected_blocks, 6);
             assert_eq!(run.h_pruned_rows, 92);
             assert_eq!(run.h_preparations, 164);
+            let rejected: Vec<_> = (0u64..512)
+                .step_by(2)
+                .filter(|id| [5, 6, 7, 9, 10, 11].contains(&(id / 31)))
+                .collect();
+            assert_eq!(run.h_pruned_doc_ids, rejected);
         });
         let registry = AnalyzerRegistry::builtin();
         let searcher = UnifiedSearcher::new(&snapshot, &schema, &registry, SearchLimits::default());
@@ -1147,6 +1160,7 @@ fn perf07h_q03_sparse_geometry_and_masks() {
             .search(&request, &Budgets::new(), &NeverCancel)
             .expect("size31");
         assert_page(&response, &snapshot, None, 256, sparse_ten);
+        review_cases::public_parity(&searcher, &request, &response);
         let snapshot = sparse512_with(1024);
         with_prepared_strict(&snapshot, &schema, &request, generous, |prepared| {
             let run = collect_h(prepared, QueryDemand::NoScores, generous, &NeverCancel);
@@ -1161,6 +1175,7 @@ fn perf07h_q03_sparse_geometry_and_masks() {
             .search(&request, &Budgets::new(), &NeverCancel)
             .expect("size1024");
         assert_page(&response, &snapshot, None, 256, sparse_ten);
+        review_cases::public_parity(&searcher, &request, &response);
     }
 }
 
@@ -1280,10 +1295,7 @@ fn perf07h_q04_duplicate_and_rank_space_preservation() {
                 duplicate_error(&run),
                 "duplicate live document key across segments"
             );
-            assert!(
-                run.h_proven_loser_attempts >= 1,
-                "proven-loser branch before the duplicate"
-            );
+            assert_eq!(run.h_proven_loser_attempts, 1);
             assert_eq!(run.h_pruned_rows, 0, "no successful prune before the error");
             assert_eq!((run.work, run.scanned), (393, 131));
             assert_eq!(run.observations.physical_rows, 131);
@@ -1308,7 +1320,12 @@ fn perf07h_q04_duplicate_and_rank_space_preservation() {
             assert_eq!(run.observations.tail_callbacks, 2, "A's tail only");
             assert_eq!(run.total_hits, 3);
             assert_eq!((run.heap_len, run.retained_global_bytes), (2, 230));
+            assert_eq!(
+                run.observations.primary_preflight_bytes.iter().max(),
+                Some(&16742)
+            );
             assert_two_segment_release(&run, 230, "duplicate release");
+            review_cases::duplicate_controls(prepared, generous, &run);
             // ExactSet refuses compact admission; H never decides and the
             // ordinary duplicate behavior is preserved.
             let exact = collect_h_with(
@@ -1353,11 +1370,12 @@ fn perf07h_q04_duplicate_and_rank_space_preservation() {
                 duplicate_error(&run),
                 "duplicate live document key across segments"
             );
-            assert!(run.h_proven_loser_attempts >= 1);
+            assert_eq!(run.h_proven_loser_attempts, 1);
             assert_eq!(run.h_pruned_rows, 0);
             assert_eq!(run.total_hits, 102);
             assert_eq!((run.heap_len, run.retained_global_bytes), (101, 11615));
             assert_two_segment_release(&run, 11615, "prefilter duplicate release");
+            review_cases::duplicate_controls(prepared, generous, &run);
         });
     }
     // Q04.3 — a forced fingerprint collision still compares the exact bytes.
@@ -1395,13 +1413,41 @@ fn perf07h_q04_duplicate_and_rank_space_preservation() {
             let response = searcher
                 .search(&request, &Budgets::new(), &NeverCancel)
                 .expect("collision response");
-            assert!(
-                response
-                    .hits
-                    .iter()
-                    .all(|hit| hit.key.as_str().starts_with("aa-"))
-            );
+            assert_eq!(response.total_hits, 230);
+            assert_eq!(response.hits.len(), k);
+            for (id, hit) in response.hits.iter().enumerate() {
+                assert_eq!(hit.key.as_str(), format!("aa-{id:05}"));
+                assert_eq!(hit.score, None);
+                assert_eq!(
+                    hit.fields,
+                    vec![
+                        ("p".to_owned(), common_text(1)),
+                        ("rank".to_owned(), keyword(&format!("r{id:06}"))),
+                        ("rank_rev".to_owned(), FieldValues::Absent),
+                    ]
+                );
+            }
+            review_cases::public_parity(&searcher, &request, &response);
+            let mut next = request.clone();
+            next.after = response.next_cursor;
+            assert!(next.after.is_some());
+            let next_page = searcher
+                .search(&next, &Budgets::new(), &NeverCancel)
+                .expect("collision lookahead");
+            assert_eq!(next_page.hits[0].key.as_str(), format!("aa-{k:05}"));
         }
+    }
+    // Controls restored: a new healthy owner admits compact identity again.
+    {
+        let clean = h512();
+        let schema = h_schema();
+        let request = positive_request("rank", SortDirection::Asc, QueryDemand::NoScores, 10);
+        let generous = pf_limits(u64::MAX, u64::MAX, u64::MAX, u64::MAX);
+        with_prepared_strict(&clean, &schema, &request, generous, |prepared| {
+            let run = collect_h(prepared, QueryDemand::NoScores, generous, &NeverCancel);
+            assert!(run.result.is_ok());
+            assert_eq!(run.h_pruned_rows, 128);
+        });
     }
     // Q04.4 — a segment-local ordinal 0 must be translated to shared rank 3.
     {
@@ -1436,26 +1482,12 @@ fn perf07h_q04_duplicate_and_rank_space_preservation() {
             let registry = AnalyzerRegistry::builtin();
             let searcher =
                 UnifiedSearcher::new(&snapshot, &schema, &registry, SearchLimits::default());
-            let response = searcher
-                .search(&request, &Budgets::new(), &NeverCancel)
-                .expect("rank-space response");
-            let expected = if direction == SortDirection::Asc {
-                ["a-000001", "a-000002"]
+            let (first, next) = if direction == SortDirection::Asc {
+                ("a-000001", "a-000002")
             } else {
-                ["b-000000", "b-000001"]
+                ("b-000000", "b-000001")
             };
-            let ids: Vec<&str> = response.hits.iter().map(|hit| hit.key.as_str()).collect();
-            assert_eq!(ids, vec![expected[0]], "{direction:?} page");
-            assert_eq!(
-                response
-                    .next_cursor
-                    .as_ref()
-                    .expect("cursor")
-                    .last_key()
-                    .as_str(),
-                expected[0],
-                "{direction:?} cursor"
-            );
+            review_cases::assert_first_and_next(&searcher, &request, first, next, 131);
         }
     }
 }
@@ -1474,239 +1506,67 @@ fn expect_resource_limit(result: &SearchResult<()>, limit: u64, requested: u64, 
     }
 }
 
-fn u257_k10_ids() -> Vec<usize> {
-    (118..=127).rev().collect()
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResourceRoute {
+    Bounded,
+    PruningDisabled,
+    Materialized,
 }
 
-/// Q05: exact limits, saved-failure precedence and recovery.
-#[test]
-fn perf07h_q05_resource_precedence_and_recovery() {
-    let snapshot = u257(false);
-    let schema = h_schema();
-    let request = positive_request("rank", SortDirection::Asc, QueryDemand::NoScores, 10);
-    let generous = pf_limits(u64::MAX, u64::MAX, u64::MAX, u64::MAX);
-    // L01-L08: each named refusal, H-on and H-off on the same prepared owners.
-    let rows: Vec<(&str, SearchLimits, u64, u64, u64, u64)> = vec![
+impl ResourceRoute {
+    const ALL: [Self; 3] = [Self::Bounded, Self::PruningDisabled, Self::Materialized];
+
+    fn run<T>(self, body: impl FnOnce() -> T) -> T {
+        let _disable = (self == Self::PruningDisabled).then(perf07h_observation::DisableGuard::arm);
+        let _materialize = (self == Self::Materialized)
+            .then(execute::perf07f_observation::ForceMaterializedGuard::arm);
+        body()
+    }
+}
+
+fn assert_resource_ledger(run: &HRun, entries: u64, bytes: u64, global: u64) {
+    use execute::perf07f_ledger_witness::Snapshot;
+    let after = Snapshot {
+        global_bytes: global,
+        ..Snapshot::default()
+    };
+    let before = Snapshot {
+        segment_entries: entries,
+        segment_bytes: bytes,
+        outstanding_entries: entries,
+        outstanding_bytes: bytes,
+        global_bytes: global,
+    };
+    assert_eq!(run.ledger_receipts, vec![(before, after)]);
+}
+
+fn assert_u257_public(
+    response: &UnifiedResponse,
+    snapshot: &crate::index::ReaderSnapshot,
+    demand: QueryDemand,
+    k: usize,
+) {
+    let prefix = if k == 100 {
+        "x".repeat(1016)
+    } else {
+        String::new()
+    };
+    let key = |id: usize| format!("{prefix}doc-{id:04}");
+    let score = (demand == QueryDemand::Legacy)
+        .then(|| crate::search::perf07f_support::bm25_oracle(1, 1, 257, 257, 257).to_bits());
+    assert_eq!(
         (
-            "L01",
-            pf_limits(256, u64::MAX, u64::MAX, u64::MAX),
-            256,
-            257,
-            514,
-            257,
+            response.total_hits,
+            response.generation,
+            response.view_ordinal
         ),
-        (
-            "L02",
-            pf_limits(513, u64::MAX, u64::MAX, u64::MAX),
-            513,
-            514,
-            771,
-            257,
-        ),
-        (
-            "L03",
-            pf_limits(770, u64::MAX, u64::MAX, u64::MAX),
-            770,
-            771,
-            771,
-            257,
-        ),
-        (
-            "L04",
-            pf_limits(u64::MAX, 4111, u64::MAX, u64::MAX),
-            4111,
-            4112,
-            514,
-            257,
-        ),
-        (
-            "L05",
-            pf_limits(u64::MAX, 16447, u64::MAX, u64::MAX),
-            16447,
-            16448,
-            771,
-            257,
-        ),
-        (
-            "L06",
-            pf_limits(u64::MAX, 32895, u64::MAX, u64::MAX),
-            32895,
-            32896,
-            771,
-            257,
-        ),
-        (
-            "L07",
-            pf_limits(u64::MAX, u64::MAX, 256, u64::MAX),
-            256,
-            257,
-            512,
-            256,
-        ),
-        (
-            "L08",
-            pf_limits(u64::MAX, u64::MAX, u64::MAX, 770),
-            770,
-            771,
-            514,
-            257,
-        ),
-    ];
-    with_prepared_strict(&snapshot, &schema, &request, generous, |prepared| {
-        for (label, limits, limit, requested, work, scanned) in &rows {
-            let on = collect_h(prepared, QueryDemand::NoScores, *limits, &NeverCancel);
-            expect_resource_limit(&on.result, *limit, *requested, label);
-            assert_eq!((on.work, on.scanned), (*work, *scanned), "{label}");
-            let off = {
-                let _disabled = perf07h_observation::DisableGuard::arm();
-                collect_h(prepared, QueryDemand::NoScores, *limits, &NeverCancel)
-            };
-            assert_eq!(
-                format!("{:?}", off.result),
-                format!("{:?}", on.result),
-                "{label} parity"
-            );
-            assert_eq!(
-                (off.work, off.scanned),
-                (on.work, on.scanned),
-                "{label} work parity"
-            );
-            assert_eq!(
-                off.ledger_receipts, on.ledger_receipts,
-                "{label} ledger parity"
-            );
-            // Immediate generous recovery on the same owners.
-            let recovered = collect_h(prepared, QueryDemand::NoScores, generous, &NeverCancel);
-            assert!(recovered.result.is_ok(), "{label} recovery");
-            assert_eq!(recovered.total_hits, 257);
-            assert_h_release(&recovered, 0, 0, "recovery");
-        }
-    });
-    // L10: a saved candidate error is superseded by each primary typed failure.
-    with_prepared_strict(&snapshot, &schema, &request, generous, |prepared| {
-        for (label, limits, limit, requested, ..) in &rows {
-            let _fault = execute::perf07f_observation::CandidateFaultGuard::arm(128);
-            let run = collect_h(prepared, QueryDemand::NoScores, *limits, &NeverCancel);
-            expect_resource_limit(&run.result, *limit, *requested, label);
-            assert_eq!(run.observations.candidate_faults, 1, "{label}");
-            let _ = (
-                run.observations.shared_candidate_attempts,
-                run.observations.shared_candidate_callbacks,
-            );
-        }
-        // Fault-only arm runs to the binder and then returns the saved error.
-        let _fault = execute::perf07f_observation::CandidateFaultGuard::arm(128);
-        let run = collect_h(prepared, QueryDemand::NoScores, generous, &NeverCancel);
-        assert!(
-            matches!(&run.result, Err(SearchError::CorruptIndex { detail })
-            if detail == execute::perf07f_observation::INJECTED_CANDIDATE_DETAIL)
-        );
-    });
-    // L09 — an explicitly owned incoming global reservation stays reserved.
-    with_prepared_strict(&snapshot, &schema, &request, generous, |prepared| {
-        for (bytes, limit, requested, work) in [
-            (4411u64, 4411u64, 4412u64, 514u64),
-            (16747, 16747, 16748, 771),
-            (33195, 33195, 33196, 771),
-        ] {
-            let cap = pf_limits(u64::MAX, bytes, u64::MAX, u64::MAX);
-            let run = collect_h_with(
-                prepared,
-                QueryDemand::NoScores,
-                cap,
-                &NeverCancel,
-                None,
-                300,
-            );
-            expect_resource_limit(&run.result, limit, requested, "L09");
-            assert_eq!(run.work, work);
-            assert_eq!(run.ledger_receipts.len(), 1);
-            assert_eq!(run.ledger_receipts[0].0.global_bytes, 300);
-            assert_eq!(run.ledger_receipts[0].1.global_bytes, 300);
-            assert_eq!(run.ledger_receipts[0].1.segment_entries, 0);
-            assert_eq!(run.ledger_receipts[0].1.segment_bytes, 0);
-            assert_eq!(run.ledger_receipts[0].1.outstanding_entries, 0);
-            assert_eq!(run.ledger_receipts[0].1.outstanding_bytes, 0);
-        }
-        let exact = pf_limits(u64::MAX, 33196, u64::MAX, u64::MAX);
-        let run = collect_h_with(
-            prepared,
-            QueryDemand::NoScores,
-            exact,
-            &NeverCancel,
-            None,
-            300,
-        );
-        assert!(run.result.is_ok(), "overall exact cap with incoming 300");
-        assert_eq!(run.total_hits, 257);
-        let recovery = collect_h_with(
-            prepared,
-            QueryDemand::NoScores,
-            generous,
-            &NeverCancel,
-            None,
-            300,
-        );
-        assert!(recovery.result.is_ok());
-        assert_eq!(recovery.ledger_receipts[0].1.global_bytes, 300);
-    });
-    // L11/L12: long-key K100 real candidate-byte refusal and complete recovery.
-    let long = u257(true);
-    let long_request = positive_request("rank", SortDirection::Asc, QueryDemand::NoScores, 100);
-    with_prepared_strict(&long, &schema, &long_request, generous, |prepared| {
-        let cap = pf_limits(u64::MAX, 32896, u64::MAX, u64::MAX);
-        let run = collect_h(prepared, QueryDemand::NoScores, cap, &NeverCancel);
-        expect_resource_limit(&run.result, 32896, 33930, "L11");
-        assert_eq!((run.work, run.scanned), (771, 257));
-        assert_eq!((run.heap_len, run.retained_global_bytes), (29, 32799));
-        assert_eq!(
-            (
-                run.observations.shared_candidate_attempts,
-                run.observations.shared_candidate_callbacks
-            ),
-            (30, 29)
-        );
-        assert_eq!(run.h_pruned_rows, 0, "heap never filled for K100");
-        let off = {
-            let _disabled = perf07h_observation::DisableGuard::arm();
-            collect_h(prepared, QueryDemand::NoScores, cap, &NeverCancel)
-        };
-        assert_eq!(format!("{:?}", off.result), format!("{:?}", run.result));
-        for (bytes, scanned, limit, requested) in [
-            (32896u64, 256u64, 256u64, 257u64),
-            (32895, u64::MAX, 32895, 32896),
-        ] {
-            let limits = pf_limits(u64::MAX, bytes, scanned, u64::MAX);
-            let run = collect_h(prepared, QueryDemand::NoScores, limits, &NeverCancel);
-            expect_resource_limit(&run.result, limit, requested, "L11 pair");
-        }
-        let recovered = collect_h(prepared, QueryDemand::NoScores, generous, &NeverCancel);
-        assert!(recovered.result.is_ok());
-        assert_eq!(recovered.total_hits, 257);
-        assert_eq!(
-            (recovered.heap_len, recovered.retained_global_bytes),
-            (101, 114231)
-        );
-        let ids: std::collections::BTreeSet<usize> =
-            recovered.heap_docs.iter().map(|id| *id as usize).collect();
-        assert_eq!(ids, (27..=127).collect());
-    });
-    // Complete public recovery for U257 K10.
-    let registry = AnalyzerRegistry::builtin();
-    let searcher = UnifiedSearcher::new(&snapshot, &schema, &registry, SearchLimits::default());
-    let response = searcher
-        .search(&request, &Budgets::new(), &NeverCancel)
-        .expect("public recovery");
-    assert_eq!(response.total_hits, 257);
-    assert_eq!(paid_ids(&response), u257_k10_ids());
-    for hit in &response.hits {
-        let id: usize = hit
-            .key
-            .as_str()
-            .strip_prefix("doc-")
-            .expect("doc key")
-            .parse()
-            .expect("id");
+        (257, None, 0)
+    );
+    assert!(response.aggregation.is_none());
+    assert_eq!(response.hits.len(), k);
+    for (offset, hit) in response.hits.iter().enumerate() {
+        assert_eq!(hit.key.as_str(), key(127 - offset));
+        assert_eq!(hit.score.map(f64::to_bits), score);
         assert_eq!(
             hit.fields,
             vec![
@@ -1716,21 +1576,401 @@ fn perf07h_q05_resource_precedence_and_recovery() {
                 ),
                 (
                     "rank".to_owned(),
-                    FieldValues::Single(FieldValue::Keyword(format!("r{:06}", 127 - id)))
+                    FieldValues::Single(FieldValue::Keyword(format!("r{offset:06}")))
                 ),
                 ("rank_rev".to_owned(), FieldValues::Absent),
             ]
         );
     }
-    assert!(response.hits.iter().all(|hit| hit.score.is_none()));
-    // Long-key public K100 recovery.
-    let searcher = UnifiedSearcher::new(&long, &schema, &registry, SearchLimits::default());
-    let response = searcher
-        .search(&long_request, &Budgets::new(), &NeverCancel)
-        .expect("long public recovery");
-    assert_eq!(response.total_hits, 257);
-    assert_eq!(response.hits.len(), 100);
-    assert!(response.hits.iter().all(|hit| hit.score.is_none()));
+    let cursor = response
+        .next_cursor
+        .as_ref()
+        .expect("one retained lookahead");
+    assert_eq!(cursor.snapshot_binding(), snapshot.binding_id());
+    assert_eq!(cursor.last_key().as_str(), key(128 - k));
+    assert_eq!(
+        cursor.last_sort_values(),
+        &[SortValue::Value(FieldValue::Keyword(format!(
+            "r{:06}",
+            k - 1
+        )))]
+    );
+    assert_eq!(cursor.last_score(), None);
+}
+
+fn assert_u257_private(run: &HRun, k: usize, global: u64) {
+    assert!(
+        run.result.is_ok(),
+        "healthy U257 collection: {:?}",
+        run.result
+    );
+    assert_eq!((run.work, run.scanned, run.total_hits), (771, 257, 257));
+    let (heap, bytes) = if k == 100 { (101, 114231) } else { (11, 1265) };
+    assert_eq!(
+        (run.heap_len, run.retained_global_bytes),
+        (heap, global + bytes)
+    );
+    let mut ids = run.heap_docs.clone();
+    ids.sort_unstable();
+    assert_eq!(ids, ((127 - k as u64)..=127).collect::<Vec<_>>());
+    assert_resource_ledger(run, 0, 0, global);
+    let o = &run.observations;
+    assert_eq!(
+        o.primary_preflight_bytes.iter().copied().max(),
+        Some(global + 32896)
+    );
+    assert_eq!((o.topk_admissions, o.materialized_leaf_entries), (1, 0));
+    assert_eq!(
+        (o.shared_candidate_attempts, o.shared_candidate_callbacks),
+        (257, 257)
+    );
+    assert_eq!(
+        (
+            o.physical_rows,
+            o.decoder_next_calls,
+            o.terminal_eofs,
+            o.primary_barriers
+        ),
+        (257, 258, 1, 1)
+    );
+    assert_eq!(
+        (
+            o.provisional_attempts,
+            o.provisional_callbacks,
+            o.tail_callbacks
+        ),
+        (256, 256, 1)
+    );
+    assert_eq!((o.completed_segments, o.candidate_faults), (1, 0));
+    assert_eq!((run.h_preparations, run.h_pruned_rows), (128, 129));
+    assert_eq!((run.h_block_decisions, run.h_rejected_blocks), (3, 2));
+}
+
+// Each failure leaves its scopes before calling this closure. The private arm reuses
+// the same immutable prepared inputs. The public entry point uses that same snapshot.
+fn with_u257_recovery(
+    snapshot: &crate::index::ReaderSnapshot,
+    schema: &Schema,
+    request: &UnifiedRequest,
+    body: impl FnOnce(&PreparedStrict<'_>, &dyn Fn(u64)),
+) {
+    let max_bytes = if request.top_k.limit == 100 {
+        1_000_000
+    } else {
+        u64::MAX
+    };
+    let generous = pf_limits(u64::MAX, max_bytes, u64::MAX, u64::MAX);
+    let registry = AnalyzerRegistry::builtin();
+    let searcher = UnifiedSearcher::new(snapshot, schema, &registry, generous);
+    with_prepared_strict(snapshot, schema, request, generous, |prepared| {
+        let public = || {
+            searcher
+                .search(request, &Budgets::new(), &NeverCancel)
+                .expect("public U257")
+        };
+        perf07f_observation::reset();
+        perf07h_observation::reset();
+        let reference = ResourceRoute::Materialized.run(public);
+        let materialized = perf07f_observation::snapshot();
+        assert_eq!(
+            (
+                materialized.topk_admissions,
+                materialized.materialized_leaf_entries
+            ),
+            (0, 1)
+        );
+        assert_eq!(
+            (
+                materialized.shared_candidate_attempts,
+                materialized.shared_candidate_callbacks
+            ),
+            (257, 257)
+        );
+        assert_eq!(perf07h_observation::pruned_rows(), 0);
+        assert_u257_public(&reference, snapshot, request.demand, request.top_k.limit);
+        let recover = |global| {
+            let run = collect_h_with(
+                prepared,
+                request.demand,
+                generous,
+                &NeverCancel,
+                None,
+                global,
+            );
+            assert_u257_private(&run, request.top_k.limit, global);
+            perf07f_observation::reset();
+            perf07h_observation::reset();
+            let response = public();
+            let bounded = perf07f_observation::snapshot();
+            assert_eq!(
+                (bounded.topk_admissions, bounded.materialized_leaf_entries),
+                (1, 0)
+            );
+            assert_eq!(
+                (
+                    bounded.candidate_faults,
+                    bounded.tail_callbacks,
+                    bounded.completed_segments
+                ),
+                (0, 1, 1)
+            );
+            assert_eq!(perf07h_observation::pruned_rows(), 129);
+            assert_u257_public(&response, snapshot, request.demand, request.top_k.limit);
+            assert_eq!(response, reference, "whole response including fingerprint");
+        };
+        body(prepared, &recover);
+    });
+}
+
+#[derive(Clone, Copy)]
+struct PrimaryRefusal {
+    id: &'static str,
+    limits: SearchLimits,
+    error: (u64, u64),
+    meter: (u64, u64),
+    before: (u64, u64),
+    next_eof: (u64, u64),
+}
+
+impl PrimaryRefusal {
+    fn check(self, run: &HRun, route: ResourceRoute, global: u64) {
+        expect_resource_limit(&run.result, self.error.0, self.error.1, self.id);
+        assert_eq!((run.work, run.scanned), self.meter, "{} {route:?}", self.id);
+        assert_resource_ledger(run, self.before.0, self.before.1, global);
+        let o = &run.observations;
+        assert_eq!((o.tail_callbacks, o.completed_segments), (0, 0));
+        if route == ResourceRoute::Materialized {
+            assert_eq!((o.topk_admissions, o.materialized_leaf_entries), (0, 1));
+            assert_eq!(
+                (
+                    o.shared_candidate_attempts,
+                    o.shared_candidate_callbacks,
+                    o.candidate_faults
+                ),
+                (0, 0, 0)
+            );
+        } else {
+            assert_eq!((o.topk_admissions, o.materialized_leaf_entries), (1, 0));
+            assert_eq!(o.physical_rows, 257);
+            assert_eq!((o.decoder_next_calls, o.terminal_eofs), self.next_eof);
+        }
+    }
+}
+
+/// Q05: exact limits, saved-failure precedence and complete same-owner recovery.
+#[test]
+fn perf07h_q05_resource_precedence_and_recovery() {
+    let short = u257(false);
+    let long = u257(true);
+    let schema = h_schema();
+    let max = u64::MAX;
+    let primary = [
+        (
+            "L01",
+            pf_limits(256, max, max, max),
+            (256, 257),
+            (514, 257),
+            (256, 4096),
+            (257, 0),
+        ),
+        (
+            "L02",
+            pf_limits(513, max, max, max),
+            (513, 514),
+            (771, 257),
+            (257, 4112),
+            (258, 1),
+        ),
+        (
+            "L03",
+            pf_limits(770, max, max, max),
+            (770, 771),
+            (771, 257),
+            (514, 16448),
+            (258, 1),
+        ),
+        (
+            "L04",
+            pf_limits(max, 4111, max, max),
+            (4111, 4112),
+            (514, 257),
+            (256, 4096),
+            (257, 0),
+        ),
+        (
+            "L05",
+            pf_limits(max, 16447, max, max),
+            (16447, 16448),
+            (771, 257),
+            (257, 4112),
+            (258, 1),
+        ),
+        (
+            "L06",
+            pf_limits(max, 32895, max, max),
+            (32895, 32896),
+            (771, 257),
+            (514, 16448),
+            (258, 1),
+        ),
+        (
+            "L07",
+            pf_limits(max, max, 256, max),
+            (256, 257),
+            (512, 256),
+            (256, 4096),
+            (257, 0),
+        ),
+        (
+            "L08",
+            pf_limits(max, max, max, 770),
+            (770, 771),
+            (514, 257),
+            (257, 4112),
+            (258, 1),
+        ),
+    ]
+    .map(
+        |(id, limits, error, meter, before, next_eof)| PrimaryRefusal {
+            id,
+            limits,
+            error,
+            meter,
+            before,
+            next_eof,
+        },
+    );
+    for demand in [QueryDemand::NoScores, QueryDemand::Legacy] {
+        let request = positive_request("rank", SortDirection::Asc, demand, 10);
+        with_u257_recovery(&short, &schema, &request, |prepared, recover| {
+            for row in primary {
+                for route in ResourceRoute::ALL {
+                    for paired in [false, true] {
+                        let run = route.run(|| {
+                            let _fault = paired.then(|| {
+                                execute::perf07f_observation::CandidateFaultGuard::arm(128)
+                            });
+                            collect_h(prepared, demand, row.limits, &NeverCancel)
+                        });
+                        row.check(&run, route, 0);
+                        if paired && route != ResourceRoute::Materialized {
+                            let o = &run.observations;
+                            assert_eq!(
+                                (
+                                    o.shared_candidate_attempts,
+                                    o.shared_candidate_callbacks,
+                                    o.candidate_faults
+                                ),
+                                (129, 128, 1)
+                            );
+                            assert_eq!(
+                                (o.provisional_attempts, o.provisional_callbacks),
+                                (129, 128)
+                            );
+                            assert!(o.candidate_error_saved);
+                        }
+                        recover(0);
+                    }
+                }
+            }
+            // With no later primary refusal, the exact saved error must surface.
+            for route in ResourceRoute::ALL {
+                let run = route.run(|| {
+                    let _fault = execute::perf07f_observation::CandidateFaultGuard::arm(128);
+                    collect_h(
+                        prepared,
+                        demand,
+                        pf_limits(max, max, max, max),
+                        &NeverCancel,
+                    )
+                });
+                assert_candidate_fault(&run);
+                assert_eq!((run.work, run.scanned), (771, 257));
+                assert_eq!(
+                    (
+                        run.observations.shared_candidate_attempts,
+                        run.observations.shared_candidate_callbacks,
+                        run.observations.candidate_faults
+                    ),
+                    (129, 128, 1)
+                );
+                assert_resource_ledger(&run, 0, 0, 0);
+                recover(0);
+            }
+            for (base, cap) in [(3, 4411), (4, 16747), (5, 33195)] {
+                let row = PrimaryRefusal {
+                    id: "L09",
+                    limits: pf_limits(max, cap, max, max),
+                    error: (cap, cap + 1),
+                    ..primary[base]
+                };
+                for route in ResourceRoute::ALL {
+                    let run = route.run(|| {
+                        collect_h_with(prepared, demand, row.limits, &NeverCancel, None, 300)
+                    });
+                    row.check(&run, route, 300);
+                    recover(300);
+                }
+            }
+            for (limits, global) in [
+                (pf_limits(771, max, max, max), 0),
+                (pf_limits(max, 32896, max, max), 0),
+                (pf_limits(max, max, 257, max), 0),
+                (pf_limits(max, max, max, 771), 0),
+                (pf_limits(max, 33196, max, max), 300),
+            ] {
+                for route in ResourceRoute::ALL {
+                    let run = route.run(|| {
+                        collect_h_with(prepared, demand, limits, &NeverCancel, None, global)
+                    });
+                    assert!(run.result.is_ok(), "{route:?}: {:?}", run.result);
+                    assert_eq!((run.work, run.scanned, run.total_hits), (771, 257, 257));
+                    assert_resource_ledger(&run, 0, 0, global);
+                    if route == ResourceRoute::Bounded {
+                        assert_u257_private(&run, 10, global);
+                    }
+                }
+            }
+        });
+        let request = positive_request("rank", SortDirection::Asc, demand, 100);
+        with_u257_recovery(&long, &schema, &request, |prepared, recover| {
+            for (cap, scanned, earlier) in [
+                (32896, max, None),
+                (32896, 256, Some(primary[6])),
+                (32895, max, Some(primary[5])),
+            ] {
+                for route in ResourceRoute::ALL {
+                    let run = route.run(|| {
+                        collect_h(
+                            prepared,
+                            demand,
+                            pf_limits(max, cap, scanned, max),
+                            &NeverCancel,
+                        )
+                    });
+                    let o = &run.observations;
+                    if let Some(primary) = earlier {
+                        primary.check(&run, route, 0);
+                    } else {
+                        expect_resource_limit(&run.result, 32896, 33930, "L11");
+                        assert_eq!((run.work, run.scanned), (771, 257));
+                        assert_resource_ledger(&run, 0, 0, 0);
+                        assert_eq!((o.tail_callbacks, o.completed_segments), (0, 0));
+                    }
+                    if earlier.is_none() || route != ResourceRoute::Materialized {
+                        assert_eq!(
+                            (o.shared_candidate_attempts, o.shared_candidate_callbacks),
+                            (30, 29)
+                        );
+                        assert_eq!(o.candidate_preflight_bytes.last(), Some(&33930));
+                        assert_eq!((run.heap_len, run.retained_global_bytes), (29, 32799));
+                        assert_eq!(run.h_pruned_rows, 0);
+                    }
+                    recover(0);
+                }
+            }
+        });
+    }
 }
 
 fn traced_arm(
@@ -1749,6 +1989,93 @@ fn traced_arm(
     (run, phase_of(&trace))
 }
 
+fn assert_candidate_fault(run: &HRun) {
+    assert!(
+        matches!(&run.result, Err(SearchError::CorruptIndex { detail })
+        if detail == execute::perf07f_observation::INJECTED_CANDIDATE_DETAIL)
+    );
+}
+
+fn assert_phase_completion(run: &HRun, reached_binder: bool) {
+    let o = &run.observations;
+    let binders = o
+        .segment_events
+        .iter()
+        .filter(|event| **event == (257, perf07f_observation::SegmentEvent::BinderRan))
+        .count();
+    assert_eq!(binders, usize::from(reached_binder));
+    assert_eq!((o.tail_callbacks, o.completed_segments), (0, 0));
+    if reached_binder {
+        assert_eq!(
+            (
+                o.physical_rows,
+                o.decoder_next_calls,
+                o.terminal_eofs,
+                o.primary_barriers
+            ),
+            (257, 258, 1, 1)
+        );
+        assert_eq!((run.work, run.scanned), (771, 257));
+        assert_h_release(run, 0, 0, "complete primary");
+    } else {
+        assert_eq!(
+            (
+                o.physical_rows,
+                o.decoder_next_calls,
+                o.terminal_eofs,
+                o.primary_barriers
+            ),
+            (256, 257, 0, 0)
+        );
+        assert_eq!((run.work, run.scanned), (512, 256));
+        assert_h_release(run, 256, 4096, "before Decoder257");
+    }
+}
+
+// This is a schedule derived from the fixture, independent of the observed phase,
+// decoded-row counters, ledger or healthy trace. Each charged row costs two work
+// units. The 256-unit meter polls between the scan charge and leaf reservation.
+fn assert_u257_cancel_point(run: &HRun, target: u64, phase: execute::perf07f_phase::Phase) {
+    use execute::perf07f_phase::Phase;
+    if target == 1 {
+        assert_eq!(phase, Phase::Other);
+        assert!(
+            run.ledger_receipts.is_empty(),
+            "geo setup precedes the primary ledger"
+        );
+        assert_eq!(
+            (run.work, run.scanned, run.observations.topk_admissions),
+            (0, 0, 0)
+        );
+        return;
+    }
+    let (expected_phase, entries, work, scanned) = match target {
+        2 => (Phase::Other, 0, 0, 0),
+        3..=130 => {
+            let rows = target - 3;
+            (Phase::Decoder(rows + 1), rows, 2 * rows, rows)
+        }
+        131 => (Phase::Other, 127, 256, 128),
+        132..=259 => {
+            let rows = target - 4;
+            (Phase::Decoder(rows + 1), rows, 2 * rows, rows)
+        }
+        260 => (Phase::Other, 255, 512, 256),
+        261 => (Phase::Decoder(257), 256, 512, 256),
+        262 => (Phase::Decoder(258), 257, 514, 257),
+        // The verified 257-row live slice is one examination chunk (three polls).
+        263..=265 => (Phase::Other, 257, 514, 257),
+        // N is charged before the next meter poll, then the M membership loop runs.
+        266..=524 => (Phase::Other, 257, 771, 257),
+        // Target 527 is never reached. Its last observed poll is binder poll 526.
+        525..=527 => (Phase::ReadyBinder, 0, 771, 257),
+        _ => panic!("unplanned U257 target {target}"),
+    };
+    assert_eq!(phase, expected_phase, "target {target}");
+    assert_eq!((run.work, run.scanned), (work, scanned), "target {target}");
+    assert_h_release(run, entries, entries * 16, "C04");
+}
+
 /// Q06: precise cancellation, binder and held-tail ordering.
 #[test]
 fn perf07h_q06_cancellation_binder_and_tail() {
@@ -1757,192 +2084,146 @@ fn perf07h_q06_cancellation_binder_and_tail() {
     let generous = pf_limits(u64::MAX, u64::MAX, u64::MAX, u64::MAX);
     for demand in [QueryDemand::NoScores, QueryDemand::Legacy] {
         let request = positive_request("rank", SortDirection::Asc, demand, 10);
-        with_prepared_strict(&snapshot, &schema, &request, generous, |prepared| {
-            let (healthy_on, on_trace) = traced_arm(prepared, demand, generous, u64::MAX);
-            assert!(healthy_on.result.is_ok());
-            let (healthy_off, off_trace) = {
-                let _disabled = perf07h_observation::DisableGuard::arm();
-                traced_arm(prepared, demand, generous, u64::MAX)
-            };
+        with_u257_recovery(&snapshot, &schema, &request, |prepared, recover| {
+            let (healthy, baseline) = traced_arm(prepared, demand, generous, u64::MAX);
+            assert_u257_private(&healthy, 10, 0);
+            let (healthy_off, off_trace) = ResourceRoute::PruningDisabled
+                .run(|| traced_arm(prepared, demand, generous, u64::MAX));
             assert!(healthy_off.result.is_ok());
-            assert_eq!(on_trace, off_trace, "identical poll/phase trace");
-            assert_eq!(on_trace.len(), 526, "exact private poll count");
-            let decoder: Vec<u64> = on_trace
-                .iter()
-                .filter(|(_, phase)| *phase == execute::perf07f_phase::Phase::Decoder(257))
-                .map(|(poll, _)| *poll)
-                .collect();
-            assert_eq!(decoder, vec![261], "Decoder257 absolute poll");
-            let binder: Vec<u64> = on_trace
-                .iter()
-                .filter(|(_, phase)| *phase == execute::perf07f_phase::Phase::ReadyBinder)
-                .map(|(poll, _)| *poll)
-                .collect();
-            assert_eq!(binder, vec![525, 526], "both Ready binder polls");
-            // C01 — saved candidate error after the binder.
-            {
-                let _fault = execute::perf07f_observation::CandidateFaultGuard::arm(128);
-                let run = collect_h(prepared, demand, generous, &NeverCancel);
-                assert!(
-                    matches!(&run.result, Err(SearchError::CorruptIndex { detail })
-                    if detail == execute::perf07f_observation::INJECTED_CANDIDATE_DETAIL)
-                );
-                assert_eq!(
-                    (
-                        run.observations.shared_candidate_attempts,
-                        run.observations.shared_candidate_callbacks
-                    ),
-                    (129, 128)
-                );
-                assert_eq!(run.observations.candidate_faults, 1);
-                assert_eq!(run.total_hits, 129);
-                assert_eq!((run.work, run.scanned), (771, 257));
-                assert_eq!(
-                    (
-                        run.observations.physical_rows,
-                        run.observations.decoder_next_calls,
-                        run.observations.terminal_eofs,
-                        run.observations.primary_barriers
-                    ),
-                    (257, 258, 1, 1)
-                );
-                assert_h_release(&run, 0, 0, "C01");
-                assert_eq!(run.observations.tail_callbacks, 0);
-                assert_eq!(run.observations.completed_segments, 0);
-            }
-            // C02 — cancellation at Decoder257 wins over the saved error.
-            {
-                let _fault = execute::perf07f_observation::CandidateFaultGuard::arm(128);
-                let (run, _trace) = traced_arm(prepared, demand, generous, 261);
-                assert!(matches!(run.result, Err(SearchError::Cancelled)));
-                assert_eq!((run.work, run.scanned), (512, 256));
-                assert_eq!(
-                    (
-                        run.observations.physical_rows,
-                        run.observations.decoder_next_calls
-                    ),
-                    (256, 257)
-                );
-                assert_eq!(run.observations.terminal_eofs, 0);
-                assert_eq!(run.observations.primary_barriers, 0);
-                assert_h_release(&run, 256, 4096, "C02");
-                assert_eq!(
-                    (
-                        run.observations.shared_candidate_attempts,
-                        run.observations.shared_candidate_callbacks
-                    ),
-                    (129, 128)
-                );
-            }
-            // C03 — cancellation at either real binder poll wins.
-            for target in [525u64, 526] {
-                let _fault = execute::perf07f_observation::CandidateFaultGuard::arm(128);
-                let (run, _trace) = traced_arm(prepared, demand, generous, target);
-                assert!(
-                    matches!(run.result, Err(SearchError::Cancelled)),
-                    "{target}"
-                );
-                assert_eq!((run.work, run.scanned), (771, 257));
-                assert_h_release(&run, 0, 0, "C03");
-                assert_eq!(run.observations.tail_callbacks, 0);
-                assert_eq!(run.observations.completed_segments, 0);
-            }
-            // C04 — exhaustive absolute targets 1..=527, H-on and H-off.
-            for target in 1..=527u64 {
-                let (on, on_trace) = {
-                    let _fault = execute::perf07f_observation::CandidateFaultGuard::arm(128);
+            assert_eq!(off_trace, baseline);
+            assert_eq!(baseline.len(), 526);
+            let ordinals = |phase| {
+                baseline
+                    .iter()
+                    .filter_map(|&(n, p)| (p == phase).then_some(n))
+                    .collect::<Vec<_>>()
+            };
+            use execute::perf07f_phase::Phase;
+            assert_eq!(ordinals(Phase::Decoder(257)), [261]);
+            assert_eq!(ordinals(Phase::ReadyBinder), [525, 526]);
+
+            let arm = |route: ResourceRoute, doc, target| {
+                route.run(|| {
+                    let _fault = execute::perf07f_observation::CandidateFaultGuard::arm(doc);
                     traced_arm(prepared, demand, generous, target)
+                })
+            };
+            // C01–C03 and C05–C06 run on both bounded controls. Each recovery
+            // executes after the injection and route guards have both dropped.
+            for (doc, target) in [
+                (128, u64::MAX),
+                (128, 261),
+                (128, 525),
+                (128, 526),
+                (256, u64::MAX),
+                (256, 525),
+                (256, 526),
+            ] {
+                for route in [ResourceRoute::Bounded, ResourceRoute::PruningDisabled] {
+                    let (run, trace) = arm(route, doc, target);
+                    let reached_binder = target != 261;
+                    assert_phase_completion(&run, reached_binder);
+                    let o = &run.observations;
+                    let length = target.min(526) as usize;
+                    assert_eq!(trace, baseline[..length]);
+                    if target == u64::MAX {
+                        assert_candidate_fault(&run);
+                    } else {
+                        assert!(matches!(run.result, Err(SearchError::Cancelled)));
+                    }
+                    let (attempts, callbacks, faults, provisional_attempts, provisional_callbacks) =
+                        if doc == 128 {
+                            (129, 128, 1, 129, 128)
+                        } else if target == u64::MAX {
+                            (257, 256, 1, 256, 256)
+                        } else {
+                            (256, 256, 0, 256, 256)
+                        };
+                    assert_eq!(
+                        (
+                            o.shared_candidate_attempts,
+                            o.shared_candidate_callbacks,
+                            o.candidate_faults
+                        ),
+                        (attempts, callbacks, faults)
+                    );
+                    assert_eq!(
+                        (o.provisional_attempts, o.provisional_callbacks),
+                        (provisional_attempts, provisional_callbacks)
+                    );
+                    assert_eq!(run.total_hits, attempts);
+                    assert_eq!(o.candidate_error_saved, doc == 128);
+                    if doc == 256 && route == ResourceRoute::Bounded {
+                        assert_eq!((run.h_preparations, run.h_pruned_rows), (128, 128));
+                    }
+                    recover(0);
+                }
+            }
+
+            // C04. Keep the complete receipt from each independent arm. Check
+            // it immediately, recover on the very same owners, then compare.
+            for target in 1..=527 {
+                let measured = |route| {
+                    let (run, trace) = arm(route, 128, target);
+                    let length = target.min(526) as usize;
+                    assert_eq!(trace, baseline[..length], "target {target}");
+                    if target <= 526 {
+                        assert!(matches!(run.result, Err(SearchError::Cancelled)));
+                    } else {
+                        assert_candidate_fault(&run);
+                    }
+                    let o = &run.observations;
+                    assert_eq!((o.tail_callbacks, o.completed_segments), (0, 0));
+                    assert_u257_cancel_point(&run, target, trace.last().expect("observed poll").1);
+                    recover(0);
+                    (run, trace)
                 };
-                let (off, off_trace) = {
-                    let _disabled = perf07h_observation::DisableGuard::arm();
-                    let _fault = execute::perf07f_observation::CandidateFaultGuard::arm(128);
-                    traced_arm(prepared, demand, generous, target)
-                };
-                assert_eq!(on_trace, off_trace, "target {target} trace parity");
-                assert_eq!(
-                    format!("{:?}", on.result),
-                    format!("{:?}", off.result),
-                    "target {target} error parity"
-                );
+                let (on, on_trace) = measured(ResourceRoute::Bounded);
+                let (off, off_trace) = measured(ResourceRoute::PruningDisabled);
+                assert_eq!(on_trace, off_trace, "target {target}");
                 assert_eq!(
                     (on.work, on.scanned),
                     (off.work, off.scanned),
                     "target {target}"
                 );
-                if target <= 526 {
-                    assert!(matches!(on.result, Err(SearchError::Cancelled)), "{target}");
-                } else {
-                    assert!(
-                        matches!(&on.result, Err(SearchError::CorruptIndex { detail })
-                        if detail == execute::perf07f_observation::INJECTED_CANDIDATE_DETAIL)
-                    );
-                }
-            }
-            // C05 — fault on the held tail after a complete primary/binder.
-            {
-                let _fault = execute::perf07f_observation::CandidateFaultGuard::arm(256);
-                let run = collect_h(prepared, demand, generous, &NeverCancel);
-                assert!(
-                    matches!(&run.result, Err(SearchError::CorruptIndex { detail })
-                    if detail == execute::perf07f_observation::INJECTED_CANDIDATE_DETAIL)
-                );
-                assert_eq!((run.total_hits, run.work, run.scanned), (257, 771, 257));
-                assert_eq!(run.observations.candidate_faults, 1);
                 assert_eq!(
-                    (
-                        run.observations.shared_candidate_attempts,
-                        run.observations.shared_candidate_callbacks
-                    ),
-                    (257, 256)
+                    on.ledger_receipts, off.ledger_receipts,
+                    "target {target}: all real Drop receipts"
                 );
-                assert_eq!(
-                    (
-                        run.observations.provisional_attempts,
-                        run.observations.provisional_callbacks
-                    ),
-                    (256, 256)
-                );
-                assert_eq!(run.h_preparations, 128);
-                assert_eq!(run.h_pruned_rows, 128);
-                assert_eq!(run.observations.tail_callbacks, 0);
-                assert_eq!(run.observations.completed_segments, 0);
             }
-            // C06 — binder cancellation before the tail seam.
-            for target in [525u64, 526] {
-                let _fault = execute::perf07f_observation::CandidateFaultGuard::arm(256);
-                let (run, _trace) = traced_arm(prepared, demand, generous, target);
-                assert!(matches!(run.result, Err(SearchError::Cancelled)));
-                assert_eq!(run.observations.shared_candidate_attempts, 256);
-                assert_eq!(run.observations.candidate_faults, 0);
-                assert_eq!(run.observations.tail_callbacks, 0);
-            }
-            // C07 — nested guard, panic unwind and worker isolation, then recovery.
-            {
-                let outside = perf07h_observation::h_disabled();
-                let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let _outer = perf07h_observation::DisableGuard::arm();
+
+            // C07. Keep the parent's original guard armed throughout the worker
+            // visit and inner unwind, observing restoration at each scope edge.
+            let outside = perf07h_observation::h_disabled();
+            assert!(!outside);
+            let outer_unwind = std::panic::catch_unwind(|| {
+                let _outer = perf07h_observation::DisableGuard::arm();
+                assert!(perf07h_observation::h_disabled());
+                let worker = std::thread::spawn(|| {
+                    assert!(!perf07h_observation::h_disabled());
+                    {
+                        let _worker_guard = perf07h_observation::DisableGuard::arm();
+                        assert!(perf07h_observation::h_disabled());
+                    }
+                    assert!(!perf07h_observation::h_disabled());
+                });
+                worker.join().expect("worker control scope");
+                assert!(perf07h_observation::h_disabled());
+                let unwind = std::panic::catch_unwind(|| {
                     let _inner = perf07h_observation::DisableGuard::arm();
-                    panic!("unwind through nested H guards");
-                    #[allow(unreachable_code)]
-                    {}
-                }));
+                    assert!(perf07h_observation::h_disabled());
+                    panic!("unwind through inner H guard");
+                });
                 assert!(unwind.is_err());
-                assert_eq!(perf07h_observation::h_disabled(), outside);
-                let worker = std::thread::spawn(perf07h_observation::h_disabled);
-                assert!(!worker.join().expect("worker"), "thread isolation");
-            }
-            let recovered = collect_h(prepared, demand, generous, &NeverCancel);
-            assert!(recovered.result.is_ok());
-            assert_eq!(recovered.total_hits, 257);
-            assert!(recovered.observations.tail_callbacks > 0);
-            let recovered_off = {
-                let _disabled = perf07h_observation::DisableGuard::arm();
-                collect_h(prepared, demand, generous, &NeverCancel)
-            };
-            assert_eq!(
-                format!("{:?}", recovered.result),
-                format!("{:?}", recovered_off.result)
-            );
+                assert!(
+                    perf07h_observation::h_disabled(),
+                    "inner unwind restores the armed parent"
+                );
+                panic!("unwind through outer H guard");
+            });
+            assert!(outer_unwind.is_err());
+            assert_eq!(perf07h_observation::h_disabled(), outside);
+            recover(0);
         });
     }
 }
@@ -1986,6 +2267,15 @@ fn perf07h_q07_dispatch_refusals_and_siblings() {
     let request = positive_request("rank", SortDirection::Asc, QueryDemand::NoScores, 10);
     // D01 — cold owner falls back; the warmed owner reaches H.
     {
+        let owner = snapshot.open_segment_reader(0).expect("cold owner");
+        let reader = owner.reader();
+        let fid = reader.schema().field_id("p").expect("p");
+        assert!(reader.ready_key_identity().is_none());
+        assert!(
+            reader
+                .prepared_doc_freq_for_streaming(fid, COMMON)
+                .is_none()
+        );
         perf07f_observation::reset();
         perf07h_observation::reset();
         let searcher = UnifiedSearcher::new(&snapshot, &schema, &registry, SearchLimits::default());
@@ -2027,6 +2317,7 @@ fn perf07h_q07_dispatch_refusals_and_siblings() {
             assert_eq!((run.work, run.scanned), (reference.work, reference.scanned));
             assert_eq!(run.total_hits, reference.total_hits);
         });
+        review_cases::base_only_page(&base_only, &schema, &request);
         // Both one-shot faults decline only H.
         for fault in [
             crate::segment::column::perf07h_controls::BoundsFault::Allocate,
@@ -2040,15 +2331,17 @@ fn perf07h_q07_dispatch_refusals_and_siblings() {
                 .search(&request, &Budgets::new(), &NeverCancel)
                 .expect("fault response");
             assert!(!crate::segment::column::perf07h_controls::is_armed(fault));
+            review_cases::base_only_page(&fresh, &schema, &request);
         }
     }
-    // D03 — frozen B/B3 cold refusal already covered by D01; no H polls.
-    // D04 — CountOnly contract.
-    {
+    review_cases::proof_refusals();
+    // D04 — each family counts physical postings without seeking.
+    for field in ["d", "f", "p"] {
+        let before = crate::segment::postings::perf07g_observation::counts();
         perf07f_observation::reset();
         perf07h_observation::reset();
         let count = UnifiedRequest::count_only(Query::Term {
-            field: "p".to_owned(),
+            field: field.to_owned(),
             value: FieldValue::Text(COMMON.to_owned()),
         });
         let searcher = UnifiedSearcher::new(&snapshot, &schema, &registry, SearchLimits::default());
@@ -2056,22 +2349,20 @@ fn perf07h_q07_dispatch_refusals_and_siblings() {
             .search(&count, &Budgets::new(), &NeverCancel)
             .expect("count");
         assert_eq!(response.total_hits, 512);
-        assert!(response.hits.is_empty());
-        assert!(response.next_cursor.is_none());
+        assert!(
+            response.hits.is_empty()
+                && response.next_cursor.is_none()
+                && response.aggregation.is_none()
+        );
         assert_eq!(perf07h_observation::block_decisions(), 0);
+        assert_eq!(perf07f_observation::snapshot().count_admissions, 1);
+        let after = crate::segment::postings::perf07g_observation::counts();
+        assert_eq!(before.committed_jumps, after.committed_jumps);
+        assert_eq!(before.seek_directory_probes, after.seek_directory_probes);
     }
+    review_cases::legacy_interleaved();
     // D05 — non-positional d/f Top-K stays on the materialized route.
     for field in ["d", "f"] {
-        with_prepared_strict(
-            &snapshot,
-            &schema,
-            &request,
-            pf_limits(u64::MAX, u64::MAX, u64::MAX, u64::MAX),
-            |prepared| {
-                let _ = field;
-                let _ = prepared;
-            },
-        );
         perf07f_observation::reset();
         perf07h_observation::reset();
         let sibling = keyword_request(
@@ -2089,16 +2380,61 @@ fn perf07h_q07_dispatch_refusals_and_siblings() {
         assert_eq!(response.total_hits, 512);
         assert_eq!(perf07f_observation::snapshot().topk_admissions, 0);
         assert_eq!(perf07h_observation::block_decisions(), 0);
+        assert_page(
+            &response,
+            &snapshot,
+            None,
+            512,
+            &[127, 256, 126, 257, 125, 258, 124, 259, 123, 260],
+        );
+        review_cases::public_parity(&searcher, &sibling, &response);
+    }
+    {
+        let searcher = UnifiedSearcher::new(&snapshot, &schema, &registry, SearchLimits::default());
+        let docs = keyword_request(
+            "d",
+            "rank",
+            SortDirection::Asc,
+            MissingValuePosition::Last,
+            QueryDemand::Legacy,
+            10,
+        );
+        perf07h_observation::reset();
+        assert!(
+            matches!(searcher.search(&docs, &Budgets::new(), &NeverCancel),
+            Err(SearchError::Query(QueryError::InvalidQuery(InvalidQueryReason::UnsupportedPostingsDetail {
+                field, required: PostingsDetail::DocsAndFreqs, available: PostingsDetail::Docs
+            }))) if field == "d")
+        );
+        assert_eq!(perf07h_observation::block_decisions(), 0);
+    }
+    {
+        let searcher = UnifiedSearcher::new(&snapshot, &schema, &registry, SearchLimits::default())
+            .with_topk_duplicate_config(TopKDuplicateConfig::new(
+                std::num::NonZeroUsize::new(1).expect("nonzero"),
+                TopKDuplicateStrategy::ExactSet,
+            ));
+        perf07h_observation::reset();
+        perf07f_observation::reset();
+        let page = searcher
+            .search(&request, &Budgets::new(), &NeverCancel)
+            .expect("ExactSet refusal");
+        assert_eq!(page.total_hits, 512);
+        assert_eq!(perf07h_observation::block_decisions(), 0);
+        assert_eq!(perf07f_observation::snapshot().topk_admissions, 0);
+        review_cases::public_parity(&searcher, &request, &page);
     }
     // D06 — forced eager score and forced materialized F both keep H off.
     {
         perf07h_observation::reset();
+        c3_observation::reset();
         let _eager = c3_observation::ForceEager::apply();
         let legacy = positive_request("rank", SortDirection::Asc, QueryDemand::Legacy, 10);
         let searcher = UnifiedSearcher::new(&snapshot, &schema, &registry, SearchLimits::default());
         let _ = searcher
             .search(&legacy, &Budgets::new(), &NeverCancel)
             .expect("eager");
+        assert_eq!(c3_observation::eager_strict_routes(), 1);
         assert_eq!(perf07h_observation::block_decisions(), 0);
     }
     {
@@ -2109,6 +2445,7 @@ fn perf07h_q07_dispatch_refusals_and_siblings() {
         let _ = searcher
             .search(&request, &Budgets::new(), &NeverCancel)
             .expect("materialized");
+        assert_eq!(perf07f_observation::snapshot().materialized_leaf_entries, 1);
         assert_eq!(perf07h_observation::block_decisions(), 0);
     }
     // D07 — cursor continuation and stale-token rejection.
@@ -2203,12 +2540,15 @@ fn perf07h_q07_dispatch_refusals_and_siblings() {
             ]),
             ..UnifiedRequest::new(term, TopK { limit: 10 })
         });
-        for sibling in requests {
+        for (idx, sibling) in requests.into_iter().enumerate() {
             perf07h_observation::reset();
-            let _ = searcher
+            let response = searcher
                 .search(&sibling, &Budgets::new(), &NeverCancel)
                 .expect("sibling request");
             assert_eq!(perf07h_observation::block_decisions(), 0);
+            assert_eq!(response.total_hits, if idx == 2 { 341 } else { 512 });
+            assert_eq!(response.hits.len(), 10);
+            review_cases::public_parity(&searcher, &sibling, &response);
         }
     }
     // D09 — empty and singleton indexes.
@@ -2230,6 +2570,8 @@ fn perf07h_q07_dispatch_refusals_and_siblings() {
             .search(&request, &Budgets::new(), &NeverCancel)
             .expect("singleton");
         assert_eq!(response.total_hits, 1);
+        assert_eq!(paid_ids(&response), [0]);
+        assert!(response.next_cursor.is_none());
         assert_eq!(perf07h_observation::block_decisions(), 0);
         let count = UnifiedRequest::count_only(Query::Term {
             field: "p".to_owned(),
@@ -2251,6 +2593,7 @@ fn perf07h_q07_dispatch_refusals_and_siblings() {
         assert_eq!(response.total_hits, 0);
         assert!(response.hits.is_empty());
     }
+    review_cases::demand_and_batch(&snapshot, &schema);
 }
 
 fn other20_document() -> Document {
@@ -2372,6 +2715,362 @@ fn bundle_page_ids(responses: &[UnifiedResponse]) -> Vec<Vec<usize>> {
         .collect()
 }
 
+// Compare each captured page to the corpus before using it as a differential oracle.
+fn verify_lifecycle_pages(
+    snapshot: &ReaderSnapshot,
+    responses: &[UnifiedResponse],
+    generation: u64,
+) {
+    let original = generation == 1;
+    let (n, df, length) = if original {
+        (512_u64, 512, 1023)
+    } else {
+        (506, 505, 1009)
+    };
+    let positive = if original {
+        [127, 256, 126, 257, 125, 258, 124, 259, 123, 260]
+    } else {
+        [512, 126, 257, 125, 258, 124, 259, 123, 260, 122]
+    };
+    let second = if original {
+        [122, 261, 121, 262, 120, 263, 119, 264, 118, 265]
+    } else {
+        [261, 121, 262, 120, 263, 119, 264, 118, 265, 117]
+    };
+    let missing = [384, 386, 388, 390, 392, 394, 396, 398, 400, 402];
+    assert_eq!(responses.len(), 10);
+    for (slot, page) in responses.iter().enumerate() {
+        assert_eq!(
+            (page.total_hits, page.generation, page.view_ordinal),
+            (df, Some(generation), 0)
+        );
+        assert!(page.aggregation.is_none());
+        if slot == 7 {
+            assert!(page.hits.is_empty() && page.next_cursor.is_none());
+            continue;
+        }
+        let ids = match slot {
+            5 | 6 => &missing,
+            9 => &second,
+            _ => &positive,
+        };
+        assert_eq!(paid_ids(page), ids.to_vec());
+        for (hit, &id) in page.hits.iter().zip(ids) {
+            let fields = if id == 512 {
+                vec![
+                    ("p".to_owned(), common_text(3)),
+                    ("rank".to_owned(), keyword("r0000")),
+                    ("rank_rev".to_owned(), keyword("r4095")),
+                ]
+            } else {
+                oracle_projection(id)
+            };
+            assert_eq!(hit.fields, fields);
+            let scored = matches!(slot, 0 | 1 | 3);
+            let expected = scored.then(|| {
+                let tf = if id == 512 { 3.0 } else { (1 + id % 3) as f64 };
+                let idf = (1.0 + (n as f64 - df as f64 + 0.5) / (df as f64 + 0.5)).ln();
+                let avg = length as f64 / n as f64;
+                ((idf * (tf * (1.2 + 1.0)) / (tf + 1.2 * (1.0 - 0.75 + 0.75 * tf / avg))) + 0.0)
+                    .to_bits()
+            });
+            assert_eq!(hit.score.map(f64::to_bits), expected);
+        }
+        let token = page.next_cursor.as_ref().expect("page cursor");
+        let last = *ids.last().expect("nonempty");
+        let sort = if matches!(slot, 5 | 6) {
+            SortValue::Missing
+        } else {
+            let rank = h_rank_value(last).expect("numeric final row");
+            let value = if matches!(slot, 3 | 4) {
+                reverse_rank_value(rank)
+            } else {
+                format!("r{rank:04}")
+            };
+            SortValue::Value(FieldValue::Keyword(value))
+        };
+        assert_eq!(token.snapshot_binding(), snapshot.binding_id());
+        assert_eq!(token.last_key().as_str(), format!("doc-{last:04}"));
+        assert_eq!(token.last_sort_values(), &[sort]);
+        assert_eq!(token.last_score(), None);
+    }
+}
+
+fn lifecycle_backings(snapshot: &ReaderSnapshot) -> Vec<(usize, usize, usize)> {
+    (0..snapshot.segment_count())
+        .map(|index| {
+            let guard = snapshot.open_segment_reader(index).expect("segment");
+            let reader = guard.reader();
+            let columns = reader
+                .open_columns()
+                .expect("validated columns")
+                .expect("present");
+            let id = reader.schema().field_id("rank").expect("rank");
+            let bound = columns
+                .bind_keyword_sort_ordinal(id)
+                .expect("bind")
+                .expect("ordinal column");
+            (
+                Arc::as_ptr(reader.shared_state()) as usize,
+                reader
+                    .shared_state()
+                    .column_geometry_ptr()
+                    .expect("geometry"),
+                bound
+                    .pruning_view()
+                    .expect("owned bounds")
+                    .debug_backing_ptr(),
+            )
+        })
+        .collect()
+}
+
+fn verify_lifecycle_replay(
+    snapshot: &ReaderSnapshot,
+    schema: &Schema,
+    generation: u64,
+    first: &[UnifiedResponse],
+) {
+    let owners = lifecycle_backings(snapshot);
+    let builds = crate::segment::column::perf07h_bounds_observation::construction_attempts();
+    verify_lifecycle_pages(snapshot, first, generation);
+    let warm = run_bundle(snapshot, schema, &mut None);
+    assert_eq!(warm, first);
+    let disabled = {
+        let _disabled = perf07h_observation::DisableGuard::arm();
+        run_bundle(snapshot, schema, &mut None)
+    };
+    assert_eq!(
+        disabled, warm,
+        "all ten complete responses and opaque tokens"
+    );
+    assert_eq!(
+        lifecycle_backings(snapshot),
+        owners,
+        "same views retain owners and field backing"
+    );
+    assert_eq!(
+        crate::segment::column::perf07h_bounds_observation::construction_attempts(),
+        builds
+    );
+}
+
+fn verify_compacted_pruning(snapshot: &ReaderSnapshot, schema: &Schema) {
+    let registry = AnalyzerRegistry::builtin();
+    let searcher = UnifiedSearcher::new(snapshot, schema, &registry, SearchLimits::default());
+    let mut request = positive_request("rank", SortDirection::Desc, QueryDemand::NoScores, 1);
+    for (id, rank, first) in [(382, "r2116", true), (381, "r2115", false)] {
+        perf07h_observation::reset();
+        let on = searcher
+            .search(&request, &Budgets::new(), &NeverCancel)
+            .expect("compacted H-on");
+        assert_eq!(
+            perf07h_observation::pruned_rows(),
+            if first { 128 } else { 0 }
+        );
+        if first {
+            assert_eq!(perf07h_observation::ordinary_preparations(), 377);
+            assert_eq!(
+                perf07h_observation::pruned_doc_ids(),
+                (128..256).collect::<Vec<u64>>()
+            );
+        }
+        let off = {
+            let _disabled = perf07h_observation::DisableGuard::arm();
+            perf07h_observation::reset();
+            searcher
+                .search(&request, &Budgets::new(), &NeverCancel)
+                .expect("compacted H-off")
+        };
+        assert_eq!(perf07h_observation::pruned_rows(), 0);
+        if first {
+            assert_eq!(perf07h_observation::ordinary_preparations(), 505);
+        }
+        assert_eq!(on, off);
+        assert_eq!(
+            (on.total_hits, on.generation, on.view_ordinal),
+            (505, Some(3), 0)
+        );
+        assert!(on.aggregation.is_none());
+        assert_eq!(paid_ids(&on), [id]);
+        assert_eq!(on.hits[0].fields, oracle_projection(id));
+        assert_eq!(on.hits[0].score, None);
+        let token = on.next_cursor.expect("K1 continuation");
+        assert_eq!(
+            token.last_sort_values(),
+            &[SortValue::Value(FieldValue::Keyword(rank.to_owned()))]
+        );
+        assert_eq!(token.last_key(), &on.hits[0].key);
+        assert_eq!(token.snapshot_binding(), snapshot.binding_id());
+        assert_eq!(token.last_score(), None);
+        request.after = Some(token);
+    }
+    println!("PERF07H_Q08_COMPACTED_PASS pruned=128 ordinary_on=377 ordinary_off=505 total=505");
+}
+
+fn verify_lifecycle_siblings(
+    snapshot: &ReaderSnapshot,
+    schema: &Schema,
+    pages: &[UnifiedResponse],
+) {
+    use crate::contract::aggregation::{Aggregate, AggregationMetricValue};
+    use crate::contract::batch::{BatchBudget, BatchQueryRequest, PerQueryOutcome, QueryRequest};
+    use crate::contract::budget::{BudgetKind, BudgetPolicy};
+    use crate::contract::capability::CapabilitySet;
+    let registry = AnalyzerRegistry::builtin();
+    let requests = bundle_requests();
+    let slots = [0, 2, 7];
+    let queries = slots
+        .iter()
+        .map(|&id| {
+            let r = &requests[id];
+            let mut q = QueryRequest::new(r.query.clone());
+            q.demand = r.demand;
+            q.top_k = r.top_k;
+            q.sort = r.sort.clone();
+            q.projection = r.projection.clone();
+            q
+        })
+        .collect();
+    let limits = Budgets::new()
+        .with(BudgetKind::QueriesPerBatch, 3)
+        .expect("three slots")
+        .with(BudgetKind::BatchAggregate, 1_000_000_000)
+        .expect("work")
+        .with(BudgetKind::BatchMemoryBytes, 1_000_000_000)
+        .expect("memory")
+        .with(BudgetKind::BatchResponseBytes, 1_000_000_000)
+        .expect("output");
+    let policy = BudgetPolicy::new(
+        limits.clone(),
+        Budgets::new(),
+        Budgets::new(),
+        Budgets::new(),
+    );
+    let request = BatchQueryRequest::new(queries, None, BatchBudget::new(3).with_limits(limits));
+    perf07h_observation::reset();
+    let result = crate::search::batch::execute_batch(
+        snapshot,
+        schema,
+        &registry,
+        SearchLimits::default(),
+        &request,
+        &policy,
+        &CapabilitySet::new(),
+        &NeverCancel,
+    )
+    .expect("batch");
+    assert_eq!(
+        (
+            perf07h_observation::block_decisions(),
+            perf07h_observation::pruned_rows()
+        ),
+        (0, 0)
+    );
+    assert_eq!(result.results().len(), 3);
+    for (outcome, slot) in result.results().iter().zip(slots) {
+        let PerQueryOutcome::Success(actual) = outcome else {
+            panic!("slot {slot}: {outcome:?}")
+        };
+        let expected = &pages[slot];
+        assert_eq!(actual.total_hits, expected.total_hits);
+        assert!(actual.aggregation.is_none() && actual.next_cursor.is_none());
+        assert_eq!(actual.hits.len(), expected.hits.len());
+        for (a, e) in actual.hits.iter().zip(&expected.hits) {
+            assert_eq!(a.key, e.key);
+            assert_eq!(a.fields, e.fields);
+            assert_eq!(
+                a.score.map(f32::to_bits),
+                e.score.map(|v| (v as f32).to_bits())
+            );
+        }
+    }
+    let mut invalid = request.clone();
+    invalid.queries[1].top_k.limit = 0;
+    let supported = CapabilitySet::new();
+    let run_batch = |cancel: &dyn Cancellation| {
+        perf07h_observation::reset();
+        let output = crate::search::batch::execute_batch(
+            snapshot,
+            schema,
+            &registry,
+            SearchLimits::default(),
+            &invalid,
+            &policy,
+            &supported,
+            cancel,
+        )
+        .expect("valid envelope");
+        assert_eq!(perf07h_observation::block_decisions(), 0);
+        assert_eq!(output.results().len(), 3);
+        output
+    };
+    let partial = run_batch(&NeverCancel);
+    assert_eq!(partial.results()[0], result.results()[0]);
+    assert_eq!(partial.results()[2], result.results()[2]);
+    assert_eq!(
+        partial.results()[1],
+        PerQueryOutcome::Failure(QueryError::InvalidQuery(
+            InvalidQueryReason::InvalidDemandCombination {
+                reason: "no-scores requires a positive result window"
+            }
+        ))
+    );
+    let cancelled = crate::analysis::CancellationFlag::new();
+    cancelled.cancel();
+    for slot in run_batch(&cancelled).results() {
+        assert_eq!(
+            slot,
+            &PerQueryOutcome::Failure(QueryError::Cancelled {
+                reason: crate::contract::error::CancelReason::ClientCancellation
+            })
+        );
+    }
+    let aggregate = Aggregation {
+        aggregates: vec![Aggregate::count()],
+        ..Aggregation::default()
+    };
+    let searcher = UnifiedSearcher::new(snapshot, schema, &registry, SearchLimits::default());
+    let mut meter = BatchExecutionMeter::new(1_000_000_000, 1_000_000_000, 1_000_000_000);
+    perf07h_observation::reset();
+    let (page, retained) = searcher
+        .search_with_batch_aggregation_retained(
+            &requests[7],
+            Some(&aggregate),
+            &Budgets::new(),
+            &NeverCancel,
+            &mut meter,
+        )
+        .expect("count aggregation");
+    assert_eq!(
+        (
+            perf07h_observation::block_decisions(),
+            perf07h_observation::pruned_rows()
+        ),
+        (0, 0)
+    );
+    assert_eq!(
+        (page.total_hits, page.generation, page.view_ordinal),
+        (
+            pages[7].total_hits,
+            pages[7].generation,
+            pages[7].view_ordinal
+        )
+    );
+    assert!(page.hits.is_empty() && page.next_cursor.is_none());
+    let groups = page.aggregation.expect("aggregation").groups;
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].key, vec![0]);
+    assert!(groups[0].components.is_empty() && groups[0].frequencies.is_none());
+    assert_eq!(
+        groups[0].metrics,
+        vec![AggregationMetricValue::Count(page.total_hits)]
+    );
+    assert!(retained > 0);
+    meter.memory.release_memory(retained).expect("release");
+    assert_eq!(meter.memory.current(), 0);
+}
+
 /// Q08: generation, owner reuse, and held point-in-time visibility.
 #[test]
 fn perf07h_q08_snapshot_lifecycle_and_owner_reuse() {
@@ -2443,26 +3142,8 @@ fn perf07h_q08_snapshot_lifecycle_and_owner_reuse() {
     );
     assert_eq!(g1_responses[0], g1_responses[1], "V01 == V02");
     assert_eq!(g1_responses[7].total_hits, 512);
-    // Same view repeats reuse the same retained geometry.
-    let geometry_ptr = {
-        let guard = g1.open_segment_reader(0).expect("guard");
-        guard
-            .reader()
-            .shared_state()
-            .column_geometry_ptr()
-            .expect("geometry")
-    };
-    let mut repeat_token = None;
-    let _repeat = run_bundle(&g1, &schema, &mut repeat_token);
-    let geometry_ptr_after = {
-        let guard = g1.open_segment_reader(0).expect("guard");
-        guard
-            .reader()
-            .shared_state()
-            .column_geometry_ptr()
-            .expect("geometry")
-    };
-    assert_eq!(geometry_ptr, geometry_ptr_after);
+    verify_lifecycle_replay(&g1, &schema, 1, &g1_responses);
+    let original_backings = lifecycle_backings(&g1);
     // G2 mutation schedule.
     {
         let mut writer = index.writer().expect("writer");
@@ -2498,7 +3179,12 @@ fn perf07h_q08_snapshot_lifecycle_and_owner_reuse() {
     let g2 = index.snapshot();
     assert_eq!(g2.segment_count(), 2);
     assert_eq!(g2.document_count(), 506);
-    let mut token2 = Some(g1_responses[2].next_cursor.clone().expect("G1 token"));
+    let mut token2 = Some(
+        g1_responses[0]
+            .next_cursor
+            .clone()
+            .expect("G1 Legacy token"),
+    );
     let stale = {
         let registry = AnalyzerRegistry::builtin();
         let searcher = UnifiedSearcher::new(&g2, &schema, &registry, SearchLimits::default());
@@ -2514,6 +3200,7 @@ fn perf07h_q08_snapshot_lifecycle_and_owner_reuse() {
     ));
     let mut token2 = None;
     let g2_responses = run_bundle(&g2, &schema, &mut token2);
+    verify_lifecycle_replay(&g2, &schema, 2, &g2_responses);
     let g2_pages = bundle_page_ids(&g2_responses);
     let g2_first = vec![512usize, 126, 257, 125, 258, 124, 259, 123, 260, 122];
     for page in &g2_pages[..3] {
@@ -2555,6 +3242,10 @@ fn perf07h_q08_snapshot_lifecycle_and_owner_reuse() {
     assert_eq!(g3.document_count(), 506);
     let mut token3 = None;
     let g3_responses = run_bundle(&g3, &schema, &mut token3);
+    verify_lifecycle_replay(&g3, &schema, 3, &g3_responses);
+    assert_ne!(lifecycle_backings(&g3)[0].0, original_backings[0].0);
+    verify_compacted_pruning(&g3, &schema);
+    verify_lifecycle_siblings(&g3, &schema, &g3_responses);
     let g3_pages = bundle_page_ids(&g3_responses);
     for page in &g3_pages[..3] {
         assert_eq!(page, &g2_first);
@@ -2563,6 +3254,9 @@ fn perf07h_q08_snapshot_lifecycle_and_owner_reuse() {
     // Held G1 replay equals the original vector exactly.
     let mut held_token = None;
     let held = run_bundle(&g1, &schema, &mut held_token);
+    verify_lifecycle_replay(&g1, &schema, 1, &held);
+    verify_lifecycle_siblings(&g1, &schema, &held);
+    assert_eq!(lifecycle_backings(&g1), original_backings);
     assert_eq!(held, g1_responses, "held G1 response vector");
     assert_eq!(held_token, token, "held G1 token");
     // Original immutable bytes are unchanged.

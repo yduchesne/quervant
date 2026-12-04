@@ -742,6 +742,51 @@ pub fn verify_view_with_hook(
     responses
 }
 
+/// Exercise the compacted 128-row geometry with a second, paginated query.
+pub fn verify_compacted_probe(snapshot: &ReaderSnapshot, schema: &Schema, generation: u64) {
+    let mut after = None;
+    let mut counts = HCounts::default();
+    for (key, sort) in [("doc-0382", "r2116"), ("doc-0381", "r2115")] {
+        let page = search(
+            snapshot,
+            schema,
+            QueryDemand::NoScores,
+            "rank",
+            SortDirection::Desc,
+            MissingValuePosition::Last,
+            1,
+            after,
+        )
+        .expect("compacted descending page");
+        assert_page(
+            &page,
+            ViewCase::G2,
+            generation,
+            &[key.to_owned()],
+            false,
+            &mut counts,
+        );
+        assert_token(
+            &page,
+            snapshot,
+            ViewCase::G2,
+            "rank",
+            SortDirection::Desc,
+            &mut counts,
+        );
+        let token = page.next_cursor.expect("compacted continuation");
+        assert_eq!(
+            token.last_sort_values(),
+            &[SortValue::Value(FieldValue::Keyword(sort.to_owned()))]
+        );
+        after = Some(token);
+    }
+    assert_eq!((counts.hit_checks, counts.token_checks), (2, 2));
+    println!(
+        "PERF07H_COMPACTED_PROBE_PASS generation={generation} total=505 first=doc-0382:r2116 next=doc-0381:r2115"
+    );
+}
+
 /// Apply one saved token to the same request and require `CursorPitMismatch`.
 pub fn expect_stale_token(
     snapshot: &ReaderSnapshot,

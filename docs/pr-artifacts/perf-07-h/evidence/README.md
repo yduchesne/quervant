@@ -8,5 +8,4 @@ member-checksum manifest using the names stored in the tar, and `SHA256SUMS`
 covers the archive itself.
 
 The archive was extracted into a fresh empty directory and every member was
-verified with `sha256sum -c members.sha256` (301/301 OK). Failed attempts, if any,
-are retained as separate labelled gate directories; none were removed.
+verified with `sha256sum -c members.sha256` (301/301 OK). The retained QA10 receipt shows a passing run. The reported earlier failure and cleanup have no separate receipts in this archive.

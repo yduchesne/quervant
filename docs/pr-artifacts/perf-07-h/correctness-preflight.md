@@ -9,7 +9,7 @@
 | H03 | `KeywordSortBlockView` only from borrowed geometry; field slice once; persisted `block_docs` | B01.1/B01.2, Q03.5 |
 | H04 | one cached Ordinary/Rejected per physical block; only strictly-worse full-heap Single-only blocks reject | Q01, Q02.1/Q02.4, B03 |
 | H05 | local endpoints translated through the actual `SegmentOrdinalMap`; ascending raw-key tie-break unchanged | Q02.2, Q04.4 |
-| H06 | H-on/H-off complete response, score, token and held-PIT equality | Q01, Q03, Q05, Q08, I01, RF01 |
+| H06 | H-on/H-off complete response, score, token and held-PIT equality | Q01, Q03, Q05, Q08 (differential). I01 and RF01 exercise public results against the literal oracle |
 | H07 | authoritative EOF, exact totals, ledger releases, phases | Q03, Q05, Q06 |
 | H08 | hash audit, exact duplicate policy and ordinal audit for proven losers | Q04.1/Q04.2 |
 | H09 | maximum-length logical admission refuses only H; ordinary row keeps the same typed error | B03, Q02 |

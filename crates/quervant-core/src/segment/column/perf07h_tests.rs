@@ -407,7 +407,7 @@ fn perf07h_b03_logical_decode_guard() {
     let t10 = format!("c{}", "x".repeat(9));
     let t20 = format!("d{}", "x".repeat(19));
     assert_eq!((t79.len(), t80.len()), (79, 80));
-    // The only 80-byte value on the last row keeps the physical maximum late.
+    // Use a long value at literal indices 2 and 6 as the positive read controls.
     let terms = [&t10, &t79, &t80, &t20, &t10, &t79, &t80, &t80];
     let mut docs = Vec::new();
     for (index, term) in terms.iter().enumerate() {
@@ -421,15 +421,6 @@ fn perf07h_b03_logical_decode_guard() {
     let generous = SegmentLimits::default();
     perf07h_bounds_observation::reset();
     let geometry = metered_geometry(&schema, &body, &generous, doc_count);
-    let view = {
-        let reader = ColumnReader::from_validated_geometry(&schema, &body, &generous, &geometry);
-        reader
-            .bind_keyword_sort_ordinal(field)
-            .expect("bind")
-            .expect("handle")
-            .pruning_view()
-            .expect("view")
-    };
     // B03.1 — 80-byte maximum with both ceilings at 80 admits.
     let at80 = SegmentLimits::default()
         .with_max_single_allocation(80)
@@ -466,7 +457,7 @@ fn perf07h_b03_logical_decode_guard() {
     }
     // B03.4 — a long value on a dead/nonmatching physical row still declines the
     // physical maximum proof; the query itself is never required to fail.
-    assert_eq!(view.debug_record(0).expect("block0").4, 80);
+    assert_unmatched_long_row(&t10, &t79, &t80);
     // B03.5 — Missing/Null/MultiOne blocks decline before endpoint use.
     for state in [
         FieldValues::Absent,
@@ -490,4 +481,241 @@ fn perf07h_b03_logical_decode_guard() {
         let view = handle.pruning_view().expect("view");
         assert!(view.admitted_bound(0).is_none());
     }
+}
+
+/// Use real physical postings and LIVE_DOCS. Row 3 is the only long value and
+/// is either a dead physical match or a live row absent from the term.
+fn assert_unmatched_long_row(short: &str, medium: &str, long: &str) {
+    use crate::segment::format::{SectionKind, parse_container};
+    use crate::segment::{Layout, SegmentBuilder, SegmentReader};
+
+    for (last_live, last_term, physical_matches) in [
+        (false, "common", vec![0, 1, 2, 3]),
+        (true, "other", vec![0, 1, 2]),
+    ] {
+        let schema = crate::contract::schema::Schema::new(
+            vec![
+                keyword_field("a"),
+                FieldDefinition::new(
+                    "p",
+                    FieldType::Text,
+                    Cardinality::Single,
+                    FieldOptions::new(true, true, false),
+                )
+                .with_analyzer("standard_folded"),
+            ],
+            None,
+        )
+        .expect("schema");
+        let generous = SegmentLimits::default().with_block_docs_default(4);
+        let mut builder = SegmentBuilder::new(schema, AnalyzerRegistry::builtin())
+            .expect("builder")
+            .with_limits(generous)
+            .with_block_docs(4)
+            .with_layout(Layout::Insertion);
+        for (id, term) in [short, medium, short, long].into_iter().enumerate() {
+            let mut doc = document(&format!("doc-{id}")).with_live(id != 3 || last_live);
+            insert(&mut doc, "a", single_keyword(term));
+            let posting_term = if id == 3 { last_term } else { "common" };
+            insert(
+                &mut doc,
+                "p",
+                FieldValues::Single(FieldValue::Text(posting_term.to_owned())),
+            );
+            builder.add_document(doc).expect("add");
+        }
+        let bytes = builder.build().expect("build").bytes;
+        let segment = SegmentReader::open(bytes.clone(), generous).expect("open");
+        assert_eq!(segment.is_live(3).expect("late row liveness"), last_live);
+        let schema = segment.schema();
+        let container = parse_container(&bytes, &generous).expect("frame");
+        let body = container.body(SectionKind::Columns).expect("columns");
+        let geometry = metered_geometry(schema, body, &generous, 4);
+        for cap in [
+            generous.with_max_single_allocation(79),
+            generous.with_max_section_decode_bytes(79),
+        ] {
+            let columns = ColumnReader::from_validated_geometry(schema, body, &cap, &geometry);
+            let handle = columns
+                .bind_keyword_sort_ordinal(schema.field_id("a").expect("rank"))
+                .expect("bind")
+                .expect("rank handle");
+            let view = handle.pruning_view().expect("retained bounds");
+            assert_eq!(view.debug_record(0).expect("physical bound").4, 80);
+            assert!(view.admitted_bound(0).is_none());
+            let mut cursor = segment
+                .postings(schema.field_id("p").expect("term field"), "common")
+                .expect("open postings")
+                .expect("term")
+                .into_doc_freq();
+            let mut physical = Vec::new();
+            let mut live_matches = Vec::new();
+            while let Some(posting) = cursor.next().expect("posting") {
+                physical.push(posting.doc_id);
+                if segment.is_live(posting.doc_id).expect("LIVE_DOCS") {
+                    assert!(handle.read_sort_row(posting.doc_id).is_ok());
+                    live_matches.push(posting.doc_id);
+                }
+            }
+            assert_eq!(physical, physical_matches);
+            assert_eq!(live_matches, [0, 1, 2]);
+            assert!(matches!(
+                handle.read_sort_row(3),
+                Err(SegmentError::LimitExceeded {
+                    limit: 79,
+                    requested: 80
+                })
+            ));
+        }
+    }
+}
+
+/// B02.5: drive the production optional allocator and the whole metered
+/// COLUMNS parser without letting an unrelated whole-owner limit decide.
+pub(in crate::segment) fn assert_bounds_preflight() {
+    let schema = codec(vec![keyword_field("a"), keyword_field("z")]);
+    let docs: Vec<_> = (0..8)
+        .map(|i| {
+            let mut doc = document(&format!("k{i}"));
+            insert(&mut doc, "a", single_keyword("one"));
+            insert(&mut doc, "z", single_keyword("two"));
+            doc
+        })
+        .collect();
+    let base = SegmentLimits::default();
+    let body = v2_body(&schema, &docs, 1, &base);
+    let count = 16;
+    let wanted = element_bytes::<KeywordSortBlockBound>(count).expect("bounded fixture");
+    for (limits, refusal) in [
+        (
+            base.with_max_decoded_entries(count - 1),
+            Some("entry ceiling"),
+        ),
+        (
+            base.with_max_single_allocation(wanted - 1),
+            Some("allocation ceiling"),
+        ),
+        (base.with_max_decoded_entries(count), None),
+        (base.with_max_single_allocation(wanted), None),
+    ] {
+        perf07h_bounds_observation::reset();
+        let budget = MetadataBudget::new(u64::MAX);
+        let allowance = column_geometry_allowance(body.len() as u64).expect("base allowance");
+        let mut meter = MetadataMeter::reserve(&budget, allowance).expect("reserve");
+        let geometry =
+            ColumnReader::open_with_doc_count_metered(&schema, &body, &limits, Some(8), &mut meter)
+                .expect("base parser admits all rows")
+                .into_geometry();
+        let measured = geometry.metadata_charge().expect("measured");
+        let retained = meter.finalize(measured).expect("publish");
+        assert_eq!(budget.used(), measured);
+        assert_eq!(perf07h_bounds_observation::construction_attempts(), 1);
+        if let Some(reason) = refusal {
+            assert_eq!(perf07h_bounds_observation::refusals(), [reason]);
+            assert_eq!(perf07h_bounds_observation::allocation_attempts(), 0);
+            assert_eq!(geometry.keyword_sort_bound_records(), None);
+        } else if perf07h_bounds_observation::actual_bytes() > limits.max_single_allocation() {
+            assert_eq!(
+                perf07h_bounds_observation::refusals(),
+                ["actual allocation ceiling"]
+            );
+            assert_eq!(geometry.keyword_sort_bound_records(), None);
+        } else {
+            assert_eq!(geometry.keyword_sort_bound_records(), Some(16));
+            assert_eq!(perf07h_bounds_observation::allocation_attempts(), 1);
+            assert!(perf07h_bounds_observation::refusals().is_empty());
+        }
+        let reader = ColumnReader::from_validated_geometry(&schema, &body, &limits, &geometry);
+        let column = reader
+            .bind_keyword_sort_ordinal(schema.field_id("z").expect("field"))
+            .expect("bind")
+            .expect("ordinal handle");
+        assert_eq!(column.dictionary_term(0).expect("term"), b"two");
+        for id in 0..8 {
+            assert_eq!(
+                column.read_sort_row(id).expect("ordinary row"),
+                KeywordOrdinalValue::Value {
+                    ordinal: 0,
+                    state: KeywordOrdinalState::Single
+                }
+            );
+        }
+        drop(geometry);
+        drop(retained);
+        assert_eq!(budget.used(), 0);
+        let recovered = metered_geometry(&schema, &body, &base, 8);
+        assert_eq!(recovered.keyword_sort_bound_records(), Some(16));
+    }
+
+    perf07h_bounds_observation::reset();
+    let budget = MetadataBudget::new(u64::MAX);
+    let mut meter = MetadataMeter::reserve(&budget, 0).expect("empty meter");
+    assert!(try_allocate_keyword_sort_bounds(&base, &mut Some(&mut meter), u64::MAX).is_none());
+    let reason = if usize::try_from(u64::MAX).is_err() {
+        "count conversion"
+    } else {
+        "size overflow"
+    };
+    assert_eq!(perf07h_bounds_observation::refusals(), [reason]);
+    assert_eq!(perf07h_bounds_observation::allocation_attempts(), 0);
+    drop(meter);
+    assert_eq!(budget.used(), 0);
+    let recovered = metered_geometry(&schema, &body, &base, 8);
+    assert_eq!(recovered.keyword_sort_bound_records(), Some(16));
+}
+
+/// Mutate a real, validated COLUMNS body and retain a literal error oracle for
+/// each independent corruption. The caller rebuilds the outer section hashes.
+pub(in crate::segment) fn corrupt_bound_sections(
+    schema: &CodecSchema,
+    body: &[u8],
+) -> Vec<(Vec<u8>, SegmentError)> {
+    let geometry = ColumnReader::open(schema, body, &SegmentLimits::default())
+        .expect("clean columns")
+        .into_geometry();
+    let meta = geometry
+        .columns
+        .iter()
+        .find(|meta| meta.layout == LAYOUT_KEYWORD_ORDINAL_SINGLE)
+        .expect("rank column");
+    let dictionary = dictionary_geometry(body, meta.data_base).expect("dictionary");
+    let (state, values, relative, rows) =
+        locate_row(body, meta, meta.doc_count - 1).expect("last physical row");
+    assert_eq!((state, relative, rows), (STATE_SINGLE, 0, 1));
+    let mut bad_ordinal = body.to_vec();
+    write_packed_at(
+        &mut bad_ordinal,
+        values,
+        dictionary.ordinal_width,
+        dictionary.terms,
+    )
+    .expect("out-of-range ordinal fits fixture width");
+    let mut bad_state = body.to_vec();
+    bad_state[values - 1] = 0xff; // last block has exactly one state byte
+    let mut bad_term = body.to_vec();
+    bad_term[dictionary.strings_base] = 0xff;
+    let mut bad_offset = body.to_vec();
+    write_packed_at(
+        &mut bad_offset,
+        dictionary.offsets_base + usize::from(dictionary.offset_width),
+        dictionary.offset_width,
+        dictionary.payload_len + 1,
+    )
+    .expect("out-of-range offset");
+    vec![
+        (
+            bad_ordinal,
+            invalid_geometry("keyword ordinal out of range"),
+        ),
+        (bad_state, invalid_geometry("invalid keyword ordinal state")),
+        (bad_term, SegmentError::InvalidUtf8 { context: "keyword" }),
+        (
+            bad_offset,
+            invalid_geometry("keyword dictionary offset exceeds payload"),
+        ),
+        (
+            body[..body.len() - 1].to_vec(),
+            invalid_geometry("block extent past section"),
+        ),
+    ]
 }

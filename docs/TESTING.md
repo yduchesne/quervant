@@ -495,7 +495,7 @@ cargo +1.98.1 test -p quervant-core --all-features --test perf06_c2_physical per
 Unit and in-crate bodies do not prove remote S3 behaviour; PERF-07-I owns timing and
 cross-engine qualification.
 
-## PERF-07-H verified sort-bound pruning test harness (local acceptance complete; hosted CI unobserved)
+## PERF-07-H verified sort-bound pruning test harness (reviewer amendment awaiting local verification)
 
 Eleven library bodies are registered under the `perf07h_` prefix:
 
@@ -535,6 +535,12 @@ Real boundaries:
   remote generations `1,2,4,1`, re-read original objects and exact workspace
   cleanup. Marker:
   `PERF07H_RF01_PASS successes=40 hit_checks=360 token_checks=36 stale_errors=1 pairs=(1,1),(2,2),(1,1)`.
+
+After the ten-request bundle the compacted view also checks a two-page
+descending rank query. Q08 measures 128 avoided preparations and compares the
+complete pages with H disabled. I01 and RF01 check the same public winner
+and continuation and record `PERF07H_COMPACTED_PROBE_PASS` independently of
+the four-view totals and provider pairs.
 
 Focused commands:
 

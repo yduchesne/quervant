@@ -132,6 +132,8 @@ fn perf07h_b02_optional_budget_validation_and_release() {
         base_used > 0 && base_used <= candidate_allowance_for_test(&body, seg_limits).expect("A")
     );
     assert_eq!(generous_budget.used(), base_used + actual_w);
+    drop(state);
+    assert_eq!(generous_budget.used(), 0);
     // B02.1 — A and A+W-1 decline H while retaining an admissible base owner.
     let a = candidate_allowance_for_test(&body, seg_limits).expect("A");
     for cap in [a, a + requested_w - 1] {
@@ -182,9 +184,11 @@ fn perf07h_b02_optional_budget_validation_and_release() {
         let (budget, state) = build(&body, seg_limits, cap);
         let state = state.expect("owner");
         let admitted = has_bounds(&state, blocks);
-        if actual_w == requested_w {
+        let measured_w = perf07h_bounds_observation::actual_bytes();
+        assert!(measured_w >= requested_w);
+        if measured_w == requested_w {
             assert!(admitted, "exact-capacity request admits");
-            assert_eq!(budget.used(), base_used + actual_w);
+            assert_eq!(budget.used(), base_used + measured_w);
         } else {
             assert!(!admitted, "extra capacity cannot be funded");
             assert_eq!(budget.used(), base_used);
@@ -196,7 +200,7 @@ fn perf07h_b02_optional_budget_validation_and_release() {
         crate::segment::column::perf07h_controls::BoundsFault::Retain,
     ] {
         perf07h_bounds_observation::reset();
-        let _fault = crate::segment::column::perf07h_controls::BoundsFaultGuard::arm(fault);
+        let guard = crate::segment::column::perf07h_controls::BoundsFaultGuard::arm(fault);
         let (budget, state) = build(&body, seg_limits, u64::MAX);
         assert!(!crate::segment::column::perf07h_controls::is_armed(fault));
         let state = state.expect("owner");
@@ -216,109 +220,166 @@ fn perf07h_b02_optional_budget_validation_and_release() {
         assert_eq!(budget.used(), base_used);
         drop(state);
         assert_eq!(budget.used(), 0);
-        let (_recovery, recovery) = build(&body, seg_limits, u64::MAX);
-        assert!(has_bounds(recovery.as_ref().expect("owner"), blocks));
+        drop(guard);
+        let recovered =
+            VerifiedSegmentState::build_cached(Arc::new(body.clone()), seg_limits, &budget)
+                .expect("healthy recovery")
+                .expect("owner");
+        assert!(has_bounds(&recovered, blocks));
+        drop(recovered);
+        assert_eq!(budget.used(), 0);
     }
-    // B02.5 — a bounds-specific retained-entry ceiling declines only H.
-    //
-    // The base column table (2 columns) and this fixture's dictionary (374
-    // terms) remain admissible under 511 decoded entries, while the 512-block
-    // bounds inventory is refused. This is the real entry-ceiling boundary.
-    {
-        // A bounds-specific entry ceiling cannot separate H from the base parser
-        // for this fixture: the base remap already needs `doc_count` entries, and
-        // `blocks <= doc_count` always. Exercise the tight single-allocation
-        // boundary instead and record that the ordinary allocation is the binding
-        // one (the plan's admitted fallback). B02.1 and B02.4 remain the real
-        // H-only owner refusals.
-        let tight = seg_limits.with_max_single_allocation(requested_w - 1);
-        perf07h_bounds_observation::reset();
-        let (budget, state) = build(&body, tight, u64::MAX);
-        assert!(
-            state.is_none(),
-            "ordinary allocation is the binding boundary"
-        );
-        assert_eq!(budget.used(), 0);
-        assert_eq!(perf07h_bounds_observation::allocation_attempts(), 0);
-    }
-    // B02.6 — corruption remains the same authoritative typed error, with no
-    // partial owner and a zero released budget.
-    {
-        let try_build = |candidate: &[u8]| {
-            let budget = MetadataBudget::new(u64::MAX);
-            let result = VerifiedSegmentState::build_cached(
-                std::sync::Arc::new(candidate.to_vec()),
-                seg_limits,
-                &budget,
-            );
-            (result, budget)
-        };
-        // A corrupted data byte: both the metered and unmetered paths must report
-        // the same typed error for the same bytes.
-        let mut corrupt = body.clone();
-        let mid = corrupt.len() / 2;
-        corrupt[mid] ^= 0x5a;
-        let unmetered = match SegmentReader::open(corrupt.clone(), seg_limits) {
-            Ok(_) => panic!("corruption accepted"),
-            Err(error) => error,
-        };
-        let (metered, budget) = try_build(&corrupt);
-        let metered = match metered {
-            Ok(_) => panic!("corruption accepted (metered)"),
-            Err(error) => error,
-        };
-        assert_eq!(format!("{unmetered:?}"), format!("{metered:?}"));
-        assert_eq!(budget.used(), 0);
-        // Truncated tail: the same typed error and no partial owner.
-        let mut truncated = body.clone();
-        truncated.truncate(body.len() - 8);
-        let unmetered = match SegmentReader::open(truncated.clone(), seg_limits) {
-            Ok(_) => panic!("truncation accepted"),
-            Err(error) => error,
-        };
-        let (metered, budget) = try_build(&truncated);
-        let metered = match metered {
-            Ok(_) => panic!("truncation accepted (metered)"),
-            Err(error) => error,
-        };
-        assert_eq!(format!("{unmetered:?}"), format!("{metered:?}"));
-        assert_eq!(budget.used(), 0);
-        // Generous optional refusal never turns corruption into a valid owner.
-        perf07h_bounds_observation::reset();
-        let _fault = crate::segment::column::perf07h_controls::BoundsFaultGuard::arm(
-            crate::segment::column::perf07h_controls::BoundsFault::Retain,
-        );
-        let (metered, budget) = try_build(&corrupt);
-        assert!(metered.is_err());
-        assert_eq!(budget.used(), 0);
-        drop(_fault);
-        assert!(!crate::segment::column::perf07h_controls::is_armed(
-            crate::segment::column::perf07h_controls::BoundsFault::Retain
-        ));
-        // Immediate healthy recovery on the original bytes.
-        let (_budget, recovery) = build(&body, seg_limits, u64::MAX);
-        assert!(has_bounds(recovery.as_ref().expect("owner"), blocks));
-    }
+    // On this owner the whole-segment limit binds before H allocation.
+    // Keep that refusal, then isolate the optional limits inside the real parser.
+    let tight = seg_limits.with_max_single_allocation(requested_w - 1);
+    perf07h_bounds_observation::reset();
+    let (budget, state) = build(&body, tight, u64::MAX);
+    assert!(state.is_none());
+    assert_eq!(budget.used(), 0);
+    assert_eq!(perf07h_bounds_observation::allocation_attempts(), 0);
+    let recovered = VerifiedSegmentState::build_cached(Arc::new(body.clone()), seg_limits, &budget)
+        .expect("healthy recovery")
+        .expect("owner");
+    assert!(has_bounds(&recovered, blocks));
+    drop(recovered);
+    assert_eq!(budget.used(), 0);
+    crate::segment::column::perf07h_tests::assert_bounds_preflight();
+    assert_corrupt_owners(&body, seg_limits, blocks);
     // B02.7 — nested faults, unwind restore and thread isolation.
     {
         use crate::segment::column::perf07h_controls::{BoundsFault, BoundsFaultGuard, is_armed};
-        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        {
             let _outer = BoundsFaultGuard::arm(BoundsFault::Allocate);
-            let _inner = BoundsFaultGuard::arm(BoundsFault::Retain);
-            panic!("unwind");
-        }));
-        assert!(unwind.is_err());
+            let unwind = std::panic::catch_unwind(|| {
+                let _inner = BoundsFaultGuard::arm(BoundsFault::Retain);
+                assert!(is_armed(BoundsFault::Retain));
+                panic!("unwind");
+            });
+            assert!(unwind.is_err());
+            assert!(is_armed(BoundsFault::Allocate));
+            assert!(!is_armed(BoundsFault::Retain));
+        }
         assert!(!is_armed(BoundsFault::Allocate));
         assert!(!is_armed(BoundsFault::Retain));
         let parent = BoundsFaultGuard::arm(BoundsFault::Retain);
         let worker_body = body.clone();
         let worker = std::thread::spawn(move || {
-            let (_budget, state) = build(&worker_body, seg_limits, u64::MAX);
-            state.as_ref().expect("worker owner").has_column_geometry()
+            let (budget, state) = build(&worker_body, seg_limits, u64::MAX);
+            let state = state.expect("worker owner");
+            assert!(has_bounds(&state, blocks));
+            drop(state);
+            assert_eq!(budget.used(), 0);
         });
-        assert!(worker.join().expect("worker"));
+        worker.join().expect("worker");
         assert!(is_armed(BoundsFault::Retain), "parent fault untouched");
         drop(parent);
         assert!(!is_armed(BoundsFault::Retain));
+    }
+}
+
+fn assert_corrupt_owners(original: &[u8], limits: SegmentLimits, blocks: u32) {
+    use super::column_geometry_tests::rebuild_section;
+    use crate::segment::column::perf07h_controls::{BoundsFault, BoundsFaultGuard, is_armed};
+
+    let view = parse_container(original, &limits).expect("original container");
+    let columns = view.body(SectionKind::Columns).expect("columns");
+    let mut cases: Vec<_> =
+        crate::segment::column::perf07h_tests::corrupt_bound_sections(&codec(), columns)
+            .into_iter()
+            .map(|(body, error)| {
+                (
+                    rebuild_section(original, SectionKind::Columns, |section| *section = body),
+                    error,
+                )
+            })
+            .collect();
+    cases.push((
+        rebuild_section(original, SectionKind::Stored, |stored| {
+            stored[..2].fill(0xff)
+        }),
+        SegmentError::Corrupt {
+            context: "stored version",
+            detail: "unsupported 65535".to_owned(),
+        },
+    ));
+    assert_eq!(cases.len(), 6);
+    for (candidate, expected) in cases {
+        // Framing and digests are healthy. Only the named inner validation fails.
+        parse_container(&candidate, &limits).expect("rebuilt valid frame");
+        let ordinary = SegmentReader::open(candidate.clone(), limits)
+            .err()
+            .expect("uncached error");
+        assert_exact_error(&ordinary, &expected);
+        for refuse in [false, true] {
+            perf07h_bounds_observation::reset();
+            let fault = refuse.then(|| BoundsFaultGuard::arm(BoundsFault::Retain));
+            let budget = MetadataBudget::new(u64::MAX);
+            let error =
+                VerifiedSegmentState::build_cached(Arc::new(candidate.clone()), limits, &budget)
+                    .err()
+                    .expect("invalid owner must fail authoritatively");
+            assert_exact_error(&error, &expected);
+            assert_eq!(perf07h_bounds_observation::allocation_attempts(), 1);
+            assert!(perf07h_bounds_observation::actual_bytes() > 0);
+            if refuse {
+                assert!(
+                    !is_armed(BoundsFault::Retain),
+                    "fault consumed while guard is alive"
+                );
+                assert_eq!(perf07h_bounds_observation::refusals(), ["retain fault"]);
+                assert_eq!(perf07h_bounds_observation::records(), 0);
+            } else {
+                assert!(perf07h_bounds_observation::refusals().is_empty());
+            }
+            assert_eq!(budget.used(), 0);
+            drop(fault);
+            let recovery =
+                VerifiedSegmentState::build_cached(Arc::new(original.to_vec()), limits, &budget)
+                    .expect("valid bytes after refusal")
+                    .expect("cached owner");
+            assert!(has_bounds(&recovery, blocks));
+            drop(recovery);
+            assert_eq!(budget.used(), 0);
+        }
+    }
+
+    // Keep the existing outer-frame failure pair in addition to inner corruption.
+    let mut digest = original.to_vec();
+    let at = digest.len() / 2;
+    digest[at] ^= 0x5a;
+    let truncated = original[..original.len() - 8].to_vec();
+    for damaged in [digest, truncated] {
+        let ordinary = SegmentReader::open(damaged.clone(), limits)
+            .err()
+            .expect("outer frame rejected");
+        let budget = MetadataBudget::new(u64::MAX);
+        let error = VerifiedSegmentState::build_cached(Arc::new(damaged), limits, &budget)
+            .err()
+            .expect("invalid outer frame");
+        assert_eq!(format!("{error:?}"), format!("{ordinary:?}"));
+        assert_eq!(budget.used(), 0);
+    }
+}
+
+fn assert_exact_error(actual: &SegmentError, expected: &SegmentError) {
+    match (actual, expected) {
+        (
+            SegmentError::InvalidColumnGeometry { detail: a },
+            SegmentError::InvalidColumnGeometry { detail: b },
+        ) => assert_eq!(a, b),
+        (SegmentError::InvalidUtf8 { context: a }, SegmentError::InvalidUtf8 { context: b }) => {
+            assert_eq!(a, b)
+        }
+        (
+            SegmentError::Corrupt {
+                context: a,
+                detail: x,
+            },
+            SegmentError::Corrupt {
+                context: b,
+                detail: y,
+            },
+        ) => assert_eq!((a, x), (b, y)),
+        _ => panic!("wrong typed error: actual={actual:?} expected={expected:?}"),
     }
 }

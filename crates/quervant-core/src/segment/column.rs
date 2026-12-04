@@ -1361,6 +1361,13 @@ pub(crate) enum ColumnKeywordView<'a> {
 }
 
 impl<'a> ColumnReader<'a> {
+    /// Set per-query decoding limits on a handle opened over validated owner bytes.
+    #[cfg(test)]
+    pub(crate) fn with_perf07h_query_limits(mut self, limits: SegmentLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
     /// Parse and validate the COLUMNS section body geometry.
     pub fn open(
         schema: &'a CodecSchema,
@@ -3115,7 +3122,7 @@ pub(crate) mod perf07h_controls {
 
 #[cfg(test)]
 #[path = "column/perf07h_tests.rs"]
-mod perf07h_tests;
+pub(super) mod perf07h_tests;
 
 #[cfg(test)]
 mod tests {

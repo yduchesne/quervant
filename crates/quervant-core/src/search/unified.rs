@@ -4134,6 +4134,8 @@ fn check_compact_before_competition(
     experiment: &d3c::State,
 ) -> SearchResult<()> {
     hash_audit.verify_once(heap)?;
+    #[cfg(test)]
+    perf07h_observation::record_duplicate_check();
     experiment.check_compact(heap, key_hash, || {
         identity.key_str(doc_id).map_err(SearchError::from)
     })?;
@@ -4842,6 +4844,7 @@ pub(crate) mod perf07h_observation {
         static REJECTED_BLOCKS: Cell<usize> = const { Cell::new(0) };
         static ENDPOINT_TRANSLATIONS: Cell<usize> = const { Cell::new(0) };
         static PRUNED_ROWS: Cell<usize> = const { Cell::new(0) };
+        static DUPLICATE_CHECKS: Cell<usize> = const { Cell::new(0) };
         static PROVEN_LOSER_ATTEMPTS: Cell<usize> = const { Cell::new(0) };
         static ORDINARY_PREPARATIONS: Cell<usize> = const { Cell::new(0) };
         static PRUNED_DOC_IDS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
@@ -4879,6 +4882,7 @@ pub(crate) mod perf07h_observation {
         REJECTED_BLOCKS.with(|value| value.set(0));
         ENDPOINT_TRANSLATIONS.with(|value| value.set(0));
         PRUNED_ROWS.with(|value| value.set(0));
+        DUPLICATE_CHECKS.with(|value| value.set(0));
         PROVEN_LOSER_ATTEMPTS.with(|value| value.set(0));
         ORDINARY_PREPARATIONS.with(|value| value.set(0));
         PRUNED_DOC_IDS.with(|value| value.borrow_mut().clear());
@@ -4895,6 +4899,12 @@ pub(crate) mod perf07h_observation {
     }
     pub(crate) fn pruned_rows() -> usize {
         PRUNED_ROWS.with(Cell::get)
+    }
+    pub(crate) fn duplicate_checks() -> usize {
+        DUPLICATE_CHECKS.with(Cell::get)
+    }
+    pub(crate) fn record_duplicate_check() {
+        DUPLICATE_CHECKS.with(|value| value.set(value.get() + 1));
     }
     pub(crate) fn proven_loser_attempts() -> usize {
         PROVEN_LOSER_ATTEMPTS.with(Cell::get)
@@ -6097,6 +6107,42 @@ mod tests {
             projection: Projection::Source,
             after: None,
             demand: QueryDemand::Legacy,
+        }
+    }
+
+    pub(super) fn perf07h_typed_geo_controls() {
+        let (schema, registry, index) = d_index(vec![
+            d_doc("a", 0.0, 0.0, 1),
+            d_doc("b", 0.1, 0.1, 1),
+            d_doc("c", 50.0, 50.0, 1),
+        ]);
+        let snapshot = index.snapshot();
+        let searcher = UnifiedSearcher::new(&snapshot, &schema, &registry, SearchLimits::default());
+        for (query, keys) in [
+            (d_geo_query(), vec!["a", "b"]),
+            (d_json_query(), vec!["a", "b", "c"]),
+        ] {
+            let request = d_request(query, 10);
+            perf07h_observation::reset();
+            let page = searcher
+                .search(&request, &Budgets::new(), &NeverCancel)
+                .expect("typed sibling");
+            assert_eq!(perf07h_observation::block_decisions(), 0);
+            assert_eq!(page.total_hits, keys.len() as u64);
+            assert_eq!(
+                page.hits
+                    .iter()
+                    .map(|hit| hit.key.as_str())
+                    .collect::<Vec<_>>(),
+                keys
+            );
+            let _control = execute::perf07f_observation::ForceMaterializedGuard::arm();
+            assert_eq!(
+                page,
+                searcher
+                    .search(&request, &Budgets::new(), &NeverCancel)
+                    .expect("typed control")
+            );
         }
     }
 

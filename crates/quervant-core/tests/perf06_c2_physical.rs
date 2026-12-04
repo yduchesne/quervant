@@ -4619,6 +4619,7 @@ fn perf07h_i01_real_fs_sort_bound_lifecycle() {
     );
     perf07h::assert_view_counts(&view);
     merge(&mut total, &view);
+    perf07h::verify_compacted_probe(&compacted_snapshot, &schema, 3);
     drop(compacted_snapshot);
     drop(compacted);
     // 7. Original immutable objects unchanged.

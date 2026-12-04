@@ -1467,9 +1467,9 @@ admission fact rather than a corruption-complete public answer. No production
 search or count call site uses the new `advance`; PERF-07-H owns any future
 query-level integration and PERF-07-I owns performance qualification.
 
-## PERF-07-H verified sort-bound pruning (local acceptance complete; hosted CI unobserved)
+## PERF-07-H verified sort-bound pruning (reviewer amendment awaiting local verification)
 
-Current disposition: `PERF07_H_LOCAL_ACCEPTANCE_COMPLETE_PENDING_CI`. H adds one
+The reviewer amendment awaits local verification. H adds one
 optional, **fully derived and metered** metadata payload to the existing verified
 column geometry and a per-segment query-local decision inside the already admitted
 PERF-07-F strict Keyword Top-K route. It does not persist bounds, add a feature

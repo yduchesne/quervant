@@ -2819,6 +2819,7 @@ fn perf07h_rf01_real_rustfs_sort_bound_lifecycle() {
         merge(&mut total, &view);
         let pair_compacted = (before, after);
         assert_eq!(pair_compacted, (1, 1), "compacted V02 provider pair");
+        perf07h::verify_compacted_probe(&compacted_snapshot, &schema, 4);
         drop(compacted_snapshot);
         drop(compacted);
 
