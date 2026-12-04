@@ -1,11 +1,11 @@
 # PERF-07-H — Verified sort-bound pruning inside bounded Keyword Top-K
 
-**Document type:** detailed implementation and acceptance contract for the coding agent.  
-**Planning date:** 2026-12-03.  
-**Predecessor assumption:** PERF-07-G is merged, as directed by the user.  
-**Next work:** PERF-07-I, integrated performance qualification.  
-**Execution branch:** `dev/perf-07-h`.  
-**Final local disposition:** `PERF07_H_LOCAL_ACCEPTANCE_COMPLETE_PENDING_CI`, only after every mandatory local gate below passes.  
+**Document type:** detailed implementation and acceptance contract for the coding agent.
+**Planning date:** 2026-12-03.
+**Predecessor assumption:** PERF-07-G is merged, as directed by the user.
+**Next work:** PERF-07-I, integrated performance qualification.
+**Execution branch:** `dev/perf-07-h`.
+**Final local disposition:** `PERF07_H_LOCAL_ACCEPTANCE_COMPLETE_PENDING_CI`, only after every mandatory local gate below passes.
 **Planning status:** source inspected; H is designed here, not implemented or tested by this document.
 
 **Navigation:** [execution rules](#0-execution-contract-keep-working-follow-this-design) · [source basis](#1-source-basis-and-the-exact-missing-capability) · [invariants](#2-correctness-contract-and-boundaries) · [metadata design](#3-frozen-metadata-and-ownership-design) · [query design](#4-frozen-query-algorithm-and-phase-ordering) · [file scope](#5-allowed-changes-test-instrumentation-and-protected-files) · [implementation sequence](#6-implementation-sequence-and-the-pre-edit-correctness-checkpoint) · [fixtures](#7-fixed-fixtures-and-independent-oracles) · [library tests](#8-mandatory-library-acceptance-exactly-11-named-bodies) · [real boundaries](#9-mandatory-real-boundary-integration) · [verification](#10-verification-schedule-readiness-and-exact-commands) · [decision matrix](#11-preauthorized-decisions-narrow-repairs-and-escalation) · [evidence](#12-evidence-identities-and-downloadablereviewable-closeout) · [documentation](#13-documentation-and-pr-description) · [closeout](#14-completion-checklist-residual-risks-and-final-report).
@@ -1202,6 +1202,3 @@ These immutable links identify the inspected predecessor; use actual symbols on 
 - [Actual CI toolchains and target commands](https://github.com/yduchesne/quervant/blob/719ebcc15b3b00710ce4fa02f0348dfc61444a04/.github/workflows/ci.yml)
 
 The plan author inspected source and independently checked its prescribed arithmetic/oracles. The author did not implement H, run its future tests, start RustFS, poll CI, or merge code. The execution evidence required above must be produced by the coding agent on the actual implementation.
-
-
-

@@ -9,7 +9,8 @@
 | G incorporation | `5241f1b` is the merge commit of PR #142 (`dev/perf-07-g`); its tree is byte-identical to the reviewed G final tree. G is incorporated by ancestry **and** exact tree equivalence. |
 | `BASE_H` | `5241f1be92ee54d81cf8af4f75bf0fdf6a93cf47` (tree `53c78600b4304105b551e956e41176d22c9683b3`) |
 | Execution branch | `dev/perf-07-h` |
-| `TESTED_H` / `FINAL_H` | Recorded in this file by the closing commit; see the repository log and the final report. |
+| `TESTED_H` | `9009563ca8ed86cd3347820b88ba1337832c4e57` (tree `7ec2c3274b9c286ba59e9846c344f88a7389e7a3`) |
+| `FINAL_H` | The tip commit that adds this documentation/evidence delta; its production, test, harness and Cargo inputs are byte-identical to `TESTED_H` (`git diff --name-status TESTED_H FINAL_H` contains only `docs/pr-artifacts/perf-07-h/**` and the four documentation files). |
 
 ## Toolchain and tool provenance
 

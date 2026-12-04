@@ -1,10 +1,13 @@
 # PERF-07-H implementation and verification
 
 Disposition: **`PERF07_H_VERIFICATION_INCOMPLETE`**. The production change and
-eleven library bodies plus the real-filesystem lifecycle are implemented and
-passing; the real-RustFS RF01 body is implemented, compiled and listed but has not
-been executed because no service session was started. Q07.D10/D11 and Q02.6
-remain documented gaps (see `implementation-checklist.tsv`).
+eleven library bodies plus both real-boundary lifecycles are implemented and
+passing, including the real-RustFS RF01 body (`PERF07H_RF01_PASS
+successes=40 hit_checks=360 token_checks=36 stale_errors=1
+pairs=(1,1),(2,2),(1,1)`), with session exit 0, cleanup_failed 0 and exact
+container absence. Q07.D10/D11 and Q02.6 remain documented gaps (see
+`implementation-checklist.tsv`); the disposition therefore keeps the verification
+status rather than claiming full subcase closure.
 
 ## Source delta
 
@@ -42,7 +45,7 @@ same request, including the real-filesystem lifecycle.
 See `commands.tsv` for the exact commands and observed counts. All QA01–QA17 local
 gates passed on the working tree; I01 printed
 `PERF07H_I01_PASS successes=40 hit_checks=360 token_checks=36 stale_errors=1 root_removed=true`.
-Coverage: Lines 94.84% (default) and 94.60% (all features).
+Coverage: Lines 94.84% (default) and 94.59% (all features).
 
 ## Known limits
 
@@ -50,7 +53,8 @@ Coverage: Lines 94.84% (default) and 94.60% (all features).
   `IndexLimits::segment_limits` to a fresh commit, so a first-generation public
   index uses the builder default `block_docs`; compacted generations honour the
   configured value. Library fixtures use the prescribed 128-row blocks directly.
-- The real RustFS cold lifecycle is not executed here.
+- The real RustFS cold lifecycle is executed on `TESTED_H`; T04 passed 8/8
+  including H RF01, T05 passed 1/1 and T06 passed 7/7.
 - Q07.D10 (aggregation/batch) and Q07.D11 (typed/geo siblings) are not separately
   asserted in the H body; the full workspace suites still exercise those routes.
 - B02.6 covers digest/truncation corruption equivalence and the optional-refusal

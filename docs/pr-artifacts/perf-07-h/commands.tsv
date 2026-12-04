@@ -23,4 +23,7 @@ REG-B	cargo test -p quervant-core --lib perf07b_ -- --test-threads=1	working tre
 H-FS	cargo test -p quervant-core --test perf06_c2_physical perf07h_i01_real_fs_sort_bound_lifecycle -- --exact --test-threads=1 --nocapture	working tree	1.98.1	FsDirectory	0	40/360/36/1 root_removed=true	PASS
 RF-COMPILE	cargo test -p quervant-core --all-features --test pr15g_b_rustfs --no-run	working tree	1.98.1	compile	0	compiled	PASS
 RF-LIST	cargo test -p quervant-core --all-features --test pr15g_b_rustfs perf07h_rf01... -- --ignored --exact --list	working tree	1.98.1	local	0	1 registered ignored body	PASS
-T04-T06	bash docs/pr-artifacts/perf-07-h/run-rustfs.sh	working tree	1.98.1	RustFS	NOT_RUN	service not started	BLOCKED
+T04	cargo +1.98.1 test -p quervant-core --all-features --test pr15g_b_rustfs -- --ignored --nocapture --test-threads=1	TESTED_H	1.98.1	RustFS	0	8 passed; PERF07H_RF01_PASS 40/360/36/1 pairs=(1,1),(2,2),(1,1)	PASS
+T05	cargo +1.98.1 test -p quervant-core --all-features --test perf06_b1_rustfs -- --ignored --nocapture --test-threads=1	TESTED_H	1.98.1	RustFS	0	1 passed PERF06_B1_R01_PASS	PASS
+T06	cargo +1.98.1 test -p quervant-core --all-features --test pr13_remote_proxy -- --ignored --nocapture --test-threads=1	TESTED_H	1.98.1	RustFS	0	7 passed	PASS
+SERVICE	PERF07H_SERVICE_MODE=terminal bash docs/pr-artifacts/perf-07-h/run-rustfs.sh	TESTED_H	1.98.1	RustFS/Podman	0	session_exit=0 cleanup_failed=0 exact_container_absent	PASS
