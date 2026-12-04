@@ -59,6 +59,8 @@ Gate status is **OPEN / NOT YET QUALIFIED** by this documentation PR. A gate can
 
 ### Gate state register (initial)
 
+The [W0 contract review](distributed/W0-CONTRACT-REVIEW.md) records the source baseline, proposed decisions, accountable work packages and acceptance examples for IG-01–IG-04. The register below tracks qualification separately from design review.
+
 | Gate IDs | State | Rationale |
 |---|---|---|
 | IG-01–IG-06 | **OPEN** | Existing specifications provide design intent, not unified frozen implementation/test evidence |

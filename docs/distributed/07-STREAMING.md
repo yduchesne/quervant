@@ -70,7 +70,7 @@ Every data frame obeys configured **maximum rows and serialized bytes**. An over
 
 ### Sorted multi-shard merge
 
-Define a total order with complete sort tuple, explicit null/missing ordering and stable tie-breaker including `(index_id, logical_shard_id, stable_document_key)` (or equivalent deterministic unique identity); do not rely on local doc IDs across shards. Each shard returns monotonic rows in that total order, or an explicit bound sufficient for global emission; conflicting order metadata is a protocol error.
+For ordered document hits, use the same complete sort tuple and null/missing ordering as the materialized query, followed by stable index ID and byte-exact document key. Keep shard identity in routing and resume state. This preserves core key order for equal-sort documents in a single index. Use the [W0 comparison fixture](W0-CONTRACT-REVIEW.md#ig-03-typed-plans-and-observable-order) for both transports. Each shard returns monotonic rows in that total order, or an explicit bound sufficient for global emission; conflicting order metadata is a protocol error.
 
 For each required non-exhausted shard, maintain a current head/verified lower bound. Repeatedly select the global smallest (or largest) head, emit it, then replenish that shard. A temporarily unavailable head is **not** evidence the shard has no earlier qualifying result. Bounded lookahead is mandatory; no full result-set materialization in the Aggregator for ordered-stream plans. Shard pruning is permitted only with a correctness proof under the plan.
 
@@ -86,7 +86,7 @@ A retry before any client-visible output may restart the full execution against 
 
 ### Replica failover and terminal completeness
 
-Each shard stream has `(query_id, stage_id, shard_id, attempt_id)` identity and sequence/acknowledgment tracking. Late frames from superseded attempts are ignored. A replica that serves a different generation cannot replace an in-progress attempt on the existing stream. Default strict completeness: all selected logical shards must finish successfully for `End(success)`. Optional partial mode must be opt-in and identify omitted/failed shards both in metadata and final status; do not emit a misleading success before knowing completeness.
+Each shard stream tracks sequence and acknowledgments against its source-qualified attempt identity as defined in [C5](03-QUERYING.md#global-resource-governance-c5). Late frames from superseded attempts are ignored. A replica that serves a different generation cannot replace an in-progress attempt on the existing stream. Default strict completeness: all selected logical shards must finish successfully for `End(success)`. Optional partial mode must be opt-in and identify omitted/failed shards both in metadata and final status; do not emit a misleading success before knowing completeness.
 
 A client that cancels early (`head N`) can receive successful **limited-query** completion only if the plan's semantics prove that N final rows suffice; otherwise early termination is a cancellation/partial execution, not an exact count/sort/aggregation result.
 
