@@ -13,7 +13,7 @@
 | `REVIEWED_H` | `ea0bd812d46335e2ff76a8e0de06d368aa5a36eb` (tree `a37bae989ccf33d9e5baf20469f0e719b7df9f15`) |
 | `FIX_SOURCE` | `6c8faaab660b9a7bf7e5d5ff94749ea9e10f3c70` (tree `b149639041dbd9f3f7784175014a6e360f04b76e`); direct child of `REVIEWED_H` |
 | `START` / `TESTED` | `db24d6cd2d43cc12500c6ab7a11af9bca194e9be` (tree `2651dd2b276355a71d06a06d2ef49f677f059216`); `FIX_SOURCE -> START` adds only the reviewer-fix plan document |
-| `FINAL` | The tip commit containing only the documentation/evidence delta; its production, test, harness and Cargo inputs are byte-identical to `TESTED` (`git diff --name-status TESTED FINAL` contains only `docs/pr-artifacts/perf-07-h/**` and the H documentation passages). |
+| `FINAL` (original evidence publication) | `203c4a7d77251eb8f191b45baa9fc0fe4ed1c7ff` (tree `f073718d49163f4f0ccd8a17a8f424e48ac2e411`). The delta from `TESTED` contains the H documentation and evidence. Subsequent receipt-index corrections use the same tested source. |
 | Narrow executable repairs | None required; all focused checks passed unchanged on `START`, so `TESTED = START`. |
 | Historical evidence archive | `d562af0ffe5c720a1f8f871b894d5b249fb34d36dd22c0a4e20b922adadc225a`, blob `196e9970371d3d5500a568f9b1be372342a502cb`, preserved byte-for-byte. |
 

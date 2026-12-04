@@ -13,7 +13,7 @@
 | FIX_SOURCE (direct child of REVIEWED_H) | `6c8faaab660b9a7bf7e5d5ff94749ea9e10f3c70` | `b149639041dbd9f3f7784175014a6e360f04b76e` |
 | START (fetched `origin/dev/perf-07-h` tip) | `db24d6cd2d43cc12500c6ab7a11af9bca194e9be` | `2651dd2b276355a71d06a06d2ef49f677f059216` |
 | TESTED | `db24d6cd2d43cc12500c6ab7a11af9bca194e9be` | `2651dd2b276355a71d06a06d2ef49f677f059216` |
-| FINAL | The tip commit containing only this documentation/evidence delta; verified source-equivalent to TESTED. | Recorded by `git rev-parse HEAD^{tree}` and the `TESTED..HEAD` path diff. |
+| FINAL (original evidence publication) | `203c4a7d77251eb8f191b45baa9fc0fe4ed1c7ff` | `f073718d49163f4f0ccd8a17a8f424e48ac2e411` |
 
 `FIX_SOURCE -> START` contains only `docs/pr-artifacts/perf-07-h/reviewer-fix-verification-plan.md`
 (D02 reporting-only). No narrow executable repair was required: every focused
@@ -28,11 +28,29 @@ clean worktree). The historical archive
 301 regular members match `members.txt` and all 301 `members.sha256` checks pass
 on a fresh extraction (blob `196e9970371d3d5500a568f9b1be372342a502cb`).
 
+## Readiness evidence
+
+The last focused gate ended at 04:15:43 UTC on December 4, 2026
+(`focused-001/RF-LIST/end.utc`). The first terminal gate started 29 seconds
+later at 04:16:12 UTC (`terminal-001/QA01/start.utc`). The archive establishes
+that focused execution finished before terminal QA began. Its `readiness.md`
+records the source identities and final disposition. A contemporaneous
+`READY_LOCAL` decision for the predicates in §5 of the verification plan is
+missing from the retained evidence. The local runtime results stand on the
+individual gate receipts.
+
 ## A01–A15 acceptance map
 
-| ID | Source inspected | Focused / terminal receipt | Result |
+For A01–A12, the focused runs are recorded in `focused-001/H-SERIAL/output.log`
+and `focused-001/H-PARALLEL/output.log`. The terminal workspace runs include
+each named test in `terminal-001/QA07/output.log` and
+`terminal-001/QA08/output.log`. A13 adds the filesystem run. A14 records the
+real-service execution. The checklist gives the applicable members for each
+phase and the archive that owns them. [Implementation checklist](implementation-checklist.tsv)
+
+| ID | Source inspected | Test or evidence location | Result |
 | --- | --- | --- | --- |
-| A01 B01/B02 | 27 geometry cells; B02.3 measured-capacity branch; B02.5 real entry/allocation ceilings; B02.6 fresh UTF-8/state/ordinal/offset/STORED corruption with armed-fault consumption, charge release and recovery; nested/worker isolation | `focused-001/H-SERIAL`, `H-PARALLEL` body `perf07h_b01_geometry_binding_and_lifetime`, `perf07h_b02_optional_budget_validation_and_release` | PASS |
+| A01 B01/B02 | 27 geometry cells; B02.3 measured-capacity branch; B02.5 real entry/allocation ceilings; B02.6 fresh UTF-8/state/ordinal/offset/STORED corruption with armed-fault consumption, charge release and recovery; nested/worker isolation | `perf07h_b01_geometry_binding_and_lifetime`, `perf07h_b02_optional_budget_validation_and_release` | PASS |
 | A02 B03/Q02.6 | 80/79 actual boundary; long Single on a losing matched row reports the same 79/80 error on both arms; long MultiOne hits the real vector limit; dead/nonmatching-only long values disqualify the proof | `review_cases::losing_decode_errors` inside `perf07h_q02_threshold_ties_and_state_fallbacks`; `perf07h_b03_logical_decode_guard` | PASS |
 | A03 Q01 | 2 demands × 2 field/direction combinations × K10/K100 on H512; H-on/H-off/materialized; 384 vs 512, 128 prunes, 1 rejected block; decoder/metadata/duplicate/scoring observations; reverse-sort zero-prune control | `review_cases::positive_pages` in `perf07h_q01_pruning_and_complete_response_parity` | PASS |
 | A04 Q02.1–.5 | K/K+1 boundary, equal endpoint and byte-key tie-break, Missing/Null/Value classes, unsupported states, real two-segment classes and continuation | `perf07h_q02_threshold_ties_and_state_fallbacks` | PASS |
@@ -44,9 +62,9 @@ on a fresh extraction (blob `196e9970371d3d5500a568f9b1be372342a502cb`).
 | A10 Q07 D01–D06 | Cold/warm; real budget/allocate/retain refusals; B3 refused, B cold/evicted/contended; family/eager/materialized/legacy controls | `perf07h_q07_dispatch_refusals_and_siblings`; `review_cases::proof_refusals`, `legacy_interleaved`, `base_only_page` | PASS |
 | A11 Q07 D07–D11 | Real cursor/stale binding, Boolean/phrase/multisort/relevance, empty/singleton, invalid demands, typed/geo, aggregation and three-slot batch | `perf07h_q07_dispatch_refusals_and_siblings`; `review_cases::demand_and_batch`; `verify_lifecycle_siblings` | PASS |
 | A12 Q08 | Real writer G1→G2→compacted G3→no-op G3→held G1; ten requests; H-on/off; Legacy V01 stale-binding isolation; batch/count aggregation 512/505; original bytes and bounds backing | `perf07h_q08_snapshot_lifecycle_and_owner_reuse` | PASS |
-| A13 compacted/I01 | Compacted K1 rank Desc: first doc-0382/r2116, next doc-0381/r2115; Q08 `pruned=128 ordinary_on=377 ordinary_off=505 total=505`; I01 real FsDirectory | `focused-001/H-SERIAL`, `H-PARALLEL`, `H-FS` | PASS |
-| A14 RF01 | Generation 4 compacted probe, held G1, original 40/360/36/1, pairs (1,1),(2,2),(1,1), stale delta 0, byte-identical objects, four workspaces, container absent | `remote-001/T04`–`T06` | PASS |
-| A15 evidence | Historical coverage labels and current-source receipts, archive members and source equivalence | historical `local/QA11`, `local/QA12`; new `terminal-001/QA11`, `QA12`; `review-fix-db24d6cd2d43.tar.gz` | PASS |
+| A13 compacted/I01 | Compacted K1 rank Desc: first doc-0382/r2116, next doc-0381/r2115; Q08 `pruned=128 ordinary_on=377 ordinary_off=505 total=505`; I01 real FsDirectory | `perf07h_q08_snapshot_lifecycle_and_owner_reuse`, `focused-001/H-FS/output.log`, `terminal-001/QA07/output.log` | PASS |
+| A14 RF01 | Generation 4 compacted probe, held G1, original 40/360/36/1, pairs (1,1),(2,2),(1,1), stale delta 0, byte-identical objects, four workspaces, container absent | `remote-001/rustfs-terminal-20261204T050640Z-d3nKCf/T04.log`, `remote-001/rustfs-terminal-20261204T050640Z-d3nKCf/session.exit`, `remote-001/rustfs-terminal-20261204T050640Z-d3nKCf/cleanup-prove-absence.log` | PASS |
+| A15 evidence | Historical coverage labels and current-source receipts, archive members and source equivalence | Historical archive `local/QA11/output.log` and `local/QA12/output.log`. Reviewer-fix archive `terminal-001/QA11/output.log` and `terminal-001/QA12/output.log`. See readiness limitation above. | PASS |
 
 ## Terminal results on TESTED
 
@@ -77,10 +95,16 @@ first=doc-0382:r2116 next=doc-0381:r2115` and `PERF07H_RF01_PASS …
 pairs=(1,1),(2,2),(1,1)`), T05 1 passed, T06 7 passed, `session_exit=0`,
 `cleanup_failed=0`, exact container `ef2658cc…` absent.
 
+The same session recorded the two regression gates in
+`remote-001/rustfs-terminal-20261204T050640Z-d3nKCf/T05.log` and
+`remote-001/rustfs-terminal-20261204T050640Z-d3nKCf/T06.log`.
+
 ## Evidence archive
 
 `evidence/review-fix-db24d6cd2d43.tar.gz`
 (`589cd6dcc806abcef4f4f35579293001d0891ef2553ca40756d42077c920abe7`), 347
-regular members, adjacent `review-fix-db24d6cd2d43-members.sha256`; fresh
-extraction verified 347/347. `SHA256SUMS` retains the historical archive entry.
-The historical archive and its member lists were not modified.
+regular members. Fresh extraction verified all 347 against
+`review-fix-db24d6cd2d43-members.sha256` (SHA-256
+`1d6d3efcdd137e8393c4e9d18b1dc9aa82c7b5f53a675b0b5336a9a5ec803656`).
+`evidence/SHA256SUMS` covers the historical archive, the reviewer-fix archive
+and the reviewer-fix member manifest.

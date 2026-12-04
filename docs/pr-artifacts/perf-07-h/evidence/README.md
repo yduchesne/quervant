@@ -10,11 +10,13 @@ covers the archive itself.
 Historical archive: extracted into a fresh empty directory and every member
 verified with `sha256sum -c members.sha256` (301/301 OK).
 
-Reviewer-fix archive: `review-fix-db24d6cd2d43.tar.gz`
-(`589cd6dcc806abcef4f4f35579293001d0891ef2553ca40756d42077c920abe7`) with
-`review-fix-db24d6cd2d43-members.sha256`; 347 regular members, fresh extraction
-verified 347/347. It contains the focused, terminal and terminal-RustFS receipts,
-gate status, readiness/provenance, markers and cleanup proof for TESTED
-`db24d6cd2d43cc12500c6ab7a11af9bca194e9be`. `SHA256SUMS` retains the historical
-entry and adds the new archive entry. The historical archive and member lists
-were not modified.
+The reviewer-fix archive `review-fix-db24d6cd2d43.tar.gz` contains 347 regular files for TESTED
+`db24d6cd2d43cc12500c6ab7a11af9bca194e9be`. Fresh extraction verified all 347
+members. The SHA-256 of `review-fix-db24d6cd2d43-members.sha256` is
+`1d6d3efcdd137e8393c4e9d18b1dc9aa82c7b5f53a675b0b5336a9a5ec803656`.
+`SHA256SUMS` covers both archives and the reviewer-fix member manifest.
+
+In the reviewer-fix archive, `readiness.md` records the tested identity and
+final disposition. The timestamps in `focused-001/RF-LIST/end.utc` and
+`terminal-001/QA01/start.utc` establish the order of the two campaigns.
+A contemporaneous `READY_LOCAL` decision is missing from the retained evidence.
