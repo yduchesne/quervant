@@ -116,11 +116,11 @@ A fake ObjectStore validates core failure handling; only the real RustFS integra
 
 ## Mandatory coverage and CI gates
 
-[QA execution policy](QA_EXECUTION_POLICY.md) defines PRE-D01-QA's local/hosted split, conservative classifier, single compiler, required check and full qualification schedule. Until implemented and merged, existing gates remain mandatory.
+[QA execution policy](QA_EXECUTION_POLICY.md) defines the local/hosted split, conservative classifier, single compiler, required check and full qualification schedule implemented by PRE-D01-QA. It becomes effective for new work when the implementing PR merges with verified hosted CI; this document does not claim that acceptance.
 
 - Rust 1.98.1 only; distinct feature regimes remain. Local >=85% line coverage for each changed production Rust crate; hosted >=85% full production workspace coverage and a separate Distributed >=85% report from the same profiles when Rust validation is selected.
 - Coverage replaces an ordinary run only for identical test inventory, features, configuration and topology. Prove required tests executed. No new coverage exclusions without review.
-- Execute relevant unit/integration and adversarial real-boundary tests locally. Hosted broad regression is canonical, not a duplicate local workspace campaign. Full standard CI on schedule/dispatch/release; applicable real-service safety gates remain pre-merge obligations.
+- Execute relevant unit/integration and adversarial real-boundary tests locally. Hosted broad regression is canonical, not a duplicate local workspace campaign. Do not repeat a broad workspace suite locally merely because hosted CI runs it; rerun only the affected package/regime and the owning-plan real-boundary gates. Full standard CI on schedule/dispatch/release; applicable real-service safety gates remain pre-merge obligations.
 - Record source, counts, actual coverage, tool version, exclusions, feature regime, topology, commands and result. Selected jobs must succeed. Documentation-only changes need relevant documentation validation, not fictitious code-test evidence.
 
 ## Deterministic fault and state cases

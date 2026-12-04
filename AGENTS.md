@@ -117,7 +117,7 @@ These instructions apply across the Quervant repository.
 
 ## Verification responsibilities and mandatory acceptance
 
-Follow [docs/QA_EXECUTION_POLICY.md](docs/QA_EXECUTION_POLICY.md) for the change-aware local/hosted split after PRE-D01-QA merges; until then existing executable gates apply. Use Rust **1.98.1** only ([docs/RUST_TOOLCHAIN.md](docs/RUST_TOOLCHAIN.md)). Plans name affected crates, distinct feature regimes, exact commands, real boundaries and hosted jobs, with an explicit decision matrix.
+Follow [docs/QA_EXECUTION_POLICY.md](docs/QA_EXECUTION_POLICY.md) for the change-aware local/hosted split implemented by PRE-D01-QA; it applies to new work once the implementing PR merges. The standard workflow classifies a verified Git delta into `DOCS`, `RPC`, `BENCHMARK` or `FULL`; unknown or unverifiable input selects `FULL`, and a classifier failure publishes no scope. The required `rust` context is the final fail-closed aggregator over every selected job. Use Rust **1.98.1** only ([docs/RUST_TOOLCHAIN.md](docs/RUST_TOOLCHAIN.md)). Plans name affected crates, distinct feature regimes, exact commands, real boundaries and hosted jobs, with an explicit decision matrix.
 
 - Locally run formatting, warnings-denied Clippy, docs, complete affected package tests under coverage and real-boundary acceptance of changed functionality. Require >=85% line coverage of each changed production Rust crate. Coverage replaces equivalent ordinary execution; keep distinct feature regimes and required real-service tests.
 - Hosted CI owns broad workspace regression and >=85% workspace coverage plus >=85% Distributed report from the same profiles. Preserve required `rust` context on all PRs; never skip selected jobs or treat cancelled/skipped jobs as PASS.

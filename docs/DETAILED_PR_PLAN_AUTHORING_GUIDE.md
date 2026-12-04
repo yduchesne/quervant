@@ -372,7 +372,7 @@ The plan author MUST include a gate schedule (table or equivalent) that supplies
 | **Invalidation / rerun policy** | Which changes or failures require repeating this gate, its dependent gates or the whole acceptance matrix. |
 | **Outcome and disposition** | PASS/FAIL/BLOCKED/NOT APPLICABLE rules, required evidence and the next authorized action. |
 
-Assign gates explicitly to local focused/package, hosted broad, selected real-service, full milestone or N/A. State classifier admission, manifest/lock impact, real-service dependencies and conservative fallback. Explain distinct feature regimes and equivalent coverage substitution. CI owns broad workspace regression; do not duplicate it locally solely because CI runs it. Path selection never waives owning-plan real-boundary acceptance.
+Assign gates explicitly to local focused/package, hosted broad, selected real-service, full milestone or N/A. State the owning policy/gate for each acceptance claim, classifier admission and scope proof (a complete verified delta, conservative `FULL` fallback, and a final aggregator that requires every selected job while omitted jobs skip), manifest/lock impact, real-service dependencies and conservative fallback. Explain distinct feature regimes and equivalent coverage substitution. CI owns broad workspace regression; do not duplicate it locally solely because CI runs it. Path selection never waives owning-plan real-boundary acceptance.
 
 Use a **two-stage validation cadence** in the generated implementation sequence:
 

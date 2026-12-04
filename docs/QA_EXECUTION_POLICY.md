@@ -1,38 +1,143 @@
 # QA execution policy — change-aware verification
 
-**Status:** PRE-D01-QA approved direction; executable routing and acceptance pending. Effective for new work after PRE-D01-QA merges with verified CI. Until then existing gates remain in force. This policy owns execution scope and evidence assignment; [TESTING.md](TESTING.md) owns test design; [RUST_TOOLCHAIN.md](RUST_TOOLCHAIN.md) owns compiler selection. Preserve historical SHA-qualified plans and evidence.
+**Status:** PRE-D01-QA implementation is in source; it becomes effective for new work when the implementing PR merges with verified hosted CI. This document is not itself acceptance evidence and does not claim hosted selective-route observation. This policy owns execution scope and evidence assignment; [TESTING.md](TESTING.md) owns test design; [RUST_TOOLCHAIN.md](RUST_TOOLCHAIN.md) owns compiler selection. Preserve historical SHA-qualified plans and evidence.
 
 ## Responsibilities
 
 - Local: formatting, warnings-denied Clippy and docs for affected Rust scope; complete affected package unit/integration tests and >=85% line coverage of each changed production crate. Inspect uncovered changed behavior. Use coverage execution instead of an equivalent ordinary test run; distinguish genuinely different feature configurations. A combined run and package-specific reports are acceptable for multiple crates if equivalent.
-- Hosted: canonical broad workspace regression and >=85% workspace production Rust line coverage, plus >=85% Distributed coverage reported from the same all-feature profiles. Default workspace tests once, all-feature workspace tests once under coverage; no duplicate ordinary all-feature suite. Retain existing all-targets inventory (including test-mode bench/example builds); omitting a separate benchmark build is not a promise that Cargo never compiles a bench target. Python benchmark tests run once under branch coverage (>=85%). Rust 1.98.1 only.
+- Hosted: canonical broad workspace regression and >=85% workspace production Rust line coverage, plus >=85% Distributed coverage reported from the same all-feature profiles. Default workspace tests run once; all-feature workspace tests run once under coverage; there is no duplicate ordinary all-feature suite. The all-targets inventory is retained. Python benchmark tests run once under branch coverage (>=85%). Rust 1.98.1 only.
 - Real services: select actual production-boundary suites for changes that can affect their behavior; execute owning-plan targeted real-boundary acceptance locally and hosted applicable regressions. No fake substitutes, no deferral of safety prerequisites to release. Explicitly classify N/A. Full scheduled/dispatch runs exercise the existing standard CI suite, including real RustFS, adapters and Python, without timing.
 - Documentation-only: applicable link/diff checks, no broad code tests or Rust setup if safe docs scope is proven. Executable tooling, dependency policy and source changes are not docs-only.
 - Local PASS, hosted PASS and release qualification are distinct. Deliver locally accepted work pending CI; DONE requires selected hosted jobs and task-specific gates. Record tested commit/tree, hosted merge/commit identity, feature selection, topology, commands, coverage and selection reasons. FAIL, BLOCKED, NOT RUN and N/A are distinct; no silent waivers.
 
-## Standard CI routing (initial pre-D01 design)
+## Standard CI routing
 
-Standard workflow triggers every PR update (no workflow-level path filter), pushes to main, Sunday 09:23 UTC and explicit full dispatch. PR checks use actual GitHub merge SHA; verify ordered parents equal event base/head before trusting the delta. Push checks use before..after. Use complete local Git diff with no rename detection, both old/new paths, not truncated API lists. Schedule/dispatch, empty/unverifiable diff, missing Git object, inconsistent event/ref, unsupported modes or unknown paths select FULL. Classifier/test failure fails required gate. Mixed non-doc categories select FULL; docs never mask code. No label/path-controlled command injection or suppression.
+The standard workflow lives in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml). It triggers on every PR update (no workflow-level path filter), pushes to `main`, Sunday 09:23 UTC (`23 9 * * 0`) and explicit full dispatch. PR checks use the actual GitHub merge SHA; ordered parents must equal event base/head before the delta is trusted. Push checks use `before..after` on `refs/heads/main`. The complete local Git delta is read with rename detection disabled, both old and new paths, and no API changed-file lists.
+
+The job roster and order are exactly:
+
+| Job | Admission | Purpose |
+|---|---|---|
+| `scope` | Always | Classifier, deterministic QA tests, whitespace and documentation-link checks |
+| `workspace` | `RPC`, `BENCHMARK`, `FULL` | Broad workspace tests, Clippy, docs and coverage |
+| `rustfs` | `FULL` only | Existing real-RustFS acceptance roster |
+| `benchmark-adapter-contract` | `BENCHMARK`, `FULL` | Existing adapter unit tests and Lucene compile |
+| `python-benchmark-framework` | `BENCHMARK`, `FULL` | Existing Python benchmark suite, once under coverage |
+| `rust` | Always evaluated | Required aggregator; no product test commands |
+
+Exact guards:
+
+```text
+workspace: needs.scope.result == 'success' && (scope == RPC || scope == BENCHMARK || scope == FULL)
+rustfs:    needs.scope.result == 'success' && scope == FULL
+adapter:   needs.scope.result == 'success' && (scope == BENCHMARK || scope == FULL)
+python:    needs.scope.result == 'success' && (scope == BENCHMARK || scope == FULL)
+rust:      always(), needs every job above
+```
+
+`scope` runs `python3 tests/qa/classify.py --root "$PWD" --event-name "$GITHUB_EVENT_NAME" --event-path "$GITHUB_EVENT_PATH" --expected-head "$GITHUB_SHA" --github-output "$GITHUB_OUTPUT"`. It installs no Rust toolchain and runs no product build. The final `rust` job reads `toJSON(needs)` through an environment variable and runs [`check_gate.py`](../tests/qa/check_gate.py).
+
+Classifier/test failure fails the required gate; it is not a scope choice. A selection defect never turns a failed or skipped selected job into success.
+
+### Scope table
 
 | Scope | Admission (regular tracked files only) | Workspace | RustFS | Adapter contract | Python benchmark | Separate bench build/scripts |
 |---|---|---|---|---|---|---|
-| DOCS | Only Markdown under docs/ or root README.md, AGENTS.md, LICENSING.md | No | No | No | No | No |
-| RPC | Only D01-owned paths below, plus docs; limited additive root lock exception | Yes | No | No | No | No |
-| BENCHMARK | Only regular files under benchmarks/ plus docs | Yes | No | Yes | Yes | Yes |
-| FULL | Everything else; schedule/dispatch | Yes | Yes | Yes | Yes | Yes |
+| DOCS | Only Markdown under `docs/` or root `README.md`, `AGENTS.md`, `LICENSING.md` | No | No | No | No | No |
+| RPC | Only the D01-owned paths below, plus docs; limited additive root-lock exception | Yes | No | No | No | No |
+| BENCHMARK | Only regular files under `benchmarks/` plus docs | Yes | No | Yes | Yes | Yes |
+| FULL | Everything else; schedule, dispatch, unknown or unverifiable | Yes | Yes | Yes | Yes | Yes |
 
-RPC paths within crates/quervant-distributed/: Cargo.toml, build.rs, src/lib.rs, src/rpc/**, src/service/**, src/bin/**, proto/**, tests/rpc_*.rs and tests/rpc/**. D01 plan uses these boundaries or accepts FULL. The root Cargo.lock can accompany RPC changes only when that crate's Cargo.toml changes and parsed lockfile comparison proves lock format/non-package keys unchanged, all existing package records except the unique first-party quervant-distributed record exactly preserved, all new records uniquely identified; no existing shared version, dependency edge, checksum or source changes. Otherwise FULL. No exception for root Cargo.toml, core, objectstore, .cargo, toolchain, installer, tests outside RPC paths, QA scripts, workflows or unknown paths. This classifies changes; it does not authorize dependency changes.
+RPC paths within `crates/quervant-distributed/`: `Cargo.toml`, `build.rs`, `src/lib.rs`, `src/rpc/**`, `src/service/**`, `src/bin/**`, `proto/**`, `tests/rpc_*.rs` (at least one character after `rpc_`) and `tests/rpc/**`. Matching uses whole path boundaries: `src/rpc_evil/` and unknown distributed paths select FULL. The root `Cargo.lock` may accompany an RPC change only when that crate's `Cargo.toml` is modified and a parsed lockfile comparison proves:
 
-The RPC rule is for the initial D01 boundary, not permanent exemption for distributed changes. D02 and later plans MUST extend the router/acceptance roster before a new catalog, etcd, publication, writer, reader, query or stream boundary becomes executable; broaden rules for common paths that may affect the new service. Unknown scope selects FULL plus the owning plan's new real topology; FULL does not imply unimplemented services are tested. Likewise broaden rules if docs/benchmark paths become inputs to storage or other executable tests. Inspect real dependencies before allowing a skip.
+- lock format version and every non-`package` key are unchanged;
+- every existing package record except the unique first-party `quervant-distributed` record is parsed-equal, including dependency order, checksum, source and any extra fields;
+- the `quervant-distributed` record keeps name/version/source and all of its old dependency strings (it may add dependencies);
+- every new package key is unique and registry-sourced (no new local package);
+- no existing shared version, dependency edge, checksum or source changes.
+
+The proof is deliberately stricter than dependency-solver compatibility. Any ambiguity selects FULL. There is no exception for the root `Cargo.toml`, core, objectstore, `.cargo`, toolchain, installer, tests outside RPC paths, QA scripts, workflows or unknown paths. This classifies changes; it never authorizes a dependency change.
+
+The closed denylist of exact executable-input paths is currently empty. B02 found one executable benchmark input, `benchmarks/datasets/pr15a_v1.json` (`include_str!` in core benches/tests); the `benchmarks/` rule already selects the workspace for it. Any future docs or benchmark path consumed by an executable boundary must be added as an exact FULL path with its consumer named; matching is never by wildcard or suffix.
+
+Mixed non-doc categories select FULL; docs never mask code. A lock-only change selects FULL. Schedule and dispatch select FULL unconditionally. A stacked/non-`main` PR selects FULL.
+
+### Conservative fallback and hard failures
+
+An unreadable event, invalid or mismatched HEAD, missing/empty/malformed delta, unsupported path/status/mode, symlink/submodule/type change, file-mode change or any other admission ambiguity selects `FULL` with a fixed reason and still runs whatever broad fallback checks are safe. This is a classification result, not permission to skip the selected jobs.
+
+Whitespace errors, documentation-link failures, output-write failures, assertions, test failures and other implementation defects exit non-zero and publish no scope. The classifier never blanket-catches exceptions. The decision JSON log is stdout; `$GITHUB_OUTPUT` receives exactly one `scope=...` line only after all checks complete.
+
+A valid comparison runs `git diff --check <base> <head> --`. When no comparison was admitted, the fallback checks the tracked checkout (`git diff --check`, `git diff --cached --check`, and `HEAD^1..HEAD` when a first parent exists) and records the range check N/A.
+
+### Documentation-link check
+
+[`check_docs.py`](../tests/qa/check_docs.py) validates **newly introduced** occurrences of literal inline local link targets in added/modified Markdown. Existing broken links are not relabeled. It ignores fenced code blocks, inline code spans, external URL schemes, fragment-only links, reference definitions and complex Markdown outside its narrow grammar. For supported cross-file `#L<n>` / `#L<n>-L<m>` anchors it verifies the target line count; heading slugs and other fragments remain a manual review item. New supported broken links fail the classifier. The final document review checks anchors and unsupported syntax manually.
 
 ## Required check and job semantics
 
-Keep branch protection's required context **rust**. Always-run scope job (classifier, deterministic tests, diff whitespace checks); conditional workspace and boundary jobs; always-evaluated final rust gate. Gate succeeds only if scope succeeds, outputs are well-formed, every selected job actually succeeds and every omitted job is skipped. Failure/cancellation/missing/malformed output fails. No continue-on-error or skipped required check as success. Routing changes select FULL. Preserve service image/topology, command rosters, repetitions, assertions, toolchain and security boundaries. Keep separate comparative workflow's existing path smoke and label/manual full correctness; applicable comparative failure blocks completion. No real timing or automatic duplicate feature-branch push runs.
+The branch-protection context remains exactly **rust**. The final job is an aggregator, not another test runner: it runs with `always()` so skipped or failed dependencies are still evaluated. [`check_gate.py`](../tests/qa/check_gate.py) applies an independent literal table:
 
-## D01 example (design only)
+| Scope | workspace | rustfs | benchmark-adapter-contract | python-benchmark-framework |
+|---|---|---|---|---|
+| DOCS | skipped | skipped | skipped | skipped |
+| RPC | success | skipped | skipped | skipped |
+| BENCHMARK | success | skipped | success | success |
+| FULL | success | success | success | success |
 
-Local: policy/version check; formatting; `cargo clippy -p quervant-distributed --all-targets --all-features -- -D warnings`; `cargo llvm-cov -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85`; `cargo doc -p quervant-distributed --all-features --no-deps`. Also execute distinct default regime if different, record feature graph and test admission. Include deterministic protocol/authentication/role/capability/error/size/concurrency/deadline/cancellation cases and real two-OS-process Tonic TCP RPC, bounded cleanup and core dependency isolation. Prove child profiles/actual RPC execution under coverage or run the specific real RPC test separately, not an entire redundant suite. Hosted workspace and Distributed coverage required. No etcd/RustFS/comparative/timing for pure RPC changes admitted by router; shared dependency changes that fail the lock proof select FULL.
+`scope.result` must be `success` and `scope.outputs.scope` must be one selected enum. Missing, failed, cancelled, malformed or unexpected jobs fail. An omitted job that actually ran (even successfully) fails routing policy. The gate prints `QA_GATE_PASS` only after every check; otherwise it prints a fixed `QA_GATE_FAIL` reason and exits non-zero. No `continue-on-error`, skipped-required-check success, or implicit truthiness is used.
+
+## Commands and equivalence
+
+The `workspace` job runs, in order: the three repository toolchain/installer checks; `cargo fmt --all -- --check`; default and all-feature warnings-denied Clippy with `--locked`; one default `cargo test --locked --workspace --all-targets`; all-feature tests plus coverage; `cargo doc --locked --workspace --all-features --no-deps`; conditional benchmark build and script checks; `git diff --check`; and a lockfile-drift assertion.
+
+| Evidence | Command |
+|---|---|
+| Workspace line floor and test execution | `cargo llvm-cov --workspace --all-targets --all-features --locked --no-cfg-coverage --fail-under-lines 85` |
+| Same-profile JSON export (no tests re-run) | `cargo llvm-cov report --workspace --locked --json --summary-only --output-path "$RUNNER_TEMP/quervant-coverage.json"` |
+| Distributed floor from that export | `python3 tests/qa/check_coverage.py --root "$PWD" --report "$RUNNER_TEMP/quervant-coverage.json" --package quervant-distributed` |
+
+`cargo llvm-cov report` only reads existing profiles; build-only flags such as `--all-features` are invalid for it and are not passed. The coverage tool's normal file exclusions are retained; this policy adds no exclusion regex. `check_coverage.py` uses integer LLVM line counts, rejects zero denominators, duplicate or untracked package files, sibling prefixes and traversal, and requires covered `src/` rows. It aggregates Distributed by covered/total lines, not by averaging file percentages.
+
+The prior ordinary all-feature `cargo test` invocation is replaced by the all-feature coverage execution. The default test regime remains distinct because core/objectstore have meaningful feature graphs. The Python suite runs once under branch coverage; the duplicate plain pytest step is removed. Existing real-RustFS commands, image, repetitions, adapter tests, Lucene compile, Python CLI/configuration checks and separate benchmark script checks are retained when their scope is selected. No timing or host qualification is added.
+
+`cargo bench --workspace --no-run` (with `--locked`) and `bash benchmarks/scripts/test-scripts.sh` are correctness-only and guarded to `BENCHMARK`/`FULL`.
+
+## Running the classifier locally
+
+The direct entry point is usable against any real Git worktree and a fixture event. It prints the decision JSON to stdout and, when requested, writes one scope line to the output file.
+
+```sh
+# PR merge checkout: base and head are the merge commit's ordered parents.
+python3 tests/qa/classify.py --root "$PWD" --event-name pull_request \
+  --event-path /tmp/quervant-event.json --expected-head "$(git rev-parse HEAD)" \
+  --github-output /tmp/quervant-scope.out
+
+# Push to main.
+python3 tests/qa/classify.py --root "$PWD" --event-name push \
+  --event-path /tmp/quervant-push-event.json --expected-head "$(git rev-parse HEAD)"
+
+# Schedule/dispatch or an explicit full check.
+python3 tests/qa/classify.py --root "$PWD" --event-name workflow_dispatch \
+  --event-path /tmp/empty-event.json --expected-head "$(git rev-parse HEAD)"
+```
+
+Inspect the JSON `reason`, `head`, `base` and `paths` fields; a `FULL` reason is the conservative classification, while a `QA_SCOPE_FAIL`/non-zero exit means the classifier itself failed and no scope was published. Deterministic tests use temporary Git DAGs; they do not read the live event or mutate this checkout.
+
+To request a full standard run after merge:
+
+```sh
+gh workflow run ci.yml --ref <approved-frozen-ref>
+```
+
+Dispatch has no inputs and always selects FULL. It is not a substitute for scheduled regression or owning-plan acceptance. Do not add a branch-specific push trigger or synthetic PR merely to observe a selective route.
+
+## D01 example
+
+Local: policy/version check; formatting; `cargo clippy -p quervant-distributed --all-targets --all-features -- -D warnings`; `cargo llvm-cov -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85`; `cargo doc -p quervant-distributed --all-features --no-deps`. Also execute the distinct default regime if different, record the feature graph and test admission. Include deterministic protocol/authentication/role/capability/error/size/concurrency/deadline/cancellation cases and real two-OS-process TCP RPC, bounded cleanup and core dependency isolation. Prove child profiles/actual RPC execution under coverage or run the specific real RPC test separately, not an entire redundant suite. Hosted workspace and Distributed coverage are required. Pure RPC changes admitted by the router select no RustFS/comparative/timing jobs; shared dependency changes that fail the lock proof select FULL.
 
 ## Milestones and preservation
 
-Full standard CI on frozen release candidate and whenever owning safety plans require (especially D04/D14/D15). D15 also requires real multi-node etcd/RustFS, correctness and failure matrix. Schedule is regression surveillance, not release acceptance or waiver. Explicit full comparative correctness, controlled real AWS and qualified performance evidence remain separately required where prescribed. Preserve all existing floors, provider qualification, adversarial oracles and historical results. No dependency or product behavior changes implied.
+Full standard CI runs on a frozen release candidate and whenever owning safety plans require it (especially D04/D14/D15). D15 also requires real multi-node etcd/RustFS, correctness and failure matrices. The weekly schedule is regression surveillance, not release acceptance or a waiver. Explicit full comparative correctness, controlled real AWS and qualified performance evidence remain separately required where prescribed. Preserve all existing floors, provider qualification, adversarial oracles and historical results. No dependency or product behavior change is implied.
+
+D02 and later plans must extend the router and acceptance roster before a new catalog, etcd, publication, writer, reader, query or stream boundary becomes executable; the RPC path exception belongs to the initial D01 boundary, not to future distributed work. Likewise, inspect real dependencies before allowing any skip when a docs or benchmark path becomes an executable input.
