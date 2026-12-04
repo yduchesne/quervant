@@ -1660,15 +1660,16 @@ impl SegmentReader {
                 kind: SectionKind::Stored as u16,
             })?;
         let shared = &self.shared;
-        if shared.access_budget.is_some() && shared.ensure_stored_blocks_certificate(body)? {
-            if let Some(certificate) = shared.stored_blocks.get() {
-                return decode_all_from_validated(
-                    &shared.schema,
-                    body,
-                    &certificate.parsed,
-                    &shared.limits,
-                );
-            }
+        if shared.access_budget.is_some()
+            && shared.ensure_stored_blocks_certificate(body)?
+            && let Some(certificate) = shared.stored_blocks.get()
+        {
+            return decode_all_from_validated(
+                &shared.schema,
+                body,
+                &certificate.parsed,
+                &shared.limits,
+            );
         }
         let parsed = parse_stored_v2_directory(body, shared.doc_count, &shared.limits)?;
         let mut budget = DecodeBudget::new(&shared.limits);
@@ -1707,17 +1708,18 @@ impl SegmentReader {
                 detail: "doc id out of range".to_owned(),
             });
         }
-        if shared.access_budget.is_some() && shared.ensure_stored_blocks_certificate(body)? {
-            if let Some(certificate) = shared.stored_blocks.get() {
-                return decode_selected_with_offsets(
-                    &shared.schema,
-                    body,
-                    &certificate.parsed,
-                    &shared.limits,
-                    &certificate.record_ends,
-                    ascending_unique_ids,
-                );
-            }
+        if shared.access_budget.is_some()
+            && shared.ensure_stored_blocks_certificate(body)?
+            && let Some(certificate) = shared.stored_blocks.get()
+        {
+            return decode_selected_with_offsets(
+                &shared.schema,
+                body,
+                &certificate.parsed,
+                &shared.limits,
+                &certificate.record_ends,
+                ascending_unique_ids,
+            );
         }
         let parsed = parse_stored_v2_directory(body, shared.doc_count, &shared.limits)?;
         let mut budget = DecodeBudget::new(&shared.limits);
@@ -2359,13 +2361,13 @@ impl SegmentReader {
     /// any term lookup: the rejection is independent of term existence, corpus
     /// size and the dictionary being absent.
     pub fn postings(&self, field_id: u32, term: &str) -> SegmentResult<Option<PostingsReader<'_>>> {
-        if let Some(field) = self.shared.schema.field(field_id) {
-            if field.postings_detail == PostingsDetail::Docs {
-                return Err(SegmentError::PostingsCapabilityUnavailable {
-                    required: PostingsDetail::DocsAndFreqs,
-                    available: PostingsDetail::Docs,
-                });
-            }
+        if let Some(field) = self.shared.schema.field(field_id)
+            && field.postings_detail == PostingsDetail::Docs
+        {
+            return Err(SegmentError::PostingsCapabilityUnavailable {
+                required: PostingsDetail::DocsAndFreqs,
+                available: PostingsDetail::Docs,
+            });
         }
         let Some(dictionary) = &self.shared.dictionary else {
             return Ok(None);
@@ -3563,13 +3565,13 @@ where
     })?;
     // Minimum entry: a 2-byte length prefix plus at least one key byte.
     super::format::count_min_bytes("doc keys", count, 3, bytes.remaining() as u64)?;
-    if let Some(selected_doc_id) = early_range {
-        if selected_doc_id >= count {
-            return Err(SegmentError::Corrupt {
-                context: "doc keys",
-                detail: "doc id out of range".to_owned(),
-            });
-        }
+    if let Some(selected_doc_id) = early_range
+        && selected_doc_id >= count
+    {
+        return Err(SegmentError::Corrupt {
+            context: "doc keys",
+            detail: "doc id out of range".to_owned(),
+        });
     }
     let mut selected: Option<DocumentKey> = None;
     for physical_doc_id in 0..count {

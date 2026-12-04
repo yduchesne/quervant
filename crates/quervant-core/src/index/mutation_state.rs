@@ -388,13 +388,13 @@ impl MutationStateV1 {
         );
         let mut previous: Option<&str> = None;
         for row in &self.rows {
-            if let Some(previous) = previous {
-                if previous.as_bytes() >= row.key.as_str().as_bytes() {
-                    return Err(SegmentError::Corrupt {
-                        context: "mutation-state rows",
-                        detail: "rows are not strictly ascending".to_owned(),
-                    });
-                }
+            if let Some(previous) = previous
+                && previous.as_bytes() >= row.key.as_str().as_bytes()
+            {
+                return Err(SegmentError::Corrupt {
+                    context: "mutation-state rows",
+                    detail: "rows are not strictly ascending".to_owned(),
+                });
             }
             previous = Some(row.key.as_str());
             if row.revision == 0 {
@@ -428,13 +428,13 @@ impl MutationStateV1 {
         );
         let mut previous_token: Option<&str> = None;
         for row in &self.replay {
-            if let Some(previous) = previous_token {
-                if previous.as_bytes() >= row.token.as_str().as_bytes() {
-                    return Err(SegmentError::Corrupt {
-                        context: "mutation-state replay",
-                        detail: "replay entries are not strictly ascending".to_owned(),
-                    });
-                }
+            if let Some(previous) = previous_token
+                && previous.as_bytes() >= row.token.as_str().as_bytes()
+            {
+                return Err(SegmentError::Corrupt {
+                    context: "mutation-state replay",
+                    detail: "replay entries are not strictly ascending".to_owned(),
+                });
             }
             previous_token = Some(row.token.as_str());
             if row.revision == 0 {
@@ -509,13 +509,13 @@ impl MutationStateV1 {
             })?;
         let mut previous: Option<&str> = None;
         for row in &self.rows {
-            if let Some(previous) = previous {
-                if previous.as_bytes() >= row.key.as_str().as_bytes() {
-                    return Err(SegmentError::Corrupt {
-                        context: "mutation-state rows",
-                        detail: "rows are not strictly ascending".to_owned(),
-                    });
-                }
+            if let Some(previous) = previous
+                && previous.as_bytes() >= row.key.as_str().as_bytes()
+            {
+                return Err(SegmentError::Corrupt {
+                    context: "mutation-state rows",
+                    detail: "rows are not strictly ascending".to_owned(),
+                });
             }
             previous = Some(row.key.as_str());
             if row.revision == 0 {
@@ -601,13 +601,13 @@ impl MutationStateV1 {
         payload.u32(replay_count);
         let mut previous_token: Option<&str> = None;
         for row in &self.replay {
-            if let Some(previous) = previous_token {
-                if previous.as_bytes() >= row.token.as_str().as_bytes() {
-                    return Err(SegmentError::Corrupt {
-                        context: "mutation-state replay",
-                        detail: "replay entries are not strictly ascending".to_owned(),
-                    });
-                }
+            if let Some(previous) = previous_token
+                && previous.as_bytes() >= row.token.as_str().as_bytes()
+            {
+                return Err(SegmentError::Corrupt {
+                    context: "mutation-state replay",
+                    detail: "replay entries are not strictly ascending".to_owned(),
+                });
             }
             previous_token = Some(row.token.as_str());
             if row.revision == 0 {
@@ -731,13 +731,13 @@ impl MutationStateV1 {
                 context: "mutation-state key",
                 detail: "invalid document key".to_owned(),
             })?;
-            if let Some(previous) = &previous {
-                if previous >= &key {
-                    return Err(SegmentError::Corrupt {
-                        context: "mutation-state rows",
-                        detail: "rows are not strictly ascending".to_owned(),
-                    });
-                }
+            if let Some(previous) = &previous
+                && previous >= &key
+            {
+                return Err(SegmentError::Corrupt {
+                    context: "mutation-state rows",
+                    detail: "rows are not strictly ascending".to_owned(),
+                });
             }
             previous = Some(key.clone());
             let revision = reader.u64("mutation-state revision")?;
@@ -798,13 +798,13 @@ impl MutationStateV1 {
                 context: "mutation-state token",
                 detail: "invalid idempotency token".to_owned(),
             })?;
-            if let Some(previous) = &previous_token {
-                if previous >= &token {
-                    return Err(SegmentError::Corrupt {
-                        context: "mutation-state replay",
-                        detail: "replay entries are not strictly ascending".to_owned(),
-                    });
-                }
+            if let Some(previous) = &previous_token
+                && previous >= &token
+            {
+                return Err(SegmentError::Corrupt {
+                    context: "mutation-state replay",
+                    detail: "replay entries are not strictly ascending".to_owned(),
+                });
             }
             previous_token = Some(token.clone());
             let fingerprint = reader.bytes(32, "mutation-state fingerprint")?;
@@ -887,13 +887,13 @@ impl MutationStateV1 {
             let id_ref = std::str::from_utf8(id_bytes).map_err(|_| SegmentError::InvalidUtf8 {
                 context: "mutation-state V3 segment table",
             })?;
-            if let Some(previous) = previous_entry {
-                if previous >= id_bytes {
-                    return Err(SegmentError::Corrupt {
-                        context: "mutation-state V3 segment table",
-                        detail: "segment ids are not strictly ascending".to_owned(),
-                    });
-                }
+            if let Some(previous) = previous_entry
+                && previous >= id_bytes
+            {
+                return Err(SegmentError::Corrupt {
+                    context: "mutation-state V3 segment table",
+                    detail: "segment ids are not strictly ascending".to_owned(),
+                });
             }
             previous_entry = Some(id_bytes);
             budget.charge(id_bytes.len() as u64)?;
@@ -929,13 +929,13 @@ impl MutationStateV1 {
                 context: "mutation-state key",
                 detail: "invalid document key".to_owned(),
             })?;
-            if let Some(previous) = &previous {
-                if previous >= &key {
-                    return Err(SegmentError::Corrupt {
-                        context: "mutation-state rows",
-                        detail: "rows are not strictly ascending".to_owned(),
-                    });
-                }
+            if let Some(previous) = &previous
+                && previous >= &key
+            {
+                return Err(SegmentError::Corrupt {
+                    context: "mutation-state rows",
+                    detail: "rows are not strictly ascending".to_owned(),
+                });
             }
             budget.charge(key_bytes.len() as u64)?;
             previous = Some(key.clone());
@@ -1010,13 +1010,13 @@ impl MutationStateV1 {
                 context: "mutation-state token",
                 detail: "invalid idempotency token".to_owned(),
             })?;
-            if let Some(previous) = &previous_token {
-                if previous >= &token {
-                    return Err(SegmentError::Corrupt {
-                        context: "mutation-state replay",
-                        detail: "replay entries are not strictly ascending".to_owned(),
-                    });
-                }
+            if let Some(previous) = &previous_token
+                && previous >= &token
+            {
+                return Err(SegmentError::Corrupt {
+                    context: "mutation-state replay",
+                    detail: "replay entries are not strictly ascending".to_owned(),
+                });
             }
             budget.charge(token_bytes.len() as u64)?;
             previous_token = Some(token.clone());
@@ -1114,13 +1114,13 @@ fn encode_batch_replay(payload: &mut ByteWriter, rows: &[BatchReplayRow]) -> Seg
     );
     let mut previous_token: Option<&str> = None;
     for row in rows {
-        if let Some(previous) = previous_token {
-            if previous.as_bytes() >= row.token.as_str().as_bytes() {
-                return Err(SegmentError::Corrupt {
-                    context: "mutation-state batch replay",
-                    detail: "batch replay entries are not strictly ascending".to_owned(),
-                });
-            }
+        if let Some(previous) = previous_token
+            && previous.as_bytes() >= row.token.as_str().as_bytes()
+        {
+            return Err(SegmentError::Corrupt {
+                context: "mutation-state batch replay",
+                detail: "batch replay entries are not strictly ascending".to_owned(),
+            });
         }
         previous_token = Some(row.token.as_str());
         payload.len_prefixed_u16(row.token.as_str().as_bytes())?;
@@ -1195,13 +1195,13 @@ fn encode_batch_response(
         })?);
         let mut previous_key: Option<&str> = None;
         for outcome in &command.keys {
-            if let Some(previous) = previous_key {
-                if previous.as_bytes() >= outcome.key.as_str().as_bytes() {
-                    return Err(SegmentError::Corrupt {
-                        context: "mutation-state batch replay",
-                        detail: "batch outcomes are not strictly ascending".to_owned(),
-                    });
-                }
+            if let Some(previous) = previous_key
+                && previous.as_bytes() >= outcome.key.as_str().as_bytes()
+            {
+                return Err(SegmentError::Corrupt {
+                    context: "mutation-state batch replay",
+                    detail: "batch outcomes are not strictly ascending".to_owned(),
+                });
             }
             previous_key = Some(outcome.key.as_str());
             if outcome.replayed {
@@ -1260,13 +1260,13 @@ fn decode_batch_replay(
             context: "mutation-state batch token",
             detail: "invalid idempotency token".to_owned(),
         })?;
-        if let Some(previous) = &previous_token {
-            if previous >= &token {
-                return Err(SegmentError::Corrupt {
-                    context: "mutation-state batch replay",
-                    detail: "batch replay entries are not strictly ascending".to_owned(),
-                });
-            }
+        if let Some(previous) = &previous_token
+            && previous >= &token
+        {
+            return Err(SegmentError::Corrupt {
+                context: "mutation-state batch replay",
+                detail: "batch replay entries are not strictly ascending".to_owned(),
+            });
         }
         if let Some(budget) = budget.as_deref_mut() {
             budget.charge(token_bytes.len() as u64)?;
@@ -1344,13 +1344,13 @@ fn decode_batch_response(
                 context: "mutation-state batch key",
                 detail: "invalid document key".to_owned(),
             })?;
-            if let Some(previous) = &previous_key {
-                if previous >= &key {
-                    return Err(SegmentError::Corrupt {
-                        context: "mutation-state batch replay",
-                        detail: "batch outcomes are not strictly ascending".to_owned(),
-                    });
-                }
+            if let Some(previous) = &previous_key
+                && previous >= &key
+            {
+                return Err(SegmentError::Corrupt {
+                    context: "mutation-state batch replay",
+                    detail: "batch outcomes are not strictly ascending".to_owned(),
+                });
             }
             if let Some(budget) = budget.as_deref_mut() {
                 budget.charge(key_bytes.len() as u64)?;

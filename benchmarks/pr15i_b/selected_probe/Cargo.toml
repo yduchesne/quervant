@@ -2,7 +2,6 @@
 name = "pr15i-b-selected-probe"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
 publish = false
 description = "PR 15I-B benchmark-only projected selected-read probe"
 

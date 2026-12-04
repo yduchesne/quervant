@@ -55,9 +55,9 @@ fn registry() -> AnalyzerRegistry {
 fn title_for(index: usize) -> &'static str {
     if index == 7 {
         "zeta alpha"
-    } else if index % 5 == 0 {
+    } else if index.is_multiple_of(5) {
         "alpha beta common"
-    } else if index % 3 == 0 {
+    } else if index.is_multiple_of(3) {
         "alpha"
     } else {
         "beta"

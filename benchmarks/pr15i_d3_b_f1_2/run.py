@@ -834,7 +834,6 @@ def collect_environment() -> dict:
         "toolchains": {
             "rustc": _read_first_line(["rustc", "-V"]),
             "cargo": _read_first_line(["cargo", "-V"]),
-            "cargo_1_85_0": _read_first_line(["cargo", "+1.85.0", "-V"]),
             "python3": _read_first_line(["python3", "-V"]),
         },
         "recorded_utc": utc_now(),

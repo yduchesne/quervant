@@ -52,11 +52,11 @@ pub fn encode_stored(
                 continue;
             }
             let values = doc.fields.get(&field.name);
-            if let Some(values) = values {
-                if !values.is_absent() {
-                    bitmap[field.id as usize / 8] |= 1 << (field.id % 8);
-                    present.push((field.id, values));
-                }
+            if let Some(values) = values
+                && !values.is_absent()
+            {
+                bitmap[field.id as usize / 8] |= 1 << (field.id % 8);
+                present.push((field.id, values));
             }
         }
         writer.bytes(&bitmap);
@@ -345,13 +345,13 @@ pub(crate) fn decode_stored_from_validated_offsets(
         context: "stored",
         detail: "validated offset directory is empty".to_owned(),
     })?;
-    if let Some(last) = selected_doc_ids.last() {
-        if *last >= count as u64 {
-            return Err(SegmentError::Corrupt {
-                context: "stored",
-                detail: "doc id out of range".to_owned(),
-            });
-        }
+    if let Some(last) = selected_doc_ids.last()
+        && *last >= count as u64
+    {
+        return Err(SegmentError::Corrupt {
+            context: "stored",
+            detail: "doc id out of range".to_owned(),
+        });
     }
     let field_count = schema.field_count();
     let bitmap_len = field_count.div_ceil(8);

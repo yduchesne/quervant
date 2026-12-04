@@ -1410,14 +1410,9 @@ def check_controller_tests(root: str, gates: Gates) -> list:
         ["cargo", "test", "--locked", "--offline", "--manifest-path", probe_manifest], root
     )
     commands.append(record_command(stable))
-    msrv = run_command(
-        ["cargo", "+1.85.0", "test", "--locked", "--offline", "--manifest-path", probe_manifest],
-        root,
-    )
-    commands.append(record_command(msrv))
     failures = [
         command
-        for command, result in zip(commands, (python_tests, stable, msrv))
+        for command, result in zip(commands, (python_tests, stable))
         if result["exit_code"] != 0
     ]
     if failures:
@@ -1431,7 +1426,7 @@ def check_controller_tests(root: str, gates: Gates) -> list:
         gates.set(
             "I0-P02",
             STATUS_PASS,
-            "controller Python tests and the locked standalone probe tests pass on stable and MSRV",
+            "controller Python tests and the locked standalone probe tests pass on the pinned toolchain",
             [{"argv": entry["argv"], "exit_code": entry["exit_code"]} for entry in commands],
         )
     return commands
@@ -2289,29 +2284,9 @@ QA_COMMANDS = (
     ("test-all-features", ["cargo", "test", "--workspace", "--all-targets", "--all-features"], True),
     ("doc", ["cargo", "doc", "--workspace", "--no-deps"], True),
     ("bench-no-run", ["cargo", "bench", "--workspace", "--no-run"], True),
-    ("fmt-msrv", ["cargo", "+1.85.0", "fmt", "--all", "--", "--check"], True),
-    (
-        "clippy-msrv",
-        ["cargo", "+1.85.0", "clippy", "--workspace", "--all-targets", "--all-features", "--", "-D", "warnings"],
-        True,
-    ),
-    ("test-msrv", ["cargo", "+1.85.0", "test", "--workspace", "--all-targets", "--all-features"], True),
     (
         "probe-test",
         ["cargo", "test", "--locked", "--offline", "--manifest-path", "benchmarks/pr15i_0/mutation_probe/Cargo.toml"],
-        True,
-    ),
-    (
-        "probe-test-msrv",
-        [
-            "cargo",
-            "+1.85.0",
-            "test",
-            "--locked",
-            "--offline",
-            "--manifest-path",
-            "benchmarks/pr15i_0/mutation_probe/Cargo.toml",
-        ],
         True,
     ),
     ("controller-tests", [sys.executable, "-m", "unittest", "discover", "-s", "benchmarks/pr15i_0", "-p", "test_*.py"], True),

@@ -979,7 +979,11 @@ fn m3_t22_seeded_reference_model_sequence() {
                 writer.commit().unwrap();
             }
             2 => {
-                let group = if rng.next() % 2 == 0 { "even" } else { "odd" };
+                let group = if rng.next().is_multiple_of(2) {
+                    "even"
+                } else {
+                    "odd"
+                };
                 let expected = model_group(&model, group);
                 let batch = tokens(selector(term(group), 100, None), &format!("m3-seed-{step}"));
                 let response = writer.apply_batch(&batch, &cancel).unwrap();

@@ -83,7 +83,7 @@ fn h_rank_value(index: usize) -> Option<i64> {
 fn h_rank_state(index: usize) -> FieldValues {
     match h_rank_value(index) {
         Some(value) => FieldValues::Single(FieldValue::Keyword(format!("r{value:04}"))),
-        None if index % 2 == 0 => FieldValues::Absent,
+        None if index.is_multiple_of(2) => FieldValues::Absent,
         None => FieldValues::ExplicitNull,
     }
 }
@@ -663,17 +663,17 @@ fn u257_shaped_document(
     shaped_at: Option<(usize, RankShape)>,
 ) -> crate::segment::SegmentDocument {
     let mut document = u257_segment_document(index, long_key);
-    if let Some((target, shape)) = shaped_at {
-        if index == target {
-            let state = match shape {
-                RankShape::Missing => FieldValues::Absent,
-                RankShape::Null => FieldValues::ExplicitNull,
-                RankShape::MultiOne => {
-                    FieldValues::Multi(vec![FieldValue::Keyword("r000000".to_owned())])
-                }
-            };
-            document.insert("rank", state).expect("shaped rank");
-        }
+    if let Some((target, shape)) = shaped_at
+        && index == target
+    {
+        let state = match shape {
+            RankShape::Missing => FieldValues::Absent,
+            RankShape::Null => FieldValues::ExplicitNull,
+            RankShape::MultiOne => {
+                FieldValues::Multi(vec![FieldValue::Keyword("r000000".to_owned())])
+            }
+        };
+        document.insert("rank", state).expect("shaped rank");
     }
     document
 }

@@ -2478,7 +2478,7 @@ mod phase3 {
         insert(
             &mut doc,
             "flag",
-            FieldValues::Single(FieldValue::Bool(variant % 2 == 0)),
+            FieldValues::Single(FieldValue::Bool(variant.is_multiple_of(2))),
         );
         insert(
             &mut doc,

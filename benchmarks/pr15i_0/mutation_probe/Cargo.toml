@@ -2,7 +2,6 @@
 name = "pr15i0-mutation-probe"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
 publish = false
 description = "PR15I-0 benchmark-only read-only mutation-state sidecar byte attribution probe (public APIs only)"
 

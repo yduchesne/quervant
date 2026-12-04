@@ -49,18 +49,18 @@ impl ReadHandle for InstrumentedHandle {
             });
         }
         let start = offset as usize;
-        if let Some(zero_at) = self.zero_at {
-            if start >= zero_at {
-                return Ok(0);
-            }
+        if let Some(zero_at) = self.zero_at
+            && start >= zero_at
+        {
+            return Ok(0);
         }
-        if let Some(fail_at) = self.fail_at {
-            if start >= fail_at {
-                return Err(StorageError::io(
-                    StorageOp::Read,
-                    std::io::Error::other("instrumented read failure"),
-                ));
-            }
+        if let Some(fail_at) = self.fail_at
+            && start >= fail_at
+        {
+            return Err(StorageError::io(
+                StorageOp::Read,
+                std::io::Error::other("instrumented read failure"),
+            ));
         }
         if start >= self.bytes.len() {
             return Ok(0);

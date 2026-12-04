@@ -116,6 +116,12 @@ A fake ObjectStore validates core failure handling; only the real RustFS integra
 
 ## Mandatory coverage and CI gates
 
+- **Single supported toolchain.** All Rust gates run on exactly Rust **1.98.1**, pinned by
+  `rust-toolchain.toml` (plus `rustfmt`, `clippy`, `llvm-tools-preview`). There is no separate
+  MSRV policy and no second compiler dimension: default and all-feature runs are feature
+  regimes of the same compiler. Verify `rustc --version`/`cargo --version` report `1.98.1`
+  before recording evidence, and never substitute a floating channel. See
+  [RUST_TOOLCHAIN.md](RUST_TOOLCHAIN.md).
 - **At least 85% automated line coverage** across applicable production Rust workspace code. Enforce the threshold in CI with `cargo llvm-cov --workspace --all-targets --fail-under-lines 85` (installed via the installer action declared in the workflow and the Rust `llvm-tools-preview` component). The command measures workspace line coverage and fails when it falls below 85%.
 - Exclude generated or test-only code only with explicit, reviewed, documented rationale. Do not omit hard-to-test production modules or crates to inflate coverage.
 - Coverage is necessary but insufficient: targeted unit tests, relevant integration tests, negative/failure cases, and correctness assertions are separate mandatory gates.
@@ -403,15 +409,15 @@ error (`INJECTED_PERF07F_CANDIDATE`) at a chosen document id.
 Focused commands:
 
 ```sh
-cargo +stable test -p quervant-core --lib perf07f_ -- --nocapture --test-threads=1
-cargo +stable test -p quervant-core --lib perf07f_ -- --nocapture --test-threads=8
+cargo +1.98.1 test -p quervant-core --lib perf07f_ -- --nocapture --test-threads=1
+cargo +1.98.1 test -p quervant-core --lib perf07f_ -- --nocapture --test-threads=8
 ```
 
 The real-boundary bodies share `tests/common/perf07f.rs` (fixed corpus, literal
 oracle, the V01–V12 request bundle) and share only that file:
 
 ```sh
-cargo +stable test -p quervant-core --test perf06_c2_physical perf07f_i01_real_fs_bounded_execution_lifecycle -- --exact --nocapture --test-threads=1
+cargo +1.98.1 test -p quervant-core --test perf06_c2_physical perf07f_i01_real_fs_bounded_execution_lifecycle -- --exact --nocapture --test-threads=1
 ```
 
 `perf07f_rf01_real_rustfs_bounded_execution_lifecycle` lives in

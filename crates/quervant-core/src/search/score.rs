@@ -624,20 +624,19 @@ pub(crate) fn exact_term_doc_frequency(
             live_summary.verified_segment_live_count(segment_index, live_view.len())?;
         if live_view.all_live() {
             let entries = reader.dictionary().and_then(|dict| dict.field(field_id));
-            if let Some(entries) = entries {
-                if let Some(entry) =
+            if let Some(entries) = entries
+                && let Some(entry) =
                     lookup_term(entries, term, &mut dictionary_terms, limits, work)?
-                {
-                    if entry.doc_freq > segment_live {
-                        usable = false;
-                    }
-                    document_frequency = document_frequency.checked_add(entry.doc_freq).ok_or(
-                        SearchError::ResourceLimit {
-                            limit: live_summary.n,
-                            requested: u64::MAX,
-                        },
-                    )?;
+            {
+                if entry.doc_freq > segment_live {
+                    usable = false;
                 }
+                document_frequency = document_frequency.checked_add(entry.doc_freq).ok_or(
+                    SearchError::ResourceLimit {
+                        limit: live_summary.n,
+                        requested: u64::MAX,
+                    },
+                )?;
             }
         } else {
             let Some(postings) = reader.postings(field_id, term)? else {

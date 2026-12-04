@@ -125,7 +125,6 @@ def environment_snapshot() -> dict:
         "python": sys.version.split()[0],
         "rustc_stable": _tool_version(["rustc", "--version"]),
         "cargo_stable": _tool_version(["cargo", "--version"]),
-        "rustc_msrv": _tool_version(["cargo", "+1.85.0", "rustc", "--version"]),
         "java": _tool_version(["java", "-version"]),
     }
 

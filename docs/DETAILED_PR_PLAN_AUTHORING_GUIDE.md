@@ -92,6 +92,8 @@ preceding PR implementation
 
 Also search for existing implementations of concepts the roadmap says should be added.
 
+Read `rust-toolchain.toml` and the current [Rust toolchain policy](RUST_TOOLCHAIN.md) as part of that inspection. A plan must name the exact supported compiler pin and the compiler actually used for its evidence; it must never prescribe an older, additional or floating release as a compatibility dimension. Historical plans and reports record the compiler that ran them and are not present-day build instructions.
+
 Example:
 
 ```text
@@ -343,7 +345,7 @@ Required verification is not optional, but **when it runs matters**. Repeatedly 
 |---|---|---|
 | **Baseline / prerequisite** | Establish required starting conditions **before** dependent work; run only the scope needed for that decision. | Existing failure reproduction, toolchain compatibility prerequisite, indispensable storage-service qualification. |
 | **Incremental / focused** | Give prompt feedback throughout implementation, after relevant edits or milestones. Repeat when affected code changes. | Targeted unit tests, affected contract/regression tests, static checks, small real-boundary slices, fixture and oracle probes. |
-| **Terminal / comprehensive** | Establish final acceptance for the **completed, stable candidate** after the plan's readiness condition is met. Normally execute once per qualifying frozen candidate; repeat when a concrete failure or invalidating change requires it. | Full multi-toolchain/feature matrix, complete integration or stress campaign, coverage qualification, full correctness sweep, performance qualification, release or deployment verification. |
+| **Terminal / comprehensive** | Establish final acceptance for the **completed, stable candidate** after the plan's readiness condition is met. Normally execute once per qualifying frozen candidate; repeat when a concrete failure or invalidating change requires it. | Full required feature matrix on the pinned Rust toolchain, complete integration or stress campaign, coverage qualification, full correctness sweep, performance qualification, release or deployment verification. |
 
 Classify by **dependencies, cost, invalidation risk and the purpose of the evidence**, not by a command's name. A small mandatory integration test may be incremental; an expensive repeat of the same harness may be terminal. An early comprehensive run is permitted when necessary to establish a prerequisite or investigate a real defect, but its purpose must be stated and its evidence must **not** be misrepresented as final acceptance of unfinished work. The same distinction applies to non-Rust verification, external-service tests, security scans, data migrations, benchmark campaigns and any other expensive or disruptive gate.
 

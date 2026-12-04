@@ -15,6 +15,12 @@
 > (PR 4/7+), distributed services (v0.2), vectors (v0.3), `mmap`, `io_uring`,
 > SPDK, or DPDK. It does not resolve the pre-PR 6 gates `G-DEDUP-MIN` or
 > `G-CANON`, which remain **OPEN**.
+>
+> **Toolchain precedence (2026-12-04):** toolchain policy for new work is defined in
+> [Rust toolchain policy](../RUST_TOOLCHAIN.md). Compiler-version constraints, commands and job
+> names recorded in this document are execution-time facts and are superseded for new
+> work by that policy; every other decision, contract and semantic recorded here
+> remains binding, and no dependency upgrade is authorized by this note.
 
 > **Approval reference:** _none yet._ Replace this line with the approved
 > reference (human, date, and any amendments) before implementation begins. No

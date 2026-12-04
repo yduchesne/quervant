@@ -2,6 +2,8 @@
 
 **Status:** **BM implementation series CLOSED. BM-10 DONE — MERGED** ([PR #113](https://github.com/yduchesne/quervant/pull/113), 2026-11-22; merge commit `1fb50b99`). BM-09 remains **DONE — TERMINATED INCOMPLETE** (closed, unmerged). BM-10 delivered the direct framework and a **COMPLETE** corrected native `doc_id` string-sort, 16-lane cross-engine warm campaign; the older numeric-ordinal result remains historical and non-equivalent. Retained-key and process-cold real campaigns remain outstanding **operational follow-ups**, so the original three-study `v0.1-bench` checkpoint **C6 remains NOT COMPLETE**. Closing the BM implementation series does not assert those measurements were run.
 
+> **Toolchain precedence:** toolchain policy for new work is defined in [Rust toolchain policy](../RUST_TOOLCHAIN.md) (exactly Rust 1.98.1). Dated BM acceptance and qualification entries below — including records that ran under an older compiler — retain the conditions and outcomes recorded at the time and do not impose additional compiler support today. Their numeric and test outcomes are unchanged.
+
 ## 1. Position in the release plan
 
 `v0.1-bench` is an **interim engineering milestone** between the current Quervant v0.1 implementation and the post-refactoring v0.1 codebase. It is not v0.2 and does not change product feature scope. The BM series modernizes performance benchmarking and verification infrastructure while retaining optimization outcomes and experimental history.

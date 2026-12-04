@@ -1674,15 +1674,15 @@ fn finalize_eviction(
         let mut state = accounting.lock();
         let mut removed_bytes = None;
         let mut failed = false;
-        if let Some(file) = state.files.get_mut(key) {
-            if file.evicting {
-                match result {
-                    Ok(()) => removed_bytes = Some(file.bytes),
-                    Err(_) => {
-                        file.evicting = false;
-                        file.delete_failed = true;
-                        failed = true;
-                    }
+        if let Some(file) = state.files.get_mut(key)
+            && file.evicting
+        {
+            match result {
+                Ok(()) => removed_bytes = Some(file.bytes),
+                Err(_) => {
+                    file.evicting = false;
+                    file.delete_failed = true;
+                    failed = true;
                 }
             }
         }

@@ -862,13 +862,13 @@ pub(crate) fn encode_json_paths(
     );
     let mut previous_field: Option<u32> = None;
     for field in fields.iter_mut() {
-        if let Some(previous) = previous_field {
-            if field.field_id <= previous {
-                return Err(SegmentError::Corrupt {
-                    context: JSON_PATHS_CONTEXT,
-                    detail: "field ids are not strictly ascending".to_owned(),
-                });
-            }
+        if let Some(previous) = previous_field
+            && field.field_id <= previous
+        {
+            return Err(SegmentError::Corrupt {
+                context: JSON_PATHS_CONTEXT,
+                detail: "field ids are not strictly ascending".to_owned(),
+            });
         }
         previous_field = Some(field.field_id);
         sort_occurrences(&mut field.occurrences);
@@ -1081,13 +1081,13 @@ impl<'a> JsonPathsReader<'a> {
                     detail: "non-json field id".to_owned(),
                 });
             }
-            if let Some(previous) = previous_field {
-                if field_id <= previous {
-                    return Err(SegmentError::Corrupt {
-                        context: JSON_PATHS_CONTEXT,
-                        detail: "field ids are not strictly ascending".to_owned(),
-                    });
-                }
+            if let Some(previous) = previous_field
+                && field_id <= previous
+            {
+                return Err(SegmentError::Corrupt {
+                    context: JSON_PATHS_CONTEXT,
+                    detail: "field ids are not strictly ascending".to_owned(),
+                });
             }
             previous_field = Some(field_id);
             let occurrence_count = reader.u64("json paths occurrence count")?;

@@ -4,6 +4,13 @@
 **Authority:** This document defines the intended segment verification, snapshot caching, ownership and safety contracts. `../ARCHITECTURE.md` is the top-level architecture index. The existing production implementation remains the source of truth for current behavior until migration is accepted.
 **Implementation sequencing:** PR 15C-A is the first prospective delivery vehicle; PR 15C-B separately qualifies performance. Neither owns or changes the enduring contracts recorded here.
 
+> **Toolchain precedence (2026-12-04):** toolchain policy for new work is defined in
+> [Rust toolchain policy](../RUST_TOOLCHAIN.md). Compiler-version constraints, commands and job
+> names recorded in this document are execution-time facts and are superseded for new
+> work by that policy; every other decision, contract and semantic recorded here
+> remains binding, and no dependency upgrade is authorized by this note.
+
+
 ## 1. Purpose, scope, and motivation
 
 Quervant's immutable segments are integrity-verified containers. At the currently implemented snapshot-reader boundary, every `ReaderSnapshot::open_segment_reader(index)` reserves the complete encoded segment length against a snapshot reader-copy budget, clones a `Vec<u8>`, and calls `SegmentReader::open`. Opening parses the container, recomputes its SHA-256 envelope, checks feature/schema/section contracts, and decodes immutable structures including JSON-path directories. Repeated queries repeat these costs even for absent or one-hit predicates.

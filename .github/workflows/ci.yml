@@ -18,6 +18,11 @@ jobs:
         with:
           toolchain: 1.98.1
           components: clippy, rustfmt, llvm-tools-preview
+      - name: Repository toolchain and installer contract
+        run: |
+          python3 tests/toolchain/check_policy.py
+          python3 -m unittest discover -s tests/toolchain -p 'test_*.py' -v
+          bash tests/toolchain/test-install.sh
       - name: Formatting
         run: cargo fmt --all -- --check
       - name: Clippy (default)
@@ -40,20 +45,6 @@ jobs:
         run: bash benchmarks/scripts/test-scripts.sh
       - name: Whitespace check
         run: git diff --check
-
-  msrv:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.85.0
-        with:
-          components: clippy, rustfmt
-      - name: Formatting
-        run: cargo +1.85.0 fmt --all -- --check
-      - name: Clippy
-        run: cargo +1.85.0 clippy --workspace --all-targets --all-features -- -D warnings
-      - name: Tests
-        run: cargo +1.85.0 test --workspace --all-targets --all-features
 
   rustfs:
     runs-on: ubuntu-latest

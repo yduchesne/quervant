@@ -1503,12 +1503,12 @@ impl<'a> ColumnReader<'a> {
         let mut previous_end: u64 = header_end_u64;
         for _ in 0..column_count {
             let field_id = reader.u32("column field id")?;
-            if let Some(previous) = previous_field {
-                if field_id <= previous {
-                    return Err(SegmentError::InvalidColumnGeometry {
-                        detail: "field ids not ascending",
-                    });
-                }
+            if let Some(previous) = previous_field
+                && field_id <= previous
+            {
+                return Err(SegmentError::InvalidColumnGeometry {
+                    detail: "field ids not ascending",
+                });
             }
             previous_field = Some(field_id);
             let field = schema
@@ -1532,12 +1532,12 @@ impl<'a> ColumnReader<'a> {
                 });
             }
             let doc_count = reader.u64("column doc count")?;
-            if let Some(expected) = expected_doc_count {
-                if doc_count != expected {
-                    return Err(SegmentError::InvalidColumnGeometry {
-                        detail: "column doc_count does not match segment doc_count",
-                    });
-                }
+            if let Some(expected) = expected_doc_count
+                && doc_count != expected
+            {
+                return Err(SegmentError::InvalidColumnGeometry {
+                    detail: "column doc_count does not match segment doc_count",
+                });
             }
             let block_count = reader.u32("column block count")?;
             let block_docs = reader.u32("column block docs")?;
@@ -1806,10 +1806,10 @@ impl<'a> ColumnReader<'a> {
         let mut previous_data_base: u64 = header_end_u64;
         for _ in 0..column_count {
             let field_id = reader.u32("column field id")?;
-            if let Some(previous) = previous_field {
-                if field_id <= previous {
-                    return Err(invalid_geometry("field ids not ascending"));
-                }
+            if let Some(previous) = previous_field
+                && field_id <= previous
+            {
+                return Err(invalid_geometry("field ids not ascending"));
             }
             previous_field = Some(field_id);
             let field = schema
@@ -1834,12 +1834,12 @@ impl<'a> ColumnReader<'a> {
                 return Err(invalid_geometry("column layout does not match schema"));
             }
             let doc_count = reader.u64("column doc count")?;
-            if let Some(expected) = expected_doc_count {
-                if doc_count != expected {
-                    return Err(invalid_geometry(
-                        "column doc_count does not match segment doc_count",
-                    ));
-                }
+            if let Some(expected) = expected_doc_count
+                && doc_count != expected
+            {
+                return Err(invalid_geometry(
+                    "column doc_count does not match segment doc_count",
+                ));
             }
             let block_count = reader.u32("column block count")?;
             let block_docs = reader.u32("column block docs")?;
@@ -2098,21 +2098,21 @@ impl<'a> ColumnReader<'a> {
                     }
                 }
                 cursor = values_end;
-                if let Some(mut record) = block_bound.take() {
-                    if let Some(bounds) = keyword_sort_bounds.as_mut() {
-                        if field_in_physical_order {
-                            field_longest_len = field_longest_len.max(record.max_single_len);
-                            if block_index + 1 == meta.block_count {
-                                if let Ok(len) = u16::try_from(field_longest_len) {
-                                    record.field_in_physical_order = true;
-                                    record.field_max_single_len = len;
-                                }
-                            }
+                if let Some(mut record) = block_bound.take()
+                    && let Some(bounds) = keyword_sort_bounds.as_mut()
+                {
+                    if field_in_physical_order {
+                        field_longest_len = field_longest_len.max(record.max_single_len);
+                        if block_index + 1 == meta.block_count
+                            && let Ok(len) = u16::try_from(field_longest_len)
+                        {
+                            record.field_in_physical_order = true;
+                            record.field_max_single_len = len;
                         }
-                        bounds.push(record);
-                        #[cfg(test)]
-                        perf07h_bounds_observation::record_record();
                     }
+                    bounds.push(record);
+                    #[cfg(test)]
+                    perf07h_bounds_observation::record_record();
                 }
             }
             expected_start = cursor;
@@ -2874,12 +2874,12 @@ fn validate_keyword_dictionary(
             .get(from..to)
             .ok_or_else(|| invalid_geometry("keyword dictionary extent out of range"))?;
         std::str::from_utf8(term).map_err(|_| SegmentError::InvalidUtf8 { context: "keyword" })?;
-        if let Some(previous) = previous_term {
-            if previous >= term {
-                return Err(invalid_geometry(
-                    "keyword dictionary terms are not strictly ascending",
-                ));
-            }
+        if let Some(previous) = previous_term
+            && previous >= term
+        {
+            return Err(invalid_geometry(
+                "keyword dictionary terms are not strictly ascending",
+            ));
         }
         previous_term = Some(term);
         start = end;

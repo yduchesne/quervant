@@ -58,8 +58,8 @@ mod probe {
 
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
             if RECORDING.load(Ordering::Relaxed) {
-                // Preserve saturating subtraction on both stable and the
-                // workspace MSRV without the deprecated fetch_update API.
+                // Preserve saturating subtraction without the deprecated
+                // fetch_update API.
                 let mut current = CURRENT.load(Ordering::Relaxed);
                 loop {
                     match CURRENT.compare_exchange_weak(

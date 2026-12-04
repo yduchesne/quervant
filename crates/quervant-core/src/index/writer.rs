@@ -684,12 +684,12 @@ impl IndexWriter {
                 let MutationTarget::Query(selector) = &command.target else {
                     continue;
                 };
-                if let Some(expected) = selector.expected_generation {
-                    if committed_generation != Some(expected) {
-                        return Err(IndexError::MutationRejected {
-                            rejection: MutationRejection::StaleSelection,
-                        });
-                    }
+                if let Some(expected) = selector.expected_generation
+                    && committed_generation != Some(expected)
+                {
+                    return Err(IndexError::MutationRejected {
+                        rejection: MutationRejection::StaleSelection,
+                    });
                 }
             }
             let snapshot = self.committed_snapshot();
@@ -833,70 +833,67 @@ impl IndexWriter {
                 });
             }
             // ---- M4: zero-match query upsert inserts its explicit fallback ----
-            if let MutationAction::QueryUpsert { fallback, .. } = &command.action {
-                if keys.is_empty() {
-                    let fallback_key = fallback.key();
-                    // Fallback eligibility is frozen at the batch-initial
-                    // writer-effective state: the committed winner plus any
-                    // already-accepted pending/flushed journal entry.
-                    let (initial_revision, initial_status) = self.candidate_state_for(fallback_key);
-                    if initial_status == Some(KeyStatus::Live) {
-                        return Err(IndexError::DuplicateDocument {
-                            key: fallback_key.as_str().to_owned(),
-                        });
-                    }
-                    // An earlier command in this batch already staged this key;
-                    // a fallback must never silently overwrite that state.
-                    if delta.admitted_overrides.contains_key(fallback_key) {
-                        return Err(IndexError::MutationRejected {
-                            rejection: MutationRejection::PreconditionFailed {
-                                key: fallback_key.clone(),
-                                expected: MutationPrecondition::ExpectedRevision(initial_revision),
-                            },
-                        });
-                    }
-                    let (previous_revision, status) =
-                        self.prospective_state_for(fallback_key, &delta);
-                    check_precondition(
-                        command.precondition,
-                        fallback_key,
-                        previous_revision,
-                        status,
-                    )?;
-                    let revision = previous_revision
-                        .checked_add(1)
-                        .ok_or(IndexError::RevisionOverflow)?;
-                    let location = self.stage_pending(fallback, &mut delta, old_pending_len)?;
-                    delta
-                        .prospective_documents
-                        .insert(fallback_key.clone(), fallback.clone());
-                    delta
-                        .admitted_overrides
-                        .insert(fallback_key.clone(), (revision, KeyStatus::Live));
-                    delta.appended_journal.push(AcceptedOp {
-                        key: fallback_key.clone(),
-                        revision,
-                        location: Some(location),
+            if let MutationAction::QueryUpsert { fallback, .. } = &command.action
+                && keys.is_empty()
+            {
+                let fallback_key = fallback.key();
+                // Fallback eligibility is frozen at the batch-initial
+                // writer-effective state: the committed winner plus any
+                // already-accepted pending/flushed journal entry.
+                let (initial_revision, initial_status) = self.candidate_state_for(fallback_key);
+                if initial_status == Some(KeyStatus::Live) {
+                    return Err(IndexError::DuplicateDocument {
+                        key: fallback_key.as_str().to_owned(),
                     });
-                    // `matched` stays the selector cardinality (zero); the
-                    // fallback is one explicitly-Insert key outcome (M4-AD16).
-                    delta.response.outcomes.push(MutationCommandOutcome {
-                        command_index: u32::try_from(index).map_err(|_| {
-                            IndexError::ResourceLimit {
-                                limit: self.limits.max_batch_commands(),
-                                requested: index as u64,
-                            }
-                        })?,
-                        matched: 0,
-                        keys: vec![MutationKeyOutcome {
-                            key: fallback_key.clone(),
-                            intent: MutationIntent::Insert,
-                            revision: Some(revision),
-                            replayed: false,
-                        }],
-                    });
-                    continue;
                 }
+                // An earlier command in this batch already staged this key;
+                // a fallback must never silently overwrite that state.
+                if delta.admitted_overrides.contains_key(fallback_key) {
+                    return Err(IndexError::MutationRejected {
+                        rejection: MutationRejection::PreconditionFailed {
+                            key: fallback_key.clone(),
+                            expected: MutationPrecondition::ExpectedRevision(initial_revision),
+                        },
+                    });
+                }
+                let (previous_revision, status) = self.prospective_state_for(fallback_key, &delta);
+                check_precondition(
+                    command.precondition,
+                    fallback_key,
+                    previous_revision,
+                    status,
+                )?;
+                let revision = previous_revision
+                    .checked_add(1)
+                    .ok_or(IndexError::RevisionOverflow)?;
+                let location = self.stage_pending(fallback, &mut delta, old_pending_len)?;
+                delta
+                    .prospective_documents
+                    .insert(fallback_key.clone(), fallback.clone());
+                delta
+                    .admitted_overrides
+                    .insert(fallback_key.clone(), (revision, KeyStatus::Live));
+                delta.appended_journal.push(AcceptedOp {
+                    key: fallback_key.clone(),
+                    revision,
+                    location: Some(location),
+                });
+                // `matched` stays the selector cardinality (zero); the
+                // fallback is one explicitly-Insert key outcome (M4-AD16).
+                delta.response.outcomes.push(MutationCommandOutcome {
+                    command_index: u32::try_from(index).map_err(|_| IndexError::ResourceLimit {
+                        limit: self.limits.max_batch_commands(),
+                        requested: index as u64,
+                    })?,
+                    matched: 0,
+                    keys: vec![MutationKeyOutcome {
+                        key: fallback_key.clone(),
+                        intent: MutationIntent::Insert,
+                        revision: Some(revision),
+                        replayed: false,
+                    }],
+                });
+                continue;
             }
             let intent = action_intent(&command.action);
             let mut key_outcomes: Vec<MutationKeyOutcome> = Vec::new();
@@ -1504,15 +1501,17 @@ impl IndexWriter {
     /// `CURRENT` last. Acknowledgment happens only after every barrier succeeds.
     pub fn commit(&mut self) -> IndexResult<CommitOutcome> {
         self.ensure_writable()?;
-        if self.journal.is_empty() && self.pending.is_empty() && self.flushed.is_empty() {
-            if let Some(committed) = &self.committed {
-                return Ok(CommitOutcome {
-                    generation: committed.generation,
-                    documents: 0,
-                    segments_added: 0,
-                    no_op: true,
-                });
-            }
+        if self.journal.is_empty()
+            && self.pending.is_empty()
+            && self.flushed.is_empty()
+            && let Some(committed) = &self.committed
+        {
+            return Ok(CommitOutcome {
+                generation: committed.generation,
+                documents: 0,
+                segments_added: 0,
+                no_op: true,
+            });
         }
 
         let pending_built = self.build_optional_pending()?;
@@ -2488,7 +2487,7 @@ mod tests {
             self.inner.exists(key)
         }
 
-        // MSRV compatibility: retain fetch_update until the minimum supported Rust version supports its replacement.
+        // Retain `fetch_update` with a narrowly scoped allowance; do not replace it in this change.
         #[allow(deprecated)]
         fn delete(&self, key: &StorageKey) -> Result<(), StorageError> {
             self.deletes.fetch_add(1, Ordering::SeqCst);

@@ -4,8 +4,8 @@
 # Installs:
 #   1. OS packages needed to build and profile Quervant (git/curl/compiler,
 #      perf and heaptrack) using the host package manager and sudo/root.
-#   2. The Rust toolchains and components used by this repository
-#      (stable + 1.85.0 MSRV, rustfmt, clippy, llvm-tools-preview) as an
+#   2. The single pinned Rust toolchain and components used by this
+#      repository (1.98.1, rustfmt, clippy, llvm-tools-preview) as an
 #      ordinary user, never as root.
 #   3. Cargo tools used by the mandatory local gates, profiling wrappers and
 #      pinned developer tools (cargo-llvm-cov, cargo-flamegraph, cargo-run-bin),
@@ -61,6 +61,9 @@ WITH_FLAMEGRAPH=1
 MOCK_STATE_DIR="${QUERVANT_INSTALL_MOCK_STATE:-${TMPDIR:-/tmp}/quervant-install-mock-${UID}}"
 MOCK_MARKER_NAME=".quervant-install-mock-owner"
 MOCK_MARKER_VALUE="quervant-install-mock-state-v1:${UID}"
+# The sole supported compiler for this repository; keep in sync with
+# rust-toolchain.toml (tests/toolchain/check_policy.py enforces the match).
+readonly PROJECT_RUST_TOOLCHAIN=1.98.1
 
 ROOT_SUDO=()
 TARGET_USER=""
@@ -76,8 +79,9 @@ usage() {
     cat <<'EOF'
 install.sh — idempotent dependency installer for the Quervant repository.
 
-OS packages are installed with sudo/root. Rustup, Rust toolchains/components
-and Cargo tools are installed as an ordinary user, never as root.
+OS packages are installed with sudo/root. Rustup, the single pinned Rust
+toolchain (1.98.1) plus its components, and Cargo tools are installed as an
+ordinary user, never as root.
 
 Usage:
   ./install.sh [--mock] [--pm apt|dnf|yum|pacman|zypper|apk]
@@ -98,7 +102,7 @@ Options:
   --reset-mock          Remove an installer-owned mock state directory. Requires
                         --mock and a matching ownership marker.
   --skip-os             Do not install OS packages.
-  --skip-rust           Do not install Rustup/toolchains.
+  --skip-rust           Do not install Rustup/toolchain/components.
   --skip-tools          Do not install cargo-llvm-cov/cargo-flamegraph/
                         cargo-run-bin.
   --without-flamegraph  Do not install cargo-flamegraph.
@@ -474,7 +478,8 @@ rustup_toolchain_installed() {
         mock_has toolchains "$tc"
         return
     fi
-    run_user_env "$RUSTUP_CMD" toolchain list 2>/dev/null | awk '{print $1}' | grep -Eq "^${tc}(-|$)"
+    run_user_env "$RUSTUP_CMD" toolchain list 2>/dev/null \
+        | awk -v tc="$tc" '$1 == tc || index($1, tc "-") == 1 { found = 1 } END { exit !found }'
 }
 
 rustup_component_installed() {
@@ -537,7 +542,7 @@ install_rustup() {
         print_cmd curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
             -o "$MOCK_STATE_DIR/rustup-init.sh"
         print_cmd "as-user=$TARGET_USER" sh "$MOCK_STATE_DIR/rustup-init.sh" \
-            -y --profile minimal --no-modify-path
+            -y --profile minimal --no-modify-path --default-toolchain none
         mock_add rustup rustup
         return
     fi
@@ -567,7 +572,7 @@ install_rustup() {
     chmod 0644 -- "$tmp"
     log "installing rustup as $TARGET_USER (minimal profile, no shell-profile edits)"
     set +e
-    run_user_env sh "$tmp" -y --profile minimal --no-modify-path
+    run_user_env sh "$tmp" -y --profile minimal --no-modify-path --default-toolchain none
     rc=$?
     set -e
     rm -f -- "$tmp"
@@ -582,27 +587,56 @@ install_rustup() {
 
 install_rust() {
     if ((SKIP_RUST)); then
-        log "skipping Rust toolchains (--skip-rust)"
+        log "skipping Rust toolchain (--skip-rust)"
         return
     fi
     install_rustup
-    rustup_toolchain_install stable rustfmt clippy llvm-tools-preview
-    rustup_toolchain_install 1.85.0 rustfmt clippy
+    rustup_toolchain_install "$PROJECT_RUST_TOOLCHAIN" rustfmt clippy llvm-tools-preview
 
     if ((MOCK)); then
         if [[ -f "$(mock_file default)" ]]; then
             log "rustup default already set for $TARGET_USER (mock)"
         else
-            log "setting rustup default to stable as $TARGET_USER (mock)"
-            print_cmd "as-user=$TARGET_USER" rustup default stable
-            printf 'stable\n' >"$(mock_file default)"
+            log "setting rustup default to $PROJECT_RUST_TOOLCHAIN as $TARGET_USER (mock)"
+            print_cmd "as-user=$TARGET_USER" rustup default "$PROJECT_RUST_TOOLCHAIN"
+            printf '%s\n' "$PROJECT_RUST_TOOLCHAIN" >"$(mock_file default)"
         fi
     elif ! run_user_env "$RUSTUP_CMD" default 2>/dev/null | grep -q '(default)'; then
-        log "setting rustup default to stable for $TARGET_USER"
-        run_user_env "$RUSTUP_CMD" default stable
+        log "setting rustup default to $PROJECT_RUST_TOOLCHAIN for $TARGET_USER"
+        run_user_env "$RUSTUP_CMD" default "$PROJECT_RUST_TOOLCHAIN"
     else
         log "rustup default already set for $TARGET_USER"
     fi
+}
+
+resolve_rustup_for_tools() {
+    if [[ -x "$CARGO_BIN_DIR/rustup" ]]; then
+        RUSTUP_CMD="$CARGO_BIN_DIR/rustup"
+        [[ -x "$CARGO_BIN_DIR/cargo" ]] || die "rustup exists for $TARGET_USER but cargo is missing"
+        CARGO_CMD="$CARGO_BIN_DIR/cargo"
+        return
+    fi
+    if run_user_env sh -c 'command -v rustup >/dev/null 2>&1'; then
+        RUSTUP_CMD=rustup
+        if ! run_user_env sh -c 'command -v cargo >/dev/null 2>&1'; then
+            die "rustup is present for $TARGET_USER but cargo is not on that user's PATH"
+        fi
+        CARGO_CMD=cargo
+        return
+    fi
+    die "rustup is unavailable for $TARGET_USER; run ./install.sh without --skip-rust to install Rust $PROJECT_RUST_TOOLCHAIN"
+}
+
+require_pinned_cargo() {
+    if ((MOCK)); then
+        return
+    fi
+    local output version
+    output="$(run_user_env "$CARGO_CMD" "+$PROJECT_RUST_TOOLCHAIN" --version 2>/dev/null)" \
+        || die "cargo +$PROJECT_RUST_TOOLCHAIN is unavailable for $TARGET_USER; install the pinned toolchain or run ./install.sh without --skip-rust"
+    version="$(printf '%s\n' "$output" | awk 'NR == 1 { print $2 }')"
+    [[ "$version" == "$PROJECT_RUST_TOOLCHAIN" ]] \
+        || die "cargo +$PROJECT_RUST_TOOLCHAIN reports version '$version'; this repository supports only Rust $PROJECT_RUST_TOOLCHAIN"
 }
 
 cargo_tool_installed() {
@@ -622,7 +656,7 @@ install_cargo_tool() {
         return
     fi
     log "installing cargo tool $binary ($crate) as $TARGET_USER"
-    run_user_env "$CARGO_CMD" install "$crate" --locked
+    run_user_env "$CARGO_CMD" "+$PROJECT_RUST_TOOLCHAIN" install "$crate" --locked
     if ((MOCK)); then
         mock_add cargo-tools "$binary"
     fi
@@ -633,7 +667,7 @@ cargo_run_bin_installed() {
         mock_has cargo-tools cargo-bin
         return
     fi
-    run_user_env "$CARGO_CMD" bin --version >/dev/null 2>&1
+    run_user_env "$CARGO_CMD" "+$PROJECT_RUST_TOOLCHAIN" bin --version >/dev/null 2>&1
 }
 
 install_cargo_run_bin() {
@@ -642,7 +676,7 @@ install_cargo_run_bin() {
         return
     fi
     log "installing cargo-run-bin as $TARGET_USER"
-    run_user_env "$CARGO_CMD" install cargo-run-bin --locked
+    run_user_env "$CARGO_CMD" "+$PROJECT_RUST_TOOLCHAIN" install cargo-run-bin --locked
     if ((MOCK)); then
         mock_add cargo-tools cargo-bin
     fi
@@ -651,7 +685,7 @@ install_cargo_run_bin() {
 sync_cargo_bin_aliases() {
     log "syncing cargo-run-bin aliases in $SCRIPT_DIR/.cargo/config.toml as $TARGET_USER"
     run_user_env sh -c 'cd -- "$1" || exit; shift; exec "$@"' \
-        sh "$SCRIPT_DIR" "$CARGO_CMD" bin --sync-aliases
+        sh "$SCRIPT_DIR" "$CARGO_CMD" "+$PROJECT_RUST_TOOLCHAIN" bin --sync-aliases
 }
 
 install_cargo_tools() {
@@ -661,13 +695,16 @@ install_cargo_tools() {
     fi
     if ((SKIP_RUST)); then
         if ((MOCK)); then
+            RUSTUP_CMD="${RUSTUP_CMD:-rustup}"
             CARGO_CMD="${CARGO_CMD:-cargo}"
-        elif ! run_user_env sh -c 'command -v cargo >/dev/null 2>&1'; then
-            warn "cargo is unavailable for $TARGET_USER; skipping cargo tools"
-            return
         else
-            CARGO_CMD=cargo
+            resolve_rustup_for_tools
         fi
+        rustup_toolchain_installed "$PROJECT_RUST_TOOLCHAIN" \
+            || die "Rust $PROJECT_RUST_TOOLCHAIN is not installed for $TARGET_USER; run ./install.sh without --skip-rust to install it before the Cargo tools"
+        require_pinned_cargo
+    else
+        require_pinned_cargo
     fi
     install_cargo_tool cargo-llvm-cov cargo-llvm-cov
     if ((WITH_FLAMEGRAPH)); then

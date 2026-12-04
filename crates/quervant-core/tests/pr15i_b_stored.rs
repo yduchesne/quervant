@@ -70,7 +70,7 @@ fn doc(index: usize) -> SegmentDocument {
     );
     document.fields.insert(
         "tag".to_owned(),
-        FieldValues::Single(FieldValue::Keyword(if index % 3 == 0 {
+        FieldValues::Single(FieldValue::Keyword(if index.is_multiple_of(3) {
             "common".to_owned()
         } else {
             "rare".to_owned()

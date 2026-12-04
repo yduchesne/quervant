@@ -269,7 +269,7 @@ pub fn validate_shape(n: usize, s: usize) -> Result<(), String> {
     if n == 0 {
         return Err("N must be positive".to_owned());
     }
-    if n % 8 != 0 {
+    if !n.is_multiple_of(8) {
         return Err(format!("N={n} is not divisible by 8"));
     }
     if s == 0 {
@@ -1585,10 +1585,10 @@ pub fn emit_fixture_metadata(corpora: &[CorpusMeta]) {
         return;
     };
     let json = fixture_metadata_json(corpora);
-    if let Some(parent) = std::path::Path::new(&path).parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).expect("create metadata directory");
-        }
+    if let Some(parent) = std::path::Path::new(&path).parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).expect("create metadata directory");
     }
     std::fs::write(&path, json).expect("write fixture metadata");
 }

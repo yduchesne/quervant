@@ -252,7 +252,7 @@ impl TermFst {
                 limit: u64::MAX,
                 requested: u64::MAX,
             })?;
-            if emitted % 256 == 0 && cancellation.is_cancelled() {
+            if emitted.is_multiple_of(256) && cancellation.is_cancelled() {
                 return Err(SearchError::Cancelled);
             }
         }
@@ -395,7 +395,7 @@ impl<'a> FstMatcher<'a> {
     fn charge_one(&self) -> bool {
         let work = self.work.get().saturating_add(1);
         self.work.set(work);
-        if work % CANCELLATION_POLL_INTERVAL == 0 && self.cancellation.is_cancelled() {
+        if work.is_multiple_of(CANCELLATION_POLL_INTERVAL) && self.cancellation.is_cancelled() {
             self.cancelled.set(true);
             return false;
         }

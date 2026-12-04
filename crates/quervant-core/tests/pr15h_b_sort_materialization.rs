@@ -67,7 +67,12 @@ fn document(index: usize, doc_id: Option<&str>, multi: &[&str]) -> Document {
         .insert(
             "grp",
             FieldValues::Single(FieldValue::Keyword(
-                if index % 3 == 0 { "common" } else { "other" }.to_owned(),
+                if index.is_multiple_of(3) {
+                    "common"
+                } else {
+                    "other"
+                }
+                .to_owned(),
             )),
         )
         .unwrap();

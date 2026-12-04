@@ -211,7 +211,6 @@ Arbitrary paths, `..` aliases, symlinks and prior-PR reports (for example
 python3 -m unittest discover -s benchmarks/pr15i_0 -p 'test_*.py' -v
 python3 -m py_compile benchmarks/pr15i_0/{verify,summarize,test_verify,test_summarize}.py
 cargo test --locked --manifest-path benchmarks/pr15i_0/mutation_probe/Cargo.toml
-cargo +1.85.0 test --locked --manifest-path benchmarks/pr15i_0/mutation_probe/Cargo.toml
 ```
 
 The suites cover the adversarial matrices `FT-01`–`FT-47` (complete-QA,

@@ -2,7 +2,6 @@
 name = "pr15i-c-score-probe"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
 publish = false
 description = "PR 15I-C benchmark-only score-bit parity probe (public APIs only)"
 

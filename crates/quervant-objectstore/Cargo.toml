@@ -2,7 +2,6 @@
 name = "quervant-objectstore"
 version = "0.1.0"
 edition.workspace = true
-rust-version.workspace = true
 repository.workspace = true
 license = "Apache-2.0"
 description = "Provider-neutral object storage adapter foundation for Quervant"
@@ -14,7 +13,7 @@ default = []
 #
 # The plain-HTTP connector is deliberate: the reference provider is a local
 # RustFS endpoint. HTTPS/TLS (AWS S3 proper) is a separate future feature so the
-# default MSRV build does not require a C/asm TLS toolchain.
+# default build does not require a C/asm TLS toolchain.
 s3 = [
     "dep:aws-credential-types",
     "dep:aws-sdk-s3",

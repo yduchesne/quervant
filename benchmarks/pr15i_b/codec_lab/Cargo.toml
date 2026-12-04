@@ -2,7 +2,6 @@
 name = "pr15i-b-codec-lab"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
 publish = false
 description = "PR 15I-B benchmark-only LZ4/Zstd v1-block codec laboratory"
 

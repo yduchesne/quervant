@@ -397,12 +397,12 @@ fn has_staged_bytes(dir: &std::path::Path) -> bool {
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with("tmp-v1-") {
-            if let Ok(metadata) = entry.metadata() {
-                if metadata.is_file() && metadata.len() > 0 {
-                    return true;
-                }
-            }
+        if name.starts_with("tmp-v1-")
+            && let Ok(metadata) = entry.metadata()
+            && metadata.is_file()
+            && metadata.len() > 0
+        {
+            return true;
         }
     }
     false

@@ -38,7 +38,11 @@ fn t42_seeded_stream_matches_independent_oracle() {
 
     for step in 0..80u64 {
         let key = format!("k{}", rng.next() % 8);
-        let title = if rng.next() % 2 == 0 { "alpha" } else { "beta" };
+        let title = if rng.next().is_multiple_of(2) {
+            "alpha"
+        } else {
+            "beta"
+        };
         let document_key = DocumentKey::new(&key).unwrap();
         let previous = oracle.get(&key).map_or(0, |(revision, _)| *revision);
         let live = oracle

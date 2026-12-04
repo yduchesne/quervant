@@ -296,12 +296,12 @@ fn validate_aggregate_fields(
             kind: BudgetKind::GroupKeyFields,
         }));
     }
-    if let Some(max) = budgets.get(BudgetKind::GroupKeyFields) {
-        if u64::try_from(request.group_fields.len()).unwrap_or(u64::MAX) > max {
-            return Err(SearchError::Query(QueryError::BudgetExceeded {
-                kind: BudgetKind::GroupKeyFields,
-            }));
-        }
+    if let Some(max) = budgets.get(BudgetKind::GroupKeyFields)
+        && u64::try_from(request.group_fields.len()).unwrap_or(u64::MAX) > max
+    {
+        return Err(SearchError::Query(QueryError::BudgetExceeded {
+            kind: BudgetKind::GroupKeyFields,
+        }));
     }
     for field in &request.group_fields {
         let Some(plan) = plan.field(field) else {
@@ -315,10 +315,10 @@ fn validate_aggregate_fields(
             return Err(unsupported("group_field_type"));
         }
     }
-    if let Some(field) = &request.primary_time_field {
-        if plan.field(field).is_none() {
-            return Err(unsupported("primary_time_field"));
-        }
+    if let Some(field) = &request.primary_time_field
+        && plan.field(field).is_none()
+    {
+        return Err(unsupported("primary_time_field"));
     }
     let resolved_bucket = resolve_bucket(request, plan)?;
     if let Some(bucket) = &resolved_bucket {
@@ -753,12 +753,11 @@ impl<'a> TypedSearcher<'a> {
             return false;
         };
         for conjunct in positive {
-            if let Some(field) = plan.field(&conjunct.field) {
-                if bounds.field_id == field.id
-                    && bounds.prunes_positive_range(conjunct.start, conjunct.end)
-                {
-                    return true;
-                }
+            if let Some(field) = plan.field(&conjunct.field)
+                && bounds.field_id == field.id
+                && bounds.prunes_positive_range(conjunct.start, conjunct.end)
+            {
+                return true;
             }
         }
         false
@@ -1227,11 +1226,11 @@ impl<'a, 'm: 'a> ScratchCharge for OccurrenceScratchSink<'a, 'm> {
             });
             return false;
         };
-        if let Some(memory) = self.memory.as_deref_mut() {
-            if let Err(error) = memory.preflight(bytes).and_then(|()| memory.commit(bytes)) {
-                self.error = Some(error.to_search_error());
-                return false;
-            }
+        if let Some(memory) = self.memory.as_deref_mut()
+            && let Err(error) = memory.preflight(bytes).and_then(|()| memory.commit(bytes))
+        {
+            self.error = Some(error.to_search_error());
+            return false;
         }
         self.charged = projected;
         true
@@ -1260,10 +1259,10 @@ impl<'a, 'm: 'a> Drop for OccurrenceScratchSink<'a, 'm> {
         }
         let bytes = self.charged;
         self.charged = 0;
-        if let Some(memory) = self.memory.as_deref_mut() {
-            if memory.preflight_release(bytes).is_err() || memory.release(bytes).is_err() {
-                debug_assert!(false, "json occurrence scratch drop release underflow");
-            }
+        if let Some(memory) = self.memory.as_deref_mut()
+            && (memory.preflight_release(bytes).is_err() || memory.release(bytes).is_err())
+        {
+            debug_assert!(false, "json occurrence scratch drop release underflow");
         }
     }
 }
@@ -1845,20 +1844,15 @@ fn collect_legacy_candidates(
     if field.is_columnar() {
         for doc_id in 0..doc_count {
             guard.charge(1)?;
-            if let Some(values) = columns.value(leaf.field_id, doc_id)? {
-                if values.values().any(|value| match value {
+            if let Some(values) = columns.value(leaf.field_id, doc_id)?
+                && values.values().any(|value| match value {
                     FieldValue::GeoPoint(point) => {
                         leaf.predicate.matches_point(point.lon(), point.lat())
                     }
                     _ => false,
-                }) {
-                    budget.push_u64_with_memory(
-                        out,
-                        doc_id,
-                        entries_limit,
-                        memory.as_deref_mut(),
-                    )?;
-                }
+                })
+            {
+                budget.push_u64_with_memory(out, doc_id, entries_limit, memory.as_deref_mut())?;
             }
         }
         return Ok(());
@@ -1905,10 +1899,10 @@ fn compile_query_inner(
                 return Err(unsupported("range_type"));
             }
             for bound in [lower, upper] {
-                if let Bound::Included(value) | Bound::Excluded(value) = bound {
-                    if value.field_type() != plan.field_type {
-                        return Err(unsupported("range_bound_type"));
-                    }
+                if let Bound::Included(value) | Bound::Excluded(value) = bound
+                    && value.field_type() != plan.field_type
+                {
+                    return Err(unsupported("range_bound_type"));
                 }
             }
             Ok(CompiledQuery::Range {
@@ -1973,15 +1967,14 @@ fn compile_query_inner(
                 Bound::Included(l) | Bound::Excluded(l),
                 Bound::Included(u) | Bound::Excluded(u),
             ) = (&lower, &upper)
+                && json_scalar_cmp(l, u) == Ordering::Greater
             {
-                if json_scalar_cmp(l, u) == Ordering::Greater {
-                    return Err(SearchError::Query(QueryError::InvalidQuery(
-                        InvalidQueryReason::UnsupportedOperator {
-                            field: field.clone(),
-                            operator: "jsonpath_range_reversed",
-                        },
-                    )));
-                }
+                return Err(SearchError::Query(QueryError::InvalidQuery(
+                    InvalidQueryReason::UnsupportedOperator {
+                        field: field.clone(),
+                        operator: "jsonpath_range_reversed",
+                    },
+                )));
             }
             Ok(CompiledQuery::JsonRange {
                 id: plan.id,
@@ -2214,13 +2207,13 @@ fn validate_json_path_segments(segments: &[JsonPathSegment]) -> SearchResult<()>
         });
     }
     for segment in segments {
-        if let JsonPathSegment::Member(member) = segment {
-            if member.len() > MAX_JSON_PATH_MEMBER_BYTES {
-                return Err(SearchError::ResourceLimit {
-                    limit: MAX_JSON_PATH_MEMBER_BYTES as u64,
-                    requested: member.len() as u64,
-                });
-            }
+        if let JsonPathSegment::Member(member) = segment
+            && member.len() > MAX_JSON_PATH_MEMBER_BYTES
+        {
+            return Err(SearchError::ResourceLimit {
+                limit: MAX_JSON_PATH_MEMBER_BYTES as u64,
+                requested: member.len() as u64,
+            });
         }
     }
     Ok(())

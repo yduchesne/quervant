@@ -54,13 +54,13 @@ pub fn encode_dictionary(
                     detail: "zero doc_freq or posting length".to_owned(),
                 });
             }
-            if let Some(previous) = previous {
-                if previous.as_bytes() >= entry.term.as_bytes() {
-                    return Err(SegmentError::DuplicateTerm {
-                        field_id: *field_id,
-                        term: entry.term.clone(),
-                    });
-                }
+            if let Some(previous) = previous
+                && previous.as_bytes() >= entry.term.as_bytes()
+            {
+                return Err(SegmentError::DuplicateTerm {
+                    field_id: *field_id,
+                    term: entry.term.clone(),
+                });
             }
             previous = Some(&entry.term);
             writer.len_prefixed_u16(entry.term.as_bytes())?;
@@ -140,13 +140,13 @@ impl DictionaryReader {
         let mut previous_field: Option<u32> = None;
         for _ in 0..field_count {
             let field_id = reader.u32("dictionary field id")?;
-            if let Some(previous) = previous_field {
-                if field_id <= previous {
-                    return Err(SegmentError::Corrupt {
-                        context: "dictionary",
-                        detail: "field ids not ascending".to_owned(),
-                    });
-                }
+            if let Some(previous) = previous_field
+                && field_id <= previous
+            {
+                return Err(SegmentError::Corrupt {
+                    context: "dictionary",
+                    detail: "field ids not ascending".to_owned(),
+                });
             }
             previous_field = Some(field_id);
             let term_count = reader.u64("dictionary term count")?;
@@ -197,13 +197,13 @@ impl DictionaryReader {
                         detail: "invalid term length".to_owned(),
                     });
                 }
-                if let Some(previous) = entries.last() {
-                    if previous.term.as_bytes() >= term_ref.as_bytes() {
-                        return Err(SegmentError::DuplicateTerm {
-                            field_id,
-                            term: term_ref.to_owned(),
-                        });
-                    }
+                if let Some(previous) = entries.last()
+                    && previous.term.as_bytes() >= term_ref.as_bytes()
+                {
+                    return Err(SegmentError::DuplicateTerm {
+                        field_id,
+                        term: term_ref.to_owned(),
+                    });
                 }
                 let doc_freq = reader.u64("dictionary doc freq")?;
                 let postings_offset = reader.u64("dictionary postings offset")?;

@@ -2,7 +2,6 @@
 name = "pr15d-tantivy-adapter"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.85"
 publish = false
 description = "PR15D benchmark-only Tantivy exact-term adapter (on-disk index)"
 
