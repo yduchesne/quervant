@@ -442,12 +442,23 @@ impl SchemaRecord {
         let schema_version = reader.schema_version()?;
         let descriptor_len =
             usize::try_from(reader.u32()?).map_err(|_| CatalogError::CorruptMetadata)?;
-        if descriptor_len == 0 || descriptor_len > reader.remaining() {
+        if descriptor_len == 0 || descriptor_len > super::schema::MAX_DESCRIPTOR_BYTES {
             return Err(CatalogError::CorruptMetadata);
         }
-        let descriptor = reader.take(descriptor_len)?.to_vec();
+        let remainder = descriptor_len
+            .checked_add(32)
+            .ok_or(CatalogError::CorruptMetadata)?;
+        if reader.remaining() != remainder {
+            return Err(CatalogError::CorruptMetadata);
+        }
+        let descriptor = reader.take(descriptor_len)?;
         let schema_sha = reader.array32()?;
         reader.expect_end()?;
+        // Verify the embedded fingerprint on the borrowed slice BEFORE copying.
+        if sha256(descriptor) != schema_sha {
+            return Err(CatalogError::CorruptMetadata);
+        }
+        let descriptor = descriptor.to_vec();
         let record = Self {
             cluster_id,
             index_id,

@@ -447,7 +447,9 @@ impl RoutingTopology {
         if hash_tag != ROUTING_HASH_TAG || routing_version != ROUTING_VERSION {
             return Err(CatalogError::UnsupportedFormat);
         }
-        Self::new(shard_count)
+        // This constructor interprets a PERSISTED count, so an out-of-range
+        // value is corruption (caller-supplied `new` still returns InvalidInput).
+        Self::new(shard_count).map_err(|_| CatalogError::CorruptMetadata)
     }
 
     /// The configured shard count.

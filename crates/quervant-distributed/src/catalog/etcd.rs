@@ -61,19 +61,17 @@ impl EtcdCatalogConfig {
         expected_native_etcd_id: u64,
     ) -> CatalogResult<Self> {
         let mut endpoint = endpoint.into();
-        // Bound the ORIGINAL input before any normalization.
-        if endpoint.is_empty() || endpoint.len() > MAX_ENDPOINT_BYTES {
-            return Err(CatalogError::InvalidInput);
-        }
+        // Validate the ORIGINAL input before any normalization, so `//` and
+        // other non-root paths are rejected rather than normalized away.
+        validate_endpoint(&endpoint)?;
         if endpoint.ends_with('/') {
             endpoint.pop();
         }
-        validate_endpoint(&endpoint)?;
-        // Authentic Tonic URI parse in the constructor (structural checks above
-        // are stricter than Tonic's own acceptance).
+        // Authentic Tonic URI parse on the normalized endpoint (structural
+        // checks above are stricter than Tonic's own acceptance).
         tonic::transport::Endpoint::from_shared(endpoint.clone())
             .map_err(|_| CatalogError::InvalidInput)?;
-        if expected_native_etcd_id == 0 {
+        if expected_native_etcd_id == 0 || tls.expected_dns_name().contains('*') {
             return Err(CatalogError::InvalidInput);
         }
         Ok(Self {
@@ -153,6 +151,9 @@ fn split_host_port(authority: &str) -> CatalogResult<(&str, &str)> {
         let host = &stripped[..close];
         let after = &stripped[close + 1..];
         let port = after.strip_prefix(':').ok_or(CatalogError::InvalidInput)?;
+        // A bracketed host must be an actual IPv6 literal (no zone, no IPv4/DNS).
+        host.parse::<std::net::Ipv6Addr>()
+            .map_err(|_| CatalogError::InvalidInput)?;
         Ok((host, port))
     } else {
         if authority.contains(['[', ']']) {
@@ -256,11 +257,12 @@ impl EtcdKv {
         })
         .await
         .map_err(map_connect_failure)?;
-        super::store::check_deadline(deadline).map_err(map_connect_failure)?;
         let kv = client
             .kv_client()
             .max_decoding_message_size(MAX_DECODING_BYTES)
             .max_encoding_message_size(MAX_ENCODING_BYTES);
+        // Publish only after the final deadline check on the owned handle.
+        super::store::check_deadline(deadline).map_err(map_connect_failure)?;
         Ok(Self { kv })
     }
 }

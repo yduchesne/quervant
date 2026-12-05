@@ -2592,3 +2592,283 @@ fn d02_f1_u10_literal_record_error_discriminators() {
     assert!(IndexRecord::decode(&qcat(2, &body_of(&hex(INDEX_HEX)))).is_ok());
     assert!(ReceiptRecord::decode(&qcat(5, &body_of(&hex(RECEIPT_HEX)))).is_ok());
 }
+
+// ===========================================================================
+// D02-F2 residual-defect regressions (N-U01..N-U03).
+// ===========================================================================
+
+/// Independent NameRecord body (cid | u8 len | name | id BE).
+fn name_body(text: &str, id: u64) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(cid().as_bytes());
+    body.push(u8::try_from(text.len()).unwrap());
+    body.extend_from_slice(text.as_bytes());
+    body.extend_from_slice(&id.to_be_bytes());
+    body
+}
+
+async fn two_entries() -> (Catalog<MemoryKv>, MemoryKv) {
+    let (mut catalog, kv) = bootstrapped().await;
+    let simple = simple_schema();
+    catalog
+        .create(op(1), name("alpha"), &simple, 16)
+        .await
+        .unwrap();
+    catalog
+        .create(op(2), name("beta"), &simple, 16)
+        .await
+        .unwrap();
+    (catalog, kv)
+}
+
+// --- N-U01a: the live name binding must reference THIS index id ------------
+#[tokio::test]
+async fn d02_f2_u01_live_name_binding_points_to_other_allocated_id() {
+    let (mut catalog, kv) = two_entries().await;
+    let view_good = catalog.view().await.unwrap();
+    let id1 = IndexId::new(1).unwrap();
+    let id2 = IndexId::new(2).unwrap();
+    // alpha (id1, entry_version 1) binding is rewritten to point at id2 while
+    // keeping the key/name consistent — a valid envelope, wrong association.
+    kv.overwrite(name_key(&name("alpha")), qcat(3, &name_body("alpha", 2)));
+    let view = catalog.view().await.unwrap();
+
+    let before = kv.txn_count();
+    let inventory = kv.keys_with_prefix(super::store::CATALOG_PREFIX);
+    let revision = kv.revision();
+
+    assert_eq!(
+        catalog.get_by_id(&view, id1).await.unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    assert_eq!(
+        catalog
+            .get_by_name(&view, &name("alpha"))
+            .await
+            .unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    assert_eq!(
+        catalog.list_page(&view, None, 2).await.unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    assert_eq!(
+        catalog
+            .rename(op(10), id1, EntryVersion::new(1).unwrap(), name("delta"))
+            .await
+            .unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    assert_eq!(
+        catalog
+            .replace_schema(op(11), id1, EntryVersion::new(1).unwrap(), &schema_b())
+            .await
+            .unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    assert_eq!(
+        catalog
+            .begin_delete_unprovisioned(op(12), id1, EntryVersion::new(1).unwrap())
+            .await
+            .unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    // Creating the now-inconsistent name is corruption, not a conflict.
+    assert_eq!(
+        catalog
+            .create(op(13), name("alpha"), &simple_schema(), 8)
+            .await
+            .unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    // No transaction was ever submitted and no bytes/revision changed.
+    assert_eq!(kv.txn_count(), before);
+    assert_eq!(kv.revision(), revision);
+    assert_eq!(kv.keys_with_prefix(super::store::CATALOG_PREFIX), inventory);
+
+    // The older good view still resolves the original association.
+    let good = catalog.get_by_id(&view_good, id1).await.unwrap().unwrap();
+    assert_eq!(good.metadata().name().as_str(), "alpha");
+    assert!(catalog.get_by_id(&view_good, id2).await.unwrap().is_some());
+}
+
+// --- N-U01b: tombstone reuse binding context is not bypassed ---------------
+#[tokio::test]
+async fn d02_f2_u01_tombstone_binding_context_is_not_bypassed() {
+    let (mut catalog, kv) = bootstrapped().await;
+    let simple = simple_schema();
+    let id1 = IndexId::new(1).unwrap();
+    catalog
+        .create(op(1), name("alpha"), &simple, 16)
+        .await
+        .unwrap();
+    let begin = catalog
+        .begin_delete_unprovisioned(op(2), id1, EntryVersion::new(1).unwrap())
+        .await
+        .unwrap();
+    catalog
+        .finish_delete_unprovisioned(op(3), id1, begin.entry_version())
+        .await
+        .unwrap();
+    let recreated = catalog
+        .create(op(4), name("alpha"), &simple, 16)
+        .await
+        .unwrap();
+    let id2 = recreated.index_id();
+    let view = catalog.view().await.unwrap();
+    assert_eq!(id2, IndexId::new(2).unwrap());
+    // Valid: tombstone readable, name resolves to the new id.
+    assert_eq!(
+        catalog
+            .get_by_id(&view, id1)
+            .await
+            .unwrap()
+            .unwrap()
+            .metadata()
+            .lifecycle(),
+        IndexLifecycle::Deleted
+    );
+    assert_eq!(
+        catalog
+            .get_by_name(&view, &name("alpha"))
+            .await
+            .unwrap()
+            .unwrap()
+            .metadata()
+            .index_id(),
+        id2
+    );
+
+    // Reused binding pointing back at the SAME tombstone id is corruption.
+    kv.overwrite(name_key(&name("alpha")), qcat(3, &name_body("alpha", 1)));
+    let view = catalog.view().await.unwrap();
+    let before = kv.txn_count();
+    assert_eq!(
+        catalog.get_by_id(&view, id1).await.unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    assert_eq!(
+        catalog
+            .get_by_name(&view, &name("alpha"))
+            .await
+            .unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    assert_eq!(kv.txn_count(), before);
+}
+
+// --- N-U02: record bounds, digest order and persisted routing errors -------
+#[test]
+fn d02_f2_u02_record_bounds_digest_and_persisted_routing_errors() {
+    let base = body_of(&hex(SCHEMA_HEX));
+    // Baseline re-wrap decodes.
+    assert!(SchemaRecord::decode(&qcat(4, &base)).is_ok());
+    let mutate = |offset: usize, bytes: &[u8]| {
+        let mut body = base.clone();
+        body[offset..offset + bytes.len()].copy_from_slice(bytes);
+        SchemaRecord::decode(&qcat(4, &body)).unwrap_err()
+    };
+    // descriptor_len lives at [32..36] (cid16+id8+version8).
+    assert_eq!(
+        mutate(32, &0u32.to_be_bytes()),
+        CatalogError::CorruptMetadata
+    );
+    assert_eq!(
+        mutate(32, &32_769u32.to_be_bytes()),
+        CatalogError::CorruptMetadata
+    );
+    // Declared length one less than actual => exact-remainder mismatch.
+    assert_eq!(
+        mutate(32, &20u32.to_be_bytes()),
+        CatalogError::CorruptMetadata
+    );
+    // Corrupt the embedded SHA, recompute the OUTER checksum: still rejected.
+    let mut body = base.clone();
+    let sha_offset = 32 + 4 + 21; // descriptor_len + descriptor(21)
+    body[sha_offset] ^= 0xff;
+    assert_eq!(
+        SchemaRecord::decode(&qcat(4, &body)).unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+
+    // Persisted routing count out of range is corruption, not caller input.
+    assert_eq!(
+        RoutingTopology::decode(0, 1, 1).unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    assert_eq!(
+        RoutingTopology::decode(1025, 1, 1).unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    assert_eq!(
+        RoutingTopology::decode(u32::MAX, 1, 1).unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    // Unknown tag/version keep the recognized-but-unsupported class.
+    assert_eq!(
+        RoutingTopology::decode(16, 2, 1).unwrap_err(),
+        CatalogError::UnsupportedFormat
+    );
+    assert_eq!(
+        RoutingTopology::decode(16, 1, 2).unwrap_err(),
+        CatalogError::UnsupportedFormat
+    );
+    // The caller-facing constructor is unchanged.
+    assert_eq!(
+        RoutingTopology::new(0).unwrap_err(),
+        CatalogError::InvalidInput
+    );
+    assert_eq!(
+        RoutingTopology::new(1025).unwrap_err(),
+        CatalogError::InvalidInput
+    );
+    assert_eq!(RoutingTopology::decode(16, 1, 1).unwrap().shard_count(), 16);
+    assert_eq!(
+        RoutingTopology::decode(1024, 1, 1).unwrap().shard_count(),
+        1024
+    );
+}
+
+// --- N-U03: endpoint grammar boundaries ------------------------------------
+#[test]
+fn d02_f2_u03_endpoint_and_strict_publication_boundaries() {
+    use super::etcd::validate_endpoint;
+    for good in [
+        "https://localhost:2379",
+        "https://127.0.0.1:2379",
+        "https://[::1]:2379",
+        "https://etcd.internal:2379",
+        "https://localhost:2379/",
+    ] {
+        assert!(validate_endpoint(good).is_ok(), "{good}");
+    }
+    for bad in [
+        "https://localhost:2379//",
+        "https://localhost:2379///",
+        "https://localhost:2379/x/",
+        "https://[localhost]:2379",
+        "https://[127.0.0.1]:2379",
+        "https://[fe80::1%25eth0]:2379",
+        "https://::1:2379",
+        "https://localhost:+2379",
+        "https://localhost:0",
+        "https://localhost:65536",
+        "https://localhost",
+        "http://localhost:2379",
+        "https://user:pw@localhost:2379",
+        "https://localhost:2379?x=1",
+        "https://localhost:2379#f",
+        "https://local host:2379",
+        "https://*.example.com:2379",
+        "https://localhost:2379\\",
+    ] {
+        assert!(validate_endpoint(bad).is_err(), "{bad:?}");
+    }
+
+    // Internal invalid TxnSpec is a local invariant failure (never submitted).
+    let invalid = TxnSpec {
+        compares: Vec::new(),
+        success: vec![WriteSpec::DeleteExact(vec![1])],
+    };
+    assert!(invalid.validate().is_err());
+}

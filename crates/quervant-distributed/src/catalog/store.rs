@@ -273,6 +273,8 @@ impl<K: Kv + Send> Catalog<K> {
             .await
             .map_err(map_kv)?;
         let reply = self.validate_range(&spec, reply)?;
+        // Do not publish a revision observed after the absolute budget expired.
+        check_deadline(deadline).map_err(map_kv)?;
         self.last_header_revision = reply.revision;
         Ok(reply)
     }
@@ -542,44 +544,46 @@ impl<K: Kv + Send> Catalog<K> {
 
         let name_pair = match known_name {
             Some((pair, expected)) => {
-                if expected.cluster_id != self.cluster_id
-                    || expected.name != record.name
-                    || expected.index_id != id
+                // The supplied record is only a claim: re-validate the actual
+                // pair and require it to be exactly the expected binding for
+                // this same index id.
+                let binding = self.decode_name_at(&pair, &record.name, next_index)?;
+                if binding != expected
+                    || binding.index_id != id
+                    || record.lifecycle == IndexLifecycle::Deleted
                 {
                     return Err(CatalogError::CorruptMetadata);
                 }
-                let _ = self.decode_name_at(&pair, &record.name, next_index)?;
                 Some(pair)
             }
-            None => match record.lifecycle {
-                IndexLifecycle::Creating | IndexLifecycle::DeletingUnprovisioned => {
-                    let pair = self
-                        .read_exact(deadline, name_key(&record.name), Some(revision))
-                        .await?
-                        .ok_or(CatalogError::CorruptMetadata)?;
-                    let _ = self.decode_name_at(&pair, &record.name, next_index)?;
-                    Some(pair)
-                }
-                IndexLifecycle::Deleted => {
-                    // A tombstone may be shadowed by a new id reusing the name.
-                    match self
-                        .read_exact(deadline, name_key(&record.name), Some(revision))
-                        .await?
-                    {
-                        None => None,
-                        Some(pair) => {
-                            let decoded = NameRecord::decode(&pair.value)?;
-                            if decoded.cluster_id != self.cluster_id {
-                                return Err(CatalogError::CorruptMetadata);
-                            }
-                            if decoded.name == record.name && decoded.index_id == id {
-                                return Err(CatalogError::CorruptMetadata);
-                            }
-                            Some(pair)
+            None => {
+                let pair = self
+                    .read_exact(deadline, name_key(&record.name), Some(revision))
+                    .await?;
+                match (record.lifecycle, pair) {
+                    (
+                        IndexLifecycle::Creating | IndexLifecycle::DeletingUnprovisioned,
+                        Some(pair),
+                    ) => {
+                        let binding = self.decode_name_at(&pair, &record.name, next_index)?;
+                        if binding.index_id != id {
+                            return Err(CatalogError::CorruptMetadata);
                         }
+                        Some(pair)
+                    }
+                    (IndexLifecycle::Creating | IndexLifecycle::DeletingUnprovisioned, None) => {
+                        return Err(CatalogError::CorruptMetadata);
+                    }
+                    (IndexLifecycle::Deleted, None) => None,
+                    (IndexLifecycle::Deleted, Some(pair)) => {
+                        let binding = self.decode_name_at(&pair, &record.name, next_index)?;
+                        if binding.index_id == id {
+                            return Err(CatalogError::CorruptMetadata);
+                        }
+                        Some(pair)
                     }
                 }
-            },
+            }
         };
 
         let schema_pair = self
@@ -708,7 +712,7 @@ impl<K: Kv + Send> Catalog<K> {
             compares: vec![CompareSpec::PrefixVersionZero(NAMESPACE_PREFIX.to_vec())],
             success: vec![WriteSpec::Put(meta_key(), record.encode()?)],
         };
-        spec.validate().map_err(map_kv)?;
+        spec.validate().map_err(|_| CatalogError::CorruptMetadata)?;
         if check_deadline(deadline).is_err() {
             return Err(CatalogError::Deadline);
         }
@@ -777,11 +781,12 @@ impl<K: Kv + Send> Catalog<K> {
         after: Option<IndexId>,
         limit: u32,
     ) -> CatalogResult<CatalogPage> {
-        // Reject an invalid limit before any I/O.
+        // Start the absolute budget first, then reject an invalid limit before
+        // any I/O.
+        let deadline = self.deadline()?;
         if limit == 0 || limit > MAX_PAGE {
             return Err(CatalogError::InvalidInput);
         }
-        let deadline = self.deadline()?;
         let meta = self.read_meta_at(deadline, view).await?;
         let last_allocated = meta
             .next_index
@@ -1067,7 +1072,7 @@ impl<K: Kv + Send> Catalog<K> {
             compares: plan.compares,
             success: plan.writes,
         };
-        spec.validate().map_err(map_kv)?;
+        spec.validate().map_err(|_| CatalogError::CorruptMetadata)?;
 
         if check_deadline(deadline).is_err() {
             return Err(CatalogError::Deadline);
@@ -1081,7 +1086,14 @@ impl<K: Kv + Send> Catalog<K> {
         match classify_txn_reply(reply, self.native_id, meta.revision(), deadline) {
             CommitOutcome::Conflict => Err(CatalogError::Conflict),
             CommitOutcome::Uncertain => Err(CatalogError::AmbiguousWrite(op)),
-            CommitOutcome::Committed => Ok(to_receipt(plan.receipt)),
+            CommitOutcome::Committed => {
+                let receipt = to_receipt(plan.receipt);
+                // A late acknowledgement is ambiguous, never a definite success.
+                if check_deadline(deadline).is_err() {
+                    return Err(CatalogError::AmbiguousWrite(op));
+                }
+                Ok(receipt)
+            }
         }
     }
 
