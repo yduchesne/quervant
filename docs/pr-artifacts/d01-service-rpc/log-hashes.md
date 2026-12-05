@@ -30,9 +30,30 @@ d921c2cef022907feeb8b346f2c49f1d1f9bad342fa5e31469bee1ebf2ba7a3c  q03.txt
 91e1e7581d539c37312329d3fd783fa10f7072e8d79e21cd85c7cfce19d3321a  d01-coverage-summary.json
 d5ff516f495a6e1d18b481efdc212a1fa53c6404bcf6428c1ada58b7751a5bd5  d01-coverage-lines.json
 6cf91e46444f9d2903255775b667a34d0bae325e4063c532fc2aaee385bea003  d01-event.json
-fd63e2814f7f4e227ccdb126c660f2bdbccdc30fcb5d18656e4650e3de172a4e  d01-scope.out
+835e87300bc2fe8bb71da16f9d439e43672ccab263f584603414c82e4a61005f  d01-scope.out
 ```
 
 Nothing in the evidence directory contains private keys or certificate material: the
 PKI is generated inside each test's `tempfile::TempDir` and deleted with it. The child
 stdout/stderr assertions in `n19` prove the harness does not leak it either.
+```
+
+Hosted CI job logs retained for this receipt (fetched with `gh run view --log`, so their
+bytes are the GitHub CLI's rendering rather than the raw runner stream; run and job IDs
+are the authoritative identity):
+
+```text
+run 47452153544  job 145456400661  scope
+run 47452153544  job 145456484297  workspace
+run 47452153544  job 145456484239  rustfs
+run 47452153544  job 145456484337  benchmark-adapter-contract
+run 47452153544  job 145456484403  python-benchmark-framework
+run 47452153544  job 145463068465  rust (required aggregator)
+```
+
+The two retained CI logs in the external evidence directory have these SHA-256 values:
+
+```text
+80a309a18eba6da5b4525d0e98b1756023646f994d7c24dcb94b4726d7594f9b  ci-job-145456400661.log   (scope)
+4e66df70aa61ddee1e8f636ad525e0aeb1153a0ac1135066eaf45448b46109d8  ci-job-145456484297.log   (workspace)
+```
