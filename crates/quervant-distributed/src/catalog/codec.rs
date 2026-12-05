@@ -139,14 +139,15 @@ impl<'a> Reader<'a> {
         let bytes = self.take(16)?;
         let mut array = [0u8; 16];
         array.copy_from_slice(bytes);
-        ClusterId::from_bytes(array)
+        // A persisted zero identity is corrupt metadata, not caller input.
+        ClusterId::from_bytes(array).map_err(|_| CatalogError::CorruptMetadata)
     }
 
     fn op(&mut self) -> CatalogResult<OperationId> {
         let bytes = self.take(16)?;
         let mut array = [0u8; 16];
         array.copy_from_slice(bytes);
-        OperationId::from_bytes(array)
+        OperationId::from_bytes(array).map_err(|_| CatalogError::CorruptMetadata)
     }
 
     fn name(&mut self) -> CatalogResult<IndexName> {
@@ -415,6 +416,12 @@ pub(crate) struct SchemaRecord {
 
 impl SchemaRecord {
     pub(crate) fn encode(&self) -> CatalogResult<Vec<u8>> {
+        if self.descriptor.is_empty()
+            || self.descriptor.len() > super::schema::MAX_DESCRIPTOR_BYTES
+            || sha256(&self.descriptor) != self.schema_sha
+        {
+            return Err(CatalogError::CorruptMetadata);
+        }
         let descriptor_len =
             u32::try_from(self.descriptor.len()).map_err(|_| CatalogError::LimitExceeded)?;
         let mut body = Writer::with_capacity(36 + self.descriptor.len());
@@ -488,7 +495,9 @@ fn receipt_pair_valid(command_kind: u8, lifecycle: IndexLifecycle) -> bool {
 
 impl ReceiptRecord {
     pub(crate) fn encode(&self) -> CatalogResult<Vec<u8>> {
-        if !receipt_pair_valid(self.command_kind, self.resulting_lifecycle) {
+        if self.catalog_version.get() == 0
+            || !receipt_pair_valid(self.command_kind, self.resulting_lifecycle)
+        {
             return Err(CatalogError::CorruptMetadata);
         }
         let mut body = Writer::with_capacity(128);

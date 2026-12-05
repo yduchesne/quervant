@@ -12,6 +12,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use quervant_core::analysis::AnalyzerRegistry;
+use quervant_core::analysis::registry::SchemaAnalyzerBindings;
 use quervant_core::contract::document::{Cardinality, DocumentKey};
 use quervant_core::contract::schema::{FieldDefinition, FieldOptions, PostingsDetail, Schema};
 use quervant_core::contract::value::FieldType;
@@ -209,6 +210,15 @@ impl MemoryKv {
                 deleted: false,
             }],
         );
+    }
+
+    /// Out-of-band overwrite: append a new version at a later revision,
+    /// preserving history (so older views still observe the old bytes).
+    fn overwrite(&self, key: Vec<u8>, value: Vec<u8>) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.revision += 1;
+        let rev = inner.revision;
+        apply_put(&mut inner, key, value, rev);
     }
 
     fn raw(&self, key: &[u8]) -> Option<Vec<u8>> {
@@ -1833,4 +1843,752 @@ async fn d02_catalog_helper_invariants() {
             .is_empty()
     );
     assert!(kv.keys_with_prefix(b"/quervant/v1/placement").is_empty());
+}
+
+// ===========================================================================
+// D02-F1 corrective regression tests (RF01–RF05).
+// ===========================================================================
+
+use super::store::{CommitOutcome, classify_txn_reply};
+
+fn pair(key: Vec<u8>, value: Vec<u8>) -> KvPair {
+    KvPair {
+        key,
+        value,
+        create_revision: 5,
+        mod_revision: 5,
+        version: 1,
+        lease: 0,
+    }
+}
+
+// --- F-U01: range request bounds and exact-reply shape ---------------------
+#[test]
+fn d02_f1_u01_range_request_and_reply_bounds() {
+    // Exact reads may only request one record.
+    assert!(RangeSpec::exact(b"k".to_vec(), None).validate().is_ok());
+    assert!(
+        RangeSpec {
+            start: b"k".to_vec(),
+            end: None,
+            revision: None,
+            limit: 2
+        }
+        .validate()
+        .is_err()
+    );
+    // Bounded limits 1..=33 only.
+    for bad in [0i64, 34, i64::MAX] {
+        assert!(
+            RangeSpec {
+                start: b"a".to_vec(),
+                end: Some(b"b".to_vec()),
+                revision: None,
+                limit: bad
+            }
+            .validate()
+            .is_err(),
+            "limit {bad}"
+        );
+    }
+    // Key length 1..=256; reversed/equal end rejected.
+    assert!(
+        RangeSpec {
+            start: Vec::new(),
+            end: None,
+            revision: None,
+            limit: 1
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        RangeSpec {
+            start: vec![b'a'; 257],
+            end: None,
+            revision: None,
+            limit: 1
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        RangeSpec {
+            start: b"b".to_vec(),
+            end: Some(b"a".to_vec()),
+            revision: None,
+            limit: 1
+        }
+        .validate()
+        .is_err()
+    );
+    // Revision must be positive.
+    assert!(RangeSpec::exact(b"k".to_vec(), Some(0)).validate().is_err());
+
+    // An exact reply returning a greater key is corruption, not success.
+    let catalog = Catalog::new(MemoryKv::new(NATIVE), cid(), NATIVE);
+    let mut wrong = meta_key();
+    wrong.push(b'x');
+    let spec = RangeSpec::exact(meta_key(), Some(10));
+    let reply = RangeReply {
+        native_cluster_id: NATIVE,
+        revision: 10,
+        pairs: vec![pair(wrong, hex(META_HEX))],
+        more: false,
+    };
+    assert_eq!(
+        catalog.validate_range(&spec, reply).unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    // Two pairs for an exact read is corruption.
+    let reply = RangeReply {
+        native_cluster_id: NATIVE,
+        revision: 10,
+        pairs: vec![
+            pair(meta_key(), hex(META_HEX)),
+            pair(meta_key(), hex(META_HEX)),
+        ],
+        more: false,
+    };
+    assert_eq!(
+        catalog.validate_range(&spec, reply).unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    // Valid exact missing is a legitimate empty reply.
+    let reply = RangeReply {
+        native_cluster_id: NATIVE,
+        revision: 10,
+        pairs: Vec::new(),
+        more: false,
+    };
+    assert!(catalog.validate_range(&spec, reply).is_ok());
+
+    // Txn shape bounds.
+    let none = TxnSpec {
+        compares: Vec::new(),
+        success: vec![WriteSpec::DeleteExact(vec![1])],
+    };
+    assert!(none.validate().is_err());
+    let neg = TxnSpec {
+        compares: vec![CompareSpec::VersionEq(vec![1], -1)],
+        success: vec![WriteSpec::DeleteExact(vec![2])],
+    };
+    assert!(neg.validate().is_err());
+    let zero_mod = TxnSpec {
+        compares: vec![CompareSpec::ModRevisionEq(vec![1], 0)],
+        success: vec![WriteSpec::DeleteExact(vec![2])],
+    };
+    assert!(zero_mod.validate().is_err());
+    let too_many = TxnSpec {
+        compares: (0..17)
+            .map(|i| CompareSpec::VersionEq(vec![i as u8], 0))
+            .collect(),
+        success: vec![WriteSpec::DeleteExact(vec![9])],
+    };
+    assert!(too_many.validate().is_err());
+    let dup = TxnSpec {
+        compares: vec![CompareSpec::VersionEq(vec![1], 0)],
+        success: vec![
+            WriteSpec::DeleteExact(vec![1]),
+            WriteSpec::DeleteExact(vec![1]),
+        ],
+    };
+    assert!(dup.validate().is_err());
+    // Two different compare kinds on the same meta key are intentional.
+    let ok = TxnSpec {
+        compares: vec![
+            CompareSpec::ModRevisionEq(meta_key(), 1),
+            CompareSpec::ValueEq(meta_key(), hex(META_HEX)),
+        ],
+        success: vec![WriteSpec::Put(meta_key(), hex(META_HEX))],
+    };
+    assert!(ok.validate().is_ok());
+    assert_eq!(super::kv::MAX_KEY_BYTES, 256);
+}
+
+// --- F-U02: MVCC metadata validation --------------------------------------
+#[test]
+fn d02_f1_u02_mvcc_metadata_validation() {
+    let catalog = Catalog::new(MemoryKv::new(NATIVE), cid(), NATIVE);
+    let spec = RangeSpec::exact(meta_key(), Some(10));
+    let base = || pair(meta_key(), hex(META_HEX));
+    let corrupt = |mutate: &dyn Fn(&mut KvPair)| {
+        let mut p = base();
+        mutate(&mut p);
+        let reply = RangeReply {
+            native_cluster_id: NATIVE,
+            revision: 10,
+            pairs: vec![p],
+            more: false,
+        };
+        catalog.validate_range(&spec, reply).unwrap_err()
+    };
+    assert_eq!(
+        corrupt(&|p| p.create_revision = 0),
+        CatalogError::CorruptMetadata
+    );
+    assert_eq!(
+        corrupt(&|p| p.mod_revision = 1),
+        CatalogError::CorruptMetadata
+    );
+    assert_eq!(
+        corrupt(&|p| p.mod_revision = 11),
+        CatalogError::CorruptMetadata
+    );
+    assert_eq!(corrupt(&|p| p.version = 0), CatalogError::CorruptMetadata);
+    assert_eq!(corrupt(&|p| p.lease = 7), CatalogError::CorruptMetadata);
+    // A historical read legitimately returns a newer header revision.
+    let reply = RangeReply {
+        native_cluster_id: NATIVE,
+        revision: 20,
+        pairs: vec![base()],
+        more: false,
+    };
+    assert!(catalog.validate_range(&spec, reply).is_ok());
+    // Duplicate / unordered keys over a bounded range are rejected.
+    let bounded = RangeSpec::bounded(
+        b"/quervant/v1/catalog/indexes/".to_vec(),
+        b"/quervant/v1/catalog/indexes0".to_vec(),
+        Some(10),
+        4,
+    );
+    let dup = RangeReply {
+        native_cluster_id: NATIVE,
+        revision: 10,
+        pairs: vec![
+            pair(
+                b"/quervant/v1/catalog/indexes/0000000000000001".to_vec(),
+                b"a".to_vec(),
+            ),
+            pair(
+                b"/quervant/v1/catalog/indexes/0000000000000001".to_vec(),
+                b"b".to_vec(),
+            ),
+        ],
+        more: false,
+    };
+    assert_eq!(
+        catalog.validate_range(&bounded, dup).unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+}
+
+// --- F-U03: unallocated / future entries are rejected ----------------------
+#[tokio::test]
+async fn d02_f1_u03_unallocated_and_future_entry_rejected() {
+    // Bootstrap + create alpha: C1, next2, id1 allocated.
+    let (mut catalog, kv) = created_alpha().await;
+    let descriptor = SchemaDescriptor::from_schema(&simple_schema()).unwrap();
+    let ghost = IndexRecord {
+        cluster_id: cid(),
+        index_id: IndexId::new(2).unwrap(),
+        name: name("ghost"),
+        lifecycle: IndexLifecycle::Creating,
+        entry_version: EntryVersion::new(1).unwrap(),
+        schema_version: SchemaVersion::INITIAL,
+        schema_sha: *descriptor.sha(),
+        routing: RoutingTopology::new(8).unwrap(),
+    };
+    // A well-framed index record at an UNALLOCATED id (2 >= next) must be
+    // rejected as corruption even though it is structurally valid.
+    kv.seed_versioned(
+        index_key(IndexId::new(2).unwrap()),
+        ghost.encode().unwrap(),
+        1,
+    );
+    let view = catalog.view().await.unwrap();
+    assert_eq!(view.catalog_version().get(), 1);
+    assert_eq!(
+        catalog
+            .get_by_id(&view, IndexId::new(2).unwrap())
+            .await
+            .unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    // Absent unallocated id is a legitimate None.
+    assert!(
+        catalog
+            .get_by_id(&view, IndexId::new(9).unwrap())
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // A valid-looking entry whose entry_version is AHEAD of the view's C is
+    // corrupt, not a successful read.
+    let future = IndexRecord {
+        entry_version: EntryVersion::new(5).unwrap(),
+        ..ghost.clone()
+    };
+    // Re-seed id1 (allocated) with a future-version body, then admit a view.
+    let (mut catalog2, kv2) = created_alpha().await;
+    let record = IndexRecord {
+        cluster_id: cid(),
+        index_id: id1(),
+        name: name("alpha"),
+        lifecycle: IndexLifecycle::Creating,
+        entry_version: EntryVersion::new(5).unwrap(),
+        schema_version: SchemaVersion::INITIAL,
+        schema_sha: *descriptor.sha(),
+        routing: RoutingTopology::new(16).unwrap(),
+    };
+    kv2.seed_versioned(index_key(id1()), record.encode().unwrap(), 1);
+    let view2 = catalog2.view().await.unwrap();
+    assert_eq!(
+        catalog2.get_by_id(&view2, id1()).await.unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    let _ = future;
+}
+
+// --- F-U04: immutable schema/receipt versions ------------------------------
+#[tokio::test]
+async fn d02_f1_u04_immutable_schema_and_receipt_versions() {
+    let (mut catalog, kv) = created_alpha().await;
+    let view0 = catalog.view().await.unwrap();
+    let schema_bytes = hex(SCHEMA_HEX);
+
+    // True out-of-band overwrite with IDENTICAL bytes (KV version becomes 2).
+    kv.overwrite(
+        schema_key(id1(), SchemaVersion::INITIAL),
+        schema_bytes.clone(),
+    );
+    let view1 = catalog.view().await.unwrap();
+    assert_eq!(
+        catalog
+            .get_schema(&view1, id1(), SchemaVersion::INITIAL)
+            .await
+            .unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    assert_eq!(
+        catalog.get_by_id(&view1, id1()).await.unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    // A rename on the now-corrupt current schema must not submit a Txn.
+    let before = kv.txn_count();
+    assert_eq!(
+        catalog
+            .rename(op(9), id1(), EntryVersion::new(1).unwrap(), name("beta"))
+            .await
+            .unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    assert_eq!(kv.txn_count(), before);
+    // The older held view still observes the original immutable record.
+    assert!(
+        catalog
+            .get_schema(&view0, id1(), SchemaVersion::INITIAL)
+            .await
+            .is_ok()
+    );
+
+    // Same invariant for a receipt overwritten with identical bytes.
+    let (mut catalog, kv) = created_alpha().await;
+    let view0 = catalog.view().await.unwrap();
+    kv.overwrite(op_key(op(1)), hex(RECEIPT_HEX));
+    let view1 = catalog.view().await.unwrap();
+    assert_eq!(
+        catalog.get_receipt(&view1, op(1)).await.unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    // Exact replay must also refuse rather than report success.
+    assert_eq!(
+        catalog
+            .create(op(1), name("alpha"), &simple_schema(), 16)
+            .await
+            .unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    assert!(catalog.get_receipt(&view0, op(1)).await.is_ok());
+}
+
+// --- F-U05: name conflict requires a fully valid live entry ----------------
+#[tokio::test]
+async fn d02_f1_u05_conflicting_name_requires_valid_entry() {
+    // Binding to an allocated-but-missing id is corruption, not a conflict.
+    let (mut catalog, kv) = created_alpha().await;
+    // Move meta to C2/next3 so id2 is "allocated" but has no index record.
+    let meta = MetaRecord {
+        cluster_id: cid(),
+        native_etcd_id: NATIVE,
+        next_index: 3,
+        catalog_version: CatalogVersion::new(2),
+    };
+    kv.seed_versioned(meta_key(), meta.encode().unwrap(), 3);
+    let orphan = NameRecord {
+        cluster_id: cid(),
+        name: name("taken"),
+        index_id: IndexId::new(2).unwrap(),
+    };
+    kv.seed_versioned(name_key(&name("taken")), orphan.encode().unwrap(), 1);
+    let view = catalog.view().await.unwrap();
+    let before = kv.txn_count();
+    assert_eq!(
+        catalog
+            .create(op(2), name("taken"), &simple_schema(), 8)
+            .await
+            .unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    assert_eq!(
+        catalog
+            .get_by_name(&view, &name("taken"))
+            .await
+            .unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    assert_eq!(kv.txn_count(), before);
+
+    // Binding whose body name differs from the key is corruption.
+    let (mut catalog, kv) = created_alpha().await;
+    let wrong_body = NameRecord {
+        cluster_id: cid(),
+        name: name("other"),
+        index_id: id1(),
+    };
+    kv.seed_versioned(name_key(&name("taken")), wrong_body.encode().unwrap(), 1);
+    assert_eq!(
+        catalog
+            .create(op(3), name("taken"), &simple_schema(), 8)
+            .await
+            .unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+
+    // A legitimate live entry yields NameConflict.
+    let (mut catalog, kv) = created_alpha().await;
+    let before = kv.txn_count();
+    assert_eq!(
+        catalog
+            .create(op(4), name("alpha"), &simple_schema(), 8)
+            .await
+            .unwrap_err(),
+        CatalogError::NameConflict
+    );
+    assert_eq!(kv.txn_count(), before);
+    // And an unallocated orphan stays untouched.
+    assert!(kv.raw(&index_key(IndexId::new(2).unwrap())).is_none());
+}
+
+// --- F-U07: pagination exact boundaries -----------------------------------
+#[tokio::test]
+async fn d02_f1_u07_pagination_exact_boundaries_and_bad_lookahead() {
+    let (mut catalog, _kv) = bootstrapped().await;
+    let view = catalog.view().await.unwrap();
+    // Empty initialized catalog.
+    let empty = catalog.list_page(&view, None, 4).await.unwrap();
+    assert!(empty.entries().is_empty());
+    assert!(empty.next_after().is_none());
+
+    catalog
+        .create(op(1), name("a"), &simple_schema(), 2)
+        .await
+        .unwrap();
+    let view = catalog.view().await.unwrap();
+    let one = catalog.list_page(&view, None, 4).await.unwrap();
+    assert_eq!(one.entries().len(), 1);
+    assert!(one.next_after().is_none());
+
+    for (index, label) in ["b", "c", "d"].iter().enumerate() {
+        catalog
+            .create(
+                op(u8::try_from(index + 2).unwrap()),
+                name(label),
+                &simple_schema(),
+                2,
+            )
+            .await
+            .unwrap();
+    }
+    let view = catalog.view().await.unwrap();
+    // Exact full page.
+    let full = catalog.list_page(&view, None, 4).await.unwrap();
+    assert_eq!(full.entries().len(), 4);
+    assert!(full.next_after().is_none());
+    // limit+1 with cursor = last RETURNED id (not the lookahead).
+    let paged = catalog.list_page(&view, None, 2).await.unwrap();
+    assert_eq!(paged.entries().len(), 2);
+    assert_eq!(paged.next_after().unwrap().get(), 2);
+    // Cursor at/after the last allocated id yields empty, no overflow.
+    assert!(
+        catalog
+            .list_page(&view, Some(IndexId::new(4).unwrap()), 4)
+            .await
+            .unwrap()
+            .entries()
+            .is_empty()
+    );
+    assert!(
+        catalog
+            .list_page(&view, Some(IndexId::new(u64::MAX).unwrap()), 4)
+            .await
+            .unwrap()
+            .entries()
+            .is_empty()
+    );
+    // Invalid limits fail before I/O.
+    assert_eq!(
+        catalog.list_page(&view, None, 0).await.unwrap_err(),
+        CatalogError::InvalidInput
+    );
+    assert_eq!(
+        catalog.list_page(&view, None, 33).await.unwrap_err(),
+        CatalogError::InvalidInput
+    );
+}
+
+// --- F-U09: schema integrity and format classification --------------------
+#[test]
+fn d02_f1_u09_schema_integrity_format_compatibility() {
+    let good = hex(CORE_DESCRIPTOR_HEX);
+    let good_sha = hex(CORE_DESCRIPTOR_SHA);
+    let mut good_sha_arr = [0u8; 32];
+    good_sha_arr.copy_from_slice(&good_sha);
+    assert!(SchemaDescriptor::decode_with_sha(&good, &good_sha_arr).is_ok());
+
+    // Wrong SHA is rejected BEFORE parsing (even with an unsupported version).
+    let mut wrong_sha = good_sha_arr;
+    wrong_sha[0] ^= 0xff;
+    assert_eq!(
+        SchemaDescriptor::decode_with_sha(&good, &wrong_sha).unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    let mut version3 = good.clone();
+    version3[0] = 3;
+    version3[1] = 0;
+    let version3_sha = {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(&version3);
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&digest);
+        out
+    };
+    // Correct SHA + unsupported version => UnsupportedFormat (not corruption).
+    assert_eq!(
+        SchemaDescriptor::decode_with_sha(&version3, &version3_sha).unwrap_err(),
+        CatalogError::UnsupportedFormat
+    );
+    // Wrong SHA + unsupported version => corruption (hash precedence).
+    assert_eq!(
+        SchemaDescriptor::decode_with_sha(&version3, &wrong_sha).unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    // Empty / one-byte / oversize descriptors are corruption.
+    assert!(SchemaDescriptor::decode(&[]).is_err());
+    assert!(SchemaDescriptor::decode(&[0x01]).is_err());
+    assert!(SchemaDescriptor::decode(&vec![0u8; 32_769]).is_err());
+    // Truncation and extra bytes.
+    assert!(SchemaDescriptor::decode(&good[..good.len() - 1]).is_err());
+    let mut extra = good.clone();
+    extra.push(0);
+    assert!(SchemaDescriptor::decode(&extra).is_err());
+}
+
+// --- F-U15: transaction response decision table ---------------------------
+#[tokio::test(start_paused = true)]
+async fn d02_f1_u15_txn_response_decision_table() {
+    use std::time::Duration;
+    let now = tokio::time::Instant::now();
+    let future = now + Duration::from_secs(5);
+    let past = now - Duration::from_secs(1);
+    let native = NATIVE;
+    let r = 10;
+    let reply = |native_id: u64, revision: i64, succeeded: bool| TxnReply {
+        native_cluster_id: native_id,
+        revision,
+        succeeded,
+    };
+    let classify = |reply: TxnReply, deadline| match classify_txn_reply(reply, native, r, deadline)
+    {
+        CommitOutcome::Committed => "committed",
+        CommitOutcome::Conflict => "conflict",
+        CommitOutcome::Uncertain => "uncertain",
+    };
+    // false at/after R: authoritative no-write conflict (even at equality).
+    assert_eq!(classify(reply(native, r, false), future), "conflict");
+    assert_eq!(classify(reply(native, r + 1, false), future), "conflict");
+    // true strictly greater: committed.
+    assert_eq!(classify(reply(native, r + 1, true), future), "committed");
+    // true at/below R: cannot have committed our write.
+    assert_eq!(classify(reply(native, r, true), future), "uncertain");
+    assert_eq!(classify(reply(native, r - 1, true), future), "uncertain");
+    // false below R is a malformed/regressed header.
+    assert_eq!(classify(reply(native, r - 1, false), future), "uncertain");
+    // Zero/foreign native identity.
+    assert_eq!(classify(reply(0, r + 1, true), future), "uncertain");
+    assert_eq!(
+        classify(reply(native + 1, r + 1, true), future),
+        "uncertain"
+    );
+    // Expired absolute budget overrides any acknowledged success.
+    assert_eq!(classify(reply(native, r + 1, true), past), "uncertain");
+    assert_eq!(classify(reply(native, r, false), past), "uncertain");
+}
+
+// --- F-U08: persisted descriptor obeys the same admission rules ------------
+fn core_canonical(schema: &Schema) -> (Vec<u8>, [u8; 32]) {
+    let registry = AnalyzerRegistry::builtin();
+    let bindings = SchemaAnalyzerBindings::resolve(schema, &registry).expect("bindings");
+    let codec = quervant_core::segment::schema::CodecSchema::from_contract(schema, &bindings)
+        .expect("codec schema");
+    let bytes = codec.encode().expect("encode");
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(&bytes);
+    let mut sha = [0u8; 32];
+    sha.copy_from_slice(&digest);
+    (bytes, sha)
+}
+
+#[test]
+fn d02_f1_u08_persisted_schema_admission_parity() {
+    // Empty core schema: valid for core, NOT admitted by D02.
+    let (bytes, sha) = core_canonical(&Schema::new(Vec::new(), None).unwrap());
+    assert_eq!(
+        SchemaDescriptor::decode_with_sha(&bytes, &sha).unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    // Indexed Text without an explicit analyzer.
+    let bare_text = FieldDefinition::new(
+        "t",
+        FieldType::Text,
+        Cardinality::Single,
+        FieldOptions::indexed_stored(),
+    );
+    let (bytes, sha) = core_canonical(&Schema::new(vec![bare_text], None).unwrap());
+    assert_eq!(
+        SchemaDescriptor::decode_with_sha(&bytes, &sha).unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    // Indexed Keyword without an explicit normalizer.
+    let bare_kw = FieldDefinition::new(
+        "k",
+        FieldType::Keyword,
+        Cardinality::Single,
+        FieldOptions::new(true, false, false),
+    );
+    let (bytes, sha) = core_canonical(&Schema::new(vec![bare_kw], None).unwrap());
+    assert_eq!(
+        SchemaDescriptor::decode_with_sha(&bytes, &sha).unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    // A 129-byte field name is core-legal but not D02-admitted.
+    let long = FieldDefinition::new(
+        "x".repeat(129),
+        FieldType::I64,
+        Cardinality::Single,
+        FieldOptions::new(false, true, false),
+    );
+    let (bytes, sha) = core_canonical(&Schema::new(vec![long], None).unwrap());
+    assert_eq!(
+        SchemaDescriptor::decode_with_sha(&bytes, &sha).unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    // 129 fields are core-legal but not D02-admitted.
+    let many: Vec<_> = (0..=super::schema::MAX_FIELDS)
+        .map(|i| {
+            FieldDefinition::new(
+                format!("f{i}"),
+                FieldType::I64,
+                Cardinality::Single,
+                FieldOptions::new(false, true, false),
+            )
+        })
+        .collect();
+    let (bytes, sha) = core_canonical(&Schema::new(many, None).unwrap());
+    assert_eq!(
+        SchemaDescriptor::decode_with_sha(&bytes, &sha).unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+
+    // Positives: non-indexed Text without a binding, and a 128-byte name.
+    let plain = FieldDefinition::new(
+        "t",
+        FieldType::Text,
+        Cardinality::Single,
+        FieldOptions::new(false, true, false),
+    );
+    let (bytes, sha) = core_canonical(&Schema::new(vec![plain], None).unwrap());
+    let descriptor = SchemaDescriptor::decode_with_sha(&bytes, &sha).expect("admitted plain text");
+    assert_eq!(descriptor.to_schema().unwrap().field_count(), 1);
+    let max_name = FieldDefinition::new(
+        "x".repeat(128),
+        FieldType::I64,
+        Cardinality::Single,
+        FieldOptions::new(false, true, false),
+    );
+    let (bytes, sha) = core_canonical(&Schema::new(vec![max_name], None).unwrap());
+    assert!(SchemaDescriptor::decode_with_sha(&bytes, &sha).is_ok());
+}
+
+// --- F-U10: independent literal record body discriminators -----------------
+/// Independent QCAT envelope (test oracle only, never production codec).
+fn qcat(kind: u8, body: &[u8]) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let mut frame = Vec::new();
+    frame.extend_from_slice(b"QCAT");
+    frame.extend_from_slice(&1u16.to_be_bytes());
+    frame.push(kind);
+    frame.push(0);
+    frame.extend_from_slice(&u32::try_from(body.len()).unwrap().to_be_bytes());
+    frame.extend_from_slice(body);
+    let mut hasher = Sha256::new();
+    hasher.update(b"quervant-catalog-record-v1\0");
+    hasher.update(&frame);
+    let mut out = frame;
+    out.extend_from_slice(&hasher.finalize());
+    out
+}
+
+fn body_of(envelope: &[u8]) -> Vec<u8> {
+    envelope[12..envelope.len() - 32].to_vec()
+}
+
+#[test]
+fn d02_f1_u10_literal_record_error_discriminators() {
+    // Index body offsets: cid16 | id u64 | name | lifecycle u8 | ...
+    let mut body = body_of(&hex(INDEX_HEX));
+    body[16..24].fill(0);
+    assert_eq!(
+        IndexRecord::decode(&qcat(2, &body)).unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    // Unknown lifecycle tag.
+    let mut body = body_of(&hex(INDEX_HEX));
+    body[30] = 9;
+    assert_eq!(
+        IndexRecord::decode(&qcat(2, &body)).unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    // Unknown routing hash tag => UnsupportedFormat (recognized version).
+    let mut body = body_of(&hex(INDEX_HEX));
+    body[83..85].copy_from_slice(&2u16.to_be_bytes());
+    assert_eq!(
+        IndexRecord::decode(&qcat(2, &body)).unwrap_err(),
+        CatalogError::UnsupportedFormat
+    );
+    // Trailing body byte is rejected (exact body remainder).
+    let mut body = body_of(&hex(INDEX_HEX));
+    body.push(0);
+    assert_eq!(
+        IndexRecord::decode(&qcat(2, &body)).unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+
+    // Receipt body offsets: cid16 | op16 | kind u8 | sha32 | C u64 | id u64 | ...
+    let mut body = body_of(&hex(RECEIPT_HEX));
+    body[65..73].fill(0); // catalog_version = 0
+    assert_eq!(
+        ReceiptRecord::decode(&qcat(5, &body)).unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    let mut body = body_of(&hex(RECEIPT_HEX));
+    body[16..32].fill(0); // zero operation id
+    assert_eq!(
+        ReceiptRecord::decode(&qcat(5, &body)).unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    // A valid re-wrapped baseline still decodes.
+    assert!(IndexRecord::decode(&qcat(2, &body_of(&hex(INDEX_HEX)))).is_ok());
+    assert!(ReceiptRecord::decode(&qcat(5, &body_of(&hex(RECEIPT_HEX)))).is_ok());
 }

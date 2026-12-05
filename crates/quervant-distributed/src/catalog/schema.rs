@@ -13,6 +13,7 @@ use quervant_core::analysis::AnalyzerRegistry;
 use quervant_core::analysis::registry::SchemaAnalyzerBindings;
 use quervant_core::contract::document::Cardinality;
 use quervant_core::contract::schema::{FieldDefinition, PostingsDetail, Schema};
+use quervant_core::contract::value::FieldType;
 use quervant_core::segment::limits::SegmentLimits;
 use quervant_core::segment::schema::{CodecSchema, FieldBinding};
 use sha2::{Digest, Sha256};
@@ -93,7 +94,16 @@ impl SchemaDescriptor {
             .map_err(|_| CatalogError::InvalidInput)?;
         let codec = CodecSchema::from_contract(schema, &bindings).map_err(map_segment_error)?;
         let bytes = codec.encode().map_err(map_segment_error)?;
-        Self::from_canonical_bytes(bytes, &codec)
+        if bytes.is_empty() || bytes.len() > MAX_DESCRIPTOR_BYTES {
+            return Err(CatalogError::LimitExceeded);
+        }
+        // Prove the fresh canonical bytes round-trip and reconstruct exactly.
+        let descriptor = Self::decode_checked(&bytes, None)?;
+        let reconstructed = descriptor.to_schema()?;
+        if &reconstructed != schema || descriptor.bytes() != bytes.as_slice() {
+            return Err(CatalogError::CorruptMetadata);
+        }
+        Ok(descriptor)
     }
 
     fn validate_admission(schema: &Schema) -> CatalogResult<()> {
@@ -119,26 +129,22 @@ impl SchemaDescriptor {
                 .flatten()
             {
                 let bytes = binding.as_bytes();
-                if bytes.is_empty() {
+                if bytes.is_empty() || !bytes.is_ascii() {
                     return Err(CatalogError::InvalidInput);
                 }
                 if bytes.len() > MAX_ANALYZER_ID_BYTES {
                     return Err(CatalogError::LimitExceeded);
                 }
-                if !bytes.is_ascii() {
-                    return Err(CatalogError::InvalidInput);
-                }
             }
-            // D02 conservative admission: no implicit analyzer/normalizer
-            // fallback for an indexed lexical field.
+            // D02 conservative admission: no implicit analyzer/normalizer.
             if field.options.indexed
-                && field.field_type == quervant_core::contract::value::FieldType::Text
+                && field.field_type == FieldType::Text
                 && field.analyzer.is_none()
             {
                 return Err(CatalogError::InvalidInput);
             }
             if field.options.indexed
-                && field.field_type == quervant_core::contract::value::FieldType::Keyword
+                && field.field_type == FieldType::Keyword
                 && field.normalizer.is_none()
             {
                 return Err(CatalogError::InvalidInput);
@@ -147,74 +153,64 @@ impl SchemaDescriptor {
         Ok(())
     }
 
-    fn from_canonical_bytes(bytes: Vec<u8>, codec: &CodecSchema) -> CatalogResult<Self> {
-        if bytes.is_empty() || bytes.len() > MAX_DESCRIPTOR_BYTES {
-            return Err(CatalogError::LimitExceeded);
-        }
-        // Prove the freshly encoded bytes decode back to the same semantics.
-        // The caller validated the input schema; this guards the core codec
-        // round-trip before we ever persist a fingerprint.
-        debug_assert!(!codec.fields().is_empty());
-        let digest = Sha256::digest(&bytes);
-        let mut sha = [0u8; 32];
-        sha.copy_from_slice(&digest);
-        Ok(Self { bytes, sha })
-    }
-
-    /// Decode and fully validate persisted descriptor bytes.
-    ///
-    /// Checks framing, length, digest, core decode bounds, canonicity
-    /// (re-encode equality) and compatibility with the pinned registry.
-    pub fn decode(bytes: &[u8]) -> CatalogResult<Self> {
-        if bytes.is_empty() || bytes.len() > MAX_DESCRIPTOR_BYTES {
-            return Err(CatalogError::LimitExceeded);
-        }
-        let limits = catalog_segment_limits();
-        let codec = CodecSchema::decode(bytes, &limits).map_err(|error| {
-            use quervant_core::segment::error::SegmentError;
-            match error {
-                SegmentError::Corrupt { .. } => CatalogError::CorruptMetadata,
-                SegmentError::InvalidUtf8 { .. } => CatalogError::CorruptMetadata,
-                SegmentError::LimitExceeded { .. } => CatalogError::LimitExceeded,
-                SegmentError::InvalidFieldTypeTag { .. } => CatalogError::UnsupportedFormat,
-                _ => CatalogError::CorruptMetadata,
-            }
-        })?;
-
-        // Unsupported descriptor versions surface as corruption from the core
-        // decoder; the catalog never guesses a newer layout.
-        let reencoded = codec.encode().map_err(map_segment_error)?;
-        if reencoded != bytes {
+    /// The single bounded persisted-descriptor decoder used by every read path.
+    fn decode_checked(bytes: &[u8], expected_sha: Option<&[u8; 32]>) -> CatalogResult<Self> {
+        if bytes.len() < 2 || bytes.len() > MAX_DESCRIPTOR_BYTES {
             return Err(CatalogError::CorruptMetadata);
         }
-
-        let schema = rebuild_schema(&codec)?;
-        let registry = AnalyzerRegistry::builtin();
-        let bindings = SchemaAnalyzerBindings::resolve(&schema, &registry)
-            .map_err(|_| CatalogError::IncompatibleSchema)?;
-        let recanonical =
-            CodecSchema::from_contract(&schema, &bindings).map_err(map_segment_error)?;
-        if recanonical != codec {
-            return Err(CatalogError::IncompatibleSchema);
-        }
-        verify_bindings(&codec, &recanonical)?;
-
+        // Verify the fingerprint BEFORE any parse or field-driven allocation.
         let digest = Sha256::digest(bytes);
         let mut sha = [0u8; 32];
         sha.copy_from_slice(&digest);
+        if expected_sha.is_some_and(|expected| expected != &sha) {
+            return Err(CatalogError::CorruptMetadata);
+        }
+        let version = u16::from_le_bytes([bytes[0], bytes[1]]);
+        if version != 1 && version != 2 {
+            // A recognized envelope with an unsupported descriptor version is
+            // not corruption; it must never be reinterpreted.
+            return Err(CatalogError::UnsupportedFormat);
+        }
+        let limits = catalog_segment_limits();
+        let codec =
+            CodecSchema::decode(bytes, &limits).map_err(|_| CatalogError::CorruptMetadata)?;
+        if codec.encode().map_err(|_| CatalogError::CorruptMetadata)? != bytes {
+            return Err(CatalogError::CorruptMetadata);
+        }
+        let schema = rebuild_schema(&codec)?;
+        // Persisted descriptors obey the SAME admission rules as creation.
+        Self::validate_admission(&schema).map_err(|_| CatalogError::CorruptMetadata)?;
+        let registry = AnalyzerRegistry::builtin();
+        let bindings = SchemaAnalyzerBindings::resolve(&schema, &registry)
+            .map_err(|_| CatalogError::IncompatibleSchema)?;
+        let recanonical = CodecSchema::from_contract(&schema, &bindings)
+            .map_err(|_| CatalogError::CorruptMetadata)?;
+        // Structural comparison first: noncanonical order/ids is corruption.
+        if !structural_eq(&codec, &recanonical) {
+            return Err(CatalogError::CorruptMetadata);
+        }
+        verify_bindings(&codec, &recanonical)?;
+        if recanonical
+            .encode()
+            .map_err(|_| CatalogError::CorruptMetadata)?
+            != bytes
+        {
+            return Err(CatalogError::CorruptMetadata);
+        }
         Ok(Self {
             bytes: bytes.to_vec(),
             sha,
         })
     }
 
+    /// Decode and fully validate persisted descriptor bytes.
+    pub fn decode(bytes: &[u8]) -> CatalogResult<Self> {
+        Self::decode_checked(bytes, None)
+    }
+
     /// Decode persisted bytes and require the stored fingerprint to match.
     pub fn decode_with_sha(bytes: &[u8], expected_sha: &[u8; 32]) -> CatalogResult<Self> {
-        let descriptor = Self::decode(bytes)?;
-        if &descriptor.sha != expected_sha {
-            return Err(CatalogError::CorruptMetadata);
-        }
-        Ok(descriptor)
+        Self::decode_checked(bytes, Some(expected_sha))
     }
 
     /// The canonical core descriptor bytes.
@@ -248,6 +244,19 @@ impl SchemaDescriptor {
             CodecSchema::decode(&self.bytes, &limits).map_err(|_| CatalogError::CorruptMetadata)?;
         rebuild_schema(&codec)
     }
+}
+
+fn structural_eq(a: &CodecSchema, b: &CodecSchema) -> bool {
+    a.primary_timestamp() == b.primary_timestamp()
+        && a.fields().len() == b.fields().len()
+        && a.fields().iter().zip(b.fields()).all(|(left, right)| {
+            left.id == right.id
+                && left.name == right.name
+                && left.field_type == right.field_type
+                && left.cardinality == right.cardinality
+                && left.options == right.options
+                && left.postings_detail == right.postings_detail
+        })
 }
 
 fn rebuild_schema(codec: &CodecSchema) -> CatalogResult<Schema> {

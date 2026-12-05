@@ -593,9 +593,12 @@ pub struct CatalogView {
 }
 
 impl CatalogView {
-    /// Validate and admit a view from trusted observed identity (public so
-    /// callers can reconstruct a held view; it grants no authority).
-    pub fn new(
+    /// Validate and admit a view from trusted observed catalog metadata.
+    ///
+    /// Crate-private: a view is only ever produced by a successful validated
+    /// catalog read. There is no public raw constructor or deserializer, so a
+    /// caller cannot fabricate a pinned revision or catalog version.
+    pub(crate) fn new(
         cluster_id: ClusterId,
         native_id: u64,
         revision: i64,

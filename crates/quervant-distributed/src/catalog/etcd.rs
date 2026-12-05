@@ -61,10 +61,18 @@ impl EtcdCatalogConfig {
         expected_native_etcd_id: u64,
     ) -> CatalogResult<Self> {
         let mut endpoint = endpoint.into();
+        // Bound the ORIGINAL input before any normalization.
+        if endpoint.is_empty() || endpoint.len() > MAX_ENDPOINT_BYTES {
+            return Err(CatalogError::InvalidInput);
+        }
         if endpoint.ends_with('/') {
             endpoint.pop();
         }
         validate_endpoint(&endpoint)?;
+        // Authentic Tonic URI parse in the constructor (structural checks above
+        // are stricter than Tonic's own acceptance).
+        tonic::transport::Endpoint::from_shared(endpoint.clone())
+            .map_err(|_| CatalogError::InvalidInput)?;
         if expected_native_etcd_id == 0 {
             return Err(CatalogError::InvalidInput);
         }
@@ -106,9 +114,11 @@ pub(crate) fn validate_endpoint(endpoint: &str) -> CatalogResult<()> {
     if endpoint.is_empty() || endpoint.len() > MAX_ENDPOINT_BYTES {
         return Err(CatalogError::InvalidInput);
     }
-    if endpoint
-        .bytes()
-        .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+    if !endpoint.is_ascii()
+        || endpoint
+            .bytes()
+            .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+        || endpoint.contains('\\')
     {
         return Err(CatalogError::InvalidInput);
     }
@@ -126,7 +136,8 @@ pub(crate) fn validate_endpoint(endpoint: &str) -> CatalogResult<()> {
         return Err(CatalogError::InvalidInput);
     }
     let (host, port) = split_host_port(authority)?;
-    if host.is_empty() || host.contains('*') {
+    validate_host(host)?;
+    if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(CatalogError::InvalidInput);
     }
     let port: u16 = port.parse().map_err(|_| CatalogError::InvalidInput)?;
@@ -144,8 +155,59 @@ fn split_host_port(authority: &str) -> CatalogResult<(&str, &str)> {
         let port = after.strip_prefix(':').ok_or(CatalogError::InvalidInput)?;
         Ok((host, port))
     } else {
+        if authority.contains(['[', ']']) {
+            return Err(CatalogError::InvalidInput);
+        }
         let index = authority.rfind(':').ok_or(CatalogError::InvalidInput)?;
-        Ok((&authority[..index], &authority[index + 1..]))
+        let host = &authority[..index];
+        if host.contains(':') {
+            return Err(CatalogError::InvalidInput);
+        }
+        Ok((host, &authority[index + 1..]))
+    }
+}
+
+fn validate_host(host: &str) -> CatalogResult<()> {
+    if host.is_empty() || host.contains('*') {
+        return Err(CatalogError::InvalidInput);
+    }
+    // Bracketed IPv6 literal (colons only appear unbracketed inside `[...]`).
+    if host.contains(':') {
+        return host
+            .parse::<std::net::Ipv6Addr>()
+            .map(|_| ())
+            .map_err(|_| CatalogError::InvalidInput);
+    }
+    if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return Ok(());
+    }
+    let mut name = host;
+    if let Some(stripped) = name.strip_suffix('.') {
+        name = stripped;
+    }
+    if name.is_empty() || name.len() > 253 {
+        return Err(CatalogError::InvalidInput);
+    }
+    for label in name.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        {
+            return Err(CatalogError::InvalidInput);
+        }
+    }
+    Ok(())
+}
+
+fn map_connect_failure(failure: KvFailure) -> CatalogError {
+    match failure {
+        KvFailure::Deadline => CatalogError::Deadline,
+        KvFailure::PermissionDenied => CatalogError::PermissionDenied,
+        _ => CatalogError::Unavailable,
     }
 }
 
@@ -161,6 +223,9 @@ pub(crate) struct EtcdKv {
 impl EtcdKv {
     /// Connect with the explicit mTLS material and expected native identity.
     pub(crate) async fn connect(config: &EtcdCatalogConfig) -> CatalogResult<Self> {
+        let deadline = tokio::time::Instant::now()
+            .checked_add(CONNECT_TIMEOUT)
+            .ok_or(CatalogError::Deadline)?;
         let endpoint = tonic::transport::Endpoint::from_shared(config.endpoint.clone())
             .map_err(|_| CatalogError::InvalidInput)?
             .tls_config(config.tls.client_tls_config())
@@ -172,20 +237,26 @@ impl EtcdKv {
             .initial_stream_window_size(65_536)
             .initial_connection_window_size(262_144)
             .http2_adaptive_window(false);
-        let channel = tokio::time::timeout(CONNECT_TIMEOUT, endpoint.connect())
-            .await
-            .map_err(|_| CatalogError::Deadline)?
-            .map_err(|_| CatalogError::Unavailable)?;
-        let client = Client::from_channel(
-            etcd_client::Channel::Tonic(channel),
-            Some(
-                ConnectOptions::new()
-                    .with_require_leader(true)
-                    .with_auto_token_refresh(false),
-            ),
-        )
+        let channel = super::store::with_deadline(deadline, async {
+            endpoint.connect().await.map_err(|_| KvFailure::Unavailable)
+        })
         .await
-        .map_err(|_| CatalogError::Unavailable)?;
+        .map_err(map_connect_failure)?;
+        let client = super::store::with_deadline(deadline, async {
+            Client::from_channel(
+                etcd_client::Channel::Tonic(channel),
+                Some(
+                    ConnectOptions::new()
+                        .with_require_leader(true)
+                        .with_auto_token_refresh(false),
+                ),
+            )
+            .await
+            .map_err(|error| map_error(&error))
+        })
+        .await
+        .map_err(map_connect_failure)?;
+        super::store::check_deadline(deadline).map_err(map_connect_failure)?;
         let kv = client
             .kv_client()
             .max_decoding_message_size(MAX_DECODING_BYTES)
@@ -272,14 +343,15 @@ pub(crate) fn map_error(error: &EtcdError) -> KvFailure {
     }
 }
 
-/// Pure header/pairs → [`RangeReply`] transformation.
+/// Pure header/pairs → [`RangeReply`] transformation (test oracle).
+#[cfg(test)]
 pub(crate) fn range_reply_from(
     header: Option<(u64, i64)>,
     pairs: Vec<KvPair>,
     more: bool,
 ) -> Result<RangeReply, KvFailure> {
     let (native_cluster_id, revision) = header.ok_or(KvFailure::InvalidResponse)?;
-    if revision <= 0 {
+    if native_cluster_id == 0 || revision <= 0 {
         return Err(KvFailure::InvalidResponse);
     }
     Ok(RangeReply {
@@ -310,21 +382,52 @@ fn header_tuple(header: Option<&etcd_client::ResponseHeader>) -> Option<(u64, i6
     header.map(|header| (header.cluster_id(), header.revision()))
 }
 
-fn map_get_response(response: &etcd_client::GetResponse) -> Result<RangeReply, KvFailure> {
-    let header = header_tuple(response.header());
-    let pairs = response
-        .kvs()
-        .iter()
-        .map(|pair| KvPair {
+fn map_get_response(
+    response: &etcd_client::GetResponse,
+    spec: &RangeSpec,
+) -> Result<RangeReply, KvFailure> {
+    let (native, revision) = response
+        .header()
+        .map(|header| (header.cluster_id(), header.revision()))
+        .ok_or(KvFailure::InvalidResponse)?;
+    if native == 0 || revision <= 0 {
+        return Err(KvFailure::InvalidResponse);
+    }
+    let limit = usize::try_from(spec.limit).map_err(|_| KvFailure::InvalidResponse)?;
+    let kvs = response.kvs();
+    let more = response.more();
+    if kvs.len() > limit {
+        return Err(KvFailure::InvalidResponse);
+    }
+    if more && kvs.len() != limit {
+        return Err(KvFailure::InvalidResponse);
+    }
+    if spec.end.is_none() && kvs.len() > 1 {
+        return Err(KvFailure::InvalidResponse);
+    }
+    let mut pairs = Vec::with_capacity(kvs.len());
+    for pair in kvs {
+        if pair.key().is_empty() || pair.key().len() > super::kv::MAX_KEY_BYTES {
+            return Err(KvFailure::InvalidResponse);
+        }
+        if pair.value().len() > super::kv::MAX_VALUE_BYTES {
+            return Err(KvFailure::InvalidResponse);
+        }
+        pairs.push(KvPair {
             key: pair.key().to_vec(),
             value: pair.value().to_vec(),
             create_revision: pair.create_revision(),
             mod_revision: pair.mod_revision(),
             version: pair.version(),
             lease: pair.lease(),
-        })
-        .collect();
-    range_reply_from(header, pairs, response.more())
+        });
+    }
+    Ok(RangeReply {
+        native_cluster_id: native,
+        revision,
+        pairs,
+        more,
+    })
 }
 
 fn map_txn_response(response: &etcd_client::TxnResponse) -> Result<TxnReply, KvFailure> {
@@ -337,13 +440,14 @@ impl Kv for EtcdKv {
         spec: RangeSpec,
     ) -> Pin<Box<dyn Future<Output = Result<RangeReply, KvFailure>> + Send + 'a>> {
         Box::pin(async move {
+            spec.validate()?;
             let options = build_get_options(&spec);
             let response = self
                 .kv
-                .get(spec.start, Some(options))
+                .get(spec.start.clone(), Some(options))
                 .await
                 .map_err(|error| map_error(&error))?;
-            map_get_response(&response)
+            map_get_response(&response, &spec)
         })
     }
 
@@ -352,6 +456,7 @@ impl Kv for EtcdKv {
         spec: TxnSpec,
     ) -> Pin<Box<dyn Future<Output = Result<TxnReply, KvFailure>> + Send + 'a>> {
         Box::pin(async move {
+            spec.validate()?;
             let txn = build_txn(&spec);
             let response = self.kv.txn(txn).await.map_err(|error| map_error(&error))?;
             map_txn_response(&response)

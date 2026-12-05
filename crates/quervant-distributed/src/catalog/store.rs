@@ -10,7 +10,8 @@ use quervant_core::contract::schema::Schema;
 
 use super::codec::{IndexRecord, MetaRecord, NameRecord, ReceiptRecord, SchemaRecord, sha256};
 use super::kv::{
-    CompareSpec, Kv, KvFailure, KvPair, RangeReply, RangeSpec, TxnSpec, WriteSpec, prefix_end,
+    CompareSpec, Kv, KvFailure, KvPair, RangeReply, RangeSpec, TxnReply, TxnSpec, WriteSpec,
+    prefix_end,
 };
 use super::schema::SchemaDescriptor;
 use super::types::{
@@ -88,7 +89,10 @@ fn map_kv(failure: KvFailure) -> CatalogError {
 
 /// Strict absolute-deadline await: checks before polling, uses `timeout_at`,
 /// and treats a ready-at-or-after-deadline result as expired.
-async fn with_deadline<T, F>(deadline: tokio::time::Instant, future: F) -> Result<T, KvFailure>
+pub(crate) async fn with_deadline<T, F>(
+    deadline: tokio::time::Instant,
+    future: F,
+) -> Result<T, KvFailure>
 where
     F: std::future::Future<Output = Result<T, KvFailure>>,
 {
@@ -103,6 +107,61 @@ where
             }
             result
         }
+    }
+}
+
+/// Absolute-deadline check used before observing/publishing any result.
+pub(crate) fn check_deadline(deadline: tokio::time::Instant) -> Result<(), KvFailure> {
+    if tokio::time::Instant::now() >= deadline {
+        Err(KvFailure::Deadline)
+    } else {
+        Ok(())
+    }
+}
+
+/// Withhold a fully computed success once the absolute budget has elapsed.
+fn finish_read<T>(deadline: tokio::time::Instant, value: T) -> CatalogResult<T> {
+    check_deadline(deadline).map_err(map_kv)?;
+    Ok(value)
+}
+
+/// Require an immutable record: KV version exactly 1 and create == mod revision.
+fn require_immutable_pair(pair: &KvPair) -> CatalogResult<()> {
+    if pair.version != 1 || pair.create_revision != pair.mod_revision {
+        return Err(CatalogError::CorruptMetadata);
+    }
+    Ok(())
+}
+
+/// The classified outcome of a submitted transaction.
+pub(super) enum CommitOutcome {
+    Committed,
+    Conflict,
+    Uncertain,
+}
+
+/// Explicit validated response decision table (D02-F1 §5.2).
+pub(super) fn classify_txn_reply(
+    reply: TxnReply,
+    native: u64,
+    read_r: i64,
+    deadline: tokio::time::Instant,
+) -> CommitOutcome {
+    if tokio::time::Instant::now() >= deadline
+        || reply.native_cluster_id == 0
+        || reply.native_cluster_id != native
+        || reply.revision <= 0
+        || reply.revision < read_r
+    {
+        return CommitOutcome::Uncertain;
+    }
+    if !reply.succeeded {
+        return CommitOutcome::Conflict;
+    }
+    if reply.revision == read_r {
+        CommitOutcome::Uncertain
+    } else {
+        CommitOutcome::Committed
     }
 }
 
@@ -181,8 +240,10 @@ impl<K: Kv + Send> Catalog<K> {
         }
     }
 
-    fn deadline(&self) -> tokio::time::Instant {
-        tokio::time::Instant::now() + OPERATION_BUDGET
+    fn deadline(&self) -> CatalogResult<tokio::time::Instant> {
+        tokio::time::Instant::now()
+            .checked_add(OPERATION_BUDGET)
+            .ok_or(CatalogError::Deadline)
     }
 
     /// The bound logical/physical identity (used only for redacted `Debug`).
@@ -216,27 +277,45 @@ impl<K: Kv + Send> Catalog<K> {
         Ok(reply)
     }
 
-    fn validate_range(&self, spec: &RangeSpec, reply: RangeReply) -> CatalogResult<RangeReply> {
+    pub(super) fn validate_range(
+        &self,
+        spec: &RangeSpec,
+        reply: RangeReply,
+    ) -> CatalogResult<RangeReply> {
         if reply.native_cluster_id != self.native_id {
             return Err(CatalogError::WrongCluster);
         }
         if reply.revision <= 0 {
             return Err(CatalogError::Unavailable);
         }
+        // A pinned historical read legitimately returns the current (>=) header.
+        if let Some(revision) = spec.revision
+            && reply.revision < revision
+        {
+            return Err(CatalogError::CorruptMetadata);
+        }
         let limit = usize::try_from(spec.limit).map_err(|_| CatalogError::CorruptMetadata)?;
         if reply.pairs.len() > limit {
             return Err(CatalogError::CorruptMetadata);
         }
-        if spec.end.is_none() {
-            if reply.more {
+        match spec.end {
+            None => {
+                if reply.pairs.len() > 1 || reply.more {
+                    return Err(CatalogError::CorruptMetadata);
+                }
+            }
+            Some(_) => {
+                if reply.more && reply.pairs.len() != limit {
+                    return Err(CatalogError::CorruptMetadata);
+                }
+            }
+        }
+        let mut previous: Option<&[u8]> = None;
+        for pair in &reply.pairs {
+            if pair.key.is_empty() || pair.key.len() > super::kv::MAX_KEY_BYTES {
                 return Err(CatalogError::CorruptMetadata);
             }
-        } else if reply.more && reply.pairs.len() != limit {
-            return Err(CatalogError::CorruptMetadata);
-        }
-        let mut previous: Option<Vec<u8>> = None;
-        for pair in &reply.pairs {
-            if pair.key.is_empty() || pair.value.len() > super::kv::MAX_VALUE_BYTES {
+            if pair.value.len() > super::kv::MAX_VALUE_BYTES {
                 return Err(CatalogError::CorruptMetadata);
             }
             if pair.create_revision <= 0
@@ -253,20 +332,26 @@ impl<K: Kv + Send> Catalog<K> {
             } else if pair.mod_revision > reply.revision {
                 return Err(CatalogError::CorruptMetadata);
             }
-            if pair.key < spec.start {
-                return Err(CatalogError::CorruptMetadata);
+            match &spec.end {
+                // An exact read must return exactly the requested key, not merely
+                // some key at or after it.
+                None => {
+                    if pair.key != spec.start {
+                        return Err(CatalogError::CorruptMetadata);
+                    }
+                }
+                Some(end) => {
+                    if pair.key < spec.start || &pair.key >= end {
+                        return Err(CatalogError::CorruptMetadata);
+                    }
+                }
             }
-            if let Some(end) = &spec.end
-                && &pair.key >= end
+            if let Some(prev) = previous
+                && pair.key.as_slice() <= prev
             {
                 return Err(CatalogError::CorruptMetadata);
             }
-            if let Some(prev) = &previous
-                && &pair.key <= prev
-            {
-                return Err(CatalogError::CorruptMetadata);
-            }
-            previous = Some(pair.key.clone());
+            previous = Some(pair.key.as_slice());
         }
         Ok(reply)
     }
@@ -283,9 +368,94 @@ impl<K: Kv + Send> Catalog<K> {
         Ok(reply.pairs.into_iter().next())
     }
 
+    fn decode_index_at(
+        &self,
+        pair: &KvPair,
+        id: IndexId,
+        view: CatalogView,
+        next_index: u64,
+    ) -> CatalogResult<IndexRecord> {
+        let record = IndexRecord::decode(&pair.value)?;
+        if pair.key != index_key(id)
+            || id.get() >= next_index
+            || record.cluster_id != self.cluster_id
+            || record.index_id != id
+            || record.entry_version.get() > view.catalog_version().get()
+        {
+            return Err(CatalogError::CorruptMetadata);
+        }
+        Ok(record)
+    }
+
+    fn decode_name_at(
+        &self,
+        pair: &KvPair,
+        name: &IndexName,
+        next_index: u64,
+    ) -> CatalogResult<NameRecord> {
+        let binding = NameRecord::decode(&pair.value)?;
+        if pair.key != name_key(name)
+            || binding.cluster_id != self.cluster_id
+            || binding.name != *name
+            || binding.index_id.get() >= next_index
+        {
+            return Err(CatalogError::CorruptMetadata);
+        }
+        Ok(binding)
+    }
+
+    fn decode_schema_at(
+        &self,
+        pair: &KvPair,
+        id: IndexId,
+        version: SchemaVersion,
+        current_sha: Option<&[u8; 32]>,
+    ) -> CatalogResult<SchemaDescriptor> {
+        require_immutable_pair(pair)?;
+        let record = SchemaRecord::decode(&pair.value)?;
+        if pair.key != schema_key(id, version)
+            || record.cluster_id != self.cluster_id
+            || record.index_id != id
+            || record.schema_version != version
+            || current_sha.is_some_and(|expected| expected != &record.schema_sha)
+        {
+            return Err(CatalogError::CorruptMetadata);
+        }
+        SchemaDescriptor::decode_with_sha(&record.descriptor, &record.schema_sha)
+    }
+
+    async fn read_index_at(
+        &mut self,
+        deadline: tokio::time::Instant,
+        view: CatalogView,
+        next_index: u64,
+        id: IndexId,
+    ) -> CatalogResult<Option<(KvPair, IndexRecord)>> {
+        match self
+            .read_exact(deadline, index_key(id), Some(view.revision()))
+            .await?
+        {
+            None => {
+                if id.get() >= next_index {
+                    Ok(None)
+                } else {
+                    // An allocated id must always exist: a hole is corruption.
+                    Err(CatalogError::CorruptMetadata)
+                }
+            }
+            Some(pair) => {
+                let record = self.decode_index_at(&pair, id, view, next_index)?;
+                Ok(Some((pair, record)))
+            }
+        }
+    }
+
     // -- meta ----------------------------------------------------------------
 
     fn decode_meta(&self, pair: &KvPair, header_revision: i64) -> CatalogResult<MetaRecord> {
+        if pair.key != meta_key() {
+            return Err(CatalogError::CorruptMetadata);
+        }
         let record = MetaRecord::decode(&pair.value)?;
         if record.cluster_id != self.cluster_id || record.native_etcd_id != self.native_id {
             return Err(CatalogError::WrongCluster);
@@ -364,23 +534,11 @@ impl<K: Kv + Send> Catalog<K> {
         id: IndexId,
         known_name: Option<(KvPair, NameRecord)>,
     ) -> CatalogResult<Option<LoadedEntry>> {
-        let revision = view.revision();
-        let Some(index_pair) = self
-            .read_exact(deadline, index_key(id), Some(revision))
-            .await?
+        let Some((index_pair, record)) = self.read_index_at(deadline, view, next_index, id).await?
         else {
-            if id.get() >= next_index {
-                return Ok(None);
-            }
-            return Err(CatalogError::CorruptMetadata);
+            return Ok(None);
         };
-        let record = IndexRecord::decode(&index_pair.value)?;
-        if record.cluster_id != self.cluster_id || record.index_id != id {
-            return Err(CatalogError::CorruptMetadata);
-        }
-        if record.entry_version.get() > view.catalog_version().get() {
-            return Err(CatalogError::CorruptMetadata);
-        }
+        let revision = view.revision();
 
         let name_pair = match known_name {
             Some((pair, expected)) => {
@@ -390,6 +548,7 @@ impl<K: Kv + Send> Catalog<K> {
                 {
                     return Err(CatalogError::CorruptMetadata);
                 }
+                let _ = self.decode_name_at(&pair, &record.name, next_index)?;
                 Some(pair)
             }
             None => match record.lifecycle {
@@ -398,13 +557,7 @@ impl<K: Kv + Send> Catalog<K> {
                         .read_exact(deadline, name_key(&record.name), Some(revision))
                         .await?
                         .ok_or(CatalogError::CorruptMetadata)?;
-                    let decoded = NameRecord::decode(&pair.value)?;
-                    if decoded.cluster_id != self.cluster_id
-                        || decoded.name != record.name
-                        || decoded.index_id != id
-                    {
-                        return Err(CatalogError::CorruptMetadata);
-                    }
+                    let _ = self.decode_name_at(&pair, &record.name, next_index)?;
                     Some(pair)
                 }
                 IndexLifecycle::Deleted => {
@@ -420,7 +573,6 @@ impl<K: Kv + Send> Catalog<K> {
                                 return Err(CatalogError::CorruptMetadata);
                             }
                             if decoded.name == record.name && decoded.index_id == id {
-                                // A tombstone must never keep its own binding.
                                 return Err(CatalogError::CorruptMetadata);
                             }
                             Some(pair)
@@ -438,16 +590,12 @@ impl<K: Kv + Send> Catalog<K> {
             )
             .await?
             .ok_or(CatalogError::CorruptMetadata)?;
-        let schema_record = SchemaRecord::decode(&schema_pair.value)?;
-        if schema_record.cluster_id != self.cluster_id
-            || schema_record.index_id != id
-            || schema_record.schema_version != record.schema_version
-            || schema_record.schema_sha != record.schema_sha
-        {
-            return Err(CatalogError::CorruptMetadata);
-        }
-        let schema =
-            SchemaDescriptor::decode_with_sha(&schema_record.descriptor, &record.schema_sha)?;
+        let schema = self.decode_schema_at(
+            &schema_pair,
+            id,
+            record.schema_version,
+            Some(&record.schema_sha),
+        )?;
 
         Ok(Some(LoadedEntry {
             record,
@@ -458,19 +606,60 @@ impl<K: Kv + Send> Catalog<K> {
         }))
     }
 
+    /// One validated name lookup shared by `get_by_name` and mutation name
+    /// conflicts: a live name binding must reference a fully valid, non-deleted
+    /// entry. Incomplete or orphan associations are corruption, not a conflict.
+    async fn lookup_name_at(
+        &mut self,
+        deadline: tokio::time::Instant,
+        meta: &MetaRead,
+        name: &IndexName,
+    ) -> CatalogResult<Option<LoadedEntry>> {
+        let Some(pair) = self
+            .read_exact(deadline, name_key(name), Some(meta.revision()))
+            .await?
+        else {
+            return Ok(None);
+        };
+        let binding = self.decode_name_at(&pair, name, meta.next_index)?;
+        let loaded = self
+            .load_entry_inner(
+                deadline,
+                meta.view,
+                meta.next_index,
+                binding.index_id,
+                Some((pair, binding)),
+            )
+            .await?
+            .ok_or(CatalogError::CorruptMetadata)?;
+        if loaded.record.name != *name || loaded.record.lifecycle == IndexLifecycle::Deleted {
+            return Err(CatalogError::CorruptMetadata);
+        }
+        Ok(Some(loaded))
+    }
+
     // -- public reads --------------------------------------------------------
 
     pub(crate) async fn open(kv: K, cluster_id: ClusterId, native_id: u64) -> CatalogResult<Self> {
         let mut catalog = Self::new(kv, cluster_id, native_id);
-        let deadline = catalog.deadline();
+        let deadline = catalog.deadline()?;
         match catalog.read_meta_latest(deadline).await? {
             Some(meta) => {
                 catalog.last_header_revision = meta.revision();
-                Ok(catalog)
+                finish_read(deadline, catalog)
             }
             None => {
+                // Derive the diagnostic from the SAME revision that observed
+                // the absence of meta; never fall back to a newer latest read.
+                let observed_r = catalog.last_header_revision;
+                if observed_r <= 0 {
+                    return Err(CatalogError::Unavailable);
+                }
                 let probe = catalog
-                    .range(deadline, RangeSpec::prefix(CATALOG_PREFIX, None, 1))
+                    .range(
+                        deadline,
+                        RangeSpec::prefix(CATALOG_PREFIX, Some(observed_r), 1),
+                    )
                     .await?;
                 if probe.pairs.is_empty() {
                     Err(CatalogError::NotInitialized)
@@ -487,14 +676,24 @@ impl<K: Kv + Send> Catalog<K> {
         native_id: u64,
     ) -> CatalogResult<Self> {
         let mut catalog = Self::new(kv, cluster_id, native_id);
-        let deadline = catalog.deadline();
+        let deadline = catalog.deadline()?;
         let probe = catalog
             .range(deadline, RangeSpec::prefix(NAMESPACE_PREFIX, None, 1))
             .await?;
         let probe_revision = catalog.last_header_revision;
+        if probe_revision <= 0 {
+            return Err(CatalogError::Unavailable);
+        }
         if !probe.pairs.is_empty() {
-            return match catalog.read_meta_latest(deadline).await? {
-                Some(_) => Err(CatalogError::AlreadyInitialized),
+            // Classify the original observed state at the probe revision only.
+            return match catalog
+                .read_exact(deadline, meta_key(), Some(probe_revision))
+                .await?
+            {
+                Some(pair) => {
+                    let _ = catalog.decode_meta(&pair, probe_revision)?;
+                    Err(CatalogError::AlreadyInitialized)
+                }
                 None => Err(CatalogError::CorruptMetadata),
             };
         }
@@ -510,7 +709,7 @@ impl<K: Kv + Send> Catalog<K> {
             success: vec![WriteSpec::Put(meta_key(), record.encode()?)],
         };
         spec.validate().map_err(map_kv)?;
-        if tokio::time::Instant::now() >= deadline {
+        if check_deadline(deadline).is_err() {
             return Err(CatalogError::Deadline);
         }
         let outcome = tokio::time::timeout_at(deadline, catalog.kv.txn(spec)).await;
@@ -519,31 +718,27 @@ impl<K: Kv + Send> Catalog<K> {
             Ok(Err(_failure)) => return Err(CatalogError::BootstrapAmbiguous),
             Ok(Ok(reply)) => reply,
         };
-        if reply.native_cluster_id != native_id
-            || reply.revision <= probe_revision
-            || tokio::time::Instant::now() >= deadline
-        {
-            return Err(CatalogError::BootstrapAmbiguous);
-        }
-        if !reply.succeeded {
-            return Err(CatalogError::Conflict);
+        match classify_txn_reply(reply, native_id, probe_revision, deadline) {
+            CommitOutcome::Conflict => return Err(CatalogError::Conflict),
+            CommitOutcome::Uncertain => return Err(CatalogError::BootstrapAmbiguous),
+            CommitOutcome::Committed => {}
         }
         match catalog.read_meta_latest(deadline).await {
             Ok(Some(meta)) if meta.view.cluster_id() == cluster_id => {
                 catalog.last_header_revision = meta.revision();
-                Ok(catalog)
+                finish_read(deadline, catalog).map_err(|_| CatalogError::BootstrapAmbiguous)
             }
             _ => Err(CatalogError::BootstrapAmbiguous),
         }
     }
 
     pub(crate) async fn view(&mut self) -> CatalogResult<CatalogView> {
-        let deadline = self.deadline();
+        let deadline = self.deadline()?;
         let meta = self
             .read_meta_latest(deadline)
             .await?
             .ok_or(CatalogError::NotInitialized)?;
-        Ok(meta.view)
+        finish_read(deadline, meta.view)
     }
 
     pub(crate) async fn get_by_id(
@@ -551,15 +746,15 @@ impl<K: Kv + Send> Catalog<K> {
         view: &CatalogView,
         id: IndexId,
     ) -> CatalogResult<Option<CatalogEntry>> {
-        let deadline = self.deadline();
+        let deadline = self.deadline()?;
         let meta = self.read_meta_at(deadline, view).await?;
-        match self
+        let loaded = self
             .load_entry_inner(deadline, *view, meta.next_index, id, None)
-            .await?
-        {
-            Some(loaded) => Ok(Some(loaded.into_entry(self.cluster_id))),
-            None => Ok(None),
-        }
+            .await?;
+        finish_read(
+            deadline,
+            loaded.map(|loaded| loaded.into_entry(self.cluster_id)),
+        )
     }
 
     pub(crate) async fn get_by_name(
@@ -567,35 +762,13 @@ impl<K: Kv + Send> Catalog<K> {
         view: &CatalogView,
         name: &IndexName,
     ) -> CatalogResult<Option<CatalogEntry>> {
-        let deadline = self.deadline();
+        let deadline = self.deadline()?;
         let meta = self.read_meta_at(deadline, view).await?;
-        let Some(pair) = self
-            .read_exact(deadline, name_key(name), Some(view.revision()))
-            .await?
-        else {
-            return Ok(None);
-        };
-        let binding = NameRecord::decode(&pair.value)?;
-        if binding.cluster_id != self.cluster_id || &binding.name != name {
-            return Err(CatalogError::CorruptMetadata);
-        }
-        if binding.index_id.get() >= meta.next_index {
-            return Err(CatalogError::CorruptMetadata);
-        }
-        let loaded = self
-            .load_entry_inner(
-                deadline,
-                *view,
-                meta.next_index,
-                binding.index_id,
-                Some((pair, binding)),
-            )
-            .await?
-            .ok_or(CatalogError::CorruptMetadata)?;
-        if loaded.record.name != *name || loaded.record.lifecycle == IndexLifecycle::Deleted {
-            return Err(CatalogError::CorruptMetadata);
-        }
-        Ok(Some(loaded.into_entry(self.cluster_id)))
+        let loaded = self.lookup_name_at(deadline, &meta, name).await?;
+        finish_read(
+            deadline,
+            loaded.map(|loaded| loaded.into_entry(self.cluster_id)),
+        )
     }
 
     pub(crate) async fn list_page(
@@ -604,19 +777,32 @@ impl<K: Kv + Send> Catalog<K> {
         after: Option<IndexId>,
         limit: u32,
     ) -> CatalogResult<CatalogPage> {
+        // Reject an invalid limit before any I/O.
         if limit == 0 || limit > MAX_PAGE {
             return Err(CatalogError::InvalidInput);
         }
-        let deadline = self.deadline();
+        let deadline = self.deadline()?;
         let meta = self.read_meta_at(deadline, view).await?;
+        let last_allocated = meta
+            .next_index
+            .checked_sub(1)
+            .ok_or(CatalogError::CorruptMetadata)?;
+        let exhausted = match after {
+            None => last_allocated == 0,
+            Some(id) => id.get() >= last_allocated,
+        };
+        if exhausted {
+            return finish_read(deadline, CatalogPage::new(*view, Vec::new(), None));
+        }
         let first_expected = match after {
             None => 1u64,
             Some(id) => id.get().checked_add(1).ok_or(CatalogError::LimitExceeded)?,
         };
-        let remaining = meta.next_index.saturating_sub(first_expected);
-        if remaining == 0 {
-            return Ok(CatalogPage::new(*view, Vec::new(), None));
-        }
+        let remaining = meta
+            .next_index
+            .checked_sub(first_expected)
+            .filter(|remaining| *remaining > 0)
+            .ok_or(CatalogError::CorruptMetadata)?;
         let want = (u64::from(limit) + 1).min(remaining);
         let want_usize = usize::try_from(want).map_err(|_| CatalogError::LimitExceeded)?;
         let start = match after {
@@ -647,23 +833,15 @@ impl<K: Kv + Send> Catalog<K> {
                 .checked_add(index as u64)
                 .ok_or(CatalogError::CorruptMetadata)?;
             let expected_id = IndexId::new(expected).map_err(|_| CatalogError::CorruptMetadata)?;
-            let raw_key = format!("/quervant/v1/catalog/indexes/{expected_id}");
-            if pair.key != raw_key.as_bytes() {
-                return Err(CatalogError::CorruptMetadata);
-            }
-            let record = IndexRecord::decode(&pair.value)?;
-            if record.cluster_id != self.cluster_id || record.index_id != expected_id {
-                return Err(CatalogError::CorruptMetadata);
-            }
-            if record.entry_version.get() > view.catalog_version().get() {
-                return Err(CatalogError::CorruptMetadata);
-            }
+            // Validates key, allocation bound and entry version for every row,
+            // including the lookahead record.
+            let _ = self.decode_index_at(pair, expected_id, *view, meta.next_index)?;
             if index < limit as usize {
                 let loaded = self
                     .load_entry_inner(deadline, *view, meta.next_index, expected_id, None)
                     .await?
                     .ok_or(CatalogError::CorruptMetadata)?;
-                if loaded.index_pair.mod_revision != pair.mod_revision {
+                if loaded.index_pair != *pair {
                     return Err(CatalogError::CorruptMetadata);
                 }
                 entries.push(loaded.into_entry(self.cluster_id));
@@ -675,7 +853,7 @@ impl<K: Kv + Send> Catalog<K> {
         } else {
             None
         };
-        Ok(CatalogPage::new(*view, entries, next_after))
+        finish_read(deadline, CatalogPage::new(*view, entries, next_after))
     }
 
     pub(crate) async fn get_schema(
@@ -684,23 +862,16 @@ impl<K: Kv + Send> Catalog<K> {
         id: IndexId,
         version: SchemaVersion,
     ) -> CatalogResult<Option<SchemaDescriptor>> {
-        let deadline = self.deadline();
+        let deadline = self.deadline()?;
         let meta = self.read_meta_at(deadline, view).await?;
-        let Some(index_pair) = self
-            .read_exact(deadline, index_key(id), Some(view.revision()))
+        let Some((_, record)) = self
+            .read_index_at(deadline, *view, meta.next_index, id)
             .await?
         else {
-            if id.get() >= meta.next_index {
-                return Ok(None);
-            }
-            return Err(CatalogError::CorruptMetadata);
+            return finish_read(deadline, None);
         };
-        let record = IndexRecord::decode(&index_pair.value)?;
-        if record.cluster_id != self.cluster_id || record.index_id != id {
-            return Err(CatalogError::CorruptMetadata);
-        }
         if version.get() > record.schema_version.get() {
-            return Ok(None);
+            return finish_read(deadline, None);
         }
         let Some(pair) = self
             .read_exact(deadline, schema_key(id, version), Some(view.revision()))
@@ -708,20 +879,9 @@ impl<K: Kv + Send> Catalog<K> {
         else {
             return Err(CatalogError::CorruptMetadata);
         };
-        let schema_record = SchemaRecord::decode(&pair.value)?;
-        if schema_record.cluster_id != self.cluster_id
-            || schema_record.index_id != id
-            || schema_record.schema_version != version
-        {
-            return Err(CatalogError::CorruptMetadata);
-        }
-        if version == record.schema_version && schema_record.schema_sha != record.schema_sha {
-            return Err(CatalogError::CorruptMetadata);
-        }
-        Ok(Some(SchemaDescriptor::decode_with_sha(
-            &schema_record.descriptor,
-            &schema_record.schema_sha,
-        )?))
+        let current = (version == record.schema_version).then_some(&record.schema_sha);
+        let descriptor = self.decode_schema_at(&pair, id, version, current)?;
+        finish_read(deadline, Some(descriptor))
     }
 
     async fn read_receipt(
@@ -737,29 +897,26 @@ impl<K: Kv + Send> Catalog<K> {
         else {
             return Ok(None);
         };
+        require_immutable_pair(&pair)?;
         let receipt = ReceiptRecord::decode(&pair.value)?;
-        if receipt.cluster_id != self.cluster_id || receipt.operation_id != op {
+        if receipt.cluster_id != self.cluster_id
+            || receipt.operation_id != op
+            || receipt.catalog_version.get() == 0
+            || receipt.catalog_version > view.catalog_version()
+            || receipt.index_id.get() >= next_index
+        {
             return Err(CatalogError::CorruptMetadata);
         }
-        if receipt.index_id.get() >= next_index {
-            return Err(CatalogError::CorruptMetadata);
-        }
-        let index_pair = self
-            .read_exact(deadline, index_key(receipt.index_id), Some(view.revision()))
+        let Some((_, record)) = self
+            .read_index_at(deadline, *view, next_index, receipt.index_id)
             .await?
-            .ok_or(CatalogError::CorruptMetadata)?;
-        let record = IndexRecord::decode(&index_pair.value)?;
-        if record.cluster_id != self.cluster_id || record.index_id != receipt.index_id {
+        else {
             return Err(CatalogError::CorruptMetadata);
-        }
-        if record.entry_version.get() < receipt.catalog_version.get() {
-            return Err(CatalogError::CorruptMetadata);
-        }
-        if receipt.resulting_schema_version.get() > record.schema_version.get() {
-            return Err(CatalogError::CorruptMetadata);
-        }
-        if receipt.resulting_schema_version == record.schema_version
-            && receipt.resulting_schema_sha != record.schema_sha
+        };
+        if record.entry_version.get() < receipt.catalog_version.get()
+            || receipt.resulting_schema_version.get() > record.schema_version.get()
+            || (receipt.resulting_schema_version == record.schema_version
+                && receipt.resulting_schema_sha != record.schema_sha)
         {
             return Err(CatalogError::CorruptMetadata);
         }
@@ -771,15 +928,13 @@ impl<K: Kv + Send> Catalog<K> {
         view: &CatalogView,
         op: OperationId,
     ) -> CatalogResult<Option<MutationReceipt>> {
-        let deadline = self.deadline();
+        let deadline = self.deadline()?;
         let meta = self.read_meta_at(deadline, view).await?;
-        Ok(self
+        let receipt = self
             .read_receipt(deadline, view, meta.next_index, op)
-            .await?
-            .map(to_receipt))
+            .await?;
+        finish_read(deadline, receipt.map(to_receipt))
     }
-
-    // -- mutations -----------------------------------------------------------
 
     pub(crate) async fn create(
         &mut self,
@@ -788,6 +943,7 @@ impl<K: Kv + Send> Catalog<K> {
         schema: &Schema,
         shard_count: u32,
     ) -> CatalogResult<MutationReceipt> {
+        let deadline = self.deadline()?;
         let descriptor = SchemaDescriptor::from_schema(schema)?;
         let routing = RoutingTopology::new(shard_count)?;
         let command = Command::Create {
@@ -795,7 +951,8 @@ impl<K: Kv + Send> Catalog<K> {
             shard_count,
             descriptor: descriptor.bytes().to_vec(),
         };
-        self.mutate(op, command, Some((descriptor, routing))).await
+        self.mutate(op, command, Some((descriptor, routing)), deadline)
+            .await
     }
 
     pub(crate) async fn rename(
@@ -805,6 +962,7 @@ impl<K: Kv + Send> Catalog<K> {
         expected: EntryVersion,
         new_name: IndexName,
     ) -> CatalogResult<MutationReceipt> {
+        let deadline = self.deadline()?;
         self.mutate(
             op,
             Command::Rename {
@@ -813,6 +971,7 @@ impl<K: Kv + Send> Catalog<K> {
                 new_name,
             },
             None,
+            deadline,
         )
         .await
     }
@@ -824,6 +983,7 @@ impl<K: Kv + Send> Catalog<K> {
         expected: EntryVersion,
         schema: &Schema,
     ) -> CatalogResult<MutationReceipt> {
+        let deadline = self.deadline()?;
         let descriptor = SchemaDescriptor::from_schema(schema)?;
         self.mutate(
             op,
@@ -833,6 +993,7 @@ impl<K: Kv + Send> Catalog<K> {
                 descriptor: descriptor.bytes().to_vec(),
             },
             Some((descriptor, RoutingTopology::new(1)?)),
+            deadline,
         )
         .await
     }
@@ -843,8 +1004,14 @@ impl<K: Kv + Send> Catalog<K> {
         id: IndexId,
         expected: EntryVersion,
     ) -> CatalogResult<MutationReceipt> {
-        self.mutate(op, Command::BeginDeleteUnprovisioned { id, expected }, None)
-            .await
+        let deadline = self.deadline()?;
+        self.mutate(
+            op,
+            Command::BeginDeleteUnprovisioned { id, expected },
+            None,
+            deadline,
+        )
+        .await
     }
 
     pub(crate) async fn finish_delete_unprovisioned(
@@ -853,10 +1020,12 @@ impl<K: Kv + Send> Catalog<K> {
         id: IndexId,
         expected: EntryVersion,
     ) -> CatalogResult<MutationReceipt> {
+        let deadline = self.deadline()?;
         self.mutate(
             op,
             Command::FinishDeleteUnprovisioned { id, expected },
             None,
+            deadline,
         )
         .await
     }
@@ -866,8 +1035,8 @@ impl<K: Kv + Send> Catalog<K> {
         op: OperationId,
         command: Command,
         prepared: Option<(SchemaDescriptor, RoutingTopology)>,
+        deadline: tokio::time::Instant,
     ) -> CatalogResult<MutationReceipt> {
-        let deadline = self.deadline();
         let digest = command.digest(self.cluster_id, op);
 
         let meta = self
@@ -875,6 +1044,7 @@ impl<K: Kv + Send> Catalog<K> {
             .await?
             .ok_or(CatalogError::NotInitialized)?;
 
+        // Historical replay wins over current state.
         if let Some(receipt) = self
             .read_receipt(deadline, &meta.view, meta.next_index, op)
             .await?
@@ -882,21 +1052,16 @@ impl<K: Kv + Send> Catalog<K> {
             if receipt.command_kind != command.tag() || receipt.command_sha != digest {
                 return Err(CatalogError::OperationConflict);
             }
-            return Ok(to_receipt(receipt));
+            return finish_read(deadline, to_receipt(receipt));
         }
 
-        let next_version = meta.catalog_version().checked_next()?;
-        let plan = self
-            .plan(
-                command,
-                &meta,
-                &op,
-                digest,
-                next_version,
-                prepared,
-                deadline,
-            )
-            .await?;
+        let ctx = MutationContext {
+            meta: &meta,
+            op: &op,
+            digest,
+            deadline,
+        };
+        let plan = self.plan(command, ctx, prepared).await?;
 
         let spec = TxnSpec {
             compares: plan.compares,
@@ -904,7 +1069,7 @@ impl<K: Kv + Send> Catalog<K> {
         };
         spec.validate().map_err(map_kv)?;
 
-        if tokio::time::Instant::now() >= deadline {
+        if check_deadline(deadline).is_err() {
             return Err(CatalogError::Deadline);
         }
         let outcome = tokio::time::timeout_at(deadline, self.kv.txn(spec)).await;
@@ -913,29 +1078,23 @@ impl<K: Kv + Send> Catalog<K> {
             Ok(Err(_failure)) => return Err(CatalogError::AmbiguousWrite(op)),
             Ok(Ok(reply)) => reply,
         };
-        if reply.native_cluster_id != self.native_id
-            || reply.revision <= meta.revision()
-            || tokio::time::Instant::now() >= deadline
-        {
-            return Err(CatalogError::AmbiguousWrite(op));
+        match classify_txn_reply(reply, self.native_id, meta.revision(), deadline) {
+            CommitOutcome::Conflict => Err(CatalogError::Conflict),
+            CommitOutcome::Uncertain => Err(CatalogError::AmbiguousWrite(op)),
+            CommitOutcome::Committed => Ok(to_receipt(plan.receipt)),
         }
-        if !reply.succeeded {
-            return Err(CatalogError::Conflict);
-        }
-        Ok(to_receipt(plan.receipt))
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn plan(
         &mut self,
         command: Command,
-        meta: &MetaRead,
-        op: &OperationId,
-        digest: [u8; 32],
-        next_version: CatalogVersion,
+        ctx: MutationContext<'_>,
         prepared: Option<(SchemaDescriptor, RoutingTopology)>,
-        deadline: tokio::time::Instant,
     ) -> CatalogResult<MutationPlan> {
+        let meta = ctx.meta;
+        let op = ctx.op;
+        let digest = ctx.digest;
+        let deadline = ctx.deadline;
         let common = |meta: &MetaRead, op: &OperationId| {
             vec![
                 CompareSpec::ModRevisionEq(meta_key(), meta.meta_mod_revision),
@@ -943,8 +1102,6 @@ impl<K: Kv + Send> Catalog<K> {
                 CompareSpec::VersionEq(op_key(*op), 0),
             ]
         };
-        let new_entry_version =
-            || EntryVersion::new(next_version.get()).map_err(|_| CatalogError::LimitExceeded);
         match command {
             Command::Create {
                 name,
@@ -952,30 +1109,17 @@ impl<K: Kv + Send> Catalog<K> {
                 descriptor: _,
             } => {
                 let (descriptor, routing) = prepared.ok_or(CatalogError::InvalidInput)?;
+
+                // A live name must reference a fully valid non-deleted entry.
+                if self.lookup_name_at(deadline, meta, &name).await?.is_some() {
+                    return Err(CatalogError::NameConflict);
+                }
+
                 let new_id_raw = meta.next_index;
                 let new_id = IndexId::new(new_id_raw).map_err(|_| CatalogError::LimitExceeded)?;
                 let advanced = new_id_raw
                     .checked_add(1)
                     .ok_or(CatalogError::LimitExceeded)?;
-
-                if let Some(pair) = self
-                    .read_exact(deadline, name_key(&name), Some(meta.revision()))
-                    .await?
-                {
-                    let binding = NameRecord::decode(&pair.value)?;
-                    if binding.cluster_id != self.cluster_id || binding.name != name {
-                        return Err(CatalogError::CorruptMetadata);
-                    }
-                    let existing = self
-                        .read_exact(deadline, index_key(binding.index_id), Some(meta.revision()))
-                        .await?
-                        .ok_or(CatalogError::CorruptMetadata)?;
-                    let record = IndexRecord::decode(&existing.value)?;
-                    if record.lifecycle == IndexLifecycle::Deleted {
-                        return Err(CatalogError::CorruptMetadata);
-                    }
-                    return Err(CatalogError::NameConflict);
-                }
                 for key in [
                     index_key(new_id),
                     schema_key(new_id, SchemaVersion::INITIAL),
@@ -989,12 +1133,15 @@ impl<K: Kv + Send> Catalog<K> {
                     }
                 }
 
+                let next_version = meta.catalog_version().checked_next()?;
+                let entry_version = EntryVersion::new(next_version.get())
+                    .map_err(|_| CatalogError::LimitExceeded)?;
                 let index = IndexRecord {
                     cluster_id: self.cluster_id,
                     index_id: new_id,
                     name: name.clone(),
                     lifecycle: IndexLifecycle::Creating,
-                    entry_version: new_entry_version()?,
+                    entry_version,
                     schema_version: SchemaVersion::INITIAL,
                     schema_sha: *descriptor.sha(),
                     routing,
@@ -1065,14 +1212,11 @@ impl<K: Kv + Send> Catalog<K> {
                 if loaded.record.name == new_name {
                     return Err(CatalogError::InvalidInput);
                 }
-                if let Some(pair) = self
-                    .read_exact(deadline, name_key(&new_name), Some(meta.revision()))
+                if self
+                    .lookup_name_at(deadline, meta, &new_name)
                     .await?
+                    .is_some()
                 {
-                    let binding = NameRecord::decode(&pair.value)?;
-                    if binding.cluster_id != self.cluster_id || binding.name != new_name {
-                        return Err(CatalogError::CorruptMetadata);
-                    }
                     return Err(CatalogError::NameConflict);
                 }
                 let old_name = loaded.record.name.clone();
@@ -1080,9 +1224,11 @@ impl<K: Kv + Send> Catalog<K> {
                     .name_pair
                     .clone()
                     .ok_or(CatalogError::CorruptMetadata)?;
+                let next_version = meta.catalog_version().checked_next()?;
                 let updated = IndexRecord {
                     name: new_name.clone(),
-                    entry_version: new_entry_version()?,
+                    entry_version: EntryVersion::new(next_version.get())
+                        .map_err(|_| CatalogError::LimitExceeded)?,
                     ..loaded.record.clone()
                 };
                 let new_name_record = NameRecord {
@@ -1169,8 +1315,10 @@ impl<K: Kv + Send> Catalog<K> {
                     .name_pair
                     .clone()
                     .ok_or(CatalogError::CorruptMetadata)?;
+                let next_version = meta.catalog_version().checked_next()?;
                 let updated = IndexRecord {
-                    entry_version: new_entry_version()?,
+                    entry_version: EntryVersion::new(next_version.get())
+                        .map_err(|_| CatalogError::LimitExceeded)?,
                     schema_version: new_schema_version,
                     schema_sha: *descriptor.sha(),
                     ..loaded.record.clone()
@@ -1245,22 +1393,14 @@ impl<K: Kv + Send> Catalog<K> {
                 if loaded.record.lifecycle != IndexLifecycle::Creating {
                     return Err(CatalogError::InvalidLifecycle);
                 }
+                let next_version = meta.catalog_version().checked_next()?;
                 let updated = IndexRecord {
                     lifecycle: IndexLifecycle::DeletingUnprovisioned,
-                    entry_version: new_entry_version()?,
+                    entry_version: EntryVersion::new(next_version.get())
+                        .map_err(|_| CatalogError::LimitExceeded)?,
                     ..loaded.record.clone()
                 };
-                self.plan_delete_like(
-                    meta,
-                    op,
-                    digest,
-                    next_version,
-                    command_tag::BEGIN_DELETE_UNPROVISIONED,
-                    IndexLifecycle::DeletingUnprovisioned,
-                    loaded,
-                    updated,
-                    false,
-                )
+                self.plan_delete_like(&ctx, next_version, loaded, updated)
             }
             Command::FinishDeleteUnprovisioned { id, expected } => {
                 let loaded = self
@@ -1273,60 +1413,55 @@ impl<K: Kv + Send> Catalog<K> {
                 if loaded.record.lifecycle != IndexLifecycle::DeletingUnprovisioned {
                     return Err(CatalogError::InvalidLifecycle);
                 }
+                let next_version = meta.catalog_version().checked_next()?;
                 let updated = IndexRecord {
                     lifecycle: IndexLifecycle::Deleted,
-                    entry_version: new_entry_version()?,
+                    entry_version: EntryVersion::new(next_version.get())
+                        .map_err(|_| CatalogError::LimitExceeded)?,
                     ..loaded.record.clone()
                 };
-                self.plan_delete_like(
-                    meta,
-                    op,
-                    digest,
-                    next_version,
-                    command_tag::FINISH_DELETE_UNPROVISIONED,
-                    IndexLifecycle::Deleted,
-                    loaded,
-                    updated,
-                    true,
-                )
+                self.plan_delete_like(&ctx, next_version, loaded, updated)
             }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn plan_delete_like(
         &self,
-        meta: &MetaRead,
-        op: &OperationId,
-        digest: [u8; 32],
+        ctx: &MutationContext<'_>,
         next_version: CatalogVersion,
-        command_kind: u8,
-        lifecycle: IndexLifecycle,
         loaded: LoadedEntry,
         updated: IndexRecord,
-        release_name: bool,
     ) -> CatalogResult<MutationPlan> {
+        let meta = ctx.meta;
+        let op = ctx.op;
         let id = updated.index_id;
+        let (command_kind, release_name) = match updated.lifecycle {
+            IndexLifecycle::DeletingUnprovisioned => {
+                (command_tag::BEGIN_DELETE_UNPROVISIONED, false)
+            }
+            IndexLifecycle::Deleted => (command_tag::FINISH_DELETE_UNPROVISIONED, true),
+            IndexLifecycle::Creating => return Err(CatalogError::CorruptMetadata),
+        };
         let old_name = loaded.record.name.clone();
         let old_name_pair = loaded
             .name_pair
             .clone()
             .ok_or(CatalogError::CorruptMetadata)?;
-        let new_meta = MetaRecord {
-            cluster_id: self.cluster_id,
-            native_etcd_id: self.native_id,
-            next_index: meta.next_index,
-            catalog_version: next_version,
-        };
+        let new_meta = build_meta(
+            self.cluster_id,
+            self.native_id,
+            meta.next_index,
+            next_version,
+        );
         let receipt = ReceiptRecord {
             cluster_id: self.cluster_id,
             operation_id: *op,
             command_kind,
-            command_sha: digest,
+            command_sha: ctx.digest,
             catalog_version: next_version,
             index_id: id,
             resulting_name: old_name.clone(),
-            resulting_lifecycle: lifecycle,
+            resulting_lifecycle: updated.lifecycle,
             resulting_schema_version: updated.schema_version,
             resulting_schema_sha: updated.schema_sha,
         };
@@ -1355,6 +1490,14 @@ impl<K: Kv + Send> Catalog<K> {
             receipt,
         })
     }
+}
+
+/// Per-mutation context grouped to keep helper argument counts small.
+struct MutationContext<'a> {
+    meta: &'a MetaRead,
+    op: &'a OperationId,
+    digest: [u8; 32],
+    deadline: tokio::time::Instant,
 }
 
 struct MutationPlan {

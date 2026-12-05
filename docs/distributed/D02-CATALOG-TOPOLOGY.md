@@ -86,15 +86,36 @@ fallback, no cache, and no implicit name re-resolution. A compacted view is
 `SnapshotExpired`. Pages are bounded to 32 entries, ascending by `IndexId`,
 contiguous (a hole is corruption), and include tombstones.
 
+`CatalogView` has **no public constructor or deserializer**: a view can only be
+produced by a successful validated catalog read, so a caller cannot fabricate a
+pinned revision or catalog version.
+
+Range replies are validated before any record is used: an exact read must return
+exactly the requested key (not merely a greater key), a page must be strictly
+ascending and inside `[start, end)`, every pair must carry positive
+`create <= mod` revisions with `lease == 0`, and a pinned read must observe
+`reply.revision >= R`. A malformed or oversized reply is never partially used.
+
 ## 5. Schema descriptors
 
 The catalog never defines a schema format. `SchemaDescriptor::from_schema`
 resolves the pinned built-in analyzer registry, produces the core canonical
-`CodecSchema` bytes, and stores SHA-256 over exactly those bytes. On read it
-decodes with a bounded `SegmentLimits` policy, re-encodes, and requires byte
-equality plus registry binding compatibility. Admission requires an explicit
-analyzer on an indexed text field and an explicit normalizer on an indexed
-keyword field. Old descriptor versions remain addressable after replacement.
+`CodecSchema` bytes, and stores SHA-256 over exactly those bytes.
+
+The **same** admission rules apply to a descriptor read back from etcd: the
+fingerprint is verified **before** parsing, the descriptor version is 1 or 2
+(other recognized versions are `UnsupportedFormat`), the bytes must re-encode
+canonically, and the reconstructed schema must pass D02 admission (1..=128
+fields, field names 1..=128 bytes without NUL, explicit analyzer on indexed
+text, explicit normalizer on indexed keyword). A structurally valid core
+descriptor that violates D02 admission is `CorruptMetadata`, never silently
+accepted. A binding whose id/version/fingerprint no longer matches the pinned
+registry is `IncompatibleSchema`. Old descriptor versions remain addressable
+after replacement.
+
+Schema and receipt records are **immutable**: their etcd KV version must be
+exactly 1 and `create_revision == mod_revision`. A byte-identical out-of-band
+rewrite is detected as `CorruptMetadata` rather than accepted.
 
 ## 6. Lifecycle
 
@@ -181,7 +202,9 @@ implementation exists**; D08 owns authorization, alias policy and revalidation.
 | compare-false transaction | `Conflict`, no writes |
 | same op id, different command | `OperationConflict`, original receipt intact |
 | transport failure **before** a transaction is submitted | typed read failure (`Unavailable`/`Deadline`/`PermissionDenied`) |
-| transaction submitted, reply lost/timed out/malformed/foreign identity | `AmbiguousWrite(op)`; bootstrap uses `BootstrapAmbiguous` |
+| transaction submitted, reply lost/timed out/malformed/foreign identity, or acknowledged after the deadline | `AmbiguousWrite(op)`; bootstrap uses `BootstrapAmbiguous` |
+| verified `succeeded=false` at/after the read revision | `Conflict` (authoritative no-write) |
+| `succeeded=true` with `revision <= R` | uncertain, never a fabricated confirmation |
 | compaction of a pinned view | `SnapshotExpired` |
 | corrupt/foreign/unsupported persisted bytes | `CorruptMetadata` / `WrongCluster` / `UnsupportedFormat` / `IncompatibleSchema` |
 
@@ -191,9 +214,12 @@ makes replay exact.
 
 ## 10. Bounds and retention
 
-Absolute per-operation budget 10s; 3s connect. One range ≤ 33 records; one page
-≤ 32. Transactions ≤ 16 comparisons, ≤ 8 writes, ≤ 256 KiB input, 256-byte keys.
-Record ≤ 65,536 bytes; descriptor ≤ 32,768 bytes; ≤ 128 fields.
+Absolute per-operation **and** connect budget is one monotonic deadline; time is
+never refreshed. The deadline starts before schema canonicalization and is
+checked before submission and again before any success is published (including
+`None`/empty-page results). One range ≤ 33 records; one page ≤ 32. Transactions
+≤ 16 comparisons, ≤ 8 writes, ≤ 256 KiB input, 256-byte keys. Record ≤ 65,536
+bytes; descriptor ≤ 32,768 bytes; ≤ 128 fields.
 
 Receipts, schema versions and tombstones are retained permanently in D02. On
 quota refusal the catalog fails; nothing is deleted automatically. D13/D14 own

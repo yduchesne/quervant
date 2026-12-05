@@ -8,7 +8,7 @@ use quervant_core::contract::schema::{FieldDefinition, FieldOptions, Schema};
 use quervant_core::contract::value::FieldType;
 
 use quervant_distributed::catalog::selection::{
-    CatalogSelection, IndexSelector, IndexSetRequest, MAX_INDEX_SELECTORS,
+    IndexSelector, IndexSetRequest, MAX_INDEX_SELECTORS,
 };
 use quervant_distributed::catalog::{
     CatalogVersion, ClusterId, EntryVersion, EtcdCatalogConfig, IndexId, IndexLifecycle,
@@ -142,13 +142,6 @@ fn contract_reserved_selection_request() {
         IndexSelector::Id(IndexId::new(1).unwrap()),
     ];
     assert!(IndexSetRequest::new(duplicated).is_err());
-
-    // `CatalogSelection` shape validation (never an authorization grant).
-    let cluster = ClusterId::from_bytes([0x21; 16]).unwrap();
-    let view =
-        quervant_distributed::catalog::CatalogView::new(cluster, 1, 1, CatalogVersion::new(1))
-            .unwrap();
-    assert!(CatalogSelection::new(view, Vec::new()).is_err());
 }
 
 #[test]

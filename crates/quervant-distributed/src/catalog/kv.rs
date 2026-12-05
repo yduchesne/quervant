@@ -50,10 +50,10 @@ impl RangeSpec {
 
     /// Basic structural validation independent of the backend.
     pub(crate) fn validate(&self) -> Result<(), KvFailure> {
-        if self.start.is_empty() || self.start.len() > 1024 {
+        if self.start.is_empty() || self.start.len() > MAX_KEY_BYTES {
             return Err(KvFailure::InvalidResponse);
         }
-        if self.limit <= 0 {
+        if self.limit <= 0 || self.limit > MAX_RANGE_PAIRS {
             return Err(KvFailure::InvalidResponse);
         }
         if let Some(revision) = self.revision
@@ -61,10 +61,18 @@ impl RangeSpec {
         {
             return Err(KvFailure::InvalidResponse);
         }
-        if let Some(end) = &self.end
-            && (end.is_empty() || end.len() > 1024 || end <= &self.start)
-        {
-            return Err(KvFailure::InvalidResponse);
+        match &self.end {
+            None => {
+                // An exact-key read may only ever request a single record.
+                if self.limit != 1 {
+                    return Err(KvFailure::InvalidResponse);
+                }
+            }
+            Some(end) => {
+                if end.is_empty() || end.len() > MAX_KEY_BYTES || end <= &self.start {
+                    return Err(KvFailure::InvalidResponse);
+                }
+            }
         }
         Ok(())
     }
@@ -120,29 +128,47 @@ pub(crate) struct TxnSpec {
 }
 
 impl TxnSpec {
-    /// Structural limits: at most 16 compares and 8 writes, 256-byte keys, and
-    /// at most 256 KiB of key/value input.
+    /// Structural limits: 1..=16 compares, 1..=8 writes, 256-byte keys, and at
+    /// most 256 KiB of key/value input.
     pub(crate) fn validate(&self) -> Result<(), KvFailure> {
-        if self.compares.len() > 16 || self.success.len() > 8 || self.success.is_empty() {
+        if self.compares.is_empty()
+            || self.compares.len() > 16
+            || self.success.is_empty()
+            || self.success.len() > 8
+        {
             return Err(KvFailure::InvalidResponse);
         }
         let mut total = 0usize;
         for compare in &self.compares {
-            let key = match compare {
-                CompareSpec::VersionEq(key, _)
-                | CompareSpec::ModRevisionEq(key, _)
-                | CompareSpec::ValueEq(key, _)
-                | CompareSpec::PrefixVersionZero(key) => key,
+            let (key, value) = match compare {
+                CompareSpec::VersionEq(key, expected) => {
+                    if *expected < 0 {
+                        return Err(KvFailure::InvalidResponse);
+                    }
+                    (key, None)
+                }
+                CompareSpec::ModRevisionEq(key, expected) => {
+                    if *expected <= 0 {
+                        return Err(KvFailure::InvalidResponse);
+                    }
+                    (key, None)
+                }
+                CompareSpec::ValueEq(key, value) => (key, Some(value)),
+                CompareSpec::PrefixVersionZero(key) => (key, None),
             };
-            if key.is_empty() || key.len() > 256 {
+            if key.is_empty() || key.len() > MAX_KEY_BYTES {
                 return Err(KvFailure::InvalidResponse);
             }
-            total += key.len();
-            if let CompareSpec::ValueEq(key, value) = compare {
+            total = total
+                .checked_add(key.len())
+                .ok_or(KvFailure::InvalidResponse)?;
+            if let Some(value) = value {
                 if value.len() > MAX_VALUE_BYTES {
                     return Err(KvFailure::InvalidResponse);
                 }
-                total += key.len() + value.len();
+                total = total
+                    .checked_add(value.len())
+                    .ok_or(KvFailure::InvalidResponse)?;
             }
         }
         let mut seen = std::collections::BTreeSet::new();
@@ -152,15 +178,20 @@ impl TxnSpec {
                     if value.len() > MAX_VALUE_BYTES {
                         return Err(KvFailure::InvalidResponse);
                     }
-                    total += key.len() + value.len();
+                    total = total
+                        .checked_add(key.len())
+                        .and_then(|sum| sum.checked_add(value.len()))
+                        .ok_or(KvFailure::InvalidResponse)?;
                     key
                 }
                 WriteSpec::DeleteExact(key) => {
-                    total += key.len();
+                    total = total
+                        .checked_add(key.len())
+                        .ok_or(KvFailure::InvalidResponse)?;
                     key
                 }
             };
-            if key.is_empty() || key.len() > 256 {
+            if key.is_empty() || key.len() > MAX_KEY_BYTES {
                 return Err(KvFailure::InvalidResponse);
             }
             if !seen.insert(key.clone()) {
@@ -173,6 +204,11 @@ impl TxnSpec {
         Ok(())
     }
 }
+
+/// Maximum key bytes in one catalog request.
+pub(crate) const MAX_KEY_BYTES: usize = 256;
+/// Maximum range/page pairs in one catalog request.
+pub(crate) const MAX_RANGE_PAIRS: i64 = 33;
 
 /// Maximum single catalog value/record bytes.
 pub(crate) const MAX_VALUE_BYTES: usize = 65_536;
