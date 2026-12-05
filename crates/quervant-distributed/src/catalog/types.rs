@@ -276,9 +276,13 @@ impl SchemaVersion {
         self.0
     }
 
-    /// Checked successor, refusing to exceed the operational cap.
+    /// Checked successor, returning `LimitExceeded` at the operational cap.
     pub fn checked_next(self) -> CatalogResult<Self> {
-        Self::new(self.0.checked_add(1).ok_or(CatalogError::LimitExceeded)?)
+        let next = self.0.checked_add(1).ok_or(CatalogError::LimitExceeded)?;
+        if next > MAX_SCHEMA_VERSION {
+            return Err(CatalogError::LimitExceeded);
+        }
+        Ok(Self(next))
     }
 }
 

@@ -6,7 +6,7 @@
 //! mutation algorithm. Expected record bytes, keys, digests and routing values
 //! are literal, independently authored fixtures.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -5816,86 +5816,273 @@ async fn d02_f3_u04d_receipt_relation_faults() {
 
 #[tokio::test]
 async fn d02_f3_u04f_lifecycle_and_schema_edges() {
-    let sha = *f3_descriptor_a().sha();
-    // Direct finish while Creating is invalid.
+    let descriptor_a = f3_descriptor_a();
+    let descriptor_b = SchemaDescriptor::from_schema(&simple_schema_u64()).unwrap();
+    assert_ne!(descriptor_a.bytes(), descriptor_b.bytes());
+
+    // ---- Sequence L: lifecycle precedence, reservation and terminal state ----
     let (mut catalog, kv) = created_alpha().await;
+    // A second live index so a rename to the reserved name has a real source.
+    let beta = catalog
+        .create(op(0x60), name("beta"), &simple_schema(), 16)
+        .await
+        .expect("create beta");
+    assert_eq!(beta.index_id(), IndexId::new(2).unwrap());
+    assert_eq!(beta.entry_version().get(), 2);
     let before = kv.snapshot();
     let txns = kv.txn_count();
     assert_eq!(
         catalog
-            .finish_delete_unprovisioned(op(0x60), id1(), EntryVersion::new(1).unwrap())
+            .finish_delete_unprovisioned(op(0x61), id1(), EntryVersion::new(1).unwrap())
             .await
             .unwrap_err(),
-        CatalogError::InvalidLifecycle
+        CatalogError::InvalidLifecycle,
+        "L: direct finish from Creating"
     );
-    // Stale expected is reported before lifecycle.
+    assert_eq!(kv.txn_count(), txns);
+    assert_eq!(kv.snapshot(), before);
+
     let begun = catalog
-        .begin_delete_unprovisioned(op(0x61), id1(), EntryVersion::new(1).unwrap())
+        .begin_delete_unprovisioned(op(0x62), id1(), EntryVersion::new(1).unwrap())
         .await
-        .expect("begin");
-    let after_begin = kv.txn_count();
+        .expect("L: begin");
+    assert_eq!(begun.catalog_version().get(), 3);
+    assert_eq!(begun.entry_version().get(), 3);
+    assert_eq!(
+        begun.resulting_lifecycle(),
+        IndexLifecycle::DeletingUnprovisioned
+    );
+    // The reserved name stays bound while deleting.
+    let view = catalog.view().await.expect("view");
     assert_eq!(
         catalog
-            .rename(op(0x62), id1(), EntryVersion::new(1).unwrap(), name("zeta"))
+            .get_by_name(&view, &name("alpha"))
             .await
-            .unwrap_err(),
-        CatalogError::StaleEntry
+            .unwrap()
+            .unwrap()
+            .metadata()
+            .index_id(),
+        id1()
     );
-    assert_eq!(kv.txn_count(), after_begin);
-    // Reserved name conflicts with both create and rename from another index.
-    let finished = catalog
-        .finish_delete_unprovisioned(op(0x63), id1(), begun.entry_version())
-        .await
-        .expect("finish");
-    let _ = finished;
-    // After Deleted all four new mutations are InvalidLifecycle.
-    let deleted_version = EntryVersion::new(3).unwrap();
-    for result in [
-        catalog
-            .rename(op(0x64), id1(), deleted_version, name("zeta"))
-            .await
-            .map(|_| ()),
-        catalog
-            .replace_schema(op(0x65), id1(), deleted_version, &schema_b())
-            .await
-            .map(|_| ()),
-        catalog
-            .begin_delete_unprovisioned(op(0x66), id1(), deleted_version)
-            .await
-            .map(|_| ()),
-        catalog
-            .finish_delete_unprovisioned(op(0x67), id1(), deleted_version)
-            .await
-            .map(|_| ()),
-    ] {
-        assert_eq!(result.unwrap_err(), CatalogError::InvalidLifecycle);
+
+    // Denial group: each error is exact and nothing is written.
+    let group_before = kv.snapshot();
+    let group_txns = kv.txn_count();
+    let denials = [
+        (
+            "stale precedes lifecycle",
+            catalog
+                .rename(op(0x63), id1(), EntryVersion::new(1).unwrap(), name("zeta"))
+                .await
+                .map(|_| ()),
+            CatalogError::StaleEntry,
+        ),
+        (
+            "rename while Deleting",
+            catalog
+                .rename(op(0x64), id1(), EntryVersion::new(3).unwrap(), name("zeta"))
+                .await
+                .map(|_| ()),
+            CatalogError::InvalidLifecycle,
+        ),
+        (
+            "replace while Deleting",
+            catalog
+                .replace_schema(
+                    op(0x65),
+                    id1(),
+                    EntryVersion::new(3).unwrap(),
+                    &simple_schema_u64(),
+                )
+                .await
+                .map(|_| ()),
+            CatalogError::InvalidLifecycle,
+        ),
+        (
+            "begin while Deleting",
+            catalog
+                .begin_delete_unprovisioned(op(0x66), id1(), EntryVersion::new(3).unwrap())
+                .await
+                .map(|_| ()),
+            CatalogError::InvalidLifecycle,
+        ),
+        (
+            "create reserved name",
+            catalog
+                .create(op(0x67), name("alpha"), &simple_schema(), 16)
+                .await
+                .map(|_| ()),
+            CatalogError::NameConflict,
+        ),
+        (
+            "rename other index to reserved name",
+            catalog
+                .rename(
+                    op(0x68),
+                    IndexId::new(2).unwrap(),
+                    EntryVersion::new(2).unwrap(),
+                    name("alpha"),
+                )
+                .await
+                .map(|_| ()),
+            CatalogError::NameConflict,
+        ),
+    ];
+    for (label, result, expected) in denials {
+        assert_eq!(result.unwrap_err(), expected, "L: {label}");
     }
-    // Exact historical replay of the finish still succeeds.
+    assert_eq!(kv.txn_count(), group_txns, "L: denial group wrote nothing");
+    assert_eq!(kv.snapshot(), group_before, "L: denial group unchanged");
+    // Reservation is exact: alpha -> ID1 (Deleting), beta -> ID2 (Creating).
+    let alpha = catalog
+        .get_by_name(&view, &name("alpha"))
+        .await
+        .unwrap()
+        .expect("alpha");
+    assert_eq!(alpha.metadata().index_id(), id1());
+    assert_eq!(
+        alpha.metadata().lifecycle(),
+        IndexLifecycle::DeletingUnprovisioned
+    );
+    let beta_entry = catalog
+        .get_by_name(&view, &name("beta"))
+        .await
+        .unwrap()
+        .expect("beta");
+    assert_eq!(beta_entry.metadata().index_id(), IndexId::new(2).unwrap());
+    assert_eq!(beta_entry.metadata().lifecycle(), IndexLifecycle::Creating);
+
+    // Finish: only the exact alpha binding is removed.
+    let finish_before = kv.snapshot();
+    let finished = catalog
+        .finish_delete_unprovisioned(op(0x69), id1(), EntryVersion::new(3).unwrap())
+        .await
+        .expect("L: finish");
+    assert_eq!(finished.catalog_version().get(), 4);
+    assert_eq!(finished.entry_version().get(), 4);
+    assert_eq!(finished.resulting_lifecycle(), IndexLifecycle::Deleted);
+    let (after_revision, after) = kv.snapshot();
+    assert_eq!(after_revision, finish_before.0 + 1);
+    let written: BTreeSet<Vec<u8>> = [F3_M.to_vec(), F3_I1.to_vec(), f3_op_key(0x69)]
+        .into_iter()
+        .collect();
+    assert!(!after.contains_key(F3_NA), "L: alpha binding removed");
+    for (key, record) in &after {
+        match finish_before.1.get(key) {
+            Some(previous) => {
+                if written.contains(key) {
+                    assert_eq!(record.create_revision, previous.create_revision);
+                } else {
+                    assert_eq!(record, previous, "L: unexpected change {key:?}");
+                }
+            }
+            None => assert!(written.contains(key), "L: unexpected add {key:?}"),
+        }
+    }
+    // Schema history and both receipts survive; beta is untouched.
+    for key in [
+        f3_schema_key(1, 1),
+        f3_op_key(1),
+        f3_op_key(0x60),
+        f3_op_key(0x62),
+    ] {
+        assert_eq!(
+            after.get(&key),
+            finish_before.1.get(&key),
+            "L: retained {key:?}"
+        );
+    }
+    let view = catalog.view().await.expect("view");
     assert!(
         catalog
-            .finish_delete_unprovisioned(op(0x63), id1(), begun.entry_version())
+            .get_by_name(&view, &name("alpha"))
             .await
-            .is_ok()
+            .unwrap()
+            .is_none()
     );
-    let _ = (before, txns, sha);
+    assert_eq!(
+        catalog
+            .get_by_id(&view, id1())
+            .await
+            .unwrap()
+            .unwrap()
+            .metadata()
+            .lifecycle(),
+        IndexLifecycle::Deleted
+    );
 
-    // NOTE (D02-F3 M19 scoped blocker): the plan prescribes `LimitExceeded` for a
-    // synthetic current schema version 1024, but accepted production returns
-    // `InvalidInput` (`SchemaVersion::checked_next` -> `SchemaVersion::new(1025)`).
-    // Per the F3 contract this is NOT relabelled and production is NOT changed;
-    // see docs/pr-artifacts/d02-catalog-topology/f3/decisions.md.
-    // An unexpectedly-present next schema version is corruption.
+    // Terminal state rejects every new mutation; historical replay still works.
+    let terminal_before = kv.snapshot();
+    let terminal_txns = kv.txn_count();
+    let deleted = EntryVersion::new(4).unwrap();
+    for (label, result) in [
+        (
+            "rename after Deleted",
+            catalog
+                .rename(op(0x6a), id1(), deleted, name("zeta"))
+                .await
+                .map(|_| ()),
+        ),
+        (
+            "replace after Deleted",
+            catalog
+                .replace_schema(op(0x6b), id1(), deleted, &simple_schema_u64())
+                .await
+                .map(|_| ()),
+        ),
+        (
+            "begin after Deleted",
+            catalog
+                .begin_delete_unprovisioned(op(0x6c), id1(), deleted)
+                .await
+                .map(|_| ()),
+        ),
+        (
+            "finish after Deleted",
+            catalog
+                .finish_delete_unprovisioned(op(0x6d), id1(), deleted)
+                .await
+                .map(|_| ()),
+        ),
+    ] {
+        assert_eq!(
+            result.unwrap_err(),
+            CatalogError::InvalidLifecycle,
+            "L: {label}"
+        );
+    }
+    assert_eq!(kv.txn_count(), terminal_txns);
+    assert_eq!(kv.snapshot(), terminal_before);
+    let replayed = catalog
+        .finish_delete_unprovisioned(op(0x69), id1(), EntryVersion::new(3).unwrap())
+        .await
+        .expect("L: exact replay");
+    assert_eq!(replayed, finished, "L: replay equals the stored receipt");
+    assert_eq!(kv.txn_count(), terminal_txns);
+    assert_eq!(kv.snapshot(), terminal_before);
+    let _ = descriptor_b;
+
+    // ---- Sequence S: an unexpectedly-present next schema version ----
     let (mut catalog, kv) = created_alpha().await;
     kv.seed_versioned(f3_schema_key(1, 2), hex(F3_SCHEMA2), 1);
+    let before = kv.snapshot();
     let txns = kv.txn_count();
     assert_eq!(
         catalog
-            .replace_schema(op(0x71), id1(), EntryVersion::new(1).unwrap(), &schema_b())
+            .replace_schema(
+                op(0x71),
+                id1(),
+                EntryVersion::new(1).unwrap(),
+                &simple_schema_u64()
+            )
             .await
             .unwrap_err(),
-        CatalogError::CorruptMetadata
+        CatalogError::CorruptMetadata,
+        "S: unexpected next schema record"
     );
     assert_eq!(kv.txn_count(), txns);
+    assert_eq!(kv.snapshot(), before);
+    assert!(kv.raw(&f3_op_key(0x71)).is_none());
 }
 
 // ===========================================================================
@@ -6695,5 +6882,331 @@ async fn d02_f3_u06_budget_across_mutation_replay_and_connect_phases() {
         })
         .await;
         assert!(phase.is_ok(), "phase +{offset}s");
+    }
+}
+
+// ===========================================================================
+// F4-U02 — schema-version exhaustion and the last legal replacement.
+// ===========================================================================
+
+/// Independent command digest (never the production digest helper).
+fn f4_command_digest(op_byte: u8, tag: u8, body: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"quervant-catalog-command-v1\0");
+    hasher.update(cid().as_bytes());
+    hasher.update([op_byte; 16]);
+    hasher.update([tag]);
+    hasher.update(body);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&hasher.finalize());
+    out
+}
+
+/// `id | expected | descriptor_len | descriptor`.
+fn f4_replace_body(id: u64, expected: u64, descriptor: &[u8]) -> Vec<u8> {
+    let mut body = id.to_be_bytes().to_vec();
+    body.extend_from_slice(&expected.to_be_bytes());
+    body.extend_from_slice(&u32::try_from(descriptor.len()).unwrap().to_be_bytes());
+    body.extend_from_slice(descriptor);
+    body
+}
+
+/// Synthesise a valid near-limit catalog at schema/entry version `v`.
+async fn f4_schema_cap_fixture(v: u64) -> (Catalog<MemoryKv>, MemoryKv) {
+    assert!(v == 1023 || v == 1024);
+    let (catalog, kv) = created_alpha().await;
+    let sha = hex(F3_CORE_A_SHA);
+    let mut meta_body = body_of(&hex(F3_META1));
+    meta_body[32..40].copy_from_slice(&v.to_be_bytes());
+    kv.seed_versioned(
+        F3_M.to_vec(),
+        qcat(1, &meta_body),
+        i64::try_from(v + 1).unwrap(),
+    );
+    kv.seed_versioned(
+        F3_I1.to_vec(),
+        qcat(2, &f3_index_body(1, "alpha", 1, v, v, &sha, 16)),
+        i64::try_from(v).unwrap(),
+    );
+    let mut schema_body = body_of(&hex(F3_SCHEMA1));
+    schema_body[24..32].copy_from_slice(&v.to_be_bytes());
+    kv.seed_versioned(f3_schema_key(1, v), qcat(4, &schema_body), 1);
+    (catalog, kv)
+}
+
+/// Assert the fixture admits exactly the expected near-limit state.
+async fn f4_assert_cap_admission(catalog: &mut Catalog<MemoryKv>, v: u64) {
+    let view = catalog.view().await.expect("view");
+    assert_eq!(view.catalog_version().get(), v);
+    let entry = catalog
+        .get_by_id(&view, id1())
+        .await
+        .expect("entry")
+        .expect("present");
+    assert_eq!(entry.metadata().name().as_str(), "alpha");
+    assert_eq!(entry.metadata().lifecycle(), IndexLifecycle::Creating);
+    assert_eq!(entry.metadata().entry_version().get(), v);
+    assert_eq!(entry.metadata().schema_version().get(), v);
+    assert_eq!(entry.metadata().schema_sha(), &hex(F3_CORE_A_SHA)[..]);
+    assert_eq!(entry.schema().bytes(), hex(F3_CORE_A).as_slice());
+    let current = catalog
+        .get_schema(&view, id1(), SchemaVersion::new(v).unwrap())
+        .await
+        .expect("schema")
+        .expect("present");
+    assert_eq!(current.bytes(), hex(F3_CORE_A).as_slice());
+    assert_eq!(current.sha(), &hex(F3_CORE_A_SHA)[..]);
+}
+
+#[tokio::test]
+async fn d02_f4_u02_schema_version_cap_and_last_replacement() {
+    let descriptor_a = SchemaDescriptor::from_schema(&simple_schema()).unwrap();
+    let descriptor_b = SchemaDescriptor::from_schema(&simple_schema_u64()).unwrap();
+    assert_eq!(descriptor_b.bytes(), hex(F3_CORE_B));
+    assert_eq!(descriptor_b.sha(), &hex(F3_CORE_B_SHA)[..]);
+
+    // ---- U02a: exhaustion at v1024 is LimitExceeded and writes nothing ----
+    {
+        let (mut catalog, kv) = f4_schema_cap_fixture(1024).await;
+        let view = catalog.view().await.expect("view");
+        f4_assert_cap_admission(&mut catalog, 1024).await;
+        kv.clear_call_log();
+        let before = kv.snapshot();
+        let txns = kv.txn_count();
+        let result = catalog
+            .replace_schema(
+                op(0x72),
+                id1(),
+                EntryVersion::new(1024).unwrap(),
+                &simple_schema_u64(),
+            )
+            .await;
+        assert_eq!(result.unwrap_err(), CatalogError::LimitExceeded, "U02a cap");
+        // Exactly five pinned reads; S(1,1025) is never read.
+        let log = kv.range_log();
+        assert_eq!(log.len(), 5, "U02a read count: {log:?}");
+        assert_eq!(log[0], RangeSpec::exact(F3_M.to_vec(), None));
+        assert_eq!(
+            log[1],
+            RangeSpec::exact(f3_op_key(0x72), Some(view.revision()))
+        );
+        for (expected, spec) in [
+            (F3_I1.to_vec(), &log[2]),
+            (F3_NA.to_vec(), &log[3]),
+            (f3_schema_key(1, 1024), &log[4]),
+        ] {
+            assert_eq!(*spec, RangeSpec::exact(expected, Some(view.revision())));
+        }
+        assert!(
+            log.iter().all(|spec| spec.start != f3_schema_key(1, 1025)),
+            "must never read schema 1025"
+        );
+        assert_eq!(kv.txn_count(), txns, "U02a no Txn");
+        assert_eq!(kv.snapshot(), before, "U02a no write");
+        assert!(kv.raw(&f3_op_key(0x72)).is_none());
+        assert!(kv.raw(&f3_schema_key(1, 1025)).is_none());
+    }
+
+    // ---- U02b: 1023 -> 1024 commits exactly one new immutable schema ----
+    {
+        let (mut catalog, kv) = f4_schema_cap_fixture(1023).await;
+        f4_assert_cap_admission(&mut catalog, 1023).await;
+        let before = kv.snapshot();
+        let before_revision = before.0;
+        let txns = kv.txn_count();
+        let receipt = catalog
+            .replace_schema(
+                op(0x72),
+                id1(),
+                EntryVersion::new(1023).unwrap(),
+                &simple_schema_u64(),
+            )
+            .await
+            .expect("U02b commit");
+        assert_eq!(kv.txn_count(), txns + 1, "U02b one Txn");
+        assert_eq!(receipt.index_id(), id1());
+        assert_eq!(receipt.catalog_version().get(), 1024);
+        assert_eq!(receipt.entry_version().get(), 1024);
+        assert_eq!(receipt.command_kind(), 3);
+        assert_eq!(receipt.resulting_name().as_str(), "alpha");
+        assert_eq!(receipt.resulting_lifecycle(), IndexLifecycle::Creating);
+        assert_eq!(receipt.resulting_schema_version().get(), 1024);
+        assert_eq!(receipt.resulting_schema_sha(), &hex(F3_CORE_B_SHA)[..]);
+
+        // Independent literal expected records.
+        let mut meta_body = body_of(&hex(F3_META1));
+        meta_body[32..40].copy_from_slice(&1024u64.to_be_bytes());
+        let expected_meta = qcat(1, &meta_body);
+        let expected_index = qcat(
+            2,
+            &f3_index_body(1, "alpha", 1, 1024, 1024, &hex(F3_CORE_B_SHA), 16),
+        );
+        let mut schema_body = body_of(&hex(F3_SCHEMA2));
+        schema_body[24..32].copy_from_slice(&1024u64.to_be_bytes());
+        let expected_schema = qcat(4, &schema_body);
+        let digest = f4_command_digest(0x72, 3, &f4_replace_body(1, 1023, descriptor_b.bytes()));
+        let expected_receipt = qcat(
+            5,
+            &f3_receipt_body(F3ReceiptSpec {
+                op_byte: 0x72,
+                kind: 3,
+                digest: &digest,
+                catalog_version: 1024,
+                id: 1,
+                name: "alpha",
+                lifecycle: 1,
+                sv: 1024,
+                sha: &hex(F3_CORE_B_SHA),
+            }),
+        );
+        assert_eq!(kv.raw(F3_M).unwrap(), expected_meta, "U02b meta bytes");
+        assert_eq!(kv.raw(F3_I1).unwrap(), expected_index, "U02b index bytes");
+        assert_eq!(
+            kv.raw(&f3_schema_key(1, 1024)).unwrap(),
+            expected_schema,
+            "U02b schema1024 bytes"
+        );
+        assert_eq!(
+            kv.raw(&f3_op_key(0x72)).unwrap(),
+            expected_receipt,
+            "U02b receipt bytes"
+        );
+
+        // Exact delta: M, I1, S1024, O72 written; nothing deleted or added.
+        let (after_revision, after) = kv.snapshot();
+        assert_eq!(after_revision, before_revision + 1);
+        let written: BTreeSet<Vec<u8>> = [
+            F3_M.to_vec(),
+            F3_I1.to_vec(),
+            f3_schema_key(1, 1024),
+            f3_op_key(0x72),
+        ]
+        .into_iter()
+        .collect();
+        let after_meta = after.get(F3_M).unwrap();
+        for (key, record) in &after {
+            match before.1.get(key) {
+                Some(previous) => {
+                    assert_eq!(record.lease, 0);
+                    assert_eq!(record.create_revision, previous.create_revision);
+                    if written.contains(key) {
+                        assert_eq!(record.mod_revision, after_meta.mod_revision);
+                        assert_eq!(record.version, previous.version + 1);
+                    } else {
+                        assert_eq!(record, previous, "unexpected change {key:?}");
+                    }
+                }
+                None => {
+                    assert!(written.contains(key), "unexpected add {key:?}");
+                    assert_eq!(record.create_revision, record.mod_revision);
+                    assert_eq!(record.version, 1);
+                }
+            }
+        }
+        // Historical schema records are retained byte-identically.
+        assert_eq!(
+            kv.raw(&f3_schema_key(1, 1)).unwrap(),
+            hex(F3_SCHEMA1),
+            "v1 retained"
+        );
+        assert_eq!(
+            *(after.get(&f3_schema_key(1, 1023)).unwrap()),
+            *before.1.get(&f3_schema_key(1, 1023)).unwrap(),
+            "v1023 retained"
+        );
+
+        // Fresh view + typed schema reads.
+        let fresh = catalog.view().await.expect("view");
+        assert_eq!(fresh.catalog_version().get(), 1024);
+        let current = catalog
+            .get_schema(&fresh, id1(), SchemaVersion::new(1024).unwrap())
+            .await
+            .expect("current")
+            .expect("present");
+        assert_eq!(current.bytes(), descriptor_b.bytes());
+        assert_eq!(current.sha(), descriptor_b.sha());
+        let reconstructed = current.to_schema().unwrap();
+        assert_eq!(reconstructed.field_count(), 1);
+        assert_eq!(
+            reconstructed.fields().next().unwrap().field_type,
+            FieldType::U64,
+            "reconstructed B"
+        );
+        let previous = catalog
+            .get_schema(&fresh, id1(), SchemaVersion::new(1).unwrap())
+            .await
+            .expect("v1")
+            .expect("present");
+        assert_eq!(previous.bytes(), descriptor_a.bytes());
+        let stored = catalog
+            .get_receipt(&fresh, op(0x72))
+            .await
+            .expect("receipt")
+            .expect("present");
+        assert_eq!(stored, receipt);
+
+        // ---- U02c: replay at the cap is idempotent; a further replace is capped ----
+        let snapshot = kv.snapshot();
+        let replay = catalog
+            .replace_schema(
+                op(0x72),
+                id1(),
+                EntryVersion::new(1023).unwrap(),
+                &simple_schema_u64(),
+            )
+            .await
+            .expect("U02c replay");
+        assert_eq!(replay, receipt, "U02c exact receipt");
+        assert_eq!(kv.snapshot(), snapshot, "U02c replay writes nothing");
+        let capped = catalog
+            .replace_schema(
+                op(0x73),
+                id1(),
+                EntryVersion::new(1024).unwrap(),
+                &simple_schema(),
+            )
+            .await;
+        assert_eq!(capped.unwrap_err(), CatalogError::LimitExceeded, "U02c cap");
+        assert_eq!(kv.snapshot(), snapshot, "U02c cap writes nothing");
+        assert!(kv.raw(&f3_op_key(0x73)).is_none());
+        assert!(kv.raw(&f3_schema_key(1, 1025)).is_none());
+    }
+
+    // ---- U02d: precedence — stale, then no-op, both before the cap ----
+    {
+        let (mut catalog, kv) = f4_schema_cap_fixture(1024).await;
+        let before = kv.snapshot();
+        let txns = kv.txn_count();
+        assert_eq!(
+            catalog
+                .replace_schema(
+                    op(0x74),
+                    id1(),
+                    EntryVersion::new(1023).unwrap(),
+                    &simple_schema_u64(),
+                )
+                .await
+                .unwrap_err(),
+            CatalogError::StaleEntry,
+            "U02d stale precedes the cap"
+        );
+        assert_eq!(
+            catalog
+                .replace_schema(
+                    op(0x75),
+                    id1(),
+                    EntryVersion::new(1024).unwrap(),
+                    &simple_schema(),
+                )
+                .await
+                .unwrap_err(),
+            CatalogError::InvalidInput,
+            "U02d identical descriptor is a no-op"
+        );
+        assert_eq!(kv.txn_count(), txns);
+        assert_eq!(kv.snapshot(), before);
+        assert!(kv.raw(&f3_op_key(0x74)).is_none());
+        assert!(kv.raw(&f3_op_key(0x75)).is_none());
     }
 }

@@ -19,8 +19,8 @@ use quervant_core::contract::schema::{FieldDefinition, FieldOptions, PostingsDet
 use quervant_core::contract::value::FieldType;
 
 use quervant_distributed::catalog::{
-    CatalogError, ClusterId, EntryVersion, EtcdCatalog, IndexId, IndexLifecycle, IndexName,
-    OperationId, RoutingTopology, SchemaVersion,
+    CatalogError, ClusterId, EntryVersion, EtcdCatalog, IndexId, IndexLifecycle, IndexMetadata,
+    IndexName, OperationId, SchemaVersion,
 };
 
 use fixture::{EtcdFixture, RawRecord, RawSnapshot};
@@ -435,26 +435,56 @@ fn assert_delta(
     }
 }
 
-/// Literal fixed routing oracle for shard count 16.
-fn assert_route(cid: ClusterId, index: IndexId, key: &str, expected: u32) {
-    let topology = RoutingTopology::new(16).unwrap();
-    let document = DocumentKey::new(key).unwrap();
-    let shard = topology.route(cid, index, &document);
-    assert_eq!(shard.shard(), expected, "literal route for {key:?}");
-    assert_eq!(shard.cluster(), cid);
-    assert_eq!(shard.index(), index);
+/// Literal routing oracle bound to the ACTUAL admitted catalog metadata.
+fn assert_route_table(metadata: &IndexMetadata, cid: ClusterId, index: IndexId) {
+    assert_eq!(metadata.cluster_id(), cid, "admitted cluster");
+    assert_eq!(metadata.index_id(), index, "admitted index id");
+    let topology = metadata.routing();
+    assert_eq!(topology.shard_count(), 16, "stored shard count");
+    assert_eq!(topology.hash_tag(), 1, "stored hash tag");
+    assert_eq!(topology.routing_version(), 1, "stored routing version");
+    let long = "x".repeat(1024);
+    for (key, expected) in [
+        ("a", 10u32),
+        ("abc", 10),
+        ("quervant", 8),
+        ("A", 9),
+        (" a ", 12),
+        ("\u{00e9}", 3),
+        ("e\u{0301}", 2),
+        (long.as_str(), 0),
+    ] {
+        let document = DocumentKey::new(key).unwrap();
+        let shard = topology.route(cid, index, &document);
+        assert_eq!(shard.shard(), expected, "literal route for {key:?}");
+        assert_eq!(shard.cluster(), cid);
+        assert_eq!(shard.index(), index);
+    }
 }
 
-fn assert_route_table(cid: ClusterId, index: IndexId) {
-    assert_route(cid, index, "a", 10);
-    assert_route(cid, index, "abc", 10);
-    assert_route(cid, index, "quervant", 8);
-    assert_route(cid, index, "A", 9);
-    assert_route(cid, index, " a ", 12);
-    assert_route(cid, index, "\u{00e9}", 3);
-    assert_route(cid, index, "e\u{0301}", 2);
-    let long = "x".repeat(1024);
-    assert_route(cid, index, &long, 0);
+/// Assert the typed current descriptor of an entry against the expected schema.
+fn assert_entry_schema(
+    entry: &quervant_distributed::catalog::CatalogEntry,
+    expected: &Schema,
+    expected_bytes: &[u8],
+    expected_sha: &[u8],
+    label: &str,
+) {
+    assert_eq!(
+        entry.schema().bytes(),
+        expected_bytes,
+        "{label}: descriptor bytes"
+    );
+    assert_eq!(
+        entry.schema().sha(),
+        expected_sha,
+        "{label}: descriptor sha"
+    );
+    assert_eq!(
+        entry.schema().to_schema().expect("reconstruct"),
+        *expected,
+        "{label}: reconstructed core schema"
+    );
 }
 
 // ===========================================================================
@@ -692,11 +722,33 @@ async fn d02_r02_catalog_lifecycle_routing_schema_history_and_names() {
         .unwrap()
         .expect("alpha");
     assert_eq!(entry.metadata().index_id(), idx(1));
-    assert_route_table(cid, idx(1));
+    assert_eq!(entry.metadata().lifecycle(), IndexLifecycle::Creating);
+    assert_eq!(entry.metadata().entry_version().get(), 1);
+    assert_eq!(entry.metadata().schema_version().get(), 1);
+    assert_route_table(entry.metadata(), cid, idx(1));
+    assert_entry_schema(
+        &entry,
+        &schema_a(),
+        descriptor_a.bytes(),
+        descriptor_a.sha(),
+        "C1 alpha",
+    );
+    let stored_a = catalog
+        .get_schema(&v1, idx(1), SchemaVersion::INITIAL)
+        .await
+        .unwrap()
+        .expect("schema A");
+    assert_eq!(stored_a.bytes(), descriptor_a.bytes());
+    assert_eq!(stored_a.sha(), descriptor_a.sha());
+    assert_eq!(stored_a.to_schema().unwrap(), schema_a());
+    assert_eq!(
+        catalog.get_receipt(&v1, op(1)).await.unwrap().unwrap(),
+        created
+    );
 
     // --- create beta / id2 ---
     let before = fx.root().snapshot(CATALOG).await;
-    catalog
+    let beta_receipt = catalog
         .create(op(2), nm("beta"), &schema_a(), 16)
         .await
         .expect("beta");
@@ -714,12 +766,31 @@ async fn d02_r02_catalog_lifecycle_routing_schema_history_and_names() {
         &[],
         "R02 create beta",
     );
-    // Same key, different index => distinct qualified identity.
-    let topology = RoutingTopology::new(16).unwrap();
+    // Same key, different index => same shard number, distinct qualified id,
+    // both taken from the ACTUAL admitted metadata.
+    let v2 = catalog.view().await.expect("view");
+    let id1_meta = {
+        let e = catalog.get_by_id(&v2, idx(1)).await.unwrap().expect("id1");
+        assert_route_table(e.metadata(), cid, idx(1));
+        e.metadata().clone()
+    };
+    let id2_meta = {
+        let e = catalog.get_by_id(&v2, idx(2)).await.unwrap().expect("id2");
+        assert_route_table(e.metadata(), cid, idx(2));
+        e.metadata().clone()
+    };
     let document = DocumentKey::new("quervant").unwrap();
-    assert_ne!(
-        topology.route(cid, idx(1), &document),
-        topology.route(cid, idx(2), &document)
+    let shard1 = id1_meta.routing().route(cid, idx(1), &document);
+    let shard2 = id2_meta.routing().route(cid, idx(2), &document);
+    assert_eq!(shard1.shard(), 8);
+    assert_eq!(shard2.shard(), 8);
+    assert_ne!(shard1, shard2, "distinct qualified shard identities");
+    assert!(
+        catalog
+            .get_by_name(&v1, &nm("beta"))
+            .await
+            .unwrap()
+            .is_none()
     );
 
     // --- rename alpha -> gamma ---
@@ -747,8 +818,38 @@ async fn d02_r02_catalog_lifecycle_routing_schema_history_and_names() {
     assert_eq!(renamed_index.schema_version, 1);
     assert_eq!(renamed_index.shard_count, 16);
     assert_receipt_digest(&after.records, op(3), 2, &rename_cmd_body(1, 1, "gamma"));
-    // Routing is unchanged by rename.
-    assert_route_table(cid, idx(1));
+    // Routing is unchanged by rename (actual admitted metadata at V3).
+    let v3 = catalog.view().await.expect("view");
+    let gamma_v3 = catalog
+        .get_by_id(&v3, idx(1))
+        .await
+        .unwrap()
+        .expect("gamma");
+    assert_eq!(gamma_v3.metadata().name().as_str(), "gamma");
+    assert_eq!(gamma_v3.metadata().lifecycle(), IndexLifecycle::Creating);
+    assert_eq!(gamma_v3.metadata().entry_version().get(), 3);
+    assert_eq!(gamma_v3.metadata().schema_version().get(), 1);
+    assert_route_table(gamma_v3.metadata(), cid, idx(1));
+    assert_entry_schema(
+        &gamma_v3,
+        &schema_a(),
+        descriptor_a.bytes(),
+        descriptor_a.sha(),
+        "C3 gamma",
+    );
+    let v1_alpha = catalog
+        .get_by_name(&v1, &nm("alpha"))
+        .await
+        .unwrap()
+        .expect("v1 alpha");
+    assert_eq!(v1_alpha.metadata().index_id(), idx(1));
+    assert!(
+        catalog
+            .get_by_name(&v1, &nm("gamma"))
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(
         catalog
             .get_by_name(&v1, &nm("alpha"))
@@ -756,7 +857,6 @@ async fn d02_r02_catalog_lifecycle_routing_schema_history_and_names() {
             .unwrap()
             .is_some()
     );
-    let v3 = catalog.view().await.expect("view");
     assert!(
         catalog
             .get_by_name(&v3, &nm("alpha"))
@@ -805,7 +905,60 @@ async fn d02_r02_catalog_lifecycle_routing_schema_history_and_names() {
     assert_eq!(receipt4.lifecycle, 1);
     assert_eq!(receipt4.schema_version, 2);
     assert_eq!(receipt4.schema_sha, *descriptor_b.sha());
-    assert_route_table(cid, idx(1));
+    let v4 = catalog.view().await.expect("view");
+    let v4_entry = catalog
+        .get_by_id(&v4, idx(1))
+        .await
+        .unwrap()
+        .expect("v4 id1");
+    assert_eq!(v4_entry.metadata().lifecycle(), IndexLifecycle::Creating);
+    assert_eq!(v4_entry.metadata().entry_version().get(), 4);
+    assert_eq!(v4_entry.metadata().schema_version().get(), 2);
+    assert_route_table(v4_entry.metadata(), cid, idx(1));
+    assert_entry_schema(
+        &v4_entry,
+        &schema_b(),
+        descriptor_b.bytes(),
+        descriptor_b.sha(),
+        "C4 B",
+    );
+    assert_eq!(
+        catalog
+            .get_schema(&v4, idx(1), SchemaVersion::INITIAL)
+            .await
+            .unwrap()
+            .unwrap()
+            .bytes(),
+        descriptor_a.bytes()
+    );
+    assert_eq!(
+        catalog
+            .get_schema(&v4, idx(1), SchemaVersion::new(2).unwrap())
+            .await
+            .unwrap()
+            .unwrap()
+            .bytes(),
+        descriptor_b.bytes()
+    );
+    // The held V1 view still reads A, and v2 does not exist there.
+    assert_eq!(
+        catalog
+            .get_schema(&v1, idx(1), SchemaVersion::INITIAL)
+            .await
+            .unwrap()
+            .unwrap()
+            .bytes(),
+        descriptor_a.bytes()
+    );
+    assert!(
+        catalog
+            .get_schema(&v1, idx(1), SchemaVersion::new(2).unwrap())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let schema1_after_replace = record(&after.records, &s1_key).clone();
+    let schema2_after_replace = record(&after.records, &s2_key).clone();
 
     // --- begin delete ---
     let before = fx.root().snapshot(CATALOG).await;
@@ -826,6 +979,19 @@ async fn d02_r02_catalog_lifecycle_routing_schema_history_and_names() {
         2
     );
     assert_receipt_digest(&after.records, op(5), 4, &versioned_cmd_body(1, 4));
+    let v5 = catalog.view().await.expect("view");
+    let reserved = catalog
+        .get_by_name(&v5, &nm("gamma"))
+        .await
+        .unwrap()
+        .expect("reserved");
+    assert_eq!(reserved.metadata().index_id(), idx(1));
+    assert_eq!(
+        reserved.metadata().lifecycle(),
+        IndexLifecycle::DeletingUnprovisioned
+    );
+    assert_eq!(reserved.metadata().entry_version().get(), 5);
+    assert_route_table(reserved.metadata(), cid, idx(1));
     // The reserved name still conflicts for a fresh create.
     let contested = fx.root().snapshot(CATALOG).await;
     assert_eq!(
@@ -840,7 +1006,7 @@ async fn d02_r02_catalog_lifecycle_routing_schema_history_and_names() {
 
     // --- finish delete ---
     let before = fx.root().snapshot(CATALOG).await;
-    catalog
+    let finished_receipt = catalog
         .finish_delete_unprovisioned(op(7), idx(1), begun.entry_version())
         .await
         .expect("finish");
@@ -860,9 +1026,26 @@ async fn d02_r02_catalog_lifecycle_routing_schema_history_and_names() {
     let receipt7 = receipt_fields(&record(&after.records, &op_key_bytes(op(7))).value);
     assert_eq!(receipt7.lifecycle, 3);
     assert_eq!(receipt7.schema_version, 2);
-    // Schema history and receipts survive the tombstone.
-    assert!(after.records.contains_key(&s1_key));
-    assert!(after.records.contains_key(&s2_key));
+    // Schema history is retained byte- and metadata-identically.
+    assert_eq!(*record(&after.records, &s1_key), schema1_after_replace);
+    assert_eq!(*record(&after.records, &s2_key), schema2_after_replace);
+    let v6 = catalog.view().await.expect("view");
+    let tomb6 = catalog
+        .get_by_id(&v6, idx(1))
+        .await
+        .unwrap()
+        .expect("tombstone");
+    assert_eq!(tomb6.metadata().lifecycle(), IndexLifecycle::Deleted);
+    assert_eq!(tomb6.metadata().entry_version().get(), 6);
+    assert_eq!(tomb6.metadata().schema_version().get(), 2);
+    assert_route_table(tomb6.metadata(), cid, idx(1));
+    assert!(
+        catalog
+            .get_by_name(&v6, &nm("gamma"))
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     // --- recreate gamma as id3 ---
     let before = fx.root().snapshot(CATALOG).await;
@@ -908,7 +1091,38 @@ async fn d02_r02_catalog_lifecycle_routing_schema_history_and_names() {
         .unwrap()
         .expect("gamma");
     assert_eq!(fresh.metadata().index_id(), idx(3));
-    assert_route_table(cid, idx(3));
+    assert_eq!(fresh.metadata().lifecycle(), IndexLifecycle::Creating);
+    assert_eq!(fresh.metadata().entry_version().get(), 7);
+    assert_eq!(fresh.metadata().schema_version().get(), 1);
+    assert_route_table(fresh.metadata(), cid, idx(3));
+    assert_entry_schema(
+        &fresh,
+        &schema_a(),
+        descriptor_a.bytes(),
+        descriptor_a.sha(),
+        "C7 id3",
+    );
+    // Every historical receipt is still exactly the typed returned value.
+    for (operation, expected) in [
+        (op(1), &created),
+        (op(2), &beta_receipt),
+        (op(3), &renamed),
+        (op(4), &replaced),
+        (op(5), &begun),
+        (op(7), &finished_receipt),
+        (op(8), &recreated),
+    ] {
+        assert_eq!(
+            catalog
+                .get_receipt(&v_now, operation)
+                .await
+                .unwrap()
+                .expect("receipt"),
+            *expected,
+            "historical receipt {operation}"
+        );
+    }
+    assert!(catalog.get_receipt(&v_now, op(6)).await.unwrap().is_none());
 
     // No non-catalog keys were written under the parent namespace.
     let parent = fx.root().snapshot(b"/quervant/v1/").await;
@@ -1411,8 +1625,8 @@ async fn d02_r05_receipts_replay_exactly_and_detect_changed_commands() {
     );
 
     fx.finish().await;
-    fixture::emit_parent_pass("R05");
     fx2.finish().await;
+    fixture::emit_parent_pass("R05");
 }
 
 // ===========================================================================
@@ -2310,8 +2524,63 @@ async fn d02_r08_abrupt_restart_preserves_catalog_and_replay() {
         .await
         .unwrap();
 
+    let typed = [
+        create.clone(),
+        rename.clone(),
+        replace.clone(),
+        gamma.clone(),
+        begun.clone(),
+        finished.clone(),
+    ];
     let snapshot = fx.root().snapshot(CATALOG).await;
     let view_before = catalog.view().await.expect("view");
+    // Exact pre-crash typed state that must survive the restart.
+    {
+        let id1 = catalog
+            .get_by_id(&view_before, idx(1))
+            .await
+            .unwrap()
+            .expect("id1");
+        assert_eq!(id1.metadata().name().as_str(), "beta");
+        assert_eq!(id1.metadata().lifecycle(), IndexLifecycle::Creating);
+        assert_eq!(id1.metadata().entry_version().get(), 3);
+        assert_eq!(id1.metadata().schema_version().get(), 2);
+        assert_route_table(id1.metadata(), cid, idx(1));
+        let id2 = catalog
+            .get_by_id(&view_before, idx(2))
+            .await
+            .unwrap()
+            .expect("id2");
+        assert_eq!(id2.metadata().name().as_str(), "gamma");
+        assert_eq!(id2.metadata().lifecycle(), IndexLifecycle::Deleted);
+        assert_eq!(id2.metadata().entry_version().get(), 6);
+        assert_eq!(id2.metadata().schema_version().get(), 1);
+        assert_route_table(id2.metadata(), cid, idx(2));
+        // ID1 history: v1 is the simple schema, v2 is B.
+        let a = catalog
+            .get_schema(&view_before, idx(1), SchemaVersion::INITIAL)
+            .await
+            .unwrap()
+            .expect("v1");
+        let b = catalog
+            .get_schema(&view_before, idx(1), SchemaVersion::new(2).unwrap())
+            .await
+            .unwrap()
+            .expect("v2");
+        assert_eq!(a.to_schema().unwrap(), schema_simple());
+        assert_eq!(b.to_schema().unwrap(), schema_b());
+        for (operation, expected) in (1..=6u8).zip(typed.iter()) {
+            assert_eq!(
+                catalog
+                    .get_receipt(&view_before, op(operation))
+                    .await
+                    .unwrap()
+                    .expect("receipt"),
+                *expected,
+                "pre-crash receipt {operation}"
+            );
+        }
+    }
     let native = fx.native_id();
     let pid1 = fx.child_pid().expect("pid");
     let mut receipts: Vec<Vec<u8>> = Vec::new();
@@ -2324,6 +2593,7 @@ async fn d02_r08_abrupt_restart_preserves_catalog_and_replay() {
                 .value,
         );
     }
+
     drop(catalog);
 
     // Abrupt kill + restart on the same data directory.
@@ -2375,11 +2645,38 @@ async fn d02_r08_abrupt_restart_preserves_catalog_and_replay() {
         .expect("v2");
     assert_ne!(v1.bytes(), v2.bytes());
     assert_eq!(
+        v1.to_schema().unwrap(),
+        schema_simple(),
+        "historical schema is the simple schema after restart"
+    );
+    assert_eq!(
         v2.to_schema().unwrap(),
         schema_b(),
         "current schema is B after restart"
     );
-    assert_route_table(cid, idx(1));
+    // Both the held and the fresh view return the exact typed receipts.
+    for (operation, expected) in (1..=6u8).zip(typed.iter()) {
+        assert_eq!(
+            reopened
+                .get_receipt(&view_before, op(operation))
+                .await
+                .unwrap()
+                .expect("held"),
+            *expected,
+            "held-view receipt {operation}"
+        );
+        assert_eq!(
+            reopened
+                .get_receipt(&fresh, op(operation))
+                .await
+                .unwrap()
+                .expect("fresh"),
+            *expected,
+            "fresh-view receipt {operation}"
+        );
+    }
+    assert_route_table(current.metadata(), cid, idx(1));
+    assert_route_table(tomb.metadata(), cid, idx(2));
     for (index, raw) in receipts.iter().enumerate() {
         let n = u8::try_from(index + 1).unwrap();
         assert_eq!(
@@ -2413,20 +2710,44 @@ async fn d02_r08_abrupt_restart_preserves_catalog_and_replay() {
 
     // Exact replay allocates nothing; the next create takes id3.
     let version_before = reopened.view().await.unwrap().catalog_version().get();
+    let before_replay = fx.root().snapshot(CATALOG).await;
     let replay = reopened
         .create(op(1), nm("alpha"), &schema_simple(), 16)
         .await
         .expect("replay");
+    assert_unchanged(
+        &fx.root().snapshot(CATALOG).await,
+        &before_replay,
+        "R08 replay",
+    );
     assert_eq!(replay, create);
     assert_eq!(
         reopened.view().await.unwrap().catalog_version().get(),
         version_before
     );
+    let before_next = fx.root().snapshot(CATALOG).await;
     let next = reopened
         .create(op(7), nm("epsilon"), &schema_simple(), 16)
         .await
         .expect("next");
     assert_eq!(next.index_id(), idx(3));
+    assert_eq!(next.catalog_version().get(), 7);
+    let after_next = fx.root().snapshot(CATALOG).await;
+    assert_delta(
+        &before_next,
+        &after_next,
+        &[
+            META_KEY,
+            &index_key_bytes(idx(3)),
+            &name_key_bytes(&nm("epsilon")),
+            &schema_key_bytes(idx(3), SchemaVersion::INITIAL),
+            &op_key_bytes(op(7)),
+        ],
+        &[],
+        "R08 next index",
+    );
+    let (_, _, next_id, cv) = meta_fields(&record(&after_next.records, META_KEY).value);
+    assert_eq!((next_id, cv), (4, 7));
     assert_eq!(replace.index_id(), idx(1));
 
     fx.finish().await;

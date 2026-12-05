@@ -11,8 +11,9 @@ use quervant_distributed::catalog::selection::{
     IndexSelector, IndexSetRequest, MAX_INDEX_SELECTORS,
 };
 use quervant_distributed::catalog::{
-    CatalogVersion, ClusterId, EntryVersion, EtcdCatalogConfig, IndexId, IndexLifecycle,
-    IndexMetadata, IndexName, OperationId, RoutingTopology, SchemaDescriptor, SchemaVersion,
+    CatalogError, CatalogVersion, ClusterId, EntryVersion, EtcdCatalogConfig, IndexId,
+    IndexLifecycle, IndexMetadata, IndexName, OperationId, RoutingTopology, SchemaDescriptor,
+    SchemaVersion,
 };
 use quervant_distributed::rpc::ClientTlsMaterial;
 
@@ -50,13 +51,35 @@ fn contract_identities_are_typed_and_validated() {
     assert!(IndexName::new("Alpha").is_err());
     assert!(IndexName::new("alpha-1_beta").is_ok());
 
-    assert!(SchemaVersion::new(0).is_err());
-    assert!(SchemaVersion::new(1025).is_err());
+    // Exact typed raw boundaries: the constructor rejects out-of-range values.
     assert_eq!(
-        SchemaVersion::new(1).unwrap().checked_next().unwrap().get(),
-        2
+        SchemaVersion::new(0).unwrap_err(),
+        CatalogError::InvalidInput
     );
-    assert!(SchemaVersion::new(1024).unwrap().checked_next().is_err());
+    assert_eq!(
+        SchemaVersion::new(1025).unwrap_err(),
+        CatalogError::InvalidInput
+    );
+    assert_eq!(
+        SchemaVersion::new(u64::MAX).unwrap_err(),
+        CatalogError::InvalidInput
+    );
+    // Successor: 1 -> 2, 1023 -> 1024, and the operational cap is exhausted.
+    assert_eq!(
+        SchemaVersion::new(1).unwrap().checked_next().unwrap(),
+        SchemaVersion::new(2).unwrap()
+    );
+    assert_eq!(
+        SchemaVersion::new(1023).unwrap().checked_next().unwrap(),
+        SchemaVersion::new(1024).unwrap()
+    );
+    assert_eq!(
+        SchemaVersion::new(1024)
+            .unwrap()
+            .checked_next()
+            .unwrap_err(),
+        CatalogError::LimitExceeded
+    );
 
     assert!(EntryVersion::new(0).is_err());
     assert_eq!(CatalogVersion::new(0).get(), 0);
