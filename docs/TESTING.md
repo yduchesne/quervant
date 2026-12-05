@@ -558,3 +558,66 @@ cargo +1.98.1 test -p quervant-core --test perf06_c2_physical perf07h_i01_real_f
 The five existing F reference bodies arm the scoped H-disable guard so they keep
 asserting F's own mechanism counts. H-on/H-off parity is tested separately by the
 Q bodies. No fake adapter substitutes for the real filesystem or RustFS paths.
+
+## D01 internal RPC foundation acceptance (implemented)
+
+D01 adds the first real service/transport boundary in `quervant-distributed`, so its
+acceptance combines unit, contract and real two-process tests.
+
+- **Unit / adversarial (`U01`–`U32`)** live in inline `#[cfg(test)]` modules under
+  `crates/quervant-distributed/src/service/` and `src/rpc/`. They cover envelope and
+  capability matrices (exhaustive small-domain loops with a literal truth table),
+  binding uniqueness, exact-leaf authentication with a published SHA-256 vector,
+  the method/role table, limit validation, `grpc-timeout` parsing units and exact
+  deadline equality (paused time), permit accounting, shutdown/registration races,
+  producer spacing/queue/terminal states and redaction.
+- **Wire/contract (`W01`–`W05`) and public API** live in
+  `crates/quervant-distributed/tests/rpc_contract.rs`. Wire fixtures are hand-authored
+  literal byte arrays decoded with the generated types; expected bytes are never
+  produced by the encoder under test.
+- **Real cross-process (`N01`–`N19`)** live in
+  `crates/quervant-distributed/tests/rpc_process.rs` with support in
+  `tests/rpc/{pki,fixtures,process}.rs`. Each scenario spawns a **separate OS process**
+  running the production `RpcServer::serve` on an OS-assigned loopback port, reached
+  by the production `RpcClient` (or a raw generated stub for wire-conformance cases)
+  over real TCP with mutual TLS. PKI is generated at runtime by `rcgen`; no key
+  material is committed and no Docker/etcd/RustFS/network dependency is used.
+- The single `#[ignore]` test is `d01_child_server`, the child harness entry point
+  invoked explicitly by each parent. It is not a skipped acceptance scenario.
+- Local terminal verification runs **one** comprehensive affected-package coverage
+  execution (`cargo llvm-cov -p quervant-distributed --all-targets --all-features`)
+  with the ≥85% per-package floor, then report-only commands plus
+  `tests/qa/check_coverage.py`. Because the child is the same instrumented binary, its
+  profiles cover the server/transport modules the client-side tests do not execute;
+  `coverage-inventory.md` records the per-file rows.
+- Hosted CI owns the broad workspace default/all-feature regression. D01 runs no local
+  etcd, RustFS, cross-engine or performance campaign; there is no throughput claim.
+- D01 proves an authenticated, bounded **transport** boundary. It does not prove
+  end-to-end query transport, shard-result streaming, global merge or any W0 gate.
+
+### D01 F1 strict-lifecycle and independent-oracle additions
+
+The reviewed F1 fixup replaced two weak D01 claims with real oracles and added three
+boundary contracts. It changes no product scope, wire format or dependency.
+
+- **Independent deterministic client oracle.** The production `ProbeReader` state
+  machine is generic over its frame source, so unit cases (`f1_c01`–`f1_c25`,
+  `f1_e*`, `f1_v*`) drive the *same* implementation through a bounded scripted
+  stream of literal DTO fixtures. A test never builds an expected reply with server
+  code. Cases cover every missing/invalid/extra transition, `End`-then-extra/status/
+  EOF, exact-deadline equality (paused time, explicit poll barriers), interrupted
+  reads (`Closed`, never `Ok(None)`), and method-aware negotiation validation.
+- **Real boundary additions.** `f1_n01` proves bounded shutdown under a real stalled
+  HTTP/2 consumer (lowered windows, one-slot queue, typed sentinel, owned PID reaping,
+  no validated `End` on resume). `f1_n02` proves a cancelled *polled* read on a
+  retained production reader with real server-side permit/counter recovery.
+  `f1_n03` separates local validation from verified remote rejection at the public
+  API with zero-dispatch assertions. `f1_n04` proves authentication precedes
+  application `grpc-timeout` parsing. `f1_n05` parses actual production `tracing`
+  events captured by a bounded test-only collector installed only in the child
+  process, asserting exact field names/values and the absence of key material,
+  principal identifiers, spoofed metadata and raw status text.
+- **Ownership.** The collector is an oracle, not logging: the library still installs
+  no subscriber, and the parent harness never installs one. `tests/rpc_process.rs`
+  also bounds its whole STOP exchange (write + sentinel + reap) with one watchdog and
+  fails on stderr capture truncation instead of inspecting a prefix.

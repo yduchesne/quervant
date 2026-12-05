@@ -1,6 +1,6 @@
 # Quervant Distributed v0.2 — dependency-oriented implementation roadmap
 
-**Status:** proposed documentation/implementation plan, **no code delivered and no implementation milestone verified**. D01–D15 are **planning work-package IDs, not GitHub PR numbers**. Scope is the distributed lexical/typed engine **plus multi-index query foundation**, **not distributed joins/shuffle**, graph traversal, or ontology inference. This roadmap is subordinate to [distributed architecture register](README.md) and cross-release [ROADMAP.md](../ROADMAP.md).
+**Status:** proposed documentation/implementation plan. D01 (internal service/RPC foundation) is implemented and locally accepted; no other work package is verified. D01–D15 are **planning work-package IDs, not GitHub PR numbers**. Scope is the distributed lexical/typed engine **plus multi-index query foundation**, **not distributed joins/shuffle**, graph traversal, or ontology inference. This roadmap is subordinate to [distributed architecture register](README.md) and cross-release [ROADMAP.md](../ROADMAP.md).
 
 The [cross-subsystem integration roadmap](../INTEGRATION_ROADMAP.md) coordinates D01–D15 with standalone graph G0–G9 and future ontology work. It does **not** add graph, distributed joins or ontology to v0.2; shared manifest/IR changes require explicit ownership and requalification before overlapping PRs.
 
@@ -109,7 +109,7 @@ Native graph QGS-001–008 and ontology QOS-001–004 remain distinct standalone
 
 | Work package | Status | Evidence |
 |---|---|---|
-| D01 | PLANNED | No runtime implementation or acceptance evidence claimed by this documentation PR |
+| D01 | IMPLEMENTED — local/hosted acceptance PASS; review/merge pending | [D01-RPC-FOUNDATION.md](D01-RPC-FOUNDATION.md); [test traceability](../pr-artifacts/d01-service-rpc/test-traceability.md); [verification](../pr-artifacts/d01-service-rpc/implementation-and-verification.md). Internal `Negotiate`/`ProbeTransport` only; no query or shard-ready capability is advertised. W0 IG-01–04 remain OPEN. |
 | D02 | PLANNED | No runtime implementation or acceptance evidence claimed by this documentation PR |
 | D03 | PLANNED | No runtime implementation or acceptance evidence claimed by this documentation PR |
 | D04 | PLANNED | No runtime implementation or acceptance evidence claimed by this documentation PR |
