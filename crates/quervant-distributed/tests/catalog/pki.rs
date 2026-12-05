@@ -4,8 +4,6 @@
 //! implemented here: certificates are produced by `rcgen` (ring backend),
 //! reusing the same API the D01 fixture uses.
 
-#![allow(dead_code)]
-
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -26,8 +24,6 @@ pub struct Leaf {
 /// The catalog test PKI: one trusted CA, one untrusted CA, and named leaves.
 #[derive(Clone, Debug)]
 pub struct CatalogPki {
-    /// PKI root directory.
-    pub dir: PathBuf,
     /// Trusted CA certificate PEM path.
     pub ca: PathBuf,
     /// `localhost`/`127.0.0.1` server leaf.
@@ -186,7 +182,6 @@ pub fn generate(dir: &Path) -> CatalogPki {
     );
 
     CatalogPki {
-        dir: dir.to_path_buf(),
         ca: ca_path,
         server,
         root,

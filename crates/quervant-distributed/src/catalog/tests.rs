@@ -27,7 +27,8 @@ use super::kv::{
 use super::schema::SchemaDescriptor;
 use super::selection::{CatalogSelection, IndexSelector, IndexSetRequest, MAX_INDEX_SELECTORS};
 use super::store::{
-    CATALOG_PREFIX, Catalog, OPERATION_BUDGET, index_key, meta_key, name_key, op_key, schema_key,
+    CATALOG_PREFIX, Catalog, NAMESPACE_PREFIX, OPERATION_BUDGET, check_deadline, finish_read,
+    index_key, meta_key, name_key, op_key, schema_key, with_deadline,
 };
 use super::types::{
     CatalogError, CatalogVersion, CatalogView, ClusterId, EntryVersion, IndexId, IndexLifecycle,
@@ -170,6 +171,7 @@ struct Inner {
     compacted_before: i64,
     log: BTreeMap<Vec<u8>, Vec<Version>>,
     txns: Vec<TxnSpec>,
+    ranges: Vec<RangeSpec>,
     script: VecDeque<TxnBehavior>,
 }
 
@@ -187,6 +189,7 @@ impl MemoryKv {
                 compacted_before: 0,
                 log: BTreeMap::new(),
                 txns: Vec::new(),
+                ranges: Vec::new(),
                 script: VecDeque::new(),
             })),
         }
@@ -244,6 +247,51 @@ impl MemoryKv {
 
     fn txn_count(&self) -> usize {
         self.inner.lock().unwrap().txns.len()
+    }
+
+    /// The exact RangeSpecs recorded at each fake range invocation.
+    fn range_log(&self) -> Vec<RangeSpec> {
+        self.inner.lock().unwrap().ranges.clone()
+    }
+
+    /// Clear only the read-call log (committed data and Txn history are kept).
+    fn clear_call_log(&self) {
+        self.inner.lock().unwrap().ranges.clear();
+    }
+
+    /// Full observable MVCC state (bytes + metadata) at the current revision.
+    fn snapshot(&self) -> (i64, BTreeMap<Vec<u8>, RawRecord>) {
+        let inner = self.inner.lock().unwrap();
+        let revision = inner.revision;
+        let mut map = BTreeMap::new();
+        for (key, versions) in &inner.log {
+            if let Some(version) = current(versions, revision) {
+                map.insert(
+                    key.clone(),
+                    RawRecord {
+                        value: version.value.clone(),
+                        create_revision: version.create_rev,
+                        mod_revision: version.mod_rev,
+                        version: version.version,
+                        lease: 0,
+                    },
+                );
+            }
+        }
+        (revision, map)
+    }
+
+    /// Apply root-like raw changes atomically at ONE new revision (fixture only).
+    fn apply_changes(&self, changes: Vec<RawChange>) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.revision += 1;
+        let rev = inner.revision;
+        for change in changes {
+            match change {
+                RawChange::Put(key, value) => apply_put(&mut inner, key, value, rev),
+                RawChange::DeleteExact(key) => apply_delete(&mut inner, key, rev),
+            }
+        }
     }
 
     fn last_txn(&self) -> TxnSpec {
@@ -348,8 +396,29 @@ fn apply_delete(inner: &mut Inner, key: Vec<u8>, rev: i64) {
     }
 }
 
+/// One observable MVCC record in the independent test oracle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RawRecord {
+    value: Vec<u8>,
+    create_revision: i64,
+    mod_revision: i64,
+    version: i64,
+    lease: i64,
+}
+
+/// A root-like raw mutation used only by the test fixture.
+#[derive(Clone, Debug)]
+enum RawChange {
+    Put(Vec<u8>, Vec<u8>),
+    DeleteExact(Vec<u8>),
+}
+
 fn do_range(inner: &Inner, spec: &RangeSpec) -> Result<RangeReply, KvFailure> {
     let revision = spec.revision.unwrap_or(inner.revision);
+    if revision > inner.revision {
+        // A requested future revision is not a valid historical read.
+        return Err(KvFailure::InvalidResponse);
+    }
     if spec.revision.is_some() && revision < inner.compacted_before {
         return Err(KvFailure::Compacted);
     }
@@ -422,7 +491,8 @@ impl Kv for MemoryKv {
         spec: RangeSpec,
     ) -> Pin<Box<dyn Future<Output = Result<RangeReply, KvFailure>> + Send + 'a>> {
         let result = {
-            let inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap();
+            inner.ranges.push(spec.clone());
             do_range(&inner, &spec)
         };
         Box::pin(async move { result })
@@ -2634,8 +2704,7 @@ async fn d02_f2_u01_live_name_binding_points_to_other_allocated_id() {
     let view = catalog.view().await.unwrap();
 
     let before = kv.txn_count();
-    let inventory = kv.keys_with_prefix(super::store::CATALOG_PREFIX);
-    let revision = kv.revision();
+    let snapshot = kv.snapshot();
 
     assert_eq!(
         catalog.get_by_id(&view, id1).await.unwrap_err(),
@@ -2683,8 +2752,7 @@ async fn d02_f2_u01_live_name_binding_points_to_other_allocated_id() {
     );
     // No transaction was ever submitted and no bytes/revision changed.
     assert_eq!(kv.txn_count(), before);
-    assert_eq!(kv.revision(), revision);
-    assert_eq!(kv.keys_with_prefix(super::store::CATALOG_PREFIX), inventory);
+    assert_no_write_unchanged(&kv, &snapshot, "N-U01a");
 
     // The older good view still resolves the original association.
     let good = catalog.get_by_id(&view_good, id1).await.unwrap().unwrap();
@@ -2871,4 +2939,1141 @@ fn d02_f2_u03_endpoint_and_strict_publication_boundaries() {
         success: vec![WriteSpec::DeleteExact(vec![1])],
     };
     assert!(invalid.validate().is_err());
+}
+
+// ===========================================================================
+// D02-F2 scripted KV wrapper (finite queue, exact spec match, drop witness).
+// ===========================================================================
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Increments a shared counter exactly once when dropped.
+struct DropWitness(Arc<AtomicUsize>);
+impl Drop for DropWitness {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[derive(Clone, Debug)]
+enum RangeAction {
+    Delegate,
+    DelegateAt(tokio::time::Instant),
+    Reply(RangeReply),
+    Fail(KvFailure),
+    ReadyAt(tokio::time::Instant, Result<RangeReply, KvFailure>),
+    CaptureThenApply(Vec<RawChange>),
+    Pending,
+}
+
+#[derive(Clone, Debug)]
+enum TxnAction {
+    Delegate,
+    DelegateAt(tokio::time::Instant),
+    Reply(TxnReply),
+    Fail(KvFailure),
+    ApplyThenFail(KvFailure),
+    ReadyAt(tokio::time::Instant, Result<TxnReply, KvFailure>),
+    ApplyChangesThenDelegate(Vec<RawChange>),
+    Pending,
+}
+
+#[derive(Clone, Debug)]
+enum ScriptStep {
+    Range {
+        expected: RangeSpec,
+        action: RangeAction,
+    },
+    Txn {
+        expected: TxnSpec,
+        action: TxnAction,
+    },
+}
+
+#[derive(Clone)]
+struct ScriptKv {
+    base: MemoryKv,
+    steps: Arc<Mutex<VecDeque<ScriptStep>>>,
+    calls: Arc<Mutex<Vec<&'static str>>>,
+    dropped: Arc<AtomicUsize>,
+}
+
+impl ScriptKv {
+    fn new(base: MemoryKv, steps: Vec<ScriptStep>) -> Self {
+        Self {
+            base,
+            steps: Arc::new(Mutex::new(steps.into())),
+            calls: Arc::new(Mutex::new(Vec::new())),
+            dropped: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn assert_script_done(&self) {
+        assert!(
+            self.steps.lock().unwrap().is_empty(),
+            "unconsumed scripted steps"
+        );
+    }
+
+    fn call_count(&self) -> usize {
+        self.calls.lock().unwrap().len()
+    }
+
+    fn dropped(&self) -> usize {
+        self.dropped.load(Ordering::SeqCst)
+    }
+}
+
+fn next_step(steps: &Arc<Mutex<VecDeque<ScriptStep>>>) -> ScriptStep {
+    steps
+        .lock()
+        .unwrap()
+        .pop_front()
+        .expect("unexpected backend call beyond the finite script")
+}
+
+impl Kv for ScriptKv {
+    fn range<'a>(
+        &'a mut self,
+        spec: RangeSpec,
+    ) -> Pin<Box<dyn Future<Output = Result<RangeReply, KvFailure>> + Send + 'a>> {
+        self.calls.lock().unwrap().push("range");
+        let step = next_step(&self.steps);
+        let ScriptStep::Range { expected, action } = step else {
+            panic!("expected a Range script step");
+        };
+        assert_eq!(expected, spec, "range spec mismatch");
+        let base = self.base.clone();
+        let dropped = self.dropped.clone();
+        Box::pin(async move {
+            match action {
+                RangeAction::Delegate => {
+                    let mut b = base;
+                    b.range(spec).await
+                }
+                RangeAction::DelegateAt(at) => {
+                    tokio::time::sleep_until(at).await;
+                    let mut b = base;
+                    b.range(spec).await
+                }
+                RangeAction::Reply(reply) => Ok(reply),
+                RangeAction::Fail(failure) => Err(failure),
+                RangeAction::ReadyAt(at, result) => {
+                    tokio::time::sleep_until(at).await;
+                    result
+                }
+                RangeAction::CaptureThenApply(changes) => {
+                    let mut b = base.clone();
+                    let captured = b.range(spec).await;
+                    base.apply_changes(changes);
+                    captured
+                }
+                RangeAction::Pending => {
+                    let _witness = DropWitness(dropped);
+                    std::future::pending().await
+                }
+            }
+        })
+    }
+
+    fn txn<'a>(
+        &'a mut self,
+        spec: TxnSpec,
+    ) -> Pin<Box<dyn Future<Output = Result<TxnReply, KvFailure>> + Send + 'a>> {
+        self.calls.lock().unwrap().push("txn");
+        let step = next_step(&self.steps);
+        let ScriptStep::Txn { expected, action } = step else {
+            panic!("expected a Txn script step");
+        };
+        assert_eq!(expected, spec, "txn spec mismatch");
+        let base = self.base.clone();
+        let dropped = self.dropped.clone();
+        Box::pin(async move {
+            match action {
+                TxnAction::Delegate => {
+                    let mut b = base;
+                    b.txn(spec).await
+                }
+                TxnAction::DelegateAt(at) => {
+                    tokio::time::sleep_until(at).await;
+                    let mut b = base;
+                    b.txn(spec).await
+                }
+                TxnAction::Reply(reply) => Ok(reply),
+                TxnAction::Fail(failure) => Err(failure),
+                TxnAction::ApplyThenFail(failure) => {
+                    let mut b = base;
+                    let _ = b.txn(spec).await;
+                    Err(failure)
+                }
+                TxnAction::ReadyAt(at, result) => {
+                    tokio::time::sleep_until(at).await;
+                    result
+                }
+                TxnAction::ApplyChangesThenDelegate(changes) => {
+                    base.apply_changes(changes);
+                    let mut b = base;
+                    b.txn(spec).await
+                }
+                TxnAction::Pending => {
+                    let _witness = DropWitness(dropped);
+                    std::future::pending().await
+                }
+            }
+        })
+    }
+}
+
+// ===========================================================================
+// F-U06 — tombstone reused binding and receipt relationships.
+// ===========================================================================
+
+fn receipt_body() -> Vec<u8> {
+    body_of(&hex(RECEIPT_HEX))
+}
+
+/// Build a fresh alpha->tombstone->recreate(alpha id2) catalog at C4/next3.
+async fn tombstone_recreated() -> (Catalog<MemoryKv>, MemoryKv) {
+    let (mut catalog, kv) = bootstrapped().await;
+    let simple = simple_schema();
+    let id1 = IndexId::new(1).unwrap();
+    catalog
+        .create(op(1), name("alpha"), &simple, 16)
+        .await
+        .unwrap();
+    let begin = catalog
+        .begin_delete_unprovisioned(op(2), id1, EntryVersion::new(1).unwrap())
+        .await
+        .unwrap();
+    catalog
+        .finish_delete_unprovisioned(op(3), id1, begin.entry_version())
+        .await
+        .unwrap();
+    catalog
+        .create(op(4), name("alpha"), &simple, 16)
+        .await
+        .unwrap();
+    (catalog, kv)
+}
+
+#[tokio::test]
+async fn d02_f1_u06_tombstone_reused_binding_and_receipt_relationships() {
+    let simple = simple_schema();
+    // Positive control: tombstone readable, name resolves to the new id, and
+    // the old held view still resolves the original id1.
+    let (mut catalog, _kv) = tombstone_recreated().await;
+    let view = catalog.view().await.unwrap();
+    let id1 = IndexId::new(1).unwrap();
+    let id2 = IndexId::new(2).unwrap();
+    assert_eq!(
+        catalog
+            .get_by_id(&view, id1)
+            .await
+            .unwrap()
+            .unwrap()
+            .metadata()
+            .lifecycle(),
+        IndexLifecycle::Deleted
+    );
+    assert_eq!(
+        catalog
+            .get_by_name(&view, &name("alpha"))
+            .await
+            .unwrap()
+            .unwrap()
+            .metadata()
+            .index_id(),
+        id2
+    );
+
+    // Each corrupt reuse of the name binding, isolated in its own fixture.
+    let variants: Vec<(&str, Vec<u8>)> = vec![
+        ("wrong-name-body", name_body("beta", 2)),
+        ("foreign-cid", {
+            let mut b = name_body("alpha", 2);
+            b[..16].copy_from_slice(&[0x99; 16]);
+            b
+        }),
+        ("id-at-next", name_body("alpha", 3)),
+        ("same-tombstone-id", name_body("alpha", 1)),
+    ];
+    for (label, body) in variants {
+        let (mut catalog, kv) = tombstone_recreated().await;
+        let view = catalog.view().await.unwrap();
+        kv.overwrite(name_key(&name("alpha")), qcat(3, &body));
+        let corrupt = catalog.view().await.unwrap();
+        let before = kv.txn_count();
+        assert_eq!(
+            catalog.get_by_id(&corrupt, id1).await.unwrap_err(),
+            CatalogError::CorruptMetadata,
+            "{label}"
+        );
+        assert_eq!(
+            catalog
+                .get_by_name(&corrupt, &name("alpha"))
+                .await
+                .unwrap_err(),
+            CatalogError::CorruptMetadata,
+            "{label}"
+        );
+        assert_eq!(kv.txn_count(), before, "{label}");
+        let _ = view;
+    }
+
+    // Receipt with catalog_version 0 is corrupt even if otherwise framed.
+    let (mut catalog, kv) = created_alpha().await;
+    let mut body = receipt_body();
+    body[65..73].fill(0);
+    kv.overwrite(op_key(op(9)), qcat(5, &body));
+    let view = catalog.view().await.unwrap();
+    assert_eq!(
+        catalog.get_receipt(&view, op(9)).await.unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+
+    // Receipt referencing an unallocated index id is corrupt.
+    let (mut catalog, kv) = created_alpha().await;
+    let mut body = receipt_body();
+    body[73..81].copy_from_slice(&5u64.to_be_bytes());
+    kv.overwrite(op_key(op(8)), qcat(5, &body));
+    let view = catalog.view().await.unwrap();
+    assert_eq!(
+        catalog.get_receipt(&view, op(8)).await.unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+
+    // Receipt whose catalog version is ahead of the view is corrupt.
+    let (mut catalog, kv) = created_alpha().await;
+    let mut body = receipt_body();
+    body[65..73].copy_from_slice(&9u64.to_be_bytes());
+    kv.overwrite(op_key(op(7)), qcat(5, &body));
+    let view = catalog.view().await.unwrap();
+    assert_eq!(
+        catalog.get_receipt(&view, op(7)).await.unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    let _ = simple;
+}
+
+// ===========================================================================
+// F-U11 — open/bootstrap revision races (single pinned observation).
+// ===========================================================================
+
+#[tokio::test]
+async fn d02_f1_u11_open_bootstrap_revision_races() {
+    // (a) meta absent at R, inserted at R+1 before the diagnostic probe.
+    let base = MemoryKv::new(NATIVE);
+    let r = base.revision();
+    let steps = vec![
+        ScriptStep::Range {
+            expected: RangeSpec::exact(meta_key(), None),
+            action: RangeAction::CaptureThenApply(vec![RawChange::Put(meta_key(), hex(META_HEX))]),
+        },
+        ScriptStep::Range {
+            expected: RangeSpec::prefix(CATALOG_PREFIX, Some(r), 1),
+            action: RangeAction::Delegate,
+        },
+    ];
+    let scripted = ScriptKv::new(base.clone(), steps);
+    assert_eq!(
+        Catalog::open(scripted.clone(), cid(), NATIVE)
+            .await
+            .unwrap_err(),
+        CatalogError::NotInitialized
+    );
+    scripted.assert_script_done();
+    assert!(Catalog::open(base.clone(), cid(), NATIVE).await.is_ok());
+
+    // (b) orphan present at R, removed at R+1: still corruption at R.
+    let base = MemoryKv::new(NATIVE);
+    let orphan = b"/quervant/v1/catalog/indexes/orphan".to_vec();
+    base.seed(orphan.clone(), b"x".to_vec());
+    let r = base.revision();
+    let steps = vec![
+        ScriptStep::Range {
+            expected: RangeSpec::exact(meta_key(), None),
+            action: RangeAction::CaptureThenApply(vec![RawChange::DeleteExact(orphan)]),
+        },
+        ScriptStep::Range {
+            expected: RangeSpec::prefix(CATALOG_PREFIX, Some(r), 1),
+            action: RangeAction::Delegate,
+        },
+    ];
+    let scripted = ScriptKv::new(base, steps);
+    assert_eq!(
+        Catalog::open(scripted.clone(), cid(), NATIVE)
+            .await
+            .unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    scripted.assert_script_done();
+
+    // (c) bootstrap sees a non-empty parent namespace at R, meta appears later.
+    let base = MemoryKv::new(NATIVE);
+    base.seed(b"/quervant/v1/other/protected".to_vec(), b"x".to_vec());
+    let r = base.revision();
+    let steps = vec![
+        ScriptStep::Range {
+            expected: RangeSpec::prefix(NAMESPACE_PREFIX, None, 1),
+            action: RangeAction::CaptureThenApply(vec![RawChange::Put(meta_key(), hex(META_HEX))]),
+        },
+        ScriptStep::Range {
+            expected: RangeSpec::exact(meta_key(), Some(r)),
+            action: RangeAction::Delegate,
+        },
+    ];
+    let scripted = ScriptKv::new(base, steps);
+    assert_eq!(
+        Catalog::bootstrap_new(scripted.clone(), cid(), NATIVE)
+            .await
+            .unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    scripted.assert_script_done();
+
+    // (d) empty parent then a concurrent external insert before the CAS.
+    let base = MemoryKv::new(NATIVE);
+    let record = MetaRecord {
+        cluster_id: cid(),
+        native_etcd_id: NATIVE,
+        next_index: 1,
+        catalog_version: CatalogVersion::new(0),
+    };
+    let expected_txn = TxnSpec {
+        compares: vec![CompareSpec::PrefixVersionZero(NAMESPACE_PREFIX.to_vec())],
+        success: vec![WriteSpec::Put(meta_key(), record.encode().unwrap())],
+    };
+    let steps = vec![
+        ScriptStep::Range {
+            expected: RangeSpec::prefix(NAMESPACE_PREFIX, None, 1),
+            action: RangeAction::Delegate,
+        },
+        ScriptStep::Txn {
+            expected: expected_txn,
+            action: TxnAction::ApplyChangesThenDelegate(vec![RawChange::Put(
+                b"/quervant/v1/other".to_vec(),
+                b"x".to_vec(),
+            )]),
+        },
+    ];
+    let scripted = ScriptKv::new(base.clone(), steps);
+    assert_eq!(
+        Catalog::bootstrap_new(scripted.clone(), cid(), NATIVE)
+            .await
+            .unwrap_err(),
+        CatalogError::Conflict
+    );
+    scripted.assert_script_done();
+    // No meta was written by the losing bootstrap.
+    assert!(base.raw(&meta_key()).is_none());
+
+    // (e) confirming read fails after an acknowledged successful bootstrap.
+    let base = MemoryKv::new(NATIVE);
+    let record = MetaRecord {
+        cluster_id: cid(),
+        native_etcd_id: NATIVE,
+        next_index: 1,
+        catalog_version: CatalogVersion::new(0),
+    };
+    let expected_txn = TxnSpec {
+        compares: vec![CompareSpec::PrefixVersionZero(NAMESPACE_PREFIX.to_vec())],
+        success: vec![WriteSpec::Put(meta_key(), record.encode().unwrap())],
+    };
+    let steps = vec![
+        ScriptStep::Range {
+            expected: RangeSpec::prefix(NAMESPACE_PREFIX, None, 1),
+            action: RangeAction::Delegate,
+        },
+        ScriptStep::Txn {
+            expected: expected_txn,
+            action: TxnAction::Delegate,
+        },
+        ScriptStep::Range {
+            expected: RangeSpec::exact(meta_key(), None),
+            action: RangeAction::Fail(KvFailure::Unavailable),
+        },
+    ];
+    let scripted = ScriptKv::new(base.clone(), steps);
+    assert_eq!(
+        Catalog::bootstrap_new(scripted.clone(), cid(), NATIVE)
+            .await
+            .unwrap_err(),
+        CatalogError::BootstrapAmbiguous
+    );
+    scripted.assert_script_done();
+    // The transaction actually committed before the confirmation failed.
+    assert!(base.raw(&meta_key()).is_some());
+}
+
+// ===========================================================================
+// F-U12 — view and meta admission.
+// ===========================================================================
+
+#[tokio::test]
+async fn d02_f1_u12_view_and_meta_admission() {
+    let (mut catalog, kv) = created_alpha().await;
+    let view = catalog.view().await.unwrap();
+    let id = id1();
+
+    // Every dependent read is pinned to exactly the admitted revision.
+    kv.clear_call_log();
+    let _ = catalog.get_by_id(&view, id).await.unwrap();
+    let log = kv.range_log();
+    assert!(!log.is_empty());
+    for spec in &log {
+        assert_eq!(
+            spec.revision,
+            Some(view.revision()),
+            "unpinned dependent read"
+        );
+    }
+
+    // Foreign logical / physical identity.
+    let foreign = CatalogView::new(
+        ClusterId::from_bytes([0x99; 16]).unwrap(),
+        NATIVE,
+        view.revision(),
+        view.catalog_version(),
+    )
+    .unwrap();
+    assert_eq!(
+        catalog.get_by_id(&foreign, id).await.unwrap_err(),
+        CatalogError::WrongCluster
+    );
+    let foreign_native =
+        CatalogView::new(cid(), NATIVE + 1, view.revision(), view.catalog_version()).unwrap();
+    assert_eq!(
+        catalog.get_by_id(&foreign_native, id).await.unwrap_err(),
+        CatalogError::WrongCluster
+    );
+
+    // Wrong catalog version for the same revision.
+    let wrong_c = CatalogView::new(
+        cid(),
+        NATIVE,
+        view.revision(),
+        CatalogVersion::new(view.catalog_version().get() + 1),
+    )
+    .unwrap();
+    assert_eq!(
+        catalog.get_by_id(&wrong_c, id).await.unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+
+    // Compaction expires the pinned view; no latest fallback.
+    kv.compact_to(view.revision() + 1);
+    assert_eq!(
+        catalog.get_by_id(&view, id).await.unwrap_err(),
+        CatalogError::SnapshotExpired
+    );
+    assert!(catalog.view().await.is_ok());
+}
+
+// ===========================================================================
+// F-U13 — strict absolute deadline helper (equality, no poll on expiry).
+// ===========================================================================
+
+#[tokio::test(start_paused = true)]
+async fn d02_f1_u13_strict_deadline_helper_equality() {
+    use std::pin::Pin as StdPin;
+    use std::task::{Context, Poll};
+
+    struct Counted {
+        polls: Arc<AtomicUsize>,
+        ready: bool,
+    }
+    impl Future for Counted {
+        type Output = Result<u32, KvFailure>;
+        fn poll(self: StdPin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+            self.polls.fetch_add(1, Ordering::SeqCst);
+            if self.ready {
+                Poll::Ready(Ok(7))
+            } else {
+                Poll::Pending
+            }
+        }
+    }
+
+    let now = tokio::time::Instant::now();
+    // Already at the deadline: rejected without ever polling the inner future.
+    let polls = Arc::new(AtomicUsize::new(0));
+    let result = with_deadline(
+        now,
+        Counted {
+            polls: polls.clone(),
+            ready: true,
+        },
+    )
+    .await;
+    assert_eq!(result.unwrap_err(), KvFailure::Deadline);
+    assert_eq!(
+        polls.load(Ordering::SeqCst),
+        0,
+        "expired helper must not poll"
+    );
+
+    // Ready strictly before the deadline: success, exactly one poll.
+    let polls = Arc::new(AtomicUsize::new(0));
+    let result = with_deadline(
+        now + std::time::Duration::from_secs(5),
+        Counted {
+            polls: polls.clone(),
+            ready: true,
+        },
+    )
+    .await;
+    assert_eq!(result.unwrap(), 7);
+    assert_eq!(polls.load(Ordering::SeqCst), 1);
+
+    // Becomes ready exactly at the deadline: timeout wins (Deadline).
+    let deadline = now + std::time::Duration::from_secs(3);
+    let future = async {
+        tokio::time::sleep_until(deadline).await;
+        Ok::<u32, KvFailure>(9)
+    };
+    assert_eq!(
+        with_deadline(deadline, future).await.unwrap_err(),
+        KvFailure::Deadline
+    );
+
+    // `finish_read` withholds a ready value at/after the deadline.
+    let current = tokio::time::Instant::now();
+    assert_eq!(finish_read(current, 5).unwrap_err(), CatalogError::Deadline);
+    assert_eq!(
+        finish_read(current + std::time::Duration::from_secs(1), 5).unwrap(),
+        5
+    );
+    assert!(check_deadline(current).is_err());
+    assert!(check_deadline(current + std::time::Duration::from_secs(1)).is_ok());
+}
+
+// ===========================================================================
+// F-U14 — one absolute budget across dependent catalog calls.
+// ===========================================================================
+
+#[tokio::test(start_paused = true)]
+async fn d02_f1_u14_one_budget_across_catalog_calls() {
+    use std::time::Duration;
+    let (mut catalog, kv) = created_alpha().await;
+    let view = catalog.view().await.unwrap();
+    let id = id1();
+    let meta_rev = Some(view.revision());
+
+    // Pinned dependency arrives at +11s of a 10s budget => Deadline, 2 calls.
+    let t0 = tokio::time::Instant::now();
+    let steps = vec![
+        ScriptStep::Range {
+            expected: RangeSpec::exact(meta_key(), meta_rev),
+            action: RangeAction::DelegateAt(t0 + Duration::from_secs(6)),
+        },
+        ScriptStep::Range {
+            expected: RangeSpec::exact(index_key(id), meta_rev),
+            action: RangeAction::DelegateAt(t0 + Duration::from_secs(11)),
+        },
+    ];
+    let skv = ScriptKv::new(kv.clone(), steps);
+    let mut scripted = Catalog::new(skv.clone(), cid(), NATIVE);
+    assert_eq!(
+        scripted.get_by_id(&view, id).await.unwrap_err(),
+        CatalogError::Deadline
+    );
+    assert_eq!(
+        skv.call_count(),
+        2,
+        "no call beyond the timed-out dependency"
+    );
+    skv.assert_script_done();
+
+    // Positive control: a live entry load reads meta, index, name and schema.
+    // All four pinned dependencies complete before the absolute budget.
+    let t0 = tokio::time::Instant::now();
+    let steps = vec![
+        ScriptStep::Range {
+            expected: RangeSpec::exact(meta_key(), meta_rev),
+            action: RangeAction::DelegateAt(t0 + Duration::from_secs(1)),
+        },
+        ScriptStep::Range {
+            expected: RangeSpec::exact(index_key(id), meta_rev),
+            action: RangeAction::DelegateAt(t0 + Duration::from_secs(2)),
+        },
+        ScriptStep::Range {
+            expected: RangeSpec::exact(name_key(&name("alpha")), meta_rev),
+            action: RangeAction::DelegateAt(t0 + Duration::from_secs(3)),
+        },
+        ScriptStep::Range {
+            expected: RangeSpec::exact(schema_key(id, SchemaVersion::INITIAL), meta_rev),
+            action: RangeAction::DelegateAt(t0 + Duration::from_secs(4)),
+        },
+    ];
+    let skv = ScriptKv::new(kv.clone(), steps);
+    let mut scripted = Catalog::new(skv.clone(), cid(), NATIVE);
+    let entry = scripted
+        .get_by_id(&view, id)
+        .await
+        .expect("within budget")
+        .expect("present");
+    assert_eq!(entry.metadata().index_id(), id);
+    assert_eq!(skv.call_count(), 4);
+    skv.assert_script_done();
+
+    // A final Range that becomes ready exactly at the deadline must not be
+    // published as a success.
+    let mut probe = kv.clone();
+    let index_reply = probe
+        .range(RangeSpec::exact(index_key(id), meta_rev))
+        .await
+        .expect("index reply");
+    let t0 = tokio::time::Instant::now();
+    let steps = vec![
+        ScriptStep::Range {
+            expected: RangeSpec::exact(meta_key(), meta_rev),
+            action: RangeAction::Delegate,
+        },
+        ScriptStep::Range {
+            expected: RangeSpec::exact(index_key(id), meta_rev),
+            action: RangeAction::ReadyAt(t0 + OPERATION_BUDGET, Ok(index_reply)),
+        },
+    ];
+    let skv = ScriptKv::new(kv.clone(), steps);
+    let mut scripted = Catalog::new(skv.clone(), cid(), NATIVE);
+    assert_eq!(
+        scripted.get_by_id(&view, id).await.unwrap_err(),
+        CatalogError::Deadline,
+        "ready-at-equality must not be published"
+    );
+    assert_eq!(skv.call_count(), 2);
+    skv.assert_script_done();
+
+    // A submit-after-expiry mutation issues no Txn at all.
+    let t0 = tokio::time::Instant::now();
+    let steps = vec![
+        ScriptStep::Range {
+            expected: RangeSpec::exact(meta_key(), None),
+            action: RangeAction::DelegateAt(t0 + Duration::from_secs(1)),
+        },
+        ScriptStep::Range {
+            expected: RangeSpec::exact(op_key(op(7)), Some(view.revision())),
+            action: RangeAction::Fail(KvFailure::Deadline),
+        },
+    ];
+    let skv = ScriptKv::new(kv.clone(), steps);
+    let mut scripted = Catalog::new(skv.clone(), cid(), NATIVE);
+    let rename_result = scripted
+        .rename(op(7), id, EntryVersion::new(1).unwrap(), name("zeta"))
+        .await;
+    assert_eq!(rename_result.unwrap_err(), CatalogError::Deadline);
+    assert_eq!(skv.call_count(), 2, "no Txn after pre-send expiry");
+    skv.assert_script_done();
+}
+
+// ===========================================================================
+// F-U16 — cancelled pending backend call is owned; exact resubmission.
+// ===========================================================================
+
+fn create_txn_literal(meta_rev: i64) -> TxnSpec {
+    TxnSpec {
+        compares: vec![
+            CompareSpec::ModRevisionEq(meta_key(), meta_rev),
+            CompareSpec::ValueEq(meta_key(), hex(META_HEX)),
+            CompareSpec::VersionEq(op_key(op(1)), 0),
+            CompareSpec::VersionEq(name_key(&name("alpha")), 0),
+            CompareSpec::VersionEq(index_key(id1()), 0),
+            CompareSpec::VersionEq(schema_key(id1(), SchemaVersion::INITIAL), 0),
+        ],
+        success: vec![
+            WriteSpec::Put(meta_key(), hex(META_AFTER_CREATE_HEX)),
+            WriteSpec::Put(index_key(id1()), hex(INDEX_HEX)),
+            WriteSpec::Put(name_key(&name("alpha")), hex(NAME_HEX)),
+            WriteSpec::Put(schema_key(id1(), SchemaVersion::INITIAL), hex(SCHEMA_HEX)),
+            WriteSpec::Put(op_key(op(1)), hex(RECEIPT_HEX)),
+        ],
+    }
+}
+
+fn create_steps(base: &MemoryKv, txn_action: TxnAction) -> Vec<ScriptStep> {
+    let r = Some(base.revision());
+    vec![
+        ScriptStep::Range {
+            expected: RangeSpec::exact(meta_key(), None),
+            action: RangeAction::Delegate,
+        },
+        ScriptStep::Range {
+            expected: RangeSpec::exact(op_key(op(1)), r),
+            action: RangeAction::Delegate,
+        },
+        ScriptStep::Range {
+            expected: RangeSpec::exact(name_key(&name("alpha")), r),
+            action: RangeAction::Delegate,
+        },
+        ScriptStep::Range {
+            expected: RangeSpec::exact(index_key(id1()), r),
+            action: RangeAction::Delegate,
+        },
+        ScriptStep::Range {
+            expected: RangeSpec::exact(schema_key(id1(), SchemaVersion::INITIAL), r),
+            action: RangeAction::Delegate,
+        },
+        ScriptStep::Txn {
+            expected: create_txn_literal(base.revision()),
+            action: txn_action,
+        },
+    ]
+}
+
+#[tokio::test(start_paused = true)]
+async fn d02_f1_u16_cancelled_pending_backend_call_is_owned() {
+    use std::time::Duration;
+    let (_catalog, kv) = bootstrapped().await;
+    let simple = simple_schema();
+
+    // Pending Txn: one invocation, dropped future increments the witness once.
+    let skv = ScriptKv::new(kv.clone(), create_steps(&kv, TxnAction::Pending));
+    let mut cat = Catalog::new(skv.clone(), cid(), NATIVE);
+    {
+        let mut fut = Box::pin(cat.create(op(1), name("alpha"), &simple, 16));
+        let polled = tokio::time::timeout(Duration::from_secs(1), &mut fut).await;
+        assert!(polled.is_err(), "mutation must stay pending");
+        assert_eq!(skv.dropped(), 0, "future still owned");
+        assert_eq!(skv.call_count(), 6, "five reads plus one pending Txn");
+        // Drop the owning boxed future (not a borrowed pin).
+        drop(fut);
+    }
+    assert_eq!(skv.dropped(), 1, "exactly one drop witness");
+    let calls = skv.call_count();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(skv.call_count(), calls, "no detached work after drop");
+    skv.assert_script_done();
+    // The pending Txn never committed anything.
+    assert!(kv.raw(&meta_key()).as_deref() == Some(hex(META_HEX).as_slice()));
+
+    // Explicit same-op resubmission on a fresh script commits exactly once.
+    let skv = ScriptKv::new(kv.clone(), create_steps(&kv, TxnAction::Delegate));
+    let mut cat = Catalog::new(skv.clone(), cid(), NATIVE);
+    let receipt = cat
+        .create(op(1), name("alpha"), &simple, 16)
+        .await
+        .expect("commit");
+    assert_eq!(receipt.index_id(), id1());
+    assert_eq!(kv.txn_count(), 2, "bootstrap + one create");
+    skv.assert_script_done();
+
+    // ApplyThenFail: the commit may have happened; exact replay adds no write.
+    let (_catalog, kv) = bootstrapped().await;
+    let skv = ScriptKv::new(
+        kv.clone(),
+        create_steps(&kv, TxnAction::ApplyThenFail(KvFailure::Deadline)),
+    );
+    let mut cat = Catalog::new(skv.clone(), cid(), NATIVE);
+    assert_eq!(
+        cat.create(op(1), name("alpha"), &simple, 16)
+            .await
+            .unwrap_err(),
+        CatalogError::AmbiguousWrite(op(1))
+    );
+    skv.assert_script_done();
+    let txn_after_uncertain = kv.txn_count();
+    let mut replay = Catalog::new(kv.clone(), cid(), NATIVE);
+    let replayed = replay
+        .create(op(1), name("alpha"), &simple, 16)
+        .await
+        .expect("replay");
+    assert_eq!(replayed.index_id(), id1());
+    assert_eq!(
+        kv.txn_count(),
+        txn_after_uncertain,
+        "replay submits no new Txn"
+    );
+
+    // A pending Range is likewise owned and dropped once.
+    let steps = vec![ScriptStep::Range {
+        expected: RangeSpec::exact(meta_key(), None),
+        action: RangeAction::Pending,
+    }];
+    let skv = ScriptKv::new(kv.clone(), steps);
+    let mut cat = Catalog::new(skv.clone(), cid(), NATIVE);
+    {
+        let mut fut = Box::pin(cat.view());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), &mut fut)
+                .await
+                .is_err()
+        );
+        assert_eq!(skv.dropped(), 0);
+        drop(fut);
+    }
+    assert_eq!(skv.dropped(), 1);
+    assert_eq!(skv.call_count(), 1);
+    skv.assert_script_done();
+}
+
+/// Compare full observable MVCC state (bytes + metadata + revision).
+fn assert_no_write_unchanged(
+    kv: &MemoryKv,
+    before: &(i64, BTreeMap<Vec<u8>, RawRecord>),
+    label: &str,
+) {
+    assert_eq!(&kv.snapshot(), before, "{label}: raw inventory changed");
+}
+
+// ===========================================================================
+// F-U15 (integration) — the response decision table through the real store,
+// for bootstrap and the shared mutation boundary.
+//
+// Each case uses a FRESH bootstrapped base so a committed sub-case cannot
+// influence the next one.
+// ===========================================================================
+
+fn meta_reply(revision: i64) -> RangeReply {
+    RangeReply {
+        native_cluster_id: NATIVE,
+        revision,
+        pairs: vec![KvPair {
+            key: meta_key(),
+            value: hex(META_HEX),
+            create_revision: revision,
+            mod_revision: revision,
+            version: 1,
+            lease: 0,
+        }],
+        more: false,
+    }
+}
+
+async fn fresh_base() -> MemoryKv {
+    let (_catalog, kv) = bootstrapped().await;
+    kv
+}
+
+/// Create steps whose first (meta) read may be answered by a literal reply.
+fn create_steps_with_meta(base: &MemoryKv, meta: RangeAction, txn: TxnAction) -> Vec<ScriptStep> {
+    let r = Some(base.revision());
+    vec![
+        ScriptStep::Range {
+            expected: RangeSpec::exact(meta_key(), None),
+            action: meta,
+        },
+        ScriptStep::Range {
+            expected: RangeSpec::exact(op_key(op(1)), r),
+            action: RangeAction::Delegate,
+        },
+        ScriptStep::Range {
+            expected: RangeSpec::exact(name_key(&name("alpha")), r),
+            action: RangeAction::Delegate,
+        },
+        ScriptStep::Range {
+            expected: RangeSpec::exact(index_key(id1()), r),
+            action: RangeAction::Delegate,
+        },
+        ScriptStep::Range {
+            expected: RangeSpec::exact(schema_key(id1(), SchemaVersion::INITIAL), r),
+            action: RangeAction::Delegate,
+        },
+        ScriptStep::Txn {
+            expected: create_txn_literal(base.revision()),
+            action: txn,
+        },
+    ]
+}
+
+async fn run_create(
+    base: MemoryKv,
+    txn: TxnAction,
+) -> Result<super::types::MutationReceipt, CatalogError> {
+    let steps = create_steps(&base, txn);
+    let skv = ScriptKv::new(base, steps);
+    let mut cat = Catalog::new(skv.clone(), cid(), NATIVE);
+    let result = cat.create(op(1), name("alpha"), &simple_schema(), 16).await;
+    skv.assert_script_done();
+    result
+}
+
+#[tokio::test(start_paused = true)]
+async fn d02_f1_u15b_txn_response_integration() {
+    use std::time::Duration;
+
+    // Verified false at R and after R: authoritative no-write Conflict.
+    for delta in [0i64, 1] {
+        let base = fresh_base().await;
+        let r = base.revision();
+        let before = base.snapshot();
+        let reply = TxnReply {
+            native_cluster_id: NATIVE,
+            revision: r + delta,
+            succeeded: false,
+        };
+        assert_eq!(
+            run_create(base.clone(), TxnAction::Reply(reply))
+                .await
+                .unwrap_err(),
+            CatalogError::Conflict,
+            "false at R+{delta}"
+        );
+        assert_no_write_unchanged(&base, &before, "false compare");
+    }
+
+    // true at R / below R / foreign / zero native: all uncertain.
+    for (label, native, delta) in [
+        ("true-at-R", NATIVE, 0i64),
+        ("true-below-R", NATIVE, -1),
+        ("foreign-native", NATIVE + 1, 1),
+        ("zero-native", 0, 1),
+    ] {
+        let base = fresh_base().await;
+        let r = base.revision();
+        let before = base.snapshot();
+        let reply = TxnReply {
+            native_cluster_id: native,
+            revision: r + delta,
+            succeeded: true,
+        };
+        assert_eq!(
+            run_create(base.clone(), TxnAction::Reply(reply))
+                .await
+                .unwrap_err(),
+            CatalogError::AmbiguousWrite(op(1)),
+            "{label}"
+        );
+        assert_no_write_unchanged(&base, &before, label);
+    }
+
+    // Backend failure after submission is ambiguous and writes nothing.
+    let base = fresh_base().await;
+    let before = base.snapshot();
+    assert_eq!(
+        run_create(base.clone(), TxnAction::Fail(KvFailure::Unavailable))
+            .await
+            .unwrap_err(),
+        CatalogError::AmbiguousWrite(op(1))
+    );
+    assert_no_write_unchanged(&base, &before, "post-submit failure");
+
+    // true strictly greater through a real delegate commits exactly once.
+    let base = fresh_base().await;
+    let before = base.snapshot();
+    let receipt = run_create(base.clone(), TxnAction::Delegate)
+        .await
+        .expect("commit");
+    assert_eq!(receipt.index_id(), id1());
+    assert_eq!(base.txn_count(), 2, "bootstrap + create");
+    assert_eq!(base.raw(&meta_key()).unwrap(), hex(META_AFTER_CREATE_HEX));
+    assert!(base.snapshot() != before, "commit must change state");
+
+    // ReadyAt: a delayed but verified success reply is accepted.
+    let base = fresh_base().await;
+    let r = base.revision();
+    let t0 = tokio::time::Instant::now();
+    let reply = TxnReply {
+        native_cluster_id: NATIVE,
+        revision: r + 1,
+        succeeded: true,
+    };
+    let receipt = run_create(
+        base,
+        TxnAction::ReadyAt(t0 + Duration::from_secs(1), Ok(reply)),
+    )
+    .await
+    .expect("delayed verified success");
+    assert_eq!(receipt.index_id(), id1());
+
+    // DelegateAt: a delayed real commit is accepted.
+    let base = fresh_base().await;
+    let t0 = tokio::time::Instant::now();
+    let receipt = run_create(base, TxnAction::DelegateAt(t0))
+        .await
+        .expect("delegated commit");
+    assert_eq!(receipt.index_id(), id1());
+
+    // A literal meta Range reply is handled exactly like a delegated read.
+    let base = fresh_base().await;
+    let r = base.revision();
+    let skv = ScriptKv::new(
+        base.clone(),
+        create_steps_with_meta(
+            &base,
+            RangeAction::Reply(meta_reply(r)),
+            TxnAction::Delegate,
+        ),
+    );
+    let mut cat = Catalog::new(skv.clone(), cid(), NATIVE);
+    assert_eq!(
+        cat.create(op(1), name("alpha"), &simple_schema(), 16)
+            .await
+            .unwrap()
+            .index_id(),
+        id1()
+    );
+    skv.assert_script_done();
+
+    // Bootstrap: verified false at the probe revision is Conflict; true at the
+    // probe revision (no advance) is uncertain, never a fabricated success.
+    let record = MetaRecord {
+        cluster_id: cid(),
+        native_etcd_id: NATIVE,
+        next_index: 1,
+        catalog_version: CatalogVersion::new(0),
+    };
+    let txn_spec = TxnSpec {
+        compares: vec![CompareSpec::PrefixVersionZero(NAMESPACE_PREFIX.to_vec())],
+        success: vec![WriteSpec::Put(meta_key(), record.encode().unwrap())],
+    };
+    for (reply, expected) in [
+        (
+            TxnReply {
+                native_cluster_id: NATIVE,
+                revision: 1,
+                succeeded: false,
+            },
+            CatalogError::Conflict,
+        ),
+        (
+            TxnReply {
+                native_cluster_id: NATIVE,
+                revision: 1,
+                succeeded: true,
+            },
+            CatalogError::BootstrapAmbiguous,
+        ),
+    ] {
+        let empty = MemoryKv::new(NATIVE);
+        let steps = vec![
+            ScriptStep::Range {
+                expected: RangeSpec::prefix(NAMESPACE_PREFIX, None, 1),
+                action: RangeAction::Delegate,
+            },
+            ScriptStep::Txn {
+                expected: txn_spec.clone(),
+                action: TxnAction::Reply(reply),
+            },
+        ];
+        let skv = ScriptKv::new(empty, steps);
+        assert_eq!(
+            Catalog::bootstrap_new(skv.clone(), cid(), NATIVE)
+                .await
+                .unwrap_err(),
+            expected
+        );
+        skv.assert_script_done();
+    }
+    // Bootstrap post-submit failure is ambiguous and writes nothing.
+    let empty = MemoryKv::new(NATIVE);
+    let before = empty.snapshot();
+    let steps = vec![
+        ScriptStep::Range {
+            expected: RangeSpec::prefix(NAMESPACE_PREFIX, None, 1),
+            action: RangeAction::Delegate,
+        },
+        ScriptStep::Txn {
+            expected: txn_spec,
+            action: TxnAction::Fail(KvFailure::PermissionDenied),
+        },
+    ];
+    let skv = ScriptKv::new(empty.clone(), steps);
+    assert_eq!(
+        Catalog::bootstrap_new(skv.clone(), cid(), NATIVE)
+            .await
+            .unwrap_err(),
+        CatalogError::BootstrapAmbiguous
+    );
+    skv.assert_script_done();
+    assert_no_write_unchanged(&empty, &before, "bootstrap post-submit failure");
 }

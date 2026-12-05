@@ -249,10 +249,17 @@ SHA-256 verified) is used:
 bash tests/etcd/run.sh
 ```
 
-This installs the pinned release into an owned temporary directory, generates
-runtime PKI, starts a single-member loopback HTTPS etcd with mTLS and RBAC,
-enables auth, and runs exactly the ten `d02_r01`–`d02_r10` parents serially.
-It is not multi-member quorum, HA, DR, ObjectStore or performance evidence.
+This installs the pinned release into an owned, pre-created temporary directory,
+generates runtime PKI, starts a single-member loopback HTTPS etcd with mTLS and
+RBAC, enables auth, and runs exactly the ten `d02_r01`–`d02_r10` parents serially.
+The ten parents own exactly **25 bounded child runs** (R05=2, R06=10, R08=2,
+R09=4, R10=2, others 1), each announced as `D02_CHILD_READY`/`D02_CHILD_REAP`
+with real PID/native/port; an independent `etcd-client` raw oracle asserts the
+actual MVCC bytes/metadata, deliberate corruption, scoped RBAC denial, negative
+TLS and restart identity. After the suite the runner independently re-parses the
+log (`validate_log`) and prints `D02_REAL_ETCD_GATE_PASS parents=10 children=25`
+only when the exact parent/child roster and libtest summary hold. It is not
+multi-member quorum, HA, DR, ObjectStore or performance evidence.
 
 ## 13. Owners and non-goals
 

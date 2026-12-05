@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Install the pinned official etcd v3.6.17 release into an owned directory
-# (D02 §9.3). No Docker, no system install, no mirrors, no floating versions.
+# Install the pinned official etcd v3.6.17 release into an owned directory.
+# No Docker, no system install, no mirrors, no floating versions.
 #
 # Usage: tests/etcd/install-fixture.sh <owned-empty-absolute-destination>
 set -euo pipefail
@@ -28,18 +28,20 @@ esac
 [ "$(uname -s)" = "Linux" ] || fail "only Linux x86_64 is qualified"
 [ "$(uname -m)" = "x86_64" ] || fail "only Linux x86_64 is qualified"
 
-for tool in curl sha256sum tar stat; do
+for tool in curl sha256sum tar stat id ls; do
   command -v "$tool" >/dev/null 2>&1 || fail "missing required tool: $tool"
 done
 
-mkdir -p "$dest"
-[ -d "$dest" ] || fail "cannot create destination"
+# The caller must pre-create an owned, empty, regular destination directory.
+[ -d "$dest" ] || fail "destination must be a pre-created directory"
+[ ! -L "$dest" ] || fail "destination must not be a symlink"
+[ "$(stat -c %u "$dest")" = "$(id -u)" ] || fail "destination must be owned by the current user"
 [ -z "$(ls -A "$dest")" ] || fail "destination must be empty"
 
 archive="$dest/$ARCHIVE"
 
 curl --fail --location --proto '=https' \
-  --connect-timeout 10 --max-time 300 \
+  --connect-timeout 10 --max-time 120 \
   --output "$archive" "$URL" || fail "download failed"
 
 actual_size="$(stat -c %s "$archive")"

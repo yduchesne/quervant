@@ -120,7 +120,7 @@ pub(crate) fn check_deadline(deadline: tokio::time::Instant) -> Result<(), KvFai
 }
 
 /// Withhold a fully computed success once the absolute budget has elapsed.
-fn finish_read<T>(deadline: tokio::time::Instant, value: T) -> CatalogResult<T> {
+pub(crate) fn finish_read<T>(deadline: tokio::time::Instant, value: T) -> CatalogResult<T> {
     check_deadline(deadline).map_err(map_kv)?;
     Ok(value)
 }

@@ -626,7 +626,12 @@ boundary contracts. It changes no product scope, wire format or dependency.
 
 `catalog_etcd` parents (`d02_r01`–`d02_r10`) are `#[ignore]` in ordinary runs and
 must be selected explicitly. `bash tests/etcd/run.sh` installs the pinned official
-etcd v3.6.17 archive (SHA-256 verified) into an owned temporary directory, generates
-runtime PKI, starts a single-member loopback HTTPS etcd with mTLS and real RBAC, and
-runs exactly the ten parents serially. Missing fixture environment when selected is a
-hard failure, never a silent skip. This is not multi-member quorum, HA or DR evidence.
+etcd v3.6.17 archive (SHA-256 verified) into an owned, pre-created temporary directory,
+generates runtime PKI, starts a single-member loopback HTTPS etcd with mTLS and real
+RBAC, and runs exactly the ten parents serially. The ten parents own exactly 25 bounded
+child runs, each emitting a real-PID `D02_CHILD_READY`/`D02_CHILD_REAP` receipt; an
+independent etcd-client raw oracle asserts actual MVCC state, injected corruption,
+scoped RBAC/TLS denial and restart identity. The runner then re-parses the log and only
+prints `D02_REAL_ETCD_GATE_PASS parents=10 children=25` when the exact roster and a
+clean libtest summary hold. Missing fixture environment when selected is a hard failure,
+never a silent skip. This is not multi-member quorum, HA or DR evidence.
