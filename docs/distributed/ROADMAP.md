@@ -110,7 +110,7 @@ Native graph QGS-001–008 and ontology QOS-001–004 remain distinct standalone
 | Work package | Status | Evidence |
 |---|---|---|
 | D01 | IMPLEMENTED — local/hosted acceptance PASS; review/merge pending | [D01-RPC-FOUNDATION.md](D01-RPC-FOUNDATION.md); [test traceability](../pr-artifacts/d01-service-rpc/test-traceability.md); [verification](../pr-artifacts/d01-service-rpc/implementation-and-verification.md). Internal `Negotiate`/`ProbeTransport` only; no query or shard-ready capability is advertised. W0 IG-01–04 remain OPEN. |
-| D02 | PLANNED | No runtime implementation or acceptance evidence claimed by this documentation PR |
+| D02 | IMPLEMENTED — local qualification complete; review/merge pending | Metadata-only etcd-backed catalog, identity/routing, schema descriptors, atomic receipts, pinned views and the real etcd acceptance job. No query, placement, writer fencing, shard publication, readiness or physical deletion is claimed. See [D02-CATALOG-TOPOLOGY.md](D02-CATALOG-TOPOLOGY.md). |
 | D03 | PLANNED | No runtime implementation or acceptance evidence claimed by this documentation PR |
 | D04 | PLANNED | No runtime implementation or acceptance evidence claimed by this documentation PR |
 | D05 | PLANNED | No runtime implementation or acceptance evidence claimed by this documentation PR |

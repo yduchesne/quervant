@@ -15,6 +15,7 @@ COMPARATIVE = ROOT / ".github" / "workflows" / "comparative-adapters.yml"
 JOB_ORDER = (
     "scope",
     "workspace",
+    "etcd-catalog",
     "rustfs",
     "benchmark-adapter-contract",
     "python-benchmark-framework",
@@ -38,6 +39,20 @@ BOUNDARY_GUARD = (
 BENCH_GUARD = (
     "if: ${{ needs.scope.outputs.scope == 'BENCHMARK' || "
     "needs.scope.outputs.scope == 'FULL' }}"
+)
+ETCD_GUARD = (
+    "if: ${{ needs.scope.result == 'success' && "
+    "(needs.scope.outputs.scope == 'RPC' || "
+    "needs.scope.outputs.scope == 'FULL') }}"
+)
+PROTOC_STEP = (
+    "      - name: Resolve pinned vendored protoc for Distributed\n"
+    "        shell: bash\n"
+    "        run: |\n"
+    "          set -euo pipefail\n"
+    "          cargo fetch --locked\n"
+    '          protoc_path="$(python3 tests/etcd/protoc-path.py)"\n'
+    '          printf \'PROTOC=%s\\n\' "$protoc_path" >> "$GITHUB_ENV"\n'
 )
 
 
@@ -190,9 +205,12 @@ class StandardWorkflowContractTests(unittest.TestCase):
 
     def test_boundary_job_guards(self) -> None:
         workflow = text()
+        etcd = job_block(workflow, "etcd-catalog")
         rustfs = job_block(workflow, "rustfs")
         adapter = job_block(workflow, "benchmark-adapter-contract")
         python = job_block(workflow, "python-benchmark-framework")
+        self.assertIn("needs: scope", etcd)
+        self.assertIn(ETCD_GUARD, etcd)
         for block, guard in (
             (rustfs, FULL_GUARD),
             (adapter, BOUNDARY_GUARD),
@@ -202,6 +220,60 @@ class StandardWorkflowContractTests(unittest.TestCase):
             self.assertIn(guard, block)
             self.assertIn("persist-credentials: false", block)
             self.assertNotIn("continue-on-error", block)
+
+    def test_qa07_etcd_catalog_job(self) -> None:
+        etcd = job_block(text(), "etcd-catalog")
+        # Exactly one required real-service invocation, no optional gating.
+        self.assertEqual(etcd.count("run: bash tests/etcd/run.sh"), 1)
+        self.assertNotIn("if: ${{ env.", etcd)
+        self.assertNotIn("continue-on-error", etcd)
+        self.assertNotIn("--ignored", etcd)
+        self.assertIn("toolchain: 1.98.1", etcd)
+        self.assertNotIn("toolchain: 1.85", etcd)
+        self.assertIn("components: clippy, rustfmt, llvm-tools-preview", etcd)
+        self.assertIn("python-version: '3.12'", etcd)
+        self.assertIn("fetch-depth: 0", etcd)
+        self.assertIn("persist-credentials: false", etcd)
+        self.assertIn(
+            "run: git diff --exit-code -- Cargo.lock ':(glob)**/Cargo.lock'", etcd
+        )
+        # No broad workspace test sweep is duplicated in this job.
+        self.assertNotIn("cargo test --locked --workspace", etcd)
+        self.assertNotIn("llvm-cov", etcd)
+
+    def test_qa08_protoc_prep_is_exact_and_ordered(self) -> None:
+        workflow = text()
+        self.assertEqual(workflow.count("name: Resolve pinned vendored protoc for Distributed"), 2)
+        for name in ("workspace", "etcd-catalog"):
+            block = job_block(workflow, name)
+            with self.subTest(job=name):
+                self.assertEqual(
+                    block.count("name: Resolve pinned vendored protoc for Distributed"), 1
+                )
+                self.assertIn(PROTOC_STEP, block)
+                protoc_at = block.index("tests/etcd/protoc-path.py")
+                # Prep must precede any Rust build/test invocation in the job.
+                for marker in (
+                    "cargo clippy",
+                    "cargo test",
+                    "cargo llvm-cov",
+                    "cargo doc",
+                    "cargo bench",
+                ):
+                    if marker in block:
+                        self.assertLess(protoc_at, block.index(marker), marker)
+                # The real etcd suite must not run inside ordinary workspace.
+                if name == "workspace":
+                    self.assertNotIn("tests/etcd/run.sh", block)
+
+    def test_etcd_job_omitted_from_docs_and_benchmark_scopes(self) -> None:
+        # Guard shape is the executable contract; assert it excludes DOCS/BENCHMARK
+        # by construction (only RPC and FULL appear).
+        etcd = job_block(text(), "etcd-catalog")
+        self.assertNotIn("'DOCS'", etcd)
+        self.assertNotIn("'BENCHMARK'", etcd)
+        self.assertIn("'RPC'", etcd)
+        self.assertIn("'FULL'", etcd)
 
     def test_rustfs_roster_is_preserved(self) -> None:
         rustfs = job_block(text(), "rustfs")
@@ -277,7 +349,7 @@ class StandardWorkflowContractTests(unittest.TestCase):
     def test_final_rust_aggregator(self) -> None:
         rust = job_block(text(), "rust")
         self.assertIn(
-            "needs: [scope, workspace, rustfs, benchmark-adapter-contract, "
+            "needs: [scope, workspace, etcd-catalog, rustfs, benchmark-adapter-contract, "
             "python-benchmark-framework]",
             rust,
         )
@@ -309,3 +381,227 @@ class StandardWorkflowContractTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ===========================================================================
+# D02-F2 real-etcd runner roster/validation contract tests.
+# ===========================================================================
+
+import subprocess
+import tempfile
+
+R_REAL_NAMES = {
+    "R01": "d02_r01_explicit_bootstrap_is_atomic_and_open_is_read_only",
+    "R02": "d02_r02_catalog_lifecycle_routing_schema_history_and_names",
+    "R03": "d02_r03_concurrent_create_never_duplicates_name_or_id",
+    "R04": "d02_r04_conflicting_entry_mutations_and_name_reservations",
+    "R05": "d02_r05_receipts_replay_exactly_and_detect_changed_commands",
+    "R06": "d02_r06_pinned_pages_compaction_and_corruption_fail_closed",
+    "R07": "d02_r07_actual_mtls_rbac_and_wrong_identity_rejection",
+    "R08": "d02_r08_abrupt_restart_preserves_catalog_and_replay",
+    "R09": "d02_r09_orphans_and_foreign_etcd_cannot_be_bootstrapped_over",
+    "R10": "d02_r10_unavailable_backend_never_returns_cached_success",
+}
+R_REAL_RUNS = {case: [(1, 1)] for case in R_REAL_NAMES}
+R_REAL_RUNS["R05"] = [(1, 1), (2, 1)]
+R_REAL_RUNS["R06"] = [(i, 1) for i in range(1, 11)]
+R_REAL_RUNS["R08"] = [(1, 1), (1, 2)]
+R_REAL_RUNS["R09"] = [(i, 1) for i in range(1, 5)]
+R_REAL_RUNS["R10"] = [(1, 1), (1, 2)]
+R_REAL_SUMMARY = (
+    "test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; "
+    "finished in 20.00s"
+)
+RUN_SCRIPT = ROOT / "tests" / "etcd" / "run.sh"
+INSTALL_SCRIPT = ROOT / "tests" / "etcd" / "install-fixture.sh"
+
+
+def real_log_lines(names=None, runs=None):
+    """Build an independently authored, literal expected real-suite log."""
+    names = names or R_REAL_NAMES
+    runs = runs or R_REAL_RUNS
+    lines = ["running 10 tests"]
+    pid = 1000
+    for case, name in names.items():
+        lines.append(f"test {name} ... ok")
+        native = 5000 + int(case[1:])
+        port = 2300 + int(case[1:])
+        for fixture, run in runs[case]:
+            pid += 1
+            lines.append(
+                f"D02_CHILD_READY case={case} fixture={fixture} run={run} "
+                f"pid={pid} native={native} port={port} version=3.6.17"
+            )
+            lines.append(
+                f"D02_CHILD_REAP case={case} fixture={fixture} run={run} "
+                f"pid={pid} native={native}"
+            )
+        lines.append(f"D02_REAL_PASS case={case}")
+    lines.append(R_REAL_SUMMARY)
+    return lines
+
+
+class D02RealRunnerValidationTests(unittest.TestCase):
+    """F-QA01..F-QA06: the runner log oracle must fail closed."""
+
+    def run_validate(self, lines):
+        text = "\n".join(lines) + "\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "real-run.log"
+            path.write_text(text, encoding="utf-8")
+            return subprocess.run(
+                ["bash", "-c", 'source tests/etcd/run.sh; validate_log "$1"', "bash", str(path)],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+
+    def assert_pass(self, lines):
+        result = self.run_validate(lines)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("D02_REAL_ETCD_GATE_PASS parents=10 children=25", result.stdout)
+
+    def assert_fail(self, lines):
+        result = self.run_validate(lines)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn("D02_REAL_ETCD_GATE_PASS", result.stdout)
+
+    # --- positive control --------------------------------------------------
+    def test_f_qa00_valid_roster_passes(self):
+        self.assert_pass(real_log_lines())
+
+    # --- F-QA01: roster/count/summary shape ---------------------------------
+    def test_f_qa01_count_and_names(self):
+        self.assert_fail(["running 0 tests", R_REAL_SUMMARY])
+        self.assert_fail([R_REAL_SUMMARY])
+        # partial roster (9 parents)
+        partial = real_log_lines()
+        self.assert_fail([line for line in partial if "R10" not in line])
+        # ten wrong parent names
+        wrong = {case: f"d02_r{case[1:]}_wrong_name" for case in R_REAL_NAMES}
+        self.assert_fail(real_log_lines(names=wrong))
+
+    # --- F-QA02: parent receipts --------------------------------------------
+    def test_f_qa02_parent_receipts(self):
+        missing = real_log_lines()
+        missing = [line for line in missing if line != "D02_REAL_PASS case=R03"]
+        self.assert_fail(missing)
+        duplicate = real_log_lines()
+        duplicate.insert(duplicate.index("D02_REAL_PASS case=R03"), "D02_REAL_PASS case=R03")
+        self.assert_fail(duplicate)
+        unknown = real_log_lines()
+        unknown.insert(len(unknown) - 1, "D02_REAL_PASS case=R99")
+        self.assert_fail(unknown)
+        duplicate_name = real_log_lines()
+        duplicate_name.insert(1, f"test {R_REAL_NAMES['R01']} ... ok")
+        self.assert_fail(duplicate_name)
+
+    # --- F-QA03: child ready/reap identity ----------------------------------
+    def test_f_qa03_child_identity(self):
+        def first(lines, prefix):
+            return next(i for i, line in enumerate(lines) if line.startswith(prefix))
+
+        missing_ready = real_log_lines()
+        del missing_ready[first(missing_ready, "D02_CHILD_READY")]
+        self.assert_fail(missing_ready)
+        missing_reap = real_log_lines()
+        del missing_reap[first(missing_reap, "D02_CHILD_REAP")]
+        self.assert_fail(missing_reap)
+        malformed = real_log_lines()
+        ready_at = first(malformed, "D02_CHILD_READY")
+        malformed[ready_at] = malformed[ready_at].replace("version=3.6.17", "version=3.5.0")
+        self.assert_fail(malformed)
+        zero_pid = real_log_lines()
+        ready_at = first(zero_pid, "D02_CHILD_READY")
+        zero_pid[ready_at] = re.sub(r"pid=\d+", "pid=0", zero_pid[ready_at], count=1)
+        self.assert_fail(zero_pid)
+        # R08 run 2 must reuse the same native/port and a distinct pid.
+        changed_native = real_log_lines()
+        for index, line in enumerate(changed_native):
+            if line.startswith("D02_CHILD_READY case=R08 fixture=1 run=2"):
+                changed_native[index] = line.replace("native=", "native=9", 1)
+        self.assert_fail(changed_native)
+        reused_pid = real_log_lines()
+        r08 = [line for line in reused_pid if line.startswith("D02_CHILD_READY case=R08")]
+        first_pid = r08[0].split("pid=")[1].split(" ")[0]
+        for index, line in enumerate(reused_pid):
+            if line.startswith("D02_CHILD_READY case=R08 fixture=1 run=2"):
+                reused_pid[index] = line.replace(
+                    f"pid={line.split('pid=')[1].split(' ')[0]}", f"pid={first_pid}"
+                )
+        self.assert_fail(reused_pid)
+
+    # --- F-QA04: exact fixture multiplicity ---------------------------------
+    def test_f_qa04_fixture_multiplicity(self):
+        r06_single = real_log_lines(
+            runs={**R_REAL_RUNS, "R06": [(1, 1)]}
+        )
+        self.assert_fail(r06_single)
+        r09_partial = real_log_lines(
+            runs={**R_REAL_RUNS, "R09": [(1, 1), (2, 1), (3, 1)]}
+        )
+        self.assert_fail(r09_partial)
+        r08_single = real_log_lines(runs={**R_REAL_RUNS, "R08": [(1, 1)]})
+        self.assert_fail(r08_single)
+
+    # --- F-QA05: libtest summary and ordering -------------------------------
+    def test_f_qa05_summary_and_ordering(self):
+        filtered = real_log_lines()
+        filtered[-1] = filtered[-1].replace("0 filtered out", "1 filtered out")
+        self.assert_fail(filtered)
+        ignored = real_log_lines()
+        ignored[-1] = ignored[-1].replace("0 ignored", "1 ignored")
+        self.assert_fail(ignored)
+        duplicate_summary = real_log_lines()
+        duplicate_summary.append(R_REAL_SUMMARY)
+        self.assert_fail(duplicate_summary)
+        extra_test = real_log_lines()
+        extra_test.insert(1, "test some_other_test ... ok")
+        self.assert_fail(extra_test)
+        # Parent pass before its required child reaps.
+        r08 = real_log_lines()
+        case_index = r08.index("D02_REAL_PASS case=R08")
+        ready_index = next(
+            i for i, line in enumerate(r08) if line.startswith("D02_CHILD_READY case=R08 fixture=1 run=2")
+        )
+        pass_line = r08.pop(case_index)
+        r08.insert(ready_index, pass_line)
+        self.assert_fail(r08)
+
+    # --- F-QA06: installer/runner structure ---------------------------------
+    def test_f_qa06_runner_structure(self):
+        install = INSTALL_SCRIPT.read_text(encoding="utf-8")
+        runner = RUN_SCRIPT.read_text(encoding="utf-8")
+        # Installer: pinned asset + bounded download + owned empty directory.
+        self.assertIn(
+            "https://github.com/etcd-io/etcd/releases/download/v${VERSION}/${ARCHIVE}", install
+        )
+        self.assertIn(
+            "5c6365e03d0c81f605458f3f9a115f6daaebca08d1fb42d3ab0f1a38fd30909c", install
+        )
+        self.assertIn("25282039", install)
+        self.assertIn("--max-time 120", install)
+        self.assertIn("[ ! -L \"$dest\" ]", install)
+        self.assertIn("must be empty", install)
+        # Runner: pinned toolchain/protoc, exact suite, tee + unconditional validation.
+        self.assertIn("set -euo pipefail", runner)
+        self.assertIn("validate_log()", runner)
+        self.assertIn("if [[ \"${BASH_SOURCE[0]}\" == \"$0\" ]]; then", runner)
+        self.assertIn("rustc 1.98.1", runner)
+        self.assertIn("libprotoc 31.1", runner)
+        self.assertIn("realpath \"$PROTOC\"", runner)
+        self.assertIn("--test catalog_etcd", runner)
+        self.assertIn("| tee \"$work/real-run.log\"", runner)
+        self.assertIn("validate_log \"$work/real-run.log\"", runner)
+        self.assertNotIn("--skip", runner)
+        # Both scripts parse.
+        for script in (INSTALL_SCRIPT, RUN_SCRIPT):
+            checked = subprocess.run(
+                ["bash", "-n", str(script)], capture_output=True, text=True, timeout=30
+            )
+            self.assertEqual(checked.returncode, 0, checked.stderr)
+        # CI still invokes the exact runner and never continues on error.
+        workflow = text()
+        self.assertIn("run: bash tests/etcd/run.sh", workflow)
+        self.assertNotIn("continue-on-error", job_block(workflow, "etcd-catalog"))

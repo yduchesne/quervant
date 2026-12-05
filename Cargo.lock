@@ -795,6 +795,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "etcd-client"
+version = "0.20.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d713f127cf89f965a6988a5a2016bdd7d87652cbffbb82c5ee7c9bbe1a29f589"
+dependencies = [
+ "http 1.5.0",
+ "prost",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tonic-build",
+ "tonic-prost",
+ "tonic-prost-build",
+ "tower",
+ "tower-service",
+]
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1804,6 +1822,7 @@ name = "quervant-distributed"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "etcd-client",
  "futures",
  "prost",
  "protoc-bin-vendored",

@@ -14,10 +14,45 @@ import check_gate
 
 JOBS = (
     "workspace",
+    "etcd-catalog",
     "rustfs",
     "benchmark-adapter-contract",
     "python-benchmark-framework",
 )
+
+# Independent literal truth table (QA04).  Deliberately hand-written and not
+# derived from ``check_gate.SELECTION`` so a production-table edit cannot make
+# its own oracle pass.
+EXPECTED_SELECTION = {
+    "DOCS": {
+        "workspace": False,
+        "etcd-catalog": False,
+        "rustfs": False,
+        "benchmark-adapter-contract": False,
+        "python-benchmark-framework": False,
+    },
+    "RPC": {
+        "workspace": True,
+        "etcd-catalog": True,
+        "rustfs": False,
+        "benchmark-adapter-contract": False,
+        "python-benchmark-framework": False,
+    },
+    "BENCHMARK": {
+        "workspace": True,
+        "etcd-catalog": False,
+        "rustfs": False,
+        "benchmark-adapter-contract": True,
+        "python-benchmark-framework": True,
+    },
+    "FULL": {
+        "workspace": True,
+        "etcd-catalog": True,
+        "rustfs": True,
+        "benchmark-adapter-contract": True,
+        "python-benchmark-framework": True,
+    },
+}
 
 
 def needs_for(scope: str, results: dict[str, str] | None = None) -> dict:
@@ -158,6 +193,60 @@ class GateTests(unittest.TestCase):
         needs["rustfs"] = {"result": "success", "outputs": {}}
         with self.assertRaises(check_gate.GateError):
             check_gate.evaluate(needs)
+
+    def test_qa04_independent_literal_table_and_roster(self) -> None:
+        # The production table must equal the hand-written oracle for the new job.
+        self.assertEqual(check_gate.SELECTION, EXPECTED_SELECTION)
+        self.assertEqual(check_gate.JOB_ORDER[0], "scope")
+        self.assertEqual(check_gate.JOB_ORDER[1:], JOBS)
+        self.assertEqual(check_gate.DEPENDENT_JOBS, JOBS)
+        for scope, row in EXPECTED_SELECTION.items():
+            with self.subTest(scope=scope):
+                self.assertEqual(set(row), set(JOBS))
+                self.assertEqual(check_gate.evaluate(needs_for(scope)), scope)
+
+    def test_qa05_etcd_selected_failures_and_missing(self) -> None:
+        for scope in ("RPC", "FULL"):
+            for result in ("failure", "cancelled", "skipped"):
+                with self.subTest(scope=scope, result=result):
+                    needs = needs_for(scope, {"etcd-catalog": result})
+                    with self.assertRaises(check_gate.GateError) as caught:
+                        check_gate.evaluate(needs)
+                    self.assertIn("etcd-catalog", str(caught.exception))
+        # Missing etcd-catalog is a hard failure for every scope.
+        for scope in check_gate.SCOPES:
+            with self.subTest(scope=scope):
+                needs = needs_for(scope)
+                del needs["etcd-catalog"]
+                with self.assertRaises(check_gate.GateError) as caught:
+                    check_gate.evaluate(needs)
+                self.assertIn("etcd-catalog", str(caught.exception))
+        # An unexpected extra job is refused regardless of scope.
+        needs = needs_for("FULL")
+        needs["etcd-evil"] = {"result": "success", "outputs": {}}
+        with self.assertRaises(check_gate.GateError):
+            check_gate.evaluate(needs)
+
+    def test_qa06_etcd_omitted_scope_must_skip(self) -> None:
+        for scope in ("DOCS", "BENCHMARK"):
+            # Skipped is the only acceptable omitted result.
+            self.assertEqual(check_gate.evaluate(needs_for(scope)), scope)
+            for result in ("success", "failure", "cancelled"):
+                with self.subTest(scope=scope, result=result):
+                    needs = needs_for(scope, {"etcd-catalog": result})
+                    with self.assertRaises(check_gate.GateError):
+                        check_gate.evaluate(needs)
+            # Malformed result and unexpected outputs also fail closed.
+            for bad in (
+                {"result": "passed", "outputs": {}},
+                {"result": "skipped", "outputs": {"scope": "DOCS"}},
+                {"result": "skipped", "extra": True},
+            ):
+                with self.subTest(scope=scope, bad=bad):
+                    needs = needs_for(scope)
+                    needs["etcd-catalog"] = bad
+                    with self.assertRaises(check_gate.GateError):
+                        check_gate.evaluate(needs)
 
 
 if __name__ == "__main__":
