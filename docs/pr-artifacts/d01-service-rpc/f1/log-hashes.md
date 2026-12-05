@@ -6,6 +6,17 @@ vetted system `sha256sum`), so `commands.md` is verifiable without committing ra
 artefacts. No key material, certificate bytes, profile files or raw traces are
 committed to the repository.
 
+Additional hosted receipts (fetched with `gh run view --log`, so their bytes are the
+GitHub CLI rendering rather than the raw runner stream; run/job IDs are authoritative):
+
+```text
+21a47da2a3bd14e0a6f31e226e40d88aaf8a49f3179bd9711ba48527be1d3f7c  ci-f1-scope.log        (run 47466135648 job 145503287977)
+f958f799f6c338a44ccc5532fca7ec3f24db3088ced21edc32bd7033c88c8d8c  ci-f1-workspace.log    (run 47466135648 job 145508965732)
+9ced0049afd1f65d3473fd0ea159ea50d8a2f7348992226909ffee12993a7128  ci-adapter-fail-run1.log (attempt 1 external 429)
+```
+
+Local receipts:
+
 ```text
 a82d362184cea53acd9178f710f0068cd93da7b80a34a126cea77d86f93991e1  p0-env.txt
 9fa83548e6559e2a195c5154f7f519932a6856ce98be2f86e10f38947170bd25  p0-tokio-timeout.txt
