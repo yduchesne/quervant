@@ -204,7 +204,7 @@ impl ControlTxn {
                     }
                 }
                 ControlCompare::ValueEq(_, value) => {
-                    if value.len() > MAX_VALUE_BYTES {
+                    if value.is_empty() || value.len() > MAX_VALUE_BYTES {
                         return Err(ControlError::CorruptMetadata);
                     }
                     total = total
@@ -246,7 +246,7 @@ impl ControlTxn {
                 .ok_or(ControlError::CorruptMetadata)?;
             match write {
                 ControlWrite::Put { value, lease, .. } => {
-                    if value.len() > MAX_VALUE_BYTES {
+                    if value.is_empty() || value.len() > MAX_VALUE_BYTES {
                         return Err(ControlError::CorruptMetadata);
                     }
                     total = total

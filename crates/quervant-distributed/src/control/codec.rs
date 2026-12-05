@@ -197,7 +197,7 @@ fn decode_common<'a>(
 ) -> ControlResult<()> {
     let found_cluster = reader.array::<16>()?;
     let found_native = reader.u64()?;
-    if found_native == 0 {
+    if found_native == 0 || found_cluster == [0u8; 16] {
         return Err(ControlError::CorruptMetadata);
     }
     if found_cluster != *cluster || found_native != native {
@@ -691,10 +691,23 @@ pub(crate) fn validate_state_structure(record: &StateRecord) -> ControlResult<()
             return Err(ControlError::CorruptMetadata);
         }
     }
-    if record.total_shards() > MAX_TOTAL_SHARDS {
-        return Err(ControlError::CorruptMetadata);
-    }
+    let mut total_shards = 0u32;
     for managed in &record.managed {
+        if managed.shard_count == 0 || managed.shard_count > MAX_TOTAL_SHARDS {
+            return Err(ControlError::CorruptMetadata);
+        }
+        if managed.routing_hash != 1 || managed.routing_version != 1 {
+            return Err(ControlError::CorruptMetadata);
+        }
+        if managed.schema_sha.iter().all(|byte| *byte == 0) {
+            return Err(ControlError::CorruptMetadata);
+        }
+        total_shards = total_shards
+            .checked_add(managed.shard_count)
+            .ok_or(ControlError::CorruptMetadata)?;
+        if total_shards > MAX_TOTAL_SHARDS {
+            return Err(ControlError::CorruptMetadata);
+        }
         if managed.shards.len() != usize::try_from(managed.shard_count).unwrap_or(usize::MAX) {
             return Err(ControlError::CorruptMetadata);
         }

@@ -440,11 +440,11 @@ impl<B: ControlBackend> Store<B> {
     }
 
     fn validate_range(&self, spec: &RangeSpec, reply: RangeReply) -> ControlResult<RangeReply> {
+        if reply.native_cluster_id == 0 || reply.revision <= 0 {
+            return Err(ControlError::Unavailable);
+        }
         if reply.native_cluster_id != self.native {
             return Err(ControlError::WrongCluster);
-        }
-        if reply.revision <= 0 {
-            return Err(ControlError::Unavailable);
         }
         if let Some(revision) = spec.revision
             && reply.revision < revision
@@ -472,7 +472,7 @@ impl<B: ControlBackend> Store<B> {
             if pair.key.is_empty() || pair.key.len() > crate::catalog::kv::MAX_KEY_BYTES {
                 return Err(ControlError::CorruptMetadata);
             }
-            if pair.value.len() > crate::catalog::kv::MAX_VALUE_BYTES {
+            if pair.value.is_empty() || pair.value.len() > crate::catalog::kv::MAX_VALUE_BYTES {
                 return Err(ControlError::CorruptMetadata);
             }
             if pair.create_revision <= 0
@@ -857,13 +857,9 @@ impl<B: ControlBackend> Store<B> {
                 },
             ],
         };
-        match self.submit(deadline, spec, revision).await {
-            Ok(CommitOutcome::Committed { .. }) => {}
-            Ok(CommitOutcome::Conflict) => return Err(ControlError::Conflict),
-            // A pre-send deadline is not an ambiguous write; every other
-            // post-invocation failure is.
-            Err(ControlError::Deadline) => return Err(ControlError::Deadline),
-            Err(_) => return Err(ControlError::AmbiguousWrite),
+        match self.submit(deadline, spec, revision).await? {
+            CommitOutcome::Committed { .. } => {}
+            CommitOutcome::Conflict => return Err(ControlError::Conflict),
         }
         // Strict confirmation: a fresh admitted snapshot must now exist.
         match self.snapshot(deadline, None, None).await {

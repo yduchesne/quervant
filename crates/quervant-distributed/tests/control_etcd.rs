@@ -4,7 +4,7 @@ mod control;
 
 use std::time::Duration;
 
-use quervant_core::contract::document::Cardinality;
+use quervant_core::contract::document::{Cardinality, DocumentKey};
 use quervant_core::contract::schema::{FieldDefinition, FieldOptions, Schema};
 use quervant_core::contract::value::FieldType;
 
@@ -133,8 +133,15 @@ async fn parent_watchdog<F>(case: &'static str, secs: u64, body: F)
 where
     F: std::future::Future<Output = ()>,
 {
-    match tokio::time::timeout(Duration::from_secs(secs), body).await {
-        Ok(()) => emit_parent_pass(case),
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+    match tokio::time::timeout_at(deadline, body).await {
+        Ok(()) => {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{case} parent watchdog"
+            );
+            emit_parent_pass(case);
+        }
         Err(_) => panic!("{case} parent watchdog"),
     }
 }
@@ -777,9 +784,17 @@ async fn d03_r04_real_raft_member_failure_quorum_loss_and_recovery() {
         }
         match coord.tick().await {
             Ok(CoordinatorTick::Acquired { term }) if term.get() >= 2 => break,
-            Ok(_) | Err(_) => {
+            Ok(CoordinatorTick::Standby | CoordinatorTick::Stable { .. } | CoordinatorTick::Changed { .. }) => {
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
+            Err(
+                ControlError::Unavailable
+                | ControlError::Deadline
+                | ControlError::LeaseUncertain
+                | ControlError::LeaseLost
+                | ControlError::NotLeader,
+            ) => tokio::time::sleep(Duration::from_millis(250)).await,
+            other => panic!("unexpected leader-loss tick: {other:?}"),
         }
     }
     let term2_state = fixture
@@ -799,7 +814,15 @@ async fn d03_r04_real_raft_member_failure_quorum_loss_and_recovery() {
     fixture
         .wait_no_quorum(remaining[0], Duration::from_secs(12))
         .await;
-    assert!(coord.tick().await.is_err(), "no quorum must fail closed");
+    match coord.tick().await {
+        Err(
+            ControlError::Unavailable
+            | ControlError::Deadline
+            | ControlError::LeaseLost
+            | ControlError::NotLeader,
+        ) => {}
+        other => panic!("unexpected no-quorum tick: {other:?}"),
+    }
 
     // Restore both stopped members and recover.
     fixture.restart_member(leader_ordinal).await;
@@ -834,7 +857,17 @@ async fn d03_r04_real_raft_member_failure_quorum_loss_and_recovery() {
         }
         match coord.tick().await {
             Ok(CoordinatorTick::Acquired { term }) if term.get() > 2 => break,
-            Ok(_) | Err(_) => tokio::time::sleep(Duration::from_millis(250)).await,
+            Ok(CoordinatorTick::Standby | CoordinatorTick::Stable { .. } | CoordinatorTick::Changed { .. }) => {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            Err(
+                ControlError::Unavailable
+                | ControlError::Deadline
+                | ControlError::LeaseUncertain
+                | ControlError::LeaseLost
+                | ControlError::NotLeader,
+            ) => tokio::time::sleep(Duration::from_millis(250)).await,
+            other => panic!("unexpected recovery tick: {other:?}"),
         }
     }
     assert_eq!(
@@ -877,6 +910,31 @@ async fn d03_r05_node_incarnation_schema_and_tombstone_reconcile() {
         .await
         .unwrap();
     coord.manage_index(index, policy_one()).await.unwrap();
+    let routed = view(&fixture, &fixture.pki.observer).await;
+    let routing = routed.managed()[0].routing();
+    let cluster = quervant_distributed::catalog::ClusterId::from_bytes([0x21; 16]).unwrap();
+    for (key, shard) in [
+        ("a", 10u32),
+        ("abc", 10),
+        ("quervant", 8),
+        ("A", 9),
+        (" a ", 12),
+        ("\u{00e9}", 3),
+        ("e\u{0301}", 2),
+    ] {
+        let document = DocumentKey::new(key).unwrap();
+        assert_eq!(
+            routing.route(cluster, index, &document).shard(),
+            shard,
+            "route for {key:?}"
+        );
+    }
+    assert_eq!(
+        routing
+            .route(cluster, index, &DocumentKey::new("x".repeat(1024)).unwrap())
+            .shard(),
+        0
+    );
     let mut old_node = node_agent(&fixture, 0, RoleMask::READER);
     assert!(
         matches!(old_node.tick().await.unwrap(), NodeTick::Registered { incarnation } if incarnation.get() == 1)

@@ -222,6 +222,11 @@ struct CoordinatorSession {
     valid_until: Instant,
 }
 
+enum AdminOutcome {
+    Unchanged,
+    Changed(AssignmentRevision),
+}
+
 pub(crate) struct CoordinatorDriver<C: Connector> {
     connector: C,
     selector: usize,
@@ -427,7 +432,6 @@ impl<C: Connector> CoordinatorDriver<C> {
         session: CoordinatorSession,
         deadline: Instant,
     ) -> ControlResult<CoordinatorTick> {
-        let op_deadline = deadline;
         let deadline = bounded(deadline, session.valid_until);
         check_deadline(deadline)?;
         let mut store = connect_store(&self.connector, self.selector, deadline).await?;
@@ -488,14 +492,18 @@ impl<C: Connector> CoordinatorDriver<C> {
                         })
                     }
                     Err(ControlError::Conflict) => {
-                        if self.still_leader(&session, op_deadline).await {
-                            self.session = Some(CoordinatorSession {
-                                term: session.term,
-                                lease_id: session.lease_id,
-                                leader_bytes: session.leader_bytes,
-                                leader_mod: session.leader_mod,
-                                valid_until,
-                            });
+                        let refreshed = CoordinatorSession {
+                            term: session.term,
+                            lease_id: session.lease_id,
+                            leader_bytes: session.leader_bytes,
+                            leader_mod: session.leader_mod,
+                            valid_until,
+                        };
+                        if self.still_leader(&refreshed, deadline).await
+                            && Instant::now() < deadline
+                            && Instant::now() < refreshed.valid_until
+                        {
+                            self.session = Some(refreshed);
                         }
                         Err(ControlError::Conflict)
                     }
@@ -602,13 +610,14 @@ impl<C: Connector> CoordinatorDriver<C> {
         &mut self,
         session: CoordinatorSession,
         deadline: Instant,
-        result: ControlResult<ChangeOutcome>,
+        result: ControlResult<AdminOutcome>,
     ) -> ControlResult<ChangeOutcome> {
         let deadline = bounded(deadline, session.valid_until);
         match result {
-            Ok(ChangeOutcome::Changed) => {
+            Ok(AdminOutcome::Changed(state_revision)) => {
                 if let Err(error) = check_committed(deadline) {
                     emit_lost(error);
+                    self.maybe_rotate(error);
                     return Err(error);
                 }
                 let term = session.term.get();
@@ -617,12 +626,14 @@ impl<C: Connector> CoordinatorDriver<C> {
                     target: TELEMETRY_TARGET,
                     event_kind = "desired_changed",
                     term = term,
+                    state_rev = state_revision.get(),
                     outcome = "committed"
                 );
                 Ok(ChangeOutcome::Changed)
             }
-            Ok(ChangeOutcome::Unchanged) => {
+            Ok(AdminOutcome::Unchanged) => {
                 if Instant::now() >= deadline {
+                    self.maybe_rotate(ControlError::Deadline);
                     return Err(ControlError::Deadline);
                 }
                 self.session = Some(session);
@@ -635,6 +646,7 @@ impl<C: Connector> CoordinatorDriver<C> {
             }
             Err(error) if keep_on_semantic(error) => {
                 if Instant::now() >= deadline {
+                    self.maybe_rotate(ControlError::Deadline);
                     return Err(ControlError::Deadline);
                 }
                 self.session = Some(session);
@@ -674,13 +686,13 @@ impl<C: Connector> CoordinatorDriver<C> {
         session: &CoordinatorSession,
         profile: NodeProfile,
         deadline: Instant,
-    ) -> ControlResult<ChangeOutcome> {
+    ) -> ControlResult<AdminOutcome> {
         let (mut store, snapshot) = self
             .prepare_admin(session, deadline, None, Some(profile.node_id()))
             .await?;
         if let Some(existing) = snapshot.state.profile(profile.node_id()) {
             if existing.profile == profile {
-                return Ok(ChangeOutcome::Unchanged);
+                return Ok(AdminOutcome::Unchanged);
             }
             return Err(ControlError::InvalidInput);
         }
@@ -700,7 +712,8 @@ impl<C: Connector> CoordinatorDriver<C> {
         state
             .profiles
             .sort_by_key(|record| record.profile.node_id());
-        state.state_rev = snapshot.state.next_state_revision()?.get();
+        let next = snapshot.state.next_state_revision()?;
+        state.state_rev = next.get();
         self.commit_state(
             &mut store,
             &snapshot,
@@ -709,7 +722,7 @@ impl<C: Connector> CoordinatorDriver<C> {
             bounded(deadline, session.valid_until),
         )
         .await?;
-        Ok(ChangeOutcome::Changed)
+        Ok(AdminOutcome::Changed(next))
     }
 
     /// Set one node's operator mode.
@@ -732,7 +745,7 @@ impl<C: Connector> CoordinatorDriver<C> {
         id: NodeId,
         mode: NodeMode,
         deadline: Instant,
-    ) -> ControlResult<ChangeOutcome> {
+    ) -> ControlResult<AdminOutcome> {
         let (mut store, snapshot) = self.prepare_admin(session, deadline, None, None).await?;
         let mut state = snapshot.state.clone();
         let record = state
@@ -741,10 +754,11 @@ impl<C: Connector> CoordinatorDriver<C> {
             .find(|record| record.profile.node_id() == id)
             .ok_or(ControlError::NotFound)?;
         if record.mode == mode {
-            return Ok(ChangeOutcome::Unchanged);
+            return Ok(AdminOutcome::Unchanged);
         }
         record.mode = mode;
-        state.state_rev = snapshot.state.next_state_revision()?.get();
+        let next = snapshot.state.next_state_revision()?;
+        state.state_rev = next.get();
         self.commit_state(
             &mut store,
             &snapshot,
@@ -753,7 +767,7 @@ impl<C: Connector> CoordinatorDriver<C> {
             bounded(deadline, session.valid_until),
         )
         .await?;
-        Ok(ChangeOutcome::Changed)
+        Ok(AdminOutcome::Changed(next))
     }
 
     /// Manage one immutable index and its fixed shards.
@@ -776,7 +790,7 @@ impl<C: Connector> CoordinatorDriver<C> {
         id: IndexId,
         policy: PlacementPolicy,
         deadline: Instant,
-    ) -> ControlResult<ChangeOutcome> {
+    ) -> ControlResult<AdminOutcome> {
         let (mut store, snapshot) = self
             .prepare_admin(session, deadline, Some(id), None)
             .await?;
@@ -794,7 +808,7 @@ impl<C: Connector> CoordinatorDriver<C> {
             if !snapshot.catalog_current(existing) {
                 return Err(ControlError::Conflict);
             }
-            return Ok(ChangeOutcome::Unchanged);
+            return Ok(AdminOutcome::Unchanged);
         }
         if snapshot.state.managed.len() >= MAX_INDEXES {
             return Err(ControlError::LimitExceeded);
@@ -828,7 +842,8 @@ impl<C: Connector> CoordinatorDriver<C> {
         let mut state = snapshot.state.clone();
         state.managed.push(record);
         state.managed.sort_by_key(|record| record.index_id);
-        state.state_rev = snapshot.state.next_state_revision()?.get();
+        let next = snapshot.state.next_state_revision()?;
+        state.state_rev = next.get();
         self.commit_state(
             &mut store,
             &snapshot,
@@ -837,7 +852,7 @@ impl<C: Connector> CoordinatorDriver<C> {
             bounded(deadline, session.valid_until),
         )
         .await?;
-        Ok(ChangeOutcome::Changed)
+        Ok(AdminOutcome::Changed(next))
     }
 
     /// Explicitly resign the current leadership.
@@ -846,20 +861,23 @@ impl<C: Connector> CoordinatorDriver<C> {
         let Some(session) = self.session.take() else {
             return Err(ControlError::NotLeader);
         };
-        let result = self.resign_inner(&session, deadline).await;
-        // Any resign result clears the local proof (never re-adopt).
+        let bound = bounded(deadline, session.valid_until);
+        let result = match self.resign_inner(&session, deadline).await {
+            Ok(_) => check_committed(bound).map(|_| ChangeOutcome::Changed),
+            Err(error) => Err(error),
+        };
         match result {
-            Ok(_) => {
-                check_committed(bounded(deadline, session.valid_until))?;
+            Ok(outcome) => {
                 tracing::info!(
                     target: TELEMETRY_TARGET,
                     event_kind = "leader_resigned",
                     term = session.term.get(),
                     outcome = "committed"
                 );
-                Ok(ChangeOutcome::Changed)
+                Ok(outcome)
             }
             Err(error) => {
+                emit_lost(error);
                 self.maybe_rotate(error);
                 Err(error)
             }
@@ -969,7 +987,7 @@ impl<C: Connector> NodeDriver<C> {
         }
         let result = self.renew_inner(session, deadline).await;
         if let Err(error) = &result {
-            emit_lost(*error);
+            emit_node_lost(*error);
             self.maybe_rotate(*error);
         }
         result
@@ -994,6 +1012,7 @@ impl<C: Connector> NodeDriver<C> {
             return Err(ControlError::InvalidInput);
         }
         if snapshot.live(self.node).is_some() {
+            check_deadline(deadline)?;
             return Ok(NodeTick::Busy);
         }
         let incarnation = match snapshot.epoch(self.node) {
@@ -1169,6 +1188,7 @@ impl<C: Connector> NodeDriver<C> {
             Ok(ChangeOutcome::Changed) => {
                 if let Err(error) = check_committed(bound) {
                     emit_node_lost(error);
+                    self.maybe_rotate(error);
                     return Err(error);
                 }
                 let incarnation = session.incarnation.get();
@@ -1184,7 +1204,8 @@ impl<C: Connector> NodeDriver<C> {
             }
             Ok(ChangeOutcome::Unchanged) => {
                 if Instant::now() >= bound {
-                    return Err(ControlError::LeaseLost);
+                    self.maybe_rotate(ControlError::Deadline);
+                    return Err(ControlError::Deadline);
                 }
                 self.session = Some(session);
                 tracing::debug!(
@@ -1196,7 +1217,8 @@ impl<C: Connector> NodeDriver<C> {
             }
             Err(error) if keep_on_semantic(error) => {
                 if Instant::now() >= bound {
-                    return Err(ControlError::LeaseLost);
+                    self.maybe_rotate(ControlError::Deadline);
+                    return Err(ControlError::Deadline);
                 }
                 self.session = Some(session);
                 Err(error)
@@ -1222,9 +1244,7 @@ impl<C: Connector> NodeDriver<C> {
         deadline: Instant,
     ) -> ControlResult<ChangeOutcome> {
         let deadline = bounded(deadline, session.valid_until);
-        if Instant::now() >= deadline {
-            return Err(ControlError::LeaseLost);
-        }
+        check_deadline(deadline)?;
         if request.incarnation() != session.incarnation {
             return Err(ControlError::StaleAssignment);
         }
@@ -1373,19 +1393,23 @@ impl<C: Connector> NodeDriver<C> {
         let Some(session) = self.session.take() else {
             return Err(ControlError::LeaseLost);
         };
-        let result = self.leave_inner(&session, deadline).await;
+        let bound = bounded(deadline, session.valid_until);
+        let result = match self.leave_inner(&session, deadline).await {
+            Ok(_) => check_committed(bound).map(|_| ChangeOutcome::Changed),
+            Err(error) => Err(error),
+        };
         match result {
-            Ok(_) => {
-                check_committed(bounded(deadline, session.valid_until))?;
+            Ok(outcome) => {
                 tracing::info!(
                     target: TELEMETRY_TARGET,
                     event_kind = "node_left",
                     node_id = self.node.get(),
                     outcome = "committed"
                 );
-                Ok(ChangeOutcome::Changed)
+                Ok(outcome)
             }
             Err(error) => {
+                emit_node_lost(error);
                 self.maybe_rotate(error);
                 Err(error)
             }
@@ -1457,6 +1481,9 @@ fn report_is_live(
     let Some(managed) = snapshot.state.managed(report.index_id) else {
         return false;
     };
+    if !snapshot.catalog_current(managed) {
+        return false;
+    }
     let Some(shard) = managed
         .shards
         .get(usize::try_from(report.shard).unwrap_or(usize::MAX))
@@ -1515,6 +1542,9 @@ fn report_action(
             } else {
                 invalid
             }
+        }
+        (None, ReaderMode::Drain, ReaderReport::Released) => {
+            Ok(ReportAction::Append(ReaderReport::Released))
         }
         (Some(ReaderReport::Bootstrapping), ReaderMode::Drain, ReaderReport::Released) => {
             Ok(ReportAction::Replace(ReaderReport::Released))

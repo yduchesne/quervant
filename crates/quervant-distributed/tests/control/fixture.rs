@@ -456,6 +456,9 @@ impl RawClient {
                 self.expected_native,
                 self.expected_member,
             )?;
+            if response.id() != id {
+                return Err(tonic::Code::DataLoss);
+            }
             Ok(response.ttl())
         };
         tokio::time::timeout(RAW_BUDGET, work)

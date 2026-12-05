@@ -158,7 +158,9 @@ Renewed results are never published after that proof expires. A no-op or pure
 read after the bound returns `Deadline`; an applied mutation whose final
 publication check crosses the bound returns `AmbiguousWrite`, and no committed
 event is emitted. Verified compare-false remains `Conflict` and is never
-retried in the same operation. Post-submit errors, malformed or foreign replies
+retried in the same operation. An active scheduler conflict re-observes the
+leader using the refreshed session and the tighter `D' = min(op, old proof,
+new proof)`, so a short renewed TTL is never restored after expiry. Post-submit errors, malformed or foreign replies
 and late acknowledgements are conservative ambiguities; state is reconciled by
 a fresh read on the next operation.
 
@@ -188,13 +190,23 @@ constraints before scoring with the ascending tuple
    the replacement reports the matching generation/digest tuple; reservations
    are retained until an exact `Released` report or membership loss.
 
+A recovered accepted report prunes reports that no longer reference a current
+managed catalog binding, a current assignment token or an applicable reader
+role/format; a no-op or invalid report preserves the complete live record,
+including stale rows. Empty values are not admitted as known records, and a
+zero native/revision range reply is `Unavailable` while a nonzero foreign native
+is `WrongCluster`.
+
 Reader observations are contextual: an exact live report is exposed only when
 the managed catalog binding is still current, the durable epoch and live
 incarnation both equal the assignment incarnation, and the configured and
 advertised roles plus core format permit a reader. An invalidated catalog
 binding, an old incarnation or a missing role/format yields `NotObserved`, not a
 stale ready claim; a draining member remains observable until an exact
-`Released`. The healthy-reader diagnostic counts only an exact eligible live
+`Released`. A live node that never observed an assignment may acknowledge an
+exact `Drain` with `Released`; this is a V-only observational release, never
+`Released` while `Assign`, and D05 must establish physical release safety before
+relying on it. The healthy-reader diagnostic counts only an exact eligible live
 `Assign` reader, so a new incarnation cannot make an old row look healthy.
 
 Exactly one transition is committed per successful step (except whole-index
@@ -251,7 +263,11 @@ across 6 parents, including two genuine restarts) and the validator prints
 `D03_REAL_ETCD_GATE_PASS parents=6 members=20`. The D02 markers and validator
 are unchanged.
 
-The corrected suite additionally exercises recoverable `run` continuation,
+The F2 continuation additionally exercises a renewed-TTL conflict bound,
+stale-report pruning on an invalidated catalog binding, exact no-op Deadline
+classification, empty/zero record admission, the unobserved-Drain release cell,
+literal QCTL command vectors, guard-race witnesses and the remaining counter
+caps. The corrected suite additionally exercises recoverable `run` continuation,
 strict old/new proof bounds and post-submit ambiguity, state/term/incarnation
 caps, contextual corruption and stale observations, exact key/lease/header
 admission, a complete R02 drain transition, an R03 independently built valid

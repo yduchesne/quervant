@@ -8,7 +8,6 @@ use std::io;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
@@ -231,7 +230,7 @@ async fn relay(
             result?;
         }
     }
-    let _ = inbound.shutdown().await;
-    let _ = outbound.shutdown().await;
+    drop(inbound);
+    drop(outbound);
     Ok(())
 }
