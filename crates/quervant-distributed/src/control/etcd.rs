@@ -14,14 +14,14 @@ use etcd_client::{
 use tonic::Code;
 
 use crate::catalog::etcd::{
-    EtcdCatalogConfig, build_get_options, connect_etcd_client, header_tuple, map_error,
-    map_get_response, txn_reply_from,
+    EtcdCatalogConfig, build_get_options, connect_etcd_client, map_error, map_get_response,
+    txn_reply_from,
 };
 use crate::catalog::kv::{Kv, KvFailure, RangeReply, RangeSpec, TxnReply, TxnSpec};
 
 use super::backend::{
-    Connector, ControlBackend, ControlCompare, ControlTxn, ControlWrite, LEASE_TTL_SECONDS,
-    LeaseReply,
+    Connector, ControlBackend, ControlCompare, ControlTxn, ControlWrite, LeaseReply,
+    checked_kv_header, validate_lease_reply,
 };
 use super::types::{ControlError, ControlResult};
 
@@ -116,25 +116,27 @@ impl EtcdControlBackend {
     }
 
     fn validate_txn_reply(response: &etcd_client::TxnResponse) -> Result<TxnReply, KvFailure> {
-        txn_reply_from(header_tuple(response.header()), response.succeeded())
+        let (native, revision) = checked_kv_header(header_tuple3(response.header()))?;
+        txn_reply_from(Some((native, revision)), response.succeeded())
     }
+}
 
-    fn validate_lease_header(
-        &self,
-        header: Option<&etcd_client::ResponseHeader>,
-    ) -> ControlResult<(u64, u64, i64)> {
-        let header = header.ok_or(ControlError::LeaseUncertain)?;
-        let native = header.cluster_id();
-        let member = header.member_id();
-        let revision = header.revision();
-        if native == 0 || member == 0 || revision <= 0 {
-            return Err(ControlError::LeaseUncertain);
-        }
-        if native != self.expected_native {
-            return Err(ControlError::WrongCluster);
-        }
-        Ok((native, member, revision))
+fn header_tuple3(header: Option<&etcd_client::ResponseHeader>) -> Option<(u64, u64, i64)> {
+    header.map(|header| (header.cluster_id(), header.member_id(), header.revision()))
+}
+
+pub(crate) fn checked_lease_header(
+    fields: Option<(u64, u64, i64)>,
+    expected_native: u64,
+) -> ControlResult<(u64, u64, i64)> {
+    let (native, member, revision) = fields.ok_or(ControlError::LeaseUncertain)?;
+    if native == 0 || member == 0 || revision <= 0 {
+        return Err(ControlError::LeaseUncertain);
     }
+    if native != expected_native {
+        return Err(ControlError::WrongCluster);
+    }
+    Ok((native, member, revision))
 }
 
 fn map_lease_error(error: &etcd_client::Error) -> ControlError {
@@ -200,6 +202,7 @@ impl Kv for EtcdControlBackend {
                 .get(spec.start.clone(), Some(options))
                 .await
                 .map_err(|error| map_error(&error))?;
+            checked_kv_header(header_tuple3(response.header()))?;
             map_get_response(&response, &spec)
         })
     }
@@ -239,19 +242,21 @@ impl ControlBackend for EtcdControlBackend {
             if !response.error().is_empty() {
                 return Err(ControlError::LeaseUncertain);
             }
-            let (native, member, revision) = self.validate_lease_header(response.header())?;
+            let (native, member, revision) =
+                checked_lease_header(header_tuple3(response.header()), self.expected_native)?;
             let id = response.id();
             let granted_ttl = response.ttl();
-            if id <= 0 || !(LEASE_TTL_SECONDS..=30).contains(&granted_ttl) {
-                return Err(ControlError::LeaseUncertain);
-            }
-            Ok(LeaseReply {
-                native,
-                member,
-                revision,
-                id,
-                ttl: granted_ttl,
-            })
+            validate_lease_reply(
+                LeaseReply {
+                    native,
+                    member,
+                    revision,
+                    id,
+                    ttl: granted_ttl,
+                },
+                self.expected_native,
+                None,
+            )
         })
     }
 
@@ -287,18 +292,19 @@ impl ControlBackend for EtcdControlBackend {
             if response.id() != id {
                 return Err(ControlError::LeaseUncertain);
             }
-            let (native, member, revision) = self.validate_lease_header(response.header())?;
-            let ttl = response.ttl();
-            if !(4..=30).contains(&ttl) {
-                return Err(ControlError::LeaseUncertain);
-            }
-            Ok(LeaseReply {
-                native,
-                member,
-                revision,
-                id,
-                ttl,
-            })
+            let (native, member, revision) =
+                checked_lease_header(header_tuple3(response.header()), self.expected_native)?;
+            validate_lease_reply(
+                LeaseReply {
+                    native,
+                    member,
+                    revision,
+                    id,
+                    ttl: response.ttl(),
+                },
+                self.expected_native,
+                Some(id),
+            )
         })
     }
 }

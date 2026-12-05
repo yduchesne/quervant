@@ -197,7 +197,10 @@ fn decode_common<'a>(
 ) -> ControlResult<()> {
     let found_cluster = reader.array::<16>()?;
     let found_native = reader.u64()?;
-    if found_native == 0 || found_cluster != *cluster || found_native != native {
+    if found_native == 0 {
+        return Err(ControlError::CorruptMetadata);
+    }
+    if found_cluster != *cluster || found_native != native {
         return Err(if foreign_is_wrong_cluster {
             ControlError::WrongCluster
         } else {
@@ -265,7 +268,8 @@ pub(crate) fn decode_leader(
     let mut reader = Reader::new(body);
     decode_common(&mut reader, cluster, native, false)?;
     let term = LeadershipTerm::decode(reader.u64()?)?;
-    let coordinator = CoordinatorId::new(reader.u64()?)?;
+    let coordinator =
+        CoordinatorId::new(reader.u64()?).map_err(|_| ControlError::CorruptMetadata)?;
     let lease = reader.u64()?;
     if reader.remaining() != 0 {
         return Err(ControlError::CorruptMetadata);
@@ -305,7 +309,7 @@ pub(crate) fn decode_epoch(
     let body = parse_envelope(bytes, KIND_EPOCH)?;
     let mut reader = Reader::new(body);
     decode_common(&mut reader, cluster, native, false)?;
-    let node = NodeId::new(reader.u64()?)?;
+    let node = NodeId::new(reader.u64()?).map_err(|_| ControlError::CorruptMetadata)?;
     let incarnation = Incarnation::decode(reader.u64()?)?;
     if reader.remaining() != 0 {
         return Err(ControlError::CorruptMetadata);
@@ -396,7 +400,7 @@ pub(crate) fn decode_live(
     let body = parse_envelope(bytes, KIND_LIVE)?;
     let mut reader = Reader::new(body);
     decode_common(&mut reader, cluster, native, false)?;
-    let node_id = NodeId::new(reader.u64()?)?;
+    let node_id = NodeId::new(reader.u64()?).map_err(|_| ControlError::CorruptMetadata)?;
     let incarnation = Incarnation::decode(reader.u64()?)?;
     let lease = reader.u64()?;
     let lease_id = i64::try_from(lease).map_err(|_| ControlError::CorruptMetadata)?;
@@ -517,7 +521,7 @@ pub(crate) fn encode_state(cluster: &[u8; 16], native: u64, record: &StateRecord
 }
 
 fn decode_profile(reader: &mut Reader<'_>) -> ControlResult<ProfileRecord> {
-    let node_id = NodeId::new(reader.u64()?)?;
+    let node_id = NodeId::new(reader.u64()?).map_err(|_| ControlError::CorruptMetadata)?;
     let domain = FailureDomain::decode(reader.u32()?)?;
     let roles = RoleMask::decode(reader.u8()?)?;
     let mode = NodeMode::decode(reader.u8()?)?;
@@ -535,7 +539,7 @@ fn decode_profile(reader: &mut Reader<'_>) -> ControlResult<ProfileRecord> {
 
 fn decode_writer(reader: &mut Reader<'_>) -> ControlResult<WriterRecord> {
     Ok(WriterRecord {
-        node_id: NodeId::new(reader.u64()?)?,
+        node_id: NodeId::new(reader.u64()?).map_err(|_| ControlError::CorruptMetadata)?,
         incarnation: Incarnation::decode(reader.u64()?)?,
         assignment_rev: AssignmentRevision::decode(reader.u64()?)?,
     })
@@ -543,7 +547,7 @@ fn decode_writer(reader: &mut Reader<'_>) -> ControlResult<WriterRecord> {
 
 fn decode_reader(reader: &mut Reader<'_>) -> ControlResult<ReaderRecord> {
     Ok(ReaderRecord {
-        node_id: NodeId::new(reader.u64()?)?,
+        node_id: NodeId::new(reader.u64()?).map_err(|_| ControlError::CorruptMetadata)?,
         incarnation: Incarnation::decode(reader.u64()?)?,
         assignment_rev: AssignmentRevision::decode(reader.u64()?)?,
         mode: ReaderMode::decode(reader.u8()?)?,
@@ -663,6 +667,18 @@ pub(crate) fn decode_state(
 /// Full structural validation: canonical ordering, cross references, resource
 /// sums, anti-affinity and bounded admission. Used on decode and before commit.
 pub(crate) fn validate_state_structure(record: &StateRecord) -> ControlResult<()> {
+    if record.state_rev > VERSION_CAP || record.last_writing_term > VERSION_CAP {
+        return Err(ControlError::CorruptMetadata);
+    }
+    if (record.state_rev == 0) != (record.last_writing_term == 0) {
+        return Err(ControlError::CorruptMetadata);
+    }
+    if record.state_rev == 0 && (!record.profiles.is_empty() || !record.managed.is_empty()) {
+        return Err(ControlError::CorruptMetadata);
+    }
+    if record.profiles.len() > MAX_NODES || record.managed.len() > MAX_INDEXES {
+        return Err(ControlError::CorruptMetadata);
+    }
     // Profiles: strictly ascending unique node ids.
     for window in record.profiles.windows(2) {
         if window[0].profile.node_id() >= window[1].profile.node_id() {

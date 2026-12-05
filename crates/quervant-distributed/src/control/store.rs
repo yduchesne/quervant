@@ -116,18 +116,46 @@ impl Snapshot {
     }
 
     /// The exact observed reader state for one desired reader placement.
+    /// Whether a node/incarnation may contribute a reader observation. Draining
+    /// members remain eligible until an exact Released report; invalidation is
+    /// not decided here.
+    pub(crate) fn reader_observation_eligible(
+        &self,
+        node: NodeId,
+        incarnation: Incarnation,
+    ) -> bool {
+        let Some(profile) = self.state.profile(node) else {
+            return false;
+        };
+        if !profile.profile.roles().has_reader() {
+            return false;
+        }
+        if self.epoch(node) != Some(incarnation) {
+            return false;
+        }
+        let Some(live) = self.live(node) else {
+            return false;
+        };
+        live.incarnation == incarnation
+            && live.advert.roles().has_reader()
+            && live.advert.format_major() == super::types::CORE_FORMAT_MAJOR
+            && live.advert.format_minor() == super::types::CORE_FORMAT_MINOR
+    }
+
     pub(crate) fn observed_reader(
         &self,
         managed: &super::types::ManagedRecord,
         shard: &super::types::ShardRecord,
         reader: &super::types::ReaderRecord,
     ) -> ObservedReader {
+        if !self.catalog_current(managed)
+            || !self.reader_observation_eligible(reader.node_id, reader.incarnation)
+        {
+            return ObservedReader::NotObserved;
+        }
         let Some(live) = self.live(reader.node_id) else {
             return ObservedReader::NotObserved;
         };
-        if live.incarnation != reader.incarnation {
-            return ObservedReader::NotObserved;
-        }
         let found = live.reports.iter().find(|report| {
             report.index_id == managed.index_id
                 && report.shard == shard.shard_number
@@ -253,7 +281,10 @@ impl Snapshot {
                         .state
                         .profile(reader.node_id)
                         .is_some_and(|record| record.mode == NodeMode::Enabled);
-                    if profile_enabled && self.eligible(reader.node_id, false) {
+                    if profile_enabled
+                        && self.eligible(reader.node_id, false)
+                        && self.epoch(reader.node_id) == Some(reader.incarnation)
+                    {
                         healthy += 1;
                     }
                     if !matches!(observed, ObservedReader::ReportedReady { .. }) {
@@ -285,7 +316,12 @@ impl Snapshot {
     }
 
     /// The exact ordered desired-write compare vector (plan §5.3).
-    pub(crate) fn desired_guards(&self) -> Vec<ControlCompare> {
+    ///
+    /// Existing configured profiles are emitted in ascending node-id order,
+    /// followed by the single admitted extra (unconfigured) node's absence
+    /// guards. A missing admitted observation or a present extra record is
+    /// corruption, never a fabricated absence.
+    pub(crate) fn desired_guards(&self) -> ControlResult<Vec<ControlCompare>> {
         let mut compares = Vec::with_capacity(6 + self.nodes.len() * 2);
         compares.push(ControlCompare::ModRevisionEq(
             CATALOG_META_KEY.to_vec(),
@@ -325,13 +361,15 @@ impl Snapshot {
             }
             None => compares.push(ControlCompare::VersionEq(leader_key(), 0)),
         }
-        for (node, obs) in &self.nodes {
+        for profile in &self.state.profiles {
+            let node = profile.profile.node_id();
+            let obs = self.nodes.get(&node).ok_or(ControlError::CorruptMetadata)?;
             match &obs.epoch_pair {
                 Some(pair) => compares.push(ControlCompare::ModRevisionEq(
                     pair.key.clone(),
                     pair.mod_revision,
                 )),
-                None => compares.push(ControlCompare::VersionEq(epoch_key(*node), 0)),
+                None => compares.push(ControlCompare::VersionEq(epoch_key(node), 0)),
             }
             match &obs.live_pair {
                 Some(pair) => {
@@ -341,10 +379,20 @@ impl Snapshot {
                     ));
                     compares.push(ControlCompare::LeaseEq(pair.key.clone(), pair.lease));
                 }
-                None => compares.push(ControlCompare::VersionEq(live_key(*node), 0)),
+                None => compares.push(ControlCompare::VersionEq(live_key(node), 0)),
             }
         }
-        compares
+        for (node, obs) in &self.nodes {
+            if self.state.profile(*node).is_some() {
+                continue;
+            }
+            if obs.epoch_pair.is_some() || obs.live_pair.is_some() {
+                return Err(ControlError::CorruptMetadata);
+            }
+            compares.push(ControlCompare::VersionEq(epoch_key(*node), 0));
+            compares.push(ControlCompare::VersionEq(live_key(*node), 0));
+        }
+        Ok(compares)
     }
 }
 
@@ -626,6 +674,10 @@ impl<B: ControlBackend> Store<B> {
         if term.term > VERSION_CAP {
             return Err(ControlError::CorruptMetadata);
         }
+        if state.state_rev > 0 && state.last_writing_term > term.term {
+            return Err(ControlError::CorruptMetadata);
+        }
+        codec::validate_state_structure(&state)?;
 
         let leader_pair = self.read_exact(deadline, leader_key(), revision).await?;
         let leader = match &leader_pair {
@@ -653,6 +705,11 @@ impl<B: ControlBackend> Store<B> {
         for profile in &state.profiles {
             let node = profile.profile.node_id();
             let obs = self.read_node(deadline, revision, node).await?;
+            if let Some(live) = &obs.live
+                && live.advert.roles().get() & !profile.profile.roles().get() != 0
+            {
+                return Err(ControlError::CorruptMetadata);
+            }
             nodes.insert(node, obs);
         }
         if let Some(node) = extra_node
@@ -803,11 +860,15 @@ impl<B: ControlBackend> Store<B> {
         match self.submit(deadline, spec, revision).await {
             Ok(CommitOutcome::Committed { .. }) => {}
             Ok(CommitOutcome::Conflict) => return Err(ControlError::Conflict),
+            // A pre-send deadline is not an ambiguous write; every other
+            // post-invocation failure is.
+            Err(ControlError::Deadline) => return Err(ControlError::Deadline),
             Err(_) => return Err(ControlError::AmbiguousWrite),
         }
         // Strict confirmation: a fresh admitted snapshot must now exist.
         match self.snapshot(deadline, None, None).await {
-            Ok(_) => Ok(()),
+            Ok(_) => crate::control::backend::check_deadline(deadline)
+                .map_err(|_| ControlError::AmbiguousWrite),
             Err(_) => Err(ControlError::AmbiguousWrite),
         }
     }
@@ -864,11 +925,13 @@ impl<B: ControlBackend> Store<B> {
         &mut self,
         deadline: tokio::time::Instant,
     ) -> ControlResult<super::backend::LeaseReply> {
-        super::backend::await_before(
+        crate::control::backend::check_deadline(deadline)?;
+        let reply = super::backend::await_before(
             deadline,
             self.backend.grant_lease(super::backend::LEASE_TTL_SECONDS),
         )
-        .await?
+        .await??;
+        super::backend::validate_lease_reply(reply, self.native, None)
     }
 
     /// Renew one owned lease under the deadline.
@@ -877,7 +940,9 @@ impl<B: ControlBackend> Store<B> {
         deadline: tokio::time::Instant,
         id: i64,
     ) -> ControlResult<super::backend::LeaseReply> {
-        super::backend::await_before(deadline, self.backend.renew_lease(id)).await?
+        crate::control::backend::check_deadline(deadline)?;
+        let reply = super::backend::await_before(deadline, self.backend.renew_lease(id)).await??;
+        super::backend::validate_lease_reply(reply, self.native, Some(id))
     }
 }
 

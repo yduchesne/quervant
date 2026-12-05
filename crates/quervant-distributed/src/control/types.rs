@@ -1314,6 +1314,18 @@ impl StateRecord {
     pub(crate) fn total_shards(&self) -> u32 {
         self.managed.iter().map(|record| record.shard_count).sum()
     }
+
+    /// The one admitted successor revision for a desired-state change.
+    pub(crate) fn next_state_revision(&self) -> ControlResult<AssignmentRevision> {
+        let next = self
+            .state_rev
+            .checked_add(1)
+            .ok_or(ControlError::LimitExceeded)?;
+        if next > VERSION_CAP {
+            return Err(ControlError::LimitExceeded);
+        }
+        AssignmentRevision::new(next).map_err(|_| ControlError::CorruptMetadata)
+    }
 }
 
 /// Map a D02 catalog failure into the control failure set (plan §3).

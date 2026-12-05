@@ -1,7 +1,8 @@
 //! Owned loopback TCP relay for the D03 client-path partition case (R03).
 //!
 //! The relay forwards opaque TLS bytes to one actual member client port. It
-//! never terminates TLS, parses plaintext or weakens authentication.
+//! never terminates TLS, parses plaintext or weakens authentication. All
+//! commands use one absolute deadline and every owned task is joined.
 
 use std::io;
 use std::net::SocketAddr;
@@ -14,7 +15,8 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
 const UPSTREAM_BUDGET: Duration = Duration::from_secs(3);
-const ACK_BUDGET: Duration = Duration::from_secs(8);
+const COMMAND_BUDGET: Duration = Duration::from_secs(8);
+const MAX_RELAYS: usize = 8;
 
 enum Command {
     Partition { ack: oneshot::Sender<()> },
@@ -47,16 +49,25 @@ impl Proxy {
         self.port
     }
 
-    async fn send(&self, make: impl FnOnce(oneshot::Sender<()>) -> Command) -> io::Result<()> {
+    async fn send_until(
+        &self,
+        deadline: tokio::time::Instant,
+        make: impl FnOnce(oneshot::Sender<()>) -> Command,
+    ) -> io::Result<()> {
         let (ack, wait) = oneshot::channel();
-        self.commands
-            .send(make(ack))
-            .await
-            .map_err(|_| io::Error::other("proxy command channel closed"))?;
-        tokio::time::timeout(ACK_BUDGET, wait)
-            .await
-            .map_err(|_| io::Error::other("proxy ack timeout"))?
-            .map_err(|_| io::Error::other("proxy ack dropped"))
+        match tokio::time::timeout_at(deadline, self.commands.send(make(ack))).await {
+            Ok(Ok(())) => {}
+            _ => return Err(io::Error::other("proxy command send failed")),
+        }
+        match tokio::time::timeout_at(deadline, wait).await {
+            Ok(Ok(())) => Ok(()),
+            _ => Err(io::Error::other("proxy ack failed")),
+        }
+    }
+
+    async fn send(&self, make: impl FnOnce(oneshot::Sender<()>) -> Command) -> io::Result<()> {
+        let deadline = tokio::time::Instant::now() + COMMAND_BUDGET;
+        self.send_until(deadline, make).await
     }
 
     pub async fn partition(&self) -> io::Result<()> {
@@ -68,14 +79,21 @@ impl Proxy {
     }
 
     pub async fn stop(mut self) -> io::Result<()> {
-        self.send(|ack| Command::Stop { ack }).await?;
-        if let Some(task) = self.task.take() {
-            tokio::time::timeout(ACK_BUDGET, task)
-                .await
-                .map_err(|_| io::Error::other("proxy join timeout"))?
-                .map_err(|_| io::Error::other("proxy join error"))?;
+        let deadline = tokio::time::Instant::now() + COMMAND_BUDGET;
+        let sent = self.send_until(deadline, |ack| Command::Stop { ack }).await;
+        if let Some(mut task) = self.task.take() {
+            match tokio::time::timeout_at(deadline, &mut task).await {
+                Ok(Ok(())) => {}
+                _ => {
+                    task.abort();
+                    let _ = tokio::time::timeout(Duration::from_secs(1), &mut task).await;
+                    if sent.is_ok() {
+                        return Err(io::Error::other("proxy stop join failed"));
+                    }
+                }
+            }
         }
-        Ok(())
+        sent
     }
 }
 
@@ -90,67 +108,69 @@ impl Drop for Proxy {
 async fn run(listener: TcpListener, upstream: SocketAddr, mut commands: mpsc::Receiver<Command>) {
     let mut enabled = true;
     let mut generation = CancellationToken::new();
-    let mut relays: JoinSet<()> = JoinSet::new();
+    let mut relays: JoinSet<io::Result<()>> = JoinSet::new();
     loop {
-        if !relays.is_empty() {
-            tokio::select! {
-                biased;
-                command = commands.recv() => {
-                    if !handle(command, &mut enabled, &mut generation, &mut relays, true).await {
-                        break;
-                    }
-                }
-                _ = relays.join_next() => {}
-            }
-            continue;
-        }
         tokio::select! {
             biased;
             command = commands.recv() => {
-                if !handle(command, &mut enabled, &mut generation, &mut relays, false).await {
+                if !handle(command, &mut enabled, &mut generation, &mut relays).await {
+                    break;
+                }
+            }
+            joined = relays.join_next(), if !relays.is_empty() => {
+                if let Some(Err(error)) = joined {
+                    eprintln!("D03 proxy relay join failed: {error}");
                     break;
                 }
             }
             accepted = listener.accept() => {
-                let Ok((inbound, _)) = accepted else { continue };
-                if !enabled {
-                    drop(inbound);
-                    continue;
+                match accepted {
+                    Ok((inbound, _)) => {
+                        if !enabled {
+                            drop(inbound);
+                        } else if relays.len() < MAX_RELAYS {
+                            let token = generation.clone();
+                            relays.spawn(relay(inbound, upstream, token));
+                        } else {
+                            drop(inbound);
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("D03 proxy accept failed: {error}");
+                        break;
+                    }
                 }
-                if relays.len() >= 8 {
-                    drop(inbound);
-                    continue;
-                }
-                let token = generation.clone();
-                relays.spawn(relay(inbound, upstream, token));
             }
         }
     }
     generation.cancel();
+    relays.abort_all();
     while relays.join_next().await.is_some() {}
-    let _ = listener;
 }
 
 async fn handle(
     command: Option<Command>,
     enabled: &mut bool,
     generation: &mut CancellationToken,
-    relays: &mut JoinSet<()>,
-    awaiting: bool,
+    relays: &mut JoinSet<io::Result<()>>,
 ) -> bool {
+    let deadline = tokio::time::Instant::now() + COMMAND_BUDGET;
     match command {
         None => false,
         Some(Command::Partition { ack }) => {
             *enabled = false;
             generation.cancel();
-            if awaiting {
-                while relays.join_next().await.is_some() {}
+            if join_all(relays, deadline).await.is_err() {
+                return false;
             }
             *generation = CancellationToken::new();
             let _ = ack.send(());
             true
         }
         Some(Command::Restore { ack }) => {
+            if *enabled || !relays.is_empty() {
+                return false;
+            }
             *enabled = true;
             *generation = CancellationToken::new();
             let _ = ack.send(());
@@ -159,25 +179,59 @@ async fn handle(
         Some(Command::Stop { ack }) => {
             *enabled = false;
             generation.cancel();
-            while relays.join_next().await.is_some() {}
+            if join_all(relays, deadline).await.is_err() {
+                return false;
+            }
             let _ = ack.send(());
             false
         }
     }
 }
 
-async fn relay(mut inbound: TcpStream, upstream: SocketAddr, token: CancellationToken) {
-    let connect = tokio::time::timeout(UPSTREAM_BUDGET, TcpStream::connect(upstream)).await;
-    let Ok(Ok(mut outbound)) = connect else {
-        return;
-    };
-    let copied = tokio::select! {
-        biased;
-        _ = token.cancelled() => None,
-        result = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => Some(result),
-    };
-    if copied.is_some() {
-        let _ = inbound.shutdown().await;
-        let _ = outbound.shutdown().await;
+async fn join_all(
+    relays: &mut JoinSet<io::Result<()>>,
+    deadline: tokio::time::Instant,
+) -> io::Result<()> {
+    while !relays.is_empty() {
+        match tokio::time::timeout_at(deadline, relays.join_next()).await {
+            Ok(Some(Ok(Ok(())))) => {}
+            Ok(Some(Ok(Err(error)))) => return Err(error),
+            Ok(Some(Err(error))) => {
+                relays.abort_all();
+                return Err(io::Error::other(error));
+            }
+            Ok(None) => return Ok(()),
+            Err(_) => {
+                relays.abort_all();
+                while relays.join_next().await.is_some() {}
+                return Err(io::Error::other("proxy relay join timeout"));
+            }
+        }
     }
+    Ok(())
+}
+
+async fn relay(
+    mut inbound: TcpStream,
+    upstream: SocketAddr,
+    token: CancellationToken,
+) -> io::Result<()> {
+    let connect = tokio::select! {
+        biased;
+        _ = token.cancelled() => return Ok(()),
+        result = tokio::time::timeout(UPSTREAM_BUDGET, TcpStream::connect(upstream)) => result,
+    };
+    let Ok(Ok(mut outbound)) = connect else {
+        return Ok(());
+    };
+    tokio::select! {
+        biased;
+        _ = token.cancelled() => {}
+        result = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {
+            result?;
+        }
+    }
+    let _ = inbound.shutdown().await;
+    let _ = outbound.shutdown().await;
+    Ok(())
 }

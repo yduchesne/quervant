@@ -4,7 +4,7 @@
 //! model and independently built `QCAT` catalog fixtures. No product catalog
 //! write path and no alternate production backend is used.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -22,7 +22,8 @@ use crate::catalog::{
 
 use super::backend::{
     Connector, ControlBackend, ControlCompare, ControlTxn, ControlWrite, LeaseReply,
-    MAX_CONTROL_COMPARES, epoch_key, live_key,
+    MAX_CONTROL_COMPARES, checked_kv_header, epoch_key, leader_key, live_key, state_key, term_key,
+    validate_lease_reply,
 };
 use super::codec;
 use super::driver::{CoordinatorDriver, NodeDriver};
@@ -377,6 +378,96 @@ impl Drop for DropWitness {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+enum ScriptInvocation {
+    Connect(usize),
+    Range(RangeSpec),
+    Txn(ControlTxn),
+    Grant(i64),
+    Renew(i64),
+    AnyConnect,
+    AnyRange,
+    AnyTxn,
+    AnyGrant,
+    AnyRenew,
+}
+
+impl ScriptInvocation {
+    fn matches(&self, actual: &ScriptInvocation) -> bool {
+        match (self, actual) {
+            (Self::AnyConnect, Self::Connect(_))
+            | (Self::AnyRange, Self::Range(_))
+            | (Self::AnyTxn, Self::Txn(_))
+            | (Self::AnyGrant, Self::Grant(_))
+            | (Self::AnyRenew, Self::Renew(_)) => true,
+            (expected, actual) => expected == actual,
+        }
+    }
+}
+
+enum ScriptAction {
+    Delegate,
+    ControlError(ControlError),
+    KvFailure(KvFailure),
+    TxnReply(TxnReply),
+    Lease(LeaseReply),
+    TxnApplyThenError,
+    TxnApplyThenDelay(tokio::time::Instant),
+    Pending,
+    Delay(tokio::time::Instant, Box<ScriptAction>),
+    BeforeTxn(Box<dyn Fn(&mut Model) + Send + 'static>),
+}
+
+struct ScriptedCall {
+    expected: ScriptInvocation,
+    action: ScriptAction,
+}
+
+#[derive(Clone)]
+struct Script {
+    queue: Arc<Mutex<VecDeque<ScriptedCall>>>,
+}
+
+impl Script {
+    fn new() -> Self {
+        Self {
+            queue: Arc::new(Mutex::new(VecDeque::new())),
+        }
+    }
+
+    fn push(&self, expected: ScriptInvocation, action: ScriptAction) {
+        self.queue
+            .lock()
+            .unwrap()
+            .push_back(ScriptedCall { expected, action });
+    }
+
+    fn take(&self, invocation: &ScriptInvocation) -> Option<ScriptAction> {
+        let mut queue = self.queue.lock().unwrap();
+        if queue
+            .front()
+            .is_some_and(|call| call.expected.matches(invocation))
+        {
+            queue.pop_front().map(|call| call.action)
+        } else {
+            None
+        }
+    }
+}
+
+async fn resolve_action(action: ScriptAction) -> ScriptAction {
+    let mut action = action;
+    loop {
+        match action {
+            ScriptAction::Delay(at, inner) => {
+                tokio::time::sleep_until(at).await;
+                action = *inner;
+            }
+            other => return other,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Call {
     Range,
     Txn(ControlTxn),
@@ -389,6 +480,8 @@ struct FakeBackend {
     calls: Arc<Mutex<Vec<Call>>>,
     faults: Arc<Mutex<Faults>>,
     drops: Arc<Mutex<usize>>,
+    script: Script,
+    invocations: Arc<Mutex<Vec<ScriptInvocation>>>,
 }
 
 impl Kv for FakeBackend {
@@ -400,6 +493,20 @@ impl Kv for FakeBackend {
     > {
         Box::pin(async move {
             self.calls.lock().unwrap().push(Call::Range);
+            let invocation = ScriptInvocation::Range(spec.clone());
+            self.invocations.lock().unwrap().push(invocation.clone());
+            if let Some(action) = self.script.take(&invocation) {
+                match resolve_action(action).await {
+                    ScriptAction::Delegate => {}
+                    ScriptAction::KvFailure(error) => return Err(error),
+                    ScriptAction::Pending => {
+                        let _witness = DropWitness(self.drops.clone());
+                        std::future::pending::<()>().await;
+                        unreachable!();
+                    }
+                    _ => panic!("unsupported Range script action"),
+                }
+            }
             let mut reply = self.model.lock().unwrap().range(&spec)?;
             let fault = self.faults.lock().unwrap().range.clone();
             if let Some((key, fault)) = fault
@@ -458,6 +565,34 @@ impl ControlBackend for FakeBackend {
     {
         Box::pin(async move {
             self.calls.lock().unwrap().push(Call::Txn(spec.clone()));
+            let invocation = ScriptInvocation::Txn(spec.clone());
+            self.invocations.lock().unwrap().push(invocation.clone());
+            if let Some(action) = self.script.take(&invocation) {
+                match resolve_action(action).await {
+                    ScriptAction::Delegate => {}
+                    ScriptAction::KvFailure(error) => return Err(error),
+                    ScriptAction::TxnReply(reply) => return Ok(reply),
+                    ScriptAction::TxnApplyThenError => {
+                        let _ = self.model.lock().unwrap().txn(&spec)?;
+                        return Err(KvFailure::Unavailable);
+                    }
+                    ScriptAction::TxnApplyThenDelay(at) => {
+                        let reply = self.model.lock().unwrap().txn(&spec)?;
+                        tokio::time::sleep_until(at).await;
+                        return Ok(reply);
+                    }
+                    ScriptAction::BeforeTxn(mutate) => {
+                        mutate(&mut self.model.lock().unwrap());
+                        return self.model.lock().unwrap().txn(&spec);
+                    }
+                    ScriptAction::Pending => {
+                        let _witness = DropWitness(self.drops.clone());
+                        std::future::pending::<()>().await;
+                        unreachable!();
+                    }
+                    _ => panic!("unsupported Txn script action"),
+                }
+            }
             let txn_fault = self.faults.lock().unwrap().txn;
             match txn_fault {
                 Some(TxnFault::Pending) => {
@@ -492,6 +627,21 @@ impl ControlBackend for FakeBackend {
     {
         Box::pin(async move {
             self.calls.lock().unwrap().push(Call::Grant(ttl));
+            let invocation = ScriptInvocation::Grant(ttl);
+            self.invocations.lock().unwrap().push(invocation.clone());
+            if let Some(action) = self.script.take(&invocation) {
+                match resolve_action(action).await {
+                    ScriptAction::Delegate => {}
+                    ScriptAction::ControlError(error) => return Err(error),
+                    ScriptAction::Lease(reply) => return Ok(reply),
+                    ScriptAction::Pending => {
+                        let _witness = DropWitness(self.drops.clone());
+                        std::future::pending::<()>().await;
+                        unreachable!();
+                    }
+                    _ => panic!("unsupported Grant script action"),
+                }
+            }
             let grant_fault = self.faults.lock().unwrap().grant;
             match grant_fault {
                 Some(GrantFault::Error) => Err(ControlError::Unavailable),
@@ -509,6 +659,21 @@ impl ControlBackend for FakeBackend {
     {
         Box::pin(async move {
             self.calls.lock().unwrap().push(Call::Renew(id));
+            let invocation = ScriptInvocation::Renew(id);
+            self.invocations.lock().unwrap().push(invocation.clone());
+            if let Some(action) = self.script.take(&invocation) {
+                match resolve_action(action).await {
+                    ScriptAction::Delegate => {}
+                    ScriptAction::ControlError(error) => return Err(error),
+                    ScriptAction::Lease(reply) => return Ok(reply),
+                    ScriptAction::Pending => {
+                        let _witness = DropWitness(self.drops.clone());
+                        std::future::pending::<()>().await;
+                        unreachable!();
+                    }
+                    _ => panic!("unsupported Renew script action"),
+                }
+            }
             let renew_fault = self.faults.lock().unwrap().renew;
             match renew_fault {
                 Some(RenewFault::Error | RenewFault::ZeroTtl) => Err(ControlError::LeaseUncertain),
@@ -527,6 +692,8 @@ struct FakeConnector {
     drops: Arc<Mutex<usize>>,
     endpoints: usize,
     connects: Arc<Mutex<Vec<usize>>>,
+    script: Script,
+    invocations: Arc<Mutex<Vec<ScriptInvocation>>>,
 }
 
 impl FakeConnector {
@@ -538,7 +705,17 @@ impl FakeConnector {
             drops: Arc::new(Mutex::new(0)),
             endpoints: 1,
             connects: Arc::new(Mutex::new(Vec::new())),
+            script: Script::new(),
+            invocations: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    fn script(&self) -> Script {
+        self.script.clone()
+    }
+
+    fn invocations(&self) -> Vec<ScriptInvocation> {
+        self.invocations.lock().unwrap().clone()
     }
 
     fn set_faults(&self, faults: Faults) {
@@ -593,11 +770,27 @@ impl Connector for FakeConnector {
     {
         Box::pin(async move {
             self.connects.lock().unwrap().push(index);
+            let invocation = ScriptInvocation::Connect(index);
+            self.invocations.lock().unwrap().push(invocation.clone());
+            if let Some(action) = self.script.take(&invocation) {
+                match resolve_action(action).await {
+                    ScriptAction::Delegate => {}
+                    ScriptAction::ControlError(error) => return Err(error),
+                    ScriptAction::Pending => {
+                        let _witness = DropWitness(self.drops.clone());
+                        std::future::pending::<()>().await;
+                        unreachable!();
+                    }
+                    _ => panic!("unsupported Connect script action"),
+                }
+            }
             Ok(FakeBackend {
                 model: self.model.clone(),
                 calls: self.calls.clone(),
                 faults: self.faults.clone(),
                 drops: self.drops.clone(),
+                script: self.script.clone(),
+                invocations: self.invocations.clone(),
             })
         })
     }
@@ -3937,4 +4130,1548 @@ async fn d03_u31_sticky_endpoint_selection() {
     reader.view().await.unwrap();
     reader.view().await.unwrap();
     assert_eq!(connector.connects(), vec![0, 0, 0]);
+}
+
+// ===========================================================================
+// F1 — scripted fault discriminator families.
+// ===========================================================================
+
+fn model_image(model: &Model) -> (i64, BTreeMap<Vec<u8>, KvPair>) {
+    let mut map = BTreeMap::new();
+    for key in model.data.keys() {
+        if let Some(version) = model.current(key) {
+            map.insert(
+                key.clone(),
+                KvPair {
+                    key: key.clone(),
+                    value: version.value.clone(),
+                    create_revision: version.create_revision,
+                    mod_revision: version.mod_revision,
+                    version: version.version,
+                    lease: version.lease,
+                },
+            );
+        }
+    }
+    (model.revision, map)
+}
+
+fn count_invocations(connector: &FakeConnector, pred: impl Fn(&ScriptInvocation) -> bool) -> usize {
+    connector
+        .invocations()
+        .iter()
+        .filter(|inv| pred(inv))
+        .count()
+}
+
+fn txn_invocations(connector: &FakeConnector) -> usize {
+    count_invocations(connector, |inv| matches!(inv, ScriptInvocation::Txn(_)))
+}
+
+fn grant_invocations(connector: &FakeConnector) -> usize {
+    count_invocations(connector, |inv| matches!(inv, ScriptInvocation::Grant(_)))
+}
+
+fn connect_invocations(connector: &FakeConnector) -> usize {
+    count_invocations(connector, |inv| matches!(inv, ScriptInvocation::Connect(_)))
+}
+
+async fn acquired(model: Arc<Mutex<Model>>) -> (FakeConnector, CoordinatorDriver<FakeConnector>) {
+    let connector = FakeConnector::new(model);
+    bootstrap(&connector).await;
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    assert!(matches!(
+        coord.tick().await.unwrap(),
+        CoordinatorTick::Acquired { .. }
+    ));
+    (connector, coord)
+}
+
+// F-U01 — automatic continuation classification.
+#[tokio::test(start_paused = true)]
+async fn d03_f1_u01_run_transient_and_fatal() {
+    use super::driver::is_run_transient;
+    for transient in [
+        ControlError::Unavailable,
+        ControlError::Deadline,
+        ControlError::Conflict,
+        ControlError::SnapshotExpired,
+        ControlError::AmbiguousWrite,
+        ControlError::LeaseUncertain,
+        ControlError::LeaseLost,
+        ControlError::NotLeader,
+    ] {
+        assert!(
+            is_run_transient(transient),
+            "{transient:?} must be transient"
+        );
+    }
+    for fatal in [
+        ControlError::InvalidInput,
+        ControlError::LimitExceeded,
+        ControlError::NotInitialized,
+        ControlError::AlreadyInitialized,
+        ControlError::WrongCluster,
+        ControlError::UnsupportedFormat,
+        ControlError::CorruptMetadata,
+        ControlError::PermissionDenied,
+        ControlError::NodeBusy,
+        ControlError::NotFound,
+        ControlError::InvalidLifecycle,
+        ControlError::StaleAssignment,
+        ControlError::InvalidTransition,
+    ] {
+        assert!(!is_run_transient(fatal), "{fatal:?} must be fatal");
+    }
+
+    // A verified false election is transient: the next tick elects normally.
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    bootstrap(&connector).await;
+    let script = connector.script();
+    let native = NATIVE;
+    let revision = model.lock().unwrap().revision;
+    script.push(
+        ScriptInvocation::AnyTxn,
+        ScriptAction::TxnReply(TxnReply {
+            native_cluster_id: native,
+            revision,
+            succeeded: false,
+        }),
+    );
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let task = tokio::spawn({
+        let cancel = cancel.clone();
+        async move { coord.run(cancel).await }
+    });
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        model
+            .lock()
+            .unwrap()
+            .current(b"/quervant/v1/control/leader")
+            .is_some(),
+        "run continues after a verified false compare and elects"
+    );
+    cancel.cancel();
+    assert!(task.await.unwrap().is_ok());
+
+    // A compaction is transient; the next fresh tick reloads and elects.
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    bootstrap(&connector).await;
+    connector.script().push(
+        ScriptInvocation::AnyRange,
+        ScriptAction::KvFailure(KvFailure::Compacted),
+    );
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let task = tokio::spawn({
+        let cancel = cancel.clone();
+        async move { coord.run(cancel).await }
+    });
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        model
+            .lock()
+            .unwrap()
+            .current(b"/quervant/v1/control/leader")
+            .is_some()
+    );
+    cancel.cancel();
+    assert!(task.await.unwrap().is_ok());
+
+    // Applied-then-lost election is transient but never adopted.
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    bootstrap(&connector).await;
+    connector
+        .script()
+        .push(ScriptInvocation::AnyTxn, ScriptAction::TxnApplyThenError);
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let task = tokio::spawn({
+        let cancel = cancel.clone();
+        async move { coord.run(cancel).await }
+    });
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        model
+            .lock()
+            .unwrap()
+            .current(b"/quervant/v1/control/leader")
+            .is_some()
+    );
+    cancel.cancel();
+    assert!(task.await.unwrap().is_ok());
+
+    // A lost local proof is transient while the durable leader key survives.
+    let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
+    tokio::time::advance(Duration::from_secs(13)).await;
+    let grants = grant_invocations(&connector);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let task = tokio::spawn({
+        let cancel = cancel.clone();
+        async move { coord.run(cancel).await }
+    });
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        grant_invocations(&connector),
+        grants,
+        "no grant after proof loss"
+    );
+    cancel.cancel();
+    assert!(task.await.unwrap().is_ok());
+
+    // Fatal identity failure terminates the loop without another connection.
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model);
+    bootstrap(&connector).await;
+    let connects_before = connect_invocations(&connector);
+    let txns_before = txn_invocations(&connector);
+    connector.script().push(
+        ScriptInvocation::AnyConnect,
+        ScriptAction::ControlError(ControlError::WrongCluster),
+    );
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let result = tokio::time::timeout(Duration::from_secs(5), coord.run(cancel))
+        .await
+        .expect("fatal run terminates");
+    assert_eq!(result.unwrap_err(), ControlError::WrongCluster);
+    assert_eq!(
+        connect_invocations(&connector) - connects_before,
+        1,
+        "fatal error does not reconnect"
+    );
+    assert_eq!(txn_invocations(&connector) - txns_before, 0);
+}
+
+// F-U02 — one endpoint per operation and bootstrap.
+#[tokio::test(start_paused = true)]
+async fn d03_f1_u02_sticky_connect_and_bootstrap() {
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model).with_endpoints(3);
+    connector.script().push(
+        ScriptInvocation::Connect(0),
+        ScriptAction::ControlError(ControlError::Unavailable),
+    );
+    assert_eq!(
+        super::driver::bootstrap_with(&connector).await.unwrap_err(),
+        ControlError::Unavailable
+    );
+    assert_eq!(connector.connects(), vec![0], "no same-operation fallback");
+    assert_eq!(connect_invocations(&connector), 1);
+    assert_eq!(txn_invocations(&connector), 0);
+    assert!(super::driver::bootstrap_with(&connector).await.is_ok());
+
+    let mut reader = super::driver::ControlDriver::new(connector.clone());
+    connector.script().push(
+        ScriptInvocation::Connect(0),
+        ScriptAction::ControlError(ControlError::Unavailable),
+    );
+    assert_eq!(reader.view().await.unwrap_err(), ControlError::Unavailable);
+    let before = connector.connects();
+    assert_eq!(*before.last().unwrap(), 0);
+    assert!(reader.view().await.is_ok());
+    let after = connector.connects();
+    assert_eq!(*after.last().unwrap(), 1, "next operation rotates");
+    assert_eq!(after.len(), before.len() + 1, "no same-operation fallback");
+
+    // Wrong cluster / permission never rotate.
+    let before = connector.connects().len();
+    connector.script().push(
+        ScriptInvocation::Connect(1),
+        ScriptAction::ControlError(ControlError::PermissionDenied),
+    );
+    assert_eq!(
+        reader.view().await.unwrap_err(),
+        ControlError::PermissionDenied
+    );
+    assert_eq!(connector.connects().len(), before + 1);
+    assert_eq!(*connector.connects().last().unwrap(), 1);
+    assert!(reader.view().await.is_ok());
+    assert_eq!(
+        *connector.connects().last().unwrap(),
+        1,
+        "fatal error does not rotate"
+    );
+}
+
+// F-U03 — strict absolute budget and pre-invocation checks.
+#[tokio::test(start_paused = true)]
+async fn d03_f1_u03_absolute_budget_and_invocation() {
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    bootstrap(&connector).await;
+    let backend = connector.connect(0, deadline()).await.unwrap();
+    let mut store = Store::new(backend, cid(), NATIVE);
+    let now = tokio::time::Instant::now();
+    assert_eq!(store.grant(now).await.unwrap_err(), ControlError::Deadline);
+    assert_eq!(
+        grant_invocations(&connector),
+        0,
+        "expired grant never invokes"
+    );
+
+    let spec = ControlTxn {
+        compares: vec![ControlCompare::VersionEq(
+            b"/quervant/v1/control/leader".to_vec(),
+            0,
+        )],
+        writes: vec![ControlWrite::Put {
+            key: b"/quervant/v1/control/term".to_vec(),
+            value: vec![1],
+            lease: None,
+        }],
+    };
+    let txns_before = txn_invocations(&connector);
+    assert_eq!(
+        store.submit(now, spec, 1).await.unwrap_err(),
+        ControlError::Deadline
+    );
+    assert_eq!(
+        txn_invocations(&connector) - txns_before,
+        0,
+        "expired submit never invokes"
+    );
+
+    // A delayed successful Range at the exact deadline is rejected.
+    let revision = model.lock().unwrap().revision;
+    let spec = RangeSpec::exact(b"/quervant/v1/control/term".to_vec(), Some(revision));
+    let at = tokio::time::Instant::now() + Duration::from_secs(2);
+    connector.script().push(
+        ScriptInvocation::Range(spec.clone()),
+        ScriptAction::Delay(at, Box::new(ScriptAction::Delegate)),
+    );
+    let backend = connector.connect(0, deadline()).await.unwrap();
+    let mut store = Store::new(backend, cid(), NATIVE);
+    assert_eq!(
+        store.range(at, spec).await.unwrap_err(),
+        ControlError::Deadline
+    );
+
+    // Connect honours the 3s bound.
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model);
+    connector.script().push(
+        ScriptInvocation::Connect(0),
+        ScriptAction::Delay(
+            tokio::time::Instant::now() + Duration::from_secs(4),
+            Box::new(ScriptAction::Delegate),
+        ),
+    );
+    assert_eq!(
+        super::driver::bootstrap_with(&connector).await.unwrap_err(),
+        ControlError::Deadline
+    );
+    assert_eq!(txn_invocations(&connector), 0);
+
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model);
+    connector.script().push(
+        ScriptInvocation::Connect(0),
+        ScriptAction::Delay(
+            tokio::time::Instant::now() + Duration::from_secs(2),
+            Box::new(ScriptAction::Delegate),
+        ),
+    );
+    assert!(super::driver::bootstrap_with(&connector).await.is_ok());
+
+    // Expired local proof before entry: no backend call.
+    let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
+    tokio::time::advance(Duration::from_secs(13)).await;
+    let before = connector.invocations().len();
+    assert_eq!(coord.resign().await.unwrap_err(), ControlError::LeaseLost);
+    assert_eq!(connector.invocations().len(), before);
+}
+
+// F-U04 — renewal proof-time acceptance.
+#[tokio::test(start_paused = true)]
+async fn d03_f1_u04_renewal_proof_time() {
+    // Verified TTL4 at 0.5s elapsed is accepted only until start+1s.
+    let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
+    let start = tokio::time::Instant::now();
+    connector.script().push(
+        ScriptInvocation::AnyRenew,
+        ScriptAction::Delay(
+            start + Duration::from_millis(500),
+            Box::new(ScriptAction::Lease(LeaseReply {
+                native: NATIVE,
+                member: 1,
+                revision: 1,
+                id: 100,
+                ttl: 4,
+            })),
+        ),
+    );
+    assert!(matches!(
+        coord.tick().await.unwrap(),
+        CoordinatorTick::Stable { .. }
+    ));
+    tokio::time::advance(Duration::from_millis(500)).await;
+    let renews = count_invocations(&connector, |inv| matches!(inv, ScriptInvocation::Renew(_)));
+    assert_eq!(coord.tick().await.unwrap_err(), ControlError::LeaseLost);
+    assert_eq!(
+        count_invocations(&connector, |inv| matches!(inv, ScriptInvocation::Renew(_))),
+        renews,
+        "expired proof is not renewed"
+    );
+
+    // TTL4 returned at exactly +1s is LeaseUncertain before any change.
+    let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
+    let start = tokio::time::Instant::now();
+    connector.script().push(
+        ScriptInvocation::AnyRenew,
+        ScriptAction::Delay(
+            start + Duration::from_secs(1),
+            Box::new(ScriptAction::Lease(LeaseReply {
+                native: NATIVE,
+                member: 1,
+                revision: 1,
+                id: 100,
+                ttl: 4,
+            })),
+        ),
+    );
+    assert_eq!(
+        coord.tick().await.unwrap_err(),
+        ControlError::LeaseUncertain
+    );
+
+    // TTL30 is clamped to the local 12s proof.
+    let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
+    connector.script().push(
+        ScriptInvocation::AnyRenew,
+        ScriptAction::Lease(LeaseReply {
+            native: NATIVE,
+            member: 1,
+            revision: 1,
+            id: 100,
+            ttl: 30,
+        }),
+    );
+    assert!(matches!(
+        coord.tick().await.unwrap(),
+        CoordinatorTick::Stable { .. }
+    ));
+    tokio::time::advance(Duration::from_secs(12)).await;
+    assert_eq!(coord.tick().await.unwrap_err(), ControlError::LeaseLost);
+}
+
+// F-U05 — verified Conflict re-observation.
+#[tokio::test(start_paused = true)]
+async fn d03_f1_u05_conflict_reobservation() {
+    // A concurrent external epoch insertion produces Conflict but the leader
+    // proof is still exact, so the session is retained.
+    let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
+    coord
+        .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+        .await
+        .unwrap();
+    let script = connector.script();
+    script.push(
+        ScriptInvocation::AnyTxn,
+        ScriptAction::BeforeTxn(Box::new(|model| {
+            let key = b"/quervant/v1/control/state".to_vec();
+            let at = model.revision + 1;
+            model.revision = at;
+            model
+                .data
+                .get_mut(&key)
+                .unwrap()
+                .last_mut()
+                .unwrap()
+                .mod_revision = at;
+        })),
+    );
+    assert_eq!(
+        coord
+            .set_node_mode(NodeId::new(1).unwrap(), NodeMode::Draining)
+            .await
+            .unwrap_err(),
+        ControlError::Conflict
+    );
+    assert_eq!(
+        coord
+            .set_node_mode(NodeId::new(1).unwrap(), NodeMode::Draining)
+            .await
+            .unwrap(),
+        ChangeOutcome::Changed,
+        "exact still-leader proof is retained after Conflict"
+    );
+
+    // A concurrent leader deletion loses the proof.
+    let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
+    coord
+        .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+        .await
+        .unwrap();
+    let script = connector.script();
+    script.push(
+        ScriptInvocation::AnyTxn,
+        ScriptAction::BeforeTxn(Box::new(|model| {
+            let at = model.revision + 1;
+            model.delete_at(at, b"/quervant/v1/control/leader");
+        })),
+    );
+    assert_eq!(
+        coord
+            .set_node_mode(NodeId::new(1).unwrap(), NodeMode::Draining)
+            .await
+            .unwrap_err(),
+        ControlError::Conflict
+    );
+    assert_eq!(
+        coord
+            .set_node_mode(NodeId::new(1).unwrap(), NodeMode::Enabled)
+            .await
+            .unwrap_err(),
+        ControlError::NotLeader
+    );
+
+    // Node report Conflict: exact live proof retained; deleted live loses it.
+    let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
+    coord
+        .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+        .await
+        .unwrap();
+    coord.manage_index(id1(), policy()).await.unwrap();
+    let mut node = NodeDriver::new(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::BOTH),
+    );
+    node.tick().await.unwrap();
+    for _ in 0..4 {
+        let _ = coord.tick().await.unwrap();
+    }
+    let view = read_view(&connector).await;
+    let assignment = view.managed()[0].shards()[0].readers()[0].assignment();
+    let rev = assignment.assignment_revision();
+    let inc = assignment.incarnation();
+    let boot = ReportRequest::new(id1(), 0, rev, inc, ReaderReport::Bootstrapping).unwrap();
+    node.report(boot).await.unwrap();
+    let script = connector.script();
+    script.push(
+        ScriptInvocation::AnyTxn,
+        ScriptAction::BeforeTxn(Box::new(|model| {
+            let key = b"/quervant/v1/control/state".to_vec();
+            let at = model.revision + 1;
+            model.revision = at;
+            model
+                .data
+                .get_mut(&key)
+                .unwrap()
+                .last_mut()
+                .unwrap()
+                .mod_revision = at;
+        })),
+    );
+    let ready = ReportRequest::new(
+        id1(),
+        0,
+        rev,
+        inc,
+        ReaderReport::ReportedReady {
+            generation: 7,
+            manifest_digest: [0x71; 32],
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        node.report(ready).await.unwrap_err(),
+        ControlError::Conflict
+    );
+    assert_eq!(
+        node.report(ready).await.unwrap(),
+        ChangeOutcome::Changed,
+        "exact live proof is retained after Conflict"
+    );
+}
+
+// F-U06 — final publication time.
+#[tokio::test(start_paused = true)]
+async fn d03_f1_u06_post_submit_publication() {
+    use super::driver::check_committed;
+    let now = tokio::time::Instant::now();
+    assert!(check_committed(now + Duration::from_secs(1)).is_ok());
+    assert_eq!(
+        check_committed(now).unwrap_err(),
+        ControlError::AmbiguousWrite
+    );
+
+    // Applied then late ack at the operation deadline is ambiguous.
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    bootstrap(&connector).await;
+    let at = tokio::time::Instant::now() + Duration::from_secs(10);
+    connector.script().push(
+        ScriptInvocation::AnyTxn,
+        ScriptAction::TxnApplyThenDelay(at),
+    );
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    assert_eq!(
+        coord.tick().await.unwrap_err(),
+        ControlError::AmbiguousWrite
+    );
+    assert!(
+        model
+            .lock()
+            .unwrap()
+            .current(b"/quervant/v1/control/leader")
+            .is_some(),
+        "applied state remains after an ambiguous ack"
+    );
+    assert_eq!(coord.tick().await.unwrap(), CoordinatorTick::Standby);
+
+    // A success just before the deadline is committed.
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model);
+    bootstrap(&connector).await;
+    connector.script().push(
+        ScriptInvocation::AnyTxn,
+        ScriptAction::Delay(
+            tokio::time::Instant::now() + Duration::from_millis(9_999),
+            Box::new(ScriptAction::Delegate),
+        ),
+    );
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    assert!(matches!(
+        coord.tick().await.unwrap(),
+        CoordinatorTick::Acquired { .. }
+    ));
+}
+
+// F-U07 — cancellation drops owned proof.
+#[tokio::test(start_paused = true)]
+async fn d03_f1_u07_cancel_owned_proof() {
+    // Pending Range in a read driver.
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model);
+    bootstrap(&connector).await;
+    connector
+        .script()
+        .push(ScriptInvocation::AnyRange, ScriptAction::Pending);
+    let mut reader = super::driver::ControlDriver::new(connector.clone());
+    let mut future = Box::pin(reader.view());
+    tokio::select! {
+        biased;
+        _ = &mut future => panic!("pending range completed"),
+        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+    }
+    drop(future);
+    assert_eq!(connector.drops(), 1);
+
+    // Pending Grant during an inactive tick.
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model);
+    bootstrap(&connector).await;
+    connector
+        .script()
+        .push(ScriptInvocation::AnyGrant, ScriptAction::Pending);
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    let mut future = Box::pin(coord.tick());
+    tokio::select! {
+        biased;
+        _ = &mut future => panic!("pending grant completed"),
+        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+    }
+    drop(future);
+    assert_eq!(connector.drops(), 1);
+
+    // Dropping the run future during the idle sleep does not retain proof.
+    let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let mut run = Box::pin(coord.run(cancel.clone()));
+    tokio::select! {
+        biased;
+        _ = &mut run => panic!("run ended early"),
+        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+    }
+    drop(run);
+    cancel.cancel();
+    assert_eq!(
+        coord
+            .configure_node(profile(2, 2, RoleMask::READER, 1, 0, 1))
+            .await
+            .unwrap_err(),
+        ControlError::NotLeader
+    );
+    let _ = connector;
+}
+
+// ===========================================================================
+// F1 — persisted caps, transport admission and command outcomes.
+// ===========================================================================
+
+fn force_state(model: &mut Model, state: &StateRecord, version: i64) {
+    let at = model.revision + 1;
+    let bytes = codec::encode_state(&CID_BYTES, NATIVE, state);
+    model.put_at(at, state_key(), bytes, 0);
+    model
+        .data
+        .get_mut(&state_key())
+        .unwrap()
+        .last_mut()
+        .unwrap()
+        .version = version;
+}
+
+// F-U08 — counter caps reject a new change without writing.
+#[tokio::test]
+async fn d03_f1_u08_state_revision_and_term_caps() {
+    // Desired state at VERSION_CAP: any new change is LimitExceeded.
+    let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
+    coord
+        .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+        .await
+        .unwrap();
+    let state = {
+        let backend = connector.connect(0, deadline()).await.unwrap();
+        let mut store = Store::new(backend, cid(), NATIVE);
+        store.snapshot(deadline(), None, None).await.unwrap().state
+    };
+    force_state(
+        &mut connector.model.lock().unwrap(),
+        &StateRecord {
+            state_rev: VERSION_CAP,
+            last_writing_term: 1,
+            profiles: state.profiles.clone(),
+            managed: Vec::new(),
+        },
+        (VERSION_CAP + 1) as i64,
+    );
+    let image = model_image(&connector.model.lock().unwrap());
+    let txns = txn_invocations(&connector);
+    assert_eq!(
+        coord
+            .configure_node(profile(2, 2, RoleMask::READER, 1, 0, 1))
+            .await
+            .unwrap_err(),
+        ControlError::LimitExceeded
+    );
+    assert_eq!(txn_invocations(&connector), txns, "no Txn at cap");
+    assert_eq!(
+        image,
+        model_image(&connector.model.lock().unwrap()),
+        "cap rejection writes nothing"
+    );
+
+    // CAP-1 accepts the last legal successor, then refuses the next change.
+    let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
+    coord
+        .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+        .await
+        .unwrap();
+    let state = {
+        let backend = connector.connect(0, deadline()).await.unwrap();
+        let mut store = Store::new(backend, cid(), NATIVE);
+        store.snapshot(deadline(), None, None).await.unwrap().state
+    };
+    force_state(
+        &mut connector.model.lock().unwrap(),
+        &StateRecord {
+            state_rev: VERSION_CAP - 1,
+            last_writing_term: 1,
+            profiles: state.profiles.clone(),
+            managed: Vec::new(),
+        },
+        VERSION_CAP as i64,
+    );
+    assert_eq!(
+        coord
+            .configure_node(profile(2, 2, RoleMask::READER, 1, 0, 1))
+            .await
+            .unwrap(),
+        ChangeOutcome::Changed
+    );
+    let capped = {
+        let backend = connector.connect(0, deadline()).await.unwrap();
+        let mut store = Store::new(backend, cid(), NATIVE);
+        store
+            .snapshot(deadline(), None, None)
+            .await
+            .unwrap()
+            .state
+            .state_rev
+    };
+    assert_eq!(capped, VERSION_CAP);
+    assert_eq!(
+        coord
+            .configure_node(profile(3, 3, RoleMask::READER, 1, 0, 1))
+            .await
+            .unwrap_err(),
+        ControlError::LimitExceeded
+    );
+
+    // The scheduler path cannot mint CAP+1 either.
+    let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
+    coord
+        .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+        .await
+        .unwrap();
+    coord.manage_index(id1(), policy()).await.unwrap();
+    let mut node = NodeDriver::new(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::BOTH),
+    );
+    node.tick().await.unwrap();
+    let state = {
+        let backend = connector.connect(0, deadline()).await.unwrap();
+        let mut store = Store::new(backend, cid(), NATIVE);
+        store.snapshot(deadline(), None, None).await.unwrap().state
+    };
+    force_state(
+        &mut connector.model.lock().unwrap(),
+        &StateRecord {
+            state_rev: VERSION_CAP,
+            last_writing_term: 1,
+            profiles: state.profiles.clone(),
+            managed: state.managed.clone(),
+        },
+        (VERSION_CAP + 1) as i64,
+    );
+    assert_eq!(coord.tick().await.unwrap_err(), ControlError::LimitExceeded);
+
+    // Term cap is refused before a grant.
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    bootstrap(&connector).await;
+    {
+        let mut raw = model.lock().unwrap();
+        let at = raw.revision + 1;
+        let bytes = codec::encode_term(&CID_BYTES, NATIVE, TermRecord { term: VERSION_CAP });
+        raw.put_at(at, term_key(), bytes, 0);
+        let versions = raw.data.get_mut(&term_key()).unwrap();
+        versions.last_mut().unwrap().version = (VERSION_CAP + 1) as i64;
+    }
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    let grants = grant_invocations(&connector);
+    assert_eq!(coord.tick().await.unwrap_err(), ControlError::LimitExceeded);
+    assert_eq!(grant_invocations(&connector), grants);
+
+    // Incarnation cap is refused before a grant.
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    bootstrap(&connector).await;
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    coord.tick().await.unwrap();
+    coord
+        .configure_node(profile(1, 1, RoleMask::READER, 1, 0, 1))
+        .await
+        .unwrap();
+    let mut node = NodeDriver::new(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::READER),
+    );
+    node.tick().await.unwrap();
+    {
+        let mut raw = model.lock().unwrap();
+        let lease = raw
+            .current(&live_key(NodeId::new(1).unwrap()))
+            .unwrap()
+            .lease;
+        raw.expire(lease);
+        let at = raw.revision + 1;
+        let bytes = codec::encode_epoch(
+            &CID_BYTES,
+            NATIVE,
+            EpochRecord {
+                node_id: NodeId::new(1).unwrap(),
+                incarnation: Incarnation::new(VERSION_CAP).unwrap(),
+            },
+        );
+        raw.put_at(at, epoch_key(NodeId::new(1).unwrap()), bytes, 0);
+        let versions = raw
+            .data
+            .get_mut(&epoch_key(NodeId::new(1).unwrap()))
+            .unwrap();
+        versions.last_mut().unwrap().version = VERSION_CAP as i64;
+    }
+    let mut fresh = NodeDriver::new(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::READER),
+    );
+    let grants = grant_invocations(&connector);
+    assert_eq!(fresh.tick().await.unwrap_err(), ControlError::LimitExceeded);
+    assert_eq!(grant_invocations(&connector), grants);
+}
+
+// F-U12 — response and lease admission.
+#[tokio::test]
+async fn d03_f1_u12_actual_response_and_lease_admission() {
+    use super::etcd::checked_lease_header;
+    for (fields, expected) in [
+        (None, Err(KvFailure::InvalidResponse)),
+        (Some((0, 1, 1)), Err(KvFailure::InvalidResponse)),
+        (Some((1, 0, 1)), Err(KvFailure::InvalidResponse)),
+        (Some((1, 1, 0)), Err(KvFailure::InvalidResponse)),
+        (Some((1, 1, -1)), Err(KvFailure::InvalidResponse)),
+        (Some((7, 2, 3)), Ok((7, 3))),
+    ] {
+        assert_eq!(checked_kv_header(fields), expected);
+    }
+    assert_eq!(
+        checked_lease_header(None, 7),
+        Err(ControlError::LeaseUncertain)
+    );
+    assert_eq!(
+        checked_lease_header(Some((8, 1, 1)), 7),
+        Err(ControlError::WrongCluster)
+    );
+    assert_eq!(
+        checked_lease_header(Some((7, 0, 1)), 7),
+        Err(ControlError::LeaseUncertain)
+    );
+    assert_eq!(checked_lease_header(Some((7, 1, 1)), 7), Ok((7, 1, 1)));
+
+    let valid = LeaseReply {
+        native: NATIVE,
+        member: 1,
+        revision: 1,
+        id: 100,
+        ttl: 15,
+    };
+    assert!(validate_lease_reply(valid, NATIVE, None).is_ok());
+    assert_eq!(
+        validate_lease_reply(valid, NATIVE, Some(101)).unwrap_err(),
+        ControlError::LeaseUncertain
+    );
+    assert_eq!(
+        validate_lease_reply(
+            LeaseReply {
+                native: NATIVE ^ 1,
+                ..valid
+            },
+            NATIVE,
+            None
+        )
+        .unwrap_err(),
+        ControlError::WrongCluster
+    );
+    assert_eq!(
+        validate_lease_reply(LeaseReply { ttl: 14, ..valid }, NATIVE, None).unwrap_err(),
+        ControlError::LeaseUncertain
+    );
+    assert_eq!(
+        validate_lease_reply(LeaseReply { id: 0, ..valid }, NATIVE, None).unwrap_err(),
+        ControlError::LeaseUncertain
+    );
+    assert_eq!(
+        validate_lease_reply(LeaseReply { member: 0, ..valid }, NATIVE, None).unwrap_err(),
+        ControlError::LeaseUncertain
+    );
+
+    // Store routes malformed DTOs through the same validator.
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model);
+    bootstrap(&connector).await;
+    let backend = connector.connect(0, deadline()).await.unwrap();
+    let mut store = Store::new(backend, cid(), NATIVE);
+    connector.script().push(
+        ScriptInvocation::AnyGrant,
+        ScriptAction::Lease(LeaseReply {
+            native: NATIVE ^ 1,
+            member: 1,
+            revision: 1,
+            id: 100,
+            ttl: 15,
+        }),
+    );
+    assert_eq!(
+        store.grant(deadline()).await.unwrap_err(),
+        ControlError::WrongCluster
+    );
+    connector.script().push(
+        ScriptInvocation::AnyGrant,
+        ScriptAction::Lease(LeaseReply {
+            native: NATIVE,
+            member: 1,
+            revision: 1,
+            id: 100,
+            ttl: 14,
+        }),
+    );
+    assert_eq!(
+        store.grant(deadline()).await.unwrap_err(),
+        ControlError::LeaseUncertain
+    );
+}
+
+// F-U13 — exact key policy and structural boundaries.
+#[test]
+fn d03_f1_u13_control_txn_and_range_boundaries() {
+    let compare = |key: &[u8]| {
+        ControlTxn {
+            compares: vec![ControlCompare::VersionEq(key.to_vec(), 0)],
+            writes: vec![ControlWrite::Put {
+                key: state_key(),
+                value: vec![1],
+                lease: None,
+            }],
+        }
+        .validate()
+    };
+    assert!(compare(b"/quervant/v1/control/term").is_ok());
+    assert!(compare(b"/quervant/v1/control/state").is_ok());
+    assert!(compare(b"/quervant/v1/control/leader").is_ok());
+    assert!(compare(b"/quervant/v1/control/nodes/0000000000000001/epoch").is_ok());
+    assert!(compare(b"/quervant/v1/control/nodes/0000000000000001/live").is_ok());
+    for bad in [
+        b"/quervant/v1/control/nodes/foo/live".as_slice(),
+        b"/quervant/v1/control/nodes/000000000000000A/live".as_slice(),
+        b"/quervant/v1/control/nodes/000000000000001/live".as_slice(),
+        b"/quervant/v1/control/nodes/00000000000000001/live".as_slice(),
+        b"/quervant/v1/control/other".as_slice(),
+        b"/quervant/v1/catalog/indexes/0000000000000001".as_slice(),
+    ] {
+        assert_eq!(
+            compare(bad).unwrap_err(),
+            ControlError::CorruptMetadata,
+            "{bad:?}"
+        );
+    }
+    // Lease policy: only leader/live may be leased; deletes only leader/live.
+    let leased = |key: &[u8], lease: Option<i64>| ControlTxn {
+        compares: vec![ControlCompare::VersionEq(
+            b"/quervant/v1/control/leader".to_vec(),
+            0,
+        )],
+        writes: vec![ControlWrite::Put {
+            key: key.to_vec(),
+            value: vec![1],
+            lease,
+        }],
+    };
+    assert_eq!(
+        leased(b"/quervant/v1/control/state", Some(1))
+            .validate()
+            .unwrap_err(),
+        ControlError::CorruptMetadata
+    );
+    assert_eq!(
+        leased(b"/quervant/v1/control/live", Some(1))
+            .validate()
+            .unwrap_err(),
+        ControlError::CorruptMetadata
+    );
+    assert!(
+        leased(b"/quervant/v1/control/leader", Some(1))
+            .validate()
+            .is_ok()
+    );
+    assert_eq!(
+        leased(b"/quervant/v1/control/leader", None)
+            .validate()
+            .unwrap_err(),
+        ControlError::CorruptMetadata
+    );
+    assert_eq!(
+        ControlTxn {
+            compares: vec![ControlCompare::VersionEq(
+                b"/quervant/v1/control/term".to_vec(),
+                0
+            )],
+            writes: vec![ControlWrite::DeleteExact(
+                b"/quervant/v1/control/term".to_vec()
+            )],
+        }
+        .validate()
+        .unwrap_err(),
+        ControlError::CorruptMetadata
+    );
+    assert_eq!(
+        ControlTxn {
+            compares: vec![ControlCompare::LeaseEq(
+                b"/quervant/v1/control/term".to_vec(),
+                1
+            )],
+            writes: vec![ControlWrite::Put {
+                key: state_key(),
+                value: vec![1],
+                lease: None,
+            }],
+        }
+        .validate()
+        .unwrap_err(),
+        ControlError::CorruptMetadata
+    );
+    // 96 distinct canonical compares are allowed; 97 are not.
+    let mut compares: Vec<ControlCompare> = (1..=96u64)
+        .map(|node| {
+            ControlCompare::VersionEq(
+                format!("/quervant/v1/control/nodes/{node:016x}/epoch").into_bytes(),
+                0,
+            )
+        })
+        .collect();
+    let spec = ControlTxn {
+        compares: compares.clone(),
+        writes: vec![ControlWrite::Put {
+            key: state_key(),
+            value: vec![1],
+            lease: None,
+        }],
+    };
+    assert!(spec.validate().is_ok());
+    compares.push(ControlCompare::VersionEq(
+        b"/quervant/v1/control/nodes/0000000000000097/epoch".to_vec(),
+        0,
+    ));
+    assert_eq!(
+        ControlTxn {
+            compares,
+            writes: spec.writes
+        }
+        .validate()
+        .unwrap_err(),
+        ControlError::CorruptMetadata
+    );
+}
+
+// F-U14 — representative submitted-outcome matrix.
+#[tokio::test(start_paused = true)]
+async fn d03_f1_u14_actual_command_outcomes() {
+    // Election: delegate, verified false, applied-then-lost, late success.
+    for (action, expected) in [
+        (ScriptAction::Delegate, None),
+        (
+            ScriptAction::TxnReply(TxnReply {
+                native_cluster_id: NATIVE,
+                revision: 3,
+                succeeded: false,
+            }),
+            Some(ControlError::Conflict),
+        ),
+        (
+            ScriptAction::TxnApplyThenError,
+            Some(ControlError::AmbiguousWrite),
+        ),
+    ] {
+        let (model, _seed) = model_with_catalog(1);
+        let connector = FakeConnector::new(model);
+        bootstrap(&connector).await;
+        connector.script().push(ScriptInvocation::AnyTxn, action);
+        let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+        match expected {
+            None => assert!(matches!(
+                coord.tick().await.unwrap(),
+                CoordinatorTick::Acquired { .. }
+            )),
+            Some(error) => assert_eq!(coord.tick().await.unwrap_err(), error),
+        }
+        assert_eq!(
+            txn_invocations(&connector),
+            2,
+            "bootstrap plus exactly one operation Txn"
+        );
+    }
+    // Desired change: applied-then-lost is ambiguous and leaves state committed.
+    let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
+    coord
+        .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+        .await
+        .unwrap();
+    connector
+        .script()
+        .push(ScriptInvocation::AnyTxn, ScriptAction::TxnApplyThenError);
+    assert_eq!(
+        coord
+            .set_node_mode(NodeId::new(1).unwrap(), NodeMode::Draining)
+            .await
+            .unwrap_err(),
+        ControlError::AmbiguousWrite
+    );
+    let view = read_view(&connector).await;
+    assert_eq!(view.nodes()[0].mode(), NodeMode::Draining);
+    assert_eq!(
+        coord
+            .set_node_mode(NodeId::new(1).unwrap(), NodeMode::Enabled)
+            .await
+            .unwrap_err(),
+        ControlError::NotLeader
+    );
+}
+
+// F-U09 — contextual persisted corruption and codec IDs.
+#[tokio::test]
+async fn d03_f1_u09_control_context_and_codec() {
+    fn mutate_record(model: &mut Model, key: &[u8], mutate: impl FnOnce(&mut Vec<u8>)) {
+        let versions = model.data.get_mut(key).unwrap();
+        let last = versions.last_mut().unwrap();
+        mutate(&mut last.value);
+        let signed = resign(&last.value);
+        last.value = signed;
+    }
+
+    // last_writing_term beyond the durable term.
+    let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
+    coord
+        .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+        .await
+        .unwrap();
+    let state = {
+        let backend = connector.connect(0, deadline()).await.unwrap();
+        let mut store = Store::new(backend, cid(), NATIVE);
+        store.snapshot(deadline(), None, None).await.unwrap().state
+    };
+    force_state(
+        &mut connector.model.lock().unwrap(),
+        &StateRecord {
+            state_rev: 2,
+            last_writing_term: 2,
+            profiles: state.profiles.clone(),
+            managed: Vec::new(),
+        },
+        3,
+    );
+    assert_eq!(
+        snapshot_of(&connector, None, None).await.unwrap_err(),
+        ControlError::CorruptMetadata
+    );
+
+    // A zero coordinator id in a well-framed leader body is corruption, not input.
+    let (connector, _coord) = acquired(model_with_catalog(1).0).await;
+    mutate_record(
+        &mut connector.model.lock().unwrap(),
+        &leader_key(),
+        |value| {
+            value[12 + 24 + 8..12 + 24 + 16].fill(0);
+        },
+    );
+    assert_eq!(
+        snapshot_of(&connector, None, None).await.unwrap_err(),
+        ControlError::CorruptMetadata
+    );
+
+    // A zero node id in an epoch body is corruption.
+    let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
+    coord
+        .configure_node(profile(1, 1, RoleMask::READER, 2, 0, 1))
+        .await
+        .unwrap();
+    let mut node = NodeDriver::new(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::READER),
+    );
+    node.tick().await.unwrap();
+    mutate_record(
+        &mut connector.model.lock().unwrap(),
+        &epoch_key(NodeId::new(1).unwrap()),
+        |value| value[12 + 24..12 + 32].fill(0),
+    );
+    assert_eq!(
+        snapshot_of(&connector, None, None).await.unwrap_err(),
+        ControlError::CorruptMetadata
+    );
+
+    // Advertised roles outside the immutable profile.
+    let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
+    coord
+        .configure_node(profile(1, 1, RoleMask::READER, 2, 0, 1))
+        .await
+        .unwrap();
+    let mut node = NodeDriver::new(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::READER),
+    );
+    node.tick().await.unwrap();
+    mutate_record(
+        &mut connector.model.lock().unwrap(),
+        &live_key(NodeId::new(1).unwrap()),
+        |value| value[12 + 56] = 3,
+    );
+    assert_eq!(
+        snapshot_of(&connector, None, None).await.unwrap_err(),
+        ControlError::CorruptMetadata
+    );
+
+    // A future assignment incarnation is corruption.
+    let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
+    coord
+        .configure_node(profile(1, 1, RoleMask::READER, 2, 0, 1))
+        .await
+        .unwrap();
+    coord.manage_index(id1(), policy_one()).await.unwrap();
+    let mut node = NodeDriver::new(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::READER),
+    );
+    node.tick().await.unwrap();
+    for _ in 0..3 {
+        let _ = coord.tick().await.unwrap();
+    }
+    let mut state = {
+        let backend = connector.connect(0, deadline()).await.unwrap();
+        let mut store = Store::new(backend, cid(), NATIVE);
+        store.snapshot(deadline(), None, None).await.unwrap().state
+    };
+    state.state_rev += 1;
+    state.last_writing_term = 1;
+    state.managed[0].shards[0].readers[0].incarnation = Incarnation::new(2).unwrap();
+    state.managed[0].shards[0].readers[0].assignment_rev =
+        AssignmentRevision::new(state.state_rev).unwrap();
+    force_state(
+        &mut connector.model.lock().unwrap(),
+        &state,
+        (state.state_rev + 1) as i64,
+    );
+    assert_eq!(
+        snapshot_of(&connector, None, None).await.unwrap_err(),
+        ControlError::CorruptMetadata
+    );
+
+    // An exact Released report while the assignment is still Assign is corruption.
+    let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
+    coord
+        .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+        .await
+        .unwrap();
+    coord.manage_index(id1(), policy()).await.unwrap();
+    let mut node = NodeDriver::new(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::BOTH),
+    );
+    node.tick().await.unwrap();
+    for _ in 0..4 {
+        let _ = coord.tick().await.unwrap();
+    }
+    let view = read_view(&connector).await;
+    let assignment = view.managed()[0].shards()[0].readers()[0].assignment();
+    let rev = assignment.assignment_revision();
+    let inc = assignment.incarnation();
+    node.report(ReportRequest::new(id1(), 0, rev, inc, ReaderReport::Bootstrapping).unwrap())
+        .await
+        .unwrap();
+    mutate_record(
+        &mut connector.model.lock().unwrap(),
+        &live_key(NodeId::new(1).unwrap()),
+        |value| {
+            // V body: common24 + node8 + inc8 + lease8 + seq8 + roles1 + major2
+            // + minor2 + count1 = 62; report phase at 62+20.
+            let phase = 12 + 62 + 20;
+            value[phase] = 3;
+            value[phase + 1..phase + 9].fill(0);
+            value[phase + 9..phase + 41].fill(0);
+        },
+    );
+    assert_eq!(
+        snapshot_of(&connector, None, None).await.unwrap_err(),
+        ControlError::CorruptMetadata
+    );
+}
+
+// F-U10 — stale observation after real lease expiry and re-registration.
+#[tokio::test]
+async fn d03_f1_u10_stale_observation_and_diagnostics() {
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    bootstrap(&connector).await;
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    coord.tick().await.unwrap();
+    coord
+        .configure_node(profile(1, 1, RoleMask::READER, 2, 0, 1))
+        .await
+        .unwrap();
+    coord.manage_index(id1(), policy_one()).await.unwrap();
+    let mut old = NodeDriver::new(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::READER),
+    );
+    old.tick().await.unwrap();
+    for _ in 0..3 {
+        let _ = coord.tick().await.unwrap();
+    }
+    let view = read_view(&connector).await;
+    let assignment = view.managed()[0].shards()[0].readers()[0].assignment();
+    let rev = assignment.assignment_revision();
+    let inc = assignment.incarnation();
+    old.report(ReportRequest::new(id1(), 0, rev, inc, ReaderReport::Bootstrapping).unwrap())
+        .await
+        .unwrap();
+    old.report(
+        ReportRequest::new(
+            id1(),
+            0,
+            rev,
+            inc,
+            ReaderReport::ReportedReady {
+                generation: 7,
+                manifest_digest: [0x71; 32],
+            },
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    // Real modeled lease expiry; the durable old desired row remains.
+    let lease = model
+        .lock()
+        .unwrap()
+        .current(&live_key(NodeId::new(1).unwrap()))
+        .unwrap()
+        .lease;
+    model.lock().unwrap().expire(lease);
+    let stale = read_view(&connector).await;
+    let shard = &stale.managed()[0].shards()[0];
+    assert_eq!(
+        shard.readers()[0].observed(),
+        ObservedReader::NotObserved,
+        "old incarnation is not observed"
+    );
+    assert!(
+        shard
+            .diagnostics()
+            .contains(&Diagnostic::UnderTargetReaders)
+    );
+    assert!(shard.diagnostics().contains(&Diagnostic::WaitingForReports));
+    // The old live session is gone; the next stale report is refused.
+    assert_eq!(
+        old.report(ReportRequest::new(id1(), 0, rev, inc, ReaderReport::Released).unwrap())
+            .await
+            .unwrap_err(),
+        ControlError::LeaseLost
+    );
+    // A new incarnation registers and needs a new token.
+    let mut fresh = NodeDriver::new(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::READER),
+    );
+    assert!(
+        matches!(fresh.tick().await.unwrap(), NodeTick::Registered { incarnation } if incarnation.get() == 2)
+    );
+    let stale_token = ReportRequest::new(id1(), 0, rev, inc, ReaderReport::Bootstrapping).unwrap();
+    assert_eq!(
+        fresh.report(stale_token).await.unwrap_err(),
+        ControlError::StaleAssignment
+    );
+    for _ in 0..4 {
+        let _ = coord.tick().await.unwrap();
+    }
+    let view = read_view(&connector).await;
+    let assignment = view.managed()[0].shards()[0].readers()[0].assignment();
+    assert_ne!(assignment.assignment_revision(), rev);
+    assert_eq!(assignment.incarnation().get(), 2);
+}
+
+// F-U11 — accepted report prunes only stale entries.
+#[tokio::test]
+async fn d03_f1_u11_report_and_prune_relations() {
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    bootstrap(&connector).await;
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    coord.tick().await.unwrap();
+    coord
+        .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 2))
+        .await
+        .unwrap();
+    coord.manage_index(id1(), policy_one()).await.unwrap();
+    let mut node = NodeDriver::new(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::BOTH),
+    );
+    node.tick().await.unwrap();
+    for _ in 0..5 {
+        let _ = coord.tick().await.unwrap();
+    }
+    let view = read_view(&connector).await;
+    let readers: Vec<_> = view.managed()[0].shards()[0]
+        .readers()
+        .iter()
+        .map(|reader| *reader.assignment())
+        .collect();
+    let first = readers[0];
+    let rev = first.assignment_revision();
+    let inc = first.incarnation();
+    node.report(ReportRequest::new(id1(), 0, rev, inc, ReaderReport::Bootstrapping).unwrap())
+        .await
+        .unwrap();
+    node.report(
+        ReportRequest::new(
+            id1(),
+            0,
+            rev,
+            inc,
+            ReaderReport::ReportedReady {
+                generation: 7,
+                manifest_digest: [0x71; 32],
+            },
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    // A no-op leaves the entire live record unchanged.
+    let before = model
+        .lock()
+        .unwrap()
+        .current(&live_key(NodeId::new(1).unwrap()))
+        .unwrap()
+        .value
+        .clone();
+    node.report(
+        ReportRequest::new(
+            id1(),
+            0,
+            rev,
+            inc,
+            ReaderReport::ReportedReady {
+                generation: 7,
+                manifest_digest: [0x71; 32],
+            },
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let after = model
+        .lock()
+        .unwrap()
+        .current(&live_key(NodeId::new(1).unwrap()))
+        .unwrap()
+        .value
+        .clone();
+    assert_eq!(before, after, "no-op does not rewrite reports");
+    // An accepted higher-generation report rewrites exactly the live record.
+    node.report(
+        ReportRequest::new(
+            id1(),
+            0,
+            rev,
+            inc,
+            ReaderReport::ReportedReady {
+                generation: 8,
+                manifest_digest: [0x72; 32],
+            },
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let live = model.lock().unwrap();
+    let value = live
+        .current(&live_key(NodeId::new(1).unwrap()))
+        .unwrap()
+        .value
+        .clone();
+    let decoded = codec::decode_live(&value, &CID_BYTES, NATIVE).unwrap();
+    assert_eq!(decoded.report_seq, 3);
+    assert_eq!(decoded.reports.len(), 1, "exactly one report per shard");
+    assert!(matches!(
+        decoded.reports[0].report,
+        ReaderReport::ReportedReady { generation: 8, .. }
+    ));
 }

@@ -67,16 +67,46 @@ pub(crate) fn live_key(node: super::types::NodeId) -> Vec<u8> {
     key
 }
 
-fn is_live_key(key: &[u8]) -> bool {
-    key.starts_with(b"/quervant/v1/control/nodes/") && key.ends_with(b"/live")
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ControlKeyKind {
+    Term,
+    State,
+    Leader,
+    Epoch,
+    Live,
+    ExternalMeta,
 }
 
-fn is_leader_key(key: &[u8]) -> bool {
-    key == leader_key()
-}
-
-fn in_control_prefix(key: &[u8]) -> bool {
-    key.starts_with(CONTROL_PREFIX)
+/// Exact canonical key classifier. Anything else is corruption at this boundary.
+fn classify_control_key(key: &[u8]) -> ControlResult<ControlKeyKind> {
+    if key == CATALOG_META_KEY {
+        return Ok(ControlKeyKind::ExternalMeta);
+    }
+    if key == b"/quervant/v1/control/term" {
+        return Ok(ControlKeyKind::Term);
+    }
+    if key == b"/quervant/v1/control/state" {
+        return Ok(ControlKeyKind::State);
+    }
+    if key == b"/quervant/v1/control/leader" {
+        return Ok(ControlKeyKind::Leader);
+    }
+    let Some(rest) = key.strip_prefix(b"/quervant/v1/control/nodes/") else {
+        return Err(ControlError::CorruptMetadata);
+    };
+    let (hex, suffix) = match rest.len() {
+        22 => rest.split_at(16),
+        21 => rest.split_at(16),
+        _ => return Err(ControlError::CorruptMetadata),
+    };
+    let kind = match suffix {
+        b"/epoch" => ControlKeyKind::Epoch,
+        b"/live" => ControlKeyKind::Live,
+        _ => return Err(ControlError::CorruptMetadata),
+    };
+    let text = std::str::from_utf8(hex).map_err(|_| ControlError::CorruptMetadata)?;
+    super::types::NodeId::parse(text).map_err(|_| ControlError::CorruptMetadata)?;
+    Ok(kind)
 }
 
 /// One control-only compare precondition.
@@ -157,12 +187,14 @@ impl ControlTxn {
             total = total
                 .checked_add(key.len())
                 .ok_or(ControlError::CorruptMetadata)?;
+            let kind = if matches!(compare, ControlCompare::PrefixVersionZero(_)) {
+                None
+            } else {
+                Some(classify_control_key(key)?)
+            };
             match compare {
                 ControlCompare::VersionEq(_, expected) => {
                     if *expected < 0 {
-                        return Err(ControlError::CorruptMetadata);
-                    }
-                    if key != CATALOG_META_KEY && !in_control_prefix(key) {
                         return Err(ControlError::CorruptMetadata);
                     }
                 }
@@ -170,14 +202,8 @@ impl ControlTxn {
                     if *expected <= 0 {
                         return Err(ControlError::CorruptMetadata);
                     }
-                    if key != CATALOG_META_KEY && !in_control_prefix(key) {
-                        return Err(ControlError::CorruptMetadata);
-                    }
                 }
                 ControlCompare::ValueEq(_, value) => {
-                    if key != CATALOG_META_KEY && !in_control_prefix(key) {
-                        return Err(ControlError::CorruptMetadata);
-                    }
                     if value.len() > MAX_VALUE_BYTES {
                         return Err(ControlError::CorruptMetadata);
                     }
@@ -186,10 +212,9 @@ impl ControlTxn {
                         .ok_or(ControlError::CorruptMetadata)?;
                 }
                 ControlCompare::LeaseEq(_, expected) => {
-                    if *expected < 0 {
-                        return Err(ControlError::CorruptMetadata);
-                    }
-                    if !in_control_prefix(key) {
+                    if *expected < 0
+                        || !matches!(kind, Some(ControlKeyKind::Leader | ControlKeyKind::Live))
+                    {
                         return Err(ControlError::CorruptMetadata);
                     }
                 }
@@ -208,9 +233,10 @@ impl ControlTxn {
         let mut written: Vec<Vec<u8>> = Vec::with_capacity(self.writes.len());
         for write in &self.writes {
             let key = write.key();
-            if key.is_empty() || key.len() > MAX_KEY_BYTES || !in_control_prefix(key) {
+            if key.is_empty() || key.len() > MAX_KEY_BYTES {
                 return Err(ControlError::CorruptMetadata);
             }
+            let kind = classify_control_key(key)?;
             if written.iter().any(|existing| existing == key) {
                 return Err(ControlError::CorruptMetadata);
             }
@@ -226,14 +252,20 @@ impl ControlTxn {
                     total = total
                         .checked_add(value.len())
                         .ok_or(ControlError::CorruptMetadata)?;
-                    if let Some(lease) = lease {
-                        // Only the exact leader or a node live key may be leased.
-                        if *lease <= 0 || !(is_leader_key(key) || is_live_key(key)) {
-                            return Err(ControlError::CorruptMetadata);
-                        }
+                    match (lease, kind) {
+                        (
+                            None,
+                            ControlKeyKind::Term | ControlKeyKind::State | ControlKeyKind::Epoch,
+                        ) => {}
+                        (Some(id), ControlKeyKind::Leader | ControlKeyKind::Live) if *id > 0 => {}
+                        _ => return Err(ControlError::CorruptMetadata),
                     }
                 }
-                ControlWrite::DeleteExact(_) => {}
+                ControlWrite::DeleteExact(_) => {
+                    if !matches!(kind, ControlKeyKind::Leader | ControlKeyKind::Live) {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                }
             }
         }
         if total > MAX_TXN_BYTES {
@@ -241,6 +273,49 @@ impl ControlTxn {
         }
         Ok(())
     }
+}
+
+/// Admit an actual etcd KV response header: native, member and revision must be
+/// positive. The native identity itself is checked by the caller so a nonzero
+/// foreign cluster maps to `WrongCluster` and a zero/malformed header to
+/// `InvalidResponse`.
+pub(crate) fn checked_kv_header(fields: Option<(u64, u64, i64)>) -> Result<(u64, i64), KvFailure> {
+    let (native, member, revision) = fields.ok_or(KvFailure::InvalidResponse)?;
+    if native == 0 || member == 0 || revision <= 0 {
+        return Err(KvFailure::InvalidResponse);
+    }
+    Ok((native, revision))
+}
+
+/// Validate one sanitized lease reply against the configured identity and the
+/// exact requested TTL/id policy.
+pub(crate) fn validate_lease_reply(
+    reply: LeaseReply,
+    expected_native: u64,
+    requested: Option<i64>,
+) -> ControlResult<LeaseReply> {
+    if reply.native == 0 || reply.member == 0 || reply.revision <= 0 {
+        return Err(ControlError::LeaseUncertain);
+    }
+    if reply.native != expected_native {
+        return Err(ControlError::WrongCluster);
+    }
+    if reply.id <= 0 {
+        return Err(ControlError::LeaseUncertain);
+    }
+    match requested {
+        None => {
+            if !(LEASE_TTL_SECONDS..=30).contains(&reply.ttl) {
+                return Err(ControlError::LeaseUncertain);
+            }
+        }
+        Some(id) => {
+            if reply.id != id || !(4..=30).contains(&reply.ttl) {
+                return Err(ControlError::LeaseUncertain);
+            }
+        }
+    }
+    Ok(reply)
 }
 
 /// A verified-only lease grant/renewal result (backend-internal).

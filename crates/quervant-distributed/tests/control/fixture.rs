@@ -12,6 +12,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use etcd_client::{Client, Compare, ConnectOptions, GetOptions, Txn, TxnOp};
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
@@ -133,7 +134,8 @@ fn build_endpoint(
 fn checked_header(
     header: Option<&etcd_client::ResponseHeader>,
     expected_native: Option<u64>,
-) -> Result<(u64, i64), tonic::Code> {
+    expected_member: Option<u64>,
+) -> Result<(u64, u64, i64), tonic::Code> {
     let header = header.ok_or(tonic::Code::DataLoss)?;
     let native = header.cluster_id();
     let member = header.member_id();
@@ -146,7 +148,12 @@ fn checked_header(
     {
         return Err(tonic::Code::DataLoss);
     }
-    Ok((native, revision))
+    if let Some(expected) = expected_member
+        && member != expected
+    {
+        return Err(tonic::Code::DataLoss);
+    }
+    Ok((native, member, revision))
 }
 
 fn map_error(error: etcd_client::Error) -> tonic::Code {
@@ -159,6 +166,7 @@ fn map_error(error: etcd_client::Error) -> tonic::Code {
 pub struct RawClient {
     client: Client,
     expected_native: Option<u64>,
+    expected_member: Option<u64>,
 }
 
 impl RawClient {
@@ -188,7 +196,16 @@ impl RawClient {
         Ok(Self {
             client,
             expected_native: None,
+            expected_member: None,
         })
+    }
+
+    pub fn bind_member(&mut self, member: u64) {
+        assert!(member != 0);
+        match self.expected_member {
+            None => self.expected_member = Some(member),
+            Some(existing) => assert_eq!(existing, member),
+        }
     }
 
     pub fn bind_native(&mut self, native: u64) {
@@ -207,18 +224,9 @@ impl RawClient {
                 .status()
                 .await
                 .map_err(|_| "status".to_owned())?;
-            let header = response.header().ok_or("status header")?;
-            let native = header.cluster_id();
-            let member = header.member_id();
-            let revision = header.revision();
-            if native == 0 || member == 0 || revision <= 0 {
-                return Err("status identity".to_owned());
-            }
-            if let Some(expected) = expected
-                && native != expected
-            {
-                return Err("status native".to_owned());
-            }
+            let (native, member, revision) =
+                checked_header(response.header(), expected, self.expected_member)
+                    .map_err(|_| "status identity".to_owned())?;
             Ok::<(u64, String, i64, u64, u64), String>((
                 native,
                 response.version().to_owned(),
@@ -235,8 +243,9 @@ impl RawClient {
     pub async fn exact_with_header(
         &mut self,
         key: &[u8],
-    ) -> Result<(u64, i64, Option<RawRecord>), tonic::Code> {
+    ) -> Result<(u64, u64, i64, Option<RawRecord>), tonic::Code> {
         let expected = self.expected_native;
+        let expected_member = self.expected_member;
         let options = GetOptions::new().with_limit(1);
         let work = async {
             let response = self
@@ -245,18 +254,19 @@ impl RawClient {
                 .get(key.to_vec(), Some(options))
                 .await
                 .map_err(map_error)?;
-            let (native, revision) = checked_header(response.header(), expected)?;
+            let (native, member, revision) =
+                checked_header(response.header(), expected, expected_member)?;
             let kvs = response.kvs();
             if kvs.len() > 1 || response.more() {
                 return Err(tonic::Code::DataLoss);
             }
             match kvs.first() {
-                None => Ok((native, revision, None)),
+                None => Ok((native, member, revision, None)),
                 Some(pair) => {
                     if pair.key() != key {
                         return Err(tonic::Code::DataLoss);
                     }
-                    Ok((native, revision, Some(to_raw(pair, revision)?)))
+                    Ok((native, member, revision, Some(to_raw(pair, revision)?)))
                 }
             }
         };
@@ -266,7 +276,7 @@ impl RawClient {
     }
 
     pub async fn try_exact(&mut self, key: &[u8]) -> Result<Option<RawRecord>, tonic::Code> {
-        Ok(self.exact_with_header(key).await?.2)
+        Ok(self.exact_with_header(key).await?.3)
     }
 
     pub async fn exact(&mut self, key: &[u8]) -> Option<RawRecord> {
@@ -275,6 +285,7 @@ impl RawClient {
 
     pub async fn try_snapshot(&mut self, prefix: &[u8]) -> Result<RawSnapshot, tonic::Code> {
         let expected = self.expected_native;
+        let expected_member = self.expected_member;
         let options = GetOptions::new().with_prefix().with_limit(256);
         let work = async {
             let response = self
@@ -283,7 +294,8 @@ impl RawClient {
                 .get(prefix.to_vec(), Some(options))
                 .await
                 .map_err(map_error)?;
-            let (native, revision) = checked_header(response.header(), expected)?;
+            let (native, _, revision) =
+                checked_header(response.header(), expected, expected_member)?;
             if response.more() || response.kvs().len() > 256 {
                 return Err(tonic::Code::DataLoss);
             }
@@ -321,6 +333,7 @@ impl RawClient {
 
     pub async fn try_put(&mut self, key: &[u8], value: &[u8]) -> Result<(), tonic::Code> {
         let expected = self.expected_native;
+        let expected_member = self.expected_member;
         let work = async {
             let response = self
                 .client
@@ -328,7 +341,7 @@ impl RawClient {
                 .put(key.to_vec(), value.to_vec(), None)
                 .await
                 .map_err(map_error)?;
-            checked_header(response.header(), expected)?;
+            checked_header(response.header(), expected, expected_member)?;
             Ok(())
         };
         tokio::time::timeout(RAW_BUDGET, work)
@@ -338,6 +351,7 @@ impl RawClient {
 
     pub async fn try_delete(&mut self, key: &[u8]) -> Result<(), tonic::Code> {
         let expected = self.expected_native;
+        let expected_member = self.expected_member;
         let work = async {
             let response = self
                 .client
@@ -345,8 +359,66 @@ impl RawClient {
                 .delete(key.to_vec(), None)
                 .await
                 .map_err(map_error)?;
-            checked_header(response.header(), expected)?;
+            checked_header(response.header(), expected, expected_member)?;
             if response.deleted() != 1 {
+                return Err(tonic::Code::DataLoss);
+            }
+            Ok(())
+        };
+        tokio::time::timeout(RAW_BUDGET, work)
+            .await
+            .map_err(|_| tonic::Code::DeadlineExceeded)?
+    }
+
+    /// Grant an empty lease (no key attachment) for permission probes.
+    pub async fn try_grant_empty_lease(&mut self) -> Result<(i64, i64), tonic::Code> {
+        let expected_native = self.expected_native;
+        let expected_member = self.expected_member;
+        let work = async {
+            let response = self
+                .client
+                .lease_client()
+                .grant(15, None)
+                .await
+                .map_err(map_error)?;
+            if !response.error().is_empty() {
+                return Err(tonic::Code::Unknown);
+            }
+            checked_header(response.header(), expected_native, expected_member)?;
+            if response.id() <= 0 || response.ttl() <= 0 {
+                return Err(tonic::Code::DataLoss);
+            }
+            Ok((response.id(), response.ttl()))
+        };
+        tokio::time::timeout(RAW_BUDGET, work)
+            .await
+            .map_err(|_| tonic::Code::DeadlineExceeded)?
+    }
+
+    /// Renew an attached lease through the actual upstream keep-alive path.
+    pub async fn try_renew_lease(&mut self, id: i64) -> Result<(), tonic::Code> {
+        let expected_native = self.expected_native;
+        let expected_member = self.expected_member;
+        let work = async {
+            let (mut keeper, mut stream) = self
+                .client
+                .lease_client()
+                .keep_alive(id)
+                .await
+                .map_err(map_error)?;
+            if keeper.id() != id {
+                return Err(tonic::Code::DataLoss);
+            }
+            keeper.keep_alive().await.map_err(map_error)?;
+            let response = stream
+                .message()
+                .await
+                .map_err(map_error)?
+                .ok_or(tonic::Code::DataLoss)?;
+            drop(keeper);
+            drop(stream);
+            checked_header(response.header(), expected_native, expected_member)?;
+            if response.id() != id || response.ttl() <= 0 {
                 return Err(tonic::Code::DataLoss);
             }
             Ok(())
@@ -359,9 +431,10 @@ impl RawClient {
     /// Submit an exact raw transaction; returns `(succeeded, revision)`.
     pub async fn try_txn(&mut self, txn: Txn) -> Result<(bool, i64), tonic::Code> {
         let expected = self.expected_native;
+        let expected_member = self.expected_member;
         let work = async {
             let response = self.client.kv_client().txn(txn).await.map_err(map_error)?;
-            let (_, revision) = checked_header(response.header(), expected)?;
+            let (_, _, revision) = checked_header(response.header(), expected, expected_member)?;
             Ok((response.succeeded(), revision))
         };
         tokio::time::timeout(RAW_BUDGET, work)
@@ -378,7 +451,11 @@ impl RawClient {
                 .time_to_live(id, None)
                 .await
                 .map_err(map_error)?;
-            checked_header(response.header(), self.expected_native)?;
+            checked_header(
+                response.header(),
+                self.expected_native,
+                self.expected_member,
+            )?;
             Ok(response.ttl())
         };
         tokio::time::timeout(RAW_BUDGET, work)
@@ -406,6 +483,34 @@ fn to_raw(pair: &etcd_client::KeyValue, header_revision: i64) -> Result<RawRecor
         return Err(tonic::Code::DataLoss);
     }
     Ok(record)
+}
+
+/// Independently mutate a valid QCTL state body: bump seq and change profile 1's
+/// mode, then recompute the outer checksum. Never uses product codecs.
+pub fn qctl_state_with_mode(value: &[u8], mode: u8) -> Vec<u8> {
+    assert!(value.len() > 44);
+    assert_eq!(&value[..4], b"QCTL");
+    assert_eq!(u16::from_be_bytes([value[4], value[5]]), 1);
+    assert_eq!(value[6], 2);
+    let body_len = u32::from_be_bytes([value[8], value[9], value[10], value[11]]) as usize;
+    assert_eq!(body_len, value.len() - 44);
+    let mut hasher = Sha256::new();
+    hasher.update(b"quervant-control-record-v1\0");
+    hasher.update(&value[..value.len() - 32]);
+    assert_eq!(hasher.finalize().as_slice(), &value[value.len() - 32..]);
+    let mut body = value[12..value.len() - 32].to_vec();
+    let sequence = u64::from_be_bytes(body[24..32].try_into().unwrap());
+    body[24..32].copy_from_slice(&(sequence + 1).to_be_bytes());
+    assert_eq!(body[40], 1, "fixture expects exactly one profile");
+    body[54] = mode;
+    let mut frame = value[..12].to_vec();
+    frame[8..12].copy_from_slice(&(body.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&body);
+    let mut hasher = Sha256::new();
+    hasher.update(b"quervant-control-record-v1\0");
+    hasher.update(&frame);
+    frame.extend_from_slice(&hasher.finalize());
+    frame
 }
 
 /// Build a stale raw CAS with the exact captured guards and an S write.
@@ -456,6 +561,12 @@ pub fn stale_desired_cas(
         etcd_client::CompareOp::Equal,
         leader.lease,
     ));
+    for key in [
+        b"/quervant/v1/control/nodes/0000000000000001/epoch".to_vec(),
+        b"/quervant/v1/control/nodes/0000000000000001/live".to_vec(),
+    ] {
+        compares.push(Compare::version(key, etcd_client::CompareOp::Equal, 0));
+    }
     let writes = vec![TxnOp::put(
         b"/quervant/v1/control/state".to_vec(),
         new_state,
@@ -480,6 +591,7 @@ struct Member {
     pid: Option<u32>,
     stderr_task: Option<JoinHandle<io::Result<(usize, bool)>>>,
     member_id: Option<u64>,
+    last_reaped_pid: Option<u32>,
     run: u32,
 }
 
@@ -543,6 +655,7 @@ impl ClusterFixture {
                 pid: None,
                 stderr_task: None,
                 member_id: None,
+                last_reaped_pid: None,
                 run: 1,
             });
         }
@@ -555,13 +668,14 @@ impl ClusterFixture {
             root: None,
             _dir: dir,
         };
+        let startup_deadline = tokio::time::Instant::now() + STARTUP_BUDGET;
         for index in 0..3 {
             fixture.spawn_member(index).await;
         }
-        let native = fixture.wait_cluster_ready().await;
+        let native = fixture.wait_cluster_ready(startup_deadline).await;
         fixture.native = native;
         fixture.provision_rbac().await;
-        fixture.verify_auth().await;
+        fixture.verify_members().await;
         fixture.root = Some(fixture.connect_root().await);
         for index in 0..3 {
             fixture.emit_ready(index);
@@ -662,18 +776,28 @@ impl ClusterFixture {
         .await
         .ok()?;
         let (native, version, revision, member, leader) = client.status_full().await.ok()?;
-        if version != ETCD_VERSION || leader == 0 || revision <= 0 {
+        if version != ETCD_VERSION || revision <= 0 {
             return None;
         }
-        let (range_native, range_revision, _) = client.exact_with_header(META_KEY).await.ok()?;
-        if range_native != native || range_revision < revision {
+        if let Some(expected) = self.members[index].member_id
+            && expected != member
+        {
+            panic!(
+                "member {} identity changed: {expected} -> {member}",
+                index + 1
+            );
+        }
+        client.bind_native(native);
+        client.bind_member(member);
+        let (range_native, range_member, range_revision, _) =
+            client.exact_with_header(META_KEY).await.ok()?;
+        if range_native != native || range_member != member || range_revision < revision {
             return None;
         }
         Some((native, member, leader, revision))
     }
 
-    async fn wait_cluster_ready(&mut self) -> u64 {
-        let deadline = tokio::time::Instant::now() + STARTUP_BUDGET;
+    async fn wait_cluster_ready(&mut self, deadline: tokio::time::Instant) -> u64 {
         loop {
             if tokio::time::Instant::now() >= deadline {
                 panic!("three-member cluster did not stabilize within budget");
@@ -693,15 +817,21 @@ impl ClusterFixture {
                 let mut members: Vec<u64> = results.iter().map(|(_, r)| r.1).collect();
                 members.sort_unstable();
                 members.dedup();
-                if results.iter().all(|(_, r)| r.0 == native && r.2 == leader) && members.len() == 3
+                if results.iter().all(|(_, r)| r.0 == native && r.2 == leader)
+                    && members.len() == 3
+                    && leader != 0
                 {
                     for (index, (_, member, _, _)) in &results {
+                        if let Some(expected) = self.members[*index].member_id {
+                            assert_eq!(expected, *member);
+                        }
                         self.members[*index].member_id = Some(*member);
                     }
                     return native;
                 }
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            tokio::time::sleep(remaining.min(Duration::from_millis(100))).await;
         }
     }
 
@@ -713,12 +843,28 @@ impl ClusterFixture {
             }
             if self.member_alive(index)
                 && let Some((native, member, _, _)) = self.probe_member(index).await
-                && native == self.native
+                && (self.native == 0 || native == self.native)
             {
+                if let Some(expected) = self.members[index].member_id {
+                    assert_eq!(expected, member, "restart member identity changed");
+                }
                 self.members[index].member_id = Some(member);
                 return;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    async fn verify_members(&mut self) {
+        for index in 0..3 {
+            let proof = self
+                .probe_member(index)
+                .await
+                .unwrap_or_else(|| panic!("member {} post-auth probe failed", index + 1));
+            assert_eq!(proof.0, self.native);
+            assert_eq!(self.members[index].member_id, Some(proof.1));
+            self.verify_auth_at(index).await;
+            assert!(self.member_alive(index));
         }
     }
 
@@ -732,6 +878,9 @@ impl ClusterFixture {
         .await
         .expect("root client");
         client.bind_native(self.native);
+        if let Some(member) = self.members[0].member_id {
+            client.bind_member(member);
+        }
         client
     }
 
@@ -744,19 +893,28 @@ impl ClusterFixture {
         let deadline = tokio::time::Instant::now() + budget;
         loop {
             for index in self.live_ordinals() {
-                if let Ok(mut client) = RawClient::connect(
+                let Ok(mut client) = RawClient::connect(
                     &self.pki.ca,
                     Some((&self.pki.root.cert, &self.pki.root.key)),
                     "localhost",
                     self.client_port(index),
                 )
                 .await
-                {
-                    client.bind_native(self.native);
-                    if let Ok(Some(record)) = client.try_exact(key).await {
+                else {
+                    continue;
+                };
+                client.bind_native(self.native);
+                if let Some(member) = self.members[index].member_id {
+                    client.bind_member(member);
+                }
+                match client.try_exact(key).await {
+                    Ok(Some(record)) => {
                         self.root = Some(client);
                         return record;
                     }
+                    Ok(None) => panic!("required raw record absent"),
+                    Err(tonic::Code::Unavailable | tonic::Code::DeadlineExceeded) => {}
+                    Err(other) => panic!("unexpected raw exact error: {other:?}"),
                 }
             }
             if tokio::time::Instant::now() >= deadline {
@@ -771,19 +929,27 @@ impl ClusterFixture {
         let deadline = tokio::time::Instant::now() + budget;
         loop {
             for index in self.live_ordinals() {
-                if let Ok(mut client) = RawClient::connect(
+                let Ok(mut client) = RawClient::connect(
                     &self.pki.ca,
                     Some((&self.pki.root.cert, &self.pki.root.key)),
                     "localhost",
                     self.client_port(index),
                 )
                 .await
-                {
-                    client.bind_native(self.native);
-                    if let Ok(snapshot) = client.try_snapshot(prefix).await {
+                else {
+                    continue;
+                };
+                client.bind_native(self.native);
+                if let Some(member) = self.members[index].member_id {
+                    client.bind_member(member);
+                }
+                match client.try_snapshot(prefix).await {
+                    Ok(snapshot) => {
                         self.root = Some(client);
                         return snapshot;
                     }
+                    Err(tonic::Code::Unavailable | tonic::Code::DeadlineExceeded) => {}
+                    Err(other) => panic!("unexpected raw snapshot error: {other:?}"),
                 }
             }
             if tokio::time::Instant::now() >= deadline {
@@ -809,10 +975,9 @@ impl ClusterFixture {
         self.client_port(index)
     }
 
-    /// The Raft leader member id reported by the first live member.
+    /// The agreed Raft leader id among all currently live members.
     pub async fn raft_leader(&mut self) -> u64 {
-        let (_, _, _, _, leader) = self.root().status_full().await.expect("status");
-        leader
+        self.wait_agreed_leader(Duration::from_secs(5)).await
     }
 
     /// Map a Raft member id to a fixture member ordinal.
@@ -830,18 +995,20 @@ impl ClusterFixture {
             if tokio::time::Instant::now() >= deadline {
                 panic!("no agreed leader within budget");
             }
+            let live = self.live_ordinals();
             let mut results = Vec::new();
-            for index in 0..3 {
-                if !self.member_alive(index) {
-                    continue;
-                }
-                if let Some(result) = self.probe_member(index).await {
-                    results.push(result);
+            for index in &live {
+                if let Some(result) = self.probe_member(*index).await {
+                    results.push((*index, result));
                 }
             }
-            if results.len() >= 2 {
-                let leader = results[0].2;
-                if leader != 0 && results.iter().all(|r| r.2 == leader && r.0 == self.native) {
+            if results.len() == live.len() && !live.is_empty() {
+                let leader = results[0].1.2;
+                if leader != 0
+                    && results
+                        .iter()
+                        .all(|(_, r)| r.2 == leader && r.0 == self.native)
+                {
                     return leader;
                 }
             }
@@ -849,10 +1016,14 @@ impl ClusterFixture {
         }
     }
 
-    /// Wait for a linearizable range to fail on the surviving member.
-    pub async fn wait_no_quorum(&self, index: usize, budget: Duration) {
+    /// Wait for a linearizable range to fail on the still-live survivor.
+    pub async fn wait_no_quorum(&mut self, index: usize, budget: Duration) {
         let deadline = tokio::time::Instant::now() + budget;
         loop {
+            assert!(
+                self.member_alive(index),
+                "no-quorum proof requires the survivor to be alive"
+            );
             if let Ok(mut client) = RawClient::connect(
                 &self.pki.ca,
                 Some((&self.pki.root.cert, &self.pki.root.key)),
@@ -862,8 +1033,19 @@ impl ClusterFixture {
             .await
             {
                 client.bind_native(self.native);
-                if client.try_exact(META_KEY).await.is_err() {
-                    return;
+                if let Some(member) = self.members[index].member_id {
+                    client.bind_member(member);
+                }
+                match client.try_exact(META_KEY).await {
+                    Err(tonic::Code::Unavailable | tonic::Code::DeadlineExceeded) => {
+                        assert!(self.member_alive(index));
+                        return;
+                    }
+                    Ok(_) => {}
+                    // A leader-change cancellation is a transient transport
+                    // failure, not quorum-loss proof; retry within the bound.
+                    Err(tonic::Code::Cancelled | tonic::Code::Unknown) => {}
+                    Err(other) => panic!("unexpected no-quorum error: {other:?}"),
                 }
             }
             if tokio::time::Instant::now() >= deadline {
@@ -889,6 +1071,9 @@ impl ClusterFixture {
         .await
         .expect("scoped raw client");
         client.bind_native(self.native);
+        if let Some(member) = self.members[0].member_id {
+            client.bind_member(member);
+        }
         client
     }
 
@@ -902,6 +1087,9 @@ impl ClusterFixture {
         .await
         .expect("scoped raw client");
         client.bind_native(self.native);
+        if let Some(member) = self.members[index].member_id {
+            client.bind_member(member);
+        }
         client
     }
 
@@ -974,14 +1162,20 @@ impl ClusterFixture {
             }
         };
         assert!(!drained.1 && drained.0 <= MAX_CAPTURED_BYTES);
+        member.last_reaped_pid = Some(pid);
         self.emit_reap(index, pid);
     }
 
     pub async fn restart_member(&mut self, index: usize) {
         assert!(self.members[index].child.is_none());
+        assert!(self.members[index].pid.is_none());
+        assert!(self.members[index].stderr_task.is_none());
+        assert!(self.members[index].member_id.is_some());
         self.members[index].run += 1;
         self.spawn_member(index).await;
         self.wait_member_ready(index).await;
+        self.verify_auth_at(index).await;
+        assert!(self.member_alive(index));
         self.emit_ready(index);
     }
 
@@ -990,6 +1184,9 @@ impl ClusterFixture {
             if self.members[index].child.is_some() {
                 self.stop_member(index).await;
             }
+            assert!(self.members[index].child.is_none());
+            assert!(self.members[index].pid.is_none());
+            assert!(self.members[index].stderr_task.is_none());
         }
     }
 
@@ -1209,10 +1406,10 @@ impl ClusterFixture {
         }
     }
 
-    async fn verify_auth(&self) {
-        let mut observer = self.raw_client(&self.pki.observer).await;
+    async fn verify_auth_at(&self, index: usize) {
+        let mut observer = self.raw_client_at(&self.pki.observer, index).await;
         assert!(observer.try_exact(META_KEY).await.is_ok());
-        let mut outsider = self.raw_client(&self.pki.outsider).await;
+        let mut outsider = self.raw_client_at(&self.pki.outsider, index).await;
         assert_eq!(
             outsider.try_exact(META_KEY).await,
             Err(tonic::Code::PermissionDenied)

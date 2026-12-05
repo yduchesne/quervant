@@ -35,6 +35,20 @@ recovery. Those belong to D04/D05/D13/D14.
 - D03 does not auto-bootstrap. An operator must initialize D02 first and then
   explicitly call `bootstrap_control`.
 
+### Liveness versus fatal failure
+
+The autonomous `run` loop continues on recoverable conditions only:
+`Unavailable`, `Deadline`, `Conflict`, `SnapshotExpired`, `AmbiguousWrite`,
+`LeaseUncertain`, `LeaseLost` and `NotLeader`. A conflict still preserves a
+session only after a bounded, read-only exact re-observation of the same leader
+(or node) proof. Every other error is fatal: the loop emits one sanitized fatal
+event, drops local proof and returns the original typed error. There is no
+same-operation retry, catch-up burst or endpoint rotation for identity,
+permission, corruption or unsupported-format failures. `bootstrap_control`
+uses exactly the first configured endpoint in that one call; a caller may issue
+a new explicit bootstrap with a newly ordered endpoint set. Sticky per-operation
+endpoint selection rotates only the next operation on a transport-class failure.
+
 ## Trust model
 
 Operator and node credentials are provisioned out of band and are assumed
@@ -97,6 +111,15 @@ unchanged.
 | `nodes/<16hex>/epoch` | durable | monotone node incarnation, node credential only |
 | `nodes/<16hex>/live` | lease-bound | membership/report observations, same node credential |
 
+All desired-state changes go through one checked successor helper: a durable
+`state_rev` of `i64::MAX-1` is the last representable value, and any further
+change returns `LimitExceeded` before a transaction. The write-side validator
+enforces the same caps, initial-empty shape, counts and relationships as the
+decoder. A persisted zero native id, logical id, coordinator/node id or
+`last_writing_term` beyond the durable term is `CorruptMetadata`; a nonzero
+foreign T/S record is `WrongCluster`, while other foreign observed records are
+corruption. Unknown QCTL versions remain `UnsupportedFormat`.
+
 Records use an independent `QCTL` v1 binary envelope (magic, format, kind,
 big-endian body, SHA-256 trailer over a domain-separated frame). All counts are
 bounded and validated before allocation; canonical arrays are numerically
@@ -124,6 +147,21 @@ A submitted transaction is never retried. A verified false compare is
 backend returns a sanitized reply and every response header must carry a
 nonzero exact native id and positive revision.
 
+### Strict proof time and post-submit ambiguity
+
+Every operation uses the tighter of its 10 s absolute budget, the existing
+lease proof `valid_until`, and (for a conflict re-observation) one additional
+second. A renewal proof is computed from the monotonic timestamp *before* the
+renewal request, not from the response time; a verified TTL of 4 s therefore
+yields only a 1 s local proof, and a TTL of 30 s is clamped to 12 s. Stable and
+Renewed results are never published after that proof expires. A no-op or pure
+read after the bound returns `Deadline`; an applied mutation whose final
+publication check crosses the bound returns `AmbiguousWrite`, and no committed
+event is emitted. Verified compare-false remains `Conflict` and is never
+retried in the same operation. Post-submit errors, malformed or foreign replies
+and late acknowledgements are conservative ambiguities; state is reconciled by
+a fresh read on the next operation.
+
 Leases: grant requests 15 s, accept a server TTL in `15..=30`, and compute a
 local `valid_until` from the monotonic timestamp **before** the grant/renew
 start, minus a 3 s safety margin. Renewal requires the initially consumed stream
@@ -149,6 +187,15 @@ constraints before scoring with the ascending tuple
 6. `P3` graceful reader replacement: the old reader is marked `Drain` only after
    the replacement reports the matching generation/digest tuple; reservations
    are retained until an exact `Released` report or membership loss.
+
+Reader observations are contextual: an exact live report is exposed only when
+the managed catalog binding is still current, the durable epoch and live
+incarnation both equal the assignment incarnation, and the configured and
+advertised roles plus core format permit a reader. An invalidated catalog
+binding, an old incarnation or a missing role/format yields `NotObserved`, not a
+stale ready claim; a draining member remains observable until an exact
+`Released`. The healthy-reader diagnostic counts only an exact eligible live
+`Assign` reader, so a new incarnation cannot make an old row look healthy.
 
 Exactly one transition is committed per successful step (except whole-index
 metadata cleanup/reset). There is **no elective balancing, cache locality or
@@ -203,6 +250,13 @@ D03 prints `D03_MEMBER_READY`/`D03_MEMBER_REAP` receipts (20 checked member runs
 across 6 parents, including two genuine restarts) and the validator prints
 `D03_REAL_ETCD_GATE_PASS parents=6 members=20`. The D02 markers and validator
 are unchanged.
+
+The corrected suite additionally exercises recoverable `run` continuation,
+strict old/new proof bounds and post-submit ambiguity, state/term/incarnation
+caps, contextual corruption and stale observations, exact key/lease/header
+admission, a complete R02 drain transition, an R03 independently built valid
+stale CAS with absent epoch/live guards, retained old R05 process identity and
+same released-name reuse, and actual attached-lease permission denial in R06.
 
 D03 acceptance covers: atomic explicit bootstrap; concurrent election and
 resignation; stale term/lease rejection; node registration/renewal/reporting and

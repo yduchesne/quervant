@@ -562,11 +562,8 @@ pub(crate) fn choose_step(snapshot: &Snapshot) -> ControlResult<Option<Step>> {
 /// Apply one chosen step to a copied state and return the incremented record.
 pub(crate) fn apply_step(snapshot: &Snapshot, step: Step) -> ControlResult<StateRecord> {
     let mut state = snapshot.state.clone();
-    let next = state
-        .state_rev
-        .checked_add(1)
-        .ok_or(ControlError::LimitExceeded)?;
-    let revision = AssignmentRevision::new(next)?;
+    let revision = state.next_state_revision()?;
+    let next = revision.get();
 
     match step {
         Step::RemoveManaged(index) => {
@@ -655,6 +652,7 @@ pub(crate) fn apply_step(snapshot: &Snapshot, step: Step) -> ControlResult<State
     }
 
     state.state_rev = next;
+    state.last_writing_term = snapshot.term.term;
     validate_state_structure(&state)?;
     Ok(state)
 }

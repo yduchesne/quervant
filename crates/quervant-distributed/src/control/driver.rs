@@ -13,7 +13,8 @@ use crate::catalog::{IndexId, IndexLifecycle};
 
 use super::backend::{
     Connector, ControlCompare, ControlTxn, ControlWrite, LEASE_SAFETY_MARGIN, LEASE_TTL_SECONDS,
-    OPERATION_BUDGET, check_deadline, epoch_key, leader_key, live_key, state_key, term_key,
+    OPERATION_BUDGET, await_before, check_deadline, epoch_key, leader_key, live_key, state_key,
+    term_key,
 };
 use super::codec;
 use super::etcd::{ControlEndpoints, EtcdFactory};
@@ -27,10 +28,25 @@ use super::types::{
     TermRecord, VERSION_CAP,
 };
 
+const CONNECT_BUDGET: Duration = Duration::from_secs(3);
+
 fn operation_deadline() -> ControlResult<Instant> {
     Instant::now()
         .checked_add(OPERATION_BUDGET)
         .ok_or(ControlError::Deadline)
+}
+
+pub(crate) fn check_committed(deadline: Instant) -> ControlResult<()> {
+    check_deadline(deadline).map_err(|_| ControlError::AmbiguousWrite)
+}
+
+fn checked_renewal_until(start: Instant, ttl: i64, deadline: Instant) -> ControlResult<Instant> {
+    check_deadline(deadline)?;
+    let until = lease_valid_until(start, ttl)?;
+    if Instant::now() >= until {
+        return Err(ControlError::LeaseUncertain);
+    }
+    Ok(until)
 }
 
 fn bounded(deadline: Instant, valid_until: Instant) -> Instant {
@@ -73,7 +89,16 @@ async fn connect_store<C: Connector>(
     index: usize,
     deadline: Instant,
 ) -> ControlResult<Store<C::Backend>> {
-    let backend = connector.connect(index, deadline).await?;
+    let connect_deadline = bounded(
+        deadline,
+        Instant::now()
+            .checked_add(CONNECT_BUDGET)
+            .ok_or(ControlError::Deadline)?,
+    );
+    check_deadline(connect_deadline)?;
+    let backend =
+        await_before(connect_deadline, connector.connect(index, connect_deadline)).await??;
+    check_deadline(deadline)?;
     Ok(Store::new(
         backend,
         connector.cluster_id(),
@@ -81,27 +106,10 @@ async fn connect_store<C: Connector>(
     ))
 }
 
-async fn connect_with_rotation<C: Connector>(
-    connector: &C,
-    start: usize,
-    deadline: Instant,
-) -> ControlResult<(Store<C::Backend>, usize)> {
-    let count = connector.endpoint_count().max(1);
-    let mut index = start % count;
-    let mut last = ControlError::Unavailable;
-    for _ in 0..count {
-        match connect_store(connector, index, deadline).await {
-            Ok(store) => return Ok((store, index)),
-            Err(error) => {
-                last = error;
-                if !is_transport(error) {
-                    return Err(error);
-                }
-                index = (index + 1) % count;
-            }
-        }
-    }
-    Err(last)
+pub(crate) async fn bootstrap_with<C: Connector>(factory: &C) -> ControlResult<()> {
+    let deadline = operation_deadline()?;
+    let mut store = connect_store(factory, 0, deadline).await?;
+    store.bootstrap(deadline).await
 }
 
 const TELEMETRY_TARGET: &str = "quervant_distributed::control";
@@ -116,6 +124,34 @@ fn emit_lost(error: ControlError) {
         }
         _ => {}
     }
+}
+
+fn emit_node_lost(error: ControlError) {
+    if matches!(
+        error,
+        ControlError::AmbiguousWrite | ControlError::LeaseLost | ControlError::LeaseUncertain
+    ) {
+        tracing::warn!(target: TELEMETRY_TARGET, event_kind = "control_error", outcome = "lost");
+    }
+}
+
+fn emit_fatal(error: ControlError) -> ControlError {
+    tracing::warn!(target: TELEMETRY_TARGET, event_kind = "control_error", outcome = "fatal");
+    error
+}
+
+pub(crate) fn is_run_transient(error: ControlError) -> bool {
+    matches!(
+        error,
+        ControlError::Unavailable
+            | ControlError::Deadline
+            | ControlError::Conflict
+            | ControlError::SnapshotExpired
+            | ControlError::AmbiguousWrite
+            | ControlError::LeaseUncertain
+            | ControlError::LeaseLost
+            | ControlError::NotLeader
+    )
 }
 
 fn keep_on_semantic(error: ControlError) -> bool {
@@ -168,7 +204,9 @@ impl<C: Connector> ControlDriver<C> {
     async fn view_inner(&self, deadline: Instant) -> ControlResult<ControlView> {
         let mut store = connect_store(&self.connector, self.selector, deadline).await?;
         let snapshot = store.snapshot(deadline, None, None).await?;
-        snapshot.to_view()
+        let view = snapshot.to_view()?;
+        check_deadline(deadline)?;
+        Ok(view)
     }
 }
 
@@ -238,12 +276,13 @@ impl<C: Connector> CoordinatorDriver<C> {
         Ok(())
     }
 
-    async fn still_leader(&self, session: &CoordinatorSession) -> bool {
-        let Some(deadline) = Instant::now().checked_add(Duration::from_secs(1)) else {
+    async fn still_leader(&self, session: &CoordinatorSession, op_deadline: Instant) -> bool {
+        let now = Instant::now();
+        let Some(cap) = now.checked_add(Duration::from_secs(1)) else {
             return false;
         };
-        let deadline = bounded(deadline, session.valid_until);
-        if Instant::now() >= deadline {
+        let deadline = bounded(bounded(op_deadline, session.valid_until), cap);
+        if now >= deadline {
             return false;
         }
         let Ok(mut store) = connect_store(&self.connector, self.selector, deadline).await else {
@@ -252,7 +291,7 @@ impl<C: Connector> CoordinatorDriver<C> {
         let Ok(snapshot) = store.snapshot(deadline, None, None).await else {
             return false;
         };
-        self.validate_leader(&snapshot, session).is_ok()
+        self.validate_leader(&snapshot, session).is_ok() && Instant::now() < deadline
     }
 
     /// Run one control-plane tick.
@@ -281,6 +320,7 @@ impl<C: Connector> CoordinatorDriver<C> {
         let mut store = connect_store(&self.connector, self.selector, deadline).await?;
         let snapshot = store.snapshot(deadline, None, None).await?;
         if snapshot.leader.is_some() {
+            check_deadline(deadline)?;
             tracing::debug!(
                 target: TELEMETRY_TARGET,
                 event_kind = "standby",
@@ -299,7 +339,7 @@ impl<C: Connector> CoordinatorDriver<C> {
         let term = LeadershipTerm::new(next_raw)?;
         let started = Instant::now();
         let lease = store.grant(deadline).await?;
-        let valid_until = lease_valid_until(started, lease.ttl)?;
+        let valid_until = checked_renewal_until(started, lease.ttl, deadline)?;
         let leader = LeaderRecord {
             term,
             coordinator_id: self.id,
@@ -356,12 +396,13 @@ impl<C: Connector> CoordinatorDriver<C> {
                 },
             ],
         };
-        match store.submit(deadline, spec, snapshot.revision).await? {
+        let submit_deadline = bounded(deadline, valid_until);
+        match store
+            .submit(submit_deadline, spec, snapshot.revision)
+            .await?
+        {
             super::store::CommitOutcome::Committed { revision } => {
-                check_deadline(deadline)?;
-                if Instant::now() >= valid_until {
-                    return Err(ControlError::AmbiguousWrite);
-                }
+                check_committed(submit_deadline)?;
                 self.session = Some(CoordinatorSession {
                     term,
                     lease_id: lease.id,
@@ -386,13 +427,17 @@ impl<C: Connector> CoordinatorDriver<C> {
         session: CoordinatorSession,
         deadline: Instant,
     ) -> ControlResult<CoordinatorTick> {
+        let op_deadline = deadline;
         let deadline = bounded(deadline, session.valid_until);
+        check_deadline(deadline)?;
         let mut store = connect_store(&self.connector, self.selector, deadline).await?;
         let snapshot = store.snapshot(deadline, None, None).await?;
         self.validate_leader(&snapshot, &session)?;
         let renew_start = Instant::now();
         let lease = store.renew(deadline, session.lease_id).await?;
-        let valid_until = lease_valid_until(renew_start, lease.ttl)?;
+        let valid_until = checked_renewal_until(renew_start, lease.ttl, deadline)?;
+        let deadline = bounded(deadline, valid_until);
+        check_deadline(deadline)?;
         match scheduler::choose_step(&snapshot)? {
             None => {
                 check_deadline(deadline)?;
@@ -415,16 +460,13 @@ impl<C: Connector> CoordinatorDriver<C> {
                 let step_kind = scheduler::step_kind(&step);
                 let state = scheduler::apply_step(&snapshot, step)?;
                 let state_rev = state.state_rev;
-                let deadline = bounded(deadline, valid_until);
+                let typed_revision = AssignmentRevision::new(state_rev)?;
                 match self
                     .commit_state(&mut store, &snapshot, state, session.term, deadline)
                     .await
                 {
                     Ok(_) => {
-                        check_deadline(deadline)?;
-                        if Instant::now() >= valid_until {
-                            return Err(ControlError::AmbiguousWrite);
-                        }
+                        check_committed(deadline)?;
                         self.session = Some(CoordinatorSession {
                             term: session.term,
                             lease_id: session.lease_id,
@@ -442,12 +484,18 @@ impl<C: Connector> CoordinatorDriver<C> {
                         );
                         Ok(CoordinatorTick::Changed {
                             term: session.term,
-                            state_revision: AssignmentRevision::new(state_rev)?,
+                            state_revision: typed_revision,
                         })
                     }
                     Err(ControlError::Conflict) => {
-                        if self.still_leader(&session).await {
-                            self.session = Some(session);
+                        if self.still_leader(&session, op_deadline).await {
+                            self.session = Some(CoordinatorSession {
+                                term: session.term,
+                                lease_id: session.lease_id,
+                                leader_bytes: session.leader_bytes,
+                                leader_mod: session.leader_mod,
+                                valid_until,
+                            });
                         }
                         Err(ControlError::Conflict)
                     }
@@ -465,6 +513,10 @@ impl<C: Connector> CoordinatorDriver<C> {
         term: LeadershipTerm,
         deadline: Instant,
     ) -> ControlResult<i64> {
+        let expected = snapshot.state.next_state_revision()?;
+        if state.state_rev != expected.get() || term.get() == 0 {
+            return Err(ControlError::CorruptMetadata);
+        }
         state.last_writing_term = term.get();
         codec::validate_state_structure(&state)?;
         let bytes = codec::encode_state(
@@ -472,8 +524,12 @@ impl<C: Connector> CoordinatorDriver<C> {
             self.connector.native(),
             &state,
         );
+        if bytes.len() > super::types::MAX_FRAME_BYTES {
+            return Err(ControlError::CorruptMetadata);
+        }
+        let compares = snapshot.desired_guards()?;
         let spec = ControlTxn {
-            compares: snapshot.desired_guards(),
+            compares,
             writes: vec![ControlWrite::Put {
                 key: state_key(),
                 value: bytes,
@@ -499,31 +555,26 @@ impl<C: Connector> CoordinatorDriver<C> {
                 self.session = None;
                 return Ok(());
             };
-            if let Err(error) = result {
-                if !keep_on_semantic(error) && !is_transport(error) {
-                    emit_lost(error);
-                    self.session = None;
-                    return Err(error);
-                }
-                if error == ControlError::PermissionDenied
-                    || error == ControlError::WrongCluster
-                    || error == ControlError::CorruptMetadata
-                    || error == ControlError::UnsupportedFormat
-                    || error == ControlError::NotInitialized
-                    || error == ControlError::LimitExceeded
-                {
-                    self.session = None;
-                    return Err(error);
-                }
+            if let Err(error) = result
+                && !is_run_transient(error)
+            {
+                self.session = None;
+                return Err(emit_fatal(error));
             }
+            let idle_session = self.session.take();
             let cancelled = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => true,
                 _ = tokio::time::sleep(Duration::from_secs(1)) => false,
             };
             if cancelled {
-                self.session = None;
+                drop(idle_session);
                 return Ok(());
+            }
+            if let Some(session) = idle_session
+                && Instant::now() < session.valid_until
+            {
+                self.session = Some(session);
             }
         }
     }
@@ -550,11 +601,16 @@ impl<C: Connector> CoordinatorDriver<C> {
     async fn finish_admin(
         &mut self,
         session: CoordinatorSession,
-        _deadline: Instant,
+        deadline: Instant,
         result: ControlResult<ChangeOutcome>,
     ) -> ControlResult<ChangeOutcome> {
-        match &result {
+        let deadline = bounded(deadline, session.valid_until);
+        match result {
             Ok(ChangeOutcome::Changed) => {
+                if let Err(error) = check_committed(deadline) {
+                    emit_lost(error);
+                    return Err(error);
+                }
                 let term = session.term.get();
                 self.session = Some(session);
                 tracing::info!(
@@ -563,35 +619,44 @@ impl<C: Connector> CoordinatorDriver<C> {
                     term = term,
                     outcome = "committed"
                 );
+                Ok(ChangeOutcome::Changed)
             }
             Ok(ChangeOutcome::Unchanged) => {
+                if Instant::now() >= deadline {
+                    return Err(ControlError::Deadline);
+                }
                 self.session = Some(session);
                 tracing::debug!(
                     target: TELEMETRY_TARGET,
                     event_kind = "unchanged",
                     outcome = "unchanged"
                 );
+                Ok(ChangeOutcome::Unchanged)
             }
-            Err(error) if keep_on_semantic(*error) => {
+            Err(error) if keep_on_semantic(error) => {
+                if Instant::now() >= deadline {
+                    return Err(ControlError::Deadline);
+                }
                 self.session = Some(session);
                 tracing::debug!(
                     target: TELEMETRY_TARGET,
                     event_kind = "control_error",
                     outcome = "rejected"
                 );
+                Err(error)
             }
             Err(ControlError::Conflict) => {
-                if self.still_leader(&session).await {
+                if self.still_leader(&session, deadline).await {
                     self.session = Some(session);
                 }
+                Err(ControlError::Conflict)
             }
-            Err(_) => {}
+            Err(error) => {
+                emit_lost(error);
+                self.maybe_rotate(error);
+                Err(error)
+            }
         }
-        if let Err(error) = &result {
-            emit_lost(*error);
-            self.maybe_rotate(*error);
-        }
-        result
     }
 
     /// Configure one immutable node profile (idempotent on the exact profile).
@@ -635,11 +700,7 @@ impl<C: Connector> CoordinatorDriver<C> {
         state
             .profiles
             .sort_by_key(|record| record.profile.node_id());
-        state.state_rev = snapshot
-            .state
-            .state_rev
-            .checked_add(1)
-            .ok_or(ControlError::LimitExceeded)?;
+        state.state_rev = snapshot.state.next_state_revision()?.get();
         self.commit_state(
             &mut store,
             &snapshot,
@@ -683,11 +744,7 @@ impl<C: Connector> CoordinatorDriver<C> {
             return Ok(ChangeOutcome::Unchanged);
         }
         record.mode = mode;
-        state.state_rev = snapshot
-            .state
-            .state_rev
-            .checked_add(1)
-            .ok_or(ControlError::LimitExceeded)?;
+        state.state_rev = snapshot.state.next_state_revision()?.get();
         self.commit_state(
             &mut store,
             &snapshot,
@@ -771,11 +828,7 @@ impl<C: Connector> CoordinatorDriver<C> {
         let mut state = snapshot.state.clone();
         state.managed.push(record);
         state.managed.sort_by_key(|record| record.index_id);
-        state.state_rev = snapshot
-            .state
-            .state_rev
-            .checked_add(1)
-            .ok_or(ControlError::LimitExceeded)?;
+        state.state_rev = snapshot.state.next_state_revision()?.get();
         self.commit_state(
             &mut store,
             &snapshot,
@@ -795,10 +848,22 @@ impl<C: Connector> CoordinatorDriver<C> {
         };
         let result = self.resign_inner(&session, deadline).await;
         // Any resign result clears the local proof (never re-adopt).
-        if let Err(error) = &result {
-            self.maybe_rotate(*error);
+        match result {
+            Ok(_) => {
+                check_committed(bounded(deadline, session.valid_until))?;
+                tracing::info!(
+                    target: TELEMETRY_TARGET,
+                    event_kind = "leader_resigned",
+                    term = session.term.get(),
+                    outcome = "committed"
+                );
+                Ok(ChangeOutcome::Changed)
+            }
+            Err(error) => {
+                self.maybe_rotate(error);
+                Err(error)
+            }
         }
-        result
     }
 
     async fn resign_inner(
@@ -937,7 +1002,7 @@ impl<C: Connector> NodeDriver<C> {
         };
         let started = Instant::now();
         let lease = store.grant(deadline).await?;
-        let valid_until = lease_valid_until(started, lease.ttl)?;
+        let valid_until = checked_renewal_until(started, lease.ttl, deadline)?;
         let epoch_record = super::types::EpochRecord {
             node_id: self.node,
             incarnation,
@@ -1005,12 +1070,13 @@ impl<C: Connector> NodeDriver<C> {
                 },
             ],
         };
-        match store.submit(deadline, spec, snapshot.revision).await? {
+        let submit_deadline = bounded(deadline, valid_until);
+        match store
+            .submit(submit_deadline, spec, snapshot.revision)
+            .await?
+        {
             super::store::CommitOutcome::Committed { .. } => {
-                check_deadline(deadline)?;
-                if Instant::now() >= valid_until {
-                    return Err(ControlError::AmbiguousWrite);
-                }
+                check_committed(submit_deadline)?;
                 self.session = Some(NodeSession {
                     incarnation,
                     lease_id: lease.id,
@@ -1045,18 +1111,39 @@ impl<C: Connector> NodeDriver<C> {
         Ok(())
     }
 
+    async fn still_node(&self, session: &NodeSession, op_deadline: Instant) -> bool {
+        let now = Instant::now();
+        let Some(cap) = now.checked_add(Duration::from_secs(1)) else {
+            return false;
+        };
+        let deadline = bounded(bounded(op_deadline, session.valid_until), cap);
+        if now >= deadline {
+            return false;
+        }
+        let Ok(mut store) = connect_store(&self.connector, self.selector, deadline).await else {
+            return false;
+        };
+        let Ok(snapshot) = store.snapshot(deadline, None, None).await else {
+            return false;
+        };
+        self.validate_own(&snapshot, session).is_ok() && Instant::now() < deadline
+    }
+
     async fn renew_inner(
         &mut self,
         session: NodeSession,
         deadline: Instant,
     ) -> ControlResult<NodeTick> {
         let deadline = bounded(deadline, session.valid_until);
+        check_deadline(deadline)?;
         let mut store = connect_store(&self.connector, self.selector, deadline).await?;
         let snapshot = store.snapshot(deadline, None, None).await?;
         self.validate_own(&snapshot, &session)?;
         let started = Instant::now();
         let lease = store.renew(deadline, session.lease_id).await?;
-        let valid_until = lease_valid_until(started, lease.ttl)?;
+        let valid_until = checked_renewal_until(started, lease.ttl, deadline)?;
+        let deadline = bounded(deadline, valid_until);
+        check_deadline(deadline)?;
         self.session = Some(NodeSession {
             incarnation: session.incarnation,
             lease_id: session.lease_id,
@@ -1073,17 +1160,59 @@ impl<C: Connector> NodeDriver<C> {
         let Some(session) = self.session.take() else {
             return Err(ControlError::LeaseLost);
         };
+        if Instant::now() >= session.valid_until {
+            return Err(ControlError::LeaseLost);
+        }
         let result = self.report_inner(&session, request, deadline).await;
-        match &result {
-            Ok(_) => self.session = Some(session),
-            Err(error) if keep_on_semantic(*error) => self.session = Some(session),
-            Err(ControlError::Conflict) => self.session = Some(session),
-            Err(_) => {}
+        let bound = bounded(deadline, session.valid_until);
+        match result {
+            Ok(ChangeOutcome::Changed) => {
+                if let Err(error) = check_committed(bound) {
+                    emit_node_lost(error);
+                    return Err(error);
+                }
+                let incarnation = session.incarnation.get();
+                self.session = Some(session);
+                tracing::info!(
+                    target: TELEMETRY_TARGET,
+                    event_kind = "reader_reported",
+                    node_id = self.node.get(),
+                    incarnation = incarnation,
+                    outcome = "committed"
+                );
+                Ok(ChangeOutcome::Changed)
+            }
+            Ok(ChangeOutcome::Unchanged) => {
+                if Instant::now() >= bound {
+                    return Err(ControlError::LeaseLost);
+                }
+                self.session = Some(session);
+                tracing::debug!(
+                    target: TELEMETRY_TARGET,
+                    event_kind = "unchanged",
+                    outcome = "unchanged"
+                );
+                Ok(ChangeOutcome::Unchanged)
+            }
+            Err(error) if keep_on_semantic(error) => {
+                if Instant::now() >= bound {
+                    return Err(ControlError::LeaseLost);
+                }
+                self.session = Some(session);
+                Err(error)
+            }
+            Err(ControlError::Conflict) => {
+                if self.still_node(&session, deadline).await {
+                    self.session = Some(session);
+                }
+                Err(ControlError::Conflict)
+            }
+            Err(error) => {
+                emit_node_lost(error);
+                self.maybe_rotate(error);
+                Err(error)
+            }
         }
-        if let Err(error) = &result {
-            self.maybe_rotate(*error);
-        }
-        result
     }
 
     async fn report_inner(
@@ -1122,6 +1251,9 @@ impl<C: Connector> NodeDriver<C> {
                     && reader.assignment_rev == request.assignment_revision()
             })
             .ok_or(ControlError::StaleAssignment)?;
+        if !snapshot.reader_observation_eligible(reader.node_id, reader.incarnation) {
+            return Err(ControlError::StaleAssignment);
+        }
         let Some(live) = snapshot.live(self.node) else {
             return Err(ControlError::LeaseLost);
         };
@@ -1139,14 +1271,7 @@ impl<C: Connector> NodeDriver<C> {
         });
         let current_report = current.map(|report| report.report);
         match report_action(current_report, reader.mode, request.report())? {
-            ReportAction::Unchanged => {
-                tracing::debug!(
-                    target: TELEMETRY_TARGET,
-                    event_kind = "unchanged",
-                    outcome = "unchanged"
-                );
-                Ok(ChangeOutcome::Unchanged)
-            }
+            ReportAction::Unchanged => Ok(ChangeOutcome::Unchanged),
             ReportAction::Append(report) | ReportAction::Replace(report) => {
                 kept.retain(|existing| {
                     !(existing.index_id == request.index_id()
@@ -1237,14 +1362,6 @@ impl<C: Connector> NodeDriver<C> {
                     }],
                 };
                 store.commit(deadline, spec, snapshot.revision).await?;
-                check_deadline(deadline)?;
-                tracing::info!(
-                    target: TELEMETRY_TARGET,
-                    event_kind = "reader_reported",
-                    node_id = self.node.get(),
-                    incarnation = session.incarnation.get(),
-                    outcome = "committed"
-                );
                 Ok(ChangeOutcome::Changed)
             }
         }
@@ -1257,10 +1374,22 @@ impl<C: Connector> NodeDriver<C> {
             return Err(ControlError::LeaseLost);
         };
         let result = self.leave_inner(&session, deadline).await;
-        if let Err(error) = &result {
-            self.maybe_rotate(*error);
+        match result {
+            Ok(_) => {
+                check_committed(bounded(deadline, session.valid_until))?;
+                tracing::info!(
+                    target: TELEMETRY_TARGET,
+                    event_kind = "node_left",
+                    node_id = self.node.get(),
+                    outcome = "committed"
+                );
+                Ok(ChangeOutcome::Changed)
+            }
+            Err(error) => {
+                self.maybe_rotate(error);
+                Err(error)
+            }
         }
-        result
     }
 
     async fn leave_inner(
@@ -1315,12 +1444,6 @@ impl<C: Connector> NodeDriver<C> {
             writes: vec![ControlWrite::DeleteExact(live_key(self.node))],
         };
         store.commit(deadline, spec, snapshot.revision).await?;
-        tracing::info!(
-            target: TELEMETRY_TARGET,
-            event_kind = "node_left",
-            node_id = self.node.get(),
-            outcome = "committed"
-        );
         Ok(ChangeOutcome::Changed)
     }
 }
@@ -1340,11 +1463,12 @@ fn report_is_live(
     else {
         return false;
     };
-    shard.readers.iter().any(|reader| {
-        reader.node_id == node
-            && reader.incarnation == incarnation
-            && reader.assignment_rev == report.assignment_rev
-    })
+    snapshot.reader_observation_eligible(node, incarnation)
+        && shard.readers.iter().any(|reader| {
+            reader.node_id == node
+                && reader.incarnation == incarnation
+                && reader.assignment_rev == report.assignment_rev
+        })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1412,9 +1536,7 @@ fn report_action(
 /// Explicit one-time control bootstrap over the configured endpoints.
 pub async fn bootstrap_control(endpoints: ControlEndpoints) -> ControlResult<()> {
     let factory = EtcdFactory::new(endpoints);
-    let deadline = operation_deadline()?;
-    let (mut store, _) = connect_with_rotation(&factory, 0, deadline).await?;
-    store.bootstrap(deadline).await
+    bootstrap_with(&factory).await
 }
 
 /// A read-only control-plane handle.
