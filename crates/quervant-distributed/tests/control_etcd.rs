@@ -1,0 +1,1040 @@
+//! D03 real authenticated three-member etcd acceptance (R01–R06).
+
+mod control;
+
+use std::time::Duration;
+
+use quervant_core::contract::document::Cardinality;
+use quervant_core::contract::schema::{FieldDefinition, FieldOptions, Schema};
+use quervant_core::contract::value::FieldType;
+
+use quervant_distributed::catalog::{
+    EtcdCatalog, EtcdCatalogConfig, IndexId, IndexName, OperationId,
+};
+use quervant_distributed::control::{
+    Advertisement, AssignmentRevision, ChangeOutcome, ControlError, ControlReader, ControlView,
+    Coordinator, CoordinatorId, CoordinatorTick, FailureDomain, Incarnation, NodeAgent,
+    NodeCapacity, NodeId, NodeMode, NodeProfile, NodeTick, PlacementPolicy, ReaderMode,
+    ReaderReport, ReportRequest, RoleMask, bootstrap_control,
+};
+
+use control::fixture::{ClusterFixture, META_KEY, emit_parent_pass, stale_desired_cas};
+use control::pki::Leaf;
+use control::proxy::Proxy;
+
+fn simple_schema() -> Schema {
+    let n = FieldDefinition::new(
+        "n",
+        FieldType::I64,
+        Cardinality::Single,
+        FieldOptions::new(false, true, false),
+    );
+    Schema::new(vec![n], None).unwrap()
+}
+
+fn schema_b() -> Schema {
+    let n = FieldDefinition::new(
+        "n",
+        FieldType::U64,
+        Cardinality::Single,
+        FieldOptions::new(false, true, false),
+    );
+    Schema::new(vec![n], None).unwrap()
+}
+
+fn name(text: &str) -> IndexName {
+    IndexName::new(text).unwrap()
+}
+
+fn op(byte: u8) -> OperationId {
+    OperationId::from_bytes([byte; 16]).unwrap()
+}
+
+fn policy() -> PlacementPolicy {
+    PlacementPolicy::new(2, 2, 3, 3, 4).unwrap()
+}
+
+fn policy_one() -> PlacementPolicy {
+    PlacementPolicy::new(1, 2, 3, 3, 4).unwrap()
+}
+
+fn profile(id: u64, domain: u32, roles: RoleMask, reader: u8, writer: u8, boot: u8) -> NodeProfile {
+    NodeProfile::new(
+        NodeId::new(id).unwrap(),
+        FailureDomain::new(domain).unwrap(),
+        roles,
+        NodeCapacity::new(reader, writer, boot, 12, 16).unwrap(),
+    )
+    .unwrap()
+}
+
+fn advert(roles: RoleMask) -> Advertisement {
+    Advertisement::new(roles, 1, 0).unwrap()
+}
+
+async fn bootstrap_d02(fixture: &ClusterFixture, count: u32) -> IndexId {
+    let config = fixture.config(&fixture.pki.catalog_bootstrap);
+    let _ = EtcdCatalog::bootstrap_new(config)
+        .await
+        .expect("D02 bootstrap");
+    let config = fixture.config(&fixture.pki.catalog_writer);
+    let mut catalog = EtcdCatalog::open(config).await.expect("D02 open");
+    let receipt = catalog
+        .create(op(1), name("alpha"), &simple_schema(), count)
+        .await
+        .expect("create alpha");
+    receipt.index_id()
+}
+
+async fn bootstrap_control_or_panic(fixture: &ClusterFixture) {
+    bootstrap_control(fixture.endpoints(&fixture.pki.bootstrap))
+        .await
+        .expect("control bootstrap");
+}
+
+async fn view(fixture: &ClusterFixture, leaf: &Leaf) -> ControlView {
+    ControlReader::new(fixture.endpoints(leaf))
+        .view()
+        .await
+        .expect("control view")
+}
+
+fn coordinator(fixture: &ClusterFixture, leaf: &Leaf, id: u64) -> Coordinator {
+    Coordinator::new(fixture.endpoints(leaf), CoordinatorId::new(id).unwrap())
+}
+
+fn node_agent(fixture: &ClusterFixture, index: usize, roles: RoleMask) -> NodeAgent {
+    NodeAgent::new(
+        fixture.endpoints(&fixture.pki.nodes[index]),
+        NodeId::new(index as u64 + 1).unwrap(),
+        advert(roles),
+    )
+}
+
+async fn drive_until_stable(coord: &mut Coordinator, max: usize) {
+    for _ in 0..max {
+        if matches!(
+            coord.tick().await.expect("tick"),
+            CoordinatorTick::Stable { .. }
+        ) {
+            return;
+        }
+    }
+}
+
+async fn reader_assignment(
+    fixture: &ClusterFixture,
+    index: usize,
+    node: u64,
+) -> (AssignmentRevision, Incarnation) {
+    let view = view(fixture, &fixture.pki.observer).await;
+    let placement = &view.managed()[index].shards()[0];
+    let reader = placement
+        .readers()
+        .iter()
+        .find(|reader| reader.assignment().node_id().get() == node)
+        .expect("reader placement");
+    (
+        reader.assignment().assignment_revision(),
+        reader.assignment().incarnation(),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// R01 — atomic bootstrap and leader election.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd v3.6.17; run tests/etcd/run.sh"]
+async fn d03_r01_atomic_bootstrap_and_leader_election() {
+    let mut fixture = ClusterFixture::start("R01").await;
+    bootstrap_d02(&fixture, 1).await;
+    let catalog_before = fixture.root().snapshot(b"/quervant/v1/catalog/").await;
+
+    let mut observer = ControlReader::new(fixture.endpoints(&fixture.pki.observer));
+    assert_eq!(
+        observer.view().await.unwrap_err(),
+        ControlError::NotInitialized
+    );
+
+    let left = fixture.endpoints(&fixture.pki.bootstrap);
+    let right = fixture.endpoints(&fixture.pki.bootstrap);
+    let (first, second) = tokio::join!(bootstrap_control(left), bootstrap_control(right));
+    assert_eq!(
+        usize::from(first.is_ok()) + usize::from(second.is_ok()),
+        1,
+        "exactly one concurrent bootstrap wins"
+    );
+    assert_eq!(
+        bootstrap_control(fixture.endpoints(&fixture.pki.bootstrap))
+            .await
+            .unwrap_err(),
+        ControlError::AlreadyInitialized
+    );
+
+    let term = fixture
+        .root()
+        .exact(b"/quervant/v1/control/term")
+        .await
+        .unwrap();
+    let state = fixture
+        .root()
+        .exact(b"/quervant/v1/control/state")
+        .await
+        .unwrap();
+    assert_eq!((term.lease, term.version), (0, 1));
+    assert_eq!((state.lease, state.version), (0, 1));
+
+    let mut a = coordinator(&fixture, &fixture.pki.coord_a, 1);
+    let mut b = coordinator(&fixture, &fixture.pki.coord_b, 2);
+    let (ra, rb) = tokio::join!(a.tick(), b.tick());
+    let a_won = matches!(ra, Ok(CoordinatorTick::Acquired { .. }));
+    let b_won = matches!(rb, Ok(CoordinatorTick::Acquired { .. }));
+    assert_ne!(
+        a_won, b_won,
+        "exactly one coordinator acquires: {ra:?} {rb:?}"
+    );
+    let (mut winner, mut loser) = if a_won { (a, b) } else { (b, a) };
+    match loser.tick().await {
+        Ok(CoordinatorTick::Standby) => {}
+        Err(ControlError::Conflict) => {
+            assert_eq!(loser.tick().await.unwrap(), CoordinatorTick::Standby);
+        }
+        other => panic!("unexpected loser tick: {other:?}"),
+    }
+
+    let term = fixture
+        .root()
+        .exact(b"/quervant/v1/control/term")
+        .await
+        .unwrap();
+    let leader = fixture
+        .root()
+        .exact(b"/quervant/v1/control/leader")
+        .await
+        .unwrap();
+    assert_eq!(term.mod_revision, leader.mod_revision);
+    assert!(leader.lease > 0);
+    let ttl = fixture
+        .root()
+        .lease_time_to_live(leader.lease)
+        .await
+        .expect("lease ttl");
+    assert!(ttl > 0);
+
+    let before = fixture
+        .root()
+        .exact(b"/quervant/v1/control/state")
+        .await
+        .unwrap();
+    assert!(matches!(
+        winner.tick().await.unwrap(),
+        CoordinatorTick::Stable { .. }
+    ));
+    let after = fixture
+        .root()
+        .exact(b"/quervant/v1/control/state")
+        .await
+        .unwrap();
+    assert_eq!(before.mod_revision, after.mod_revision);
+
+    assert_eq!(winner.resign().await.unwrap(), ChangeOutcome::Changed);
+    let acquired = loser.tick().await.unwrap();
+    assert!(matches!(acquired, CoordinatorTick::Acquired { term } if term.get() >= 2));
+    assert!(matches!(
+        winner
+            .configure_node(profile(1, 1, RoleMask::READER, 1, 0, 1))
+            .await,
+        Err(ControlError::NotLeader | ControlError::LeaseLost)
+    ));
+
+    let catalog_after = fixture.root().snapshot(b"/quervant/v1/catalog/").await;
+    assert_eq!(
+        catalog_before.records, catalog_after.records,
+        "D02 catalog unchanged"
+    );
+    assert!(fixture.member_pid(0).is_some());
+    assert!(fixture.member_id(0).is_some());
+
+    fixture.finish().await;
+    emit_parent_pass("R01");
+}
+
+// ---------------------------------------------------------------------------
+// R02 — deterministic placement, reports and drain.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd v3.6.17; run tests/etcd/run.sh"]
+async fn d03_r02_deterministic_placement_reports_and_drain() {
+    let fixture = ClusterFixture::start("R02").await;
+    let index = bootstrap_d02(&fixture, 1).await;
+    bootstrap_control_or_panic(&fixture).await;
+
+    let mut coord = coordinator(&fixture, &fixture.pki.coord_a, 1);
+    assert!(matches!(
+        coord.tick().await.unwrap(),
+        CoordinatorTick::Acquired { .. }
+    ));
+    coord
+        .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+        .await
+        .unwrap();
+    coord
+        .configure_node(profile(2, 2, RoleMask::BOTH, 2, 2, 1))
+        .await
+        .unwrap();
+    coord
+        .configure_node(profile(3, 3, RoleMask::BOTH, 2, 2, 1))
+        .await
+        .unwrap();
+    coord
+        .configure_node(profile(4, 1, RoleMask::READER, 2, 0, 1))
+        .await
+        .unwrap();
+    assert_eq!(
+        coord.manage_index(index, policy()).await.unwrap(),
+        ChangeOutcome::Changed
+    );
+    assert_eq!(
+        coord
+            .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+            .await
+            .unwrap(),
+        ChangeOutcome::Unchanged
+    );
+
+    let mut nodes: Vec<NodeAgent> = (0..4)
+        .map(|position| {
+            let roles = if position == 3 {
+                RoleMask::READER
+            } else {
+                RoleMask::BOTH
+            };
+            node_agent(&fixture, position, roles)
+        })
+        .collect();
+    for node in &mut nodes {
+        assert!(matches!(
+            node.tick().await.unwrap(),
+            NodeTick::Registered { .. }
+        ));
+    }
+    drive_until_stable(&mut coord, 10).await;
+
+    let placed = view(&fixture, &fixture.pki.observer).await;
+    let shard = &placed.managed()[0].shards()[0];
+    assert_eq!(shard.writer().expect("writer intent").node_id().get(), 1);
+    let mut reader_nodes: Vec<u64> = shard
+        .readers()
+        .iter()
+        .map(|reader| reader.assignment().node_id().get())
+        .collect();
+    reader_nodes.sort_unstable();
+    assert_eq!(reader_nodes, vec![2, 3]);
+
+    let (rev_b, inc_b) = reader_assignment(&fixture, 0, 2).await;
+    let (rev_c, inc_c) = reader_assignment(&fixture, 0, 3).await;
+    for position in [1usize, 2] {
+        let (rev, inc) = if position == 1 {
+            (rev_b, inc_b)
+        } else {
+            (rev_c, inc_c)
+        };
+        nodes[position]
+            .report(ReportRequest::new(index, 0, rev, inc, ReaderReport::Bootstrapping).unwrap())
+            .await
+            .unwrap();
+        nodes[position]
+            .report(
+                ReportRequest::new(
+                    index,
+                    0,
+                    rev,
+                    inc,
+                    ReaderReport::ReportedReady {
+                        generation: 7,
+                        manifest_digest: [0x71; 32],
+                    },
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+    }
+
+    coord
+        .set_node_mode(NodeId::new(2).unwrap(), NodeMode::Draining)
+        .await
+        .unwrap();
+    drive_until_stable(&mut coord, 10).await;
+    let draining = view(&fixture, &fixture.pki.observer).await;
+    let shard = &draining.managed()[0].shards()[0];
+    assert!(
+        shard
+            .readers()
+            .iter()
+            .any(|reader| reader.assignment().node_id().get() == 4),
+        "a distinct-domain spare (node 4) is added"
+    );
+    assert!(
+        shard
+            .readers()
+            .iter()
+            .all(|reader| reader.desired_mode() == ReaderMode::Assign)
+    );
+
+    fixture.finish().await;
+    emit_parent_pass("R02");
+}
+
+// ---------------------------------------------------------------------------
+// R03 — client-path partition and automatic failover.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd v3.6.17; run tests/etcd/run.sh"]
+async fn d03_r03_client_partition_and_automatic_coordinator_failover() {
+    let mut fixture = ClusterFixture::start("R03").await;
+    let index = bootstrap_d02(&fixture, 1).await;
+    bootstrap_control_or_panic(&fixture).await;
+
+    let proxy = Proxy::start(fixture.client_port_at(0))
+        .await
+        .expect("proxy");
+    let mut a = Coordinator::new(
+        fixture.endpoint_for_proxy(&fixture.pki.coord_a, proxy.port()),
+        CoordinatorId::new(1).unwrap(),
+    );
+    assert!(matches!(
+        a.tick().await.unwrap(),
+        CoordinatorTick::Acquired { .. }
+    ));
+    a.configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+        .await
+        .unwrap();
+    a.manage_index(index, policy()).await.unwrap();
+
+    let meta = fixture.root().exact(META_KEY).await;
+    let term = fixture
+        .root()
+        .exact(b"/quervant/v1/control/term")
+        .await
+        .unwrap();
+    let state = fixture
+        .root()
+        .exact(b"/quervant/v1/control/state")
+        .await
+        .unwrap();
+    let leader = fixture
+        .root()
+        .exact(b"/quervant/v1/control/leader")
+        .await
+        .unwrap();
+    let stale = stale_desired_cas(meta.as_ref(), &term, &state, &leader, state.value.clone());
+
+    let mut b = coordinator(&fixture, &fixture.pki.coord_b, 2);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let task = tokio::spawn({
+        let cancel = cancel.clone();
+        async move { b.run(cancel).await }
+    });
+
+    proxy.partition().await.expect("partition");
+    let a_tick = a.tick().await;
+    assert!(
+        a_tick.is_err(),
+        "partitioned coordinator must not renew or commit: {a_tick:?}"
+    );
+    // Successor acquires a strictly higher term automatically.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            panic!("successor did not acquire after partition");
+        }
+        let view = view(&fixture, &fixture.pki.observer).await;
+        if let Some(leader) = view.leader()
+            && leader.term().get() >= 2
+            && leader.coordinator_id().get() == 2
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let state_under_b = fixture
+        .root()
+        .exact(b"/quervant/v1/control/state")
+        .await
+        .unwrap();
+
+    proxy.restore().await.expect("restore");
+    let mut stale_client = fixture.raw_client(&fixture.pki.coord_a).await;
+    let (succeeded, _) = stale_client.try_txn(stale).await.expect("stale txn");
+    assert!(!succeeded, "stale term/lease transaction must be refused");
+    let state_after = fixture
+        .root()
+        .exact(b"/quervant/v1/control/state")
+        .await
+        .unwrap();
+    assert_eq!(
+        state_under_b, state_after,
+        "desired state unchanged by stale CAS"
+    );
+    assert!(matches!(
+        a.configure_node(profile(2, 2, RoleMask::READER, 1, 0, 1))
+            .await,
+        Err(ControlError::NotLeader | ControlError::LeaseLost)
+    ));
+
+    cancel.cancel();
+    let joined = tokio::time::timeout(Duration::from_secs(12), task)
+        .await
+        .expect("run joined")
+        .expect("run task");
+    assert!(joined.is_ok(), "run returns a typed result on cancel");
+    proxy.stop().await.expect("proxy stop");
+
+    fixture.finish().await;
+    emit_parent_pass("R03");
+}
+
+// ---------------------------------------------------------------------------
+// R04 — real Raft member failure, quorum loss and recovery.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd v3.6.17; run tests/etcd/run.sh"]
+async fn d03_r04_real_raft_member_failure_quorum_loss_and_recovery() {
+    let mut fixture = ClusterFixture::start("R04").await;
+    let index = bootstrap_d02(&fixture, 1).await;
+    bootstrap_control_or_panic(&fixture).await;
+
+    let leader_member = fixture.raft_leader().await;
+    let leader_ordinal = fixture.ordinal_of(leader_member);
+    let mut order = [0usize; 3];
+    order[0] = leader_ordinal;
+    let rest: Vec<usize> = (0..3).filter(|index| *index != leader_ordinal).collect();
+    order[1] = rest[0];
+    order[2] = rest[1];
+
+    let mut coord = Coordinator::new(
+        fixture.endpoints_ordered(&fixture.pki.coord_a, &order),
+        CoordinatorId::new(1).unwrap(),
+    );
+    assert!(
+        matches!(coord.tick().await.unwrap(), CoordinatorTick::Acquired { term } if term.get() == 1)
+    );
+    coord
+        .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+        .await
+        .unwrap();
+    coord.manage_index(index, policy()).await.unwrap();
+    let table_before = fixture.root().snapshot(b"/quervant/v1/catalog/").await;
+
+    // Abruptly stop the actual Raft leader.
+    fixture.stop_member(leader_ordinal).await;
+    let new_leader = fixture.wait_agreed_leader(Duration::from_secs(30)).await;
+    assert_ne!(new_leader, leader_member);
+
+    // The same handle loses its pinned failed endpoint and reacquires.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            panic!("coordinator did not reacquire after leader loss");
+        }
+        match coord.tick().await {
+            Ok(CoordinatorTick::Acquired { term }) if term.get() >= 2 => break,
+            Ok(_) | Err(_) => {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
+    }
+    let term2_state = fixture
+        .root()
+        .exact(b"/quervant/v1/control/state")
+        .await
+        .unwrap();
+    let term2_term = fixture
+        .root()
+        .exact(b"/quervant/v1/control/term")
+        .await
+        .unwrap();
+
+    // Stop one survivor, leaving exactly one member: no quorum.
+    let survivors = fixture.live_ordinals();
+    assert_eq!(survivors.len(), 2);
+    let victim = *survivors.iter().min().unwrap();
+    fixture.stop_member(victim).await;
+    let remaining = fixture.live_ordinals();
+    assert_eq!(remaining.len(), 1);
+    fixture
+        .wait_no_quorum(remaining[0], Duration::from_secs(12))
+        .await;
+    assert!(coord.tick().await.is_err(), "no quorum must fail closed");
+
+    // Restore both stopped members and recover.
+    fixture.restart_member(leader_ordinal).await;
+    fixture.restart_member(victim).await;
+    let _ = fixture.wait_agreed_leader(Duration::from_secs(30)).await;
+    let table_after = fixture.root().snapshot(b"/quervant/v1/catalog/").await;
+    assert_eq!(
+        table_before.records, table_after.records,
+        "catalog inventory preserved"
+    );
+    let restored_state = fixture
+        .root()
+        .exact(b"/quervant/v1/control/state")
+        .await
+        .unwrap();
+    let restored_term = fixture
+        .root()
+        .exact(b"/quervant/v1/control/term")
+        .await
+        .unwrap();
+    assert_eq!(
+        restored_state, term2_state,
+        "durable state preserved across quorum loss"
+    );
+    assert_eq!(
+        restored_term, term2_term,
+        "durable term preserved across quorum loss"
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            panic!("coordinator did not recover after quorum restoration");
+        }
+        match coord.tick().await {
+            Ok(CoordinatorTick::Acquired { term }) if term.get() > 2 => break,
+            Ok(_) | Err(_) => tokio::time::sleep(Duration::from_millis(250)).await,
+        }
+    }
+    assert_eq!(
+        coord
+            .configure_node(profile(2, 2, RoleMask::READER, 1, 0, 1))
+            .await
+            .unwrap(),
+        ChangeOutcome::Changed
+    );
+    let recovered_state = fixture
+        .root()
+        .exact(b"/quervant/v1/control/state")
+        .await
+        .unwrap();
+    assert!(recovered_state.mod_revision > term2_state.mod_revision);
+
+    fixture.finish().await;
+    emit_parent_pass("R04");
+}
+
+// ---------------------------------------------------------------------------
+// R05 — node incarnation, schema change and tombstone reconciliation.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd v3.6.17; run tests/etcd/run.sh"]
+async fn d03_r05_node_incarnation_schema_and_tombstone_reconcile() {
+    let mut fixture = ClusterFixture::start("R05").await;
+    let index = bootstrap_d02(&fixture, 16).await;
+    bootstrap_control_or_panic(&fixture).await;
+
+    let mut coord = coordinator(&fixture, &fixture.pki.coord_a, 1);
+    assert!(matches!(
+        coord.tick().await.unwrap(),
+        CoordinatorTick::Acquired { .. }
+    ));
+    coord
+        .configure_node(profile(1, 1, RoleMask::READER, 1, 0, 1))
+        .await
+        .unwrap();
+    coord.manage_index(index, policy_one()).await.unwrap();
+    let mut node = node_agent(&fixture, 0, RoleMask::READER);
+    assert!(
+        matches!(node.tick().await.unwrap(), NodeTick::Registered { incarnation } if incarnation.get() == 1)
+    );
+    drive_until_stable(&mut coord, 8).await;
+    let (rev1, inc1) = reader_assignment(&fixture, 0, 1).await;
+    node.report(ReportRequest::new(index, 0, rev1, inc1, ReaderReport::Bootstrapping).unwrap())
+        .await
+        .unwrap();
+    node.report(
+        ReportRequest::new(
+            index,
+            0,
+            rev1,
+            inc1,
+            ReaderReport::ReportedReady {
+                generation: 7,
+                manifest_digest: [0x71; 32],
+            },
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    // Let the live lease expire; the coordinator removes the stale assignment.
+    drop(node);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            panic!("node live lease did not expire");
+        }
+        let raw = fixture
+            .root()
+            .exact(b"/quervant/v1/control/nodes/0000000000000001/live")
+            .await;
+        if raw.is_none() {
+            break;
+        }
+        let _ = coord.tick().await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    drive_until_stable(&mut coord, 8).await;
+    let after_expiry = view(&fixture, &fixture.pki.observer).await;
+    assert!(
+        after_expiry.managed()[0].shards()[0].readers().is_empty(),
+        "stale membership assignment removed"
+    );
+
+    // New incarnation re-registers with the same stable id.
+    let mut node = node_agent(&fixture, 0, RoleMask::READER);
+    assert!(
+        matches!(node.tick().await.unwrap(), NodeTick::Registered { incarnation } if incarnation.get() == 2)
+    );
+    // A stale token report is refused.
+    let stale_report = ReportRequest::new(index, 0, rev1, inc1, ReaderReport::Released).unwrap();
+    assert_eq!(
+        node.report(stale_report).await.unwrap_err(),
+        ControlError::StaleAssignment
+    );
+    drive_until_stable(&mut coord, 8).await;
+    let (rev2, inc2) = reader_assignment(&fixture, 0, 1).await;
+    assert_ne!((rev2.get(), inc2.get()), (rev1.get(), inc1.get()));
+    node.report(ReportRequest::new(index, 0, rev2, inc2, ReaderReport::Bootstrapping).unwrap())
+        .await
+        .unwrap();
+    node.report(
+        ReportRequest::new(
+            index,
+            0,
+            rev2,
+            inc2,
+            ReaderReport::ReportedReady {
+                generation: 8,
+                manifest_digest: [0x72; 32],
+            },
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    // Rename keeps schema/routing/assignment; schema replacement resets it.
+    let mut catalog = EtcdCatalog::open(fixture.config(&fixture.pki.catalog_writer))
+        .await
+        .unwrap();
+    let catalog_view = catalog.view().await.unwrap();
+    let entry = catalog
+        .get_by_id(&catalog_view, index)
+        .await
+        .unwrap()
+        .expect("entry");
+    catalog
+        .rename(
+            op(2),
+            index,
+            entry.metadata().entry_version(),
+            name("gamma"),
+        )
+        .await
+        .unwrap();
+    drive_until_stable(&mut coord, 4).await;
+    let renamed = view(&fixture, &fixture.pki.observer).await;
+    assert_eq!(
+        renamed.managed()[0].shards()[0].readers()[0]
+            .assignment()
+            .assignment_revision(),
+        rev2
+    );
+
+    let catalog_view = catalog.view().await.unwrap();
+    let entry = catalog
+        .get_by_id(&catalog_view, index)
+        .await
+        .unwrap()
+        .expect("entry");
+    catalog
+        .replace_schema(op(3), index, entry.metadata().entry_version(), &schema_b())
+        .await
+        .unwrap();
+    let invalidated = view(&fixture, &fixture.pki.observer).await;
+    assert!(!invalidated.managed()[0].catalog_current());
+    // The first reconcile resets the whole binding before any new placement.
+    let reset_tick = coord.tick().await.unwrap();
+    assert!(matches!(reset_tick, CoordinatorTick::Changed { .. }));
+    let reset = view(&fixture, &fixture.pki.observer).await;
+    assert_eq!(reset.managed()[0].schema_version().get(), 2);
+    assert!(
+        reset.managed()[0]
+            .shards()
+            .iter()
+            .all(|shard| shard.readers().is_empty())
+    );
+    drive_until_stable(&mut coord, 6).await;
+
+    // Delete removes the managed binding; a recreated name gets a fresh id.
+    let catalog_view = catalog.view().await.unwrap();
+    let entry = catalog
+        .get_by_id(&catalog_view, index)
+        .await
+        .unwrap()
+        .expect("entry");
+    catalog
+        .begin_delete_unprovisioned(op(4), index, entry.metadata().entry_version())
+        .await
+        .unwrap();
+    let catalog_view = catalog.view().await.unwrap();
+    let entry = catalog
+        .get_by_id(&catalog_view, index)
+        .await
+        .unwrap()
+        .expect("entry");
+    catalog
+        .finish_delete_unprovisioned(op(5), index, entry.metadata().entry_version())
+        .await
+        .unwrap();
+    drive_until_stable(&mut coord, 4).await;
+    let removed = view(&fixture, &fixture.pki.observer).await;
+    assert!(removed.managed().is_empty());
+
+    let receipt = catalog
+        .create(op(6), name("alpha"), &simple_schema(), 1)
+        .await
+        .unwrap();
+    let recreated = receipt.index_id();
+    assert_ne!(recreated.get(), index.get());
+    assert_eq!(
+        coord.manage_index(recreated, policy_one()).await.unwrap(),
+        ChangeOutcome::Changed
+    );
+
+    fixture.finish().await;
+    emit_parent_pass("R05");
+}
+
+// ---------------------------------------------------------------------------
+// R06 — scoped mTLS/RBAC and wrong-cluster rejection.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd v3.6.17; run tests/etcd/run.sh"]
+async fn d03_r06_scoped_mtls_rbac_and_wrong_cluster() {
+    let mut fixture = ClusterFixture::start("R06").await;
+    let index = bootstrap_d02(&fixture, 1).await;
+    bootstrap_control_or_panic(&fixture).await;
+
+    let mut coord = coordinator(&fixture, &fixture.pki.coord_a, 1);
+    assert!(matches!(
+        coord.tick().await.unwrap(),
+        CoordinatorTick::Acquired { .. }
+    ));
+    coord
+        .configure_node(profile(1, 1, RoleMask::READER, 2, 0, 1))
+        .await
+        .unwrap();
+    coord
+        .configure_node(profile(2, 2, RoleMask::READER, 2, 0, 1))
+        .await
+        .unwrap();
+    coord.manage_index(index, policy()).await.unwrap();
+    let mut node_a = node_agent(&fixture, 0, RoleMask::READER);
+    let mut node_b = node_agent(&fixture, 1, RoleMask::READER);
+    node_a.tick().await.unwrap();
+    node_b.tick().await.unwrap();
+    drive_until_stable(&mut coord, 8).await;
+    let (rev_a, inc_a) = reader_assignment(&fixture, 0, 1).await;
+    node_a
+        .report(ReportRequest::new(index, 0, rev_a, inc_a, ReaderReport::Bootstrapping).unwrap())
+        .await
+        .unwrap();
+    node_a
+        .report(
+            ReportRequest::new(
+                index,
+                0,
+                rev_a,
+                inc_a,
+                ReaderReport::ReportedReady {
+                    generation: 7,
+                    manifest_digest: [0x71; 32],
+                },
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let before = fixture.root().snapshot(b"/quervant/v1/").await;
+
+    // Coordinator cannot write catalog meta or a node epoch.
+    let mut coord_raw = fixture.raw_client(&fixture.pki.coord_a).await;
+    assert_eq!(
+        coord_raw.try_put(META_KEY, b"x").await,
+        Err(tonic::Code::PermissionDenied)
+    );
+    assert_eq!(
+        coord_raw
+            .try_put(b"/quervant/v1/control/nodes/0000000000000001/epoch", b"x")
+            .await,
+        Err(tonic::Code::PermissionDenied)
+    );
+    // Node A cannot write leader/term or another node's live/epoch or meta.
+    let mut node_raw = fixture.raw_client_at(&fixture.pki.nodes[0], 0).await;
+    for key in [
+        b"/quervant/v1/control/term".as_slice(),
+        b"/quervant/v1/control/leader".as_slice(),
+        b"/quervant/v1/control/nodes/0000000000000002/epoch".as_slice(),
+        META_KEY,
+    ] {
+        assert_eq!(
+            node_raw.try_put(key, b"x").await,
+            Err(tonic::Code::PermissionDenied),
+            "node A denied {key:?}"
+        );
+    }
+    assert_eq!(
+        node_raw
+            .try_delete(b"/quervant/v1/control/nodes/0000000000000002/live")
+            .await,
+        Err(tonic::Code::PermissionDenied)
+    );
+    // Outsider authenticates but is denied; wrong native fails closed.
+    let mut outsider = ControlReader::new(fixture.endpoints(&fixture.pki.outsider));
+    assert_eq!(
+        outsider.view().await.unwrap_err(),
+        ControlError::PermissionDenied
+    );
+    let wrong = EtcdCatalogConfig::new(
+        format!("https://127.0.0.1:{}", fixture.client_port_at(0)),
+        fixture.tls(&fixture.pki.observer),
+        quervant_distributed::catalog::ClusterId::from_bytes([0x21; 16]).unwrap(),
+        fixture.native() ^ 2,
+    )
+    .unwrap();
+    let mut wrong_reader = ControlReader::new(
+        quervant_distributed::control::ControlEndpoints::new(vec![wrong]).unwrap(),
+    );
+    assert_eq!(
+        wrong_reader.view().await.unwrap_err(),
+        ControlError::WrongCluster
+    );
+
+    // TLS negatives: a connection that never completes an authenticated Range.
+    async fn tls_rejected(
+        ca: &std::path::Path,
+        identity: Option<(&std::path::Path, &std::path::Path)>,
+        dns: &str,
+        port: u16,
+    ) -> bool {
+        match control::fixture::RawClient::connect(ca, identity, dns, port).await {
+            Err(_) => true,
+            Ok(mut client) => client.try_exact(META_KEY).await.is_err(),
+        }
+    }
+    let port = fixture.client_port_at(0);
+    assert!(tls_rejected(&fixture.pki.ca, None, "localhost", port).await);
+    assert!(
+        tls_rejected(
+            &fixture.pki.untrusted_ca,
+            Some((&fixture.pki.observer.cert, &fixture.pki.observer.key)),
+            "localhost",
+            port,
+        )
+        .await
+    );
+    assert!(
+        tls_rejected(
+            &fixture.pki.ca,
+            Some((&fixture.pki.observer.cert, &fixture.pki.observer.key)),
+            "wrong.example",
+            port,
+        )
+        .await
+    );
+    assert!(
+        tls_rejected(
+            &fixture.pki.ca,
+            Some((
+                &fixture.pki.untrusted_dup.cert,
+                &fixture.pki.untrusted_dup.key
+            )),
+            "localhost",
+            port,
+        )
+        .await
+    );
+    assert!(
+        tls_rejected(
+            &fixture.pki.ca,
+            Some((&fixture.pki.coord_a.cert, &fixture.pki.coord_b.key)),
+            "localhost",
+            port,
+        )
+        .await
+    );
+
+    let after_denials = fixture.root().snapshot(b"/quervant/v1/").await;
+    assert_eq!(
+        before.records, after_denials.records,
+        "denied attempts changed nothing"
+    );
+
+    // Observer cannot acquire after an explicit resign.
+    assert_eq!(coord.resign().await.unwrap(), ChangeOutcome::Changed);
+    let before_resign = fixture.root().snapshot(b"/quervant/v1/control/").await;
+    let mut observer = Coordinator::new(
+        fixture.endpoints(&fixture.pki.observer),
+        CoordinatorId::new(9).unwrap(),
+    );
+    match observer.tick().await {
+        Err(ControlError::PermissionDenied) | Err(ControlError::AmbiguousWrite) => {}
+        other => panic!("observer election must fail closed: {other:?}"),
+    }
+    let after_resign = fixture.root().snapshot(b"/quervant/v1/control/").await;
+    assert_eq!(
+        before_resign.records, after_resign.records,
+        "denied election wrote nothing"
+    );
+
+    // A valid coordinator reacquires and normal node reporting continues.
+    let mut winner = coordinator(&fixture, &fixture.pki.coord_b, 2);
+    let acquired = winner.tick().await.unwrap();
+    assert!(matches!(acquired, CoordinatorTick::Acquired { term } if term.get() >= 2));
+    let _ = node_a.tick().await;
+    let (rev, inc) = reader_assignment(&fixture, 0, 1).await;
+    assert_eq!(
+        node_a
+            .report(
+                ReportRequest::new(
+                    index,
+                    0,
+                    rev,
+                    inc,
+                    ReaderReport::ReportedReady {
+                        generation: 8,
+                        manifest_digest: [0x72; 32],
+                    },
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap(),
+        ChangeOutcome::Changed
+    );
+    let _ = (node_b, inc_a, rev_a);
+
+    fixture.finish().await;
+    emit_parent_pass("R06");
+}

@@ -1,0 +1,1189 @@
+//! Owned, isolated three-member etcd v3.6.17 fixture for D03 (R01–R06).
+//!
+//! Every case owns a genuine three-member cluster with real peer mTLS and real
+//! client RBAC. Each member child is signalled, waited/reaped and its bounded
+//! drain joined before a REAP receipt is emitted. A separate raw client is the
+//! independent MVCC oracle and is never used by product operations.
+
+use std::collections::BTreeMap;
+use std::io;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::Duration;
+
+use etcd_client::{Client, Compare, ConnectOptions, GetOptions, Txn, TxnOp};
+use tempfile::TempDir;
+use tokio::process::{Child, Command};
+use tokio::task::JoinHandle;
+use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
+
+use quervant_distributed::catalog::{ClusterId, EtcdCatalogConfig};
+use quervant_distributed::control::ControlEndpoints;
+use quervant_distributed::rpc::ClientTlsMaterial;
+
+use super::pki::{ControlPki, Leaf};
+
+pub const ETCD_VERSION: &str = "3.6.17";
+const STARTUP_BUDGET: Duration = Duration::from_secs(30);
+const SUBPROCESS_BUDGET: Duration = Duration::from_secs(8);
+const RAW_BUDGET: Duration = Duration::from_secs(8);
+const SHUTDOWN_BUDGET: Duration = Duration::from_secs(8);
+const MAX_CAPTURED_BYTES: usize = 128 * 1024;
+pub const META_KEY: &[u8] = b"/quervant/v1/catalog/meta";
+
+pub fn cluster_id() -> ClusterId {
+    ClusterId::from_bytes([0x21; 16]).expect("nonzero cluster id")
+}
+
+fn approved_binary(var: &str) -> PathBuf {
+    let raw = std::env::var(var).unwrap_or_else(|_| panic!("{var} must be set"));
+    let path = PathBuf::from(&raw);
+    assert!(path.is_absolute(), "{var} must be absolute");
+    let meta = std::fs::symlink_metadata(&path)
+        .unwrap_or_else(|_| panic!("{var} must exist: {}", path.display()));
+    assert!(meta.file_type().is_file(), "{var} must be a regular file");
+    assert!(
+        !meta.file_type().is_symlink(),
+        "{var} must not be a symlink"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert!(
+            meta.permissions().mode() & 0o111 != 0,
+            "{var} must be executable"
+        );
+    }
+    path
+}
+
+fn etcd_bin() -> PathBuf {
+    approved_binary("QUERVANT_D02_ETCD_BIN")
+}
+
+fn etcdctl_bin() -> PathBuf {
+    approved_binary("QUERVANT_D02_ETCDCTL_BIN")
+}
+
+pub fn require_real() {
+    assert_eq!(
+        std::env::var("QUERVANT_D03_REAL_ETCD").as_deref(),
+        Ok("1"),
+        "real D03 suite must be selected explicitly (QUERVANT_D03_REAL_ETCD=1)"
+    );
+}
+
+fn strip_inherited_env(command: &mut Command) {
+    let keys: Vec<std::ffi::OsString> = std::env::vars_os()
+        .map(|(key, _)| key)
+        .filter(|key| {
+            let text = key.to_string_lossy();
+            text.starts_with("ETCD_") || text.starts_with("ETCDCTL_")
+        })
+        .collect();
+    for key in keys {
+        command.env_remove(key);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Independent raw oracle.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawRecord {
+    pub key: Vec<u8>,
+    pub value: Vec<u8>,
+    pub create_revision: i64,
+    pub mod_revision: i64,
+    pub version: i64,
+    pub lease: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawSnapshot {
+    pub revision: i64,
+    pub native_id: u64,
+    pub records: BTreeMap<Vec<u8>, RawRecord>,
+}
+
+fn build_endpoint(
+    ca: &std::path::Path,
+    identity: Option<(&std::path::Path, &std::path::Path)>,
+    dns: &str,
+    port: u16,
+) -> Result<Endpoint, String> {
+    let ca_pem = std::fs::read(ca).map_err(|_| "read ca".to_owned())?;
+    let mut tls = ClientTlsConfig::new()
+        .ca_certificate(Certificate::from_pem(ca_pem))
+        .domain_name(dns);
+    if let Some((cert, key)) = identity {
+        let cert_pem = std::fs::read(cert).map_err(|_| "read cert".to_owned())?;
+        let key_pem = std::fs::read(key).map_err(|_| "read key".to_owned())?;
+        tls = tls.identity(Identity::from_pem(cert_pem, key_pem));
+    }
+    Ok(Endpoint::from_shared(format!("https://127.0.0.1:{port}"))
+        .map_err(|_| "endpoint".to_owned())?
+        .tls_config(tls)
+        .map_err(|_| "tls config".to_owned())?
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(5)))
+}
+
+fn checked_header(
+    header: Option<&etcd_client::ResponseHeader>,
+    expected_native: Option<u64>,
+) -> Result<(u64, i64), tonic::Code> {
+    let header = header.ok_or(tonic::Code::DataLoss)?;
+    let native = header.cluster_id();
+    let member = header.member_id();
+    let revision = header.revision();
+    if native == 0 || member == 0 || revision <= 0 {
+        return Err(tonic::Code::DataLoss);
+    }
+    if let Some(expected) = expected_native
+        && native != expected
+    {
+        return Err(tonic::Code::DataLoss);
+    }
+    Ok((native, revision))
+}
+
+fn map_error(error: etcd_client::Error) -> tonic::Code {
+    match error {
+        etcd_client::Error::GRpcStatus(status) => status.code(),
+        _ => tonic::Code::Unavailable,
+    }
+}
+
+pub struct RawClient {
+    client: Client,
+    expected_native: Option<u64>,
+}
+
+impl RawClient {
+    pub async fn connect(
+        ca: &std::path::Path,
+        identity: Option<(&std::path::Path, &std::path::Path)>,
+        dns: &str,
+        port: u16,
+    ) -> Result<Self, String> {
+        let endpoint = build_endpoint(ca, identity, dns, port)?;
+        let work = async {
+            let channel = endpoint.connect().await.map_err(|_| "connect".to_owned())?;
+            Client::from_channel(
+                etcd_client::Channel::Tonic(channel),
+                Some(
+                    ConnectOptions::new()
+                        .with_require_leader(true)
+                        .with_auto_token_refresh(false),
+                ),
+            )
+            .await
+            .map_err(|_| "from_channel".to_owned())
+        };
+        let client = tokio::time::timeout(RAW_BUDGET, work)
+            .await
+            .map_err(|_| "connect timeout".to_owned())??;
+        Ok(Self {
+            client,
+            expected_native: None,
+        })
+    }
+
+    pub fn bind_native(&mut self, native: u64) {
+        assert!(native != 0);
+        match self.expected_native {
+            None => self.expected_native = Some(native),
+            Some(existing) => assert_eq!(existing, native),
+        }
+    }
+
+    pub async fn status_full(&mut self) -> Result<(u64, String, i64, u64, u64), String> {
+        let expected = self.expected_native;
+        let work = async {
+            let response = self
+                .client
+                .status()
+                .await
+                .map_err(|_| "status".to_owned())?;
+            let header = response.header().ok_or("status header")?;
+            let native = header.cluster_id();
+            let member = header.member_id();
+            let revision = header.revision();
+            if native == 0 || member == 0 || revision <= 0 {
+                return Err("status identity".to_owned());
+            }
+            if let Some(expected) = expected
+                && native != expected
+            {
+                return Err("status native".to_owned());
+            }
+            Ok::<(u64, String, i64, u64, u64), String>((
+                native,
+                response.version().to_owned(),
+                revision,
+                member,
+                response.leader(),
+            ))
+        };
+        tokio::time::timeout(RAW_BUDGET, work)
+            .await
+            .map_err(|_| "status timeout".to_owned())?
+    }
+
+    pub async fn exact_with_header(
+        &mut self,
+        key: &[u8],
+    ) -> Result<(u64, i64, Option<RawRecord>), tonic::Code> {
+        let expected = self.expected_native;
+        let options = GetOptions::new().with_limit(1);
+        let work = async {
+            let response = self
+                .client
+                .kv_client()
+                .get(key.to_vec(), Some(options))
+                .await
+                .map_err(map_error)?;
+            let (native, revision) = checked_header(response.header(), expected)?;
+            let kvs = response.kvs();
+            if kvs.len() > 1 || response.more() {
+                return Err(tonic::Code::DataLoss);
+            }
+            match kvs.first() {
+                None => Ok((native, revision, None)),
+                Some(pair) => {
+                    if pair.key() != key {
+                        return Err(tonic::Code::DataLoss);
+                    }
+                    Ok((native, revision, Some(to_raw(pair, revision)?)))
+                }
+            }
+        };
+        tokio::time::timeout(RAW_BUDGET, work)
+            .await
+            .map_err(|_| tonic::Code::DeadlineExceeded)?
+    }
+
+    pub async fn try_exact(&mut self, key: &[u8]) -> Result<Option<RawRecord>, tonic::Code> {
+        Ok(self.exact_with_header(key).await?.2)
+    }
+
+    pub async fn exact(&mut self, key: &[u8]) -> Option<RawRecord> {
+        self.try_exact(key).await.expect("raw exact")
+    }
+
+    pub async fn snapshot(&mut self, prefix: &[u8]) -> RawSnapshot {
+        let expected = self.expected_native;
+        let options = GetOptions::new().with_prefix().with_limit(256);
+        let work = async {
+            let response = self
+                .client
+                .kv_client()
+                .get(prefix.to_vec(), Some(options))
+                .await
+                .map_err(map_error)?;
+            let (native, revision) = checked_header(response.header(), expected)?;
+            if response.more() || response.kvs().len() > 256 {
+                return Err(tonic::Code::DataLoss);
+            }
+            let mut records = BTreeMap::new();
+            let mut previous: Option<Vec<u8>> = None;
+            for pair in response.kvs() {
+                let record = to_raw(pair, revision)?;
+                if !record.key.starts_with(prefix) {
+                    return Err(tonic::Code::DataLoss);
+                }
+                if let Some(prev) = previous.as_deref()
+                    && record.key.as_slice() <= prev
+                {
+                    return Err(tonic::Code::DataLoss);
+                }
+                previous = Some(record.key.clone());
+                if records.insert(record.key.clone(), record).is_some() {
+                    return Err(tonic::Code::DataLoss);
+                }
+            }
+            Ok(RawSnapshot {
+                revision,
+                native_id: native,
+                records,
+            })
+        };
+        tokio::time::timeout(RAW_BUDGET, work)
+            .await
+            .expect("snapshot watchdog")
+            .expect("snapshot")
+    }
+
+    pub async fn try_put(&mut self, key: &[u8], value: &[u8]) -> Result<(), tonic::Code> {
+        let expected = self.expected_native;
+        let work = async {
+            let response = self
+                .client
+                .kv_client()
+                .put(key.to_vec(), value.to_vec(), None)
+                .await
+                .map_err(map_error)?;
+            checked_header(response.header(), expected)?;
+            Ok(())
+        };
+        tokio::time::timeout(RAW_BUDGET, work)
+            .await
+            .map_err(|_| tonic::Code::DeadlineExceeded)?
+    }
+
+    pub async fn try_delete(&mut self, key: &[u8]) -> Result<(), tonic::Code> {
+        let expected = self.expected_native;
+        let work = async {
+            let response = self
+                .client
+                .kv_client()
+                .delete(key.to_vec(), None)
+                .await
+                .map_err(map_error)?;
+            checked_header(response.header(), expected)?;
+            if response.deleted() != 1 {
+                return Err(tonic::Code::DataLoss);
+            }
+            Ok(())
+        };
+        tokio::time::timeout(RAW_BUDGET, work)
+            .await
+            .map_err(|_| tonic::Code::DeadlineExceeded)?
+    }
+
+    /// Submit an exact raw transaction; returns `(succeeded, revision)`.
+    pub async fn try_txn(&mut self, txn: Txn) -> Result<(bool, i64), tonic::Code> {
+        let expected = self.expected_native;
+        let work = async {
+            let response = self.client.kv_client().txn(txn).await.map_err(map_error)?;
+            let (_, revision) = checked_header(response.header(), expected)?;
+            Ok((response.succeeded(), revision))
+        };
+        tokio::time::timeout(RAW_BUDGET, work)
+            .await
+            .map_err(|_| tonic::Code::DeadlineExceeded)?
+    }
+
+    /// Exact lease TTL observation (authority remains the leased key + txn).
+    pub async fn lease_time_to_live(&mut self, id: i64) -> Result<i64, tonic::Code> {
+        let work = async {
+            let response = self
+                .client
+                .lease_client()
+                .time_to_live(id, None)
+                .await
+                .map_err(map_error)?;
+            checked_header(response.header(), self.expected_native)?;
+            Ok(response.ttl())
+        };
+        tokio::time::timeout(RAW_BUDGET, work)
+            .await
+            .map_err(|_| tonic::Code::DeadlineExceeded)?
+    }
+}
+
+fn to_raw(pair: &etcd_client::KeyValue, header_revision: i64) -> Result<RawRecord, tonic::Code> {
+    let record = RawRecord {
+        key: pair.key().to_vec(),
+        value: pair.value().to_vec(),
+        create_revision: pair.create_revision(),
+        mod_revision: pair.mod_revision(),
+        version: pair.version(),
+        lease: pair.lease(),
+    };
+    if record.key.is_empty()
+        || record.create_revision <= 0
+        || record.create_revision > record.mod_revision
+        || record.mod_revision > header_revision
+        || record.version <= 0
+        || record.lease < 0
+    {
+        return Err(tonic::Code::DataLoss);
+    }
+    Ok(record)
+}
+
+/// Build a stale raw CAS with the exact captured guards and an S write.
+pub fn stale_desired_cas(
+    meta: Option<&RawRecord>,
+    term: &RawRecord,
+    state: &RawRecord,
+    leader: &RawRecord,
+    new_state: Vec<u8>,
+) -> Txn {
+    let mut compares = Vec::new();
+    if let Some(meta) = meta {
+        compares.push(Compare::mod_revision(
+            meta.key.clone(),
+            etcd_client::CompareOp::Equal,
+            meta.mod_revision,
+        ));
+        compares.push(Compare::value(
+            meta.key.clone(),
+            etcd_client::CompareOp::Equal,
+            meta.value.clone(),
+        ));
+    }
+    for pair in [term, state] {
+        compares.push(Compare::mod_revision(
+            pair.key.clone(),
+            etcd_client::CompareOp::Equal,
+            pair.mod_revision,
+        ));
+        compares.push(Compare::value(
+            pair.key.clone(),
+            etcd_client::CompareOp::Equal,
+            pair.value.clone(),
+        ));
+    }
+    compares.push(Compare::mod_revision(
+        leader.key.clone(),
+        etcd_client::CompareOp::Equal,
+        leader.mod_revision,
+    ));
+    compares.push(Compare::value(
+        leader.key.clone(),
+        etcd_client::CompareOp::Equal,
+        leader.value.clone(),
+    ));
+    compares.push(Compare::lease(
+        leader.key.clone(),
+        etcd_client::CompareOp::Equal,
+        leader.lease,
+    ));
+    let writes = vec![TxnOp::put(
+        b"/quervant/v1/control/state".to_vec(),
+        new_state,
+        None,
+    )];
+    Txn::new()
+        .when(compares)
+        .and_then(writes)
+        .or_else(Vec::new())
+}
+
+// ---------------------------------------------------------------------------
+// Owned multi-member fixture.
+// ---------------------------------------------------------------------------
+
+struct Member {
+    index: usize,
+    client_port: u16,
+    peer_port: u16,
+    data_dir: PathBuf,
+    child: Option<Child>,
+    pid: Option<u32>,
+    stderr_task: Option<JoinHandle<io::Result<(usize, bool)>>>,
+    member_id: Option<u64>,
+    run: u32,
+}
+
+pub struct ClusterFixture {
+    pub pki: ControlPki,
+    members: Vec<Member>,
+    native: u64,
+    token: String,
+    case: &'static str,
+    root: Option<RawClient>,
+    _dir: TempDir,
+}
+
+impl Drop for ClusterFixture {
+    fn drop(&mut self) {
+        for member in &mut self.members {
+            if let Some(mut child) = member.child.take() {
+                let _ = child.start_kill();
+            }
+            if let Some(task) = member.stderr_task.take() {
+                task.abort();
+            }
+        }
+    }
+}
+
+impl ClusterFixture {
+    pub async fn start(case: &'static str) -> Self {
+        require_real();
+        let _ = etcd_bin();
+        let _ = etcdctl_bin();
+        let dir = tempfile::tempdir().expect("fixture dir");
+        let pki = super::pki::generate(dir.path());
+        let token = format!("d03-{}", dir.path().file_name().unwrap().to_string_lossy());
+
+        // Reserve six distinct loopback ports simultaneously.
+        let listeners: Vec<std::net::TcpListener> = (0..6)
+            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("bind"))
+            .collect();
+        let ports: Vec<u16> = listeners
+            .iter()
+            .map(|listener| listener.local_addr().unwrap().port())
+            .collect();
+        assert!(ports.iter().all(|port| *port != 0));
+        let mut unique = ports.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), 6, "distinct loopback ports");
+        drop(listeners);
+
+        let mut members = Vec::new();
+        for index in 0..3 {
+            let data_dir = dir.path().join(format!("member{}", index + 1));
+            std::fs::create_dir(&data_dir).expect("data dir");
+            members.push(Member {
+                index,
+                client_port: ports[index],
+                peer_port: ports[index + 3],
+                data_dir,
+                child: None,
+                pid: None,
+                stderr_task: None,
+                member_id: None,
+                run: 1,
+            });
+        }
+        let mut fixture = Self {
+            pki,
+            members,
+            native: 0,
+            token,
+            case,
+            root: None,
+            _dir: dir,
+        };
+        for index in 0..3 {
+            fixture.spawn_member(index).await;
+        }
+        let native = fixture.wait_cluster_ready().await;
+        fixture.native = native;
+        fixture.provision_rbac().await;
+        fixture.verify_auth().await;
+        fixture.root = Some(fixture.connect_root().await);
+        for index in 0..3 {
+            fixture.emit_ready(index);
+        }
+        fixture
+    }
+
+    fn spawning_args(&self, index: usize) -> Vec<String> {
+        let member = &self.members[index];
+        let leaf = &self.pki.members[index];
+        let peers: Vec<String> = self
+            .members
+            .iter()
+            .map(|member| {
+                format!(
+                    "m{}=https://127.0.0.1:{}",
+                    member.index + 1,
+                    member.peer_port
+                )
+            })
+            .collect();
+        vec![
+            format!("--name=m{}", index + 1),
+            format!("--data-dir={}", member.data_dir.display()),
+            format!(
+                "--listen-client-urls=https://127.0.0.1:{}",
+                member.client_port
+            ),
+            format!(
+                "--advertise-client-urls=https://127.0.0.1:{}",
+                member.client_port
+            ),
+            format!("--listen-peer-urls=https://127.0.0.1:{}", member.peer_port),
+            format!(
+                "--initial-advertise-peer-urls=https://127.0.0.1:{}",
+                member.peer_port
+            ),
+            format!("--initial-cluster={}", peers.join(",")),
+            "--initial-cluster-state=new".to_owned(),
+            format!("--initial-cluster-token={}", self.token),
+            format!("--cert-file={}", leaf.cert.display()),
+            format!("--key-file={}", leaf.key.display()),
+            format!("--trusted-ca-file={}", self.pki.ca.display()),
+            "--client-cert-auth=true".to_owned(),
+            format!("--peer-cert-file={}", leaf.cert.display()),
+            format!("--peer-key-file={}", leaf.key.display()),
+            format!("--peer-trusted-ca-file={}", self.pki.ca.display()),
+            "--peer-client-cert-auth=true".to_owned(),
+            "--heartbeat-interval=100".to_owned(),
+            "--election-timeout=1000".to_owned(),
+            "--auto-compaction-retention=0".to_owned(),
+            "--max-request-bytes=1572864".to_owned(),
+            "--max-txn-ops=128".to_owned(),
+            "--log-level=warn".to_owned(),
+        ]
+    }
+
+    async fn spawn_member(&mut self, index: usize) {
+        let args = self.spawning_args(index);
+        let member = &mut self.members[index];
+        assert!(member.child.is_none(), "no prior child before spawn");
+        let mut command = Command::new(etcd_bin());
+        command
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        strip_inherited_env(&mut command);
+        let mut child = command.spawn().expect("spawn etcd");
+        let pid = child.id().expect("child pid");
+        assert!(pid > 0 && pid != std::process::id());
+        member.pid = Some(pid);
+        if let Some(stderr) = child.stderr.take() {
+            member.stderr_task = Some(tokio::spawn(drain_bounded(stderr)));
+        }
+        member.child = Some(child);
+    }
+
+    fn client_port(&self, index: usize) -> u16 {
+        self.members[index].client_port
+    }
+
+    fn member_alive(&mut self, index: usize) -> bool {
+        match self.members[index].child.as_mut() {
+            Some(child) => matches!(child.try_wait(), Ok(None)),
+            None => false,
+        }
+    }
+
+    async fn probe_member(&self, index: usize) -> Option<(u64, u64, u64, i64)> {
+        let mut client = RawClient::connect(
+            &self.pki.ca,
+            Some((&self.pki.root.cert, &self.pki.root.key)),
+            "localhost",
+            self.client_port(index),
+        )
+        .await
+        .ok()?;
+        let (native, version, revision, member, leader) = client.status_full().await.ok()?;
+        if version != ETCD_VERSION || leader == 0 || revision <= 0 {
+            return None;
+        }
+        let (range_native, range_revision, _) = client.exact_with_header(META_KEY).await.ok()?;
+        if range_native != native || range_revision < revision {
+            return None;
+        }
+        Some((native, member, leader, revision))
+    }
+
+    async fn wait_cluster_ready(&mut self) -> u64 {
+        let deadline = tokio::time::Instant::now() + STARTUP_BUDGET;
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                panic!("three-member cluster did not stabilize within budget");
+            }
+            let mut results = Vec::new();
+            for index in 0..3 {
+                if !self.member_alive(index) {
+                    continue;
+                }
+                if let Some(result) = self.probe_member(index).await {
+                    results.push((index, result));
+                }
+            }
+            if results.len() == 3 {
+                let native = results[0].1.0;
+                let leader = results[0].1.2;
+                let mut members: Vec<u64> = results.iter().map(|(_, r)| r.1).collect();
+                members.sort_unstable();
+                members.dedup();
+                if results.iter().all(|(_, r)| r.0 == native && r.2 == leader) && members.len() == 3
+                {
+                    for (index, (_, member, _, _)) in &results {
+                        self.members[*index].member_id = Some(*member);
+                    }
+                    return native;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    async fn wait_member_ready(&mut self, index: usize) {
+        let deadline = tokio::time::Instant::now() + STARTUP_BUDGET;
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                panic!("member {} did not become ready", index + 1);
+            }
+            if self.member_alive(index)
+                && let Some((native, member, _, _)) = self.probe_member(index).await
+                && native == self.native
+            {
+                self.members[index].member_id = Some(member);
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    async fn connect_root(&self) -> RawClient {
+        let mut client = RawClient::connect(
+            &self.pki.ca,
+            Some((&self.pki.root.cert, &self.pki.root.key)),
+            "localhost",
+            self.client_port(0),
+        )
+        .await
+        .expect("root client");
+        client.bind_native(self.native);
+        client
+    }
+
+    pub fn root(&mut self) -> &mut RawClient {
+        self.root.as_mut().expect("root client")
+    }
+
+    pub fn native(&self) -> u64 {
+        self.native
+    }
+
+    pub fn member_pid(&self, index: usize) -> Option<u32> {
+        self.members[index].pid
+    }
+
+    pub fn member_id(&self, index: usize) -> Option<u64> {
+        self.members[index].member_id
+    }
+
+    pub fn client_port_at(&self, index: usize) -> u16 {
+        self.client_port(index)
+    }
+
+    /// The Raft leader member id reported by the first live member.
+    pub async fn raft_leader(&mut self) -> u64 {
+        let (_, _, _, _, leader) = self.root().status_full().await.expect("status");
+        leader
+    }
+
+    /// Map a Raft member id to a fixture member ordinal.
+    pub fn ordinal_of(&self, member_id: u64) -> usize {
+        self.members
+            .iter()
+            .position(|member| member.member_id == Some(member_id))
+            .expect("known member id")
+    }
+
+    /// Wait until the live members agree on a nonzero leader, returning it.
+    pub async fn wait_agreed_leader(&mut self, budget: Duration) -> u64 {
+        let deadline = tokio::time::Instant::now() + budget;
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                panic!("no agreed leader within budget");
+            }
+            let mut results = Vec::new();
+            for index in 0..3 {
+                if !self.member_alive(index) {
+                    continue;
+                }
+                if let Some(result) = self.probe_member(index).await {
+                    results.push(result);
+                }
+            }
+            if results.len() >= 2 {
+                let leader = results[0].2;
+                if leader != 0 && results.iter().all(|r| r.2 == leader && r.0 == self.native) {
+                    return leader;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Wait for a linearizable range to fail on the surviving member.
+    pub async fn wait_no_quorum(&self, index: usize, budget: Duration) {
+        let deadline = tokio::time::Instant::now() + budget;
+        loop {
+            if let Ok(mut client) = RawClient::connect(
+                &self.pki.ca,
+                Some((&self.pki.root.cert, &self.pki.root.key)),
+                "localhost",
+                self.client_port(index),
+            )
+            .await
+            {
+                client.bind_native(self.native);
+                if client.try_exact(META_KEY).await.is_err() {
+                    return;
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("linearizable range did not fail without quorum");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    pub fn live_ordinals(&self) -> Vec<usize> {
+        (0..3)
+            .filter(|index| self.members[*index].child.is_some())
+            .collect()
+    }
+
+    pub async fn raw_client(&self, leaf: &Leaf) -> RawClient {
+        let mut client = RawClient::connect(
+            &self.pki.ca,
+            Some((&leaf.cert, &leaf.key)),
+            "localhost",
+            self.client_port(0),
+        )
+        .await
+        .expect("scoped raw client");
+        client.bind_native(self.native);
+        client
+    }
+
+    pub async fn raw_client_at(&self, leaf: &Leaf, index: usize) -> RawClient {
+        let mut client = RawClient::connect(
+            &self.pki.ca,
+            Some((&leaf.cert, &leaf.key)),
+            "localhost",
+            self.client_port(index),
+        )
+        .await
+        .expect("scoped raw client");
+        client.bind_native(self.native);
+        client
+    }
+
+    pub fn tls(&self, leaf: &Leaf) -> ClientTlsMaterial {
+        let ca = std::fs::read(&self.pki.ca).expect("read ca");
+        ClientTlsMaterial::new(leaf.cert_pem(), leaf.key_pem(), ca, "localhost")
+            .expect("client tls")
+    }
+
+    pub fn config_at(&self, leaf: &Leaf, port: u16) -> EtcdCatalogConfig {
+        EtcdCatalogConfig::new(
+            format!("https://127.0.0.1:{port}"),
+            self.tls(leaf),
+            cluster_id(),
+            self.native,
+        )
+        .expect("catalog config")
+    }
+
+    pub fn config(&self, leaf: &Leaf) -> EtcdCatalogConfig {
+        self.config_at(leaf, self.client_port(0))
+    }
+
+    /// Three explicit endpoints in member order.
+    pub fn endpoints(&self, leaf: &Leaf) -> ControlEndpoints {
+        self.endpoints_ordered(leaf, &[0, 1, 2])
+    }
+
+    pub fn endpoints_ordered(&self, leaf: &Leaf, order: &[usize; 3]) -> ControlEndpoints {
+        let configs = order
+            .iter()
+            .map(|index| self.config_at(leaf, self.client_port(*index)))
+            .collect();
+        ControlEndpoints::new(configs).expect("control endpoints")
+    }
+
+    pub fn endpoint_for_proxy(&self, leaf: &Leaf, proxy_port: u16) -> ControlEndpoints {
+        ControlEndpoints::new(vec![self.config_at(leaf, proxy_port)]).expect("proxy endpoints")
+    }
+
+    /// Stop and reap one owned member, emitting only a checked REAP receipt.
+    pub async fn stop_member(&mut self, index: usize) {
+        let member = &mut self.members[index];
+        let mut child = match member.child.take() {
+            Some(child) => child,
+            None => panic!("member {} has no live child", index + 1),
+        };
+        let saved_pid = member.pid.expect("member pid");
+        let pid = child.id().expect("child id");
+        assert_eq!(pid, saved_pid);
+        match child.try_wait() {
+            Ok(None) => {}
+            _ => panic!("member {} exited before shutdown", index + 1),
+        }
+        member.pid = None;
+        let deadline = tokio::time::Instant::now() + SHUTDOWN_BUDGET;
+        assert!(child.start_kill().is_ok());
+        let status = match tokio::time::timeout_at(deadline, child.wait()).await {
+            Ok(Ok(status)) => status,
+            _ => panic!("member {} wait failed", index + 1),
+        };
+        assert!(!status.success(), "killed child must not exit cleanly");
+        assert!(matches!(child.try_wait(), Ok(Some(_))));
+        let mut task = member.stderr_task.take().expect("drain task");
+        let drained = match tokio::time::timeout_at(deadline, &mut task).await {
+            Ok(Ok(Ok(result))) => result,
+            _ => {
+                task.abort();
+                panic!("member {} drain failed", index + 1);
+            }
+        };
+        assert!(!drained.1 && drained.0 <= MAX_CAPTURED_BYTES);
+        self.emit_reap(index, pid);
+    }
+
+    pub async fn restart_member(&mut self, index: usize) {
+        assert!(self.members[index].child.is_none());
+        self.members[index].run += 1;
+        self.spawn_member(index).await;
+        self.wait_member_ready(index).await;
+        self.emit_ready(index);
+    }
+
+    pub async fn finish(mut self) {
+        for index in 0..3 {
+            if self.members[index].child.is_some() {
+                self.stop_member(index).await;
+            }
+        }
+    }
+
+    fn emit_ready(&self, index: usize) {
+        let member = &self.members[index];
+        println!(
+            "\nD03_MEMBER_READY case={} member={} run={} pid={} native={} member_id={} port={} version={}",
+            self.case,
+            index + 1,
+            member.run,
+            member.pid.unwrap_or(0),
+            self.native,
+            member.member_id.unwrap_or(0),
+            member.client_port,
+            ETCD_VERSION
+        );
+    }
+
+    fn emit_reap(&self, index: usize, pid: u32) {
+        let member = &self.members[index];
+        println!(
+            "\nD03_MEMBER_REAP case={} member={} run={} pid={} native={} member_id={}",
+            self.case,
+            index + 1,
+            member.run,
+            pid,
+            self.native,
+            member.member_id.unwrap_or(0)
+        );
+    }
+
+    async fn etcdctl(&self, args: &[&str]) {
+        let mut command = Command::new(etcdctl_bin());
+        command
+            .arg(format!(
+                "--endpoints=https://127.0.0.1:{}",
+                self.client_port(0)
+            ))
+            .arg(format!("--cacert={}", self.pki.ca.display()))
+            .arg(format!("--cert={}", self.pki.root.cert.display()))
+            .arg(format!("--key={}", self.pki.root.key.display()))
+            .arg("--dial-timeout=3s")
+            .arg("--command-timeout=5s")
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        strip_inherited_env(&mut command);
+        let deadline = tokio::time::Instant::now() + SUBPROCESS_BUDGET;
+        let mut child = command.spawn().expect("spawn etcdctl");
+        let stdout = child.stdout.take().expect("stdout");
+        let stderr = child.stderr.take().expect("stderr");
+        let mut out_task = tokio::spawn(drain_bounded(stdout));
+        let mut err_task = tokio::spawn(drain_bounded(stderr));
+        let work = async {
+            let status = match tokio::time::timeout_at(deadline, child.wait()).await {
+                Ok(Ok(status)) => status,
+                _ => return Err("etcdctl wait"),
+            };
+            let out = match tokio::time::timeout_at(deadline, &mut out_task).await {
+                Ok(Ok(Ok(result))) => result,
+                _ => {
+                    out_task.abort();
+                    err_task.abort();
+                    return Err("etcdctl stdout");
+                }
+            };
+            let err = match tokio::time::timeout_at(deadline, &mut err_task).await {
+                Ok(Ok(Ok(result))) => result,
+                _ => {
+                    err_task.abort();
+                    return Err("etcdctl stderr");
+                }
+            };
+            if out.1 || err.1 || out.0 > MAX_CAPTURED_BYTES || err.0 > MAX_CAPTURED_BYTES {
+                return Err("bounded output overflow");
+            }
+            if !status.success() {
+                return Err("etcdctl command failed");
+            }
+            Ok(())
+        };
+        if let Err(reason) = work.await {
+            panic!("{reason}");
+        }
+    }
+
+    async fn provision_rbac(&self) {
+        let mut commands: Vec<Vec<String>> = Vec::new();
+        fn arg(commands: &mut Vec<Vec<String>>, args: &[&str]) {
+            commands.push(args.iter().map(|value| value.to_string()).collect());
+        }
+        arg(&mut commands, &["user", "add", "root", "--no-password"]);
+        arg(&mut commands, &["user", "grant-role", "root", "root"]);
+
+        let mut roles = vec![
+            "d03-catalog-bootstrap-role".to_owned(),
+            "d03-catalog-writer-role".to_owned(),
+            "d03-bootstrap-role".to_owned(),
+            "d03-coord-a-role".to_owned(),
+            "d03-coord-b-role".to_owned(),
+            "d03-observer-role".to_owned(),
+        ];
+        for node in 1..=4u64 {
+            roles.push(format!("d03-node-{node:016x}-role"));
+        }
+        for role in &roles {
+            arg(&mut commands, &["role", "add", role]);
+        }
+
+        // Prefix permissions.
+        for (role, perm, key) in [
+            ("d03-catalog-bootstrap-role", "readwrite", "/quervant/v1/"),
+            (
+                "d03-catalog-writer-role",
+                "readwrite",
+                "/quervant/v1/catalog/",
+            ),
+            ("d03-bootstrap-role", "read", "/quervant/v1/catalog/"),
+            ("d03-bootstrap-role", "readwrite", "/quervant/v1/control/"),
+            ("d03-coord-a-role", "read", "/quervant/v1/catalog/"),
+            ("d03-coord-a-role", "read", "/quervant/v1/control/"),
+            ("d03-coord-b-role", "read", "/quervant/v1/catalog/"),
+            ("d03-coord-b-role", "read", "/quervant/v1/control/"),
+            ("d03-observer-role", "read", "/quervant/v1/catalog/"),
+            ("d03-observer-role", "read", "/quervant/v1/control/"),
+        ] {
+            arg(
+                &mut commands,
+                &["role", "grant-permission", role, "--prefix=true", perm, key],
+            );
+        }
+        for (role, key) in [
+            ("d03-coord-a-role", "/quervant/v1/control/term"),
+            ("d03-coord-a-role", "/quervant/v1/control/state"),
+            ("d03-coord-a-role", "/quervant/v1/control/leader"),
+            ("d03-coord-b-role", "/quervant/v1/control/term"),
+            ("d03-coord-b-role", "/quervant/v1/control/state"),
+            ("d03-coord-b-role", "/quervant/v1/control/leader"),
+        ] {
+            arg(
+                &mut commands,
+                &["role", "grant-permission", role, "readwrite", key],
+            );
+        }
+        for node in 1..=4u64 {
+            let hex = format!("{node:016x}");
+            let role = format!("d03-node-{hex}-role");
+            let epoch = format!("/quervant/v1/control/nodes/{hex}/epoch");
+            let live = format!("/quervant/v1/control/nodes/{hex}/live");
+            arg(
+                &mut commands,
+                &[
+                    "role",
+                    "grant-permission",
+                    &role,
+                    "--prefix=true",
+                    "read",
+                    "/quervant/v1/catalog/",
+                ],
+            );
+            arg(
+                &mut commands,
+                &[
+                    "role",
+                    "grant-permission",
+                    &role,
+                    "--prefix=true",
+                    "read",
+                    "/quervant/v1/control/",
+                ],
+            );
+            arg(
+                &mut commands,
+                &["role", "grant-permission", &role, "readwrite", &epoch],
+            );
+            arg(
+                &mut commands,
+                &["role", "grant-permission", &role, "readwrite", &live],
+            );
+        }
+
+        for (user, role) in [
+            ("d03-catalog-bootstrap", "d03-catalog-bootstrap-role"),
+            ("d03-catalog-writer", "d03-catalog-writer-role"),
+            ("d03-bootstrap", "d03-bootstrap-role"),
+            ("d03-coord-a", "d03-coord-a-role"),
+            ("d03-coord-b", "d03-coord-b-role"),
+            ("d03-observer", "d03-observer-role"),
+        ] {
+            arg(&mut commands, &["user", "add", user, "--no-password"]);
+            arg(&mut commands, &["user", "grant-role", user, role]);
+        }
+        for node in 1..=4u64 {
+            let hex = format!("{node:016x}");
+            let role = format!("d03-node-{hex}-role");
+            arg(
+                &mut commands,
+                &["user", "add", &format!("d03-node-{hex}"), "--no-password"],
+            );
+            arg(
+                &mut commands,
+                &["user", "grant-role", &format!("d03-node-{hex}"), &role],
+            );
+        }
+
+        arg(
+            &mut commands,
+            &["user", "add", "d03-outsider", "--no-password"],
+        );
+        arg(&mut commands, &["auth", "enable"]);
+
+        for command in commands {
+            let refs: Vec<&str> = command.iter().map(String::as_str).collect();
+            self.etcdctl(&refs).await;
+        }
+    }
+
+    async fn verify_auth(&self) {
+        let mut observer = self.raw_client(&self.pki.observer).await;
+        assert!(observer.try_exact(META_KEY).await.is_ok());
+        let mut outsider = self.raw_client(&self.pki.outsider).await;
+        assert_eq!(
+            outsider.try_exact(META_KEY).await,
+            Err(tonic::Code::PermissionDenied)
+        );
+    }
+}
+
+pub fn emit_parent_pass(case: &str) {
+    println!("\nD03_REAL_PASS case={case}");
+}
+
+async fn drain_bounded<R>(mut reader: R) -> io::Result<(usize, bool)>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+    let mut retained = 0usize;
+    let mut overflow = false;
+    let mut buffer = [0u8; 8192];
+    loop {
+        let read = reader.read(&mut buffer).await?;
+        if read == 0 {
+            return Ok((retained, overflow));
+        }
+        if retained + read > MAX_CAPTURED_BYTES {
+            overflow = true;
+        } else {
+            retained += read;
+        }
+    }
+}

@@ -1,0 +1,1427 @@
+//! Control-plane drivers: read-only view, Coordinator, NodeAgent (plan §3, §4.3, §5.4–5.7).
+//!
+//! Sessions hold a private, non-cloneable local lease proof. Any unexpected
+//! failure or cancellation abandons it; a submitted transaction is never
+//! retried blindly and a later tick always reconciles from fresh persisted
+//! state.
+
+use std::time::Duration;
+
+use tokio::time::Instant;
+
+use crate::catalog::{IndexId, IndexLifecycle};
+
+use super::backend::{
+    Connector, ControlCompare, ControlTxn, ControlWrite, LEASE_SAFETY_MARGIN, LEASE_TTL_SECONDS,
+    OPERATION_BUDGET, check_deadline, epoch_key, leader_key, live_key, state_key, term_key,
+};
+use super::codec;
+use super::etcd::{ControlEndpoints, EtcdFactory};
+use super::scheduler::{self};
+use super::store::{Snapshot, Store};
+use super::types::{
+    AssignmentRevision, ChangeOutcome, ControlError, ControlResult, ControlView, CoordinatorId,
+    CoordinatorTick, Incarnation, LeaderRecord, LeadershipTerm, LiveRecord, MAX_INDEXES, MAX_NODES,
+    MAX_REPORTS, MAX_TOTAL_SHARDS, ManagedRecord, NodeId, NodeMode, NodeProfile, NodeTick,
+    PlacementPolicy, ReaderMode, ReaderReport, ReportRequest, StateRecord, StoredReport,
+    TermRecord, VERSION_CAP,
+};
+
+fn operation_deadline() -> ControlResult<Instant> {
+    Instant::now()
+        .checked_add(OPERATION_BUDGET)
+        .ok_or(ControlError::Deadline)
+}
+
+fn bounded(deadline: Instant, valid_until: Instant) -> Instant {
+    if valid_until < deadline {
+        valid_until
+    } else {
+        deadline
+    }
+}
+
+fn is_transport(error: ControlError) -> bool {
+    matches!(
+        error,
+        ControlError::Unavailable
+            | ControlError::Deadline
+            | ControlError::LeaseUncertain
+            | ControlError::AmbiguousWrite
+    )
+}
+
+fn lease_valid_until(start: Instant, ttl: i64) -> ControlResult<Instant> {
+    if ttl <= 0 {
+        return Err(ControlError::LeaseUncertain);
+    }
+    let seconds = ttl.min(LEASE_TTL_SECONDS) as u64;
+    let expiry = start
+        .checked_add(Duration::from_secs(seconds))
+        .ok_or(ControlError::LeaseUncertain)?;
+    let valid = expiry
+        .checked_sub(LEASE_SAFETY_MARGIN)
+        .ok_or(ControlError::LeaseUncertain)?;
+    if valid <= start {
+        return Err(ControlError::LeaseUncertain);
+    }
+    Ok(valid)
+}
+
+async fn connect_store<C: Connector>(
+    connector: &C,
+    index: usize,
+    deadline: Instant,
+) -> ControlResult<Store<C::Backend>> {
+    let backend = connector.connect(index, deadline).await?;
+    Ok(Store::new(
+        backend,
+        connector.cluster_id(),
+        connector.native(),
+    ))
+}
+
+async fn connect_with_rotation<C: Connector>(
+    connector: &C,
+    start: usize,
+    deadline: Instant,
+) -> ControlResult<(Store<C::Backend>, usize)> {
+    let count = connector.endpoint_count().max(1);
+    let mut index = start % count;
+    let mut last = ControlError::Unavailable;
+    for _ in 0..count {
+        match connect_store(connector, index, deadline).await {
+            Ok(store) => return Ok((store, index)),
+            Err(error) => {
+                last = error;
+                if !is_transport(error) {
+                    return Err(error);
+                }
+                index = (index + 1) % count;
+            }
+        }
+    }
+    Err(last)
+}
+
+fn keep_on_semantic(error: ControlError) -> bool {
+    matches!(
+        error,
+        ControlError::InvalidInput
+            | ControlError::LimitExceeded
+            | ControlError::NotFound
+            | ControlError::InvalidLifecycle
+            | ControlError::InvalidTransition
+            | ControlError::StaleAssignment
+            | ControlError::NodeBusy
+            | ControlError::AlreadyInitialized
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Read-only driver.
+// ---------------------------------------------------------------------------
+
+pub(crate) struct ControlDriver<C: Connector> {
+    connector: C,
+    selector: usize,
+}
+
+impl<C: Connector> ControlDriver<C> {
+    pub(crate) fn new(connector: C) -> Self {
+        Self {
+            connector,
+            selector: 0,
+        }
+    }
+
+    fn rotate(&mut self) {
+        let count = self.connector.endpoint_count().max(1);
+        self.selector = (self.selector + 1) % count;
+    }
+
+    pub(crate) async fn view(&mut self) -> ControlResult<ControlView> {
+        let deadline = operation_deadline()?;
+        let result = self.view_inner(deadline).await;
+        if let Err(error) = &result
+            && is_transport(*error)
+        {
+            self.rotate();
+        }
+        result
+    }
+
+    async fn view_inner(&self, deadline: Instant) -> ControlResult<ControlView> {
+        let mut store = connect_store(&self.connector, self.selector, deadline).await?;
+        let snapshot = store.snapshot(deadline, None, None).await?;
+        snapshot.to_view()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Coordinator.
+// ---------------------------------------------------------------------------
+
+struct CoordinatorSession {
+    term: LeadershipTerm,
+    lease_id: i64,
+    leader_bytes: Vec<u8>,
+    leader_mod: i64,
+    valid_until: Instant,
+}
+
+pub(crate) struct CoordinatorDriver<C: Connector> {
+    connector: C,
+    selector: usize,
+    id: CoordinatorId,
+    session: Option<CoordinatorSession>,
+}
+
+impl<C: Connector> CoordinatorDriver<C> {
+    pub(crate) fn new(connector: C, id: CoordinatorId) -> Self {
+        Self {
+            connector,
+            selector: 0,
+            id,
+            session: None,
+        }
+    }
+
+    fn rotate(&mut self) {
+        let count = self.connector.endpoint_count().max(1);
+        self.selector = (self.selector + 1) % count;
+    }
+
+    fn maybe_rotate(&mut self, error: ControlError) {
+        if is_transport(error) {
+            self.rotate();
+        }
+    }
+
+    fn validate_leader(
+        &self,
+        snapshot: &Snapshot,
+        session: &CoordinatorSession,
+    ) -> ControlResult<()> {
+        if snapshot.term.term != session.term.get() {
+            return Err(ControlError::NotLeader);
+        }
+        let Some(leader) = &snapshot.leader else {
+            return Err(ControlError::NotLeader);
+        };
+        if leader.term != session.term
+            || leader.coordinator_id != self.id
+            || leader.lease_id != session.lease_id
+        {
+            return Err(ControlError::NotLeader);
+        }
+        let Some(pair) = &snapshot.leader_pair else {
+            return Err(ControlError::NotLeader);
+        };
+        if pair.value != session.leader_bytes || pair.mod_revision != session.leader_mod {
+            return Err(ControlError::NotLeader);
+        }
+        Ok(())
+    }
+
+    async fn still_leader(&self, session: &CoordinatorSession) -> bool {
+        let Some(deadline) = Instant::now().checked_add(Duration::from_secs(1)) else {
+            return false;
+        };
+        let deadline = bounded(deadline, session.valid_until);
+        if Instant::now() >= deadline {
+            return false;
+        }
+        let Ok(mut store) = connect_store(&self.connector, self.selector, deadline).await else {
+            return false;
+        };
+        let Ok(snapshot) = store.snapshot(deadline, None, None).await else {
+            return false;
+        };
+        self.validate_leader(&snapshot, session).is_ok()
+    }
+
+    /// Run one control-plane tick.
+    pub async fn tick(&mut self) -> ControlResult<CoordinatorTick> {
+        let deadline = operation_deadline()?;
+        let Some(session) = self.session.take() else {
+            let result = self.elect_inner(deadline).await;
+            if let Err(error) = &result {
+                self.maybe_rotate(*error);
+            }
+            return result;
+        };
+        if Instant::now() >= session.valid_until {
+            return Err(ControlError::LeaseLost);
+        }
+        let result = self.active_inner(session, deadline).await;
+        if let Err(error) = &result {
+            self.maybe_rotate(*error);
+        }
+        result
+    }
+
+    async fn elect_inner(&mut self, deadline: Instant) -> ControlResult<CoordinatorTick> {
+        let mut store = connect_store(&self.connector, self.selector, deadline).await?;
+        let snapshot = store.snapshot(deadline, None, None).await?;
+        if snapshot.leader.is_some() {
+            return Ok(CoordinatorTick::Standby);
+        }
+        let next_raw = snapshot
+            .term
+            .term
+            .checked_add(1)
+            .ok_or(ControlError::LimitExceeded)?;
+        if next_raw > VERSION_CAP {
+            return Err(ControlError::LimitExceeded);
+        }
+        let term = LeadershipTerm::new(next_raw)?;
+        let started = Instant::now();
+        let lease = store.grant(deadline).await?;
+        let valid_until = lease_valid_until(started, lease.ttl)?;
+        let leader = LeaderRecord {
+            term,
+            coordinator_id: self.id,
+            lease_id: lease.id,
+        };
+        let leader_bytes = codec::encode_leader(
+            self.connector.cluster_id().as_bytes(),
+            self.connector.native(),
+            leader,
+        );
+        let term_bytes = codec::encode_term(
+            self.connector.cluster_id().as_bytes(),
+            self.connector.native(),
+            TermRecord { term: next_raw },
+        );
+        let spec = ControlTxn {
+            compares: vec![
+                ControlCompare::ModRevisionEq(
+                    super::backend::CATALOG_META_KEY.to_vec(),
+                    snapshot.guard.meta_mod_revision,
+                ),
+                ControlCompare::ValueEq(
+                    super::backend::CATALOG_META_KEY.to_vec(),
+                    snapshot.guard.meta_bytes.clone(),
+                ),
+                ControlCompare::ModRevisionEq(
+                    snapshot.term_pair.key.clone(),
+                    snapshot.term_pair.mod_revision,
+                ),
+                ControlCompare::ValueEq(
+                    snapshot.term_pair.key.clone(),
+                    snapshot.term_pair.value.clone(),
+                ),
+                ControlCompare::ModRevisionEq(
+                    snapshot.state_pair.key.clone(),
+                    snapshot.state_pair.mod_revision,
+                ),
+                ControlCompare::ValueEq(
+                    snapshot.state_pair.key.clone(),
+                    snapshot.state_pair.value.clone(),
+                ),
+                ControlCompare::VersionEq(leader_key(), 0),
+            ],
+            writes: vec![
+                ControlWrite::Put {
+                    key: term_key(),
+                    value: term_bytes,
+                    lease: None,
+                },
+                ControlWrite::Put {
+                    key: leader_key(),
+                    value: leader_bytes.clone(),
+                    lease: Some(lease.id),
+                },
+            ],
+        };
+        match store.submit(deadline, spec, snapshot.revision).await? {
+            super::store::CommitOutcome::Committed { revision } => {
+                check_deadline(deadline)?;
+                if Instant::now() >= valid_until {
+                    return Err(ControlError::AmbiguousWrite);
+                }
+                self.session = Some(CoordinatorSession {
+                    term,
+                    lease_id: lease.id,
+                    leader_bytes,
+                    leader_mod: revision,
+                    valid_until,
+                });
+                Ok(CoordinatorTick::Acquired { term })
+            }
+            super::store::CommitOutcome::Conflict => Err(ControlError::Conflict),
+        }
+    }
+
+    async fn active_inner(
+        &mut self,
+        session: CoordinatorSession,
+        deadline: Instant,
+    ) -> ControlResult<CoordinatorTick> {
+        let deadline = bounded(deadline, session.valid_until);
+        let mut store = connect_store(&self.connector, self.selector, deadline).await?;
+        let snapshot = store.snapshot(deadline, None, None).await?;
+        self.validate_leader(&snapshot, &session)?;
+        let renew_start = Instant::now();
+        let lease = store.renew(deadline, session.lease_id).await?;
+        let valid_until = lease_valid_until(renew_start, lease.ttl)?;
+        match scheduler::choose_step(&snapshot)? {
+            None => {
+                check_deadline(deadline)?;
+                self.session = Some(CoordinatorSession {
+                    term: session.term,
+                    lease_id: session.lease_id,
+                    leader_bytes: session.leader_bytes,
+                    leader_mod: session.leader_mod,
+                    valid_until,
+                });
+                Ok(CoordinatorTick::Stable { term: session.term })
+            }
+            Some(step) => {
+                let state = scheduler::apply_step(&snapshot, step)?;
+                let state_rev = state.state_rev;
+                let deadline = bounded(deadline, valid_until);
+                match self
+                    .commit_state(&mut store, &snapshot, state, session.term, deadline)
+                    .await
+                {
+                    Ok(_) => {
+                        check_deadline(deadline)?;
+                        if Instant::now() >= valid_until {
+                            return Err(ControlError::AmbiguousWrite);
+                        }
+                        self.session = Some(CoordinatorSession {
+                            term: session.term,
+                            lease_id: session.lease_id,
+                            leader_bytes: session.leader_bytes,
+                            leader_mod: session.leader_mod,
+                            valid_until,
+                        });
+                        Ok(CoordinatorTick::Changed {
+                            term: session.term,
+                            state_revision: AssignmentRevision::new(state_rev)?,
+                        })
+                    }
+                    Err(ControlError::Conflict) => {
+                        if self.still_leader(&session).await {
+                            self.session = Some(session);
+                        }
+                        Err(ControlError::Conflict)
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+        }
+    }
+
+    async fn commit_state(
+        &self,
+        store: &mut Store<C::Backend>,
+        snapshot: &Snapshot,
+        mut state: StateRecord,
+        term: LeadershipTerm,
+        deadline: Instant,
+    ) -> ControlResult<i64> {
+        state.last_writing_term = term.get();
+        codec::validate_state_structure(&state)?;
+        let bytes = codec::encode_state(
+            self.connector.cluster_id().as_bytes(),
+            self.connector.native(),
+            &state,
+        );
+        let spec = ControlTxn {
+            compares: snapshot.desired_guards(),
+            writes: vec![ControlWrite::Put {
+                key: state_key(),
+                value: bytes,
+                lease: None,
+            }],
+        };
+        store.commit(deadline, spec, snapshot.revision).await
+    }
+
+    /// Autonomous reconciliation loop.
+    pub async fn run(&mut self, cancel: tokio_util::sync::CancellationToken) -> ControlResult<()> {
+        loop {
+            if cancel.is_cancelled() {
+                self.session = None;
+                return Ok(());
+            }
+            let outcome = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                result = self.tick() => Some(result),
+            };
+            let Some(result) = outcome else {
+                self.session = None;
+                return Ok(());
+            };
+            if let Err(error) = result {
+                if !keep_on_semantic(error) && !is_transport(error) {
+                    self.session = None;
+                    return Err(error);
+                }
+                if error == ControlError::PermissionDenied
+                    || error == ControlError::WrongCluster
+                    || error == ControlError::CorruptMetadata
+                    || error == ControlError::UnsupportedFormat
+                    || error == ControlError::NotInitialized
+                    || error == ControlError::LimitExceeded
+                {
+                    self.session = None;
+                    return Err(error);
+                }
+            }
+            let cancelled = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => true,
+                _ = tokio::time::sleep(Duration::from_secs(1)) => false,
+            };
+            if cancelled {
+                self.session = None;
+                return Ok(());
+            }
+        }
+    }
+
+    // -- admin operations ---------------------------------------------------
+
+    async fn prepare_admin(
+        &self,
+        session: &CoordinatorSession,
+        deadline: Instant,
+        extra_index: Option<IndexId>,
+        extra_node: Option<NodeId>,
+    ) -> ControlResult<(Store<C::Backend>, Snapshot)> {
+        let deadline = bounded(deadline, session.valid_until);
+        if Instant::now() >= deadline {
+            return Err(ControlError::NotLeader);
+        }
+        let mut store = connect_store(&self.connector, self.selector, deadline).await?;
+        let snapshot = store.snapshot(deadline, extra_index, extra_node).await?;
+        self.validate_leader(&snapshot, session)?;
+        Ok((store, snapshot))
+    }
+
+    async fn finish_admin<T>(
+        &mut self,
+        session: CoordinatorSession,
+        deadline: Instant,
+        result: ControlResult<T>,
+    ) -> ControlResult<T> {
+        match &result {
+            Ok(_) => self.session = Some(session),
+            Err(error) if keep_on_semantic(*error) => self.session = Some(session),
+            Err(ControlError::Conflict) => {
+                if self.still_leader(&session).await {
+                    self.session = Some(session);
+                }
+            }
+            Err(_) => {}
+        }
+        if let Err(error) = &result {
+            self.maybe_rotate(*error);
+        }
+        let _ = deadline;
+        result
+    }
+
+    /// Configure one immutable node profile (idempotent on the exact profile).
+    pub async fn configure_node(&mut self, profile: NodeProfile) -> ControlResult<ChangeOutcome> {
+        let deadline = operation_deadline()?;
+        let Some(session) = self.session.take() else {
+            return Err(ControlError::NotLeader);
+        };
+        let result = self.configure_inner(&session, profile, deadline).await;
+        self.finish_admin(session, deadline, result).await
+    }
+
+    async fn configure_inner(
+        &self,
+        session: &CoordinatorSession,
+        profile: NodeProfile,
+        deadline: Instant,
+    ) -> ControlResult<ChangeOutcome> {
+        let (mut store, snapshot) = self
+            .prepare_admin(session, deadline, None, Some(profile.node_id()))
+            .await?;
+        if let Some(existing) = snapshot.state.profile(profile.node_id()) {
+            if existing.profile == profile {
+                return Ok(ChangeOutcome::Unchanged);
+            }
+            return Err(ControlError::InvalidInput);
+        }
+        if snapshot.state.profiles.len() >= MAX_NODES {
+            return Err(ControlError::LimitExceeded);
+        }
+        if let Some(obs) = snapshot.nodes.get(&profile.node_id())
+            && (obs.epoch.is_some() || obs.live.is_some())
+        {
+            return Err(ControlError::CorruptMetadata);
+        }
+        let mut state = snapshot.state.clone();
+        state.profiles.push(super::types::ProfileRecord {
+            profile,
+            mode: NodeMode::Enabled,
+        });
+        state
+            .profiles
+            .sort_by_key(|record| record.profile.node_id());
+        state.state_rev = snapshot
+            .state
+            .state_rev
+            .checked_add(1)
+            .ok_or(ControlError::LimitExceeded)?;
+        self.commit_state(
+            &mut store,
+            &snapshot,
+            state,
+            session.term,
+            bounded(deadline, session.valid_until),
+        )
+        .await?;
+        Ok(ChangeOutcome::Changed)
+    }
+
+    /// Set one node's operator mode.
+    pub async fn set_node_mode(
+        &mut self,
+        id: NodeId,
+        mode: NodeMode,
+    ) -> ControlResult<ChangeOutcome> {
+        let deadline = operation_deadline()?;
+        let Some(session) = self.session.take() else {
+            return Err(ControlError::NotLeader);
+        };
+        let result = self.set_mode_inner(&session, id, mode, deadline).await;
+        self.finish_admin(session, deadline, result).await
+    }
+
+    async fn set_mode_inner(
+        &self,
+        session: &CoordinatorSession,
+        id: NodeId,
+        mode: NodeMode,
+        deadline: Instant,
+    ) -> ControlResult<ChangeOutcome> {
+        let (mut store, snapshot) = self.prepare_admin(session, deadline, None, None).await?;
+        let mut state = snapshot.state.clone();
+        let record = state
+            .profiles
+            .iter_mut()
+            .find(|record| record.profile.node_id() == id)
+            .ok_or(ControlError::NotFound)?;
+        if record.mode == mode {
+            return Ok(ChangeOutcome::Unchanged);
+        }
+        record.mode = mode;
+        state.state_rev = snapshot
+            .state
+            .state_rev
+            .checked_add(1)
+            .ok_or(ControlError::LimitExceeded)?;
+        self.commit_state(
+            &mut store,
+            &snapshot,
+            state,
+            session.term,
+            bounded(deadline, session.valid_until),
+        )
+        .await?;
+        Ok(ChangeOutcome::Changed)
+    }
+
+    /// Manage one immutable index and its fixed shards.
+    pub async fn manage_index(
+        &mut self,
+        id: IndexId,
+        policy: PlacementPolicy,
+    ) -> ControlResult<ChangeOutcome> {
+        let deadline = operation_deadline()?;
+        let Some(session) = self.session.take() else {
+            return Err(ControlError::NotLeader);
+        };
+        let result = self.manage_inner(&session, id, policy, deadline).await;
+        self.finish_admin(session, deadline, result).await
+    }
+
+    async fn manage_inner(
+        &self,
+        session: &CoordinatorSession,
+        id: IndexId,
+        policy: PlacementPolicy,
+        deadline: Instant,
+    ) -> ControlResult<ChangeOutcome> {
+        let (mut store, snapshot) = self
+            .prepare_admin(session, deadline, Some(id), None)
+            .await?;
+        let metadata = snapshot
+            .catalog_entry(id)
+            .cloned()
+            .ok_or(ControlError::NotFound)?;
+        if metadata.lifecycle() != IndexLifecycle::Creating {
+            return Err(ControlError::InvalidLifecycle);
+        }
+        if let Some(existing) = snapshot.state.managed(id) {
+            if existing.policy != policy {
+                return Err(ControlError::InvalidInput);
+            }
+            if !snapshot.catalog_current(existing) {
+                return Err(ControlError::Conflict);
+            }
+            return Ok(ChangeOutcome::Unchanged);
+        }
+        if snapshot.state.managed.len() >= MAX_INDEXES {
+            return Err(ControlError::LimitExceeded);
+        }
+        let total = snapshot
+            .state
+            .total_shards()
+            .checked_add(metadata.routing().shard_count())
+            .ok_or(ControlError::LimitExceeded)?;
+        if total > MAX_TOTAL_SHARDS {
+            return Err(ControlError::LimitExceeded);
+        }
+        let mut shards = Vec::with_capacity(metadata.routing().shard_count() as usize);
+        for shard_number in metadata.routing().shards() {
+            shards.push(super::types::ShardRecord {
+                shard_number,
+                writer: None,
+                readers: Vec::new(),
+            });
+        }
+        let record = ManagedRecord {
+            index_id: id,
+            schema_version: metadata.schema_version(),
+            schema_sha: *metadata.schema_sha(),
+            shard_count: metadata.routing().shard_count(),
+            routing_hash: metadata.routing().hash_tag(),
+            routing_version: metadata.routing().routing_version(),
+            policy,
+            shards,
+        };
+        let mut state = snapshot.state.clone();
+        state.managed.push(record);
+        state.managed.sort_by_key(|record| record.index_id);
+        state.state_rev = snapshot
+            .state
+            .state_rev
+            .checked_add(1)
+            .ok_or(ControlError::LimitExceeded)?;
+        self.commit_state(
+            &mut store,
+            &snapshot,
+            state,
+            session.term,
+            bounded(deadline, session.valid_until),
+        )
+        .await?;
+        Ok(ChangeOutcome::Changed)
+    }
+
+    /// Explicitly resign the current leadership.
+    pub async fn resign(&mut self) -> ControlResult<ChangeOutcome> {
+        let deadline = operation_deadline()?;
+        let Some(session) = self.session.take() else {
+            return Err(ControlError::NotLeader);
+        };
+        let result = self.resign_inner(&session, deadline).await;
+        // Any resign result clears the local proof (never re-adopt).
+        if let Err(error) = &result {
+            self.maybe_rotate(*error);
+        }
+        result
+    }
+
+    async fn resign_inner(
+        &self,
+        session: &CoordinatorSession,
+        deadline: Instant,
+    ) -> ControlResult<ChangeOutcome> {
+        let deadline = bounded(deadline, session.valid_until);
+        if Instant::now() >= deadline {
+            return Err(ControlError::LeaseLost);
+        }
+        let mut store = connect_store(&self.connector, self.selector, deadline).await?;
+        let snapshot = store.snapshot(deadline, None, None).await?;
+        self.validate_leader(&snapshot, session)?;
+        let Some(leader_pair) = &snapshot.leader_pair else {
+            return Err(ControlError::NotLeader);
+        };
+        let spec = ControlTxn {
+            compares: vec![
+                ControlCompare::ModRevisionEq(
+                    super::backend::CATALOG_META_KEY.to_vec(),
+                    snapshot.guard.meta_mod_revision,
+                ),
+                ControlCompare::ValueEq(
+                    super::backend::CATALOG_META_KEY.to_vec(),
+                    snapshot.guard.meta_bytes.clone(),
+                ),
+                ControlCompare::ModRevisionEq(
+                    snapshot.term_pair.key.clone(),
+                    snapshot.term_pair.mod_revision,
+                ),
+                ControlCompare::ValueEq(
+                    snapshot.term_pair.key.clone(),
+                    snapshot.term_pair.value.clone(),
+                ),
+                ControlCompare::ModRevisionEq(
+                    snapshot.state_pair.key.clone(),
+                    snapshot.state_pair.mod_revision,
+                ),
+                ControlCompare::ValueEq(
+                    snapshot.state_pair.key.clone(),
+                    snapshot.state_pair.value.clone(),
+                ),
+                ControlCompare::ModRevisionEq(leader_pair.key.clone(), leader_pair.mod_revision),
+                ControlCompare::ValueEq(leader_pair.key.clone(), leader_pair.value.clone()),
+                ControlCompare::LeaseEq(leader_pair.key.clone(), leader_pair.lease),
+            ],
+            writes: vec![ControlWrite::DeleteExact(leader_key())],
+        };
+        store.commit(deadline, spec, snapshot.revision).await?;
+        Ok(ChangeOutcome::Changed)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Node agent.
+// ---------------------------------------------------------------------------
+
+struct NodeSession {
+    incarnation: Incarnation,
+    lease_id: i64,
+    valid_until: Instant,
+}
+
+pub(crate) struct NodeDriver<C: Connector> {
+    connector: C,
+    selector: usize,
+    node: NodeId,
+    advert: super::types::Advertisement,
+    session: Option<NodeSession>,
+}
+
+impl<C: Connector> NodeDriver<C> {
+    pub(crate) fn new(connector: C, node: NodeId, advert: super::types::Advertisement) -> Self {
+        Self {
+            connector,
+            selector: 0,
+            node,
+            advert,
+            session: None,
+        }
+    }
+
+    fn maybe_rotate(&mut self, error: ControlError) {
+        if is_transport(error) {
+            let count = self.connector.endpoint_count().max(1);
+            self.selector = (self.selector + 1) % count;
+        }
+    }
+
+    /// Run one membership tick.
+    pub async fn tick(&mut self) -> ControlResult<NodeTick> {
+        let deadline = operation_deadline()?;
+        let Some(session) = self.session.take() else {
+            let result = self.register_inner(deadline).await;
+            if let Err(error) = &result {
+                self.maybe_rotate(*error);
+            }
+            return result;
+        };
+        if Instant::now() >= session.valid_until {
+            return Err(ControlError::LeaseLost);
+        }
+        let result = self.renew_inner(session, deadline).await;
+        if let Err(error) = &result {
+            self.maybe_rotate(*error);
+        }
+        result
+    }
+
+    async fn register_inner(&mut self, deadline: Instant) -> ControlResult<NodeTick> {
+        let mut store = connect_store(&self.connector, self.selector, deadline).await?;
+        let snapshot = store.snapshot(deadline, None, None).await?;
+        let profile = snapshot
+            .state
+            .profile(self.node)
+            .ok_or(ControlError::NotFound)?
+            .profile;
+        if snapshot
+            .state
+            .profile(self.node)
+            .is_some_and(|record| record.mode != NodeMode::Enabled)
+        {
+            return Err(ControlError::InvalidLifecycle);
+        }
+        if self.advert.roles().get() & !profile.roles().get() != 0 {
+            return Err(ControlError::InvalidInput);
+        }
+        if snapshot.live(self.node).is_some() {
+            return Ok(NodeTick::Busy);
+        }
+        let incarnation = match snapshot.epoch(self.node) {
+            None => Incarnation::new(1)?,
+            Some(current) => current.checked_next()?,
+        };
+        let started = Instant::now();
+        let lease = store.grant(deadline).await?;
+        let valid_until = lease_valid_until(started, lease.ttl)?;
+        let epoch_record = super::types::EpochRecord {
+            node_id: self.node,
+            incarnation,
+        };
+        let live_record = LiveRecord {
+            node_id: self.node,
+            incarnation,
+            lease_id: lease.id,
+            report_seq: 0,
+            advert: self.advert,
+            reports: Vec::new(),
+        };
+        let epoch_bytes = codec::encode_epoch(
+            self.connector.cluster_id().as_bytes(),
+            self.connector.native(),
+            epoch_record,
+        );
+        let live_bytes = codec::encode_live(
+            self.connector.cluster_id().as_bytes(),
+            self.connector.native(),
+            &live_record,
+        );
+        let mut compares = vec![
+            ControlCompare::ModRevisionEq(
+                super::backend::CATALOG_META_KEY.to_vec(),
+                snapshot.guard.meta_mod_revision,
+            ),
+            ControlCompare::ValueEq(
+                super::backend::CATALOG_META_KEY.to_vec(),
+                snapshot.guard.meta_bytes.clone(),
+            ),
+            ControlCompare::ModRevisionEq(
+                snapshot.state_pair.key.clone(),
+                snapshot.state_pair.mod_revision,
+            ),
+            ControlCompare::ValueEq(
+                snapshot.state_pair.key.clone(),
+                snapshot.state_pair.value.clone(),
+            ),
+        ];
+        match &snapshot
+            .nodes
+            .get(&self.node)
+            .and_then(|obs| obs.epoch_pair.clone())
+        {
+            Some(pair) => compares.push(ControlCompare::ModRevisionEq(
+                pair.key.clone(),
+                pair.mod_revision,
+            )),
+            None => compares.push(ControlCompare::VersionEq(epoch_key(self.node), 0)),
+        }
+        compares.push(ControlCompare::VersionEq(live_key(self.node), 0));
+        let spec = ControlTxn {
+            compares,
+            writes: vec![
+                ControlWrite::Put {
+                    key: epoch_key(self.node),
+                    value: epoch_bytes,
+                    lease: None,
+                },
+                ControlWrite::Put {
+                    key: live_key(self.node),
+                    value: live_bytes,
+                    lease: Some(lease.id),
+                },
+            ],
+        };
+        match store.submit(deadline, spec, snapshot.revision).await? {
+            super::store::CommitOutcome::Committed { .. } => {
+                check_deadline(deadline)?;
+                if Instant::now() >= valid_until {
+                    return Err(ControlError::AmbiguousWrite);
+                }
+                self.session = Some(NodeSession {
+                    incarnation,
+                    lease_id: lease.id,
+                    valid_until,
+                });
+                Ok(NodeTick::Registered { incarnation })
+            }
+            super::store::CommitOutcome::Conflict => Err(ControlError::Conflict),
+        }
+    }
+
+    fn validate_own(&self, snapshot: &Snapshot, session: &NodeSession) -> ControlResult<()> {
+        if snapshot.epoch(self.node) != Some(session.incarnation) {
+            return Err(ControlError::LeaseLost);
+        }
+        let Some(live) = snapshot.live(self.node) else {
+            return Err(ControlError::LeaseLost);
+        };
+        if live.incarnation != session.incarnation
+            || live.lease_id != session.lease_id
+            || live.advert != self.advert
+        {
+            return Err(ControlError::LeaseLost);
+        }
+        Ok(())
+    }
+
+    async fn renew_inner(
+        &mut self,
+        session: NodeSession,
+        deadline: Instant,
+    ) -> ControlResult<NodeTick> {
+        let deadline = bounded(deadline, session.valid_until);
+        let mut store = connect_store(&self.connector, self.selector, deadline).await?;
+        let snapshot = store.snapshot(deadline, None, None).await?;
+        self.validate_own(&snapshot, &session)?;
+        let started = Instant::now();
+        let lease = store.renew(deadline, session.lease_id).await?;
+        let valid_until = lease_valid_until(started, lease.ttl)?;
+        self.session = Some(NodeSession {
+            incarnation: session.incarnation,
+            lease_id: session.lease_id,
+            valid_until,
+        });
+        Ok(NodeTick::Renewed {
+            incarnation: session.incarnation,
+        })
+    }
+
+    /// Submit one reader-observation report.
+    pub async fn report(&mut self, request: ReportRequest) -> ControlResult<ChangeOutcome> {
+        let deadline = operation_deadline()?;
+        let Some(session) = self.session.take() else {
+            return Err(ControlError::LeaseLost);
+        };
+        let result = self.report_inner(&session, request, deadline).await;
+        match &result {
+            Ok(_) => self.session = Some(session),
+            Err(error) if keep_on_semantic(*error) => self.session = Some(session),
+            Err(ControlError::Conflict) => self.session = Some(session),
+            Err(_) => {}
+        }
+        if let Err(error) = &result {
+            self.maybe_rotate(*error);
+        }
+        result
+    }
+
+    async fn report_inner(
+        &self,
+        session: &NodeSession,
+        request: ReportRequest,
+        deadline: Instant,
+    ) -> ControlResult<ChangeOutcome> {
+        let deadline = bounded(deadline, session.valid_until);
+        if Instant::now() >= deadline {
+            return Err(ControlError::LeaseLost);
+        }
+        if request.incarnation() != session.incarnation {
+            return Err(ControlError::StaleAssignment);
+        }
+        let mut store = connect_store(&self.connector, self.selector, deadline).await?;
+        let snapshot = store.snapshot(deadline, None, None).await?;
+        self.validate_own(&snapshot, session)?;
+        let managed = snapshot
+            .state
+            .managed(request.index_id())
+            .ok_or(ControlError::StaleAssignment)?;
+        if !snapshot.catalog_current(managed) {
+            return Err(ControlError::StaleAssignment);
+        }
+        let shard = managed
+            .shards
+            .get(usize::try_from(request.shard()).unwrap_or(usize::MAX))
+            .ok_or(ControlError::StaleAssignment)?;
+        let reader = shard
+            .readers
+            .iter()
+            .find(|reader| {
+                reader.node_id == self.node
+                    && reader.incarnation == session.incarnation
+                    && reader.assignment_rev == request.assignment_revision()
+            })
+            .ok_or(ControlError::StaleAssignment)?;
+        let Some(live) = snapshot.live(self.node) else {
+            return Err(ControlError::LeaseLost);
+        };
+        // Keep only reports that still reference an exact current assignment.
+        let mut kept: Vec<StoredReport> = live
+            .reports
+            .iter()
+            .copied()
+            .filter(|report| report_is_live(&snapshot, report, self.node, session.incarnation))
+            .collect();
+        let current = kept.iter().find(|report| {
+            report.index_id == request.index_id()
+                && report.shard == request.shard()
+                && report.assignment_rev == request.assignment_revision()
+        });
+        let current_report = current.map(|report| report.report);
+        match report_action(current_report, reader.mode, request.report())? {
+            ReportAction::Unchanged => Ok(ChangeOutcome::Unchanged),
+            ReportAction::Append(report) | ReportAction::Replace(report) => {
+                kept.retain(|existing| {
+                    !(existing.index_id == request.index_id()
+                        && existing.shard == request.shard()
+                        && existing.assignment_rev == request.assignment_revision())
+                });
+                kept.push(StoredReport {
+                    index_id: request.index_id(),
+                    shard: request.shard(),
+                    assignment_rev: request.assignment_revision(),
+                    report,
+                });
+                kept.sort_by_key(StoredReport::order_key);
+                if kept.len() > usize::from(MAX_REPORTS) {
+                    return Err(ControlError::CorruptMetadata);
+                }
+                let next_seq = live
+                    .report_seq
+                    .checked_add(1)
+                    .ok_or(ControlError::LimitExceeded)?;
+                if next_seq > VERSION_CAP {
+                    return Err(ControlError::LimitExceeded);
+                }
+                let new_live = LiveRecord {
+                    node_id: live.node_id,
+                    incarnation: live.incarnation,
+                    lease_id: live.lease_id,
+                    report_seq: next_seq,
+                    advert: live.advert,
+                    reports: kept,
+                };
+                let bytes = codec::encode_live(
+                    self.connector.cluster_id().as_bytes(),
+                    self.connector.native(),
+                    &new_live,
+                );
+                let Some(live_pair) = snapshot
+                    .nodes
+                    .get(&self.node)
+                    .and_then(|obs| obs.live_pair.clone())
+                else {
+                    return Err(ControlError::LeaseLost);
+                };
+                let Some(epoch_pair) = snapshot
+                    .nodes
+                    .get(&self.node)
+                    .and_then(|obs| obs.epoch_pair.clone())
+                else {
+                    return Err(ControlError::LeaseLost);
+                };
+                let mut compares = vec![
+                    ControlCompare::ModRevisionEq(
+                        super::backend::CATALOG_META_KEY.to_vec(),
+                        snapshot.guard.meta_mod_revision,
+                    ),
+                    ControlCompare::ValueEq(
+                        super::backend::CATALOG_META_KEY.to_vec(),
+                        snapshot.guard.meta_bytes.clone(),
+                    ),
+                    ControlCompare::ModRevisionEq(
+                        snapshot.state_pair.key.clone(),
+                        snapshot.state_pair.mod_revision,
+                    ),
+                    ControlCompare::ValueEq(
+                        snapshot.state_pair.key.clone(),
+                        snapshot.state_pair.value.clone(),
+                    ),
+                    ControlCompare::ModRevisionEq(epoch_pair.key.clone(), epoch_pair.mod_revision),
+                ];
+                compares.push(ControlCompare::ModRevisionEq(
+                    live_pair.key.clone(),
+                    live_pair.mod_revision,
+                ));
+                compares.push(ControlCompare::ValueEq(
+                    live_pair.key.clone(),
+                    live_pair.value.clone(),
+                ));
+                compares.push(ControlCompare::LeaseEq(
+                    live_pair.key.clone(),
+                    live_pair.lease,
+                ));
+                let spec = ControlTxn {
+                    compares,
+                    writes: vec![ControlWrite::Put {
+                        key: live_key(self.node),
+                        value: bytes,
+                        lease: Some(live.lease_id),
+                    }],
+                };
+                store.commit(deadline, spec, snapshot.revision).await?;
+                check_deadline(deadline)?;
+                Ok(ChangeOutcome::Changed)
+            }
+        }
+    }
+
+    /// Withdraw this node's live membership observation.
+    pub async fn leave(&mut self) -> ControlResult<ChangeOutcome> {
+        let deadline = operation_deadline()?;
+        let Some(session) = self.session.take() else {
+            return Err(ControlError::LeaseLost);
+        };
+        let result = self.leave_inner(&session, deadline).await;
+        if let Err(error) = &result {
+            self.maybe_rotate(*error);
+        }
+        result
+    }
+
+    async fn leave_inner(
+        &self,
+        session: &NodeSession,
+        deadline: Instant,
+    ) -> ControlResult<ChangeOutcome> {
+        let deadline = bounded(deadline, session.valid_until);
+        if Instant::now() >= deadline {
+            return Err(ControlError::LeaseLost);
+        }
+        let mut store = connect_store(&self.connector, self.selector, deadline).await?;
+        let snapshot = store.snapshot(deadline, None, None).await?;
+        self.validate_own(&snapshot, session)?;
+        let Some(live_pair) = snapshot
+            .nodes
+            .get(&self.node)
+            .and_then(|obs| obs.live_pair.clone())
+        else {
+            return Err(ControlError::LeaseLost);
+        };
+        let Some(epoch_pair) = snapshot
+            .nodes
+            .get(&self.node)
+            .and_then(|obs| obs.epoch_pair.clone())
+        else {
+            return Err(ControlError::LeaseLost);
+        };
+        let spec = ControlTxn {
+            compares: vec![
+                ControlCompare::ModRevisionEq(
+                    super::backend::CATALOG_META_KEY.to_vec(),
+                    snapshot.guard.meta_mod_revision,
+                ),
+                ControlCompare::ValueEq(
+                    super::backend::CATALOG_META_KEY.to_vec(),
+                    snapshot.guard.meta_bytes.clone(),
+                ),
+                ControlCompare::ModRevisionEq(
+                    snapshot.state_pair.key.clone(),
+                    snapshot.state_pair.mod_revision,
+                ),
+                ControlCompare::ValueEq(
+                    snapshot.state_pair.key.clone(),
+                    snapshot.state_pair.value.clone(),
+                ),
+                ControlCompare::ModRevisionEq(epoch_pair.key.clone(), epoch_pair.mod_revision),
+                ControlCompare::ModRevisionEq(live_pair.key.clone(), live_pair.mod_revision),
+                ControlCompare::ValueEq(live_pair.key.clone(), live_pair.value.clone()),
+                ControlCompare::LeaseEq(live_pair.key.clone(), live_pair.lease),
+            ],
+            writes: vec![ControlWrite::DeleteExact(live_key(self.node))],
+        };
+        store.commit(deadline, spec, snapshot.revision).await?;
+        Ok(ChangeOutcome::Changed)
+    }
+}
+
+fn report_is_live(
+    snapshot: &Snapshot,
+    report: &StoredReport,
+    node: NodeId,
+    incarnation: Incarnation,
+) -> bool {
+    let Some(managed) = snapshot.state.managed(report.index_id) else {
+        return false;
+    };
+    let Some(shard) = managed
+        .shards
+        .get(usize::try_from(report.shard).unwrap_or(usize::MAX))
+    else {
+        return false;
+    };
+    shard.readers.iter().any(|reader| {
+        reader.node_id == node
+            && reader.incarnation == incarnation
+            && reader.assignment_rev == report.assignment_rev
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReportAction {
+    Append(ReaderReport),
+    Replace(ReaderReport),
+    Unchanged,
+}
+
+fn report_action(
+    current: Option<ReaderReport>,
+    mode: ReaderMode,
+    requested: ReaderReport,
+) -> ControlResult<ReportAction> {
+    let invalid = Err(ControlError::InvalidTransition);
+    match (current, mode, requested) {
+        (None, ReaderMode::Assign, ReaderReport::Bootstrapping) => {
+            Ok(ReportAction::Append(ReaderReport::Bootstrapping))
+        }
+        (None, ReaderMode::Assign, _) => invalid,
+        (Some(ReaderReport::Bootstrapping), ReaderMode::Assign, ReaderReport::Bootstrapping) => {
+            Ok(ReportAction::Unchanged)
+        }
+        (
+            Some(ReaderReport::Bootstrapping),
+            ReaderMode::Assign,
+            ready @ ReaderReport::ReportedReady { .. },
+        ) => Ok(ReportAction::Replace(ready)),
+        (
+            Some(ReaderReport::ReportedReady {
+                generation: old_generation,
+                manifest_digest: old_digest,
+            }),
+            ReaderMode::Assign,
+            requested @ ReaderReport::ReportedReady {
+                generation,
+                manifest_digest,
+            },
+        ) => {
+            if generation == old_generation && manifest_digest == old_digest {
+                Ok(ReportAction::Unchanged)
+            } else if generation > old_generation && manifest_digest.iter().any(|byte| *byte != 0) {
+                Ok(ReportAction::Replace(requested))
+            } else {
+                invalid
+            }
+        }
+        (Some(ReaderReport::Bootstrapping), ReaderMode::Drain, ReaderReport::Released) => {
+            Ok(ReportAction::Replace(ReaderReport::Released))
+        }
+        (Some(ReaderReport::ReportedReady { .. }), ReaderMode::Drain, ReaderReport::Released) => {
+            Ok(ReportAction::Replace(ReaderReport::Released))
+        }
+        (Some(ReaderReport::Released), ReaderMode::Drain, ReaderReport::Released) => {
+            Ok(ReportAction::Unchanged)
+        }
+        _ => invalid,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public wrappers.
+// ---------------------------------------------------------------------------
+
+/// Explicit one-time control bootstrap over the configured endpoints.
+pub async fn bootstrap_control(endpoints: ControlEndpoints) -> ControlResult<()> {
+    let factory = EtcdFactory::new(endpoints);
+    let deadline = operation_deadline()?;
+    let (mut store, _) = connect_with_rotation(&factory, 0, deadline).await?;
+    store.bootstrap(deadline).await
+}
+
+/// A read-only control-plane handle.
+pub struct ControlReader {
+    driver: ControlDriver<EtcdFactory>,
+}
+
+impl ControlReader {
+    /// Build a reader over the configured endpoints.
+    pub fn new(endpoints: ControlEndpoints) -> Self {
+        Self {
+            driver: ControlDriver::new(EtcdFactory::new(endpoints)),
+        }
+    }
+
+    /// Read a fresh pinned view.
+    pub async fn view(&mut self) -> ControlResult<ControlView> {
+        self.driver.view().await
+    }
+}
+
+/// A Coordinator control-plane handle.
+pub struct Coordinator {
+    driver: CoordinatorDriver<EtcdFactory>,
+}
+
+impl Coordinator {
+    /// Build a Coordinator handle with a stable numeric identity.
+    pub fn new(endpoints: ControlEndpoints, id: CoordinatorId) -> Self {
+        Self {
+            driver: CoordinatorDriver::new(EtcdFactory::new(endpoints), id),
+        }
+    }
+
+    /// Run one tick.
+    pub async fn tick(&mut self) -> ControlResult<CoordinatorTick> {
+        self.driver.tick().await
+    }
+
+    /// Run the autonomous reconciliation loop until cancellation.
+    pub async fn run(&mut self, cancel: tokio_util::sync::CancellationToken) -> ControlResult<()> {
+        self.driver.run(cancel).await
+    }
+
+    /// Configure one immutable node profile.
+    pub async fn configure_node(&mut self, profile: NodeProfile) -> ControlResult<ChangeOutcome> {
+        self.driver.configure_node(profile).await
+    }
+
+    /// Set one node's operator mode.
+    pub async fn set_node_mode(
+        &mut self,
+        id: NodeId,
+        mode: NodeMode,
+    ) -> ControlResult<ChangeOutcome> {
+        self.driver.set_node_mode(id, mode).await
+    }
+
+    /// Manage one immutable index.
+    pub async fn manage_index(
+        &mut self,
+        id: IndexId,
+        policy: PlacementPolicy,
+    ) -> ControlResult<ChangeOutcome> {
+        self.driver.manage_index(id, policy).await
+    }
+
+    /// Resign leadership.
+    pub async fn resign(&mut self) -> ControlResult<ChangeOutcome> {
+        self.driver.resign().await
+    }
+}
+
+/// A NodeAgent control-plane handle.
+pub struct NodeAgent {
+    driver: NodeDriver<EtcdFactory>,
+}
+
+impl NodeAgent {
+    /// Build a NodeAgent with a stable node id and advertisement.
+    pub fn new(
+        endpoints: ControlEndpoints,
+        id: NodeId,
+        advert: super::types::Advertisement,
+    ) -> Self {
+        Self {
+            driver: NodeDriver::new(EtcdFactory::new(endpoints), id, advert),
+        }
+    }
+
+    /// Run one membership tick.
+    pub async fn tick(&mut self) -> ControlResult<NodeTick> {
+        self.driver.tick().await
+    }
+
+    /// Submit one reader report.
+    pub async fn report(&mut self, request: ReportRequest) -> ControlResult<ChangeOutcome> {
+        self.driver.report(request).await
+    }
+
+    /// Withdraw this node's live membership.
+    pub async fn leave(&mut self) -> ControlResult<ChangeOutcome> {
+        self.driver.leave().await
+    }
+}
