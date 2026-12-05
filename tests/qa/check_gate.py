@@ -24,6 +24,7 @@ SCOPES = (SCOPE_DOCS, SCOPE_RPC, SCOPE_BENCHMARK, SCOPE_FULL)
 JOB_ORDER = (
     "scope",
     "workspace",
+    "etcd-catalog",
     "rustfs",
     "benchmark-adapter-contract",
     "python-benchmark-framework",
@@ -35,24 +36,28 @@ ALLOWED_RESULTS = frozenset({"success", "failure", "cancelled", "skipped"})
 SELECTION: dict[str, dict[str, bool]] = {
     SCOPE_DOCS: {
         "workspace": False,
+        "etcd-catalog": False,
         "rustfs": False,
         "benchmark-adapter-contract": False,
         "python-benchmark-framework": False,
     },
     SCOPE_RPC: {
         "workspace": True,
+        "etcd-catalog": True,
         "rustfs": False,
         "benchmark-adapter-contract": False,
         "python-benchmark-framework": False,
     },
     SCOPE_BENCHMARK: {
         "workspace": True,
+        "etcd-catalog": False,
         "rustfs": False,
         "benchmark-adapter-contract": True,
         "python-benchmark-framework": True,
     },
     SCOPE_FULL: {
         "workspace": True,
+        "etcd-catalog": True,
         "rustfs": True,
         "benchmark-adapter-contract": True,
         "python-benchmark-framework": True,

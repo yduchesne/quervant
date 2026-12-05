@@ -15,6 +15,7 @@ COMPARATIVE = ROOT / ".github" / "workflows" / "comparative-adapters.yml"
 JOB_ORDER = (
     "scope",
     "workspace",
+    "etcd-catalog",
     "rustfs",
     "benchmark-adapter-contract",
     "python-benchmark-framework",
@@ -38,6 +39,20 @@ BOUNDARY_GUARD = (
 BENCH_GUARD = (
     "if: ${{ needs.scope.outputs.scope == 'BENCHMARK' || "
     "needs.scope.outputs.scope == 'FULL' }}"
+)
+ETCD_GUARD = (
+    "if: ${{ needs.scope.result == 'success' && "
+    "(needs.scope.outputs.scope == 'RPC' || "
+    "needs.scope.outputs.scope == 'FULL') }}"
+)
+PROTOC_STEP = (
+    "      - name: Resolve pinned vendored protoc for Distributed\n"
+    "        shell: bash\n"
+    "        run: |\n"
+    "          set -euo pipefail\n"
+    "          cargo fetch --locked\n"
+    '          protoc_path="$(python3 tests/etcd/protoc-path.py)"\n'
+    '          printf \'PROTOC=%s\\n\' "$protoc_path" >> "$GITHUB_ENV"\n'
 )
 
 
@@ -190,9 +205,12 @@ class StandardWorkflowContractTests(unittest.TestCase):
 
     def test_boundary_job_guards(self) -> None:
         workflow = text()
+        etcd = job_block(workflow, "etcd-catalog")
         rustfs = job_block(workflow, "rustfs")
         adapter = job_block(workflow, "benchmark-adapter-contract")
         python = job_block(workflow, "python-benchmark-framework")
+        self.assertIn("needs: scope", etcd)
+        self.assertIn(ETCD_GUARD, etcd)
         for block, guard in (
             (rustfs, FULL_GUARD),
             (adapter, BOUNDARY_GUARD),
@@ -202,6 +220,60 @@ class StandardWorkflowContractTests(unittest.TestCase):
             self.assertIn(guard, block)
             self.assertIn("persist-credentials: false", block)
             self.assertNotIn("continue-on-error", block)
+
+    def test_qa07_etcd_catalog_job(self) -> None:
+        etcd = job_block(text(), "etcd-catalog")
+        # Exactly one required real-service invocation, no optional gating.
+        self.assertEqual(etcd.count("run: bash tests/etcd/run.sh"), 1)
+        self.assertNotIn("if: ${{ env.", etcd)
+        self.assertNotIn("continue-on-error", etcd)
+        self.assertNotIn("--ignored", etcd)
+        self.assertIn("toolchain: 1.98.1", etcd)
+        self.assertNotIn("toolchain: 1.85", etcd)
+        self.assertIn("components: clippy, rustfmt, llvm-tools-preview", etcd)
+        self.assertIn("python-version: '3.12'", etcd)
+        self.assertIn("fetch-depth: 0", etcd)
+        self.assertIn("persist-credentials: false", etcd)
+        self.assertIn(
+            "run: git diff --exit-code -- Cargo.lock ':(glob)**/Cargo.lock'", etcd
+        )
+        # No broad workspace test sweep is duplicated in this job.
+        self.assertNotIn("cargo test --locked --workspace", etcd)
+        self.assertNotIn("llvm-cov", etcd)
+
+    def test_qa08_protoc_prep_is_exact_and_ordered(self) -> None:
+        workflow = text()
+        self.assertEqual(workflow.count("name: Resolve pinned vendored protoc for Distributed"), 2)
+        for name in ("workspace", "etcd-catalog"):
+            block = job_block(workflow, name)
+            with self.subTest(job=name):
+                self.assertEqual(
+                    block.count("name: Resolve pinned vendored protoc for Distributed"), 1
+                )
+                self.assertIn(PROTOC_STEP, block)
+                protoc_at = block.index("tests/etcd/protoc-path.py")
+                # Prep must precede any Rust build/test invocation in the job.
+                for marker in (
+                    "cargo clippy",
+                    "cargo test",
+                    "cargo llvm-cov",
+                    "cargo doc",
+                    "cargo bench",
+                ):
+                    if marker in block:
+                        self.assertLess(protoc_at, block.index(marker), marker)
+                # The real etcd suite must not run inside ordinary workspace.
+                if name == "workspace":
+                    self.assertNotIn("tests/etcd/run.sh", block)
+
+    def test_etcd_job_omitted_from_docs_and_benchmark_scopes(self) -> None:
+        # Guard shape is the executable contract; assert it excludes DOCS/BENCHMARK
+        # by construction (only RPC and FULL appear).
+        etcd = job_block(text(), "etcd-catalog")
+        self.assertNotIn("'DOCS'", etcd)
+        self.assertNotIn("'BENCHMARK'", etcd)
+        self.assertIn("'RPC'", etcd)
+        self.assertIn("'FULL'", etcd)
 
     def test_rustfs_roster_is_preserved(self) -> None:
         rustfs = job_block(text(), "rustfs")
@@ -277,7 +349,7 @@ class StandardWorkflowContractTests(unittest.TestCase):
     def test_final_rust_aggregator(self) -> None:
         rust = job_block(text(), "rust")
         self.assertIn(
-            "needs: [scope, workspace, rustfs, benchmark-adapter-contract, "
+            "needs: [scope, workspace, etcd-catalog, rustfs, benchmark-adapter-contract, "
             "python-benchmark-framework]",
             rust,
         )

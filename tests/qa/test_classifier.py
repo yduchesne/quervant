@@ -217,6 +217,115 @@ class PathKindTests(unittest.TestCase):
         )
 
 
+d02_ETCD_CATALOG_PATHS = (
+    "crates/quervant-distributed/src/catalog/mod.rs",
+    "crates/quervant-distributed/src/catalog/types.rs",
+    "crates/quervant-distributed/src/catalog/schema.rs",
+    "crates/quervant-distributed/src/catalog/codec.rs",
+    "crates/quervant-distributed/src/catalog/kv.rs",
+    "crates/quervant-distributed/src/catalog/etcd.rs",
+    "crates/quervant-distributed/src/catalog/store.rs",
+    "crates/quervant-distributed/src/catalog/selection.rs",
+    "crates/quervant-distributed/src/catalog/tests.rs",
+    "crates/quervant-distributed/tests/catalog_contract.rs",
+    "crates/quervant-distributed/tests/catalog_etcd.rs",
+    "crates/quervant-distributed/tests/catalog/fixture.rs",
+    "crates/quervant-distributed/tests/catalog/pki.rs",
+    "tests/etcd/protoc-path.py",
+    "tests/etcd/install-fixture.sh",
+    "tests/etcd/run.sh",
+)
+
+
+class D02AdmissionTests(unittest.TestCase):
+    """QA01-QA03: the D02 catalog delta must select FULL, never RPC."""
+
+    def test_qa01_catalog_paths_are_other_and_full(self) -> None:
+        for path in d02_ETCD_CATALOG_PATHS:
+            with self.subTest(path=path):
+                self.assertEqual(classify.path_kind(path), classify.KIND_OTHER)
+        # Added, modified and deleted deltas all route to FULL/OTHER_PATHS.
+        for status in ("A", "M", "D"):
+            with self.subTest(status=status):
+                changes = [change(path, status) for path in d02_ETCD_CATALOG_PATHS]
+                self.assertEqual(
+                    classify.reduce_scope(changes),
+                    (classify.SCOPE_FULL, "OTHER_PATHS"),
+                )
+
+    def test_qa02_catalog_combined_with_rpc_and_docs_is_full(self) -> None:
+        changes = [
+            change("crates/quervant-distributed/src/catalog/store.rs"),
+            change("crates/quervant-distributed/src/rpc/tls.rs"),
+            change("docs/distributed/D02-CATALOG-TOPOLOGY.md"),
+        ]
+        self.assertEqual(
+            classify.reduce_scope(changes), (classify.SCOPE_FULL, "OTHER_PATHS")
+        )
+        # The QA/CI policy *scripts* are executable input and select FULL.
+        for path in (
+            ".github/workflows/ci.yml",
+            "tests/qa/check_gate.py",
+            "tests/qa/test_gate.py",
+            "tests/qa/test_workflow.py",
+            "tests/qa/test_classifier.py",
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(classify.path_kind(path), classify.KIND_OTHER)
+                self.assertEqual(
+                    classify.reduce_scope([change(path)]),
+                    (classify.SCOPE_FULL, "OTHER_PATHS"),
+                )
+        # The policy document itself is inert DOCS; the PR is still FULL because
+        # it also carries executable catalog/script changes.
+        self.assertEqual(
+            classify.path_kind("docs/QA_EXECUTION_POLICY.md"), classify.KIND_DOCS
+        )
+        self.assertEqual(
+            classify.reduce_scope(
+                [
+                    change("docs/QA_EXECUTION_POLICY.md"),
+                    change(".github/workflows/ci.yml"),
+                ]
+            ),
+            (classify.SCOPE_FULL, "OTHER_PATHS"),
+        )
+        # A root lock/manifest change paired with catalog paths is still FULL.
+        changes = [
+            change("Cargo.lock"),
+            change("crates/quervant-distributed/Cargo.toml"),
+            change("crates/quervant-distributed/src/catalog/etcd.rs"),
+        ]
+        self.assertEqual(
+            classify.reduce_scope(changes), (classify.SCOPE_FULL, "OTHER_PATHS")
+        )
+
+    def test_qa03_existing_rpc_and_other_scopes_unchanged(self) -> None:
+        # Pure RPC paths remain RPC.
+        rpc = [
+            change("crates/quervant-distributed/src/rpc/tls.rs"),
+            change("crates/quervant-distributed/src/service/error.rs"),
+            change("crates/quervant-distributed/tests/rpc_contract.rs"),
+        ]
+        self.assertEqual(classify.reduce_scope(rpc), (classify.SCOPE_RPC, "RPC_ONLY"))
+        # Catalog paths never downgrade the new real-etcd requirement.
+        self.assertEqual(
+            classify.reduce_scope(
+                [change("crates/quervant-distributed/src/catalog/etcd.rs")]
+            ),
+            (classify.SCOPE_FULL, "OTHER_PATHS"),
+        )
+        # DOCS-only and BENCHMARK-only routing is untouched.
+        self.assertEqual(
+            classify.reduce_scope([change("docs/distributed/ROADMAP.md")]),
+            (classify.SCOPE_DOCS, "DOCS_ONLY"),
+        )
+        self.assertEqual(
+            classify.reduce_scope([change("benchmarks/scripts/x.sh")]),
+            (classify.SCOPE_BENCHMARK, "BENCHMARK_ONLY"),
+        )
+
+
 class DeltaParsingTests(unittest.TestCase):
     @staticmethod
     def record(

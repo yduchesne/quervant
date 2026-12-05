@@ -48,6 +48,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Resolve pinned vendored protoc for Distributed
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+          protoc_path="$(python3 tests/etcd/protoc-path.py)"
+          printf 'PROTOC=%s\n' "$protoc_path" >> "$GITHUB_ENV"
       - name: Repository toolchain and installer contract
         run: |
           python3 tests/toolchain/check_policy.py
@@ -80,6 +87,35 @@ jobs:
         run: bash benchmarks/scripts/test-scripts.sh
       - name: Whitespace check
         run: git diff --check
+      - name: Lockfile must not drift
+        run: git diff --exit-code -- Cargo.lock ':(glob)**/Cargo.lock'
+
+  etcd-catalog:
+    needs: scope
+    if: ${{ needs.scope.result == 'success' && (needs.scope.outputs.scope == 'RPC' || needs.scope.outputs.scope == 'FULL') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.98.1
+          components: clippy, rustfmt, llvm-tools-preview
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Resolve pinned vendored protoc for Distributed
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+          protoc_path="$(python3 tests/etcd/protoc-path.py)"
+          printf 'PROTOC=%s\n' "$protoc_path" >> "$GITHUB_ENV"
+      - name: D02 catalog acceptance (real authenticated etcd)
+        shell: bash
+        run: bash tests/etcd/run.sh
       - name: Lockfile must not drift
         run: git diff --exit-code -- Cargo.lock ':(glob)**/Cargo.lock'
 
@@ -229,7 +265,7 @@ jobs:
           PY
 
   rust:
-    needs: [scope, workspace, rustfs, benchmark-adapter-contract, python-benchmark-framework]
+    needs: [scope, workspace, etcd-catalog, rustfs, benchmark-adapter-contract, python-benchmark-framework]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:

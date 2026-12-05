@@ -5,10 +5,13 @@
 //! admission/lifecycle machinery, a bounded finite transport diagnostic
 //! producer and the mTLS Tonic/Prost transport that carries them.
 //!
-//! No distributed search execution is implemented here.
+//! No distributed search execution is implemented here. The `catalog` module
+//! provides only a metadata-only etcd-backed index catalog (D02); it advertises
+//! no shard readiness, placement or query capability.
 
 #![forbid(unsafe_code)]
 
+pub mod catalog;
 pub mod rpc;
 pub mod service;
 
