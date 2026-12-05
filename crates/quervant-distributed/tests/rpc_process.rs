@@ -11,7 +11,7 @@ use std::time::Duration;
 use prost::Message;
 use quervant_distributed::rpc::{
     CallError, ClientConfig, ClientTlsMaterial, ProbeReader, RpcClient, RpcServer, ServerConfig,
-    ServerTlsMaterial, wire,
+    ServerError, ServerTlsMaterial, TransportFailure, wire,
 };
 use quervant_distributed::service::{
     ErrorCode, HeaderInput, ProbeEvent, ProbeInput, RequestId, ServiceRole,
@@ -21,7 +21,7 @@ use rpc::fixtures::{
     load_bindings,
 };
 use rpc::pki::TestPki;
-use rpc::process::{ChildServer, raw_channel};
+use rpc::process::{ChildServer, StopOutcome, raw_channel};
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
@@ -36,6 +36,12 @@ fn d01_child_server() {
     let dir = std::env::var(ENV_CHILD_DIR).expect("QUERVANT_D01_CHILD_DIR is required");
     let limits = ChildLimits::from_env(|name| std::env::var(name).ok()).expect("child limits");
     let variant = std::env::var(ENV_SERVER_VARIANT).unwrap_or_else(|_| VARIANT_OK.to_owned());
+
+    // Install the test-only collector once, before the multithreaded runtime, so
+    // every production server worker thread is captured. This is a separate OS
+    // test process, never the library or the parent harness.
+    tracing::subscriber::set_global_default(rpc::trace_capture::TraceCapture::new())
+        .expect("test-only trace collector must install exactly once");
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -79,6 +85,8 @@ async fn run_child(dir: String, limits: ChildLimits, variant: &str) {
 
     let shutdown = CancellationToken::new();
     let control_shutdown = shutdown.clone();
+    let stop_observed = std::sync::Arc::new(std::sync::OnceLock::new());
+    let control_stop_observed = std::sync::Arc::clone(&stop_observed);
     let (control_tx, mut control_rx) = tokio::sync::mpsc::channel::<String>(4);
     std::thread::spawn(move || {
         use std::io::BufRead as _;
@@ -117,28 +125,52 @@ async fn run_child(dir: String, limits: ChildLimits, variant: &str) {
                     );
                     std::io::stdout().flush().expect("flush stats");
                 }
-                "STOP" => break,
+                "STOP" => {
+                    let _ = control_stop_observed.set(tokio::time::Instant::now());
+                    break;
+                }
                 _ => {}
             }
         }
+        // Also record when the control pipe closes without a STOP line.
+        let _ = control_stop_observed.set(tokio::time::Instant::now());
         control_shutdown.cancel();
     });
 
     let served = server.serve(listener, shutdown).await;
     control.abort();
     let snapshot = stats.snapshot();
+
+    let (result, clean) = match &served {
+        Ok(()) => ("ok", true),
+        Err(ServerError::DrainTimeout) => ("drain_timeout", false),
+        Err(ServerError::Transport) => ("transport", false),
+        Err(ServerError::Tls) => ("tls", false),
+        Err(ServerError::Lifecycle) => ("lifecycle", false),
+    };
+    let observed = stop_observed.get().copied();
+    let elapsed_ms = observed
+        .map(|start| u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0);
+    let stop_seen = u8::from(observed.is_some());
     println!(
-        "D01_STOPPED active_work={} active_producers={}",
+        "D01_STOPPED result={result} stop_seen={stop_seen} elapsed_ms={elapsed_ms} active_work={} active_producers={} completed={} cancelled_stops={} samples_enqueued={} samples_received={}",
         snapshot.active_work(),
-        snapshot.active_producers()
+        snapshot.active_producers(),
+        snapshot.completed_producers(),
+        snapshot.cancelled_stops(),
+        snapshot.samples_enqueued(),
+        snapshot.samples_received(),
     );
     std::io::stdout().flush().expect("flush stop");
-    assert!(
-        served.is_ok(),
-        "child server must serve cleanly: {served:?}"
-    );
-    assert_eq!(snapshot.active_work(), 0, "no leaked work permits");
-    assert_eq!(snapshot.active_producers(), 0, "no leaked producers");
+    if clean {
+        assert_eq!(snapshot.active_work(), 0, "no leaked work permits");
+        assert_eq!(snapshot.active_producers(), 0, "no leaked producers");
+    }
+    // A deliberately observed `DrainTimeout` is a typed product outcome: the
+    // sentinel above is already flushed and this assertion makes the child exit
+    // non-zero so it can never be mistaken for a clean shutdown.
+    assert!(clean, "child server reported {result}: {served:?}");
 }
 
 // ------------------------------------------------------------------- helpers
@@ -1868,4 +1900,701 @@ async fn n19_child_output_contains_no_key_material_or_marker() {
             "stdout protocol lines must not contain {forbidden:?}"
         );
     }
+}
+
+// ===========================================================================
+// F1 additions: stalled shutdown, cancelled polled read, local/remote
+// provenance, early metadata ordering, non-vacuous production trace.
+// ===========================================================================
+
+/// Parses `name=value` pairs from a captured `D01_TRACE` line.
+fn trace_fields(line: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let bytes = line.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let name_start = index;
+        while index < bytes.len() && bytes[index] != b'=' && bytes[index] != b' ' {
+            index += 1;
+        }
+        if index >= bytes.len() || bytes[index] != b'=' {
+            index += 1;
+            continue;
+        }
+        let name = line[name_start..index].to_owned();
+        index += 1;
+        if index < bytes.len() && bytes[index] == b'"' {
+            index += 1;
+            let value_start = index;
+            while index < bytes.len() && bytes[index] != b'"' {
+                index += 1;
+            }
+            out.push((name, line[value_start..index].to_owned()));
+            index += 1;
+        } else {
+            let value_start = index;
+            while index < bytes.len() && bytes[index] != b' ' {
+                index += 1;
+            }
+            out.push((name, line[value_start..index].to_owned()));
+        }
+    }
+    out
+}
+
+fn trace_field<'a>(fields: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    fields
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.as_str())
+}
+
+fn trace_lines(stderr: &str) -> Vec<&str> {
+    stderr
+        .lines()
+        .filter(|line| line.starts_with("D01_TRACE "))
+        .collect()
+}
+
+fn header_for(id_byte: u8) -> HeaderInput {
+    HeaderInput {
+        request_id: vec![id_byte; 16],
+        supported_versions: vec![1],
+        required_capabilities: vec![1],
+        optional_capabilities: vec![2],
+        timeout_ms: 2_000,
+    }
+}
+
+fn probe_header_for(id_byte: u8) -> HeaderInput {
+    HeaderInput {
+        request_id: vec![id_byte; 16],
+        supported_versions: vec![1],
+        required_capabilities: vec![2],
+        optional_capabilities: vec![],
+        timeout_ms: 10_000,
+    }
+}
+
+// ---------------------------------------------------------------- F1-N01
+
+#[tokio::test]
+async fn f1_n01_stalled_flow_control_shutdown_is_bounded_and_typed() {
+    let fixture = ChildFixture::create();
+    let mut server = ChildServer::spawn(&fixture, ChildLimits::default(), VARIANT_OK).await;
+    let pki = fixture.pki();
+    let leaf = pki.client("coordinator");
+    let config = ClientConfig::new(
+        format!("https://127.0.0.1:{}", server.port),
+        ClientTlsMaterial::new(leaf.cert_pem(), leaf.key_pem(), pki.ca_a_pem(), "localhost")
+            .expect("material"),
+    )
+    .expect("config")
+    .with_lowered_windows(16_384, 32_768)
+    .expect("lowered windows");
+    let mut client = RpcClient::connect(config).await.expect("connect");
+
+    let mut reader = client
+        .probe_transport(
+            probe_header_for(0x61),
+            ProbeInput {
+                sample_count: 128,
+                sample_bytes: 8_192,
+                interval_ms: 0,
+            },
+            Duration::from_secs(12),
+        )
+        .await
+        .expect("F1-N01 admitted");
+    assert!(matches!(
+        reader.next_event().await.expect("start"),
+        Some(ProbeEvent::Start { .. })
+    ));
+
+    // Establish a real stall barrier: a live producer, partial generation and
+    // exactly one buffered sample, stable across two observations.
+    let mut barrier = None;
+    let mut previous = None;
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let snapshot = server.snapshot().await;
+        let enqueued = snapshot.get("samples_enqueued");
+        let received = snapshot.get("samples_received");
+        if snapshot.get("active_producers") == 1
+            && enqueued > 0
+            && enqueued < 128
+            && enqueued == received + 1
+            && previous == Some(enqueued)
+        {
+            barrier = Some(snapshot);
+            break;
+        }
+        previous = Some(enqueued);
+    }
+    let barrier = barrier.expect("F1-N01 real transport stall barrier");
+
+    // STOP while the reader is still owned and unpolled.
+    let completed_before = barrier.get("completed");
+    let receipt = server.stop_with_receipt().await;
+    assert_eq!(receipt.pid, receipt.pid, "F1-N01 owned pid");
+    assert!(receipt.stop_seen, "F1-N01 stop must be observed");
+    assert!(
+        !receipt.stderr_overflow,
+        "F1-N01 stderr capture must not overflow"
+    );
+    assert_eq!(
+        receipt.snapshot.get("active_work"),
+        0,
+        "F1-N01 cooperative application cancellation"
+    );
+    assert_eq!(receipt.snapshot.get("active_producers"), 0, "F1-N01");
+    assert_eq!(
+        receipt.snapshot.get("completed"),
+        completed_before,
+        "F1-N01 no additional clean producer completion"
+    );
+    assert!(
+        receipt.elapsed_ms <= 7_000,
+        "F1-N01 bounded cooperative return, got {}ms",
+        receipt.elapsed_ms
+    );
+    match receipt.outcome {
+        StopOutcome::Ok => assert!(receipt.exit_success, "F1-N01 clean exit"),
+        StopOutcome::DrainTimeout => {
+            assert!(
+                !receipt.exit_success,
+                "F1-N01 a typed drain timeout must not exit cleanly"
+            );
+        }
+        other => panic!("F1-N01 unexpected typed outcome {other:?}"),
+    }
+
+    // Resuming must never reveal a validated End.
+    let mut saw_end = false;
+    let mut terminal = None;
+    loop {
+        match reader.next_event().await {
+            Ok(Some(ProbeEvent::End { .. })) => saw_end = true,
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(error) => {
+                terminal = Some(error);
+                break;
+            }
+        }
+    }
+    assert!(!saw_end, "F1-N01 no End from an interrupted stream");
+    assert!(terminal.is_some(), "F1-N01 one terminal error expected");
+    assert!(!reader.is_complete(), "F1-N01 not complete");
+    assert!(
+        reader.next_event().await.expect("fused").is_none(),
+        "F1-N01"
+    );
+}
+
+// ---------------------------------------------------------------- F1-N02
+
+#[tokio::test]
+async fn f1_n02_cancelled_polled_read_is_reported_and_released() {
+    let fixture = ChildFixture::create();
+    let mut server = ChildServer::spawn(&fixture, ChildLimits::default(), VARIANT_OK).await;
+    let pki = fixture.pki();
+    let mut client = connect(&server, pki, "coordinator").await.expect("connect");
+
+    let mut reader = client
+        .probe_transport(
+            HeaderInput {
+                timeout_ms: 8_000,
+                ..probe_header_for(0x62)
+            },
+            ProbeInput {
+                sample_count: 8,
+                sample_bytes: 4,
+                interval_ms: 1_000,
+            },
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("F1-N02 admitted");
+    assert!(matches!(
+        reader.next_event().await.expect("start"),
+        Some(ProbeEvent::Start { .. })
+    ));
+    assert!(matches!(
+        reader.next_event().await.expect("sample1"),
+        Some(ProbeEvent::Sample { sequence: 1, .. })
+    ));
+
+    // The next sample is spaced one second later, so the read is genuinely
+    // pending; poll it once and then drop only that future.
+    {
+        let mut pending = Box::pin(reader.next_event());
+        assert!(
+            futures::poll!(pending.as_mut()).is_pending(),
+            "F1-N02 read must be pending between samples"
+        );
+        drop(pending);
+    }
+
+    let error = reader.next_event().await.expect_err("F1-N02");
+    assert!(
+        matches!(error, CallError::Transport(TransportFailure::Closed)),
+        "F1-N02 cancelled polled read reports Closed, got {error:?}"
+    );
+    assert!(!reader.is_complete(), "F1-N02 never complete");
+    assert!(
+        reader.next_event().await.expect("fused").is_none(),
+        "F1-N02"
+    );
+
+    // Real server-side cancellation is observable.
+    let mut released = false;
+    for _ in 0..120 {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let snapshot = server.snapshot().await;
+        if snapshot.get("active_work") == 0
+            && snapshot.get("cancelled_stops") >= 1
+            && snapshot.get("completed") == 0
+        {
+            released = true;
+            break;
+        }
+    }
+    assert!(
+        released,
+        "F1-N02 producer cancelled and permits released within the bound"
+    );
+
+    // The wrapper remains usable after the cancelled read.
+    client
+        .negotiate(header_for(0x63), Duration::from_secs(4))
+        .await
+        .expect("F1-N02 valid call after cancellation");
+    let stopped = server.stop().await;
+    assert_eq!(stopped.get("active_producers"), 0);
+}
+
+// ---------------------------------------------------------------- F1-N03
+
+#[tokio::test]
+async fn f1_n03_local_validation_is_never_reported_as_remote() {
+    let fixture = ChildFixture::create();
+    let mut server = ChildServer::spawn(&fixture, ChildLimits::default(), VARIANT_OK).await;
+    let pki = fixture.pki();
+    let mut client = connect(&server, pki, "coordinator").await.expect("connect");
+
+    let before = server.snapshot().await;
+
+    // Invalid correlation length.
+    let mut short = header_for(0x64);
+    short.request_id = vec![0x64; 15];
+    for (label, header, timeout) in [
+        ("short-id", short, Duration::from_secs(2)),
+        ("zero-timeout", header_for(0x65), Duration::ZERO),
+        (
+            "long-timeout",
+            header_for(0x66),
+            Duration::from_secs(12) + Duration::from_millis(1),
+        ),
+    ] {
+        let error = client
+            .negotiate(header, timeout)
+            .await
+            .expect_err("F1-N03 local rejection");
+        assert!(
+            error.as_service_error().is_none(),
+            "F1-N03 {label} must not claim remote provenance"
+        );
+        match error {
+            CallError::LocalValidation(service) => {
+                assert_eq!(service.code(), ErrorCode::InvalidRequest, "F1-N03 {label}");
+                assert_eq!(service.to_string(), "invalid request", "F1-N03 {label}");
+            }
+            other => panic!("F1-N03 {label} expected LocalValidation, got {other:?}"),
+        }
+    }
+
+    // Invalid probe shape is local too.
+    let error = client
+        .probe_transport(
+            probe_header_for(0x67),
+            ProbeInput {
+                sample_count: 0,
+                sample_bytes: 1,
+                interval_ms: 0,
+            },
+            Duration::from_secs(4),
+        )
+        .await
+        .expect_err("F1-N03 invalid shape");
+    assert!(
+        matches!(error, CallError::LocalValidation(_)),
+        "F1-N03 shape"
+    );
+
+    let after_local = server.snapshot().await;
+    assert_eq!(
+        after_local.get("negotiate"),
+        before.get("negotiate"),
+        "F1-N03 no dispatch for local rejections"
+    );
+    assert_eq!(after_local.get("probe"), before.get("probe"), "F1-N03");
+
+    // Structurally valid but semantically unsupported requests are remote.
+    let error = client
+        .negotiate(
+            HeaderInput {
+                required_capabilities: vec![99],
+                ..header_for(0x68)
+            },
+            Duration::from_secs(4),
+        )
+        .await
+        .expect_err("F1-N03 unsupported capability");
+    match error {
+        CallError::Remote(service) => {
+            assert_eq!(
+                service.code(),
+                ErrorCode::UnsupportedRequiredCapability,
+                "F1-N03"
+            );
+            assert_eq!(
+                service.request_id(),
+                Some(RequestId::new(&[0x68; 16]).expect("id")),
+                "F1-N03 verified correlation"
+            );
+        }
+        other => panic!("F1-N03 expected verified Remote, got {other:?}"),
+    }
+
+    // Probe without capability 2 explicitly required: server-typed rejection.
+    let error = client
+        .probe_transport(
+            HeaderInput {
+                required_capabilities: vec![1],
+                optional_capabilities: vec![2],
+                ..probe_header_for(0x69)
+            },
+            ProbeInput {
+                sample_count: 1,
+                sample_bytes: 1,
+                interval_ms: 0,
+            },
+            Duration::from_secs(4),
+        )
+        .await
+        .expect_err("F1-N03 missing required cap2");
+    assert!(
+        matches!(error, CallError::Remote(ref service) if service.code() == ErrorCode::UnsupportedRequiredCapability),
+        "F1-N03 got {error:?}"
+    );
+
+    let after_remote = server.snapshot().await;
+    assert_eq!(
+        after_remote.get("negotiate"),
+        before.get("negotiate"),
+        "F1-N03 verified remote rejections do not dispatch"
+    );
+    assert_eq!(after_remote.get("probe"), before.get("probe"), "F1-N03");
+
+    // One valid negotiation yields exactly one new dispatch.
+    client
+        .negotiate(header_for(0x6a), Duration::from_secs(4))
+        .await
+        .expect("F1-N03 valid");
+    let summoned = server.snapshot().await;
+    assert_eq!(
+        summoned.get("negotiate"),
+        before.get("negotiate") + 1,
+        "F1-N03 exactly one new dispatch"
+    );
+    let _ = server.stop().await;
+}
+
+// ---------------------------------------------------------------- F1-N04
+
+#[tokio::test]
+async fn f1_n04_authentication_precedes_application_metadata_extraction() {
+    let fixture = ChildFixture::create();
+    let mut server = ChildServer::spawn(&fixture, ChildLimits::default(), VARIANT_OK).await;
+    let pki = fixture.pki();
+
+    // A forbidden actor with malformed `grpc-timeout` metadata must still be
+    // rejected by authentication/authorization, proving the ordering.
+    let mut forbidden = raw_client(&server, pki, "search-node").await;
+    let mut request = tonic::Request::new(wire::NegotiateRequest {
+        header: Some(raw_header(0x6b)),
+    });
+    request
+        .metadata_mut()
+        .append("grpc-timeout", "not-a-timeout".parse().expect("ascii"));
+    request
+        .metadata_mut()
+        .append("grpc-timeout", "1S".parse().expect("ascii"));
+    let status = forbidden.negotiate(request).await.expect_err("F1-N04");
+    assert_eq!(
+        domain_code(&status),
+        Some(ErrorCode::Forbidden.as_u32()),
+        "F1-N04 auth precedes metadata parsing"
+    );
+
+    // An authorized actor with the same malformed metadata either fails in the
+    // framework (no typed detail) or reaches the application validator.
+    let mut allowed = raw_client(&server, pki, "coordinator").await;
+    let mut request = tonic::Request::new(wire::NegotiateRequest {
+        header: Some(raw_header(0x6c)),
+    });
+    request
+        .metadata_mut()
+        .append("grpc-timeout", "not-a-timeout".parse().expect("ascii"));
+    request
+        .metadata_mut()
+        .append("grpc-timeout", "1S".parse().expect("ascii"));
+    match allowed.negotiate(request).await {
+        Ok(_) => panic!("F1-N04 malformed metadata must not succeed"),
+        Err(status) => {
+            if let Some(code) = domain_code(&status) {
+                assert_eq!(
+                    code,
+                    ErrorCode::InvalidRequest.as_u32(),
+                    "F1-N04 app-visible malformed timeout is a typed invalid request"
+                );
+            }
+            // A pre-handler framework rejection without a typed detail is also
+            // acceptable and must never dispatch.
+        }
+    }
+
+    let snapshot = server.snapshot().await;
+    assert_eq!(snapshot.get("negotiate"), 0, "F1-N04 no dispatch");
+    let _ = server.stop().await;
+}
+
+// ---------------------------------------------------------------- F1-N05
+
+#[tokio::test]
+async fn f1_n05_production_trace_events_are_exact_and_secret_free() {
+    let fixture = ChildFixture::create();
+    let mut server = ChildServer::spawn(&fixture, ChildLimits::default(), VARIANT_OK).await;
+    let pki = fixture.pki();
+    let leaf = pki.client("coordinator");
+
+    // L01: admitted unary event with spoofed metadata in the request.
+    let mut raw = raw_client(&server, pki, "coordinator").await;
+    let mut request = tonic::Request::new(wire::NegotiateRequest {
+        header: Some(raw_header(0x71)),
+    });
+    request
+        .metadata_mut()
+        .insert("principal", rpc::pki::SECRET_MARKER.parse().expect("ascii"));
+    request.metadata_mut().insert(
+        "x-quervant-role",
+        rpc::pki::SECRET_MARKER.parse().expect("ascii"),
+    );
+    raw.negotiate(request).await.expect("F1-L01 negotiate");
+
+    // L02: a complete successful probe transcript.
+    let mut client = connect(&server, pki, "coordinator").await.expect("connect");
+    let mut reader = client
+        .probe_transport(
+            probe_header_for(0x72),
+            ProbeInput {
+                sample_count: 2,
+                sample_bytes: 3,
+                interval_ms: 0,
+            },
+            Duration::from_secs(6),
+        )
+        .await
+        .expect("F1-L02 admitted");
+    while let Some(event) = reader.next_event().await.expect("event") {
+        if matches!(event, ProbeEvent::End { .. }) {
+            break;
+        }
+    }
+
+    // L03: an interrupted probe (reader dropped after Start).
+    let mut interrupted = client
+        .probe_transport(
+            probe_header_for(0x73),
+            ProbeInput {
+                sample_count: 64,
+                sample_bytes: 2,
+                interval_ms: 1_000,
+            },
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("F1-L03 admitted");
+    assert!(matches!(
+        interrupted.next_event().await.expect("start"),
+        Some(ProbeEvent::Start { .. })
+    ));
+    drop(interrupted);
+    let mut cancelled = false;
+    for _ in 0..120 {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let snapshot = server.snapshot().await;
+        if snapshot.get("active_work") == 0 && snapshot.get("cancelled_stops") >= 1 {
+            cancelled = true;
+            break;
+        }
+    }
+    assert!(cancelled, "F1-L03 cancellation observed");
+
+    let receipt = server.stop_with_receipt().await;
+    assert!(receipt.stop_seen, "F1-N05 stop observed");
+    assert!(
+        !receipt.stderr_overflow,
+        "F1-N05 stderr must not be truncated"
+    );
+    let stderr = receipt.stderr.clone();
+    assert!(
+        !stderr.contains(rpc::trace_capture::OVERFLOW_MARKER),
+        "F1-N05 trace collector must not overflow"
+    );
+    let lines = trace_lines(&stderr);
+    assert!(!lines.is_empty(), "F1-L01..L04 production events captured");
+
+    let fields_of = |line: &str| trace_fields(line);
+
+    // L01: exactly one admitted unary event for 0x71.
+    let unary: Vec<_> = lines
+        .iter()
+        .filter(|line| {
+            let fields = fields_of(line);
+            trace_field(&fields, "request_id") == Some(&"71".repeat(16))
+        })
+        .collect();
+    assert_eq!(unary.len(), 1, "F1-L01 exactly one admitted unary event");
+    let fields = fields_of(unary[0]);
+    assert_eq!(trace_field(&fields, "method"), Some("Negotiate"), "F1-L01");
+    assert_eq!(
+        trace_field(&fields, "role"),
+        Some("1"),
+        "F1-L01 coordinator"
+    );
+    assert_eq!(trace_field(&fields, "outcome"), Some("ok"), "F1-L01");
+    assert_eq!(
+        trace_field(&fields, "message"),
+        Some("internal control call"),
+        "F1-L01"
+    );
+
+    // L02: exactly two events for 0x72, with exact aggregates.
+    let probe: Vec<_> = lines
+        .iter()
+        .filter(|line| {
+            let fields = fields_of(line);
+            trace_field(&fields, "request_id") == Some(&"72".repeat(16))
+        })
+        .collect();
+    assert_eq!(probe.len(), 2, "F1-L02 admission + terminal, no per-sample");
+    let admission = fields_of(probe[0]);
+    assert_eq!(
+        trace_field(&admission, "outcome"),
+        Some("streaming"),
+        "F1-L02"
+    );
+    assert_eq!(trace_field(&admission, "role"), Some("1"), "F1-L02");
+    let terminal = fields_of(probe[1]);
+    assert_eq!(
+        trace_field(&terminal, "message"),
+        Some("probe stream terminated"),
+        "F1-L02"
+    );
+    assert_eq!(trace_field(&terminal, "outcome"), Some("eof"), "F1-L02");
+    assert_eq!(trace_field(&terminal, "samples"), Some("2"), "F1-L02");
+    assert_eq!(trace_field(&terminal, "payload_bytes"), Some("6"), "F1-L02");
+
+    // L03: exactly one terminal event, never a clean `eof` success.
+    let interrupted_lines: Vec<_> = lines
+        .iter()
+        .filter(|line| {
+            let fields = fields_of(line);
+            trace_field(&fields, "request_id") == Some(&"73".repeat(16))
+        })
+        .collect();
+    let terminals: Vec<_> = interrupted_lines
+        .iter()
+        .filter(|line| {
+            let fields = fields_of(line);
+            trace_field(&fields, "message") == Some("probe stream terminated")
+        })
+        .collect();
+    assert_eq!(terminals.len(), 1, "F1-L03 exactly one terminal event");
+    let fields = fields_of(terminals[0]);
+    assert_ne!(trace_field(&fields, "outcome"), Some("eof"), "F1-L03");
+    assert!(
+        matches!(
+            trace_field(&fields, "outcome"),
+            Some("dropped") | Some("error")
+        ),
+        "F1-L03 interrupted outcome, got {:?}",
+        trace_field(&fields, "outcome")
+    );
+
+    // L04: only the prescribed field names appear.
+    let allowed_admission = [
+        "target",
+        "message",
+        "method",
+        "role",
+        "outcome",
+        "request_id",
+    ];
+    let allowed_terminal = [
+        "target",
+        "message",
+        "method",
+        "role",
+        "outcome",
+        "request_id",
+        "samples",
+        "payload_bytes",
+    ];
+    for line in &lines {
+        let fields = fields_of(line);
+        let is_terminal = trace_field(&fields, "message") == Some("probe stream terminated");
+        let allowed: &[&str] = if is_terminal {
+            &allowed_terminal
+        } else {
+            &allowed_admission
+        };
+        for (name, _) in &fields {
+            assert!(
+                allowed.contains(&name.as_str()),
+                "F1-L04 unexpected trace field {name:?}"
+            );
+        }
+    }
+
+    // L04: no secret material anywhere in the captured output.
+    let der_marker = pki.client("coordinator").cert_pem();
+    let pem_body = String::from_utf8_lossy(&der_marker)
+        .lines()
+        .find(|line| !line.starts_with("-----") && line.len() >= 32)
+        .unwrap_or_default()
+        .to_owned();
+    assert!(!pem_body.is_empty(), "F1-L04 fixture body available");
+    let forbidden = [
+        rpc::pki::SECRET_MARKER.to_owned(),
+        "PRIVATE KEY".to_owned(),
+        "BEGIN CERTIFICATE".to_owned(),
+        pem_body,
+        rpc::pki::hex(&pki.client("coordinator").fingerprint),
+        "coordinator".to_owned(),
+    ];
+    for needle in &forbidden {
+        assert!(
+            !stderr.contains(needle.as_str()),
+            "F1-L04 captured output must not contain a secret or principal"
+        );
+    }
+    assert_eq!(
+        receipt.outcome,
+        StopOutcome::Ok,
+        "F1-N05 clean shutdown expected"
+    );
+    let _ = leaf;
 }

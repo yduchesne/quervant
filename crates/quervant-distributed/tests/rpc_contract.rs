@@ -4,6 +4,8 @@
 //! and the independent client transcript validator. Server behaviour over a real
 //! socket lives in `rpc_process.rs`.
 
+mod rpc;
+
 use prost::Message;
 
 use quervant_distributed::rpc::{
@@ -186,23 +188,37 @@ fn u02_domain_trait_and_types_are_usable_without_transport_types() {
     assert_eq!(spec.sample_count, 1);
 }
 
+/// Public error classification and display.
+///
+/// This is deliberately *not* transcript-state evidence: real transcript
+/// acceptance/rejection is proved by the production reader cases `f1_c01`–`f1_c25`
+/// in `src/rpc/client.rs` (see the F1 traceability report).
 #[test]
-fn client_transcript_state_is_terminal_after_invalid_input() {
-    // A local shape rejection never reaches the network and never reports success.
-    let error = CallError::ProtocolViolation(ProtocolViolation::Transcript);
-    assert_eq!(error.domain_code(), ErrorCode::IncompleteStream);
-    assert_eq!(error.to_string(), "incomplete stream");
+fn call_error_classification_and_display_are_public_and_fixed() {
+    let violation = CallError::ProtocolViolation(ProtocolViolation::Transcript);
+    assert_eq!(violation.domain_code(), ErrorCode::IncompleteStream);
+    assert_eq!(violation.to_string(), "incomplete stream");
+    assert!(violation.as_service_error().is_none());
 
     let transport = CallError::Transport(TransportFailure::Status(tonic::Code::Internal));
     assert_eq!(transport.to_string(), "transport status failure");
+    assert!(transport.as_service_error().is_none());
+    assert_eq!(transport.domain_code(), ErrorCode::Internal);
+
+    // A bare remote error is the only variant exposing a service error.
+    // (LocalValidation provenance is proved end-to-end by `f1_n03`.)
 }
 
+/// F1-T01: a fully valid, runtime-generated configuration prepares a server.
 #[test]
-fn server_and_client_are_constructible_from_valid_material() {
-    let (cert, key) = pem_pair();
-    let server_tls = ServerTlsMaterial::new(cert.clone(), key.clone(), cert.clone()).expect("tls");
+fn f1_t01_valid_generated_material_prepares_a_server() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let pki = rpc::pki::generate(dir.path());
+    let server_tls =
+        ServerTlsMaterial::new(pki.server.cert_pem(), pki.server.key_pem(), pki.ca_a_pem())
+            .expect("F1-T01 structural material");
     let binding = quervant_distributed::service::PeerBinding::new(
-        [9u8; 32],
+        pki.client("coordinator").fingerprint,
         "coordinator",
         ServiceRole::Coordinator,
     )
@@ -210,15 +226,147 @@ fn server_and_client_are_constructible_from_valid_material() {
     let config =
         ServerConfig::new(server_tls, vec![binding], RpcLimits::default()).expect("server config");
     assert_eq!(config.limits().max_connections(), 16);
-    let server = RpcServer::new(config).expect("server");
+
+    let server = RpcServer::new(config).expect("F1-T01 prepared server");
     let stats = server.stats_handle();
-    assert_eq!(stats.snapshot().negotiate_dispatched(), 0);
-    assert_eq!(server.limits().max_message_bytes(), 16_384);
-    let _ = format!("{server:?}");
+    assert_eq!(stats.snapshot().negotiate_dispatched(), 0, "F1-T01");
+    assert_eq!(server.limits().max_message_bytes(), 16_384, "F1-T01");
+    let rendered = format!("{server:?}");
+    assert!(!rendered.contains("BEGIN"), "F1-T01 Debug is redacted");
     let _ = format!("{stats:?}");
 
-    let client_tls = ClientTlsMaterial::new(cert, key, Vec::new(), "localhost");
-    assert!(client_tls.is_err());
+    // A matching client configuration is also constructible without connecting.
+    let leaf = pki.client("coordinator");
+    let client = ClientConfig::new(
+        "https://127.0.0.1:1",
+        ClientTlsMaterial::new(leaf.cert_pem(), leaf.key_pem(), pki.ca_a_pem(), "localhost")
+            .expect("F1-T01 client material"),
+    )
+    .expect("F1-T01 client config");
+    assert_eq!(client.tls().expected_dns_name(), "localhost");
+}
+
+fn prepare(
+    cert: Vec<u8>,
+    key: Vec<u8>,
+    ca: Vec<u8>,
+    fingerprint: [u8; 32],
+) -> Result<RpcServer, StartupError> {
+    let tls = ServerTlsMaterial::new(cert, key, ca).map_err(StartupError::Config)?;
+    let binding = quervant_distributed::service::PeerBinding::new(
+        fingerprint,
+        "coordinator",
+        ServiceRole::Coordinator,
+    )
+    .map_err(StartupError::Config)?;
+    let config = ServerConfig::new(tls, vec![binding], RpcLimits::default())
+        .map_err(StartupError::Config)?;
+    RpcServer::new(config)
+}
+
+/// F1-T02: correct armor with malformed DER must fail at the prepared boundary.
+#[test]
+fn f1_t02_malformed_certificate_der_fails_preparation() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let pki = rpc::pki::generate(dir.path());
+    let (placeholder, _) = pem_pair();
+    let error = prepare(
+        placeholder,
+        pki.server.key_pem(),
+        pki.ca_a_pem(),
+        pki.client("coordinator").fingerprint,
+    )
+    .expect_err("F1-T02 malformed DER must fail");
+    assert!(matches!(error, StartupError::Tls), "F1-T02 got {error:?}");
+}
+
+/// F1-T03: a malformed trust root or key must fail at the prepared boundary.
+#[test]
+fn f1_t03_malformed_root_or_key_fails_preparation() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let pki = rpc::pki::generate(dir.path());
+    let (placeholder_cert, placeholder_key) = pem_pair();
+
+    // Correct armor, invalid DER trust root.
+    let error = prepare(
+        pki.server.cert_pem(),
+        pki.server.key_pem(),
+        placeholder_cert,
+        pki.client("coordinator").fingerprint,
+    )
+    .expect_err("F1-T03 malformed CA must fail");
+    assert!(
+        matches!(error, StartupError::Tls),
+        "F1-T03 CA got {error:?}"
+    );
+
+    // Correct armor, invalid DER private key.
+    let error = prepare(
+        pki.server.cert_pem(),
+        placeholder_key,
+        pki.ca_a_pem(),
+        pki.client("coordinator").fingerprint,
+    )
+    .expect_err("F1-T03 malformed key must fail");
+    assert!(
+        matches!(error, StartupError::Tls),
+        "F1-T03 key got {error:?}"
+    );
+}
+
+/// F1-T04: a valid but non-matching private key must fail preparation.
+#[test]
+fn f1_t04_mismatched_key_pair_fails_preparation() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let pki = rpc::pki::generate(dir.path());
+    assert_ne!(
+        pki.server.fingerprint, pki.server_wrong_dns.fingerprint,
+        "F1-T04 fixtures must be distinct identities"
+    );
+    let error = prepare(
+        pki.server.cert_pem(),
+        pki.server_wrong_dns.key_pem(),
+        pki.ca_a_pem(),
+        pki.client("coordinator").fingerprint,
+    )
+    .expect_err("F1-T04 mismatched key must fail");
+    assert!(matches!(error, StartupError::Tls), "F1-T04 got {error:?}");
+}
+
+/// F1-T05: structural and service-configuration failures keep their contracts.
+#[test]
+fn f1_t05_structural_and_config_failures_are_unchanged() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let pki = rpc::pki::generate(dir.path());
+    let (placeholder, key) = pem_pair();
+
+    // Structural material checks still reject empty/oversized/non-PEM input.
+    assert_eq!(
+        ServerTlsMaterial::new(Vec::new(), key.clone(), pki.ca_a_pem()).err(),
+        Some(ConfigError::EmptyTlsMaterial)
+    );
+    assert_eq!(
+        ServerTlsMaterial::new(vec![b'x'; 70_000], key, pki.ca_a_pem()).err(),
+        Some(ConfigError::OversizedTlsMaterial)
+    );
+    assert_eq!(
+        ClientTlsMaterial::new(
+            placeholder,
+            b"-----BEGIN PRIVATE KEY-----\nx\n-----END PRIVATE KEY-----\n".to_vec(),
+            pki.ca_a_pem(),
+            "*.example.com",
+        )
+        .err(),
+        Some(ConfigError::InvalidDnsName)
+    );
+
+    // Service configuration still validates limits and bindings.
+    let tls = ServerTlsMaterial::new(pki.server.cert_pem(), pki.server.key_pem(), pki.ca_a_pem())
+        .expect("structural");
+    assert_eq!(
+        ServerConfig::new(tls, Vec::new(), RpcLimits::default()).err(),
+        Some(ConfigError::NoPeerBindings)
+    );
 }
 
 #[tokio::test]
@@ -234,13 +382,13 @@ async fn client_config_defaults_and_limits_are_public() {
     assert!(format!("{config:?}").contains("redacted"));
 
     // A connect attempt to a closed port fails with a typed transport error.
-    let material = ClientTlsMaterial::new(
-        b"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n".to_vec(),
-        b"-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----\n".to_vec(),
-        b"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n".to_vec(),
-        "localhost",
-    )
-    .expect("material");
+    // Real generated material keeps this a genuine TLS attempt.
+    let dir = tempfile::tempdir().expect("temp dir");
+    let pki = rpc::pki::generate(dir.path());
+    let leaf = pki.client("coordinator");
+    let material =
+        ClientTlsMaterial::new(leaf.cert_pem(), leaf.key_pem(), pki.ca_a_pem(), "localhost")
+            .expect("material");
     let config = ClientConfig::new("https://127.0.0.1:1", material).expect("config");
     let error = RpcClient::connect(config)
         .await

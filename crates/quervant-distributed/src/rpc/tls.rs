@@ -73,6 +73,14 @@ pub struct ServerTlsMaterial {
 impl ServerTlsMaterial {
     /// Creates server TLS material.
     ///
+    /// This performs **structural** checks only: non-empty, bounded size and the
+    /// presence of the expected PEM armor label. Success here is *not* an
+    /// accepted TLS configuration and *not* a completed handshake. The
+    /// authoritative prepared boundary is
+    /// [`crate::rpc::RpcServer::new`] / [`crate::rpc::ServerConfig`], which build
+    /// the real Tonic/rustls acceptor and reject malformed DER, an unparsable
+    /// trust root or a certificate/key mismatch before any listener is served.
+    ///
     /// # Errors
     ///
     /// Returns [`ConfigError`] for empty, oversized or structurally non-PEM input.
@@ -121,6 +129,10 @@ pub struct ClientTlsMaterial {
 
 impl ClientTlsMaterial {
     /// Creates client TLS material.
+    ///
+    /// As with [`ServerTlsMaterial::new`], this is a structural check only; the
+    /// real trust root, identity and hostname are validated by the TLS library
+    /// during the documented handshake.
     ///
     /// # Errors
     ///

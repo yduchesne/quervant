@@ -8,8 +8,8 @@
 use prost::Message;
 
 use crate::service::{
-    ErrorCode, HeaderInput, NegotiationResult, ProbeEvent, ProbeInput, RequestId, ServiceError,
-    ServiceRole, TransportLimits,
+    CAP_TRANSPORT_PROBE_V1, ErrorCode, HeaderInput, MAX_MESSAGE_BYTES, Method, NegotiationResult,
+    ProbeEvent, ProbeInput, RequestId, ServiceError, ServiceRole, TransportLimits,
 };
 
 use super::client::{CallError, ProtocolViolation, TransportFailure};
@@ -59,34 +59,73 @@ pub(crate) fn status_from_error(error: &ServiceError) -> tonic::Status {
 
 /// Classifies a failed call from a received gRPC status.
 ///
-/// A status without a decodable, consistent, known detail blob is never promoted
-/// to a typed remote application error.
-pub(crate) fn call_error_from_status(status: tonic::Status, expected: RequestId) -> CallError {
+/// Provenance is decided by a literal table, never by a guessed fallback:
+///
+/// * absent detail bytes -> a transport status failure (never a typed error);
+/// * a bounded, decodable, known and consistent detail with an allowed
+///   correlation id -> a verified `Remote` application error;
+/// * everything else -> a `ProtocolViolation`.
+///
+/// `allow_early` is true only before a validated `Start`/reply envelope exists,
+/// where the server may legitimately reject before any correlation id has been
+/// validated (missing/duplicate `grpc-timeout`, malformed input before the
+/// envelope, unauthenticated/forbidden before admission).
+pub(crate) fn call_error_from_status(
+    status: tonic::Status,
+    expected: RequestId,
+    allow_early: bool,
+) -> CallError {
+    let violation = CallError::ProtocolViolation(ProtocolViolation::Reply);
     let details = status.details();
     if details.is_empty() {
         return CallError::Transport(TransportFailure::Status(status.code()));
     }
     if details.len() > MAX_ERROR_DETAIL_BYTES {
-        return CallError::ProtocolViolation(ProtocolViolation::Reply);
+        return violation;
     }
     let Ok(detail) = wire::ErrorDetail::decode(details) else {
-        return CallError::ProtocolViolation(ProtocolViolation::Reply);
+        return violation;
     };
     let Some(code) = ErrorCode::from_u32(detail.code) else {
-        return CallError::ProtocolViolation(ProtocolViolation::Reply);
+        return violation;
     };
     if grpc_code_for(code) != status.code() {
-        return CallError::ProtocolViolation(ProtocolViolation::Reply);
+        return violation;
     }
-    let request_id = if detail.request_id.is_empty() {
+
+    // `IncompleteStream` is a client-local transcript code: a peer must never be
+    // able to present it as a verified remote result.
+    if code == ErrorCode::IncompleteStream {
+        return violation;
+    }
+
+    let correlation = if detail.request_id.is_empty() {
         None
     } else {
         match RequestId::new(&detail.request_id) {
             Ok(id) if id == expected => Some(id),
-            _ => return CallError::ProtocolViolation(ProtocolViolation::Reply),
+            _ => return violation,
         }
     };
-    CallError::Remote(ServiceError::new(code, request_id))
+
+    match code {
+        // A pre-envelope invalid request may arrive without correlation.
+        ErrorCode::InvalidRequest => match correlation {
+            Some(id) => CallError::Remote(ServiceError::new(code, Some(id))),
+            None if allow_early => CallError::Remote(ServiceError::new(code, None)),
+            None => violation,
+        },
+        // Authentication/authorization happen before envelope validation.
+        ErrorCode::Unauthenticated | ErrorCode::Forbidden => match correlation {
+            None if allow_early => CallError::Remote(ServiceError::new(code, None)),
+            _ => violation,
+        },
+        // Every post-envelope typed error must carry the exact correlation id.
+        _ => match correlation {
+            Some(id) => CallError::Remote(ServiceError::new(code, Some(id))),
+            None => violation,
+        },
+    }
 }
 
 /// Converts a decoded call envelope into its unvalidated domain form.
@@ -189,7 +228,7 @@ fn is_sorted_unique_nonzero(values: &[u32]) -> bool {
 fn valid_limits(limits: &wire::TransportLimits) -> bool {
     // D01 hard bounds. The client never uses a peer reply to enlarge its own
     // limits; it only checks that the reply is internally plausible.
-    (1..=crate::service::MAX_MESSAGE_BYTES as u32).contains(&limits.max_message_bytes)
+    limits.max_message_bytes == MAX_MESSAGE_BYTES as u32
         && (1..=crate::service::HARD_MAX_TIMEOUT_MS).contains(&limits.max_timeout_ms)
         && (1..=crate::service::MAX_PROBE_SAMPLES).contains(&limits.max_probe_samples)
         && (1..=crate::service::MAX_SAMPLE_BYTES).contains(&limits.max_sample_bytes)
@@ -206,6 +245,7 @@ pub(crate) fn validate_negotiation_reply(
     reply: &wire::NegotiationReply,
     requested: &HeaderInput,
     expected: RequestId,
+    method: Method,
 ) -> Result<NegotiationResult, CallError> {
     let violation = CallError::ProtocolViolation(ProtocolViolation::Reply);
     if reply.request_id.as_slice() != expected.as_bytes().as_slice() {
@@ -275,6 +315,22 @@ pub(crate) fn validate_negotiation_reply(
     if !valid_limits(limits) {
         return Err(violation);
     }
+    // A successful reply must be able to host the body budget the client sent.
+    // A smaller advertised limit contradicts the server contract, so reject
+    // rather than clamp or enlarge.
+    if requested.timeout_ms > limits.max_timeout_ms {
+        return Err(violation);
+    }
+    // Method-specific requirement: a successful Probe transcript is only
+    // plausible when capability 2 was explicitly *required* and is enabled.
+    if method == Method::ProbeTransport
+        && !(requested
+            .required_capabilities
+            .contains(&CAP_TRANSPORT_PROBE_V1)
+            && enabled.contains(&CAP_TRANSPORT_PROBE_V1))
+    {
+        return Err(violation);
+    }
     Ok(NegotiationResult::new(
         expected,
         reply.selected_version,
@@ -300,14 +356,23 @@ pub(crate) fn frame_matches(frame: &wire::ProbeFrame, expected: RequestId) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::service::{
-        CAP_NEGOTIATION_V1, CAP_TRANSPORT_PROBE_V1, Method, Negotiated, PROTOCOL_V1, ProbeSpec,
-    };
+    use crate::service::{CAP_NEGOTIATION_V1, PROTOCOL_V1, ProbeSpec};
 
     const ID: [u8; 16] = [0x01; 16];
 
     fn id() -> RequestId {
         RequestId::new(&ID).expect("id")
+    }
+
+    fn valid_limits() -> wire::TransportLimits {
+        wire::TransportLimits {
+            max_message_bytes: 16_384,
+            max_timeout_ms: 10_000,
+            max_probe_samples: 128,
+            max_sample_bytes: 8_192,
+            max_interval_ms: 1_000,
+            max_probe_payload_bytes: 1_048_576,
+        }
     }
 
     fn valid_reply() -> wire::NegotiationReply {
@@ -317,14 +382,7 @@ mod tests {
             supported_capabilities: vec![1, 2],
             enabled_capabilities: vec![1, 2],
             server_role: 4,
-            limits: Some(wire::TransportLimits {
-                max_message_bytes: 16_384,
-                max_timeout_ms: 10_000,
-                max_probe_samples: 128,
-                max_sample_bytes: 8_192,
-                max_interval_ms: 1_000,
-                max_probe_payload_bytes: 1_048_576,
-            }),
+            limits: Some(valid_limits()),
         }
     }
 
@@ -337,6 +395,30 @@ mod tests {
             timeout_ms: 1_500,
         }
     }
+
+    fn probe_header() -> HeaderInput {
+        HeaderInput {
+            request_id: ID.to_vec(),
+            supported_versions: vec![1],
+            required_capabilities: vec![2],
+            optional_capabilities: vec![1],
+            timeout_ms: 1_000,
+        }
+    }
+
+    fn detail_status(code: ErrorCode, request_id: Vec<u8>) -> tonic::Status {
+        let detail = wire::ErrorDetail {
+            code: code.as_u32(),
+            request_id,
+        };
+        tonic::Status::with_details(
+            grpc_code_for(code),
+            "ignored peer text",
+            detail.encode_to_vec().into(),
+        )
+    }
+
+    // ------------------------------------------------------- wire fixtures
 
     #[test]
     fn w01_call_header_literal_wire_bytes() {
@@ -360,13 +442,11 @@ mod tests {
         assert_eq!(encoded, expected);
 
         let decoded = wire::CallHeader::decode(expected.as_slice()).expect("decode");
-        let round_trip = header_from_wire(decoded);
-        assert_eq!(round_trip, input);
+        assert_eq!(header_from_wire(decoded), input);
     }
 
     #[test]
     fn w01_unknown_fields_and_numeric_ids_are_preserved_or_ignored() {
-        // Unknown field tag 15, varint 7 appended after a valid header.
         let mut bytes = header_to_wire(&HeaderInput {
             request_id: vec![1u8; 16],
             supported_versions: vec![1],
@@ -381,7 +461,6 @@ mod tests {
         assert_eq!(input.request_id, vec![1u8; 16]);
         assert_eq!(input.timeout_ms, 10);
 
-        // Unknown numeric required capability survives decoding unchanged.
         let with_unknown = wire::CallHeader {
             request_id: vec![1u8; 16],
             supported_versions: vec![1],
@@ -394,15 +473,13 @@ mod tests {
         );
         assert_eq!(round_trip.required_capabilities, vec![u32::MAX]);
 
-        // Packed and unpacked repeated encodings decode to the same list.
         let unpacked: Vec<u8> = vec![0x12, 0x01, 0x01, 0x12, 0x01, 0x02];
         let decoded = wire::CallHeader::decode(unpacked.as_slice()).expect("decode");
         assert_eq!(decoded.supported_versions, vec![1, 2]);
     }
 
     #[test]
-    fn w02_error_detail_literals_and_status_mapping() {
-        // code 5 without a request id
+    fn w02_error_detail_literals() {
         let no_id: Vec<u8> = vec![0x08, 0x05];
         let decoded = wire::ErrorDetail::decode(no_id.as_slice()).expect("decode");
         assert_eq!(decoded.code, 5);
@@ -413,133 +490,6 @@ mod tests {
         let decoded = wire::ErrorDetail::decode(with_id.as_slice()).expect("decode");
         assert_eq!(decoded.code, 5);
         assert_eq!(decoded.request_id, ID.to_vec());
-
-        let error = ServiceError::new(ErrorCode::UnsupportedRequiredCapability, Some(id()));
-        let status = status_from_error(&error);
-        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
-        assert_eq!(status.message(), "unsupported required capability");
-        assert!(matches!(
-            call_error_from_status(status, id()),
-            CallError::Remote(remote) if remote.code() == ErrorCode::UnsupportedRequiredCapability
-        ));
-
-        // Zero, unknown and truncated details are never typed successes.
-        for bytes in [vec![0x08, 0x00], vec![0x08, 0x63], vec![0x08], vec![0xff]] {
-            let status = tonic::Status::with_details(
-                tonic::Code::FailedPrecondition,
-                "ignored",
-                bytes.clone().into(),
-            );
-            assert!(
-                matches!(
-                    call_error_from_status(status, id()),
-                    CallError::ProtocolViolation(ProtocolViolation::Reply)
-                ),
-                "{bytes:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn u13_every_code_maps_to_its_grpc_status_and_display() {
-        let expected = [
-            (ErrorCode::InvalidRequest, tonic::Code::InvalidArgument),
-            (ErrorCode::Unauthenticated, tonic::Code::Unauthenticated),
-            (ErrorCode::Forbidden, tonic::Code::PermissionDenied),
-            (
-                ErrorCode::IncompatibleProtocol,
-                tonic::Code::FailedPrecondition,
-            ),
-            (
-                ErrorCode::UnsupportedRequiredCapability,
-                tonic::Code::FailedPrecondition,
-            ),
-            (ErrorCode::ResourceExhausted, tonic::Code::ResourceExhausted),
-            (ErrorCode::DeadlineExceeded, tonic::Code::DeadlineExceeded),
-            (ErrorCode::Cancelled, tonic::Code::Cancelled),
-            (ErrorCode::Unavailable, tonic::Code::Unavailable),
-            (ErrorCode::Internal, tonic::Code::Internal),
-            (ErrorCode::UnsupportedOperation, tonic::Code::Unimplemented),
-            (ErrorCode::IncompleteStream, tonic::Code::DataLoss),
-        ];
-        for (code, grpc) in expected {
-            assert_eq!(grpc_code_for(code), grpc, "{code:?}");
-            let status = status_from_error(&ServiceError::new(code, Some(id())));
-            assert_eq!(status.code(), grpc);
-            assert_eq!(status.message(), code.message());
-            match call_error_from_status(status, id()) {
-                CallError::Remote(remote) => assert_eq!(remote.code(), code),
-                other => panic!("unexpected {other:?}"),
-            }
-        }
-    }
-
-    #[test]
-    fn u31_details_must_match_status_and_request_id() {
-        // Mismatched gRPC code for the declared domain code.
-        let detail = wire::ErrorDetail {
-            code: ErrorCode::Forbidden.as_u32(),
-            request_id: ID.to_vec(),
-        };
-        let status = tonic::Status::with_details(
-            tonic::Code::Internal,
-            "ignored",
-            detail.encode_to_vec().into(),
-        );
-        assert!(matches!(
-            call_error_from_status(status, id()),
-            CallError::ProtocolViolation(_)
-        ));
-
-        // Foreign request id.
-        let other = RequestId::new(&[0x02; 16]).expect("id");
-        let detail = wire::ErrorDetail {
-            code: ErrorCode::Forbidden.as_u32(),
-            request_id: other.to_bytes().to_vec(),
-        };
-        let status = tonic::Status::with_details(
-            tonic::Code::PermissionDenied,
-            "ignored",
-            detail.encode_to_vec().into(),
-        );
-        assert!(matches!(
-            call_error_from_status(status, id()),
-            CallError::ProtocolViolation(_)
-        ));
-
-        // Oversized details blob.
-        let status = tonic::Status::with_details(
-            tonic::Code::PermissionDenied,
-            "ignored",
-            vec![0u8; MAX_ERROR_DETAIL_BYTES + 1].into(),
-        );
-        assert!(matches!(
-            call_error_from_status(status, id()),
-            CallError::ProtocolViolation(_)
-        ));
-
-        // Early rejection without an id is still a typed remote error.
-        let status = tonic::Status::with_details(
-            tonic::Code::Unauthenticated,
-            "ignored",
-            vec![0x08, 0x02].into(),
-        );
-        match call_error_from_status(status, id()) {
-            CallError::Remote(remote) => {
-                assert_eq!(remote.code(), ErrorCode::Unauthenticated);
-                assert_eq!(remote.request_id(), None);
-            }
-            other => panic!("unexpected {other:?}"),
-        }
-
-        // Absent details are a transport failure, never a typed application error.
-        let status = tonic::Status::new(tonic::Code::PermissionDenied, "raw peer text");
-        match call_error_from_status(status, id()) {
-            CallError::Transport(TransportFailure::Status(code)) => {
-                assert_eq!(code, tonic::Code::PermissionDenied);
-            }
-            other => panic!("unexpected {other:?}"),
-        }
     }
 
     #[test]
@@ -566,7 +516,6 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
 
-        // Start/End oneof tags 3 and 5.
         let start = frame_from_event(
             id(),
             ProbeEvent::Start {
@@ -588,12 +537,6 @@ mod tests {
             start.event,
             Some(wire::probe_frame::Event::Start(_))
         ));
-        let encoded = start.encode_to_vec();
-        let decoded = wire::ProbeFrame::decode(encoded.as_slice()).expect("decode");
-        assert!(matches!(
-            decoded.event,
-            Some(wire::probe_frame::Event::Start(_))
-        ));
 
         let end = frame_from_event(
             id(),
@@ -612,7 +555,6 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
 
-        // A frame with no event keeps the oneof absent.
         let empty = wire::ProbeFrame {
             request_id: ID.to_vec(),
             sequence: 0,
@@ -620,6 +562,17 @@ mod tests {
         };
         let decoded = wire::ProbeFrame::decode(empty.encode_to_vec().as_slice()).expect("decode");
         assert!(decoded.event.is_none());
+    }
+
+    #[test]
+    fn w04_malformed_payloads_fail_closed() {
+        assert!(wire::CallHeader::decode(vec![0x0a, 0x10, 0x01].as_slice()).is_err());
+        assert!(wire::CallHeader::decode(vec![0xff].as_slice()).is_err());
+        let unknown = vec![0x78, 0x07];
+        let decoded = wire::CallHeader::decode(unknown.as_slice()).expect("decodes");
+        let input = header_from_wire(decoded);
+        assert!(input.request_id.is_empty());
+        assert!(RequestId::new(&input.request_id).is_err());
     }
 
     #[test]
@@ -632,21 +585,466 @@ mod tests {
         assert_eq!(wire::NegotiateRequest { header: None }.encoded_len(), 0);
     }
 
+    // -------------------------------------------------- F1-E01 .. F1-E07 codec
+
     #[test]
-    fn w04_malformed_payloads_fail_closed() {
-        // Truncated request id body.
-        let truncated = vec![0x0a, 0x10, 0x01];
-        assert!(wire::CallHeader::decode(truncated.as_slice()).is_err());
-        // Invalid varint.
-        assert!(wire::CallHeader::decode(vec![0xff].as_slice()).is_err());
-        // Unknown-only message decodes to a header with no request id, which the
-        // service validator rejects as an invalid request.
-        let unknown = vec![0x78, 0x07];
-        let decoded = wire::CallHeader::decode(unknown.as_slice()).expect("decodes");
-        let input = header_from_wire(decoded);
-        assert!(input.request_id.is_empty());
-        assert!(RequestId::new(&input.request_id).is_err());
+    fn f1_e02_early_and_correlated_invalid_request() {
+        // code1 with no id is usable only while early.
+        match call_error_from_status(detail_status(ErrorCode::InvalidRequest, vec![]), id(), true) {
+            CallError::Remote(remote) => {
+                assert_eq!(remote.code(), ErrorCode::InvalidRequest, "F1-E02");
+                assert_eq!(remote.request_id(), None, "F1-E02");
+            }
+            other => panic!("F1-E02 early code1 expected Remote, got {other:?}"),
+        }
+        // code1 with the exact id is accepted in either phase.
+        for allow_early in [true, false] {
+            match call_error_from_status(
+                detail_status(ErrorCode::InvalidRequest, ID.to_vec()),
+                id(),
+                allow_early,
+            ) {
+                CallError::Remote(remote) => {
+                    assert_eq!(remote.code(), ErrorCode::InvalidRequest);
+                    assert_eq!(remote.request_id(), Some(id()), "F1-E02");
+                }
+                other => panic!("F1-E02 correlated code1 expected Remote, got {other:?}"),
+            }
+        }
     }
+
+    #[test]
+    fn f1_e03_auth_codes_are_early_only_and_uncorrelated() {
+        for code in [ErrorCode::Unauthenticated, ErrorCode::Forbidden] {
+            match call_error_from_status(detail_status(code, vec![]), id(), true) {
+                CallError::Remote(remote) => {
+                    assert_eq!(remote.code(), code, "F1-E03");
+                    assert_eq!(remote.request_id(), None, "F1-E03");
+                }
+                other => panic!("F1-E03 {code:?} early expected Remote, got {other:?}"),
+            }
+            // Any non-empty id is rejected even with allow_early.
+            assert!(
+                matches!(
+                    call_error_from_status(detail_status(code, ID.to_vec()), id(), true),
+                    CallError::ProtocolViolation(ProtocolViolation::Reply)
+                ),
+                "F1-E03 {code:?} correlated rejected"
+            );
+            // The same empty-id status after Start is rejected.
+            assert!(
+                matches!(
+                    call_error_from_status(detail_status(code, vec![]), id(), false),
+                    CallError::ProtocolViolation(ProtocolViolation::Reply)
+                ),
+                "F1-E03 {code:?} not early rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn f1_e04_post_envelope_codes_require_exact_correlation() {
+        let codes = [
+            ErrorCode::IncompatibleProtocol,
+            ErrorCode::UnsupportedRequiredCapability,
+            ErrorCode::ResourceExhausted,
+            ErrorCode::DeadlineExceeded,
+            ErrorCode::Cancelled,
+            ErrorCode::Unavailable,
+            ErrorCode::Internal,
+            ErrorCode::UnsupportedOperation,
+        ];
+        for code in codes {
+            for allow_early in [true, false] {
+                match call_error_from_status(detail_status(code, ID.to_vec()), id(), allow_early) {
+                    CallError::Remote(remote) => {
+                        assert_eq!(remote.code(), code, "F1-E04");
+                        assert_eq!(remote.request_id(), Some(id()), "F1-E04");
+                    }
+                    other => panic!("F1-E04 {code:?} expected Remote, got {other:?}"),
+                }
+                assert!(
+                    matches!(
+                        call_error_from_status(detail_status(code, vec![]), id(), allow_early),
+                        CallError::ProtocolViolation(ProtocolViolation::Reply)
+                    ),
+                    "F1-E04 {code:?} empty id rejected"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn f1_e05_incomplete_stream_is_client_local_only() {
+        for request_id in [vec![], ID.to_vec()] {
+            assert!(
+                matches!(
+                    call_error_from_status(
+                        detail_status(ErrorCode::IncompleteStream, request_id),
+                        id(),
+                        true
+                    ),
+                    CallError::ProtocolViolation(ProtocolViolation::Reply)
+                ),
+                "F1-E05 code12 never accepted as remote"
+            );
+        }
+        // The stable mapping for all twelve codes remains tested.
+        let expected = [
+            (ErrorCode::InvalidRequest, tonic::Code::InvalidArgument),
+            (ErrorCode::Unauthenticated, tonic::Code::Unauthenticated),
+            (ErrorCode::Forbidden, tonic::Code::PermissionDenied),
+            (
+                ErrorCode::IncompatibleProtocol,
+                tonic::Code::FailedPrecondition,
+            ),
+            (
+                ErrorCode::UnsupportedRequiredCapability,
+                tonic::Code::FailedPrecondition,
+            ),
+            (ErrorCode::ResourceExhausted, tonic::Code::ResourceExhausted),
+            (ErrorCode::DeadlineExceeded, tonic::Code::DeadlineExceeded),
+            (ErrorCode::Cancelled, tonic::Code::Cancelled),
+            (ErrorCode::Unavailable, tonic::Code::Unavailable),
+            (ErrorCode::Internal, tonic::Code::Internal),
+            (ErrorCode::UnsupportedOperation, tonic::Code::Unimplemented),
+            (ErrorCode::IncompleteStream, tonic::Code::DataLoss),
+        ];
+        for (code, grpc) in expected {
+            assert_eq!(grpc_code_for(code), grpc, "F1-E05 mapping {code:?}");
+            assert_eq!(
+                code.as_u32(),
+                ErrorCode::from_u32(code.as_u32()).unwrap().as_u32()
+            );
+        }
+    }
+
+    #[test]
+    fn f1_e06_malformed_details_are_never_remote() {
+        // Zero code, unknown code, truncated protobuf, oversize.
+        let cases: Vec<Vec<u8>> = vec![
+            vec![0x08, 0x00],
+            vec![0x08, 0x63],
+            vec![0x08],
+            vec![0xff],
+            vec![0u8; MAX_ERROR_DETAIL_BYTES + 1],
+        ];
+        for bytes in cases {
+            let status = tonic::Status::with_details(
+                tonic::Code::FailedPrecondition,
+                "ignored",
+                bytes.clone().into(),
+            );
+            assert!(
+                matches!(
+                    call_error_from_status(status, id(), true),
+                    CallError::ProtocolViolation(ProtocolViolation::Reply)
+                ),
+                "F1-E06 {bytes:?}"
+            );
+        }
+        // Mismatched gRPC status for a known code.
+        let detail = wire::ErrorDetail {
+            code: ErrorCode::Forbidden.as_u32(),
+            request_id: ID.to_vec(),
+        };
+        let status = tonic::Status::with_details(
+            tonic::Code::Internal,
+            "ignored",
+            detail.encode_to_vec().into(),
+        );
+        assert!(matches!(
+            call_error_from_status(status, id(), true),
+            CallError::ProtocolViolation(ProtocolViolation::Reply)
+        ));
+        // Wrong / zero / 15 / 17 byte ids.
+        for bad in [vec![0u8; 16], vec![0x02; 15], vec![0x02; 17]] {
+            assert!(matches!(
+                call_error_from_status(
+                    detail_status(ErrorCode::Forbidden, bad.clone()),
+                    id(),
+                    false
+                ),
+                CallError::ProtocolViolation(ProtocolViolation::Reply)
+            ));
+        }
+        // A correct post-envelope detail passes with exact correlation.
+        assert!(matches!(
+            call_error_from_status(
+                detail_status(ErrorCode::DeadlineExceeded, ID.to_vec()),
+                id(),
+                false
+            ),
+            CallError::Remote(_)
+        ));
+        // Codes 2/3 are early-only: a correlated auth/forbidden detail is invalid.
+        assert!(matches!(
+            call_error_from_status(
+                detail_status(ErrorCode::Forbidden, ID.to_vec()),
+                id(),
+                false
+            ),
+            CallError::ProtocolViolation(ProtocolViolation::Reply)
+        ));
+    }
+
+    #[test]
+    fn f1_e07_bare_transport_status_and_fixed_display() {
+        let status = tonic::Status::new(tonic::Code::PermissionDenied, "D01-SENTINEL-RAW-STATUS");
+        match call_error_from_status(status, id(), true) {
+            CallError::Transport(TransportFailure::Status(code)) => {
+                assert_eq!(code, tonic::Code::PermissionDenied, "F1-E07");
+            }
+            other => panic!("F1-E07 expected transport, got {other:?}"),
+        }
+        assert_eq!(
+            CallError::Transport(TransportFailure::Status(tonic::Code::PermissionDenied))
+                .to_string(),
+            "transport status failure"
+        );
+    }
+
+    // ------------------------------------------- F1-V01 .. F1-V05 reply checks
+
+    #[test]
+    fn f1_v01_valid_negotiate_and_probe_replies_are_accepted() {
+        let negotiate =
+            validate_negotiation_reply(&valid_reply(), &header(), id(), Method::Negotiate)
+                .expect("F1-V01 negotiate");
+        assert_eq!(negotiate.selected_version(), 1);
+        assert_eq!(negotiate.enabled_capabilities(), &[1, 2]);
+
+        let probe_reply = wire::NegotiationReply {
+            request_id: ID.to_vec(),
+            selected_version: 1,
+            supported_capabilities: vec![1, 2],
+            enabled_capabilities: vec![1, 2],
+            server_role: 4,
+            limits: Some(valid_limits()),
+        };
+        let probe =
+            validate_negotiation_reply(&probe_reply, &probe_header(), id(), Method::ProbeTransport)
+                .expect("F1-V01 probe");
+        assert_eq!(probe.enabled_capabilities(), &[1, 2]);
+
+        // An unknown optional capability that is merely advertised stays disabled.
+        let mut reply = valid_reply();
+        reply.supported_capabilities = vec![1, 2, 9];
+        reply.enabled_capabilities = vec![1, 2];
+        let result = validate_negotiation_reply(&reply, &header(), id(), Method::Negotiate)
+            .expect("F1-V01 advertised unknown");
+        assert!(!result.enabled_capabilities().contains(&9));
+    }
+
+    #[test]
+    fn f1_v02_message_ceiling_is_exactly_16384() {
+        for bad in [0u32, 1, 16_383, 16_385, u32::MAX] {
+            let mut reply = valid_reply();
+            reply.limits = Some(wire::TransportLimits {
+                max_message_bytes: bad,
+                ..valid_limits()
+            });
+            assert!(
+                validate_negotiation_reply(&reply, &header(), id(), Method::Negotiate).is_err(),
+                "F1-V02 {bad}"
+            );
+        }
+        let mut reply = valid_reply();
+        reply.limits = Some(wire::TransportLimits {
+            max_message_bytes: 16_384,
+            ..valid_limits()
+        });
+        assert!(validate_negotiation_reply(&reply, &header(), id(), Method::Negotiate).is_ok());
+
+        // Remaining limits keep their original bounds; zero interval is allowed.
+        for mutate in [
+            |l: &mut wire::TransportLimits| l.max_timeout_ms = 0,
+            |l: &mut wire::TransportLimits| l.max_probe_samples = 0,
+            |l: &mut wire::TransportLimits| l.max_sample_bytes = 0,
+            |l: &mut wire::TransportLimits| l.max_interval_ms = 1_001,
+            |l: &mut wire::TransportLimits| l.max_probe_payload_bytes = 0,
+        ] {
+            let mut limits = valid_limits();
+            mutate(&mut limits);
+            let mut reply = valid_reply();
+            reply.limits = Some(limits);
+            assert!(
+                validate_negotiation_reply(&reply, &header(), id(), Method::Negotiate).is_err()
+            );
+        }
+        let mut ok = valid_limits();
+        ok.max_interval_ms = 0;
+        let mut reply = valid_reply();
+        reply.limits = Some(ok);
+        assert!(validate_negotiation_reply(&reply, &header(), id(), Method::Negotiate).is_ok());
+    }
+
+    #[test]
+    fn f1_v03_reply_field_and_list_invariants() {
+        struct Case {
+            name: &'static str,
+            mutate: fn(&mut wire::NegotiationReply),
+        }
+        let cases = [
+            Case {
+                name: "wrong id",
+                mutate: |r| r.request_id = vec![0x09; 16],
+            },
+            Case {
+                name: "wrong version",
+                mutate: |r| r.selected_version = 2,
+            },
+            Case {
+                name: "wrong role",
+                mutate: |r| r.server_role = 1,
+            },
+            Case {
+                name: "unknown role",
+                mutate: |r| r.server_role = 9,
+            },
+            Case {
+                name: "missing limits",
+                mutate: |r| r.limits = None,
+            },
+            Case {
+                name: "noncanonical enabled",
+                mutate: |r| r.enabled_capabilities = vec![2, 1],
+            },
+            Case {
+                name: "duplicate advertised",
+                mutate: |r| r.supported_capabilities = vec![1, 1, 2],
+            },
+            Case {
+                name: "advertised missing negotiation",
+                mutate: |r| {
+                    r.supported_capabilities = vec![2];
+                    r.enabled_capabilities = vec![2];
+                },
+            },
+            Case {
+                name: "missing required enabled",
+                mutate: |r| r.enabled_capabilities = vec![2],
+            },
+            Case {
+                name: "extra enabled",
+                mutate: |r| {
+                    r.supported_capabilities = vec![1, 2, 3];
+                    r.enabled_capabilities = vec![1, 2, 3];
+                },
+            },
+            Case {
+                name: "zero advertised",
+                mutate: |r| r.supported_capabilities = vec![0, 1, 2],
+            },
+            Case {
+                name: "empty advertised",
+                mutate: |r| r.supported_capabilities = vec![],
+            },
+            Case {
+                name: "too many advertised",
+                mutate: |r| r.supported_capabilities = (1..=17).collect(),
+            },
+        ];
+        for case in cases {
+            let mut reply = valid_reply();
+            (case.mutate)(&mut reply);
+            assert!(
+                validate_negotiation_reply(&reply, &header(), id(), Method::Negotiate).is_err(),
+                "F1-V03 {}",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn f1_v04_probe_reply_requires_required_and_enabled_capability_two() {
+        // Correct: required 2 and enabled 2.
+        assert!(
+            validate_negotiation_reply(
+                &valid_reply(),
+                &probe_header(),
+                id(),
+                Method::ProbeTransport
+            )
+            .is_ok(),
+            "F1-V04 correct probe reply"
+        );
+
+        // Omitted entirely.
+        let mut omitted = probe_header();
+        omitted.required_capabilities = vec![];
+        omitted.optional_capabilities = vec![];
+        let mut reply = valid_reply();
+        reply.enabled_capabilities = vec![];
+        assert!(
+            validate_negotiation_reply(&reply, &omitted, id(), Method::ProbeTransport).is_err(),
+            "F1-V04 omitted cap2"
+        );
+
+        // Optional-only.
+        let mut optional_only = probe_header();
+        optional_only.required_capabilities = vec![];
+        optional_only.optional_capabilities = vec![2];
+        assert!(
+            validate_negotiation_reply(
+                &valid_reply(),
+                &optional_only,
+                id(),
+                Method::ProbeTransport
+            )
+            .is_err(),
+            "F1-V04 optional-only cap2"
+        );
+
+        // Negotiate needs no capability at all.
+        let mut bare = header();
+        bare.required_capabilities = vec![];
+        bare.optional_capabilities = vec![];
+        let mut reply = valid_reply();
+        reply.enabled_capabilities = vec![];
+        assert!(
+            validate_negotiation_reply(&reply, &bare, id(), Method::Negotiate).is_ok(),
+            "F1-V04 bare negotiate"
+        );
+    }
+
+    #[test]
+    fn f1_v05_advertised_timeout_must_cover_the_body_budget() {
+        let mut header = header();
+        header.timeout_ms = 1_000;
+        let mut exact = valid_limits();
+        exact.max_timeout_ms = 1_000;
+        let mut reply = valid_reply();
+        reply.limits = Some(exact);
+        assert!(
+            validate_negotiation_reply(&reply, &header, id(), Method::Negotiate).is_ok(),
+            "F1-V05 exact budget"
+        );
+
+        let mut one_less = valid_limits();
+        one_less.max_timeout_ms = 999;
+        let mut reply = valid_reply();
+        reply.limits = Some(one_less);
+        assert!(
+            validate_negotiation_reply(&reply, &header, id(), Method::Negotiate).is_err(),
+            "F1-V05 one less rejected"
+        );
+
+        // Same rule for the probe method.
+        let mut probe_header = probe_header();
+        probe_header.timeout_ms = 1_000;
+        let mut probe_less = valid_limits();
+        probe_less.max_timeout_ms = 1;
+        let mut reply = valid_reply();
+        reply.limits = Some(probe_less);
+        assert!(
+            validate_negotiation_reply(&reply, &probe_header, id(), Method::ProbeTransport)
+                .is_err(),
+            "F1-V05 probe one less rejected"
+        );
+    }
+
+    // -------------------------------------------------------- misc contracts
 
     #[test]
     fn u25_negotiation_reply_respects_the_message_ceiling() {
@@ -699,106 +1097,6 @@ mod tests {
     }
 
     #[test]
-    fn u29_negotiation_reply_validation_is_independent_and_literal() {
-        let requested = header();
-        let reply = valid_reply();
-        let result = validate_negotiation_reply(&reply, &requested, id()).expect("valid reply");
-        assert_eq!(result.selected_version(), 1);
-        assert_eq!(result.enabled_capabilities(), &[1, 2]);
-        assert_eq!(result.server_role(), ServiceRole::SearchNode);
-
-        struct Case {
-            name: &'static str,
-            mutate: fn(&mut wire::NegotiationReply),
-        }
-        let cases = [
-            Case {
-                name: "wrong id",
-                mutate: |r| r.request_id = vec![0x09; 16],
-            },
-            Case {
-                name: "wrong version",
-                mutate: |r| r.selected_version = 2,
-            },
-            Case {
-                name: "wrong role",
-                mutate: |r| r.server_role = 1,
-            },
-            Case {
-                name: "unknown role",
-                mutate: |r| r.server_role = 9,
-            },
-            Case {
-                name: "missing limits",
-                mutate: |r| r.limits = None,
-            },
-            Case {
-                name: "invalid limits",
-                mutate: |r| {
-                    r.limits.as_mut().expect("limits").max_message_bytes = 0;
-                },
-            },
-            Case {
-                name: "required not enabled",
-                mutate: |r| r.enabled_capabilities = vec![2],
-            },
-            Case {
-                name: "noncanonical enabled",
-                mutate: |r| r.enabled_capabilities = vec![2, 1],
-            },
-            Case {
-                name: "duplicate advertised",
-                mutate: |r| r.supported_capabilities = vec![1, 1, 2],
-            },
-            Case {
-                name: "advertised missing negotiation",
-                mutate: |r| {
-                    r.supported_capabilities = vec![2];
-                    r.enabled_capabilities = vec![2];
-                },
-            },
-            Case {
-                name: "unrequested enabled",
-                mutate: |r| r.enabled_capabilities = vec![1, 2, 3],
-            },
-            Case {
-                name: "unknown enabled",
-                mutate: |r| r.enabled_capabilities = vec![1, 2, 99],
-            },
-            Case {
-                name: "zero advertised",
-                mutate: |r| r.supported_capabilities = vec![0, 1, 2],
-            },
-            Case {
-                name: "empty advertised",
-                mutate: |r| r.supported_capabilities = vec![],
-            },
-        ];
-        for case in cases {
-            let mut reply = valid_reply();
-            (case.mutate)(&mut reply);
-            assert!(
-                validate_negotiation_reply(&reply, &requested, id()).is_err(),
-                "{} must be rejected",
-                case.name
-            );
-        }
-
-        // An optional capability that the server does not advertise is simply not
-        // enabled; that is a valid reply.
-        let requested_optional = HeaderInput {
-            request_id: ID.to_vec(),
-            supported_versions: vec![1],
-            required_capabilities: vec![],
-            optional_capabilities: vec![99],
-            timeout_ms: 1_000,
-        };
-        let mut reply = valid_reply();
-        reply.enabled_capabilities = vec![];
-        assert!(validate_negotiation_reply(&reply, &requested_optional, id()).is_ok());
-    }
-
-    #[test]
     fn frame_correlation_and_probe_conversions() {
         let frame = frame_from_event(
             id(),
@@ -825,11 +1123,7 @@ mod tests {
                 interval_ms: 0,
             }
         );
-
-        let spec = ProbeSpec::new(3, 17, 0, 51);
-        assert_eq!(spec.total_payload(), 51);
-        let _ = (Negotiated::new(PROTOCOL_V1, vec![1]), Method::Negotiate);
+        assert_eq!(ProbeSpec::new(3, 17, 0, 51).total_payload(), 51);
         assert_eq!(CAP_NEGOTIATION_V1, 1);
-        assert_eq!(CAP_TRANSPORT_PROBE_V1, 2);
     }
 }

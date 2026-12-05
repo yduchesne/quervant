@@ -8,3 +8,4 @@
 pub mod fixtures;
 pub mod pki;
 pub mod process;
+pub mod trace_capture;

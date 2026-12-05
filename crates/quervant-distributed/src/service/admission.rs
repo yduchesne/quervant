@@ -453,11 +453,24 @@ impl AuthRegistry {
 /// a Search Node *transport* endpoint. Coordination roles may negotiate and run
 /// transport diagnostics; data-plane and publication roles may not.
 #[must_use]
-pub(crate) fn role_allows(role: ServiceRole, _method: Method) -> bool {
-    matches!(
-        role,
-        ServiceRole::Coordinator | ServiceRole::QueryAggregator | ServiceRole::IndexingCoordinator
-    )
+pub(crate) fn role_allows(role: ServiceRole, method: Method) -> bool {
+    // Fail closed by construction: both matches are exhaustive with no wildcard,
+    // so adding a role or a method is a compile error at this authorization
+    // boundary rather than a silently inherited permission.
+    match method {
+        Method::Negotiate => match role {
+            ServiceRole::Coordinator
+            | ServiceRole::QueryAggregator
+            | ServiceRole::IndexingCoordinator => true,
+            ServiceRole::SearchNode | ServiceRole::PublicationAuthority => false,
+        },
+        Method::ProbeTransport => match role {
+            ServiceRole::Coordinator
+            | ServiceRole::QueryAggregator
+            | ServiceRole::IndexingCoordinator => true,
+            ServiceRole::SearchNode | ServiceRole::PublicationAuthority => false,
+        },
+    }
 }
 
 /// The D01 transport role designation reported by negotiation.

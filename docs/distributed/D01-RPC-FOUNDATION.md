@@ -38,6 +38,10 @@ packaging or certificate issuance/rotation.
   advertises exactly `[1, 2]` and allocates no later IDs.
 - Schema: [`proto/internal/v1/control.proto`](../../crates/quervant-distributed/proto/internal/v1/control.proto)
 
+`ProbeTransport` requires capability `2` in the request's **required** list; a
+successful reply is only accepted when that capability is also advertised *and*
+enabled. `Negotiate` needs no capability at all.
+
 `ProbeTransport` is a **transport diagnostic**. It proves bounded streaming, deadline,
 cancellation, backpressure and terminal-status mechanics across a real socket. Its
 frames are not query results, shard data, cursors or progress for any search. A real
@@ -184,19 +188,30 @@ tokio::spawn(async move { server.serve(listener, shutdown).await });
 let tls = ClientTlsMaterial::new(client_chain_pem, client_key_pem, server_ca_pem, "localhost")?;
 let mut client = RpcClient::connect(ClientConfig::new("https://127.0.0.1:50051", tls)?).await?;
 
-let header = HeaderInput {
+let negotiate_header = HeaderInput {
     request_id: vec![0x11; 16],
     supported_versions: vec![1],
     required_capabilities: vec![1],
     optional_capabilities: vec![2],
     timeout_ms: 2_000,
 };
-let negotiation = client.negotiate(header.clone(), std::time::Duration::from_secs(4)).await?;
+let negotiation = client
+    .negotiate(negotiate_header, std::time::Duration::from_secs(4))
+    .await?;
 assert_eq!(negotiation.selected_version(), 1);
 
+// `ProbeTransport` must carry capability 2 in the **required** list; offering it
+// only as optional is rejected. The correlation id is independent per call.
+let probe_header = HeaderInput {
+    request_id: vec![0x12; 16],
+    supported_versions: vec![1],
+    required_capabilities: vec![2],
+    optional_capabilities: vec![],
+    timeout_ms: 5_000,
+};
 let mut reader: ProbeReader = client
     .probe_transport(
-        header,
+        probe_header,
         ProbeInput { sample_count: 3, sample_bytes: 16, interval_ms: 0 },
         std::time::Duration::from_secs(6),
     )
@@ -228,3 +243,107 @@ The same signatures are compile-checked by the public contract test
 - Real two-process TCP+mTLS acceptance: `tests/rpc_process.rs` with support in
   `tests/rpc/{pki,fixtures,process}.rs`.
 - Test map: [D01 test traceability](../pr-artifacts/d01-service-rpc/test-traceability.md).
+
+## 11. F1 corrections (strict lifecycle, client validation and trace proof)
+
+This section records the reviewed F1 behaviour. It refines §§4–9 above; no wire,
+limit, role, dependency or producer contract changed.
+
+### 11.1 Prepared TLS boundary (before any listener)
+
+`ServerTlsMaterial::new` performs **structural** checks only (non-empty, bounded,
+expected PEM armor label). It is not an accepted TLS configuration and not a
+handshake. `RpcServer::new` is the definitive prepared boundary: it builds the real
+Tonic/rustls acceptor, which parses the certificate chain, key and trust root and
+rejects a certificate/key mismatch. Malformed operator material therefore yields
+`StartupError::Tls` **before** the embedding caller binds a listener. Actual peer
+chain, validity window, EKU/SAN, mutual authentication and enrollment remain the
+TLS library's and role table's job at handshake time.
+
+### 11.2 One absolute caller deadline
+
+`tokio::time::timeout_at` polls the inner future *first*, so a ready value can win
+at or past expiry. The client therefore uses one strict helper for connect, unary,
+stream open, every stream read and the final EOF: it checks the deadline before
+polling, after polling, and immediately before publishing success. At exact
+equality the deadline wins even when data, `End` or EOF is already buffered. There
+is one absolute deadline per call; it is never refreshed per frame, and the server
+body budget remains an independent server-side bound.
+
+### 11.3 Reader states, interruption and `is_complete`
+
+States are `NeedStart`, `Samples`, `NeedEnd`, `Complete`, `Failed`. A validated
+`End` is yielded only after a **separate** clean EOF observation inside the same
+deadline. Dropping a polled `next_event` future cancels the underlying source; the
+retained reader then reports exactly one interruption (`TransportFailure::Closed`)
+rather than a clean end. After `Complete` or `Failed` the reader is fused and
+returns `Ok(None)`; `is_complete()` is true only for `Complete`, so an interrupted
+stream can never look like a successful one.
+
+### 11.4 Local versus verified-remote errors
+
+`CallError` now distinguishes provenance explicitly:
+
+| Variant | Meaning |
+|---|---|
+| `LocalValidation(ServiceError)` | rejected by this client before any request was sent (syntax, shape, budget) |
+| `Remote(ServiceError)` | a *verified* remote error: bounded, decodable, known, status-consistent detail |
+| `Transport(TransportFailure)` | transport status/connect/deadline/closed failure |
+| `ProtocolViolation(ProtocolViolation)` | the peer's reply or transcript violated the protocol |
+
+`as_service_error()` returns `Some` only for `Remote`. `domain_code()` is a
+reporting classification and never proves remote authenticity.
+
+Correlation rules for a received status detail: an empty detail blob is a transport
+status; an oversize/malformed/unknown/mismatched detail or a foreign/short/zero
+correlation id is a protocol violation; code `12` (`IncompleteStream`) is
+client-local and is never accepted from a peer; codes `1` (before Start only) and
+`2`/`3` (before Start only) may arrive without correlation because they precede
+envelope validation; every post-envelope code must carry the exact validated id.
+
+### 11.5 Bounded whole-shutdown
+
+Transport and tracked-producer drains share **one** five-second budget measured
+from the moment shutdown (or an unexpected transport exit) is observed. Service
+admission/registration is closed first under its existing synchronous lock, and
+only then is the internal transport token cancelled — the caller's token is never
+handed to Tonic, so the ordering is unambiguous. `Ok` requires: checked close
+succeeded, the transport ended successfully (or drained after a requested
+shutdown), and the tracker was observed idle before the deadline.
+
+Failures are typed: `DrainTimeout` (budget expired), `Lifecycle` (checked
+close/tracker wait could not be proven, including a poisoned lifecycle lock), and
+`Transport` (transport error or unexpected exit). A timeout does **not** claim that
+Tonic's internal connection tasks have ended; the caller must tear down the owning
+runtime/process. A best-effort RAII guard closes admission and cancels the internal
+token if the serving future is dropped, but it makes no drain claim.
+
+### 11.6 Production trace contract
+
+Two fixed debug events exist on target `quervant_distributed::rpc::server`:
+
+| Event | Fields |
+|---|---|
+| `internal control call` | `message`, `method`, `role` (numeric caller role), `outcome`, `request_id` (validated 32 hex) |
+| `probe stream terminated` | `message`, `method`, `role`, `outcome` (`eof`/`error`/`dropped`/`frame_too_large`), `request_id`, `samples`, `payload_bytes` |
+
+There is exactly one admission event and at most one terminal event per streaming
+response, and no per-frame event. Samples are counted only after a frame passes its
+encoded-length check; the byte total is never derived from an End that may not
+arrive. No PEM, private key, DER, fingerprint, principal identifier, raw peer
+status text, caller metadata or payload bytes are logged. The library installs no
+subscriber; the acceptance test installs a bounded collector only inside its
+separate child process.
+
+### 11.7 Test topology for these contracts
+
+- Deterministic client oracles: `src/rpc/client.rs` `f1_c*`, `f1_e*`, `f1_v*` drive
+  the **production** reader core through a bounded scripted stream, with literal
+  DTO fixtures authored independently of the encoder.
+- Lifecycle/shutdown oracles: `src/rpc/server.rs` `f1_s*` (paused time, injected
+  futures at the real shared drain boundary) and `src/service/mod.rs` poison/
+  registration cases.
+- TLS preparation: `tests/rpc_contract.rs` `f1_t*` with runtime-generated PKI.
+- Real boundaries: `tests/rpc_process.rs` `f1_n01`–`f1_n05` (stalled flow-control
+  shutdown, cancelled polled read, local/remote provenance, early metadata ordering,
+  and non-vacuous production trace capture) alongside the original `n01`–`n19`.

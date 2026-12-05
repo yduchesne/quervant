@@ -189,3 +189,14 @@ foundation now implemented in `quervant-distributed`:
 D01 does not freeze the public JSON/HTTP envelope, later Protobuf tags, relation IR,
 index or cursor identifiers, or any distributed authorization boundary beyond its own
 method/role table.
+
+**Reviewed F1 refinement.** Error provenance is now explicit at the client boundary:
+locally rejected input is `LocalValidation`, and only a bounded, decodable,
+status-consistent detail with allowed correlation provenance is a verified `Remote`
+error. Caller deadlines are absolute and strict (a ready value at or past expiry is
+a deadline, not a success), a validated `End` additionally requires a clean EOF, and
+a cancelled in-flight read is reported as an interruption rather than a clean end.
+Server shutdown is one bounded cooperative budget covering both the transport drain
+and tracked application work, with typed `DrainTimeout`/`Lifecycle` failures and an
+explicit caller responsibility to tear down the owning runtime when the budget
+expires. See [D01-RPC-FOUNDATION.md](D01-RPC-FOUNDATION.md) §11.

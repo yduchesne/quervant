@@ -594,3 +594,30 @@ acceptance combines unit, contract and real two-process tests.
   etcd, RustFS, cross-engine or performance campaign; there is no throughput claim.
 - D01 proves an authenticated, bounded **transport** boundary. It does not prove
   end-to-end query transport, shard-result streaming, global merge or any W0 gate.
+
+### D01 F1 strict-lifecycle and independent-oracle additions
+
+The reviewed F1 fixup replaced two weak D01 claims with real oracles and added three
+boundary contracts. It changes no product scope, wire format or dependency.
+
+- **Independent deterministic client oracle.** The production `ProbeReader` state
+  machine is generic over its frame source, so unit cases (`f1_c01`–`f1_c25`,
+  `f1_e*`, `f1_v*`) drive the *same* implementation through a bounded scripted
+  stream of literal DTO fixtures. A test never builds an expected reply with server
+  code. Cases cover every missing/invalid/extra transition, `End`-then-extra/status/
+  EOF, exact-deadline equality (paused time, explicit poll barriers), interrupted
+  reads (`Closed`, never `Ok(None)`), and method-aware negotiation validation.
+- **Real boundary additions.** `f1_n01` proves bounded shutdown under a real stalled
+  HTTP/2 consumer (lowered windows, one-slot queue, typed sentinel, owned PID reaping,
+  no validated `End` on resume). `f1_n02` proves a cancelled *polled* read on a
+  retained production reader with real server-side permit/counter recovery.
+  `f1_n03` separates local validation from verified remote rejection at the public
+  API with zero-dispatch assertions. `f1_n04` proves authentication precedes
+  application `grpc-timeout` parsing. `f1_n05` parses actual production `tracing`
+  events captured by a bounded test-only collector installed only in the child
+  process, asserting exact field names/values and the absence of key material,
+  principal identifiers, spoofed metadata and raw status text.
+- **Ownership.** The collector is an oracle, not logging: the library still installs
+  no subscriber, and the parent harness never installs one. `tests/rpc_process.rs`
+  also bounds its whole STOP exchange (write + sentinel + reap) with one watchdog and
+  fails on stderr capture truncation instead of inspecting a prefix.

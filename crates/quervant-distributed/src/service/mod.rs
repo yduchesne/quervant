@@ -346,34 +346,57 @@ impl FoundationService {
             .map_err(|_| ServiceError::early(ErrorCode::Internal))
     }
 
-    /// Starts a shutdown: no new probe may register afterwards.
+    /// Starts a checked shutdown: no new probe may register afterwards.
     ///
-    /// This is idempotent. It does not wait for admitted work; call
-    /// the transport afterwards, which awaits producer drain.
-    pub fn close(&self) {
-        let Ok(mut lifecycle) = self.lifecycle.lock() else {
-            // A poisoned lock must not silently allow new work: cancel the token
-            // so admission rejects, and let producers drain on their own.
-            self.admission.shutdown_token().cancel();
-            return;
-        };
-        if lifecycle.closing {
-            return;
+    /// Registration and the `closing` flag share one synchronous lock, so an
+    /// admitted-but-unregistered call cannot start after this returns. This is
+    /// idempotent and does **not** wait for admitted work.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed failure when the lifecycle lock is poisoned. In that case
+    /// admission is still cancelled, but tracker closure is *not* proven, so the
+    /// caller must not report a clean shutdown.
+    pub(crate) fn close_checked(&self) -> ServiceResult<()> {
+        match self.lifecycle.lock() {
+            Ok(mut lifecycle) => {
+                if !lifecycle.closing {
+                    lifecycle.closing = true;
+                    self.admission.shutdown_token().cancel();
+                    lifecycle.tracker.close();
+                }
+                Ok(())
+            }
+            Err(_) => {
+                // Fail closed: refuse new work, but never claim a proven drain.
+                self.admission.shutdown_token().cancel();
+                Err(ServiceError::early(ErrorCode::Internal))
+            }
         }
-        lifecycle.closing = true;
-        self.admission.shutdown_token().cancel();
-        lifecycle.tracker.close();
+    }
+
+    /// Best-effort shutdown signal.
+    ///
+    /// This exists for compatibility and for RAII guards. It discards the checked
+    /// result deliberately and therefore proves nothing about drain; production
+    /// serving uses the checked `FoundationService::close_checked` for any success claim.
+    pub fn close(&self) {
+        let _ = self.close_checked();
     }
 
     /// Waits until every tracked diagnostic producer has finished.
-    pub(crate) async fn wait_for_producers(&self) {
-        let tracker = {
-            let Ok(lifecycle) = self.lifecycle.lock() else {
-                return;
-            };
-            lifecycle.tracker.clone()
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed failure when the lifecycle lock is poisoned, rather than
+    /// pretending the tracker was observed.
+    pub(crate) async fn wait_for_producers(&self) -> ServiceResult<()> {
+        let tracker = match self.lifecycle.lock() {
+            Ok(lifecycle) => lifecycle.tracker.clone(),
+            Err(_) => return Err(ServiceError::early(ErrorCode::Internal)),
         };
         tracker.wait().await;
+        Ok(())
     }
 
     fn negotiation_result(&self, context: &RequestContext) -> NegotiationResult {
@@ -419,7 +442,9 @@ impl InternalControlService for FoundationService {
 
         // Registration and the closing check share one synchronous lock, so an
         // admitted-but-unregistered call cannot start after `close()`.
-        let lifecycle = self.lifecycle()?;
+        let lifecycle = self
+            .lifecycle()
+            .map_err(|error| ServiceError::new(error.code(), Some(request_id)))?;
         if lifecycle.closing {
             drop(lifecycle);
             drop(handle);
@@ -569,7 +594,7 @@ mod tests {
         assert_eq!(service.stats().active_work(), 0, "permits released");
         assert_eq!(service.stats().active_producers(), 0, "no producer spawned");
 
-        service.wait_for_producers().await;
+        service.wait_for_producers().await.expect("tracker drained");
         assert_eq!(service.stats().active_producers(), 0);
     }
 
@@ -624,5 +649,118 @@ mod tests {
             <FoundationService as InternalControlService>::negotiate(service.as_ref(), context)
                 .expect_err("mismatched method");
         assert_eq!(error.code(), ErrorCode::Internal);
+    }
+
+    // ------------------------------------------- F1-S06 / F1-S07 / F1-A01
+
+    /// Poisons the lifecycle mutex by panicking while holding its guard.
+    fn poison_lifecycle(service: &FoundationService) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = service.lifecycle.lock().expect("lock");
+            panic!("F1 poison");
+        }));
+        assert!(
+            service.lifecycle.lock().is_err(),
+            "F1 lifecycle must be poisoned"
+        );
+    }
+
+    #[tokio::test]
+    async fn f1_s06_poisoned_lifecycle_fails_closed() {
+        let service = probe_service();
+        poison_lifecycle(&service);
+
+        let error = service.close_checked().expect_err("F1-S06 poisoned close");
+        assert_eq!(error.code(), ErrorCode::Internal, "F1-S06");
+        assert!(
+            service.admission().shutdown_token().is_cancelled(),
+            "F1-S06 admission must still be cancelled"
+        );
+
+        let tracker = service.wait_for_producers().await;
+        assert!(tracker.is_err(), "F1-S06 tracker drain is not proven");
+        assert_eq!(
+            tracker.err().map(|error| error.code()),
+            Some(ErrorCode::Internal),
+            "F1-S06"
+        );
+        // The checked public wrapper never panics or claims success.
+        service.close();
+    }
+
+    #[tokio::test]
+    async fn f1_s07_poisoned_registration_fails_with_the_validated_id() {
+        let service = probe_service();
+        let peer = service
+            .admission()
+            .registry()
+            .authenticate_leaf(b"leaf")
+            .expect("enrolled");
+        let (context, spec) = service
+            .admission()
+            .admit_probe(
+                peer,
+                &probe_header(),
+                &ProbeInput {
+                    sample_count: 1,
+                    sample_bytes: 1,
+                    interval_ms: 0,
+                },
+                None,
+            )
+            .expect("admitted");
+        let request_id = context.request_id();
+        poison_lifecycle(&service);
+
+        let error = match <FoundationService as InternalControlService>::probe_transport(
+            service.as_ref(),
+            context,
+            spec,
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("F1-S07 poisoned registration must fail"),
+        };
+        assert_eq!(error.code(), ErrorCode::Internal, "F1-S07");
+        assert_eq!(
+            error.request_id(),
+            Some(request_id),
+            "F1-S07 post-envelope error must carry the validated id"
+        );
+        assert_eq!(service.stats().probe_dispatched(), 0, "F1-S07 no dispatch");
+        assert_eq!(service.stats().active_producers(), 0, "F1-S07 no producer");
+        assert_eq!(service.stats().active_work(), 0, "F1-S07 permits released");
+    }
+
+    #[test]
+    fn f1_a01_every_role_method_pair_is_explicit() {
+        // Independent expectations, one row per (role, method).
+        let expected = [
+            (ServiceRole::Coordinator, Method::Negotiate, true),
+            (ServiceRole::Coordinator, Method::ProbeTransport, true),
+            (ServiceRole::QueryAggregator, Method::Negotiate, true),
+            (ServiceRole::QueryAggregator, Method::ProbeTransport, true),
+            (ServiceRole::IndexingCoordinator, Method::Negotiate, true),
+            (
+                ServiceRole::IndexingCoordinator,
+                Method::ProbeTransport,
+                true,
+            ),
+            (ServiceRole::SearchNode, Method::Negotiate, false),
+            (ServiceRole::SearchNode, Method::ProbeTransport, false),
+            (ServiceRole::PublicationAuthority, Method::Negotiate, false),
+            (
+                ServiceRole::PublicationAuthority,
+                Method::ProbeTransport,
+                false,
+            ),
+        ];
+        assert_eq!(expected.len(), 10, "F1-A01 five roles x two methods");
+        for (role, method, allowed) in expected {
+            assert_eq!(
+                admission::role_allows(role, method),
+                allowed,
+                "F1-A01 {role:?}/{method:?}"
+            );
+        }
     }
 }
