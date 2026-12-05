@@ -15,15 +15,18 @@ use quervant_core::contract::schema::{FieldDefinition, FieldOptions, Schema};
 use quervant_core::contract::value::FieldType;
 
 use crate::catalog::kv::{Kv, KvFailure, KvPair, RangeReply, RangeSpec, TxnReply, TxnSpec};
-use crate::catalog::{ClusterId, IndexId, SchemaDescriptor, SchemaVersion};
+use crate::catalog::{
+    ClusterId, EntryVersion, IndexId, IndexLifecycle, IndexMetadata, IndexName, RoutingTopology,
+    SchemaDescriptor, SchemaVersion,
+};
 
 use super::backend::{
     Connector, ControlBackend, ControlCompare, ControlTxn, ControlWrite, LeaseReply,
-    MAX_CONTROL_COMPARES,
+    MAX_CONTROL_COMPARES, epoch_key, live_key,
 };
 use super::codec;
 use super::driver::{CoordinatorDriver, NodeDriver};
-use super::store::Store;
+use super::store::{NodeObs, Store};
 use super::types::*;
 
 const CID_BYTES: [u8; 16] = [0x21; 16];
@@ -92,12 +95,13 @@ struct LeaseState {
     ttl: i64,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Model {
     data: BTreeMap<Vec<u8>, Vec<Version>>,
     revision: i64,
     leases: BTreeMap<i64, LeaseState>,
     next_lease: i64,
+    compact_floor: i64,
 }
 
 impl Model {
@@ -107,7 +111,13 @@ impl Model {
             revision: 1,
             leases: BTreeMap::new(),
             next_lease: 100,
+            compact_floor: 0,
         }
+    }
+
+    fn compact(&mut self, floor: i64) {
+        assert!(floor > 0 && floor <= self.revision);
+        self.compact_floor = self.compact_floor.max(floor);
     }
 
     fn put_at(&mut self, revision: i64, key: Vec<u8>, value: Vec<u8>, lease: i64) {
@@ -164,8 +174,11 @@ impl Model {
         self.at(key, self.revision)
     }
 
-    fn range(&self, spec: &RangeSpec) -> RangeReply {
+    fn range(&self, spec: &RangeSpec) -> Result<RangeReply, KvFailure> {
         let pin = spec.revision.unwrap_or(self.revision);
+        if pin < self.compact_floor {
+            return Err(KvFailure::Compacted);
+        }
         let limit = usize::try_from(spec.limit).unwrap_or(usize::MAX);
         let mut keys: Vec<&Vec<u8>> = match &spec.end {
             None => self.data.keys().filter(|key| *key == &spec.start).collect(),
@@ -195,12 +208,12 @@ impl Model {
                 lease: version.lease,
             });
         }
-        RangeReply {
+        Ok(RangeReply {
             native_cluster_id: NATIVE,
             revision: self.revision,
             pairs,
             more,
-        }
+        })
     }
 
     fn compare_holds(&self, compare: &ControlCompare) -> bool {
@@ -313,6 +326,56 @@ impl Model {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GrantFault {
+    Error,
+    WrongNative,
+    ZeroId,
+    BadTtl,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RenewFault {
+    Error,
+    WrongNative,
+    ZeroTtl,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TxnFault {
+    ApplyThenFail,
+    FailBeforeApply,
+    Pending,
+    WrongNative,
+    ZeroRevision,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RangeFault {
+    WrongKey,
+    TwoPairs,
+    More,
+    WrongNative,
+    ZeroHeader,
+    InvalidMetadata,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Faults {
+    grant: Option<GrantFault>,
+    renew: Option<RenewFault>,
+    txn: Option<TxnFault>,
+    range: Option<(Vec<u8>, RangeFault)>,
+}
+
+struct DropWitness(Arc<Mutex<usize>>);
+
+impl Drop for DropWitness {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap() += 1;
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Call {
     Range,
@@ -324,6 +387,8 @@ enum Call {
 struct FakeBackend {
     model: Arc<Mutex<Model>>,
     calls: Arc<Mutex<Vec<Call>>>,
+    faults: Arc<Mutex<Faults>>,
+    drops: Arc<Mutex<usize>>,
 }
 
 impl Kv for FakeBackend {
@@ -334,8 +399,43 @@ impl Kv for FakeBackend {
         Box<dyn std::future::Future<Output = Result<RangeReply, KvFailure>> + Send + 'a>,
     > {
         Box::pin(async move {
-            let reply = self.model.lock().unwrap().range(&spec);
             self.calls.lock().unwrap().push(Call::Range);
+            let mut reply = self.model.lock().unwrap().range(&spec)?;
+            let fault = self.faults.lock().unwrap().range.clone();
+            if let Some((key, fault)) = fault
+                && spec.end.is_none()
+                && spec.start == key
+            {
+                match fault {
+                    RangeFault::WrongKey => {
+                        if let Some(pair) = reply.pairs.first_mut() {
+                            pair.key = b"/quervant/v1/control/wrong".to_vec();
+                        } else {
+                            reply.pairs.push(KvPair {
+                                key: b"/quervant/v1/control/wrong".to_vec(),
+                                value: vec![1],
+                                create_revision: 1,
+                                mod_revision: 1,
+                                version: 1,
+                                lease: 0,
+                            });
+                        }
+                    }
+                    RangeFault::TwoPairs => {
+                        if let Some(pair) = reply.pairs.first().cloned() {
+                            reply.pairs.push(pair);
+                        }
+                    }
+                    RangeFault::More => reply.more = true,
+                    RangeFault::WrongNative => reply.native_cluster_id = NATIVE ^ 1,
+                    RangeFault::ZeroHeader => reply.native_cluster_id = 0,
+                    RangeFault::InvalidMetadata => {
+                        if let Some(pair) = reply.pairs.first_mut() {
+                            pair.lease = -1;
+                        }
+                    }
+                }
+            }
             Ok(reply)
         })
     }
@@ -357,9 +457,31 @@ impl ControlBackend for FakeBackend {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<TxnReply, KvFailure>> + Send + 'a>>
     {
         Box::pin(async move {
-            let reply = self.model.lock().unwrap().txn(&spec)?;
-            self.calls.lock().unwrap().push(Call::Txn(spec));
-            Ok(reply)
+            self.calls.lock().unwrap().push(Call::Txn(spec.clone()));
+            let txn_fault = self.faults.lock().unwrap().txn;
+            match txn_fault {
+                Some(TxnFault::Pending) => {
+                    let _witness = DropWitness(self.drops.clone());
+                    std::future::pending::<()>().await;
+                    unreachable!();
+                }
+                Some(TxnFault::FailBeforeApply) => Err(KvFailure::Unavailable),
+                Some(TxnFault::ApplyThenFail) => {
+                    let _ = self.model.lock().unwrap().txn(&spec)?;
+                    Err(KvFailure::Unavailable)
+                }
+                Some(TxnFault::WrongNative) => Ok(TxnReply {
+                    native_cluster_id: NATIVE ^ 1,
+                    revision: self.model.lock().unwrap().revision + 1,
+                    succeeded: true,
+                }),
+                Some(TxnFault::ZeroRevision) => Ok(TxnReply {
+                    native_cluster_id: NATIVE,
+                    revision: 0,
+                    succeeded: true,
+                }),
+                None => self.model.lock().unwrap().txn(&spec),
+            }
         })
     }
 
@@ -370,7 +492,13 @@ impl ControlBackend for FakeBackend {
     {
         Box::pin(async move {
             self.calls.lock().unwrap().push(Call::Grant(ttl));
-            Ok(self.model.lock().unwrap().grant(ttl))
+            let grant_fault = self.faults.lock().unwrap().grant;
+            match grant_fault {
+                Some(GrantFault::Error) => Err(ControlError::Unavailable),
+                Some(GrantFault::WrongNative) => Err(ControlError::WrongCluster),
+                Some(GrantFault::ZeroId | GrantFault::BadTtl) => Err(ControlError::LeaseUncertain),
+                None => Ok(self.model.lock().unwrap().grant(ttl)),
+            }
         })
     }
 
@@ -381,7 +509,12 @@ impl ControlBackend for FakeBackend {
     {
         Box::pin(async move {
             self.calls.lock().unwrap().push(Call::Renew(id));
-            self.model.lock().unwrap().renew(id)
+            let renew_fault = self.faults.lock().unwrap().renew;
+            match renew_fault {
+                Some(RenewFault::Error | RenewFault::ZeroTtl) => Err(ControlError::LeaseUncertain),
+                Some(RenewFault::WrongNative) => Err(ControlError::WrongCluster),
+                None => self.model.lock().unwrap().renew(id),
+            }
         })
     }
 }
@@ -390,6 +523,8 @@ impl ControlBackend for FakeBackend {
 struct FakeConnector {
     model: Arc<Mutex<Model>>,
     calls: Arc<Mutex<Vec<Call>>>,
+    faults: Arc<Mutex<Faults>>,
+    drops: Arc<Mutex<usize>>,
     endpoints: usize,
     connects: Arc<Mutex<Vec<usize>>>,
 }
@@ -399,9 +534,19 @@ impl FakeConnector {
         Self {
             model,
             calls: Arc::new(Mutex::new(Vec::new())),
+            faults: Arc::new(Mutex::new(Faults::default())),
+            drops: Arc::new(Mutex::new(0)),
             endpoints: 1,
             connects: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    fn set_faults(&self, faults: Faults) {
+        *self.faults.lock().unwrap() = faults;
+    }
+
+    fn drops(&self) -> usize {
+        *self.drops.lock().unwrap()
     }
 
     fn with_endpoints(mut self, endpoints: usize) -> Self {
@@ -451,6 +596,8 @@ impl Connector for FakeConnector {
             Ok(FakeBackend {
                 model: self.model.clone(),
                 calls: self.calls.clone(),
+                faults: self.faults.clone(),
+                drops: self.drops.clone(),
             })
         })
     }
@@ -603,6 +750,10 @@ fn advert(roles: RoleMask) -> Advertisement {
 
 fn policy() -> PlacementPolicy {
     PlacementPolicy::new(2, 2, 3, 3, 4).unwrap()
+}
+
+fn policy_one() -> PlacementPolicy {
+    PlacementPolicy::new(1, 2, 3, 3, 4).unwrap()
 }
 
 // ===========================================================================
@@ -1559,24 +1710,2153 @@ async fn d03_u35_bridge_uses_real_d02_validation() {
 }
 
 // ===========================================================================
-// Telemetry redaction smoke test (no subscriber; ensures no panic on no-op).
+// Telemetry capture and redaction (the one trace parent beyond the 35 families).
 // ===========================================================================
+
+#[derive(Default)]
+struct FieldVisitor {
+    event_kind: Option<String>,
+    outcome: Option<String>,
+}
+
+impl tracing::field::Visit for FieldVisitor {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        match field.name() {
+            "event_kind" => self.event_kind = Some(value.to_owned()),
+            "outcome" => self.outcome = Some(value.to_owned()),
+            _ => {}
+        }
+    }
+
+    fn record_debug(&mut self, _field: &tracing::field::Field, _value: &dyn std::fmt::Debug) {}
+}
+
+thread_local! {
+    static TRACE_CAPTURE: std::cell::RefCell<Option<Arc<Mutex<Vec<String>>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A process-global subscriber that captures only on a thread with an active
+/// test capture. This avoids `callsite` interest races between parallel tests
+/// while keeping production code free of any subscriber installation.
+struct GlobalCapture;
+
+impl tracing::Subscriber for GlobalCapture {
+    fn register_callsite(
+        &self,
+        _metadata: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        tracing::subscriber::Interest::always()
+    }
+
+    fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+        Some(tracing::level_filters::LevelFilter::TRACE)
+    }
+
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.target() == "quervant_distributed::control"
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut visitor = FieldVisitor::default();
+        event.record(&mut visitor);
+        let line = format!(
+            "{}/{}/{}",
+            event.metadata().target(),
+            visitor.event_kind.unwrap_or_default(),
+            visitor.outcome.unwrap_or_default()
+        );
+        let _ = TRACE_CAPTURE.try_with(|slot| {
+            if let Some(events) = slot.borrow().as_ref() {
+                events.lock().unwrap().push(line.clone());
+            }
+        });
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+fn install_global_capture() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(GlobalCapture);
+    });
+}
+
+struct TraceScope {
+    events: Arc<Mutex<Vec<String>>>,
+}
+
+impl TraceScope {
+    fn new() -> Self {
+        install_global_capture();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let installed = events.clone();
+        TRACE_CAPTURE.with(|slot| *slot.borrow_mut() = Some(installed));
+        Self { events }
+    }
+
+    fn lines(&self) -> Vec<String> {
+        self.events.lock().unwrap().clone()
+    }
+}
+
+impl Drop for TraceScope {
+    fn drop(&mut self) {
+        TRACE_CAPTURE.with(|slot| *slot.borrow_mut() = None);
+    }
+}
 
 #[tokio::test]
 async fn d03_trace_redaction_and_outcomes() {
+    let scope = TraceScope::new();
+
     let (model, _seed) = model_with_catalog(1);
     let connector = FakeConnector::new(model);
     bootstrap(&connector).await;
     let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
-    assert!(coord.tick().await.is_ok());
-    // The tracing target remains inert without a subscriber and no secret is
-    // carried in the typed error surface.
+    coord.tick().await.unwrap();
+    coord
+        .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+        .await
+        .unwrap();
+    coord.manage_index(id1(), policy()).await.unwrap();
+    let mut node = NodeDriver::new(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::BOTH),
+    );
+    node.tick().await.unwrap();
+    for _ in 0..4 {
+        let _ = coord.tick().await.unwrap();
+    }
+    let view = read_view(&connector).await;
+    let reader = view.managed()[0].shards()[0].readers()[0].assignment();
+    let rev = reader.assignment_revision();
+    let inc = reader.incarnation();
+    node.report(ReportRequest::new(id1(), 0, rev, inc, ReaderReport::Bootstrapping).unwrap())
+        .await
+        .unwrap();
+    node.report(
+        ReportRequest::new(
+            id1(),
+            0,
+            rev,
+            inc,
+            ReaderReport::ReportedReady {
+                generation: 7,
+                manifest_digest: [0x71; 32],
+            },
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    {
+        let captured = scope.lines();
+        for expected in [
+            "leader_acquired",
+            "desired_changed",
+            "node_registered",
+            "reader_reported",
+        ] {
+            assert!(
+                captured.iter().any(|event| event.contains(expected)),
+                "missing telemetry {expected}: {captured:?}"
+            );
+        }
+        assert!(
+            captured.iter().all(|event| !event.contains("sentinel")
+                && !event.contains("secret")
+                && !event.contains("PRIVATE")),
+            "telemetry leaked a raw secret: {captured:?}"
+        );
+        assert!(
+            captured
+                .iter()
+                .all(|event| event.starts_with("quervant_distributed::control/")),
+            "events use the exact target: {captured:?}"
+        );
+    }
+
+    // An ambiguous applied-then-lost election emits no committed leader event.
+    let before = scope.lines().len();
+    let (model2, _seed) = model_with_catalog(1);
+    let connector2 = FakeConnector::new(model2);
+    bootstrap(&connector2).await;
+    connector2.set_faults(Faults {
+        txn: Some(TxnFault::ApplyThenFail),
+        ..Faults::default()
+    });
+    let mut coord2 = CoordinatorDriver::new(connector2.clone(), CoordinatorId::new(2).unwrap());
+    assert_eq!(
+        coord2.tick().await.unwrap_err(),
+        ControlError::AmbiguousWrite
+    );
+    {
+        let captured = scope.lines();
+        let tail = &captured[before..];
+        assert!(
+            tail.iter()
+                .any(|event| event.contains("control_error/ambiguous")),
+            "ambiguous outcome is recorded as lost: {tail:?}"
+        );
+        assert!(
+            !tail.iter().any(|event| event.contains("leader_acquired")),
+            "ambiguous ack must not emit a committed event: {tail:?}"
+        );
+    }
+
+    // A no-op emits no committed state-change event.
+    let before = scope.lines().len();
+    assert_eq!(
+        coord
+            .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+            .await
+            .unwrap(),
+        ChangeOutcome::Unchanged
+    );
+    {
+        let captured = scope.lines();
+        let tail = &captured[before..];
+        assert!(
+            !tail
+                .iter()
+                .any(|event| event.contains("desired_changed/committed")),
+            "no-op must not emit a committed change: {tail:?}"
+        );
+    }
+}
+
+// ===========================================================================
+// Fault-injection and guard families (U06–U08, U13–U15).
+// ===========================================================================
+
+async fn snapshot_of(
+    connector: &FakeConnector,
+    extra_index: Option<IndexId>,
+    extra_node: Option<NodeId>,
+) -> ControlResult<super::store::Snapshot> {
+    let backend = connector.connect(0, deadline()).await.unwrap();
+    let mut store = Store::new(backend, cid(), NATIVE);
+    store.snapshot(deadline(), extra_index, extra_node).await
+}
+
+fn compare_label(compare: &ControlCompare) -> String {
+    let (kind, key) = match compare {
+        ControlCompare::VersionEq(key, _) => ("version", key),
+        ControlCompare::ModRevisionEq(key, _) => ("mod", key),
+        ControlCompare::ValueEq(key, _) => ("value", key),
+        ControlCompare::LeaseEq(key, _) => ("lease", key),
+        ControlCompare::PrefixVersionZero(key) => ("prefix", key),
+    };
+    let key = String::from_utf8_lossy(key);
+    format!("{kind}:{key}")
+}
+
+// U06 — leader lease verification and ambiguous election.
+#[tokio::test]
+async fn d03_u06_leader_lease_and_ambiguous_election() {
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    bootstrap(&connector).await;
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+
+    for (fault, expected) in [
+        (GrantFault::Error, ControlError::Unavailable),
+        (GrantFault::WrongNative, ControlError::WrongCluster),
+        (GrantFault::ZeroId, ControlError::LeaseUncertain),
+        (GrantFault::BadTtl, ControlError::LeaseUncertain),
+    ] {
+        connector.set_faults(Faults {
+            grant: Some(fault),
+            ..Faults::default()
+        });
+        assert_eq!(coord.tick().await.unwrap_err(), expected);
+        assert!(
+            model
+                .lock()
+                .unwrap()
+                .current(b"/quervant/v1/control/leader")
+                .is_none(),
+            "no leader key is attached on a failed grant"
+        );
+    }
+
+    // Applied-then-lost election: the durable election exists but is ambiguous.
+    connector.set_faults(Faults {
+        txn: Some(TxnFault::ApplyThenFail),
+        ..Faults::default()
+    });
+    assert_eq!(
+        coord.tick().await.unwrap_err(),
+        ControlError::AmbiguousWrite
+    );
     assert!(
-        !ControlError::AmbiguousWrite
-            .to_string()
-            .contains("endpoint")
+        model
+            .lock()
+            .unwrap()
+            .current(b"/quervant/v1/control/leader")
+            .is_some()
+    );
+    // A fresh tick observes the committed leader and never re-adopts it.
+    connector.set_faults(Faults::default());
+    assert_eq!(coord.tick().await.unwrap(), CoordinatorTick::Standby);
+    // After expiry a strictly higher term is elected.
+    let lease = model
+        .lock()
+        .unwrap()
+        .current(b"/quervant/v1/control/leader")
+        .unwrap()
+        .lease;
+    model.lock().unwrap().expire(lease);
+    let acquired = coord.tick().await.unwrap();
+    assert!(matches!(acquired, CoordinatorTick::Acquired { term } if term.get() >= 2));
+    // An invalid submitted reply is never a success.
+    let current_lease = model
+        .lock()
+        .unwrap()
+        .current(b"/quervant/v1/control/leader")
+        .unwrap()
+        .lease;
+    model.lock().unwrap().expire(current_lease);
+    let mut coord2 = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(3).unwrap());
+    connector.set_faults(Faults {
+        txn: Some(TxnFault::ZeroRevision),
+        ..Faults::default()
+    });
+    assert_eq!(
+        coord2.tick().await.unwrap_err(),
+        ControlError::AmbiguousWrite
+    );
+    connector.set_faults(Faults::default());
+}
+
+// U07 — explicit resignation and cancellation of a pending transaction.
+#[tokio::test]
+async fn d03_u07_resign_and_cancellation() {
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    bootstrap(&connector).await;
+    let after_bootstrap = connector.txn_calls();
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    assert!(matches!(
+        coord.tick().await.unwrap(),
+        CoordinatorTick::Acquired { .. }
+    ));
+    let term_before = model
+        .lock()
+        .unwrap()
+        .current(b"/quervant/v1/control/term")
+        .unwrap()
+        .clone();
+    let state_before = model
+        .lock()
+        .unwrap()
+        .current(b"/quervant/v1/control/state")
+        .unwrap()
+        .clone();
+    let lease = model
+        .lock()
+        .unwrap()
+        .current(b"/quervant/v1/control/leader")
+        .unwrap()
+        .lease;
+    assert_eq!(coord.resign().await.unwrap(), ChangeOutcome::Changed);
+    {
+        let raw = model.lock().unwrap();
+        assert!(raw.current(b"/quervant/v1/control/leader").is_none());
+        assert_eq!(
+            raw.current(b"/quervant/v1/control/term")
+                .unwrap()
+                .mod_revision,
+            term_before.mod_revision
+        );
+        assert_eq!(
+            raw.current(b"/quervant/v1/control/state")
+                .unwrap()
+                .mod_revision,
+            state_before.mod_revision
+        );
+        assert!(
+            raw.leases.get(&lease).is_some_and(|lease| lease.alive),
+            "no revoke"
+        );
+    }
+    assert_eq!(coord.resign().await.unwrap_err(), ControlError::NotLeader);
+    assert_eq!(
+        connector.txn_calls() - after_bootstrap,
+        2,
+        "one election and one resignation"
+    );
+
+    // Cancelling an in-flight submitted transaction drops its proof exactly once.
+    let (model2, _seed2) = model_with_catalog(1);
+    let connector2 = FakeConnector::new(model2);
+    bootstrap(&connector2).await;
+    let after_bootstrap = connector2.txn_calls();
+    connector2.set_faults(Faults {
+        txn: Some(TxnFault::Pending),
+        ..Faults::default()
+    });
+    let coord2 = CoordinatorDriver::new(connector2.clone(), CoordinatorId::new(2).unwrap());
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let handle = tokio::spawn({
+        let cancel = cancel.clone();
+        let mut coord2 = coord2;
+        async move { coord2.run(cancel).await }
+    });
+    // Wait until the in-flight transaction has actually been submitted.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while connector2.txn_calls() == after_bootstrap {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "txn never submitted"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(connector2.drops(), 0, "pending future is not dropped early");
+    cancel.cancel();
+    let joined = tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("run join")
+        .expect("run task");
+    assert!(joined.is_ok());
+    assert_eq!(
+        connector2.drops(),
+        1,
+        "pending txn future dropped exactly once"
+    );
+    let calls = connector2.calls().len();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        connector2.calls().len(),
+        calls,
+        "no detached retry after cancel"
     );
 }
+
+// U08 — exact ordered desired-write guard set.
+#[tokio::test]
+async fn d03_u08_desired_fence_full_compare_set() {
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    bootstrap(&connector).await;
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    assert!(matches!(
+        coord.tick().await.unwrap(),
+        CoordinatorTick::Acquired { .. }
+    ));
+    coord
+        .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+        .await
+        .unwrap();
+    coord
+        .configure_node(profile(2, 2, RoleMask::BOTH, 2, 2, 1))
+        .await
+        .unwrap();
+    let mut node = NodeDriver::new(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::BOTH),
+    );
+    node.tick().await.unwrap();
+    assert_eq!(
+        coord
+            .set_node_mode(NodeId::new(1).unwrap(), NodeMode::Draining)
+            .await
+            .unwrap(),
+        ChangeOutcome::Changed
+    );
+    let spec = connector
+        .calls()
+        .into_iter()
+        .rev()
+        .find_map(|call| match call {
+            Call::Txn(spec) => Some(spec),
+            _ => None,
+        })
+        .expect("desired txn");
+    let labels: Vec<String> = spec.compares.iter().map(compare_label).collect();
+    assert_eq!(
+        labels,
+        vec![
+            "mod:/quervant/v1/catalog/meta",
+            "value:/quervant/v1/catalog/meta",
+            "mod:/quervant/v1/control/term",
+            "value:/quervant/v1/control/term",
+            "mod:/quervant/v1/control/state",
+            "value:/quervant/v1/control/state",
+            "mod:/quervant/v1/control/leader",
+            "value:/quervant/v1/control/leader",
+            "lease:/quervant/v1/control/leader",
+            "mod:/quervant/v1/control/nodes/0000000000000001/epoch",
+            "mod:/quervant/v1/control/nodes/0000000000000001/live",
+            "lease:/quervant/v1/control/nodes/0000000000000001/live",
+            "version:/quervant/v1/control/nodes/0000000000000002/epoch",
+            "version:/quervant/v1/control/nodes/0000000000000002/live",
+        ]
+    );
+    assert_eq!(spec.writes.len(), 1);
+    assert!(matches!(
+        &spec.writes[0],
+        ControlWrite::Put { key, lease: None, .. } if key == b"/quervant/v1/control/state"
+    ));
+
+    let base = model.lock().unwrap().clone();
+    let check = |mutate: &dyn Fn(&mut Model)| {
+        let mut candidate = base.clone();
+        mutate(&mut candidate);
+        let revision = candidate.revision;
+        let state_revision = candidate
+            .current(b"/quervant/v1/control/state")
+            .map(|version| version.mod_revision);
+        let reply = candidate.txn(&spec).expect("model txn");
+        assert!(
+            !reply.succeeded,
+            "mutated guard must fail the prepared transaction"
+        );
+        assert_eq!(
+            candidate.revision, revision,
+            "a failed compare writes nothing"
+        );
+        assert_eq!(
+            candidate
+                .current(b"/quervant/v1/control/state")
+                .map(|v| v.mod_revision),
+            state_revision,
+            "state is untouched by a failed compare"
+        );
+    };
+    let at = base.revision + 1;
+    check(&|m| m.put_at(at, b"/quervant/v1/catalog/meta".to_vec(), vec![1], 0));
+    check(&|m| m.put_at(at, b"/quervant/v1/control/term".to_vec(), vec![2], 0));
+    check(&|m| m.put_at(at, b"/quervant/v1/control/state".to_vec(), vec![3], 0));
+    check(&|m| m.delete_at(at, b"/quervant/v1/control/leader"));
+    check(&|m| {
+        let lease = m
+            .current(b"/quervant/v1/control/nodes/0000000000000001/live")
+            .unwrap()
+            .lease;
+        m.put_at(
+            at,
+            b"/quervant/v1/control/nodes/0000000000000001/live".to_vec(),
+            vec![4],
+            lease,
+        );
+    });
+    check(&|m| {
+        m.put_at(
+            at,
+            b"/quervant/v1/control/nodes/0000000000000001/epoch".to_vec(),
+            vec![5],
+            0,
+        )
+    });
+    let _ = at;
+
+    // An externally inserted absent-node key also breaks the guard.
+    let spec_absent = connector
+        .calls()
+        .into_iter()
+        .rev()
+        .find_map(|call| match call {
+            Call::Txn(spec) => Some(spec),
+            _ => None,
+        })
+        .unwrap();
+    let mut candidate = base.clone();
+    candidate.put_at(
+        at,
+        b"/quervant/v1/control/nodes/0000000000000002/epoch".to_vec(),
+        vec![6],
+        0,
+    );
+    assert!(!candidate.txn(&spec_absent).unwrap().succeeded);
+}
+
+// U13 — pinned snapshot never falls back to a newer revision.
+#[tokio::test]
+async fn d03_u13_pinned_snapshot_no_latest_fallback() {
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    bootstrap(&connector).await;
+    let pinned = snapshot_of(&connector, None, None).await.unwrap();
+    let pinned_revision = pinned.revision;
+    assert_eq!(pinned.term.term, 0);
+    // An external writer advances the term after the anchor.
+    {
+        let mut raw = model.lock().unwrap();
+        let at = raw.revision + 1;
+        let term = codec::encode_term(&CID_BYTES, NATIVE, TermRecord { term: 1 });
+        raw.put_at(at, b"/quervant/v1/control/term".to_vec(), term, 0);
+    }
+    assert_eq!(pinned.term.term, 0, "old snapshot retains its pinned view");
+    let fresh = snapshot_of(&connector, None, None).await.unwrap();
+    assert_eq!(fresh.term.term, 1);
+    assert!(fresh.revision > pinned_revision);
+    // Compact away the pinned revision; the old view fails, the next succeeds.
+    model.lock().unwrap().compact(pinned_revision + 1);
+    assert!(
+        snapshot_of(&connector, None, None).await.is_ok(),
+        "a fresh snapshot after compaction is at the current revision"
+    );
+    let backend = connector.connect(0, deadline()).await.unwrap();
+    let mut store = Store::new(backend, cid(), NATIVE);
+    // Force a pinned read below the floor through the D02 anchor is not possible
+    // after a fresh admit; assert the model-level compaction contract instead.
+    let spec = RangeSpec::exact(b"/quervant/v1/control/term".to_vec(), Some(pinned_revision));
+    assert_eq!(
+        store.range(deadline(), spec).await.unwrap_err(),
+        ControlError::SnapshotExpired
+    );
+}
+
+// U14 — range response admission.
+#[tokio::test]
+async fn d03_u14_range_response_admission() {
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    bootstrap(&connector).await;
+    let term_key = b"/quervant/v1/control/term".to_vec();
+    let cases = [
+        (RangeFault::WrongKey, ControlError::CorruptMetadata),
+        (RangeFault::TwoPairs, ControlError::CorruptMetadata),
+        (RangeFault::More, ControlError::CorruptMetadata),
+        (RangeFault::WrongNative, ControlError::WrongCluster),
+        (RangeFault::ZeroHeader, ControlError::WrongCluster),
+        (RangeFault::InvalidMetadata, ControlError::CorruptMetadata),
+    ];
+    for (fault, expected) in cases {
+        connector.set_faults(Faults {
+            range: Some((term_key.clone(), fault)),
+            ..Faults::default()
+        });
+        assert_eq!(
+            snapshot_of(&connector, None, None).await.unwrap_err(),
+            expected,
+            "fault {fault:?}"
+        );
+    }
+    connector.set_faults(Faults::default());
+    // D02 leased meta is rejected through the real bridge.
+    {
+        let mut raw = model.lock().unwrap();
+        let lease = raw.grant(15).id;
+        let at = raw.revision + 1;
+        let meta = raw
+            .current(b"/quervant/v1/catalog/meta")
+            .unwrap()
+            .value
+            .clone();
+        raw.put_at(at, b"/quervant/v1/catalog/meta".to_vec(), meta, lease);
+    }
+    assert_eq!(
+        snapshot_of(&connector, None, None).await.unwrap_err(),
+        ControlError::CorruptMetadata
+    );
+}
+
+// U15 — control record relationships.
+#[tokio::test]
+async fn d03_u15_control_record_relationships() {
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    bootstrap(&connector).await;
+    // Term KV version must equal term+1.
+    {
+        let mut raw = model.lock().unwrap();
+        let versions = raw
+            .data
+            .get_mut(b"/quervant/v1/control/term".as_slice())
+            .unwrap();
+        versions.last_mut().unwrap().version += 1;
+    }
+    assert_eq!(
+        snapshot_of(&connector, None, None).await.unwrap_err(),
+        ControlError::CorruptMetadata
+    );
+    // Restore a fresh fixture for the remaining relationships.
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    bootstrap(&connector).await;
+    // Only one of T/S present is corruption; both absent is NotInitialized.
+    {
+        let mut raw = model.lock().unwrap();
+        let at = raw.revision + 1;
+        raw.delete_at(at, b"/quervant/v1/control/term");
+    }
+    assert_eq!(
+        snapshot_of(&connector, None, None).await.unwrap_err(),
+        ControlError::CorruptMetadata
+    );
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    bootstrap(&connector).await;
+    {
+        let mut raw = model.lock().unwrap();
+        let at = raw.revision + 1;
+        raw.delete_at(at, b"/quervant/v1/control/term");
+        raw.delete_at(at, b"/quervant/v1/control/state");
+    }
+    assert_eq!(
+        snapshot_of(&connector, None, None).await.unwrap_err(),
+        ControlError::NotInitialized
+    );
+    // Orphan control keys with no T/S are corruption, never auto-init.
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    bootstrap(&connector).await;
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    coord.tick().await.unwrap();
+    {
+        let mut raw = model.lock().unwrap();
+        let at = raw.revision + 1;
+        raw.delete_at(at, b"/quervant/v1/control/term");
+        raw.delete_at(at, b"/quervant/v1/control/state");
+    }
+    assert_eq!(
+        snapshot_of(&connector, None, None).await.unwrap_err(),
+        ControlError::CorruptMetadata
+    );
+    // Leader term must agree with the durable term.
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    bootstrap(&connector).await;
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    coord.tick().await.unwrap();
+    {
+        let mut raw = model.lock().unwrap();
+        let at = raw.revision + 1;
+        let lease = raw.current(b"/quervant/v1/control/leader").unwrap().lease;
+        let leader = LeaderRecord {
+            term: LeadershipTerm::new(2).unwrap(),
+            coordinator_id: CoordinatorId::new(1).unwrap(),
+            lease_id: lease,
+        };
+        let bytes = codec::encode_leader(&CID_BYTES, NATIVE, leader);
+        raw.put_at(at, b"/quervant/v1/control/leader".to_vec(), bytes, lease);
+    }
+    assert_eq!(
+        snapshot_of(&connector, None, None).await.unwrap_err(),
+        ControlError::CorruptMetadata
+    );
+}
+
+// Codec structural relationships that are unreachable through valid encodes.
+#[test]
+fn d03_u15_state_structure_relationships() {
+    let profile_a = profile(1, 1, RoleMask::READER, 2, 0, 1);
+    let profile_b = profile(2, 1, RoleMask::READER, 2, 0, 1);
+    let shard = |readers: Vec<ReaderRecord>| ShardRecord {
+        shard_number: 0,
+        writer: None,
+        readers,
+    };
+    let managed = |shards: Vec<ShardRecord>| ManagedRecord {
+        index_id: id1(),
+        schema_version: SchemaVersion::new(1).unwrap(),
+        schema_sha: [1; 32],
+        shard_count: u32::try_from(shards.len()).unwrap(),
+        routing_hash: 1,
+        routing_version: 1,
+        policy: policy(),
+        shards,
+    };
+    let reader = |node: u64, rev: u64| ReaderRecord {
+        node_id: NodeId::new(node).unwrap(),
+        incarnation: Incarnation::new(1).unwrap(),
+        assignment_rev: AssignmentRevision::new(rev).unwrap(),
+        mode: ReaderMode::Assign,
+    };
+    // Duplicate failure domains.
+    let duplicate_domain = StateRecord {
+        state_rev: 1,
+        last_writing_term: 1,
+        profiles: vec![
+            ProfileRecord {
+                profile: profile_a,
+                mode: NodeMode::Enabled,
+            },
+            ProfileRecord {
+                profile: profile_b,
+                mode: NodeMode::Enabled,
+            },
+        ],
+        managed: vec![managed(vec![shard(vec![reader(1, 1), reader(2, 1)])])],
+    };
+    let bytes = codec::encode_state(&CID_BYTES, NATIVE, &duplicate_domain);
+    assert_eq!(
+        codec::decode_state(&bytes, &CID_BYTES, NATIVE).unwrap_err(),
+        ControlError::CorruptMetadata
+    );
+    // Missing profile for an assignment.
+    let missing_profile = StateRecord {
+        state_rev: 1,
+        last_writing_term: 1,
+        profiles: vec![ProfileRecord {
+            profile: profile_a,
+            mode: NodeMode::Enabled,
+        }],
+        managed: vec![managed(vec![shard(vec![reader(2, 1)])])],
+    };
+    let bytes = codec::encode_state(&CID_BYTES, NATIVE, &missing_profile);
+    assert_eq!(
+        codec::decode_state(&bytes, &CID_BYTES, NATIVE).unwrap_err(),
+        ControlError::CorruptMetadata
+    );
+    // Resource overbooking.
+    let single_slot = profile(1, 1, RoleMask::READER, 1, 0, 1);
+    let overbooked = StateRecord {
+        state_rev: 1,
+        last_writing_term: 1,
+        profiles: vec![ProfileRecord {
+            profile: single_slot,
+            mode: NodeMode::Enabled,
+        }],
+        managed: vec![managed(vec![
+            shard(vec![reader(1, 1)]),
+            shard(vec![reader(1, 1)]),
+        ])],
+    };
+    let bytes = codec::encode_state(&CID_BYTES, NATIVE, &overbooked);
+    assert_eq!(
+        codec::decode_state(&bytes, &CID_BYTES, NATIVE).unwrap_err(),
+        ControlError::CorruptMetadata
+    );
+    // Shard sequence gap.
+    let mut gap = managed(vec![shard(vec![])]);
+    gap.shard_count = 2;
+    gap.shards.push(ShardRecord {
+        shard_number: 0,
+        writer: None,
+        readers: vec![],
+    });
+    let bytes = codec::encode_state(
+        &CID_BYTES,
+        NATIVE,
+        &StateRecord {
+            state_rev: 1,
+            last_writing_term: 1,
+            profiles: vec![],
+            managed: vec![gap],
+        },
+    );
+    assert_eq!(
+        codec::decode_state(&bytes, &CID_BYTES, NATIVE).unwrap_err(),
+        ControlError::CorruptMetadata
+    );
+}
+
+// ===========================================================================
+// Configuration, admission bounds and scheduler oracles (U16–U27).
+// ===========================================================================
+
+fn wide_profile(
+    id: u64,
+    domain: u32,
+    roles: RoleMask,
+    reader: u8,
+    writer: u8,
+    boot: u8,
+) -> NodeProfile {
+    NodeProfile::new(
+        NodeId::new(id).unwrap(),
+        FailureDomain::new(domain).unwrap(),
+        roles,
+        NodeCapacity::new(reader, writer, boot, 64, 64).unwrap(),
+    )
+    .unwrap()
+}
+
+// U16 — configuration and admin CAS semantics.
+#[tokio::test]
+async fn d03_u16_configuration_and_admin_cas() {
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    bootstrap(&connector).await;
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    coord.tick().await.unwrap();
+    assert_eq!(
+        coord
+            .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+            .await
+            .unwrap(),
+        ChangeOutcome::Changed
+    );
+    assert_eq!(
+        coord
+            .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+            .await
+            .unwrap(),
+        ChangeOutcome::Unchanged
+    );
+    assert_eq!(
+        coord
+            .configure_node(profile(1, 1, RoleMask::BOTH, 3, 2, 1))
+            .await
+            .unwrap_err(),
+        ControlError::InvalidInput
+    );
+    // Fill the node inventory to the admitted maximum.
+    for id in 2..=16u64 {
+        assert_eq!(
+            coord
+                .configure_node(wide_profile(id, id as u32, RoleMask::READER, 2, 0, 1))
+                .await
+                .unwrap(),
+            ChangeOutcome::Changed
+        );
+    }
+    assert_eq!(
+        coord
+            .configure_node(wide_profile(17, 17, RoleMask::READER, 2, 0, 1))
+            .await
+            .unwrap_err(),
+        ControlError::LimitExceeded
+    );
+    // Mode transitions are separate from immutable capacity.
+    assert_eq!(
+        coord
+            .set_node_mode(NodeId::new(1).unwrap(), NodeMode::Draining)
+            .await
+            .unwrap(),
+        ChangeOutcome::Changed
+    );
+    assert_eq!(
+        coord
+            .set_node_mode(NodeId::new(1).unwrap(), NodeMode::Draining)
+            .await
+            .unwrap(),
+        ChangeOutcome::Unchanged
+    );
+    assert_eq!(
+        coord
+            .set_node_mode(NodeId::new(1).unwrap(), NodeMode::Enabled)
+            .await
+            .unwrap(),
+        ChangeOutcome::Changed
+    );
+    assert_eq!(
+        coord
+            .set_node_mode(NodeId::new(99).unwrap(), NodeMode::Draining)
+            .await
+            .unwrap_err(),
+        ControlError::NotFound
+    );
+    // An inactive coordinator cannot mutate.
+    let mut inactive = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(2).unwrap());
+    assert_eq!(
+        inactive
+            .configure_node(wide_profile(20, 20, RoleMask::READER, 1, 0, 1))
+            .await
+            .unwrap_err(),
+        ControlError::NotLeader
+    );
+}
+
+#[tokio::test]
+async fn d03_u16_orphan_node_keys_fail_closed() {
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    bootstrap(&connector).await;
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    coord.tick().await.unwrap();
+    {
+        let mut raw = model.lock().unwrap();
+        let at = raw.revision + 1;
+        let epoch = codec::encode_epoch(
+            &CID_BYTES,
+            NATIVE,
+            EpochRecord {
+                node_id: NodeId::new(30).unwrap(),
+                incarnation: Incarnation::new(1).unwrap(),
+            },
+        );
+        raw.put_at(at, epoch_key(NodeId::new(30).unwrap()), epoch, 0);
+    }
+    assert_eq!(
+        coord
+            .configure_node(wide_profile(30, 30, RoleMask::READER, 1, 0, 1))
+            .await
+            .unwrap_err(),
+        ControlError::CorruptMetadata
+    );
+}
+
+// Seed multiple valid D02 indexes with sequential catalog versions.
+fn seed_indexes(model: &mut Model, specs: &[(u64, u32)]) -> Vec<(IndexId, [u8; 32])> {
+    let descriptor = SchemaDescriptor::from_schema(&simple_schema()).unwrap();
+    let sha = *descriptor.sha();
+    let mut base = 1i64;
+    let mut meta0 = Vec::new();
+    meta0.extend_from_slice(&CID_BYTES);
+    meta0.extend_from_slice(&NATIVE.to_be_bytes());
+    meta0.extend_from_slice(&1u64.to_be_bytes());
+    meta0.extend_from_slice(&0u64.to_be_bytes());
+    model.put_at(base, meta_key(), qcat(1, &meta0), 0);
+    let mut out = Vec::new();
+    for (ordinal, (id, count)) in specs.iter().enumerate() {
+        let catalog_version = ordinal as u64 + 1;
+        base += 1;
+        let mut meta = Vec::new();
+        meta.extend_from_slice(&CID_BYTES);
+        meta.extend_from_slice(&NATIVE.to_be_bytes());
+        meta.extend_from_slice(&(id + 1).to_be_bytes());
+        meta.extend_from_slice(&catalog_version.to_be_bytes());
+        model.put_at(base, meta_key(), qcat(1, &meta), 0);
+        let index_name = format!("index{ordinal}");
+        let name_bytes = index_name.as_bytes();
+        let mut index = Vec::new();
+        index.extend_from_slice(&CID_BYTES);
+        index.extend_from_slice(&id.to_be_bytes());
+        index.push(u8::try_from(name_bytes.len()).unwrap());
+        index.extend_from_slice(name_bytes);
+        index.push(1);
+        index.extend_from_slice(&catalog_version.to_be_bytes());
+        index.extend_from_slice(&1u64.to_be_bytes());
+        index.extend_from_slice(&sha);
+        index.extend_from_slice(&count.to_be_bytes());
+        index.extend_from_slice(&1u16.to_be_bytes());
+        index.extend_from_slice(&1u64.to_be_bytes());
+        model.put_at(base, index_key(*id), qcat(2, &index), 0);
+        let mut name_body = Vec::new();
+        name_body.extend_from_slice(&CID_BYTES);
+        name_body.push(u8::try_from(name_bytes.len()).unwrap());
+        name_body.extend_from_slice(name_bytes);
+        name_body.extend_from_slice(&id.to_be_bytes());
+        model.put_at(base, name_key(&index_name), qcat(3, &name_body), 0);
+        let bytes = descriptor.bytes();
+        let mut schema_body = Vec::new();
+        schema_body.extend_from_slice(&CID_BYTES);
+        schema_body.extend_from_slice(&id.to_be_bytes());
+        schema_body.extend_from_slice(&1u64.to_be_bytes());
+        schema_body.extend_from_slice(&u32::try_from(bytes.len()).unwrap().to_be_bytes());
+        schema_body.extend_from_slice(bytes);
+        schema_body.extend_from_slice(&sha);
+        model.put_at(base, schema_key(*id, 1), qcat(4, &schema_body), 0);
+        out.push((IndexId::new(*id).unwrap(), sha));
+    }
+    out
+}
+
+// U17 — manage admission bounds and catalog identity.
+#[tokio::test]
+async fn d03_u17_manage_bounds_and_catalog_identity() {
+    // A single D02 index beyond the control-plane shard bound is rejected whole.
+    let (model, _seed) = model_with_catalog(1024);
+    let connector = FakeConnector::new(model);
+    bootstrap(&connector).await;
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    coord.tick().await.unwrap();
+    assert_eq!(
+        coord.manage_index(id1(), policy()).await.unwrap_err(),
+        ControlError::LimitExceeded
+    );
+    // 128 total shards are accepted; the next index is rejected atomically.
+    let mut model = Model::new();
+    let indexes = seed_indexes(&mut model, &[(1, 64), (2, 64), (3, 1)]);
+    let connector = FakeConnector::new(Arc::new(Mutex::new(model)));
+    bootstrap(&connector).await;
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    coord.tick().await.unwrap();
+    assert_eq!(
+        coord.manage_index(indexes[0].0, policy()).await.unwrap(),
+        ChangeOutcome::Changed
+    );
+    assert_eq!(
+        coord.manage_index(indexes[1].0, policy()).await.unwrap(),
+        ChangeOutcome::Changed
+    );
+    assert_eq!(
+        coord
+            .manage_index(indexes[2].0, policy())
+            .await
+            .unwrap_err(),
+        ControlError::LimitExceeded
+    );
+    // The rejected index is not partially truncated.
+    assert_eq!(
+        coord
+            .manage_index(indexes[2].0, policy())
+            .await
+            .unwrap_err(),
+        ControlError::LimitExceeded
+    );
+}
+
+// A deleted tombstone is invalid for manage.
+fn seed_deleted_index(model: &mut Model, id: u64) -> IndexId {
+    let descriptor = SchemaDescriptor::from_schema(&simple_schema()).unwrap();
+    let sha = *descriptor.sha();
+    let mut meta0 = Vec::new();
+    meta0.extend_from_slice(&CID_BYTES);
+    meta0.extend_from_slice(&NATIVE.to_be_bytes());
+    meta0.extend_from_slice(&1u64.to_be_bytes());
+    meta0.extend_from_slice(&0u64.to_be_bytes());
+    model.put_at(1, meta_key(), qcat(1, &meta0), 0);
+    let mut meta = Vec::new();
+    meta.extend_from_slice(&CID_BYTES);
+    meta.extend_from_slice(&NATIVE.to_be_bytes());
+    meta.extend_from_slice(&(id + 1).to_be_bytes());
+    meta.extend_from_slice(&1u64.to_be_bytes());
+    model.put_at(2, meta_key(), qcat(1, &meta), 0);
+    let mut index = Vec::new();
+    index.extend_from_slice(&CID_BYTES);
+    index.extend_from_slice(&id.to_be_bytes());
+    index.push(5);
+    index.extend_from_slice(b"deadx");
+    index.push(3); // Deleted
+    index.extend_from_slice(&1u64.to_be_bytes());
+    index.extend_from_slice(&1u64.to_be_bytes());
+    index.extend_from_slice(&sha);
+    index.extend_from_slice(&1u32.to_be_bytes());
+    index.extend_from_slice(&1u16.to_be_bytes());
+    index.extend_from_slice(&1u64.to_be_bytes());
+    model.put_at(2, index_key(id), qcat(2, &index), 0);
+    let bytes = descriptor.bytes();
+    let mut schema_body = Vec::new();
+    schema_body.extend_from_slice(&CID_BYTES);
+    schema_body.extend_from_slice(&id.to_be_bytes());
+    schema_body.extend_from_slice(&1u64.to_be_bytes());
+    schema_body.extend_from_slice(&u32::try_from(bytes.len()).unwrap().to_be_bytes());
+    schema_body.extend_from_slice(bytes);
+    schema_body.extend_from_slice(&sha);
+    model.put_at(2, schema_key(id, 1), qcat(4, &schema_body), 0);
+    IndexId::new(id).unwrap()
+}
+
+#[tokio::test]
+async fn d03_u17_manage_deleted_and_missing() {
+    let mut model = Model::new();
+    let deleted = seed_deleted_index(&mut model, 1);
+    let connector = FakeConnector::new(Arc::new(Mutex::new(model)));
+    bootstrap(&connector).await;
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    coord.tick().await.unwrap();
+    assert_eq!(
+        coord.manage_index(deleted, policy()).await.unwrap_err(),
+        ControlError::InvalidLifecycle
+    );
+    assert_eq!(
+        coord
+            .manage_index(IndexId::new(9).unwrap(), policy())
+            .await
+            .unwrap_err(),
+        ControlError::NotFound
+    );
+}
+
+// U21 — bootstrap pending and per-node boot budgets.
+#[tokio::test]
+async fn d03_u21_bootstrap_pending_budget() {
+    let (model, _seed) = model_with_catalog(3);
+    let connector = FakeConnector::new(model);
+    bootstrap(&connector).await;
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    coord.tick().await.unwrap();
+    for id in 1..=3u64 {
+        coord
+            .configure_node(wide_profile(id, id as u32, RoleMask::READER, 3, 0, 2))
+            .await
+            .unwrap();
+    }
+    coord.manage_index(id1(), policy()).await.unwrap();
+    let mut nodes: Vec<NodeDriver<FakeConnector>> = (0..3)
+        .map(|index| {
+            NodeDriver::new(
+                connector.clone(),
+                NodeId::new(index as u64 + 1).unwrap(),
+                advert(RoleMask::READER),
+            )
+        })
+        .collect();
+    for node in &mut nodes {
+        node.tick().await.unwrap();
+    }
+    drive_ready(&mut coord, 12).await;
+    let view = read_view(&connector).await;
+    let mut pending = 0;
+    for managed in view.managed() {
+        for shard in managed.shards() {
+            pending += shard
+                .readers()
+                .iter()
+                .filter(|reader| {
+                    reader.desired_mode() == ReaderMode::Assign
+                        && !matches!(reader.observed(), ObservedReader::ReportedReady { .. })
+                })
+                .count();
+        }
+    }
+    assert_eq!(pending as u32, super::types::MAX_PENDING_BOOTSTRAP);
+    // A single node with boot_slots=1 hosts at most one bootstrapping reader.
+    let (model, _seed) = model_with_catalog(2);
+    let connector = FakeConnector::new(model);
+    bootstrap(&connector).await;
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    coord.tick().await.unwrap();
+    coord
+        .configure_node(wide_profile(1, 1, RoleMask::READER, 3, 0, 1))
+        .await
+        .unwrap();
+    coord.manage_index(id1(), policy()).await.unwrap();
+    let mut node = NodeDriver::new(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::READER),
+    );
+    node.tick().await.unwrap();
+    drive_ready(&mut coord, 10).await;
+    let view = read_view(&connector).await;
+    let placed: usize = view
+        .managed()
+        .iter()
+        .flat_map(|managed| managed.shards())
+        .map(|shard| shard.readers().len())
+        .sum();
+    assert_eq!(
+        placed, 1,
+        "per-node bootstrap slots bound the pending readers"
+    );
+}
+
+async fn drive_ready(coord: &mut CoordinatorDriver<FakeConnector>, max: usize) {
+    for _ in 0..max {
+        match coord.tick().await {
+            Ok(CoordinatorTick::Stable { .. }) => return,
+            Ok(_) => {}
+            Err(
+                ControlError::Unavailable
+                | ControlError::Deadline
+                | ControlError::Conflict
+                | ControlError::SnapshotExpired
+                | ControlError::AmbiguousWrite
+                | ControlError::LeaseUncertain
+                | ControlError::LeaseLost
+                | ControlError::NotLeader,
+            ) => {}
+            Err(other) => panic!("unexpected tick error: {other:?}"),
+        }
+    }
+}
+
+// U22 — deterministic candidate ordering and tie-breaks.
+#[tokio::test]
+async fn d03_u22_deterministic_candidate_ties() {
+    for order in [[1u64, 2, 3], [3, 2, 1], [2, 1, 3]] {
+        let (model, _seed) = model_with_catalog(1);
+        let connector = FakeConnector::new(model);
+        bootstrap(&connector).await;
+        let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+        coord.tick().await.unwrap();
+        for id in order {
+            coord
+                .configure_node(profile(id, id as u32, RoleMask::BOTH, 2, 2, 1))
+                .await
+                .unwrap();
+        }
+        coord.manage_index(id1(), policy()).await.unwrap();
+        let mut nodes: Vec<NodeDriver<FakeConnector>> = (0..3)
+            .map(|index| {
+                NodeDriver::new(
+                    connector.clone(),
+                    NodeId::new(index as u64 + 1).unwrap(),
+                    advert(RoleMask::BOTH),
+                )
+            })
+            .collect();
+        for node in &mut nodes {
+            node.tick().await.unwrap();
+        }
+        let _ = coord.tick().await.unwrap();
+        let view = read_view(&connector).await;
+        assert_eq!(
+            view.managed()[0].shards()[0]
+                .writer()
+                .unwrap()
+                .node_id()
+                .get(),
+            1,
+            "id tie-break is independent of configuration order {order:?}"
+        );
+    }
+
+    // Used-slot scoring: an already-loaded node loses to a free node.
+    let (model, _seed) = model_with_catalog(2);
+    let connector = FakeConnector::new(model);
+    bootstrap(&connector).await;
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    coord.tick().await.unwrap();
+    coord
+        .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+        .await
+        .unwrap();
+    coord
+        .configure_node(profile(2, 2, RoleMask::BOTH, 2, 2, 1))
+        .await
+        .unwrap();
+    coord.manage_index(id1(), policy()).await.unwrap();
+    let mut nodes: Vec<NodeDriver<FakeConnector>> = (0..2)
+        .map(|index| {
+            NodeDriver::new(
+                connector.clone(),
+                NodeId::new(index as u64 + 1).unwrap(),
+                advert(RoleMask::BOTH),
+            )
+        })
+        .collect();
+    for node in &mut nodes {
+        node.tick().await.unwrap();
+    }
+    for _ in 0..4 {
+        let _ = coord.tick().await.unwrap();
+    }
+    let view = read_view(&connector).await;
+    // Writers for shard 0 and shard 1 must land on different nodes.
+    let writers: Vec<u64> = view.managed()[0]
+        .shards()
+        .iter()
+        .filter_map(|shard| shard.writer().map(|writer| writer.node_id().get()))
+        .collect();
+    assert_eq!(writers, vec![1, 2]);
+}
+
+// U23 — finite independent scheduler candidate oracle.
+fn synthetic_pair(key: Vec<u8>, value: Vec<u8>) -> KvPair {
+    KvPair {
+        key,
+        value,
+        create_revision: 1,
+        mod_revision: 1,
+        version: 1,
+        lease: 0,
+    }
+}
+
+fn synthetic_snapshot(
+    state: StateRecord,
+    live: &BTreeMap<u64, u32>,
+    reports: &[(u64, u32, u64, u64)],
+) -> super::store::Snapshot {
+    let guard = crate::catalog::store::ControlCatalogGuard {
+        view: crate::catalog::CatalogView::new(
+            cid(),
+            NATIVE,
+            1,
+            crate::catalog::CatalogVersion::new(0),
+        )
+        .unwrap(),
+        meta_bytes: vec![1],
+        meta_mod_revision: 1,
+    };
+    let term = TermRecord { term: 1 };
+    let term_pair = synthetic_pair(
+        b"/quervant/v1/control/term".to_vec(),
+        codec::encode_term(&CID_BYTES, NATIVE, term),
+    );
+    let state_pair = synthetic_pair(
+        b"/quervant/v1/control/state".to_vec(),
+        codec::encode_state(&CID_BYTES, NATIVE, &state),
+    );
+    let mut nodes = BTreeMap::new();
+    for profile in &state.profiles {
+        let node = profile.profile.node_id();
+        let epoch_record = EpochRecord {
+            node_id: node,
+            incarnation: Incarnation::new(1).unwrap(),
+        };
+        let epoch = Some(epoch_record);
+        let live_record = live.get(&node.get()).map(|_| {
+            let mut stored = Vec::new();
+            for (index, shard, rev, generation) in reports {
+                if *index != 1 {
+                    continue;
+                }
+                stored.push(StoredReport {
+                    index_id: id1(),
+                    shard: *shard,
+                    assignment_rev: AssignmentRevision::new(*rev).unwrap(),
+                    report: ReaderReport::ReportedReady {
+                        generation: *generation,
+                        manifest_digest: [0x71; 32],
+                    },
+                });
+            }
+            stored.sort_by_key(StoredReport::order_key);
+            LiveRecord {
+                node_id: node,
+                incarnation: Incarnation::new(1).unwrap(),
+                lease_id: 100 + i64::try_from(node.get()).unwrap(),
+                report_seq: 1,
+                advert: Advertisement::new(profile.profile.roles(), 1, 0).unwrap(),
+                reports: stored,
+            }
+        });
+        let live_pair = live_record.as_ref().map(|live| {
+            synthetic_pair(live_key(node), codec::encode_live(&CID_BYTES, NATIVE, live))
+        });
+        nodes.insert(
+            node,
+            NodeObs {
+                epoch_pair: Some(synthetic_pair(
+                    epoch_key(node),
+                    codec::encode_epoch(&CID_BYTES, NATIVE, epoch_record),
+                )),
+                live_pair,
+                epoch,
+                live: live_record,
+            },
+        );
+    }
+    super::store::Snapshot {
+        cluster_id: cid(),
+        guard,
+        revision: 1,
+        term_pair,
+        state_pair,
+        leader_pair: None,
+        term,
+        state,
+        leader: None,
+        nodes,
+        catalog_entries: {
+            let mut entries = BTreeMap::new();
+            entries.insert(
+                id1(),
+                Some(IndexMetadata {
+                    cluster_id: cid(),
+                    index_id: id1(),
+                    name: IndexName::new("alpha").unwrap(),
+                    lifecycle: IndexLifecycle::Creating,
+                    entry_version: EntryVersion::new(1).unwrap(),
+                    schema_version: SchemaVersion::new(1).unwrap(),
+                    schema_sha: [1; 32],
+                    routing: RoutingTopology::new(1).unwrap(),
+                }),
+            );
+            entries
+        },
+    }
+}
+
+fn oracle_select_reader(
+    profiles: &[NodeProfile],
+    live: &BTreeMap<u64, u32>,
+    existing: Option<u64>,
+    policy: PlacementPolicy,
+) -> Option<u64> {
+    let mut used: BTreeMap<u64, (u32, u32, u64, u64)> = BTreeMap::new();
+    if let Some(existing) = existing {
+        let entry = used.entry(existing).or_default();
+        entry.1 += 1;
+        entry.2 += u64::from(policy.reader_mem());
+        entry.3 += u64::from(policy.reader_disk());
+    }
+    let existing_domain = existing.and_then(|node| {
+        profiles
+            .iter()
+            .find(|profile| profile.node_id().get() == node)
+            .map(|profile| profile.domain().get())
+    });
+    let mut best: Option<((u32, u64, u64, u64), u64)> = None;
+    for profile in profiles {
+        let node = profile.node_id().get();
+        if !profile.roles().has_reader() || !live.contains_key(&node) {
+            continue;
+        }
+        let capacity = profile.capacity();
+        let current = used.get(&node).copied().unwrap_or_default();
+        if current.1 + 1 > u32::from(capacity.reader_slots())
+            || current.2 + u64::from(policy.reader_mem()) > u64::from(capacity.memory_units())
+            || current.3 + u64::from(policy.reader_disk()) > u64::from(capacity.disk_units())
+        {
+            continue;
+        }
+        if existing_domain == Some(profile.domain().get()) {
+            continue;
+        }
+        let score = (current.0 + current.1, current.2, current.3, node);
+        if best
+            .as_ref()
+            .is_none_or(|(best_score, _)| score < *best_score)
+        {
+            best = Some((score, node));
+        }
+    }
+    best.map(|(_, node)| node)
+}
+
+#[test]
+fn d03_u23_finite_small_scheduler_oracle() {
+    use super::scheduler::{Role, select_candidate};
+    let domain_sets = [[1u32, 1, 2], [1, 2, 3]];
+    let role_sets = [
+        [RoleMask::BOTH, RoleMask::BOTH, RoleMask::BOTH],
+        [RoleMask::READER, RoleMask::BOTH, RoleMask::WRITER],
+        [RoleMask::WRITER, RoleMask::READER, RoleMask::BOTH],
+        [RoleMask::READER, RoleMask::READER, RoleMask::READER],
+    ];
+    let capacity_sets = [(1u8, 1u8, 1u8), (1, 2, 1), (2, 1, 2)];
+    let mut valid = 0usize;
+    let mut compared = 0usize;
+    for domains in domain_sets {
+        for live_mask in 0u8..8 {
+            for roles in role_sets {
+                for (reader_slots, writer_slots, boot) in capacity_sets {
+                    for existing in [None, Some(1u64), Some(2), Some(3)] {
+                        if let Some(node) = existing {
+                            let index = usize::try_from(node - 1).unwrap();
+                            if !roles[index].has_reader() {
+                                continue;
+                            }
+                        }
+                        let mut profiles = Vec::new();
+                        for index in 0..3 {
+                            let roles_for_node = roles[index];
+                            let reader = if roles_for_node.has_reader() {
+                                reader_slots
+                            } else {
+                                0
+                            };
+                            let writer = if roles_for_node.has_writer() {
+                                writer_slots
+                            } else {
+                                0
+                            };
+                            let boot_slots = if roles_for_node.has_reader() { boot } else { 0 };
+                            profiles.push(
+                                NodeProfile::new(
+                                    NodeId::new(index as u64 + 1).unwrap(),
+                                    FailureDomain::new(domains[index]).unwrap(),
+                                    roles_for_node,
+                                    NodeCapacity::new(reader, writer, boot_slots, 12, 16).unwrap(),
+                                )
+                                .unwrap(),
+                            );
+                        }
+                        let mut live = BTreeMap::new();
+                        for index in 0..3 {
+                            if live_mask & (1 << index) != 0 {
+                                live.insert(index as u64 + 1, 1);
+                            }
+                        }
+                        let policy = PlacementPolicy::new(2, 2, 3, 3, 4).unwrap();
+                        let mut readers = Vec::new();
+                        if let Some(node) = existing {
+                            readers.push(ReaderRecord {
+                                node_id: NodeId::new(node).unwrap(),
+                                incarnation: Incarnation::new(1).unwrap(),
+                                assignment_rev: AssignmentRevision::new(1).unwrap(),
+                                mode: ReaderMode::Assign,
+                            });
+                        }
+                        let state = StateRecord {
+                            state_rev: 1,
+                            last_writing_term: 1,
+                            profiles: profiles
+                                .iter()
+                                .map(|profile| ProfileRecord {
+                                    profile: *profile,
+                                    mode: NodeMode::Enabled,
+                                })
+                                .collect(),
+                            managed: vec![ManagedRecord {
+                                index_id: id1(),
+                                schema_version: SchemaVersion::new(1).unwrap(),
+                                schema_sha: [1; 32],
+                                shard_count: 1,
+                                routing_hash: 1,
+                                routing_version: 1,
+                                policy,
+                                shards: vec![ShardRecord {
+                                    shard_number: 0,
+                                    writer: None,
+                                    readers,
+                                }],
+                            }],
+                        };
+                        let snapshot = synthetic_snapshot(state, &live, &[]);
+                        let managed = &snapshot.state.managed[0];
+                        let shard = &managed.shards[0];
+                        let actual =
+                            select_candidate(&snapshot, managed, shard, Role::Reader, false)
+                                .map(|(node, _)| node.get());
+                        let expected = oracle_select_reader(&profiles, &live, existing, policy);
+                        assert_eq!(
+                            actual,
+                            expected,
+                            "domains={domains:?} live={live_mask} roles={roles:?}                              caps={:?} existing={existing:?}",
+                            (reader_slots, writer_slots, boot)
+                        );
+                        compared += 1;
+                        if actual.is_some() {
+                            valid += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(compared >= 768 - 200, "compared={compared}");
+    assert!(valid >= 100, "valid={valid}");
+    println!("d03_u23 compared={compared} valid={valid}");
+}
+
+// U26 — replacement cancellation and writer-intent transitions.
+#[test]
+fn d03_u26_drain_cancellation_and_writer_intent() {
+    use super::scheduler::{Step, choose_step};
+    // Two Assign readers over target=1 after an old node is re-enabled: the
+    // deterministic highest node id is marked Drain only with matching reports.
+    let profiles = vec![
+        ProfileRecord {
+            profile: profile(1, 1, RoleMask::READER, 2, 0, 1),
+            mode: NodeMode::Enabled,
+        },
+        ProfileRecord {
+            profile: profile(2, 2, RoleMask::READER, 2, 0, 1),
+            mode: NodeMode::Enabled,
+        },
+    ];
+    let readers = vec![
+        ReaderRecord {
+            node_id: NodeId::new(1).unwrap(),
+            incarnation: Incarnation::new(1).unwrap(),
+            assignment_rev: AssignmentRevision::new(1).unwrap(),
+            mode: ReaderMode::Assign,
+        },
+        ReaderRecord {
+            node_id: NodeId::new(2).unwrap(),
+            incarnation: Incarnation::new(1).unwrap(),
+            assignment_rev: AssignmentRevision::new(2).unwrap(),
+            mode: ReaderMode::Assign,
+        },
+    ];
+    let state = StateRecord {
+        state_rev: 2,
+        last_writing_term: 1,
+        profiles: profiles.clone(),
+        managed: vec![ManagedRecord {
+            index_id: id1(),
+            schema_version: SchemaVersion::new(1).unwrap(),
+            schema_sha: [1; 32],
+            shard_count: 1,
+            routing_hash: 1,
+            routing_version: 1,
+            policy: policy_one(),
+            shards: vec![ShardRecord {
+                shard_number: 0,
+                writer: None,
+                readers,
+            }],
+        }],
+    };
+    let mut live = BTreeMap::new();
+    live.insert(1u64, 1u32);
+    live.insert(2u64, 1u32);
+    let reports = [(1u64, 0u32, 1u64, 7u64), (1, 0, 2, 7)];
+    let snapshot = synthetic_snapshot(state.clone(), &live, &reports);
+    assert!(matches!(
+        choose_step(&snapshot).unwrap(),
+        Some(Step::MarkDrain { node, .. }) if node.get() == 2
+    ));
+    // Without matching reports the extra reader is retained.
+    let snapshot = synthetic_snapshot(state, &live, &[]);
+    assert!(choose_step(&snapshot).unwrap().is_none());
+
+    // A draining writer with no eligible alternative is removed (intent only).
+    let state = StateRecord {
+        state_rev: 1,
+        last_writing_term: 1,
+        profiles: vec![ProfileRecord {
+            profile: profile(1, 1, RoleMask::WRITER, 0, 1, 0),
+            mode: NodeMode::Draining,
+        }],
+        managed: vec![ManagedRecord {
+            index_id: id1(),
+            schema_version: SchemaVersion::new(1).unwrap(),
+            schema_sha: [1; 32],
+            shard_count: 1,
+            routing_hash: 1,
+            routing_version: 1,
+            policy: policy_one(),
+            shards: vec![ShardRecord {
+                shard_number: 0,
+                writer: Some(WriterRecord {
+                    node_id: NodeId::new(1).unwrap(),
+                    incarnation: Incarnation::new(1).unwrap(),
+                    assignment_rev: AssignmentRevision::new(1).unwrap(),
+                }),
+                readers: vec![],
+            }],
+        }],
+    };
+    let mut live = BTreeMap::new();
+    live.insert(1u64, 1u32);
+    let snapshot = synthetic_snapshot(state, &live, &[]);
+    assert!(matches!(
+        choose_step(&snapshot).unwrap(),
+        Some(Step::RemoveWriter { .. })
+    ));
+}
+
+// U27 — observational diagnostics never claim data-plane readiness.
+#[test]
+fn d03_u27_membership_and_stale_observations() {
+    let profiles = vec![ProfileRecord {
+        profile: profile(1, 1, RoleMask::BOTH, 2, 2, 1),
+        mode: NodeMode::Enabled,
+    }];
+    let base = |readers: Vec<ReaderRecord>, writer: Option<WriterRecord>| StateRecord {
+        state_rev: 2,
+        last_writing_term: 1,
+        profiles: profiles.clone(),
+        managed: vec![ManagedRecord {
+            index_id: id1(),
+            schema_version: SchemaVersion::new(1).unwrap(),
+            schema_sha: [1; 32],
+            shard_count: 1,
+            routing_hash: 1,
+            routing_version: 1,
+            policy: policy(),
+            shards: vec![ShardRecord {
+                shard_number: 0,
+                writer,
+                readers,
+            }],
+        }],
+    };
+    let mut live = BTreeMap::new();
+    live.insert(1u64, 1u32);
+    // Missing writer and under-target readers.
+    let snapshot = synthetic_snapshot(base(vec![], None), &live, &[]);
+    let view = snapshot.to_view().unwrap();
+    let diagnostics = view.managed()[0].shards()[0].diagnostics();
+    assert!(diagnostics.contains(&Diagnostic::MissingWriterIntent));
+    assert!(diagnostics.contains(&Diagnostic::UnderTargetReaders));
+    // Missing live membership makes a present writer ineligible.
+    let writer = Some(WriterRecord {
+        node_id: NodeId::new(1).unwrap(),
+        incarnation: Incarnation::new(1).unwrap(),
+        assignment_rev: AssignmentRevision::new(1).unwrap(),
+    });
+    let snapshot = synthetic_snapshot(base(vec![], writer), &BTreeMap::new(), &[]);
+    let view = snapshot.to_view().unwrap();
+    assert!(
+        view.managed()[0].shards()[0]
+            .diagnostics()
+            .contains(&Diagnostic::WriterIntentIneligible)
+    );
+    // A stale incarnation (live inc2) is an observation, not corruption.
+    let stale_reader = ReaderRecord {
+        node_id: NodeId::new(1).unwrap(),
+        incarnation: Incarnation::new(1).unwrap(),
+        assignment_rev: AssignmentRevision::new(1).unwrap(),
+        mode: ReaderMode::Assign,
+    };
+    let snapshot = synthetic_snapshot(base(vec![stale_reader], None), &live, &[]);
+    // Rewrite the live incarnation to 2 while the assignment stays at 1.
+    let mut snapshot = snapshot;
+    if let Some(obs) = snapshot.nodes.get_mut(&NodeId::new(1).unwrap()) {
+        let live_record = obs.live.as_mut().unwrap();
+        live_record.incarnation = Incarnation::new(2).unwrap();
+        obs.epoch.as_mut().unwrap().incarnation = Incarnation::new(2).unwrap();
+        obs.live_pair = Some(synthetic_pair(
+            live_key(NodeId::new(1).unwrap()),
+            codec::encode_live(&CID_BYTES, NATIVE, live_record),
+        ));
+    }
+    let view = snapshot.to_view().unwrap();
+    assert_eq!(
+        view.managed()[0].shards()[0].readers()[0].observed(),
+        ObservedReader::NotObserved
+    );
+    assert!(
+        view.managed()[0].shards()[0]
+            .diagnostics()
+            .contains(&Diagnostic::WaitingForReports)
+    );
+    // Catalog invalidation is explicit.
+    let snapshot = synthetic_snapshot(base(vec![], None), &live, &[]);
+    let mut snapshot = snapshot;
+    snapshot.catalog_entries.insert(id1(), None);
+    let view = snapshot.to_view().unwrap();
+    assert!(!view.managed()[0].catalog_current());
+    assert_eq!(
+        view.managed()[0].shards()[0].diagnostics(),
+        &[Diagnostic::CatalogInvalidated]
+    );
+}
+
+// ===========================================================================
+// Local session budget, renewal outcomes and pending-future ownership (U29/U32).
+// ===========================================================================
+
+#[tokio::test(start_paused = true)]
+async fn d03_u29_session_local_budget_and_renewal() {
+    // Advance past the local valid_until: no renewal or write is attempted.
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    bootstrap(&connector).await;
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    assert!(matches!(
+        coord.tick().await.unwrap(),
+        CoordinatorTick::Acquired { .. }
+    ));
+    tokio::time::advance(Duration::from_secs(13)).await;
+    let calls = connector.calls().len();
+    assert_eq!(coord.tick().await.unwrap_err(), ControlError::LeaseLost);
+    assert_eq!(
+        connector.calls().len(),
+        calls,
+        "no renewal after local expiry"
+    );
+    assert!(
+        model
+            .lock()
+            .unwrap()
+            .current(b"/quervant/v1/control/leader")
+            .is_some(),
+        "the server key is untouched by local expiry"
+    );
+
+    for (fault, expected) in [
+        (RenewFault::Error, ControlError::LeaseUncertain),
+        (RenewFault::WrongNative, ControlError::WrongCluster),
+        (RenewFault::ZeroTtl, ControlError::LeaseUncertain),
+    ] {
+        let (model, _seed) = model_with_catalog(1);
+        let connector = FakeConnector::new(model.clone());
+        bootstrap(&connector).await;
+        let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+        coord.tick().await.unwrap();
+        connector.set_faults(Faults {
+            renew: Some(fault),
+            ..Faults::default()
+        });
+        assert_eq!(
+            coord.tick().await.unwrap_err(),
+            expected,
+            "renew fault {fault:?}"
+        );
+        // The local proof is dropped; a healthy tick cannot re-adopt the key.
+        connector.set_faults(Faults::default());
+        assert_eq!(coord.tick().await.unwrap(), CoordinatorTick::Standby);
+        assert!(
+            model
+                .lock()
+                .unwrap()
+                .current(b"/quervant/v1/control/leader")
+                .is_some()
+        );
+    }
+}
+
+#[tokio::test]
+async fn d03_u32_pending_future_ownership() {
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    bootstrap(&connector).await;
+    let after_bootstrap = connector.txn_calls();
+    connector.set_faults(Faults {
+        txn: Some(TxnFault::Pending),
+        ..Faults::default()
+    });
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    let mut future = Box::pin(coord.tick());
+    tokio::select! {
+        biased;
+        _ = &mut future => panic!("pending transaction completed unexpectedly"),
+        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+    }
+    assert!(connector.txn_calls() > after_bootstrap);
+    assert_eq!(connector.drops(), 0);
+    drop(future);
+    assert_eq!(
+        connector.drops(),
+        1,
+        "owned pending future dropped exactly once"
+    );
+    let calls = connector.calls().len();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        connector.calls().len(),
+        calls,
+        "no detached background work"
+    );
+    {
+        let raw = model.lock().unwrap();
+        assert!(raw.current(b"/quervant/v1/control/leader").is_none());
+        assert!(raw.current(b"/quervant/v1/control/term").unwrap().version == 1);
+    }
+    // Pre-apply failure and an invalid success reply are conservative ambiguities.
+    for fault in [TxnFault::FailBeforeApply, TxnFault::WrongNative] {
+        connector.set_faults(Faults {
+            txn: Some(fault),
+            ..Faults::default()
+        });
+        let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+        assert_eq!(
+            coord.tick().await.unwrap_err(),
+            ControlError::AmbiguousWrite,
+            "fault {fault:?}"
+        );
+        connector.set_faults(Faults::default());
+    }
+}
+
+// ===========================================================================
+// U11 — full report phase matrix.
+// ===========================================================================
+
+#[tokio::test]
+async fn d03_u11_report_phase_matrix() {
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model);
+    bootstrap(&connector).await;
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    coord.tick().await.unwrap();
+    coord
+        .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+        .await
+        .unwrap();
+    coord.manage_index(id1(), policy()).await.unwrap();
+    let mut node = NodeDriver::new(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::BOTH),
+    );
+    node.tick().await.unwrap();
+    for _ in 0..4 {
+        let _ = coord.tick().await.unwrap();
+    }
+    let view = read_view(&connector).await;
+    let assignment = view.managed()[0].shards()[0].readers()[0].assignment();
+    let rev = assignment.assignment_revision();
+    let inc = assignment.incarnation();
+    let ready = |generation: u64, digest: u8| ReaderReport::ReportedReady {
+        generation,
+        manifest_digest: [digest; 32],
+    };
+    // Absent -> Ready/Released is invalid; Bootstrapping is the only opener.
+    assert_eq!(
+        node.report(ReportRequest::new(id1(), 0, rev, inc, ready(7, 0x71)).unwrap())
+            .await
+            .unwrap_err(),
+        ControlError::InvalidTransition
+    );
+    assert_eq!(
+        node.report(ReportRequest::new(id1(), 0, rev, inc, ReaderReport::Released).unwrap())
+            .await
+            .unwrap_err(),
+        ControlError::InvalidTransition
+    );
+    assert_eq!(
+        node.report(ReportRequest::new(id1(), 0, rev, inc, ReaderReport::Bootstrapping).unwrap())
+            .await
+            .unwrap(),
+        ChangeOutcome::Changed
+    );
+    assert_eq!(
+        node.report(ReportRequest::new(id1(), 0, rev, inc, ReaderReport::Bootstrapping).unwrap())
+            .await
+            .unwrap(),
+        ChangeOutcome::Unchanged
+    );
+    assert_eq!(
+        node.report(ReportRequest::new(id1(), 0, rev, inc, ReaderReport::Released).unwrap())
+            .await
+            .unwrap_err(),
+        ControlError::InvalidTransition
+    );
+    assert_eq!(
+        node.report(ReportRequest::new(id1(), 0, rev, inc, ready(7, 0x71)).unwrap())
+            .await
+            .unwrap(),
+        ChangeOutcome::Changed
+    );
+    assert_eq!(
+        node.report(ReportRequest::new(id1(), 0, rev, inc, ready(7, 0x71)).unwrap())
+            .await
+            .unwrap(),
+        ChangeOutcome::Unchanged
+    );
+    // Same generation with a different digest, a lower generation and a
+    // regression to Bootstrapping are all invalid.
+    for invalid in [ready(7, 0x72), ready(6, 0x71), ReaderReport::Bootstrapping] {
+        assert_eq!(
+            node.report(ReportRequest::new(id1(), 0, rev, inc, invalid).unwrap())
+                .await
+                .unwrap_err(),
+            ControlError::InvalidTransition,
+            "invalid regression {invalid:?}"
+        );
+    }
+    assert_eq!(
+        node.report(ReportRequest::new(id1(), 0, rev, inc, ready(8, 0x72)).unwrap())
+            .await
+            .unwrap(),
+        ChangeOutcome::Changed
+    );
+    // A stale token for the same shard is rejected without substitution.
+    let stale = ReportRequest::new(
+        id1(),
+        0,
+        AssignmentRevision::new(rev.get() + 100).unwrap(),
+        inc,
+        ReaderReport::Released,
+    )
+    .unwrap();
+    assert_eq!(
+        node.report(stale).await.unwrap_err(),
+        ControlError::StaleAssignment
+    );
+}
+
+// ===========================================================================
+// U19 — candidate role, format, domain and draining constraints.
+// ===========================================================================
+
+type CandidateFixture = (u64, u32, RoleMask, u8, u8, u8, u16, u16);
+
+fn candidate_snapshot(
+    profiles: Vec<CandidateFixture>,
+    live: &[u64],
+    existing_reader: Option<u64>,
+) -> super::store::Snapshot {
+    let profiles: Vec<ProfileRecord> = profiles
+        .into_iter()
+        .map(
+            |(id, domain, roles, reader, writer, boot, mem, disk)| ProfileRecord {
+                profile: NodeProfile::new(
+                    NodeId::new(id).unwrap(),
+                    FailureDomain::new(domain).unwrap(),
+                    roles,
+                    NodeCapacity::new(reader, writer, boot, mem, disk).unwrap(),
+                )
+                .unwrap(),
+                mode: NodeMode::Enabled,
+            },
+        )
+        .collect();
+    let readers = existing_reader
+        .map(|node| {
+            vec![ReaderRecord {
+                node_id: NodeId::new(node).unwrap(),
+                incarnation: Incarnation::new(1).unwrap(),
+                assignment_rev: AssignmentRevision::new(1).unwrap(),
+                mode: ReaderMode::Assign,
+            }]
+        })
+        .unwrap_or_default();
+    let state = StateRecord {
+        state_rev: 1,
+        last_writing_term: 1,
+        profiles,
+        managed: vec![ManagedRecord {
+            index_id: id1(),
+            schema_version: SchemaVersion::new(1).unwrap(),
+            schema_sha: [1; 32],
+            shard_count: 1,
+            routing_hash: 1,
+            routing_version: 1,
+            policy: policy(),
+            shards: vec![ShardRecord {
+                shard_number: 0,
+                writer: None,
+                readers,
+            }],
+        }],
+    };
+    let live_map: BTreeMap<u64, u32> = live.iter().map(|node| (*node, 1)).collect();
+    synthetic_snapshot(state, &live_map, &[])
+}
+
+#[test]
+fn d03_u19_candidate_role_format_and_domain() {
+    use super::scheduler::{Role, select_candidate};
+    let fixture = vec![
+        (1, 1, RoleMask::BOTH, 2, 2, 1, 12, 16),
+        (2, 2, RoleMask::BOTH, 2, 2, 1, 12, 16),
+        (3, 3, RoleMask::READER, 2, 0, 1, 12, 16),
+        (4, 4, RoleMask::BOTH, 2, 2, 1, 12, 16),
+        (5, 1, RoleMask::BOTH, 2, 2, 1, 12, 16),
+    ];
+    let all_live = [1u64, 2, 3, 4, 5];
+    let snapshot = candidate_snapshot(fixture.clone(), &all_live, None);
+    let managed = &snapshot.state.managed[0];
+    let shard = &managed.shards[0];
+    // Lowest id wins among distinct-domain reader candidates.
+    assert_eq!(
+        select_candidate(&snapshot, managed, shard, Role::Reader, false)
+            .map(|(node, _)| node.get()),
+        Some(1)
+    );
+    // A writer may colocate with a reader and does not constrain domains.
+    assert_eq!(
+        select_candidate(&snapshot, managed, shard, Role::Writer, false)
+            .map(|(node, _)| node.get()),
+        Some(1)
+    );
+    // An existing reader on domain 1 excludes both node 1 and node 5.
+    let snapshot = candidate_snapshot(fixture.clone(), &all_live, Some(1));
+    let managed = &snapshot.state.managed[0];
+    let shard = &managed.shards[0];
+    assert_eq!(
+        select_candidate(&snapshot, managed, shard, Role::Reader, false)
+            .map(|(node, _)| node.get()),
+        Some(2)
+    );
+    // A draining node is never a new candidate.
+    let mut draining = candidate_snapshot(fixture.clone(), &all_live, None);
+    draining.state.profiles[0].mode = NodeMode::Draining;
+    draining.state.profiles[1].mode = NodeMode::Draining;
+    let managed = &draining.state.managed[0];
+    let shard = &managed.shards[0];
+    assert_eq!(
+        select_candidate(&draining, managed, shard, Role::Reader, false)
+            .map(|(node, _)| node.get()),
+        Some(3)
+    );
+    // An incompatible advertised core format is ineligible, with no relaxation.
+    let mut incompatible = candidate_snapshot(fixture.clone(), &[2], None);
+    if let Some(obs) = incompatible.nodes.get_mut(&NodeId::new(2).unwrap()) {
+        let live = obs.live.as_mut().unwrap();
+        live.advert = Advertisement::new(RoleMask::BOTH, 2, 0).unwrap();
+        obs.live_pair = Some(synthetic_pair(
+            live_key(NodeId::new(2).unwrap()),
+            codec::encode_live(&CID_BYTES, NATIVE, live),
+        ));
+    }
+    let managed = &incompatible.state.managed[0];
+    let shard = &managed.shards[0];
+    assert!(
+        select_candidate(&incompatible, managed, shard, Role::Reader, false).is_none(),
+        "no relaxed placement when the only candidate has an incompatible format"
+    );
+    // A writer-only profile cannot host a reader.
+    let writer_only = vec![(1, 1, RoleMask::WRITER, 0, 2, 0, 12, 16)];
+    let snapshot = candidate_snapshot(writer_only, &[1], None);
+    let managed = &snapshot.state.managed[0];
+    let shard = &managed.shards[0];
+    assert!(select_candidate(&snapshot, managed, shard, Role::Reader, false).is_none());
+}
+
+// ===========================================================================
+// U18 — catalog schema reset reconciliation, and U31 — sticky endpoints.
+// ===========================================================================
 
 /// Replace the seeded index schema (D02 metadata-only change) at a new revision.
 fn replace_schema_in_place(model: &mut Model, id: u64, name: &str, count: u32, schema: &Schema) {
@@ -1617,7 +3897,6 @@ fn replace_schema_in_place(model: &mut Model, id: u64, name: &str, count: u32, s
     model.put_at(at, schema_key(id, 2), qcat(4, &schema_body), 0);
 }
 
-/// U18 — a D02 schema change resets the whole managed binding.
 #[tokio::test]
 async fn d03_u18_catalog_schema_reset_reconciliation() {
     let (model, _seed) = model_with_catalog(1);
@@ -1649,7 +3928,6 @@ async fn d03_u18_catalog_schema_reset_reconciliation() {
     assert!(view.managed()[0].shards()[0].readers().is_empty());
 }
 
-/// U31 — endpoint selection is sticky for independent operations.
 #[tokio::test]
 async fn d03_u31_sticky_endpoint_selection() {
     let (model, _seed) = model_with_catalog(1);

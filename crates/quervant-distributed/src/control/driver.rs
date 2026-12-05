@@ -104,6 +104,20 @@ async fn connect_with_rotation<C: Connector>(
     Err(last)
 }
 
+const TELEMETRY_TARGET: &str = "quervant_distributed::control";
+
+fn emit_lost(error: ControlError) {
+    match error {
+        ControlError::AmbiguousWrite => {
+            tracing::warn!(target: TELEMETRY_TARGET, event_kind = "control_error", outcome = "ambiguous");
+        }
+        ControlError::LeaseLost | ControlError::LeaseUncertain | ControlError::NotLeader => {
+            tracing::warn!(target: TELEMETRY_TARGET, event_kind = "leader_lost", outcome = "lost");
+        }
+        _ => {}
+    }
+}
+
 fn keep_on_semantic(error: ControlError) -> bool {
     matches!(
         error,
@@ -247,6 +261,7 @@ impl<C: Connector> CoordinatorDriver<C> {
         let Some(session) = self.session.take() else {
             let result = self.elect_inner(deadline).await;
             if let Err(error) = &result {
+                emit_lost(*error);
                 self.maybe_rotate(*error);
             }
             return result;
@@ -256,6 +271,7 @@ impl<C: Connector> CoordinatorDriver<C> {
         }
         let result = self.active_inner(session, deadline).await;
         if let Err(error) = &result {
+            emit_lost(*error);
             self.maybe_rotate(*error);
         }
         result
@@ -265,6 +281,11 @@ impl<C: Connector> CoordinatorDriver<C> {
         let mut store = connect_store(&self.connector, self.selector, deadline).await?;
         let snapshot = store.snapshot(deadline, None, None).await?;
         if snapshot.leader.is_some() {
+            tracing::debug!(
+                target: TELEMETRY_TARGET,
+                event_kind = "standby",
+                outcome = "unchanged"
+            );
             return Ok(CoordinatorTick::Standby);
         }
         let next_raw = snapshot
@@ -348,6 +369,12 @@ impl<C: Connector> CoordinatorDriver<C> {
                     leader_mod: revision,
                     valid_until,
                 });
+                tracing::info!(
+                    target: TELEMETRY_TARGET,
+                    event_kind = "leader_acquired",
+                    term = term.get(),
+                    outcome = "committed"
+                );
                 Ok(CoordinatorTick::Acquired { term })
             }
             super::store::CommitOutcome::Conflict => Err(ControlError::Conflict),
@@ -376,9 +403,16 @@ impl<C: Connector> CoordinatorDriver<C> {
                     leader_mod: session.leader_mod,
                     valid_until,
                 });
+                tracing::debug!(
+                    target: TELEMETRY_TARGET,
+                    event_kind = "stable",
+                    term = session.term.get(),
+                    outcome = "unchanged"
+                );
                 Ok(CoordinatorTick::Stable { term: session.term })
             }
             Some(step) => {
+                let step_kind = scheduler::step_kind(&step);
                 let state = scheduler::apply_step(&snapshot, step)?;
                 let state_rev = state.state_rev;
                 let deadline = bounded(deadline, valid_until);
@@ -398,6 +432,14 @@ impl<C: Connector> CoordinatorDriver<C> {
                             leader_mod: session.leader_mod,
                             valid_until,
                         });
+                        tracing::info!(
+                            target: TELEMETRY_TARGET,
+                            event_kind = "desired_changed",
+                            term = session.term.get(),
+                            state_rev = state_rev,
+                            step_kind = step_kind,
+                            outcome = "committed"
+                        );
                         Ok(CoordinatorTick::Changed {
                             term: session.term,
                             state_revision: AssignmentRevision::new(state_rev)?,
@@ -459,6 +501,7 @@ impl<C: Connector> CoordinatorDriver<C> {
             };
             if let Err(error) = result {
                 if !keep_on_semantic(error) && !is_transport(error) {
+                    emit_lost(error);
                     self.session = None;
                     return Err(error);
                 }
@@ -504,15 +547,39 @@ impl<C: Connector> CoordinatorDriver<C> {
         Ok((store, snapshot))
     }
 
-    async fn finish_admin<T>(
+    async fn finish_admin(
         &mut self,
         session: CoordinatorSession,
-        deadline: Instant,
-        result: ControlResult<T>,
-    ) -> ControlResult<T> {
+        _deadline: Instant,
+        result: ControlResult<ChangeOutcome>,
+    ) -> ControlResult<ChangeOutcome> {
         match &result {
-            Ok(_) => self.session = Some(session),
-            Err(error) if keep_on_semantic(*error) => self.session = Some(session),
+            Ok(ChangeOutcome::Changed) => {
+                let term = session.term.get();
+                self.session = Some(session);
+                tracing::info!(
+                    target: TELEMETRY_TARGET,
+                    event_kind = "desired_changed",
+                    term = term,
+                    outcome = "committed"
+                );
+            }
+            Ok(ChangeOutcome::Unchanged) => {
+                self.session = Some(session);
+                tracing::debug!(
+                    target: TELEMETRY_TARGET,
+                    event_kind = "unchanged",
+                    outcome = "unchanged"
+                );
+            }
+            Err(error) if keep_on_semantic(*error) => {
+                self.session = Some(session);
+                tracing::debug!(
+                    target: TELEMETRY_TARGET,
+                    event_kind = "control_error",
+                    outcome = "rejected"
+                );
+            }
             Err(ControlError::Conflict) => {
                 if self.still_leader(&session).await {
                     self.session = Some(session);
@@ -521,9 +588,9 @@ impl<C: Connector> CoordinatorDriver<C> {
             Err(_) => {}
         }
         if let Err(error) = &result {
+            emit_lost(*error);
             self.maybe_rotate(*error);
         }
-        let _ = deadline;
         result
     }
 
@@ -837,6 +904,7 @@ impl<C: Connector> NodeDriver<C> {
         }
         let result = self.renew_inner(session, deadline).await;
         if let Err(error) = &result {
+            emit_lost(*error);
             self.maybe_rotate(*error);
         }
         result
@@ -948,6 +1016,13 @@ impl<C: Connector> NodeDriver<C> {
                     lease_id: lease.id,
                     valid_until,
                 });
+                tracing::info!(
+                    target: TELEMETRY_TARGET,
+                    event_kind = "node_registered",
+                    node_id = self.node.get(),
+                    incarnation = incarnation.get(),
+                    outcome = "committed"
+                );
                 Ok(NodeTick::Registered { incarnation })
             }
             super::store::CommitOutcome::Conflict => Err(ControlError::Conflict),
@@ -1064,7 +1139,14 @@ impl<C: Connector> NodeDriver<C> {
         });
         let current_report = current.map(|report| report.report);
         match report_action(current_report, reader.mode, request.report())? {
-            ReportAction::Unchanged => Ok(ChangeOutcome::Unchanged),
+            ReportAction::Unchanged => {
+                tracing::debug!(
+                    target: TELEMETRY_TARGET,
+                    event_kind = "unchanged",
+                    outcome = "unchanged"
+                );
+                Ok(ChangeOutcome::Unchanged)
+            }
             ReportAction::Append(report) | ReportAction::Replace(report) => {
                 kept.retain(|existing| {
                     !(existing.index_id == request.index_id()
@@ -1156,6 +1238,13 @@ impl<C: Connector> NodeDriver<C> {
                 };
                 store.commit(deadline, spec, snapshot.revision).await?;
                 check_deadline(deadline)?;
+                tracing::info!(
+                    target: TELEMETRY_TARGET,
+                    event_kind = "reader_reported",
+                    node_id = self.node.get(),
+                    incarnation = session.incarnation.get(),
+                    outcome = "committed"
+                );
                 Ok(ChangeOutcome::Changed)
             }
         }
@@ -1226,6 +1315,12 @@ impl<C: Connector> NodeDriver<C> {
             writes: vec![ControlWrite::DeleteExact(live_key(self.node))],
         };
         store.commit(deadline, spec, snapshot.revision).await?;
+        tracing::info!(
+            target: TELEMETRY_TARGET,
+            event_kind = "node_left",
+            node_id = self.node.get(),
+            outcome = "committed"
+        );
         Ok(ChangeOutcome::Changed)
     }
 }

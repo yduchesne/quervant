@@ -674,3 +674,17 @@ fn shard_mut(
         .get_mut(usize::try_from(shard_number).unwrap_or(usize::MAX))
         .ok_or(ControlError::CorruptMetadata)
 }
+
+/// A static, low-cardinality tag for telemetry (never per-shard data).
+pub(crate) fn step_kind(step: &Step) -> &'static str {
+    match step {
+        Step::RemoveManaged(_) => "remove_managed",
+        Step::ResetSchema { .. } => "reset_schema",
+        Step::RemoveWriter { .. } => "remove_writer",
+        Step::RemoveReader { .. } => "remove_reader",
+        Step::AssignWriter { .. } => "assign_writer",
+        Step::ReplaceWriter { .. } => "replace_writer",
+        Step::AddReader { .. } => "add_reader",
+        Step::MarkDrain { .. } => "mark_drain",
+    }
+}

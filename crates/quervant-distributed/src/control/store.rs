@@ -373,7 +373,7 @@ impl<B: ControlBackend> Store<B> {
         }
     }
 
-    async fn range(
+    pub(crate) async fn range(
         &mut self,
         deadline: tokio::time::Instant,
         spec: RangeSpec,

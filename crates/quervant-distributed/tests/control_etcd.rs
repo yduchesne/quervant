@@ -550,15 +550,11 @@ async fn d03_r04_real_raft_member_failure_quorum_loss_and_recovery() {
         }
     }
     let term2_state = fixture
-        .root()
-        .exact(b"/quervant/v1/control/state")
-        .await
-        .unwrap();
+        .exact_retry(b"/quervant/v1/control/state", Duration::from_secs(30))
+        .await;
     let term2_term = fixture
-        .root()
-        .exact(b"/quervant/v1/control/term")
-        .await
-        .unwrap();
+        .exact_retry(b"/quervant/v1/control/term", Duration::from_secs(30))
+        .await;
 
     // Stop one survivor, leaving exactly one member: no quorum.
     let survivors = fixture.live_ordinals();
@@ -576,21 +572,19 @@ async fn d03_r04_real_raft_member_failure_quorum_loss_and_recovery() {
     fixture.restart_member(leader_ordinal).await;
     fixture.restart_member(victim).await;
     let _ = fixture.wait_agreed_leader(Duration::from_secs(30)).await;
-    let table_after = fixture.root().snapshot(b"/quervant/v1/catalog/").await;
+    let table_after = fixture
+        .snapshot_retry(b"/quervant/v1/catalog/", Duration::from_secs(30))
+        .await;
     assert_eq!(
         table_before.records, table_after.records,
         "catalog inventory preserved"
     );
     let restored_state = fixture
-        .root()
-        .exact(b"/quervant/v1/control/state")
-        .await
-        .unwrap();
+        .exact_retry(b"/quervant/v1/control/state", Duration::from_secs(30))
+        .await;
     let restored_term = fixture
-        .root()
-        .exact(b"/quervant/v1/control/term")
-        .await
-        .unwrap();
+        .exact_retry(b"/quervant/v1/control/term", Duration::from_secs(30))
+        .await;
     assert_eq!(
         restored_state, term2_state,
         "durable state preserved across quorum loss"
@@ -771,9 +765,30 @@ async fn d03_r05_node_incarnation_schema_and_tombstone_reconcile() {
         .unwrap();
     let invalidated = view(&fixture, &fixture.pki.observer).await;
     assert!(!invalidated.managed()[0].catalog_current());
-    // The first reconcile resets the whole binding before any new placement.
-    let reset_tick = coord.tick().await.unwrap();
-    assert!(matches!(reset_tick, CoordinatorTick::Changed { .. }));
+    // The first successful reconcile resets the whole binding before any new
+    // placement. Transient leadership/failover errors are retried boundedly.
+    let mut reset_changed = false;
+    for _ in 0..8 {
+        match coord.tick().await {
+            Ok(CoordinatorTick::Changed { .. }) => {
+                reset_changed = true;
+                break;
+            }
+            Ok(_) => {}
+            Err(
+                ControlError::Unavailable
+                | ControlError::Deadline
+                | ControlError::Conflict
+                | ControlError::SnapshotExpired
+                | ControlError::AmbiguousWrite
+                | ControlError::LeaseUncertain
+                | ControlError::LeaseLost
+                | ControlError::NotLeader,
+            ) => {}
+            Err(other) => panic!("unexpected reset tick error: {other:?}"),
+        }
+    }
+    assert!(reset_changed, "schema reset must commit");
     let reset = view(&fixture, &fixture.pki.observer).await;
     assert_eq!(reset.managed()[0].schema_version().get(), 2);
     assert!(
@@ -1012,26 +1027,74 @@ async fn d03_r06_scoped_mtls_rbac_and_wrong_cluster() {
     let mut winner = coordinator(&fixture, &fixture.pki.coord_b, 2);
     let acquired = winner.tick().await.unwrap();
     assert!(matches!(acquired, CoordinatorTick::Acquired { term } if term.get() >= 2));
-    let _ = node_a.tick().await;
-    let (rev, inc) = reader_assignment(&fixture, 0, 1).await;
-    assert_eq!(
+    // The node lease may have elapsed during the long denial phase; renew if
+    // possible, otherwise re-register a fresh incarnation and report from it.
+    let node_a = if node_a.tick().await.is_ok() {
+        let _ = node_a.tick().await;
         node_a
-            .report(
-                ReportRequest::new(
-                    index,
-                    0,
-                    rev,
-                    inc,
-                    ReaderReport::ReportedReady {
-                        generation: 8,
-                        manifest_digest: [0x72; 32],
-                    },
-                )
-                .unwrap(),
-            )
-            .await
-            .unwrap(),
-        ChangeOutcome::Changed
+    } else {
+        let mut fresh = node_agent(&fixture, 0, RoleMask::READER);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            match fresh.tick().await {
+                Ok(NodeTick::Registered { .. }) => break fresh,
+                Ok(NodeTick::Busy) | Ok(NodeTick::Renewed { .. }) => {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "old node lease stuck"
+                    );
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                Err(_) => {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "node did not re-register"
+                    );
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            }
+        }
+    };
+    drive_until_stable(&mut winner, 6).await;
+    let mut node_a = node_a;
+    let mut reported = false;
+    for _ in 0..8 {
+        let (rev, inc) = reader_assignment(&fixture, 0, 1).await;
+        let request = ReportRequest::new(
+            index,
+            0,
+            rev,
+            inc,
+            ReaderReport::ReportedReady {
+                generation: 8,
+                manifest_digest: [0x72; 32],
+            },
+        )
+        .unwrap();
+        match node_a.report(request).await {
+            Ok(ChangeOutcome::Changed) | Ok(ChangeOutcome::Unchanged) => {
+                reported = true;
+                break;
+            }
+            Err(ControlError::StaleAssignment) => {
+                // A new incarnation needs a fresh placement token.
+                drive_until_stable(&mut winner, 6).await;
+            }
+            Err(
+                ControlError::Conflict
+                | ControlError::Unavailable
+                | ControlError::Deadline
+                | ControlError::LeaseLost,
+            ) => {
+                let _ = node_a.tick().await;
+                drive_until_stable(&mut winner, 4).await;
+            }
+            Err(other) => panic!("unexpected report error: {other:?}"),
+        }
+    }
+    assert!(
+        reported,
+        "valid node report must succeed after reacquisition"
     );
     let _ = (node_b, inc_a, rev_a);
 

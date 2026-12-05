@@ -273,7 +273,7 @@ impl RawClient {
         self.try_exact(key).await.expect("raw exact")
     }
 
-    pub async fn snapshot(&mut self, prefix: &[u8]) -> RawSnapshot {
+    pub async fn try_snapshot(&mut self, prefix: &[u8]) -> Result<RawSnapshot, tonic::Code> {
         let expected = self.expected_native;
         let options = GetOptions::new().with_prefix().with_limit(256);
         let work = async {
@@ -312,8 +312,11 @@ impl RawClient {
         };
         tokio::time::timeout(RAW_BUDGET, work)
             .await
-            .expect("snapshot watchdog")
-            .expect("snapshot")
+            .map_err(|_| tonic::Code::DeadlineExceeded)?
+    }
+
+    pub async fn snapshot(&mut self, prefix: &[u8]) -> RawSnapshot {
+        self.try_snapshot(prefix).await.expect("raw snapshot")
     }
 
     pub async fn try_put(&mut self, key: &[u8], value: &[u8]) -> Result<(), tonic::Code> {
@@ -734,6 +737,60 @@ impl ClusterFixture {
 
     pub fn root(&mut self) -> &mut RawClient {
         self.root.as_mut().expect("root client")
+    }
+
+    /// Read one exact key after a topology change, retrying across live members.
+    pub async fn exact_retry(&mut self, key: &[u8], budget: Duration) -> RawRecord {
+        let deadline = tokio::time::Instant::now() + budget;
+        loop {
+            for index in self.live_ordinals() {
+                if let Ok(mut client) = RawClient::connect(
+                    &self.pki.ca,
+                    Some((&self.pki.root.cert, &self.pki.root.key)),
+                    "localhost",
+                    self.client_port(index),
+                )
+                .await
+                {
+                    client.bind_native(self.native);
+                    if let Ok(Some(record)) = client.try_exact(key).await {
+                        self.root = Some(client);
+                        return record;
+                    }
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("raw exact read did not succeed within budget");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Take a bounded full-prefix snapshot after a topology change.
+    pub async fn snapshot_retry(&mut self, prefix: &[u8], budget: Duration) -> RawSnapshot {
+        let deadline = tokio::time::Instant::now() + budget;
+        loop {
+            for index in self.live_ordinals() {
+                if let Ok(mut client) = RawClient::connect(
+                    &self.pki.ca,
+                    Some((&self.pki.root.cert, &self.pki.root.key)),
+                    "localhost",
+                    self.client_port(index),
+                )
+                .await
+                {
+                    client.bind_native(self.native);
+                    if let Ok(snapshot) = client.try_snapshot(prefix).await {
+                        self.root = Some(client);
+                        return snapshot;
+                    }
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("raw snapshot did not succeed within budget");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
     pub fn native(&self) -> u64 {
