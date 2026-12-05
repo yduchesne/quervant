@@ -1,6 +1,10 @@
 # D02-F2 CI results
 
-Development verification only at `TESTED_F2` (see `implementation-and-verification.md`).
-No merged coverage group was run (mandatory inventory incomplete). Hosted results, if
-any, are predecessor-push CI and do not constitute F2 acceptance. The candidate is
-**not** `D02_F2_IMPLEMENTED_AND_QUALIFIED_READY_FOR_REVIEW`.
+Local acceptance PASS at TESTED_F2 (see `implementation-and-verification.md`):
+fmt/clippy/doc, 185 lib + 6 contract + 17 RPC contract + 32 RPC process, 10/10 real
+etcd parents with the 25-child roster validator, 102 QA tests, merged coverage
+94.59%, whole-PR FULL/OTHER_PATHS.
+
+Hosted: pending on the FINAL_F2 push; the run/attempt, merge checkout identity, all
+selected job results and the required `rust` aggregator are recorded in the PR
+description/comment (not a status-only commit).

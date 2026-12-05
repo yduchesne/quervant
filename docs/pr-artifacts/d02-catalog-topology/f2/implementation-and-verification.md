@@ -1,25 +1,35 @@
 # D02-F2 implementation and verification
 
-- `TESTED_F2` = `287db56f50d733c583c284d600bb4500e9da5a26`
-- `TESTED_TREE` = `b14f0d4841951a04d9fa6cfe715575fc0ca8e13d`
-- `BASE` = `1a9a3002ca9ee31bc34f386bad3137b7d4d5366d`, `START` = `ec08d149b1dd…`
-- Delta vs START: exactly `catalog/{codec,etcd,store,tests,types}.rs` (allowlisted).
+- `TESTED_F2` = `0358fb54ab6d21045b16c04a3392999230cdd5dc`
+- `TESTED_TREE` = `0def0dd90fa38b2778e367195da6ab5f440b3a02`
+- `BASE` = `1a9a3002ca9ee31bc34f386bad3137b7d4d5366d`, `START` = `ec08d149b1dd04b7f79e0aebe79e91a847798b71`
+- Delta vs START: allowlisted catalog sources/tests, real harness, installer/runner,
+  `tests/qa/test_workflow.py`, and the normative catalog/testing docs.
 
-## Development verification at TESTED_F2 (focused, not terminal acceptance)
+## Local gates at TESTED_F2
 
-| Check | Result |
+| Gate | Result |
 |---|---|
 | `cargo fmt --all -- --check` | PASS |
 | `cargo clippy -p quervant-distributed --all-targets --all-features -D warnings` | PASS |
 | `RUSTDOCFLAGS=-D warnings cargo doc -p quervant-distributed --all-features` | PASS |
-| `cargo test -p quervant-distributed --all-features` | **178 lib** (incl. 4 N-U), 6 contract, 17 RPC contract, 32 RPC process (+1 ignored), 10 real-etcd ignored |
-| `bash tests/etcd/run.sh` (real etcd 3.6.17) | 10/10 PASS |
-| `python3 -m unittest discover -s tests/qa` | 95 PASS |
-| Frozen paths (core, objectstore, manifests/locks, toolchain, D01, workflows, classifier/aggregator, protoc helper, real harness/runner, selection.rs, mod.rs, lib.rs) | unchanged |
-| Dependency graphs | identical to START |
+| `cargo test -p quervant-distributed --all-features` | 185 lib, 6 catalog_contract, 17 rpc_contract, 32 rpc_process (+1 D01 ignored), 10 real-etcd ignored |
+| `bash tests/etcd/run.sh` | 10/10 real parents, `D02_REAL_ETCD_GATE_PASS parents=10 children=25` |
+| `python3 -m unittest discover -s tests/qa` | 102 PASS |
+| Merged live coverage (`quervant-distributed`) | **9322/9855 = 94.59%** ≥ 85% |
+| Dependency inputs vs START | byte-identical (no manifest/lock change) |
+| Frozen paths (core, objectstore, D01, workflows, classifier/aggregator, protoc helper) | unchanged |
+| Whole-PR classifier (synthetic merge `[1a9a3002ca9ee31bc34f386bad3137b7d4d5366d, 0358fb54ab6d21045b16c04a3392999230cdd5dc]`) | `scope=FULL`, `OTHER_PATHS`, 59 paths |
 
-## Not done
+## F1-R closure
 
-No merged affected-package coverage group was run (correctly withheld: the mandatory
-F2 inventory is incomplete). No `validate_log`/F-QA, no expanded R subcases, no
-ScriptKv/F-U06/U11–U14/U16. Hosted CI is not F2 acceptance.
+See `correctness-admission.md`: R01, R02 and R03 are each closed with source proof
+plus executed regressions; the six missing F-U families, the F-U15 integration
+variant, the 25-child real harness, the runner roster oracle and F-QA01–06 are
+implemented and executed.
+
+## Not claimed
+
+No multi-member quorum/HA/leadership, writer authority, shard publication, physical
+deletion, ObjectStore integration, DR-002, retention, index-set authorization or
+performance claim. Hosted CI is recorded separately.
