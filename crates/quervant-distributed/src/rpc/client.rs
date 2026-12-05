@@ -561,13 +561,11 @@ where
                 check_deadline(self.deadline)?;
                 Ok(Step::Terminal(event))
             }
-            TranscriptState::Complete | TranscriptState::Failed => {
-                Ok(Step::Terminal(ProbeEvent::End {
-                    sequence: 0,
-                    emitted_samples: 0,
-                    payload_bytes: 0,
-                }))
-            }
+            // Unreachable through the public API (whose terminal guard returns
+            // `Ok(None)` before polling), but this arm must never fabricate a
+            // successful End if it is ever entered. Fail closed with the existing
+            // local transcript violation.
+            TranscriptState::Complete | TranscriptState::Failed => Err(violation_transcript()),
         }
     }
 
@@ -1979,6 +1977,88 @@ mod tests {
             "F1-C25 fused after completion"
         );
         assert!(reader.state_is_complete(), "F1-C25 no retroactive failure");
+    }
+
+    // --------------------------------------------------------------- F2-C01
+
+    #[tokio::test(start_paused = true)]
+    async fn f2_c01_impossible_terminal_advance_is_never_success() {
+        for terminal in [TranscriptState::Complete, TranscriptState::Failed] {
+            // Ordinary public behaviour on a terminal reader: fused `Ok(None)`
+            // without polling the retained source.
+            let polls = Arc::new(AtomicUsize::new(0));
+            let mut source = ScriptedSource::new(vec![Cursor::Frame(start())]);
+            source.polls = Arc::clone(&polls);
+            let mut reader = ProbeReaderCore {
+                source: Some(source),
+                request_id: RequestId::new(&ID).expect("id"),
+                requested: requested(),
+                header: header(),
+                deadline: future_deadline(),
+                state: terminal,
+                next_sample: 1,
+            };
+            for _ in 0..2 {
+                assert!(
+                    reader.next_event().await.expect("fused").is_none(),
+                    "F2-C01 {terminal:?} public terminal read"
+                );
+            }
+            assert_eq!(
+                reader.state, terminal,
+                "F2-C01 {terminal:?} state unchanged"
+            );
+            assert_eq!(
+                polls.load(Ordering::Relaxed),
+                0,
+                "F2-C01 {terminal:?} no source poll in public terminal read"
+            );
+
+            // Direct private advance with a valid correlated frame must not
+            // synthesize an End.
+            let direct_polls = Arc::new(AtomicUsize::new(0));
+            let mut direct = ScriptedSource::new(vec![Cursor::Frame(start())]);
+            direct.polls = Arc::clone(&direct_polls);
+            let mut reader = ProbeReaderCore {
+                source: Some(direct),
+                request_id: RequestId::new(&ID).expect("id"),
+                requested: requested(),
+                header: header(),
+                deadline: future_deadline(),
+                state: terminal,
+                next_sample: 1,
+            };
+            let mut separate = ScriptedSource::new(vec![Cursor::Frame(start())]);
+            let mut separate_polls = separate.polls.clone();
+            separate.polls = Arc::clone(&separate_polls);
+            let error = match reader.advance(&mut separate).await {
+                Err(error) => error,
+                Ok(Step::Event(event)) => {
+                    panic!("F2-C01 {terminal:?} unexpected event {event:?}")
+                }
+                Ok(Step::Terminal(event)) => {
+                    panic!("F2-C01 {terminal:?} synthesized terminal {event:?}")
+                }
+            };
+            match error {
+                CallError::ProtocolViolation(ProtocolViolation::Transcript) => {}
+                other => panic!("F2-C01 {terminal:?} unexpected error {other:?}"),
+            }
+            assert_eq!(
+                error.domain_code(),
+                ErrorCode::IncompleteStream,
+                "F2-C01 {terminal:?} domain code"
+            );
+            assert_eq!(
+                reader.state, terminal,
+                "F2-C01 {terminal:?} private error keeps terminal state"
+            );
+            assert!(
+                separate_polls.fetch_add(0, Ordering::Relaxed) >= 1,
+                "F2-C01 {terminal:?} frame was actually polled"
+            );
+            let _ = &mut separate_polls;
+        }
     }
 
     // --------------------------------------------------------------- F1-E08

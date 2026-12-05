@@ -569,22 +569,30 @@ impl Stream for FrameStream {
                         Some(this.request_id),
                     )))));
                 }
-                // Count only frames that actually left the adapter.
-                match &frame.event {
-                    Some(wire::probe_frame::Event::Sample(_)) => {
-                        match this.samples.checked_add(1) {
-                            Some(samples) => this.samples = samples,
-                            None => {
-                                this.terminal("error");
-                                return Poll::Ready(Some(Err(status(ServiceError::new(
-                                    ErrorCode::Internal,
-                                    Some(this.request_id),
-                                )))));
-                            }
+                // Count only Sample frames actually returned by this adapter, using
+                // the frame's real data length. Both prospective counters are
+                // computed before either is assigned, so a failure can never leave
+                // a half-committed pair. The End payload is *not* an accounting
+                // source: it describes the producer's intent, not what this
+                // adapter emitted.
+                if let Some(wire::probe_frame::Event::Sample(sample)) = &frame.event {
+                    let next_samples = this.samples.checked_add(1);
+                    let next_payload = u64::try_from(sample.data.len())
+                        .ok()
+                        .and_then(|bytes| this.payload.checked_add(bytes));
+                    match (next_samples, next_payload) {
+                        (Some(samples), Some(payload)) => {
+                            this.samples = samples;
+                            this.payload = payload;
+                        }
+                        _ => {
+                            this.terminal("error");
+                            return Poll::Ready(Some(Err(status(ServiceError::new(
+                                ErrorCode::Internal,
+                                Some(this.request_id),
+                            )))));
                         }
                     }
-                    Some(wire::probe_frame::Event::End(end)) => this.payload = end.payload_bytes,
-                    _ => {}
                 }
                 Poll::Ready(Some(Ok(frame)))
             }
@@ -1134,6 +1142,400 @@ mod tests {
         );
         assert!(frames.next().await.expect("item").is_ok());
         drop(frames);
+    }
+
+    // ------------------------------------------------- F2 mapper accounting
+    //
+    // These cases author literal domain events and assert explicit literal
+    // counter pairs. They never call the accounting code to build an expected
+    // value and never rely on the producer.
+
+    struct F2DropWitness(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Drop for F2DropWitness {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn f2_tracked_domain_stream(
+        events: Vec<ServiceResult<ProbeEvent>>,
+        drops: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> ResultStream<ProbeEvent> {
+        let witness = F2DropWitness(drops);
+        Box::pin(futures::stream::iter(events).map(move |event| {
+            let _keep_witness_alive = &witness;
+            event
+        }))
+    }
+
+    fn f2_sample(sequence: u32, len: usize) -> ProbeEvent {
+        let byte = u8::try_from(sequence % 251).expect("byte");
+        ProbeEvent::Sample {
+            sequence,
+            data: vec![byte; len],
+        }
+    }
+
+    fn f2_end(sequence: u32, emitted: u32, payload: u64) -> ProbeEvent {
+        ProbeEvent::End {
+            sequence,
+            emitted_samples: emitted,
+            payload_bytes: payload,
+        }
+    }
+
+    /// Fails with the fixed internal error carrying the validated correlation id,
+    /// which is what both the oversize and overflow branches must produce.
+    fn f2_assert_internal(error: &Status, expected: RequestId) {
+        assert_eq!(error.code(), tonic::Code::Internal, "F2 internal status");
+        assert_eq!(error.message(), "internal error", "F2 fixed message");
+        let detail = wire::ErrorDetail::decode(error.details()).expect("detail decodes");
+        assert_eq!(
+            detail.code,
+            ErrorCode::Internal.as_u32(),
+            "F2 numeric domain code"
+        );
+        assert_eq!(
+            detail.request_id,
+            expected.to_bytes().to_vec(),
+            "F2 exact correlation id"
+        );
+    }
+
+    #[tokio::test]
+    async fn f2_s01_counts_each_returned_sample_before_end() {
+        let mut frames = FrameStream::new(
+            domain_stream(vec![
+                Ok(probe_start()),
+                Ok(f2_sample(1, 3)),
+                Ok(f2_sample(2, 5)),
+                Ok(f2_end(3, 2, 8)),
+            ]),
+            id(),
+            ServiceRole::Coordinator,
+        );
+        assert_eq!((frames.samples, frames.payload), (0, 0), "F2-S01 initial");
+
+        let start = frames.next().await.expect("item").expect("start");
+        assert_eq!(start.sequence, 0, "F2-S01 start sequence");
+        assert_eq!((frames.samples, frames.payload), (0, 0), "F2-S01 start");
+
+        let first = frames.next().await.expect("item").expect("sample 1");
+        match first.event {
+            Some(wire::probe_frame::Event::Sample(ref sample)) => {
+                assert_eq!(sample.data.len(), 3, "F2-S01 first length");
+            }
+            other => panic!("F2-S01 unexpected first event {other:?}"),
+        }
+        assert_eq!(first.sequence, 1, "F2-S01 first sequence");
+        assert_eq!(
+            (frames.samples, frames.payload),
+            (1, 3),
+            "F2-S01 after 3 bytes"
+        );
+
+        let second = frames.next().await.expect("item").expect("sample 2");
+        match second.event {
+            Some(wire::probe_frame::Event::Sample(ref sample)) => {
+                assert_eq!(sample.data.len(), 5, "F2-S01 second length");
+            }
+            other => panic!("F2-S01 unexpected second event {other:?}"),
+        }
+        assert_eq!(second.sequence, 2, "F2-S01 second sequence");
+        assert_eq!(
+            (frames.samples, frames.payload),
+            (2, 8),
+            "F2-S01 after 8 bytes"
+        );
+
+        let end = frames.next().await.expect("item").expect("end");
+        match end.event {
+            Some(wire::probe_frame::Event::End(ref end)) => {
+                assert_eq!(end.emitted_samples, 2, "F2-S01 end count");
+                assert_eq!(end.payload_bytes, 8, "F2-S01 end payload");
+            }
+            ref other => panic!("F2-S01 unexpected end {other:?}"),
+        }
+        assert_eq!(
+            (frames.samples, frames.payload),
+            (2, 8),
+            "F2-S01 end unchanged"
+        );
+
+        assert!(frames.next().await.is_none(), "F2-S01 fused after EOF");
+        assert_eq!((frames.samples, frames.payload), (2, 8), "F2-S01 final");
+    }
+
+    #[tokio::test]
+    async fn f2_s02_partial_error_preserves_actual_prefix_totals() {
+        let drops = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut frames = FrameStream::new(
+            f2_tracked_domain_stream(
+                vec![
+                    Ok(probe_start()),
+                    Ok(f2_sample(1, 3)),
+                    Ok(f2_sample(2, 5)),
+                    Err(ServiceError::new(ErrorCode::Cancelled, Some(id()))),
+                ],
+                std::sync::Arc::clone(&drops),
+            ),
+            id(),
+            ServiceRole::Coordinator,
+        );
+        // Start, sample(3), sample(5): the prefix totals after each read.
+        for expected in [(0, 0), (1, 3), (2, 8)] {
+            frames.next().await.expect("item").expect("event");
+            assert_eq!(
+                (frames.samples, frames.payload),
+                expected,
+                "F2-S02 prefix totals"
+            );
+        }
+        let error = frames
+            .next()
+            .await
+            .expect("item")
+            .expect_err("F2-S02 error");
+        assert_eq!(error.code(), tonic::Code::Cancelled, "F2-S02 status");
+        assert_eq!(error.message(), "request cancelled", "F2-S02 message");
+        let detail = wire::ErrorDetail::decode(error.details()).expect("detail");
+        assert_eq!(detail.code, ErrorCode::Cancelled.as_u32(), "F2-S02 code");
+        assert_eq!(
+            detail.request_id,
+            id().to_bytes().to_vec(),
+            "F2-S02 correlation"
+        );
+        assert_eq!(
+            (frames.samples, frames.payload),
+            (2, 8),
+            "F2-S02 prefix preserved after error"
+        );
+        assert!(frames.inner.is_none(), "F2-S02 source released on terminal");
+        assert_eq!(
+            drops.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "F2-S02 source dropped once"
+        );
+        assert!(frames.next().await.is_none(), "F2-S02 fused");
+        assert_eq!(
+            (frames.samples, frames.payload),
+            (2, 8),
+            "F2-S02 unchanged after fusion"
+        );
+    }
+
+    #[tokio::test]
+    async fn f2_s03_outer_drop_releases_source_with_partial_counts() {
+        let drops = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut frames = FrameStream::new(
+            f2_tracked_domain_stream(
+                vec![Ok(probe_start()), Ok(f2_sample(1, 3)), Ok(f2_sample(2, 5))],
+                std::sync::Arc::clone(&drops),
+            ),
+            id(),
+            ServiceRole::Coordinator,
+        );
+        let mut yielded = 0usize;
+        frames.next().await.expect("item").expect("start");
+        yielded += 1;
+        frames.next().await.expect("item").expect("sample 1");
+        yielded += 1;
+        assert_eq!(yielded, 2, "F2-S03 exactly two items yielded");
+        assert_eq!((frames.samples, frames.payload), (1, 3), "F2-S03 prefix");
+        assert_eq!(
+            drops.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "F2-S03 source alive before drop"
+        );
+        drop(frames);
+        assert_eq!(
+            drops.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "F2-S03 source dropped exactly once on outer drop"
+        );
+    }
+
+    #[tokio::test]
+    async fn f2_s04_end_is_not_an_accounting_source() {
+        let mut frames = FrameStream::new(
+            domain_stream(vec![
+                Ok(probe_start()),
+                Ok(f2_sample(1, 3)),
+                // Isolated mapper fixture: a deliberately inconsistent End claim.
+                Ok(f2_end(2, 1, 99)),
+            ]),
+            id(),
+            ServiceRole::Coordinator,
+        );
+        frames.next().await.expect("item").expect("start");
+        frames.next().await.expect("item").expect("sample");
+        assert_eq!((frames.samples, frames.payload), (1, 3), "F2-S04 measured");
+        let end = frames.next().await.expect("item").expect("end");
+        match end.event {
+            Some(wire::probe_frame::Event::End(ref end)) => {
+                assert_eq!(end.payload_bytes, 99, "F2-S04 End returned unmodified");
+                assert_eq!(end.emitted_samples, 1, "F2-S04 End count unmodified");
+            }
+            ref other => panic!("F2-S04 unexpected {other:?}"),
+        }
+        assert_eq!(
+            (frames.samples, frames.payload),
+            (1, 3),
+            "F2-S04 End must not overwrite measured totals"
+        );
+        assert!(frames.next().await.is_none(), "F2-S04 EOF");
+        assert_eq!((frames.samples, frames.payload), (1, 3), "F2-S04 retained");
+    }
+
+    #[tokio::test]
+    async fn f2_s05_no_samples_means_zero_measured_payload() {
+        // (a) empty source
+        let drops = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut frames = FrameStream::new(
+            f2_tracked_domain_stream(Vec::new(), std::sync::Arc::clone(&drops)),
+            id(),
+            ServiceRole::Coordinator,
+        );
+        assert!(frames.next().await.is_none(), "F2-S05 empty source");
+        assert_eq!((frames.samples, frames.payload), (0, 0), "F2-S05 empty");
+        assert_eq!(
+            drops.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "F2-S05 empty source dropped once"
+        );
+
+        // (b) Start then a mapped error before any Sample
+        let drops = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut frames = FrameStream::new(
+            f2_tracked_domain_stream(
+                vec![
+                    Ok(probe_start()),
+                    Err(ServiceError::new(ErrorCode::Unavailable, Some(id()))),
+                ],
+                std::sync::Arc::clone(&drops),
+            ),
+            id(),
+            ServiceRole::Coordinator,
+        );
+        frames.next().await.expect("item").expect("start");
+        assert_eq!(
+            (frames.samples, frames.payload),
+            (0, 0),
+            "F2-S05 start only"
+        );
+        let error = frames.next().await.expect("item").expect_err("error");
+        assert_eq!(error.code(), tonic::Code::Unavailable, "F2-S05 status");
+        assert_eq!(
+            (frames.samples, frames.payload),
+            (0, 0),
+            "F2-S05 after error"
+        );
+        assert_eq!(
+            drops.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "F2-S05 error drops source once"
+        );
+
+        // (c) Start only, then an outer Drop
+        let drops = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut frames = FrameStream::new(
+            f2_tracked_domain_stream(vec![Ok(probe_start())], std::sync::Arc::clone(&drops)),
+            id(),
+            ServiceRole::Coordinator,
+        );
+        frames.next().await.expect("item").expect("start");
+        assert_eq!(
+            (frames.samples, frames.payload),
+            (0, 0),
+            "F2-S05 before outer drop"
+        );
+        drop(frames);
+        assert_eq!(
+            drops.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "F2-S05 outer drop releases source once"
+        );
+    }
+
+    #[tokio::test]
+    async fn f2_s06_oversized_sample_is_not_counted() {
+        // Prove the fixture really exceeds the ceiling before reading it.
+        let oversized = f2_sample(2, 16_390);
+        let mapped = codec::frame_from_event(id(), oversized.clone());
+        assert!(
+            mapped.encoded_len() > MAX_MESSAGE_BYTES,
+            "F2-S06 fixture must exceed the encoded ceiling"
+        );
+
+        let drops = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut frames = FrameStream::new(
+            f2_tracked_domain_stream(
+                vec![Ok(probe_start()), Ok(f2_sample(1, 3)), Ok(oversized)],
+                std::sync::Arc::clone(&drops),
+            ),
+            id(),
+            ServiceRole::Coordinator,
+        );
+        frames.next().await.expect("item").expect("start");
+        frames.next().await.expect("item").expect("sample");
+        assert_eq!((frames.samples, frames.payload), (1, 3), "F2-S06 prefix");
+
+        let error = frames.next().await.expect("item").expect_err("oversize");
+        f2_assert_internal(&error, id());
+        assert_eq!(
+            (frames.samples, frames.payload),
+            (1, 3),
+            "F2-S06 rejected frame must not be counted"
+        );
+        assert!(frames.inner.is_none(), "F2-S06 source released");
+        assert_eq!(
+            drops.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "F2-S06 source dropped once"
+        );
+        assert!(frames.next().await.is_none(), "F2-S06 fused");
+        assert_eq!((frames.samples, frames.payload), (1, 3), "F2-S06 final");
+    }
+
+    #[tokio::test]
+    async fn f2_s07_counter_overflow_is_atomic_and_terminal() {
+        // These states are unreachable through normal D01 bounds; the fixture sets
+        // the private counters directly to prove fail-closed checked arithmetic.
+        let cases = [
+            (u32::MAX, 7u64, (u32::MAX, 7u64)),
+            (4u32, u64::MAX - 2, (4, u64::MAX - 2)),
+        ];
+        for (samples, payload, expected) in cases {
+            let drops = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut frames = FrameStream::new(
+                f2_tracked_domain_stream(vec![Ok(f2_sample(1, 3))], std::sync::Arc::clone(&drops)),
+                id(),
+                ServiceRole::Coordinator,
+            );
+            frames.samples = samples;
+            frames.payload = payload;
+
+            let error = frames.next().await.expect("item").expect_err("overflow");
+            f2_assert_internal(&error, id());
+            assert_eq!(
+                (frames.samples, frames.payload),
+                expected,
+                "F2-S07 pair unchanged after overflow"
+            );
+            assert!(frames.inner.is_none(), "F2-S07 source released");
+            assert_eq!(
+                drops.load(std::sync::atomic::Ordering::Relaxed),
+                1,
+                "F2-S07 source dropped once"
+            );
+            assert!(frames.next().await.is_none(), "F2-S07 fused");
+            assert_eq!(
+                (frames.samples, frames.payload),
+                expected,
+                "F2-S07 unchanged after fusion"
+            );
+        }
     }
 
     #[test]

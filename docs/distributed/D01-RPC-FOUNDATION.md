@@ -328,9 +328,15 @@ Two fixed debug events exist on target `quervant_distributed::rpc::server`:
 | `probe stream terminated` | `message`, `method`, `role`, `outcome` (`eof`/`error`/`dropped`/`frame_too_large`), `request_id`, `samples`, `payload_bytes` |
 
 There is exactly one admission event and at most one terminal event per streaming
-response, and no per-frame event. Samples are counted only after a frame passes its
-encoded-length check; the byte total is never derived from an End that may not
-arrive. No PEM, private key, DER, fingerprint, principal identifier, raw peer
+response, and no per-frame event. `samples` and `payload_bytes` measure the diagnostic
+**Sample frames actually returned by the server's frame adapter**, using each frame's
+real data length. They are not client acknowledgements, not protobuf/TLS byte counts,
+and not producer or receiver counters. Samples are counted only after a frame passes
+its encoded-length check, and the byte total is never derived from an `End` that may
+not arrive; therefore an interrupted stream reports a partial, non-zero prefix
+(`samples` below the requested count, `payload_bytes == samples * sample_bytes`) while
+a clean stream reports the exact requested totals. These counters are diagnostics, not
+an authoritative accounting ledger. No PEM, private key, DER, fingerprint, principal identifier, raw peer
 status text, caller metadata or payload bytes are logged. The library installs no
 subscriber; the acceptance test installs a bounded collector only inside its
 separate child process.

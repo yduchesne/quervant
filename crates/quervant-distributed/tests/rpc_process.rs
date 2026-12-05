@@ -1982,6 +1982,15 @@ fn probe_header_for(id_byte: u8) -> HeaderInput {
 async fn f1_n01_stalled_flow_control_shutdown_is_bounded_and_typed() {
     let fixture = ChildFixture::create();
     let mut server = ChildServer::spawn(&fixture, ChildLimits::default(), VARIANT_OK).await;
+    // Capture the real spawned pid before the server handle is consumed, so the
+    // reaped receipt is compared against an independent observation.
+    let spawned_pid = server.pid;
+    assert_ne!(spawned_pid, 0, "F2-N01 spawned pid must be non-zero");
+    assert_ne!(
+        spawned_pid,
+        std::process::id(),
+        "F2-N01 child must not be the parent"
+    );
     let pki = fixture.pki();
     let leaf = pki.client("coordinator");
     let config = ClientConfig::new(
@@ -2036,7 +2045,7 @@ async fn f1_n01_stalled_flow_control_shutdown_is_bounded_and_typed() {
     // STOP while the reader is still owned and unpolled.
     let completed_before = barrier.get("completed");
     let receipt = server.stop_with_receipt().await;
-    assert_eq!(receipt.pid, receipt.pid, "F1-N01 owned pid");
+    assert_eq!(receipt.pid, spawned_pid, "F2-N01 reaped the spawned child");
     assert!(receipt.stop_seen, "F1-N01 stop must be observed");
     assert!(
         !receipt.stderr_overflow,
@@ -2412,8 +2421,28 @@ async fn f1_n05_production_trace_events_are_exact_and_secret_free() {
             break;
         }
     }
+    assert!(reader.is_complete(), "F2-L01 completed transcript");
 
-    // L03: an interrupted probe (reader dropped after Start).
+    // F2-L01: a *positive* partial stream. Without a real emitted sample the
+    // accounting defect is invisible, so read and assert the first sample.
+    let mut quiescent = None;
+    for _ in 0..120 {
+        let snapshot = server.snapshot().await;
+        if snapshot.get("active_work") == 0 && snapshot.get("active_producers") == 0 {
+            quiescent = Some(snapshot);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let before_partial = quiescent.expect("F2-L01 quiescent before the partial probe");
+    assert_eq!(
+        before_partial.get("samples_received"),
+        2,
+        "F2-L01 exactly two samples received before the partial probe"
+    );
+    let completed_before = before_partial.get("completed");
+    let cancelled_before = before_partial.get("cancelled_stops");
+
     let mut interrupted = client
         .probe_transport(
             probe_header_for(0x73),
@@ -2430,23 +2459,92 @@ async fn f1_n05_production_trace_events_are_exact_and_secret_free() {
         interrupted.next_event().await.expect("start"),
         Some(ProbeEvent::Start { .. })
     ));
+    match interrupted.next_event().await.expect("sample 1") {
+        Some(ProbeEvent::Sample { sequence, data }) => {
+            assert_eq!(sequence, 1, "F2-L01 first partial sample sequence");
+            assert_eq!(data, vec![1u8, 1], "F2-L01 first partial sample bytes");
+        }
+        other => panic!("F2-L01 expected a real first sample, got {other:?}"),
+    }
+
+    // The producer must still be live at this point, so an interrupted stream is
+    // genuinely being measured rather than already finished.
+    let live = server.snapshot().await;
+    assert!(
+        live.get("samples_received") > before_partial.get("samples_received"),
+        "F2-L01 domain receiver observed the partial sample"
+    );
+    assert_eq!(
+        live.get("completed"),
+        completed_before,
+        "F2-L01 no natural completion before interruption"
+    );
+
     drop(interrupted);
-    let mut cancelled = false;
+    let mut cancelled = None;
     for _ in 0..120 {
         tokio::time::sleep(Duration::from_millis(25)).await;
         let snapshot = server.snapshot().await;
-        if snapshot.get("active_work") == 0 && snapshot.get("cancelled_stops") >= 1 {
-            cancelled = true;
+        if snapshot.get("active_work") == 0
+            && snapshot.get("active_producers") == 0
+            && snapshot.get("cancelled_stops") > cancelled_before
+            && snapshot.get("completed") == completed_before
+        {
+            cancelled = Some(snapshot);
             break;
         }
     }
-    assert!(cancelled, "F1-L03 cancellation observed");
+    let cancelled = cancelled.expect("F2-L01 explicit cancellation observed");
+    assert_eq!(
+        cancelled.get("active_work"),
+        0,
+        "F2-L01 no active work after cancellation"
+    );
+    assert_eq!(
+        cancelled.get("active_producers"),
+        0,
+        "F2-L01 no active producer after cancellation"
+    );
 
     let receipt = server.stop_with_receipt().await;
     assert!(receipt.stop_seen, "F1-N05 stop observed");
     assert!(
         !receipt.stderr_overflow,
         "F1-N05 stderr must not be truncated"
+    );
+    // F2-L01: independent quiescent-receiver delta for the interrupted probe.
+    for key in [
+        "samples_received",
+        "completed",
+        "cancelled_stops",
+        "active_work",
+        "active_producers",
+    ] {
+        receipt.snapshot.require(key);
+    }
+    let partial_received = receipt
+        .snapshot
+        .get("samples_received")
+        .checked_sub(before_partial.get("samples_received"))
+        .expect("F2-L01 monotonic samples_received");
+    assert!(
+        (1..64).contains(&partial_received),
+        "F2-L01 partial received delta in range, got {partial_received}"
+    );
+    assert_eq!(
+        receipt.snapshot.get("completed"),
+        completed_before,
+        "F2-L01 no clean completion of the interrupted probe"
+    );
+    assert_eq!(
+        receipt.snapshot.get("active_work"),
+        0,
+        "F2-L01 no leaked work"
+    );
+    assert_eq!(
+        receipt.snapshot.get("active_producers"),
+        0,
+        "F2-L01 no leaked producer"
     );
     let stderr = receipt.stderr.clone();
     assert!(
@@ -2504,10 +2602,21 @@ async fn f1_n05_production_trace_events_are_exact_and_secret_free() {
         "F1-L02"
     );
     assert_eq!(trace_field(&terminal, "outcome"), Some("eof"), "F1-L02");
+    assert_eq!(
+        trace_field(&terminal, "method"),
+        Some("ProbeTransport"),
+        "F1-L02 terminal method"
+    );
+    assert_eq!(
+        trace_field(&terminal, "role"),
+        Some("1"),
+        "F1-L02 terminal verified role"
+    );
     assert_eq!(trace_field(&terminal, "samples"), Some("2"), "F1-L02");
     assert_eq!(trace_field(&terminal, "payload_bytes"), Some("6"), "F1-L02");
 
-    // L03: exactly one terminal event, never a clean `eof` success.
+    // F2-L01: the interrupted probe must expose accurate non-zero partial
+    // aggregates, the verified role and the real terminal outcome.
     let interrupted_lines: Vec<_> = lines
         .iter()
         .filter(|line| {
@@ -2515,26 +2624,83 @@ async fn f1_n05_production_trace_events_are_exact_and_secret_free() {
             trace_field(&fields, "request_id") == Some(&"73".repeat(16))
         })
         .collect();
-    let terminals: Vec<_> = interrupted_lines
-        .iter()
-        .filter(|line| {
-            let fields = fields_of(line);
-            trace_field(&fields, "message") == Some("probe stream terminated")
-        })
-        .collect();
-    assert_eq!(terminals.len(), 1, "F1-L03 exactly one terminal event");
-    let fields = fields_of(terminals[0]);
-    assert_ne!(trace_field(&fields, "outcome"), Some("eof"), "F1-L03");
-    assert!(
-        matches!(
-            trace_field(&fields, "outcome"),
-            Some("dropped") | Some("error")
-        ),
-        "F1-L03 interrupted outcome, got {:?}",
-        trace_field(&fields, "outcome")
+    assert_eq!(
+        interrupted_lines.len(),
+        2,
+        "F2-L01 exactly one admission and one terminal event"
+    );
+    let partial_admission = fields_of(interrupted_lines[0]);
+    assert_eq!(
+        trace_field(&partial_admission, "message"),
+        Some("internal control call"),
+        "F2-L01 partial admission event"
+    );
+    assert_eq!(
+        trace_field(&partial_admission, "method"),
+        Some("ProbeTransport"),
+        "F2-L01 partial admission method"
+    );
+    assert_eq!(
+        trace_field(&partial_admission, "role"),
+        Some("1"),
+        "F2-L01 partial admission role"
+    );
+    assert_eq!(
+        trace_field(&partial_admission, "outcome"),
+        Some("streaming"),
+        "F2-L01 partial admission outcome"
     );
 
-    // L04: only the prescribed field names appear.
+    let terminal_fields = fields_of(interrupted_lines[1]);
+    assert_eq!(
+        trace_field(&terminal_fields, "message"),
+        Some("probe stream terminated"),
+        "F2-L01 partial terminal event"
+    );
+    assert_eq!(
+        trace_field(&terminal_fields, "method"),
+        Some("ProbeTransport"),
+        "F2-L01 partial terminal method"
+    );
+    assert_eq!(
+        trace_field(&terminal_fields, "role"),
+        Some("1"),
+        "F2-L01 terminal verified role"
+    );
+    let outcome = trace_field(&terminal_fields, "outcome").expect("F2-L01 terminal outcome");
+    assert_ne!(outcome, "eof", "F2-L01 no clean EOF on interruption");
+    assert!(
+        matches!(outcome, "dropped" | "error"),
+        "F2-L01 interrupted outcome, got {outcome:?}"
+    );
+
+    let traced_samples: u64 = trace_field(&terminal_fields, "samples")
+        .expect("F2-L01 terminal samples field")
+        .parse::<u64>()
+        .expect("F2-L01 samples parses");
+    let traced_payload: u64 = trace_field(&terminal_fields, "payload_bytes")
+        .expect("F2-L01 terminal payload_bytes field")
+        .parse::<u64>()
+        .expect("F2-L01 payload_bytes parses");
+    assert!(
+        (1..64).contains(&traced_samples),
+        "F2-L01 partial sample count non-zero and below the requested count, got {traced_samples}"
+    );
+    assert_eq!(
+        traced_samples, partial_received,
+        "F2-L01 trace samples equal the independent receiver delta"
+    );
+    assert_eq!(
+        traced_payload,
+        traced_samples.checked_mul(2).expect("F2-L01 payload math"),
+        "F2-L01 partial payload equals 2 bytes per sample"
+    );
+    assert!(
+        (2..128).contains(&traced_payload),
+        "F2-L01 partial payload bounded and non-zero, got {traced_payload}"
+    );
+
+    // L04/F2-L01: only the prescribed field names appear, each exactly once.
     let allowed_admission = [
         "target",
         "message",
@@ -2553,6 +2719,11 @@ async fn f1_n05_production_trace_events_are_exact_and_secret_free() {
         "samples",
         "payload_bytes",
     ];
+    let sorted_names = |fields: &[(String, String)]| {
+        let mut names: Vec<String> = fields.iter().map(|(name, _)| name.clone()).collect();
+        names.sort();
+        names
+    };
     for line in &lines {
         let fields = fields_of(line);
         let is_terminal = trace_field(&fields, "message") == Some("probe stream terminated");
@@ -2567,22 +2738,28 @@ async fn f1_n05_production_trace_events_are_exact_and_secret_free() {
                 "F1-L04 unexpected trace field {name:?}"
             );
         }
+        let mut expected: Vec<String> = allowed.iter().map(|name| (*name).to_owned()).collect();
+        expected.sort();
+        assert_eq!(
+            sorted_names(&fields),
+            expected,
+            "F2-L01 exact field multiset for each captured event"
+        );
     }
 
-    // L04: no secret material anywhere in the captured output.
-    let der_marker = pki.client("coordinator").cert_pem();
-    let pem_body = String::from_utf8_lossy(&der_marker)
-        .lines()
-        .find(|line| !line.starts_with("-----") && line.len() >= 32)
-        .unwrap_or_default()
-        .to_owned();
-    assert!(!pem_body.is_empty(), "F1-L04 fixture body available");
+    // F2-L02/L04: actual certificate *and private-key* bodies must be absent,
+    // including contiguous concatenations (leakage without armor/newlines).
+    f2_assert_pem_body_absent(&stderr, &leaf.cert_pem(), "client certificate");
+    f2_assert_pem_body_absent(&stderr, &leaf.key_pem(), "client private key");
+    f2_assert_pem_body_absent(&stderr, &pki.server.cert_pem(), "server certificate");
+    f2_assert_pem_body_absent(&stderr, &pki.server.key_pem(), "server private key");
+
     let forbidden = [
         rpc::pki::SECRET_MARKER.to_owned(),
         "PRIVATE KEY".to_owned(),
         "BEGIN CERTIFICATE".to_owned(),
-        pem_body,
         rpc::pki::hex(&pki.client("coordinator").fingerprint),
+        rpc::pki::hex(&pki.server.fingerprint),
         "coordinator".to_owned(),
     ];
     for needle in &forbidden {
@@ -2596,5 +2773,31 @@ async fn f1_n05_production_trace_events_are_exact_and_secret_free() {
         StopOutcome::Ok,
         "F1-N05 clean shutdown expected"
     );
-    let _ = leaf;
+}
+
+/// Asserts that no substantive body line of `pem`, nor its concatenation, appears
+/// in the captured output. Reports only the fixture kind, never the material.
+fn f2_assert_pem_body_absent(stderr: &str, pem: &[u8], kind: &'static str) {
+    let text = std::str::from_utf8(pem).expect("fixture PEM must be UTF-8");
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("-----"))
+        .collect();
+    assert!(!lines.is_empty(), "F2-L02 missing {kind} fixture body");
+    assert!(
+        lines.iter().any(|line| line.len() >= 32),
+        "F2-L02 missing substantive {kind} fixture body"
+    );
+    for line in lines.iter().copied().filter(|line| line.len() >= 32) {
+        assert!(
+            !stderr.contains(line),
+            "F2-L02 {kind} fixture material leaked into capture"
+        );
+    }
+    let joined = lines.concat();
+    assert!(
+        !joined.is_empty() && !stderr.contains(&joined),
+        "F2-L02 contiguous {kind} fixture material leaked into capture"
+    );
 }
