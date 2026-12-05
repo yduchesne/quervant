@@ -20,6 +20,7 @@ The job roster and order are exactly:
 |---|---|---|
 | `scope` | Always | Classifier, deterministic QA tests, whitespace and documentation-link checks |
 | `workspace` | `RPC`, `BENCHMARK`, `FULL` | Broad workspace tests, Clippy, docs and coverage |
+| `etcd-catalog` | `RPC`, `FULL` | Real authenticated etcd v3.6.17 D02 catalog acceptance (`tests/etcd/run.sh`) |
 | `rustfs` | `FULL` only | Existing real-RustFS acceptance roster |
 | `benchmark-adapter-contract` | `BENCHMARK`, `FULL` | Existing adapter unit tests and Lucene compile |
 | `python-benchmark-framework` | `BENCHMARK`, `FULL` | Existing Python benchmark suite, once under coverage |
@@ -28,8 +29,9 @@ The job roster and order are exactly:
 Exact guards:
 
 ```text
-workspace: needs.scope.result == 'success' && (scope == RPC || scope == BENCHMARK || scope == FULL)
-rustfs:    needs.scope.result == 'success' && scope == FULL
+workspace:    needs.scope.result == 'success' && (scope == RPC || scope == BENCHMARK || scope == FULL)
+etcd-catalog: needs.scope.result == 'success' && (scope == RPC || scope == FULL)
+rustfs:       needs.scope.result == 'success' && scope == FULL
 adapter:   needs.scope.result == 'success' && (scope == BENCHMARK || scope == FULL)
 python:    needs.scope.result == 'success' && (scope == BENCHMARK || scope == FULL)
 rust:      always(), needs every job above
@@ -78,24 +80,30 @@ A valid comparison runs `git diff --check <base> <head> --`. When no comparison 
 
 The branch-protection context remains exactly **rust**. The final job is an aggregator, not another test runner: it runs with `always()` so skipped or failed dependencies are still evaluated. [`check_gate.py`](../tests/qa/check_gate.py) applies an independent literal table:
 
-| Scope | workspace | rustfs | benchmark-adapter-contract | python-benchmark-framework |
-|---|---|---|---|---|
-| DOCS | skipped | skipped | skipped | skipped |
-| RPC | success | skipped | skipped | skipped |
-| BENCHMARK | success | skipped | success | success |
-| FULL | success | success | success | success |
+| Scope | workspace | etcd-catalog | rustfs | benchmark-adapter-contract | python-benchmark-framework |
+|---|---|---|---|---|---|
+| DOCS | skipped | skipped | skipped | skipped | skipped |
+| RPC | success | success | skipped | skipped | skipped |
+| BENCHMARK | success | skipped | skipped | success | success |
+| FULL | success | success | success | success | success |
+
+`etcd-catalog` is selected for `RPC` as well as `FULL` because the shared
+Distributed manifest, `lib.rs` and TLS material admitted by `RPC` can change the
+etcd adapter or its TLS/feature graph. `BENCHMARK`-only and `DOCS`-only changes
+still compile the workspace without selecting the real etcd suite.
 
 `scope.result` must be `success` and `scope.outputs.scope` must be one selected enum. Missing, failed, cancelled, malformed or unexpected jobs fail. An omitted job that actually ran (even successfully) fails routing policy. The gate prints `QA_GATE_PASS` only after every check; otherwise it prints a fixed `QA_GATE_FAIL` reason and exits non-zero. No `continue-on-error`, skipped-required-check success, or implicit truthiness is used.
 
 ## Commands and equivalence
 
-The `workspace` job runs, in order: the three repository toolchain/installer checks; `cargo fmt --all -- --check`; default and all-feature warnings-denied Clippy with `--locked`; one default `cargo test --locked --workspace --all-targets`; all-feature tests plus coverage; `cargo doc --locked --workspace --all-features --no-deps`; conditional benchmark build and script checks; `git diff --check`; and a lockfile-drift assertion.
+The `workspace` and `etcd-catalog` jobs each resolve the pinned vendored `protoc` (`cargo fetch --locked` then `python3 tests/etcd/protoc-path.py` exported as `PROTOC`) before any Rust build, because the upstream `etcd-client` codegen requires it. The `workspace` job then runs, in order: the three repository toolchain/installer checks; `cargo fmt --all -- --check`; default and all-feature warnings-denied Clippy with `--locked`; one default `cargo test --locked --workspace --all-targets`; all-feature tests plus coverage; `cargo doc --locked --workspace --all-features --no-deps`; conditional benchmark build and script checks; `git diff --check`; and a lockfile-drift assertion.
 
 | Evidence | Command |
 |---|---|
 | Workspace line floor and test execution | `cargo llvm-cov --workspace --all-targets --all-features --locked --no-cfg-coverage --fail-under-lines 85` |
 | Same-profile JSON export (no tests re-run) | `cargo llvm-cov report --workspace --locked --json --summary-only --output-path "$RUNNER_TEMP/quervant-coverage.json"` |
 | Distributed floor from that export | `python3 tests/qa/check_coverage.py --root "$PWD" --report "$RUNNER_TEMP/quervant-coverage.json" --package quervant-distributed` |
+| Real etcd catalog acceptance (D02) | `bash tests/etcd/run.sh` (pinned official etcd v3.6.17, mTLS + RBAC, ten `d02_r01`–`d02_r10` parents, serial) |
 
 `cargo llvm-cov report` only reads existing profiles; build-only flags such as `--all-features` are invalid for it and are not passed. The coverage tool's normal file exclusions are retained; this policy adds no exclusion regex. `check_coverage.py` uses integer LLVM line counts, rejects zero denominators, duplicate or untracked package files, sibling prefixes and traversal, and requires covered `src/` rows. It aggregates Distributed by covered/total lines, not by averaging file percentages.
 

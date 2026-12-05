@@ -621,3 +621,12 @@ boundary contracts. It changes no product scope, wire format or dependency.
   no subscriber, and the parent harness never installs one. `tests/rpc_process.rs`
   also bounds its whole STOP exchange (write + sentinel + reap) with one watchdog and
   fails on stderr capture truncation instead of inspecting a prefix.
+
+## D02 real etcd catalog acceptance
+
+`catalog_etcd` parents (`d02_r01`–`d02_r10`) are `#[ignore]` in ordinary runs and
+must be selected explicitly. `bash tests/etcd/run.sh` installs the pinned official
+etcd v3.6.17 archive (SHA-256 verified) into an owned temporary directory, generates
+runtime PKI, starts a single-member loopback HTTPS etcd with mTLS and real RBAC, and
+runs exactly the ten parents serially. Missing fixture environment when selected is a
+hard failure, never a silent skip. This is not multi-member quorum, HA or DR evidence.
