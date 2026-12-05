@@ -24,7 +24,12 @@ f04c01eea225cf349f10c9e063927da4f33bdda6bcc5596030379b6aae2ef74d  f2-coverage-li
 fd63e2814f7f4e227ccdb126c660f2bdbccdc30fcb5d18656e4650e3de172a4e  f2-scope.out
 a7a37d5d6d8f167a5529df5a5fba65563ad9fc0c17e6624d1c0bff7c37089391  f2-metadata.json
 d036ff4a2059e991ca1c28b311ba0939bdcd97d4195b0b1d92fca2708cd23333  f2-pre-implementation.md
+65e87b9ebc3d47c7af0be078c431f8bd37c8ae12a28f23bd7016d74ace05ce18  ci-f2-scope.log      (run 47469221263 job 145513461539)
+8b4abf6992730a0084f290df065a967857f8d31ccef15824c2ad4b0135e215ca  ci-f2-workspace.log  (run 47469221263 job 145513525958)
 ```
+
+Hosted job logs were fetched with `gh run view --log`, so their bytes are the GitHub CLI
+rendering; the run/job IDs are the authoritative identity.
 
 Plan SHA-256 (supplied == committed copy):
 `afd221b4cf3768a70ba892f4f255971353ebe92507e3af1275088b61e05c83e0`.
