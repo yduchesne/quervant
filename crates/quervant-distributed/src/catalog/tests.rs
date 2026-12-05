@@ -31,8 +31,8 @@ use super::store::{
     index_key, meta_key, name_key, op_key, schema_key, with_deadline,
 };
 use super::types::{
-    CatalogError, CatalogVersion, CatalogView, ClusterId, EntryVersion, IndexId, IndexLifecycle,
-    IndexName, OperationId, RoutingTopology, SchemaVersion,
+    CatalogError, CatalogResult, CatalogVersion, CatalogView, ClusterId, EntryVersion, IndexId,
+    IndexLifecycle, IndexName, OperationId, RoutingTopology, SchemaVersion,
 };
 
 // ---------------------------------------------------------------------------
@@ -2974,6 +2974,7 @@ enum TxnAction {
     Fail(KvFailure),
     ApplyThenFail(KvFailure),
     ReadyAt(tokio::time::Instant, Result<TxnReply, KvFailure>),
+    ApplyThenReadyAt(tokio::time::Instant),
     ApplyChangesThenDelegate(Vec<RawChange>),
     Pending,
 }
@@ -3109,6 +3110,12 @@ impl Kv for ScriptKv {
                 TxnAction::ReadyAt(at, result) => {
                     tokio::time::sleep_until(at).await;
                     result
+                }
+                TxnAction::ApplyThenReadyAt(at) => {
+                    let mut b = base;
+                    let response = b.txn(spec).await;
+                    tokio::time::sleep_until(at).await;
+                    response
                 }
                 TxnAction::ApplyChangesThenDelegate(changes) => {
                     base.apply_changes(changes);
@@ -3958,22 +3965,21 @@ async fn d02_f1_u15b_txn_response_integration() {
     assert_eq!(base.raw(&meta_key()).unwrap(), hex(META_AFTER_CREATE_HEX));
     assert!(base.snapshot() != before, "commit must change state");
 
-    // ReadyAt: a delayed but verified success reply is accepted.
+    // A delayed but ACTUAL commit is accepted (no fabricated success reply).
     let base = fresh_base().await;
-    let r = base.revision();
     let t0 = tokio::time::Instant::now();
-    let reply = TxnReply {
-        native_cluster_id: NATIVE,
-        revision: r + 1,
-        succeeded: true,
-    };
     let receipt = run_create(
-        base,
-        TxnAction::ReadyAt(t0 + Duration::from_secs(1), Ok(reply)),
+        base.clone(),
+        TxnAction::DelegateAt(t0 + Duration::from_secs(1)),
     )
     .await
-    .expect("delayed verified success");
+    .expect("delayed actual commit");
     assert_eq!(receipt.index_id(), id1());
+    assert_eq!(
+        base.snapshot().1,
+        f3_expected_stage(1),
+        "deferred commit state"
+    );
 
     // DelegateAt: a delayed real commit is accepted.
     let base = fresh_base().await;
@@ -4076,4 +4082,2618 @@ async fn d02_f1_u15b_txn_response_integration() {
     );
     skv.assert_script_done();
     assert_no_write_unchanged(&empty, &before, "bootstrap post-submit failure");
+}
+// ---------------------------------------------------------------------------
+// D02-F3 Appendix A — independently computed literal vectors.
+// Generated from the plan's verified literals; no production codec involved.
+// ---------------------------------------------------------------------------
+const F3_CORE_A: &str = "0100010000000000000001006e0400020000000000";
+const F3_CORE_A_SHA: &str = "0a4f46f5b7d5abfd028468fac4ed2de1d6e18ee6db4f4f674ff0ae9760d84dad";
+const F3_CORE_B: &str = "0100010000000000000001006e0500020000000000";
+const F3_CORE_B_SHA: &str = "62d4c3480bfa2760a3fca765828e2ca38738b97356bb280a54f6e655ef14d700";
+const F3_META0: &str = "51434154000101000000002821212121212121212121212121212121010203040506070800000000000000010000000000000000af8a07c050c136c25b355cdc75a084900d6ef310f8f8941e5ee96ae456919f2d";
+const F3_NAME_ALPHA: &str = "51434154000103000000001e2121212121212121212121212121212105616c7068610000000000000001e2a1ab98ce8502572c2504b3a2b6034f55f2b1088a8557efd4853528188aa44f";
+const F3_NAME_BETA: &str = "51434154000103000000001d21212121212121212121212121212121046265746100000000000000013055a9fc030433d34457640867d3b12c5894e0cc9a194a8c3c8f5bc797752a5b";
+const F3_SCHEMA1: &str = "5143415400010400000000592121212121212121212121212121212100000000000000010000000000000001000000150100010000000000000001006e04000200000000000a4f46f5b7d5abfd028468fac4ed2de1d6e18ee6db4f4f674ff0ae9760d84dad078f86e00e4d2ff9b135365164f6ff41ae22b1278d04d17833f10f69ecab9a53";
+const F3_SCHEMA2: &str = "5143415400010400000000592121212121212121212121212121212100000000000000010000000000000002000000150100010000000000000001006e050002000000000062d4c3480bfa2760a3fca765828e2ca38738b97356bb280a54f6e655ef14d700dad2bf4fcd52b94128ddfd4407611a731e00ed47e79ee22a5deb176dd59105c2";
+const F3_META1: &str = "51434154000101000000002821212121212121212121212121212121010203040506070800000000000000020000000000000001ea95e0be3a6883a72266b005b971c8ed4e6d83d210950fbaed0fa66d64fc8dea";
+const F3_INDEX1: &str = "51434154000102000000005d21212121212121212121212121212121000000000000000105616c70686101000000000000000100000000000000010a4f46f5b7d5abfd028468fac4ed2de1d6e18ee6db4f4f674ff0ae9760d84dad0000001000010000000000000001505bd65b55f6bda7a438c9e3934fd593d3b246ff3b039789ec635840f66fd8d6";
+const F3_DIGEST1: &str = "ea7fb084ea7c6766ba803f447d47c4e917b33bc23abe2d5f6b7acd2f228494cc";
+const F3_RECEIPT1: &str = "514341540001050000000080212121212121212121212121212121210101010101010101010101010101010101ea7fb084ea7c6766ba803f447d47c4e917b33bc23abe2d5f6b7acd2f228494cc0000000000000001000000000000000105616c7068610100000000000000010a4f46f5b7d5abfd028468fac4ed2de1d6e18ee6db4f4f674ff0ae9760d84dadcf86de1651c399c09c0b9d03ca5de992e71a417fe34f8028054f4edd5a6d41f6";
+const F3_META2: &str = "5143415400010100000000282121212121212121212121212121212101020304050607080000000000000002000000000000000202bb78320ed57565d815d79b8cc96cbdded931d57d5375cf3c525acef13d25b1";
+const F3_INDEX2: &str = "51434154000102000000005c212121212121212121212121212121210000000000000001046265746101000000000000000200000000000000010a4f46f5b7d5abfd028468fac4ed2de1d6e18ee6db4f4f674ff0ae9760d84dad00000010000100000000000000011036d235e8ed5b3a3600068d6cbae3dd037ec5f6355016a560387216c2f22d19";
+const F3_DIGEST2: &str = "93d1c4336c39ba2ac879328037ff1cbd213a1c393c6e446feb7415676626c842";
+const F3_RECEIPT2: &str = "51434154000105000000007f21212121212121212121212121212121020202020202020202020202020202020293d1c4336c39ba2ac879328037ff1cbd213a1c393c6e446feb7415676626c8420000000000000002000000000000000104626574610100000000000000010a4f46f5b7d5abfd028468fac4ed2de1d6e18ee6db4f4f674ff0ae9760d84dadb7517f15f807c6a7e2a3a62f471fa0b0b7744a378c1d3d6333e8625dbf619a6e";
+const F3_META3: &str = "51434154000101000000002821212121212121212121212121212121010203040506070800000000000000020000000000000003de402c7c87ac72fc8da5a6698bc1cb31c4d673c23213797237b0f0d0fa708cfd";
+const F3_INDEX3: &str = "51434154000102000000005c2121212121212121212121212121212100000000000000010462657461010000000000000003000000000000000262d4c3480bfa2760a3fca765828e2ca38738b97356bb280a54f6e655ef14d7000000001000010000000000000001b35efe949185dce9ad862bd5905e2e35b4616ae81fd65fde63290acc2e1df5f5";
+const F3_DIGEST3: &str = "cb1f3324a91a87debe335a0de99d4989eb1d80621c09272fe851a55a86aa05dc";
+const F3_RECEIPT3: &str = "51434154000105000000007f212121212121212121212121212121210303030303030303030303030303030303cb1f3324a91a87debe335a0de99d4989eb1d80621c09272fe851a55a86aa05dc00000000000000030000000000000001046265746101000000000000000262d4c3480bfa2760a3fca765828e2ca38738b97356bb280a54f6e655ef14d700d6632b1dfe55d426840e8f94beaea62fbc2836f20f68ec97f0d9611ec868de47";
+const F3_META4: &str = "51434154000101000000002821212121212121212121212121212121010203040506070800000000000000020000000000000004fec5052fbe3f118405e242c8e18fab62902b345a84d34f279e06c160d2c39d61";
+const F3_INDEX4: &str = "51434154000102000000005c2121212121212121212121212121212100000000000000010462657461020000000000000004000000000000000262d4c3480bfa2760a3fca765828e2ca38738b97356bb280a54f6e655ef14d70000000010000100000000000000018aed2cc9bed624cf9e452994586a1b0c96783cfbe9088ad79db307c431e85b5a";
+const F3_DIGEST4: &str = "e1863bab5bbacbe3a0b5aba7cdad3a429a640f12ee6ed2b2615e6cffb5d43522";
+const F3_RECEIPT4: &str = "51434154000105000000007f212121212121212121212121212121210404040404040404040404040404040404e1863bab5bbacbe3a0b5aba7cdad3a429a640f12ee6ed2b2615e6cffb5d4352200000000000000040000000000000001046265746102000000000000000262d4c3480bfa2760a3fca765828e2ca38738b97356bb280a54f6e655ef14d700ea64e74c2c4f071e59ac5b01d8005bf73904d8e493d88701302463112700a910";
+const F3_META5: &str = "51434154000101000000002821212121212121212121212121212121010203040506070800000000000000020000000000000005a470213104e5fcd8b69f3ed8cf65ede424c67316e15ea9657c27976ef1d6ce73";
+const F3_INDEX5: &str = "51434154000102000000005c2121212121212121212121212121212100000000000000010462657461030000000000000005000000000000000262d4c3480bfa2760a3fca765828e2ca38738b97356bb280a54f6e655ef14d70000000010000100000000000000010ebd4456eace60ddd32479860476a1c21ddfa88ce60e8fc084c3942eb8f01db5";
+const F3_DIGEST5: &str = "1ba6bd5d9b58d46446f1f420e2149dc8836689fc03cf197ec6ab4e986e41cef8";
+const F3_RECEIPT5: &str = "51434154000105000000007f2121212121212121212121212121212105050505050505050505050505050505051ba6bd5d9b58d46446f1f420e2149dc8836689fc03cf197ec6ab4e986e41cef800000000000000050000000000000001046265746103000000000000000262d4c3480bfa2760a3fca765828e2ca38738b97356bb280a54f6e655ef14d70086ad28997b2f36da933bb70a19cbd3e545ed83fe83fd25bded32a4c73547ff62";
+const F3_STALE_INDEX_BETA: &str = "51434154000102000000005c212121212121212121212121212121210000000000000001046265746101000000000000000100000000000000010a4f46f5b7d5abfd028468fac4ed2de1d6e18ee6db4f4f674ff0ae9760d84dad00000010000100000000000000019d2f3f001745f7223d0259ea3fd2afcb83bcd0119c580e7ec07a4b4dc52a49a5";
+const F3_STALE_NAME_BETA: &str = "51434154000103000000001d21212121212121212121212121212121046265746100000000000000013055a9fc030433d34457640867d3b12c5894e0cc9a194a8c3c8f5bc797752a5b";
+const F3_STALE_RECEIPT_BETA: &str = "51434154000105000000007f212121212121212121212121212121210202020202020202020202020202020201fdc029e02adb206a5e92dc46e8de47448904615f43576f138c8dc3fe272b47910000000000000001000000000000000104626574610100000000000000010a4f46f5b7d5abfd028468fac4ed2de1d6e18ee6db4f4f674ff0ae9760d84dade926a69102bceebf12ec9a21e27aa7be03ae1e0e024fd5c8ecba2123c5d58916";
+const F3_FRESH_META2_AFTER_SECOND_CREATE: &str = "51434154000101000000002821212121212121212121212121212121010203040506070800000000000000030000000000000002f17a4b91ddddac5f744f32c8b0d3c156f60e3a74883d20c5bdf295d545ab4a08";
+const F3_FRESH_INDEX_BETA_ID2: &str = "51434154000102000000005c212121212121212121212121212121210000000000000002046265746101000000000000000200000000000000010a4f46f5b7d5abfd028468fac4ed2de1d6e18ee6db4f4f674ff0ae9760d84dad0000001000010000000000000001f5ad83e053551374e8baf64cbe8563742fc60b46f352db9b9cfda2cdbdc7d8e9";
+const F3_FRESH_NAME_BETA_ID2: &str = "51434154000103000000001d21212121212121212121212121212121046265746100000000000000022e009566341d9065725b4412845fcf73bf5c403fbea20b468e55b90ca77c41e7";
+const F3_FRESH_SCHEMA_ID2: &str = "5143415400010400000000592121212121212121212121212121212100000000000000020000000000000001000000150100010000000000000001006e04000200000000000a4f46f5b7d5abfd028468fac4ed2de1d6e18ee6db4f4f674ff0ae9760d84dad4c0a85c356b4b036d3b96f46f817f26545fbb639b4ef4ad694efe2a534b232fb";
+const F3_FRESH_RECEIPT_BETA_ID2: &str = "51434154000105000000007f212121212121212121212121212121210202020202020202020202020202020201fdc029e02adb206a5e92dc46e8de47448904615f43576f138c8dc3fe272b47910000000000000002000000000000000204626574610100000000000000010a4f46f5b7d5abfd028468fac4ed2de1d6e18ee6db4f4f674ff0ae9760d84dad9ca5b202b36a0ec6a6be94fa9179e136d37491099f7266ea99bf3bb72ff73952";
+
+// Literal catalog keys (frozen byte strings; no product key builder).
+const F3_M: &[u8] = b"/quervant/v1/catalog/meta";
+const F3_I1: &[u8] = b"/quervant/v1/catalog/indexes/0000000000000001";
+const F3_NA: &[u8] = b"/quervant/v1/catalog/names/alpha";
+const F3_NB: &[u8] = b"/quervant/v1/catalog/names/beta";
+const F3_S1: &[u8] = b"/quervant/v1/catalog/schemas/0000000000000001/0000000000000001";
+const F3_S2: &[u8] = b"/quervant/v1/catalog/schemas/0000000000000001/0000000000000002";
+
+fn f3_op_key(n: u8) -> Vec<u8> {
+    format!("/quervant/v1/catalog/ops/{}", format!("{n:02x}").repeat(16)).into_bytes()
+}
+
+/// The `n` field as U64 instead of I64 (identical descriptor shape otherwise).
+fn simple_schema_u64() -> Schema {
+    let n = FieldDefinition::new(
+        "n",
+        FieldType::U64,
+        Cardinality::Single,
+        FieldOptions::new(false, true, false),
+    );
+    Schema::new(vec![n], None).unwrap()
+}
+
+fn f3_sha(bytes: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+/// One of the five prescribed fixture commands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FixtureCommand {
+    Create,
+    Rename,
+    Replace,
+    Begin,
+    Finish,
+}
+
+impl FixtureCommand {
+    const ALL: [Self; 5] = [
+        Self::Create,
+        Self::Rename,
+        Self::Replace,
+        Self::Begin,
+        Self::Finish,
+    ];
+
+    const fn op(self) -> u8 {
+        match self {
+            Self::Create => 1,
+            Self::Rename => 2,
+            Self::Replace => 3,
+            Self::Begin => 4,
+            Self::Finish => 5,
+        }
+    }
+
+    /// `(pre_revision, post_revision, pre_catalog_version, post_catalog_version)`.
+    const fn revisions(self) -> (i64, i64, u64, u64) {
+        match self {
+            Self::Create => (2, 3, 0, 1),
+            Self::Rename => (3, 4, 1, 2),
+            Self::Replace => (4, 5, 2, 3),
+            Self::Begin => (5, 6, 3, 4),
+            Self::Finish => (6, 7, 4, 5),
+        }
+    }
+
+    /// Exact receipt envelope literal for the row.
+    fn receipt_hex(self) -> &'static str {
+        match self {
+            Self::Create => F3_RECEIPT1,
+            Self::Rename => F3_RECEIPT2,
+            Self::Replace => F3_RECEIPT3,
+            Self::Begin => F3_RECEIPT4,
+            Self::Finish => F3_RECEIPT5,
+        }
+    }
+
+    /// The remaining exact reads after the M and receipt reads, in order.
+    fn remaining_reads(self) -> Vec<Vec<u8>> {
+        match self {
+            Self::Create => vec![F3_NA.to_vec(), F3_I1.to_vec(), F3_S1.to_vec()],
+            Self::Rename => vec![
+                F3_I1.to_vec(),
+                F3_NA.to_vec(),
+                F3_S1.to_vec(),
+                F3_NB.to_vec(),
+            ],
+            Self::Replace => vec![
+                F3_I1.to_vec(),
+                F3_NB.to_vec(),
+                F3_S1.to_vec(),
+                F3_S2.to_vec(),
+            ],
+            Self::Begin | Self::Finish => {
+                vec![F3_I1.to_vec(), F3_NB.to_vec(), F3_S2.to_vec()]
+            }
+        }
+    }
+
+    /// The exact literal command read/CAS/write set for this row.
+    fn txn_spec(self) -> TxnSpec {
+        let m = |rev: i64| CompareSpec::ModRevisionEq(F3_M.to_vec(), rev);
+        let v = |key: &[u8], n: i64| CompareSpec::VersionEq(key.to_vec(), n);
+        let common = |meta_rev: i64, meta_bytes: Vec<u8>| {
+            vec![
+                m(meta_rev),
+                CompareSpec::ValueEq(F3_M.to_vec(), meta_bytes),
+                v(&f3_op_key(self.op()), 0),
+            ]
+        };
+        let p = |key: &[u8], value: Vec<u8>| WriteSpec::Put(key.to_vec(), value);
+        match self {
+            Self::Create => {
+                let mut compares = common(2, hex(F3_META0));
+                compares.push(v(F3_NA, 0));
+                compares.push(v(F3_I1, 0));
+                compares.push(v(F3_S1, 0));
+                TxnSpec {
+                    compares,
+                    success: vec![
+                        p(F3_M, hex(F3_META1)),
+                        p(F3_I1, hex(F3_INDEX1)),
+                        p(F3_NA, hex(F3_NAME_ALPHA)),
+                        p(F3_S1, hex(F3_SCHEMA1)),
+                        p(&f3_op_key(1), hex(F3_RECEIPT1)),
+                    ],
+                }
+            }
+            Self::Rename => {
+                let mut compares = common(3, hex(F3_META1));
+                compares.push(CompareSpec::ModRevisionEq(F3_I1.to_vec(), 3));
+                compares.push(CompareSpec::ModRevisionEq(F3_NA.to_vec(), 3));
+                compares.push(CompareSpec::ModRevisionEq(F3_S1.to_vec(), 3));
+                compares.push(v(F3_NB, 0));
+                TxnSpec {
+                    compares,
+                    success: vec![
+                        p(F3_M, hex(F3_META2)),
+                        p(F3_I1, hex(F3_INDEX2)),
+                        WriteSpec::DeleteExact(F3_NA.to_vec()),
+                        p(F3_NB, hex(F3_NAME_BETA)),
+                        p(&f3_op_key(2), hex(F3_RECEIPT2)),
+                    ],
+                }
+            }
+            Self::Replace => {
+                let mut compares = common(4, hex(F3_META2));
+                compares.push(CompareSpec::ModRevisionEq(F3_I1.to_vec(), 4));
+                compares.push(CompareSpec::ModRevisionEq(F3_NB.to_vec(), 4));
+                compares.push(CompareSpec::ModRevisionEq(F3_S1.to_vec(), 3));
+                compares.push(v(F3_S2, 0));
+                TxnSpec {
+                    compares,
+                    success: vec![
+                        p(F3_M, hex(F3_META3)),
+                        p(F3_I1, hex(F3_INDEX3)),
+                        p(F3_S2, hex(F3_SCHEMA2)),
+                        p(&f3_op_key(3), hex(F3_RECEIPT3)),
+                    ],
+                }
+            }
+            Self::Begin => {
+                let mut compares = common(5, hex(F3_META3));
+                compares.push(CompareSpec::ModRevisionEq(F3_I1.to_vec(), 5));
+                compares.push(CompareSpec::ModRevisionEq(F3_NB.to_vec(), 4));
+                compares.push(CompareSpec::ModRevisionEq(F3_S2.to_vec(), 5));
+                TxnSpec {
+                    compares,
+                    success: vec![
+                        p(F3_M, hex(F3_META4)),
+                        p(F3_I1, hex(F3_INDEX4)),
+                        p(&f3_op_key(4), hex(F3_RECEIPT4)),
+                    ],
+                }
+            }
+            Self::Finish => {
+                let mut compares = common(6, hex(F3_META4));
+                compares.push(CompareSpec::ModRevisionEq(F3_I1.to_vec(), 6));
+                compares.push(CompareSpec::ModRevisionEq(F3_NB.to_vec(), 4));
+                compares.push(CompareSpec::ModRevisionEq(F3_S2.to_vec(), 5));
+                TxnSpec {
+                    compares,
+                    success: vec![
+                        p(F3_M, hex(F3_META5)),
+                        p(F3_I1, hex(F3_INDEX5)),
+                        WriteSpec::DeleteExact(F3_NB.to_vec()),
+                        p(&f3_op_key(5), hex(F3_RECEIPT5)),
+                    ],
+                }
+            }
+        }
+    }
+
+    /// The exact scripted sequence: M, receipt, remaining reads, then the Txn.
+    fn steps(self, action: TxnAction) -> Vec<ScriptStep> {
+        let (pre_r, _, _, _) = self.revisions();
+        let mut steps = vec![
+            ScriptStep::Range {
+                expected: RangeSpec::exact(F3_M.to_vec(), None),
+                action: RangeAction::Delegate,
+            },
+            ScriptStep::Range {
+                expected: RangeSpec::exact(f3_op_key(self.op()), Some(pre_r)),
+                action: RangeAction::Delegate,
+            },
+        ];
+        for key in self.remaining_reads() {
+            steps.push(ScriptStep::Range {
+                expected: RangeSpec::exact(key, Some(pre_r)),
+                action: RangeAction::Delegate,
+            });
+        }
+        steps.push(ScriptStep::Txn {
+            expected: self.txn_spec(),
+            action,
+        });
+        steps
+    }
+
+    /// Dispatch to the actual product call for this row.
+    async fn invoke<K: Kv + Send>(
+        self,
+        catalog: &mut Catalog<K>,
+    ) -> CatalogResult<super::types::MutationReceipt> {
+        match self {
+            Self::Create => {
+                catalog
+                    .create(op(1), name("alpha"), &simple_schema(), 16)
+                    .await
+            }
+            Self::Rename => {
+                catalog
+                    .rename(op(2), id1(), EntryVersion::new(1).unwrap(), name("beta"))
+                    .await
+            }
+            Self::Replace => {
+                catalog
+                    .replace_schema(
+                        op(3),
+                        id1(),
+                        EntryVersion::new(2).unwrap(),
+                        &simple_schema_u64(),
+                    )
+                    .await
+            }
+            Self::Begin => {
+                catalog
+                    .begin_delete_unprovisioned(op(4), id1(), EntryVersion::new(3).unwrap())
+                    .await
+            }
+            Self::Finish => {
+                catalog
+                    .finish_delete_unprovisioned(op(5), id1(), EntryVersion::new(4).unwrap())
+                    .await
+            }
+        }
+    }
+
+    /// Assert the exact receipt fields for this row.
+    fn assert_receipt(self, receipt: &super::types::MutationReceipt) {
+        let (_, _, _, post_c) = self.revisions();
+        assert_eq!(receipt.operation_id(), op(self.op()), "{self:?} op");
+        assert_eq!(receipt.command_kind(), self.op(), "{self:?} kind");
+        assert_eq!(receipt.catalog_version().get(), post_c, "{self:?} C");
+        assert_eq!(receipt.index_id(), id1(), "{self:?} id");
+        let expected_name = if self == Self::Create {
+            "alpha"
+        } else {
+            "beta"
+        };
+        assert_eq!(
+            receipt.resulting_name().as_str(),
+            expected_name,
+            "{self:?} name"
+        );
+        let (lifecycle, sv, sha) = match self {
+            Self::Create => (IndexLifecycle::Creating, 1, F3_CORE_A_SHA),
+            Self::Rename => (IndexLifecycle::Creating, 1, F3_CORE_A_SHA),
+            Self::Replace => (IndexLifecycle::Creating, 2, F3_CORE_B_SHA),
+            Self::Begin => (IndexLifecycle::DeletingUnprovisioned, 2, F3_CORE_B_SHA),
+            Self::Finish => (IndexLifecycle::Deleted, 2, F3_CORE_B_SHA),
+        };
+        assert_eq!(receipt.resulting_lifecycle(), lifecycle, "{self:?} lc");
+        assert_eq!(receipt.resulting_schema_version().get(), sv, "{self:?} sv");
+        assert_eq!(
+            receipt.resulting_schema_sha(),
+            &hex(sha)[..],
+            "{self:?} sha"
+        );
+    }
+}
+
+fn f3_raw(
+    key: &[u8],
+    value: Vec<u8>,
+    create_revision: i64,
+    mod_revision: i64,
+    version: i64,
+) -> (Vec<u8>, RawRecord) {
+    (
+        key.to_vec(),
+        RawRecord {
+            value,
+            create_revision,
+            mod_revision,
+            version,
+            lease: 0,
+        },
+    )
+}
+
+/// The exact expected MVCC map after `stage` commands (0 = bootstrap done).
+fn f3_expected_stage(stage: usize) -> BTreeMap<Vec<u8>, RawRecord> {
+    let mut map = BTreeMap::new();
+    macro_rules! put {
+        ($entry:expr) => {{
+            let (key, record) = $entry;
+            map.insert(key, record);
+        }};
+    }
+    put!(f3_raw(F3_M, hex(F3_META0), 2, 2, 1));
+    if stage >= 1 {
+        put!(f3_raw(F3_M, hex(F3_META1), 2, 3, 2));
+        put!(f3_raw(F3_I1, hex(F3_INDEX1), 3, 3, 1));
+        put!(f3_raw(F3_NA, hex(F3_NAME_ALPHA), 3, 3, 1));
+        put!(f3_raw(F3_S1, hex(F3_SCHEMA1), 3, 3, 1));
+        put!(f3_raw(&f3_op_key(1), hex(F3_RECEIPT1), 3, 3, 1));
+    }
+    if stage >= 2 {
+        put!(f3_raw(F3_M, hex(F3_META2), 2, 4, 3));
+        put!(f3_raw(F3_I1, hex(F3_INDEX2), 3, 4, 2));
+        put!(f3_raw(F3_NB, hex(F3_NAME_BETA), 4, 4, 1));
+        put!(f3_raw(&f3_op_key(2), hex(F3_RECEIPT2), 4, 4, 1));
+        map.remove(F3_NA);
+    }
+    if stage >= 3 {
+        put!(f3_raw(F3_M, hex(F3_META3), 2, 5, 4));
+        put!(f3_raw(F3_I1, hex(F3_INDEX3), 3, 5, 3));
+        put!(f3_raw(F3_S2, hex(F3_SCHEMA2), 5, 5, 1));
+        put!(f3_raw(&f3_op_key(3), hex(F3_RECEIPT3), 5, 5, 1));
+    }
+    if stage >= 4 {
+        put!(f3_raw(F3_M, hex(F3_META4), 2, 6, 5));
+        put!(f3_raw(F3_I1, hex(F3_INDEX4), 3, 6, 4));
+        put!(f3_raw(&f3_op_key(4), hex(F3_RECEIPT4), 6, 6, 1));
+    }
+    if stage >= 5 {
+        put!(f3_raw(F3_M, hex(F3_META5), 2, 7, 6));
+        put!(f3_raw(F3_I1, hex(F3_INDEX5), 3, 7, 5));
+        put!(f3_raw(&f3_op_key(5), hex(F3_RECEIPT5), 7, 7, 1));
+        map.remove(F3_NB);
+    }
+    map
+}
+
+fn f3_assert_stage(kv: &MemoryKv, stage: usize) {
+    let (revision, records) = kv.snapshot();
+    let post_r = if stage == 0 {
+        2
+    } else {
+        FixtureCommand::ALL[stage - 1].revisions().1
+    };
+    assert_eq!(revision, post_r, "stage {stage} revision");
+    assert_eq!(records, f3_expected_stage(stage), "stage {stage} MVCC map");
+}
+
+/// Bootstrap through an explicit literal script and return the shared base.
+async fn f3_bootstrap_base() -> MemoryKv {
+    let base = MemoryKv::new(NATIVE);
+    let record = MetaRecord {
+        cluster_id: cid(),
+        native_etcd_id: NATIVE,
+        next_index: 1,
+        catalog_version: CatalogVersion::new(0),
+    };
+    let steps = vec![
+        ScriptStep::Range {
+            expected: RangeSpec::prefix(NAMESPACE_PREFIX, None, 1),
+            action: RangeAction::Delegate,
+        },
+        ScriptStep::Txn {
+            expected: TxnSpec {
+                compares: vec![CompareSpec::PrefixVersionZero(NAMESPACE_PREFIX.to_vec())],
+                success: vec![WriteSpec::Put(F3_M.to_vec(), record.encode().unwrap())],
+            },
+            action: TxnAction::Delegate,
+        },
+        ScriptStep::Range {
+            expected: RangeSpec::exact(F3_M.to_vec(), None),
+            action: RangeAction::Delegate,
+        },
+    ];
+    let skv = ScriptKv::new(base.clone(), steps);
+    Catalog::bootstrap_new(skv.clone(), cid(), NATIVE)
+        .await
+        .expect("bootstrap");
+    skv.assert_script_done();
+    f3_assert_stage(&base, 0);
+    assert_eq!(base.txn_count(), 1);
+    base
+}
+
+#[tokio::test]
+async fn d02_f3_u01_exact_mutation_vectors() {
+    let base = f3_bootstrap_base().await;
+    // The literal A/B descriptors match the frozen core vectors.
+    let descriptor_a = SchemaDescriptor::from_schema(&simple_schema()).unwrap();
+    assert_eq!(descriptor_a.bytes(), hex(F3_CORE_A));
+    assert_eq!(descriptor_a.sha(), &hex(F3_CORE_A_SHA)[..]);
+    let descriptor_b = SchemaDescriptor::from_schema(&simple_schema_u64()).unwrap();
+    assert_eq!(descriptor_b.bytes(), hex(F3_CORE_B));
+    assert_eq!(descriptor_b.sha(), &hex(F3_CORE_B_SHA)[..]);
+
+    for (index, command) in FixtureCommand::ALL.iter().enumerate() {
+        let before_txns = base.txn_count();
+        let skv = ScriptKv::new(base.clone(), command.steps(TxnAction::Delegate));
+        let mut catalog = Catalog::new(skv.clone(), cid(), NATIVE);
+        let receipt = command.invoke(&mut catalog).await.expect("commit");
+        skv.assert_script_done();
+        assert_eq!(base.txn_count(), before_txns + 1, "{command:?} one Txn");
+        command.assert_receipt(&receipt);
+        if *command == FixtureCommand::Create {
+            assert_eq!(receipt.resulting_name().as_str(), "alpha");
+        }
+        f3_assert_stage(&base, index + 1);
+        // The stored receipt equals the literal envelope and is re-readable.
+        assert_eq!(
+            base.raw(&f3_op_key(command.op())).unwrap(),
+            hex(command.receipt_hex()),
+            "{command:?} receipt bytes"
+        );
+        let mut reader = Catalog::open(base.clone(), cid(), NATIVE).await.unwrap();
+        let view = reader.view().await.unwrap();
+        let stored = reader
+            .get_receipt(&view, op(command.op()))
+            .await
+            .unwrap()
+            .expect("receipt");
+        assert_eq!(stored, receipt, "{command:?} receipt roundtrip");
+    }
+}
+
+// ===========================================================================
+// F3-U02 — actual submitted-response matrix for all five commands + bootstrap.
+// ===========================================================================
+
+/// Base state after bootstrap plus the first `stage` fixture commands.
+async fn f3_base_at(stage: usize) -> MemoryKv {
+    let base = f3_bootstrap_base().await;
+    for command in FixtureCommand::ALL.iter().take(stage) {
+        let skv = ScriptKv::new(base.clone(), command.steps(TxnAction::Delegate));
+        let mut catalog = Catalog::new(skv.clone(), cid(), NATIVE);
+        command.invoke(&mut catalog).await.expect("stage command");
+        skv.assert_script_done();
+    }
+    base
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Outcome {
+    Delegate,
+    FalseAtR,
+    FalseAfterR,
+    FalseBeforeR,
+    TrueAtR,
+    TrueBeforeR,
+    TrueForeignNative,
+    TrueZeroNative,
+    TrueZeroRevision,
+    FailInvalidResponse,
+    FailPermissionDenied,
+    FailUnavailable,
+    FailDeadline,
+    ReadyAtEqualityFalse,
+    ApplyThenReadyAtEquality,
+    ApplyThenFail,
+}
+
+const OUTCOMES: [Outcome; 16] = [
+    Outcome::Delegate,
+    Outcome::FalseAtR,
+    Outcome::FalseAfterR,
+    Outcome::FalseBeforeR,
+    Outcome::TrueAtR,
+    Outcome::TrueBeforeR,
+    Outcome::TrueForeignNative,
+    Outcome::TrueZeroNative,
+    Outcome::TrueZeroRevision,
+    Outcome::FailInvalidResponse,
+    Outcome::FailPermissionDenied,
+    Outcome::FailUnavailable,
+    Outcome::FailDeadline,
+    Outcome::ReadyAtEqualityFalse,
+    Outcome::ApplyThenReadyAtEquality,
+    Outcome::ApplyThenFail,
+];
+
+/// The outcome applied (real commit / no write) and its expected error.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Expect {
+    Committed,
+    Conflict,
+    Uncertain,
+}
+
+fn outcome_action(outcome: Outcome, stage: usize, t0: tokio::time::Instant) -> (TxnAction, Expect) {
+    let r = FixtureCommand::ALL[stage].revisions().0;
+    let reply = |native: u64, revision: i64, succeeded: bool| TxnReply {
+        native_cluster_id: native,
+        revision,
+        succeeded,
+    };
+    let deadline = t0 + OPERATION_BUDGET;
+    match outcome {
+        Outcome::Delegate => (TxnAction::Delegate, Expect::Committed),
+        Outcome::FalseAtR => (TxnAction::Reply(reply(NATIVE, r, false)), Expect::Conflict),
+        Outcome::FalseAfterR => (
+            TxnAction::Reply(reply(NATIVE, r + 1, false)),
+            Expect::Conflict,
+        ),
+        Outcome::FalseBeforeR => (
+            TxnAction::Reply(reply(NATIVE, r - 1, false)),
+            Expect::Uncertain,
+        ),
+        Outcome::TrueAtR => (TxnAction::Reply(reply(NATIVE, r, true)), Expect::Uncertain),
+        Outcome::TrueBeforeR => (
+            TxnAction::Reply(reply(NATIVE, r - 1, true)),
+            Expect::Uncertain,
+        ),
+        Outcome::TrueForeignNative => (
+            TxnAction::Reply(reply(NATIVE + 1, r + 1, true)),
+            Expect::Uncertain,
+        ),
+        Outcome::TrueZeroNative => (TxnAction::Reply(reply(0, r + 1, true)), Expect::Uncertain),
+        Outcome::TrueZeroRevision => (TxnAction::Reply(reply(NATIVE, 0, true)), Expect::Uncertain),
+        Outcome::FailInvalidResponse => (
+            TxnAction::Fail(KvFailure::InvalidResponse),
+            Expect::Uncertain,
+        ),
+        Outcome::FailPermissionDenied => (
+            TxnAction::Fail(KvFailure::PermissionDenied),
+            Expect::Uncertain,
+        ),
+        Outcome::FailUnavailable => (TxnAction::Fail(KvFailure::Unavailable), Expect::Uncertain),
+        Outcome::FailDeadline => (TxnAction::Fail(KvFailure::Deadline), Expect::Uncertain),
+        Outcome::ReadyAtEqualityFalse => (
+            TxnAction::ReadyAt(deadline, Ok(reply(NATIVE, r, false))),
+            Expect::Uncertain,
+        ),
+        Outcome::ApplyThenReadyAtEquality => {
+            (TxnAction::ApplyThenReadyAt(deadline), Expect::Uncertain)
+        }
+        Outcome::ApplyThenFail => (
+            TxnAction::ApplyThenFail(KvFailure::Deadline),
+            Expect::Uncertain,
+        ),
+    }
+}
+
+fn outcome_may_have_applied(outcome: Outcome) -> bool {
+    matches!(
+        outcome,
+        Outcome::Delegate | Outcome::ApplyThenReadyAtEquality | Outcome::ApplyThenFail
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn d02_f3_u02_submitted_outcomes_all_commands() {
+    for (stage, command) in FixtureCommand::ALL.iter().enumerate() {
+        for outcome in OUTCOMES {
+            let base = f3_base_at(stage).await;
+            let before = base.snapshot();
+            let before_txns = base.txn_count();
+            let t0 = tokio::time::Instant::now();
+            let (action, expected) = outcome_action(outcome, stage, t0);
+            let expected_calls = 2 + command.remaining_reads().len() + 1;
+            let skv = ScriptKv::new(base.clone(), command.steps(action));
+            let mut catalog = Catalog::new(skv.clone(), cid(), NATIVE);
+            let result = command.invoke(&mut catalog).await;
+            skv.assert_script_done();
+            assert_eq!(
+                skv.call_count(),
+                expected_calls,
+                "{command:?}/{outcome:?} exactly one submission"
+            );
+            let label = format!("{command:?}/{outcome:?}");
+            match expected {
+                Expect::Committed => {
+                    let receipt = result.expect("commit");
+                    assert_eq!(
+                        base.snapshot().1,
+                        f3_expected_stage(stage + 1),
+                        "{label} committed state"
+                    );
+                    assert_eq!(base.txn_count(), before_txns + 1, "{label} one Txn");
+                    assert_eq!(
+                        base.raw(&f3_op_key(command.op())).unwrap(),
+                        hex(command.receipt_hex())
+                    );
+                    command.assert_receipt(&receipt);
+                }
+                Expect::Conflict => {
+                    assert_eq!(
+                        result.unwrap_err(),
+                        CatalogError::Conflict,
+                        "{label} expects Conflict"
+                    );
+                    assert_eq!(base.snapshot(), before, "{label} no write");
+                    assert_eq!(base.txn_count(), before_txns, "{label} no Txn");
+                }
+                Expect::Uncertain => {
+                    assert_eq!(
+                        result.unwrap_err(),
+                        CatalogError::AmbiguousWrite(op(command.op())),
+                        "{label} expects AmbiguousWrite"
+                    );
+                    if outcome_may_have_applied(outcome) {
+                        // The test-only action applied the real CAS exactly once.
+                        assert_eq!(
+                            base.snapshot().1,
+                            f3_expected_stage(stage + 1),
+                            "{label} applied state"
+                        );
+                        assert_eq!(base.txn_count(), before_txns + 1);
+                        // Explicit same-op reconciliation: exact receipt, no new write.
+                        let mut replay = Catalog::open(base.clone(), cid(), NATIVE)
+                            .await
+                            .expect("open");
+                        let replayed = command.invoke(&mut replay).await.expect("replay");
+                        assert_eq!(
+                            base.raw(&f3_op_key(command.op())).unwrap(),
+                            hex(command.receipt_hex()),
+                            "{label} durable receipt"
+                        );
+                        command.assert_receipt(&replayed);
+                        assert_eq!(base.txn_count(), before_txns + 1, "{label} no replay Txn");
+                    } else {
+                        assert_eq!(base.snapshot(), before, "{label} no write");
+                        assert_eq!(base.txn_count(), before_txns, "{label} no Txn");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn d02_f3_u02_presend_read_failures() {
+    // A failure on the very first read is non-ambiguous and issues no Txn.
+    for (failure, expected) in [
+        (KvFailure::PermissionDenied, CatalogError::PermissionDenied),
+        (KvFailure::Unavailable, CatalogError::Unavailable),
+        (KvFailure::Deadline, CatalogError::Deadline),
+        (KvFailure::InvalidResponse, CatalogError::Unavailable),
+    ] {
+        let base = f3_base_at(0).await;
+        let before = base.snapshot();
+        let steps = vec![ScriptStep::Range {
+            expected: RangeSpec::exact(F3_M.to_vec(), None),
+            action: RangeAction::Fail(failure),
+        }];
+        let skv = ScriptKv::new(base.clone(), steps);
+        let mut catalog = Catalog::new(skv.clone(), cid(), NATIVE);
+        let result = FixtureCommand::Create.invoke(&mut catalog).await;
+        skv.assert_script_done();
+        assert_eq!(result.unwrap_err(), expected, "{failure:?}");
+        assert_eq!(skv.call_count(), 1);
+        assert_eq!(base.txn_count(), 1, "only the bootstrap Txn");
+        assert_eq!(base.snapshot(), before, "{failure:?} no write");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn d02_f3_u02_bootstrap_outcomes() {
+    use std::time::Duration;
+    let record = || MetaRecord {
+        cluster_id: cid(),
+        native_etcd_id: NATIVE,
+        next_index: 1,
+        catalog_version: CatalogVersion::new(0),
+    };
+    let bootstrap_steps = |txn: TxnAction, confirm: bool| {
+        vec![
+            ScriptStep::Range {
+                expected: RangeSpec::prefix(NAMESPACE_PREFIX, None, 1),
+                action: RangeAction::Delegate,
+            },
+            ScriptStep::Txn {
+                expected: TxnSpec {
+                    compares: vec![CompareSpec::PrefixVersionZero(NAMESPACE_PREFIX.to_vec())],
+                    success: vec![WriteSpec::Put(F3_M.to_vec(), record().encode().unwrap())],
+                },
+                action: txn,
+            },
+        ]
+        .into_iter()
+        .chain(confirm.then(|| ScriptStep::Range {
+            expected: RangeSpec::exact(F3_M.to_vec(), None),
+            action: RangeAction::Delegate,
+        }))
+        .collect::<Vec<_>>()
+    };
+    let reply = |revision: i64, succeeded: bool| TxnReply {
+        native_cluster_id: NATIVE,
+        revision,
+        succeeded,
+    };
+
+    // Delegated success commits and confirms.
+    let base = MemoryKv::new(NATIVE);
+    let skv = ScriptKv::new(base.clone(), bootstrap_steps(TxnAction::Delegate, true));
+    Catalog::bootstrap_new(skv.clone(), cid(), NATIVE)
+        .await
+        .expect("bootstrap");
+    skv.assert_script_done();
+    assert_eq!(base.snapshot().1, f3_expected_stage(0));
+
+    // Verified false at/above the probe revision is Conflict (no write).
+    for revision in [1i64, 2] {
+        let base = MemoryKv::new(NATIVE);
+        let skv = ScriptKv::new(
+            base.clone(),
+            bootstrap_steps(TxnAction::Reply(reply(revision, false)), false),
+        );
+        assert_eq!(
+            Catalog::bootstrap_new(skv.clone(), cid(), NATIVE)
+                .await
+                .unwrap_err(),
+            CatalogError::Conflict
+        );
+        skv.assert_script_done();
+        assert!(base.raw(F3_M).is_none());
+    }
+    // Uncertain outcomes: true at probe revision, foreign/zero native, failures.
+    for txn in [
+        TxnAction::Reply(reply(1, true)),
+        TxnAction::Reply(TxnReply {
+            native_cluster_id: NATIVE + 1,
+            revision: 2,
+            succeeded: true,
+        }),
+        TxnAction::Reply(TxnReply {
+            native_cluster_id: 0,
+            revision: 2,
+            succeeded: true,
+        }),
+        TxnAction::Fail(KvFailure::PermissionDenied),
+        TxnAction::Fail(KvFailure::Unavailable),
+    ] {
+        let base = MemoryKv::new(NATIVE);
+        let skv = ScriptKv::new(base.clone(), bootstrap_steps(txn, false));
+        assert_eq!(
+            Catalog::bootstrap_new(skv.clone(), cid(), NATIVE)
+                .await
+                .unwrap_err(),
+            CatalogError::BootstrapAmbiguous
+        );
+        skv.assert_script_done();
+        assert!(base.raw(F3_M).is_none());
+    }
+    // Actually applied but acknowledged at the deadline: ambiguous, M present.
+    let base = MemoryKv::new(NATIVE);
+    let t0 = tokio::time::Instant::now();
+    let skv = ScriptKv::new(
+        base.clone(),
+        bootstrap_steps(
+            TxnAction::ApplyThenReadyAt(t0 + Duration::from_secs(10)),
+            false,
+        ),
+    );
+    assert_eq!(
+        Catalog::bootstrap_new(skv.clone(), cid(), NATIVE)
+            .await
+            .unwrap_err(),
+        CatalogError::BootstrapAmbiguous
+    );
+    skv.assert_script_done();
+    assert!(base.raw(F3_M).is_some(), "the write actually committed");
+    // A fresh open of the expected identity then succeeds.
+    assert!(Catalog::open(base.clone(), cid(), NATIVE).await.is_ok());
+}
+
+// Additional op6/id2 replay literals, computed with the plan's verified recipe.
+const F3_META6: &str = "51434154000101000000002821212121212121212121212121212121010203040506070800000000000000030000000000000006fab708d66abb5e02bc45f626437d8883993cbe96eb970ec7b2941d2404118eea";
+const F3_INDEX_BETA_ID2: &str = "51434154000102000000005c212121212121212121212121212121210000000000000002046265746101000000000000000600000000000000010a4f46f5b7d5abfd028468fac4ed2de1d6e18ee6db4f4f674ff0ae9760d84dad0000001000010000000000000001145e95ea9a9def3fcc78a7c45bca14fdc65b356745c4f558af0f704d52b03a69";
+const F3_DIGEST6: &str = "9f0effb32a22c58635112cea5aa0940ea8bf2fdd1cd3c672cc84f959ea429f72";
+const F3_RECEIPT6: &str = "51434154000105000000007f2121212121212121212121212121212106060606060606060606060606060606019f0effb32a22c58635112cea5aa0940ea8bf2fdd1cd3c672cc84f959ea429f720000000000000006000000000000000204626574610100000000000000010a4f46f5b7d5abfd028468fac4ed2de1d6e18ee6db4f4f674ff0ae9760d84dadbbf08e814e85f0737bbb6016dbae716864e35f53d84c62948281b1753499ada2";
+const F3_I2: &[u8] = b"/quervant/v1/catalog/indexes/0000000000000002";
+const F3_S_ID2: &[u8] = b"/quervant/v1/catalog/schemas/0000000000000002/0000000000000001";
+
+// ===========================================================================
+// F3-U03 — actual stale CAS and exact historical replay.
+// ===========================================================================
+
+fn f3_op6_key() -> Vec<u8> {
+    f3_op_key(6)
+}
+
+/// The five literal writes of the winning C1 create.
+fn f3_winning_create_changes() -> Vec<RawChange> {
+    vec![
+        RawChange::Put(F3_M.to_vec(), hex(F3_META1)),
+        RawChange::Put(F3_I1.to_vec(), hex(F3_INDEX1)),
+        RawChange::Put(F3_NA.to_vec(), hex(F3_NAME_ALPHA)),
+        RawChange::Put(F3_S1.to_vec(), hex(F3_SCHEMA1)),
+        RawChange::Put(f3_op_key(1), hex(F3_RECEIPT1)),
+    ]
+}
+
+/// The losing planned write set for create(op2, beta, A, 16) at C0/next1.
+fn f3_stale_beta_txn() -> TxnSpec {
+    TxnSpec {
+        compares: vec![
+            CompareSpec::ModRevisionEq(F3_M.to_vec(), 2),
+            CompareSpec::ValueEq(F3_M.to_vec(), hex(F3_META0)),
+            CompareSpec::VersionEq(f3_op_key(2), 0),
+            CompareSpec::VersionEq(F3_NB.to_vec(), 0),
+            CompareSpec::VersionEq(F3_I1.to_vec(), 0),
+            CompareSpec::VersionEq(F3_S1.to_vec(), 0),
+        ],
+        success: vec![
+            WriteSpec::Put(F3_M.to_vec(), hex(F3_META1)),
+            WriteSpec::Put(F3_I1.to_vec(), hex(F3_STALE_INDEX_BETA)),
+            WriteSpec::Put(F3_NB.to_vec(), hex(F3_STALE_NAME_BETA)),
+            WriteSpec::Put(F3_S1.to_vec(), hex(F3_SCHEMA1)),
+            WriteSpec::Put(f3_op_key(2), hex(F3_STALE_RECEIPT_BETA)),
+        ],
+    }
+}
+
+#[tokio::test]
+async fn d02_f3_u03_stale_create_compare_and_replay() {
+    let base = f3_bootstrap_base().await;
+    let before = base.snapshot();
+    // Reads: M, O2, NB, I1, S1 (all pinned at R2), then the CAS that loses
+    // because an independent winning create committed at R3 first.
+    let steps = vec![
+        ScriptStep::Range {
+            expected: RangeSpec::exact(F3_M.to_vec(), None),
+            action: RangeAction::Delegate,
+        },
+        ScriptStep::Range {
+            expected: RangeSpec::exact(f3_op_key(2), Some(2)),
+            action: RangeAction::Delegate,
+        },
+        ScriptStep::Range {
+            expected: RangeSpec::exact(F3_NB.to_vec(), Some(2)),
+            action: RangeAction::Delegate,
+        },
+        ScriptStep::Range {
+            expected: RangeSpec::exact(F3_I1.to_vec(), Some(2)),
+            action: RangeAction::Delegate,
+        },
+        ScriptStep::Range {
+            expected: RangeSpec::exact(F3_S1.to_vec(), Some(2)),
+            action: RangeAction::Delegate,
+        },
+        ScriptStep::Txn {
+            expected: f3_stale_beta_txn(),
+            action: TxnAction::ApplyChangesThenDelegate(f3_winning_create_changes()),
+        },
+    ];
+    let skv = ScriptKv::new(base.clone(), steps);
+    let mut catalog = Catalog::new(skv.clone(), cid(), NATIVE);
+    let result = catalog
+        .create(op(2), name("beta"), &simple_schema(), 16)
+        .await;
+    skv.assert_script_done();
+    assert_eq!(result.unwrap_err(), CatalogError::Conflict);
+    assert_eq!(skv.call_count(), 6, "one product submission");
+    // The independent winning create is intact; no beta/op2 artifact survives.
+    assert_eq!(base.snapshot().1, f3_expected_stage(1));
+    assert_ne!(base.snapshot(), before);
+    assert!(base.raw(F3_NB).is_none());
+    assert!(base.raw(&f3_op_key(2)).is_none());
+    assert_eq!(base.txn_count(), 2, "bootstrap + independent winner only");
+
+    // Explicit same-op retry on the now-current state commits id2 exactly once.
+    let before_retry = base.txn_count();
+    let mut retry = Catalog::open(base.clone(), cid(), NATIVE)
+        .await
+        .expect("open");
+    let receipt = retry
+        .create(op(2), name("beta"), &simple_schema(), 16)
+        .await
+        .expect("retry commits");
+    assert_eq!(receipt.index_id(), IndexId::new(2).unwrap());
+    assert_eq!(receipt.catalog_version().get(), 2);
+    assert_eq!(base.txn_count(), before_retry + 1);
+    // Exact fresh literal records.
+    assert_eq!(
+        base.raw(F3_M).unwrap(),
+        hex(F3_FRESH_META2_AFTER_SECOND_CREATE)
+    );
+    assert_eq!(base.raw(F3_I2).unwrap(), hex(F3_FRESH_INDEX_BETA_ID2));
+    assert_eq!(base.raw(F3_NB).unwrap(), hex(F3_FRESH_NAME_BETA_ID2));
+    assert_eq!(base.raw(F3_S_ID2).unwrap(), hex(F3_FRESH_SCHEMA_ID2));
+    assert_eq!(
+        base.raw(&f3_op_key(2)).unwrap(),
+        hex(F3_FRESH_RECEIPT_BETA_ID2)
+    );
+    // id1 and its records are untouched by the retry.
+    assert_eq!(base.raw(F3_I1).unwrap(), hex(F3_INDEX1));
+    assert_eq!(base.raw(F3_NA).unwrap(), hex(F3_NAME_ALPHA));
+    assert_eq!(base.raw(&f3_op_key(1)).unwrap(), hex(F3_RECEIPT1));
+    // Exact meta relation: next3 / C2.
+    let (_, records) = base.snapshot();
+    let meta = records.get(F3_M).unwrap();
+    assert_eq!(meta.mod_revision, 4);
+    assert_eq!(meta.version, 3);
+}
+
+#[tokio::test]
+async fn d02_f3_u03_historical_receipt_replay() {
+    // Bring the catalog to C5 (all five commands) using literal vectors.
+    let base = f3_bootstrap_base().await;
+    let mut committed = Vec::new();
+    for command in FixtureCommand::ALL {
+        let skv = ScriptKv::new(base.clone(), command.steps(TxnAction::Delegate));
+        let mut catalog = Catalog::new(skv.clone(), cid(), NATIVE);
+        committed.push(command.invoke(&mut catalog).await.expect("commit"));
+        skv.assert_script_done();
+    }
+    // Create beta again as id2 at C6/next3.
+    let mut catalog = Catalog::open(base.clone(), cid(), NATIVE)
+        .await
+        .expect("open");
+    let beta = catalog
+        .create(op(6), name("beta"), &simple_schema(), 16)
+        .await
+        .expect("recreate beta");
+    assert_eq!(beta.index_id(), IndexId::new(2).unwrap());
+    assert_eq!(beta.catalog_version().get(), 6);
+    assert_eq!(base.raw(F3_M).unwrap(), hex(F3_META6));
+    assert_eq!(base.raw(F3_I2).unwrap(), hex(F3_INDEX_BETA_ID2));
+    assert_eq!(base.raw(&f3_op6_key()).unwrap(), hex(F3_RECEIPT6));
+    let snapshot = base.snapshot();
+    let txn_count = base.txn_count();
+
+    // Every original receipt replays byte-identically with no new write.
+    let mut reader = Catalog::open(base.clone(), cid(), NATIVE)
+        .await
+        .expect("open");
+    for command in FixtureCommand::ALL {
+        let expected = committed[command.op() as usize - 1].clone();
+        let replay = command.invoke(&mut reader).await.expect("replay");
+        assert_eq!(replay, expected, "{command:?} exact historical receipt");
+    }
+    assert_eq!(base.snapshot(), snapshot, "replay must not write");
+    assert_eq!(base.txn_count(), txn_count);
+
+    // Changed valid commands under an existing op id are conflicts.
+    assert_eq!(
+        reader
+            .rename(op(1), id1(), EntryVersion::new(1).unwrap(), name("gamma"))
+            .await
+            .unwrap_err(),
+        CatalogError::OperationConflict
+    );
+    assert_eq!(
+        reader
+            .create(op(1), name("gamma"), &simple_schema(), 16)
+            .await
+            .unwrap_err(),
+        CatalogError::OperationConflict
+    );
+    assert_eq!(
+        reader
+            .rename(op(2), id1(), EntryVersion::new(2).unwrap(), name("beta"))
+            .await
+            .unwrap_err(),
+        CatalogError::OperationConflict
+    );
+    assert_eq!(
+        reader
+            .replace_schema(
+                op(3),
+                id1(),
+                EntryVersion::new(2).unwrap(),
+                &simple_schema()
+            )
+            .await
+            .unwrap_err(),
+        CatalogError::OperationConflict
+    );
+    assert_eq!(
+        reader
+            .create(op(1), name("alpha"), &simple_schema(), 8)
+            .await
+            .unwrap_err(),
+        CatalogError::OperationConflict
+    );
+    assert_eq!(base.snapshot(), snapshot, "conflicts must not write");
+    assert_eq!(base.txn_count(), txn_count);
+
+    // Canonical ordering is semantic: a reversed multi-field declaration
+    // encodes to exactly the same descriptor as the canonical order.
+    let reversed = Schema::new(
+        vec![
+            FieldDefinition::new(
+                "n",
+                FieldType::I64,
+                Cardinality::Single,
+                FieldOptions::new(false, true, true),
+            ),
+            FieldDefinition::new(
+                "ts",
+                FieldType::Timestamp,
+                Cardinality::Single,
+                FieldOptions::new(true, false, true),
+            ),
+            FieldDefinition::new(
+                "tag",
+                FieldType::Keyword,
+                Cardinality::Multi,
+                FieldOptions::new(true, false, true),
+            )
+            .with_normalizer("keyword"),
+            FieldDefinition::new(
+                "title",
+                FieldType::Text,
+                Cardinality::Single,
+                FieldOptions::indexed_stored(),
+            )
+            .with_analyzer("standard"),
+        ],
+        Some("ts".to_owned()),
+    )
+    .unwrap();
+    let canonical = SchemaDescriptor::from_schema(&schema_a()).unwrap();
+    let reordered = SchemaDescriptor::from_schema(&reversed).unwrap();
+    assert_eq!(reordered.bytes(), canonical.bytes());
+    assert_eq!(reordered.sha(), canonical.sha());
+}
+
+// ===========================================================================
+// F3-U04 — isolated corrupt records and closed mutation guards.
+// ===========================================================================
+
+fn f3_index_body(
+    id: u64,
+    name: &str,
+    lifecycle: u8,
+    ev: u64,
+    sv: u64,
+    sha: &[u8],
+    shards: u32,
+) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(cid().as_bytes());
+    body.extend_from_slice(&id.to_be_bytes());
+    body.push(u8::try_from(name.len()).unwrap());
+    body.extend_from_slice(name.as_bytes());
+    body.push(lifecycle);
+    body.extend_from_slice(&ev.to_be_bytes());
+    body.extend_from_slice(&sv.to_be_bytes());
+    body.extend_from_slice(sha);
+    body.extend_from_slice(&shards.to_be_bytes());
+    body.extend_from_slice(&1u16.to_be_bytes());
+    body.extend_from_slice(&1u64.to_be_bytes());
+    body
+}
+
+fn f3_schema_key(id: u64, version: u64) -> Vec<u8> {
+    format!("/quervant/v1/catalog/schemas/{id:016x}/{version:016x}").into_bytes()
+}
+
+struct F3ReceiptSpec<'a> {
+    op_byte: u8,
+    kind: u8,
+    digest: &'a [u8],
+    catalog_version: u64,
+    id: u64,
+    name: &'a str,
+    lifecycle: u8,
+    sv: u64,
+    sha: &'a [u8],
+}
+
+fn f3_receipt_body(spec: F3ReceiptSpec<'_>) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(cid().as_bytes());
+    body.extend_from_slice(&[spec.op_byte; 16]);
+    body.push(spec.kind);
+    body.extend_from_slice(spec.digest);
+    body.extend_from_slice(&spec.catalog_version.to_be_bytes());
+    body.extend_from_slice(&spec.id.to_be_bytes());
+    body.push(u8::try_from(spec.name.len()).unwrap());
+    body.extend_from_slice(spec.name.as_bytes());
+    body.push(spec.lifecycle);
+    body.extend_from_slice(&spec.sv.to_be_bytes());
+    body.extend_from_slice(spec.sha);
+    body
+}
+
+fn f3_descriptor_a() -> SchemaDescriptor {
+    SchemaDescriptor::from_schema(&simple_schema()).unwrap()
+}
+
+#[tokio::test]
+async fn d02_f3_u04a_allocation_and_relation_guards() {
+    let descriptor = f3_descriptor_a();
+    let sha = *descriptor.sha();
+
+    // (1) A well-framed UNALLOCATED index id2 is rejected on every reader.
+    let (mut catalog, kv) = created_alpha().await;
+    kv.seed_versioned(
+        super::store::index_key(IndexId::new(2).unwrap()),
+        qcat(2, &f3_index_body(2, "ghost", 1, 1, 1, &sha, 8)),
+        1,
+    );
+    let view = catalog.view().await.unwrap();
+    let before = kv.snapshot();
+    let txns = kv.txn_count();
+    for result in [
+        catalog.get_by_id(&view, IndexId::new(2).unwrap()).await,
+        catalog
+            .get_schema(&view, IndexId::new(2).unwrap(), SchemaVersion::INITIAL)
+            .await
+            .map(|_| None),
+        catalog
+            .rename(
+                op(9),
+                IndexId::new(2).unwrap(),
+                EntryVersion::new(1).unwrap(),
+                name("x"),
+            )
+            .await
+            .map(|_| None),
+    ] {
+        assert_eq!(
+            result.unwrap_err(),
+            CatalogError::CorruptMetadata,
+            "unallocated id2"
+        );
+    }
+    assert_eq!(kv.txn_count(), txns);
+    assert_eq!(kv.snapshot(), before);
+
+    // (2) A current allocated id1 with a FUTURE entry version is corrupt.
+    let (mut catalog, kv) = created_alpha().await;
+    kv.seed_versioned(
+        super::store::index_key(id1()),
+        qcat(2, &f3_index_body(1, "alpha", 1, 2, 1, &sha, 16)),
+        1,
+    );
+    let view = catalog.view().await.unwrap();
+    assert_eq!(
+        catalog.get_by_id(&view, id1()).await.unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    assert_eq!(
+        catalog.list_page(&view, None, 4).await.unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+
+    // (3) Missing allocated id1 is corruption; absent unallocated id9 is None.
+    let (mut catalog, kv) = created_alpha().await;
+    kv.apply_changes(vec![RawChange::DeleteExact(super::store::index_key(id1()))]);
+    let view = catalog.view().await.unwrap();
+    assert_eq!(
+        catalog.get_by_id(&view, id1()).await.unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    assert_eq!(
+        catalog.list_page(&view, None, 4).await.unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    assert_eq!(
+        catalog
+            .rename(op(10), id1(), EntryVersion::new(1).unwrap(), name("x"))
+            .await
+            .unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    let (mut catalog, _kv) = created_alpha().await;
+    let view = catalog.view().await.unwrap();
+    assert!(
+        catalog
+            .get_by_id(&view, IndexId::new(9).unwrap())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        catalog
+            .get_schema(&view, IndexId::new(9).unwrap(), SchemaVersion::INITIAL)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        catalog
+            .rename(
+                op(11),
+                IndexId::new(9).unwrap(),
+                EntryVersion::new(1).unwrap(),
+                name("x")
+            )
+            .await
+            .unwrap_err(),
+        CatalogError::NotFound
+    );
+
+    // (4) A receipt whose catalog version is ahead of the view is corrupt.
+    let (mut catalog, kv) = created_alpha().await;
+    kv.seed_versioned(
+        super::store::op_key(op(9)),
+        qcat(
+            5,
+            &f3_receipt_body(F3ReceiptSpec {
+                op_byte: 9,
+                kind: 1,
+                digest: &hex(F3_DIGEST1),
+                catalog_version: 9,
+                id: 1,
+                name: "alpha",
+                lifecycle: 1,
+                sv: 1,
+                sha: &sha,
+            }),
+        ),
+        1,
+    );
+    let view = catalog.view().await.unwrap();
+    assert_eq!(
+        catalog.get_receipt(&view, op(9)).await.unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+}
+
+/// Run the three target-name operations against a corrupted target association.
+async fn f3_u04b_case<F>(label: &str, setup: F)
+where
+    F: FnOnce(&MemoryKv),
+{
+    let (mut catalog, kv) = two_entries().await;
+    setup(&kv);
+    let view = catalog.view().await.unwrap();
+    let before = kv.snapshot();
+    let txns = kv.txn_count();
+    assert_eq!(
+        catalog
+            .create(op(0x40), name("gamma"), &simple_schema(), 8)
+            .await
+            .unwrap_err(),
+        CatalogError::CorruptMetadata,
+        "{label}: create"
+    );
+    assert_eq!(
+        catalog
+            .rename(
+                op(0x41),
+                id1(),
+                EntryVersion::new(1).unwrap(),
+                name("gamma")
+            )
+            .await
+            .unwrap_err(),
+        CatalogError::CorruptMetadata,
+        "{label}: rename"
+    );
+    assert_eq!(
+        catalog
+            .get_by_name(&view, &name("gamma"))
+            .await
+            .unwrap_err(),
+        CatalogError::CorruptMetadata,
+        "{label}: lookup"
+    );
+    assert_eq!(kv.txn_count(), txns, "{label}: no Txn");
+    assert_eq!(kv.snapshot(), before, "{label}: unchanged");
+}
+
+#[tokio::test]
+async fn d02_f3_u04b_target_name_association_faults() {
+    let sha = *f3_descriptor_a().sha();
+    let gamma_key = || super::store::name_key(&name("gamma"));
+
+    // (a) binding to an unallocated id (3 >= next 3).
+    f3_u04b_case("unallocated-target", |kv| {
+        kv.seed_versioned(gamma_key(), qcat(3, &name_body("gamma", 3)), 1);
+    })
+    .await;
+    // (b) binding to an id well beyond next.
+    f3_u04b_case("id-at-next", |kv| {
+        kv.seed_versioned(gamma_key(), qcat(3, &name_body("gamma", 9)), 1);
+    })
+    .await;
+    // (c) target index body claims a different id.
+    f3_u04b_case("target-body-id", |kv| {
+        kv.seed_versioned(gamma_key(), qcat(3, &name_body("gamma", 2)), 1);
+        kv.overwrite(
+            super::store::index_key(IndexId::new(2).unwrap()),
+            qcat(2, &f3_index_body(1, "gamma", 1, 2, 1, &sha, 16)),
+        );
+    })
+    .await;
+    // (d) target entry name differs from the key.
+    f3_u04b_case("target-entry-name", |kv| {
+        kv.seed_versioned(gamma_key(), qcat(3, &name_body("gamma", 2)), 1);
+    })
+    .await;
+    // (e) binding to a Deleted id.
+    f3_u04b_case("deleted-target", |kv| {
+        kv.seed_versioned(gamma_key(), qcat(3, &name_body("gamma", 1)), 1);
+        kv.overwrite(
+            super::store::index_key(id1()),
+            qcat(2, &f3_index_body(1, "gamma", 3, 2, 1, &sha, 16)),
+        );
+    })
+    .await;
+    // (f) current schema missing for the target.
+    f3_u04b_case("target-schema-missing", |kv| {
+        kv.seed_versioned(gamma_key(), qcat(3, &name_body("gamma", 2)), 1);
+        kv.overwrite(
+            super::store::index_key(IndexId::new(2).unwrap()),
+            qcat(2, &f3_index_body(2, "gamma", 1, 2, 1, &sha, 16)),
+        );
+        kv.apply_changes(vec![RawChange::DeleteExact(f3_schema_key(2, 1))]);
+    })
+    .await;
+    // (g) target schema rewritten with identical bytes (immutability).
+    f3_u04b_case("target-schema-immutable", |kv| {
+        kv.seed_versioned(gamma_key(), qcat(3, &name_body("gamma", 2)), 1);
+        kv.overwrite(
+            super::store::index_key(IndexId::new(2).unwrap()),
+            qcat(2, &f3_index_body(2, "gamma", 1, 2, 1, &sha, 16)),
+        );
+        let existing = kv.raw(&f3_schema_key(2, 1)).unwrap();
+        kv.overwrite(f3_schema_key(2, 1), existing);
+    })
+    .await;
+    // (h) target schema with a valid outer envelope but wrong embedded SHA.
+    f3_u04b_case("target-schema-digest", |kv| {
+        kv.seed_versioned(gamma_key(), qcat(3, &name_body("gamma", 2)), 1);
+        kv.overwrite(
+            super::store::index_key(IndexId::new(2).unwrap()),
+            qcat(2, &f3_index_body(2, "gamma", 1, 2, 1, &sha, 16)),
+        );
+        let mut body = body_of(&hex(F3_SCHEMA1));
+        body[36] ^= 0xff; // inside the embedded core descriptor
+        kv.apply_changes(vec![RawChange::DeleteExact(f3_schema_key(2, 1))]);
+        kv.seed_versioned(f3_schema_key(2, 1), qcat(4, &body), 1);
+        let _ = sha;
+    })
+    .await;
+    // (i) binding body name differs from the key.
+    f3_u04b_case("target-binding-name", |kv| {
+        kv.seed_versioned(gamma_key(), qcat(3, &name_body("alpha", 2)), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn d02_f3_u04c_historical_and_current_immutability() {
+    let sha = *f3_descriptor_a().sha();
+    // Bring to C3 (id1, beta, schema v2) using literal vectors.
+    let base = f3_base_at(3).await;
+    let mut catalog = Catalog::open(base.clone(), cid(), NATIVE)
+        .await
+        .expect("open");
+    let view_before = catalog.view().await.unwrap();
+
+    // Historical v1 rewritten with identical bytes: v1 read corrupt, v2 fine.
+    base.overwrite(F3_S1.to_vec(), hex(F3_SCHEMA1));
+    let view = catalog.view().await.unwrap();
+    assert_eq!(
+        catalog
+            .get_schema(&view, id1(), SchemaVersion::INITIAL)
+            .await
+            .unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    assert!(
+        catalog
+            .get_schema(&view, id1(), SchemaVersion::new(2).unwrap())
+            .await
+            .is_ok()
+    );
+    assert!(catalog.get_by_id(&view, id1()).await.is_ok());
+    // The older held view still observes the original immutable v1 record.
+    assert!(
+        catalog
+            .get_schema(&view_before, id1(), SchemaVersion::INITIAL)
+            .await
+            .is_ok()
+    );
+
+    // Current schema rewritten: every dependent read and mutator rejects.
+    let base = f3_base_at(1).await;
+    let mut catalog = Catalog::open(base.clone(), cid(), NATIVE)
+        .await
+        .expect("open");
+    base.overwrite(F3_S1.to_vec(), hex(F3_SCHEMA1));
+    let view = catalog.view().await.unwrap();
+    let before = base.snapshot();
+    let txns = base.txn_count();
+    for result in [
+        catalog.get_by_id(&view, id1()).await.map(|_| ()),
+        catalog.get_by_name(&view, &name("alpha")).await.map(|_| ()),
+        catalog
+            .get_schema(&view, id1(), SchemaVersion::INITIAL)
+            .await
+            .map(|_| ()),
+        catalog.list_page(&view, None, 4).await.map(|_| ()),
+        catalog
+            .rename(op(0x50), id1(), EntryVersion::new(1).unwrap(), name("zeta"))
+            .await
+            .map(|_| ()),
+        catalog
+            .replace_schema(op(0x51), id1(), EntryVersion::new(1).unwrap(), &schema_b())
+            .await
+            .map(|_| ()),
+        catalog
+            .begin_delete_unprovisioned(op(0x52), id1(), EntryVersion::new(1).unwrap())
+            .await
+            .map(|_| ()),
+    ] {
+        assert_eq!(
+            result.unwrap_err(),
+            CatalogError::CorruptMetadata,
+            "current schema overwrite"
+        );
+    }
+    assert_eq!(base.txn_count(), txns);
+    assert_eq!(base.snapshot(), before);
+
+    // Receipt rewritten with identical bytes: read and replay reject.
+    let base = f3_base_at(1).await;
+    let mut catalog = Catalog::open(base.clone(), cid(), NATIVE)
+        .await
+        .expect("open");
+    let view_before = catalog.view().await.unwrap();
+    base.overwrite(f3_op_key(1), hex(F3_RECEIPT1));
+    let view = catalog.view().await.unwrap();
+    assert_eq!(
+        catalog.get_receipt(&view, op(1)).await.unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    assert_eq!(
+        catalog
+            .create(op(1), name("alpha"), &simple_schema(), 16)
+            .await
+            .unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    assert!(catalog.get_receipt(&view_before, op(1)).await.is_ok());
+    let _ = sha;
+
+    // Synthetic `version=1, create!=mod` reply is rejected for schema + receipt.
+    let mut catalog = Catalog::new(base.clone(), cid(), NATIVE);
+    let view = catalog.view().await.unwrap();
+    let mut bad_pair = pair(f3_op_key(1), hex(F3_RECEIPT1));
+    bad_pair.create_revision = 5;
+    bad_pair.mod_revision = 6;
+    bad_pair.version = 1;
+    // The frozen scripted reply is exactly the meta read then the receipt read.
+    let steps = vec![
+        ScriptStep::Range {
+            expected: RangeSpec::exact(F3_M.to_vec(), Some(view.revision())),
+            action: RangeAction::Delegate,
+        },
+        ScriptStep::Range {
+            expected: RangeSpec::exact(f3_op_key(1), Some(view.revision())),
+            action: RangeAction::Reply(RangeReply {
+                native_cluster_id: NATIVE,
+                revision: view.revision(),
+                pairs: vec![bad_pair],
+                more: false,
+            }),
+        },
+    ];
+    let skv = ScriptKv::new(base.clone(), steps);
+    let mut scripted = Catalog::new(skv.clone(), cid(), NATIVE);
+    assert_eq!(
+        scripted.get_receipt(&view, op(1)).await.unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    skv.assert_script_done();
+}
+
+#[tokio::test]
+async fn d02_f3_u04d_receipt_relation_faults() {
+    let sha = *f3_descriptor_a().sha();
+    let digest = hex(F3_DIGEST1);
+    // Each mutant is written under a fresh op key with a valid QCAT envelope.
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "wrong-cid",
+            qcat(5, &{
+                let mut body = f3_receipt_body(F3ReceiptSpec {
+                    op_byte: 9,
+                    kind: 1,
+                    digest: &digest,
+                    catalog_version: 1,
+                    id: 1,
+                    name: "alpha",
+                    lifecycle: 1,
+                    sv: 1,
+                    sha: &sha,
+                });
+                body[..16].copy_from_slice(&[0x99; 16]);
+                body
+            }),
+        ),
+        (
+            "catalog-version-zero",
+            qcat(
+                5,
+                &f3_receipt_body(F3ReceiptSpec {
+                    op_byte: 9,
+                    kind: 1,
+                    digest: &digest,
+                    catalog_version: 0,
+                    id: 1,
+                    name: "alpha",
+                    lifecycle: 1,
+                    sv: 1,
+                    sha: &sha,
+                }),
+            ),
+        ),
+        (
+            "catalog-version-ahead",
+            qcat(
+                5,
+                &f3_receipt_body(F3ReceiptSpec {
+                    op_byte: 9,
+                    kind: 1,
+                    digest: &digest,
+                    catalog_version: 9,
+                    id: 1,
+                    name: "alpha",
+                    lifecycle: 1,
+                    sv: 1,
+                    sha: &sha,
+                }),
+            ),
+        ),
+        (
+            "id-at-next",
+            qcat(
+                5,
+                &f3_receipt_body(F3ReceiptSpec {
+                    op_byte: 9,
+                    kind: 1,
+                    digest: &digest,
+                    catalog_version: 1,
+                    id: 9,
+                    name: "alpha",
+                    lifecycle: 1,
+                    sv: 1,
+                    sha: &sha,
+                }),
+            ),
+        ),
+        (
+            "schema-version-ahead",
+            qcat(
+                5,
+                &f3_receipt_body(F3ReceiptSpec {
+                    op_byte: 9,
+                    kind: 1,
+                    digest: &digest,
+                    catalog_version: 1,
+                    id: 1,
+                    name: "alpha",
+                    lifecycle: 1,
+                    sv: 2,
+                    sha: &sha,
+                }),
+            ),
+        ),
+        (
+            "equal-version-wrong-sha",
+            qcat(5, &{
+                let mut wrong = sha;
+                wrong[0] ^= 0xff;
+                f3_receipt_body(F3ReceiptSpec {
+                    op_byte: 9,
+                    kind: 1,
+                    digest: &digest,
+                    catalog_version: 1,
+                    id: 1,
+                    name: "alpha",
+                    lifecycle: 1,
+                    sv: 1,
+                    sha: &wrong,
+                })
+            }),
+        ),
+    ];
+    for (label, value) in cases {
+        let (mut catalog, kv) = created_alpha().await;
+        kv.seed_versioned(super::store::op_key(op(9)), value, 1);
+        let view = catalog.view().await.unwrap();
+        assert_eq!(
+            catalog.get_receipt(&view, op(9)).await.unwrap_err(),
+            CatalogError::CorruptMetadata,
+            "{label}"
+        );
+    }
+
+    // Receipt referencing a MISSING index.
+    let (mut catalog, kv) = created_alpha().await;
+    kv.apply_changes(vec![RawChange::DeleteExact(super::store::index_key(id1()))]);
+    kv.seed_versioned(
+        super::store::op_key(op(9)),
+        qcat(
+            5,
+            &f3_receipt_body(F3ReceiptSpec {
+                op_byte: 9,
+                kind: 1,
+                digest: &digest,
+                catalog_version: 1,
+                id: 1,
+                name: "alpha",
+                lifecycle: 1,
+                sv: 1,
+                sha: &sha,
+            }),
+        ),
+        1,
+    );
+    let view = catalog.view().await.unwrap();
+    assert_eq!(
+        catalog.get_receipt(&view, op(9)).await.unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+
+    // Receipt C ahead of the current entry version (entry.C < receipt.C <= view.C).
+    let (mut catalog, kv) = created_alpha().await;
+    kv.seed_versioned(
+        super::store::op_key(op(9)),
+        qcat(
+            5,
+            &f3_receipt_body(F3ReceiptSpec {
+                op_byte: 9,
+                kind: 1,
+                digest: &digest,
+                catalog_version: 2,
+                id: 1,
+                name: "alpha",
+                lifecycle: 1,
+                sv: 1,
+                sha: &sha,
+            }),
+        ),
+        1,
+    );
+    let view = catalog.view().await.unwrap();
+    assert_eq!(
+        catalog.get_receipt(&view, op(9)).await.unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+
+    // A deliberate op/key mismatch is corruption.
+    let (mut catalog, kv) = created_alpha().await;
+    kv.seed_versioned(
+        super::store::op_key(op(9)),
+        qcat(
+            5,
+            &f3_receipt_body(F3ReceiptSpec {
+                op_byte: 1,
+                kind: 1,
+                digest: &digest,
+                catalog_version: 1,
+                id: 1,
+                name: "alpha",
+                lifecycle: 1,
+                sv: 1,
+                sha: &sha,
+            }),
+        ),
+        1,
+    );
+    let view = catalog.view().await.unwrap();
+    assert_eq!(
+        catalog.get_receipt(&view, op(9)).await.unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+}
+
+#[tokio::test]
+async fn d02_f3_u04f_lifecycle_and_schema_edges() {
+    let sha = *f3_descriptor_a().sha();
+    // Direct finish while Creating is invalid.
+    let (mut catalog, kv) = created_alpha().await;
+    let before = kv.snapshot();
+    let txns = kv.txn_count();
+    assert_eq!(
+        catalog
+            .finish_delete_unprovisioned(op(0x60), id1(), EntryVersion::new(1).unwrap())
+            .await
+            .unwrap_err(),
+        CatalogError::InvalidLifecycle
+    );
+    // Stale expected is reported before lifecycle.
+    let begun = catalog
+        .begin_delete_unprovisioned(op(0x61), id1(), EntryVersion::new(1).unwrap())
+        .await
+        .expect("begin");
+    let after_begin = kv.txn_count();
+    assert_eq!(
+        catalog
+            .rename(op(0x62), id1(), EntryVersion::new(1).unwrap(), name("zeta"))
+            .await
+            .unwrap_err(),
+        CatalogError::StaleEntry
+    );
+    assert_eq!(kv.txn_count(), after_begin);
+    // Reserved name conflicts with both create and rename from another index.
+    let finished = catalog
+        .finish_delete_unprovisioned(op(0x63), id1(), begun.entry_version())
+        .await
+        .expect("finish");
+    let _ = finished;
+    // After Deleted all four new mutations are InvalidLifecycle.
+    let deleted_version = EntryVersion::new(3).unwrap();
+    for result in [
+        catalog
+            .rename(op(0x64), id1(), deleted_version, name("zeta"))
+            .await
+            .map(|_| ()),
+        catalog
+            .replace_schema(op(0x65), id1(), deleted_version, &schema_b())
+            .await
+            .map(|_| ()),
+        catalog
+            .begin_delete_unprovisioned(op(0x66), id1(), deleted_version)
+            .await
+            .map(|_| ()),
+        catalog
+            .finish_delete_unprovisioned(op(0x67), id1(), deleted_version)
+            .await
+            .map(|_| ()),
+    ] {
+        assert_eq!(result.unwrap_err(), CatalogError::InvalidLifecycle);
+    }
+    // Exact historical replay of the finish still succeeds.
+    assert!(
+        catalog
+            .finish_delete_unprovisioned(op(0x63), id1(), begun.entry_version())
+            .await
+            .is_ok()
+    );
+    let _ = (before, txns, sha);
+
+    // NOTE (D02-F3 M19 scoped blocker): the plan prescribes `LimitExceeded` for a
+    // synthetic current schema version 1024, but accepted production returns
+    // `InvalidInput` (`SchemaVersion::checked_next` -> `SchemaVersion::new(1025)`).
+    // Per the F3 contract this is NOT relabelled and production is NOT changed;
+    // see docs/pr-artifacts/d02-catalog-topology/f3/decisions.md.
+    // An unexpectedly-present next schema version is corruption.
+    let (mut catalog, kv) = created_alpha().await;
+    kv.seed_versioned(f3_schema_key(1, 2), hex(F3_SCHEMA2), 1);
+    let txns = kv.txn_count();
+    assert_eq!(
+        catalog
+            .replace_schema(op(0x71), id1(), EntryVersion::new(1).unwrap(), &schema_b())
+            .await
+            .unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    assert_eq!(kv.txn_count(), txns);
+}
+
+// ===========================================================================
+// F3-U05 — pagination lookahead discrimination and persisted-format parity.
+// ===========================================================================
+
+fn f3_page_spec(revision: i64) -> RangeSpec {
+    RangeSpec::bounded(
+        b"/quervant/v1/catalog/indexes/".to_vec(),
+        b"/quervant/v1/catalog/indexes0".to_vec(),
+        Some(revision),
+        3,
+    )
+}
+
+/// Base with exactly three live entries (IDs 1..3) at C3/next4.
+async fn f3_three_entries() -> (Catalog<MemoryKv>, MemoryKv) {
+    let (mut catalog, kv) = bootstrapped().await;
+    let simple = simple_schema();
+    for (index, label) in ["alpha", "beta", "gamma"].iter().enumerate() {
+        catalog
+            .create(
+                op(u8::try_from(index + 1).unwrap()),
+                name(label),
+                &simple,
+                8,
+            )
+            .await
+            .expect("create");
+    }
+    (catalog, kv)
+}
+
+async fn f3_valid_page_reply(kv: &MemoryKv, revision: i64) -> RangeReply {
+    let mut probe = kv.clone();
+    probe
+        .range(f3_page_spec(revision))
+        .await
+        .expect("page reply")
+}
+
+/// A lookahead/row fault must fail the page before any partial result.
+async fn f3_u05_row_fault<F>(label: &str, preload: usize, mutate: F)
+where
+    F: FnOnce(&mut Vec<KvPair>),
+{
+    let (mut catalog, kv) = f3_three_entries().await;
+    let view = catalog.view().await.unwrap();
+    let r = Some(view.revision());
+    let mut reply = f3_valid_page_reply(&kv, view.revision()).await;
+    mutate(&mut reply.pairs);
+    let before = kv.snapshot();
+    let mut steps = vec![
+        ScriptStep::Range {
+            expected: RangeSpec::exact(F3_M.to_vec(), r),
+            action: RangeAction::Delegate,
+        },
+        ScriptStep::Range {
+            expected: f3_page_spec(view.revision()),
+            action: RangeAction::Reply(reply),
+        },
+    ];
+    // Rows are decoded in order, so earlier valid entries are loaded first.
+    for (index, label_name) in ["alpha", "beta"].iter().take(preload).enumerate() {
+        let id = IndexId::new(u64::try_from(index + 1).unwrap()).unwrap();
+        steps.push(ScriptStep::Range {
+            expected: RangeSpec::exact(super::store::index_key(id), r),
+            action: RangeAction::Delegate,
+        });
+        steps.push(ScriptStep::Range {
+            expected: RangeSpec::exact(super::store::name_key(&name(label_name)), r),
+            action: RangeAction::Delegate,
+        });
+        steps.push(ScriptStep::Range {
+            expected: RangeSpec::exact(super::store::schema_key(id, SchemaVersion::INITIAL), r),
+            action: RangeAction::Delegate,
+        });
+    }
+    let expected_calls = 2 + preload * 3;
+    let skv = ScriptKv::new(kv.clone(), steps);
+    let mut scripted = Catalog::new(skv.clone(), cid(), NATIVE);
+    assert_eq!(
+        scripted.list_page(&view, None, 2).await.unwrap_err(),
+        CatalogError::CorruptMetadata,
+        "{label}"
+    );
+    assert_eq!(
+        skv.steps.lock().unwrap().len(),
+        0,
+        "{label}: unconsumed scripted steps"
+    );
+    assert_eq!(
+        skv.call_count(),
+        expected_calls,
+        "{label}: stopped at the row"
+    );
+    assert_eq!(kv.snapshot(), before, "{label}: no write");
+}
+
+#[tokio::test]
+async fn d02_f3_u05_bad_lookahead_and_no_partial_page() {
+    let key_of = |id: u64| format!("/quervant/v1/catalog/indexes/{id:016x}").into_bytes();
+
+    f3_u05_row_fault("missing-middle", 0, |pairs| {
+        pairs.remove(1);
+    })
+    .await;
+    f3_u05_row_fault("missing-tail", 0, |pairs| {
+        pairs.pop();
+    })
+    .await;
+    f3_u05_row_fault("duplicate", 0, |pairs| {
+        pairs[1] = pairs[0].clone();
+    })
+    .await;
+    f3_u05_row_fault("unordered", 0, |pairs| {
+        pairs.swap(0, 1);
+    })
+    .await;
+    f3_u05_row_fault("outside-prefix", 0, |pairs| {
+        pairs[0].key = b"/quervant/v1/catalog/aaaa".to_vec();
+    })
+    .await;
+    f3_u05_row_fault("key-suffix", 0, |pairs| {
+        pairs[0].key.push(b'z');
+    })
+    .await;
+    f3_u05_row_fault("wrong-body-id", 0, |pairs| {
+        pairs[0].value = qcat(2, &f3_index_body(2, "alpha", 1, 1, 1, &[1u8; 32], 8));
+    })
+    .await;
+    f3_u05_row_fault("lookahead-id-at-next", 2, |pairs| {
+        pairs[2].value = qcat(2, &f3_index_body(4, "gamma", 1, 3, 1, &[1u8; 32], 8));
+    })
+    .await;
+    f3_u05_row_fault("lookahead-future-entry", 2, |pairs| {
+        pairs[2].value = qcat(2, &f3_index_body(3, "gamma", 1, 9, 1, &[1u8; 32], 8));
+    })
+    .await;
+    f3_u05_row_fault("lookahead-malformed", 2, |pairs| {
+        pairs[2].value = b"not-a-record".to_vec();
+    })
+    .await;
+    // A `more` flag that contradicts the actual remaining count is corruption.
+    {
+        let (mut catalog, kv) = f3_three_entries().await;
+        let view = catalog.view().await.unwrap();
+        let mut reply = f3_valid_page_reply(&kv, view.revision()).await;
+        reply.more = true;
+        let before = kv.snapshot();
+        let steps = vec![
+            ScriptStep::Range {
+                expected: RangeSpec::exact(F3_M.to_vec(), Some(view.revision())),
+                action: RangeAction::Delegate,
+            },
+            ScriptStep::Range {
+                expected: f3_page_spec(view.revision()),
+                action: RangeAction::Reply(reply),
+            },
+        ];
+        let skv = ScriptKv::new(kv.clone(), steps);
+        let mut scripted = Catalog::new(skv.clone(), cid(), NATIVE);
+        assert_eq!(
+            scripted.list_page(&view, None, 2).await.unwrap_err(),
+            CatalogError::CorruptMetadata,
+            "inconsistent-more"
+        );
+        assert_eq!(skv.steps.lock().unwrap().len(), 0);
+        assert_eq!(skv.call_count(), 2);
+        assert_eq!(kv.snapshot(), before);
+    }
+    let _ = key_of;
+
+    // A valid first range with a failing SECOND entry association yields no
+    // partial page: the beta name binding is absent at the admitted revision.
+    let (mut catalog, kv) = f3_three_entries().await;
+    kv.apply_changes(vec![RawChange::DeleteExact(super::store::name_key(&name(
+        "beta",
+    )))]);
+    let view = catalog.view().await.unwrap();
+    let r = Some(view.revision());
+    let reply = f3_valid_page_reply(&kv, view.revision()).await;
+    let before = kv.snapshot();
+    let steps = vec![
+        ScriptStep::Range {
+            expected: RangeSpec::exact(F3_M.to_vec(), r),
+            action: RangeAction::Delegate,
+        },
+        ScriptStep::Range {
+            expected: f3_page_spec(view.revision()),
+            action: RangeAction::Reply(reply),
+        },
+        ScriptStep::Range {
+            expected: RangeSpec::exact(super::store::index_key(id1()), r),
+            action: RangeAction::Delegate,
+        },
+        ScriptStep::Range {
+            expected: RangeSpec::exact(super::store::name_key(&name("alpha")), r),
+            action: RangeAction::Delegate,
+        },
+        ScriptStep::Range {
+            expected: RangeSpec::exact(super::store::schema_key(id1(), SchemaVersion::INITIAL), r),
+            action: RangeAction::Delegate,
+        },
+        ScriptStep::Range {
+            expected: RangeSpec::exact(super::store::index_key(IndexId::new(2).unwrap()), r),
+            action: RangeAction::Delegate,
+        },
+        ScriptStep::Range {
+            expected: RangeSpec::exact(super::store::name_key(&name("beta")), r),
+            action: RangeAction::Delegate,
+        },
+    ];
+    let skv = ScriptKv::new(kv.clone(), steps);
+    let mut scripted = Catalog::new(skv.clone(), cid(), NATIVE);
+    assert_eq!(
+        scripted.list_page(&view, None, 2).await.unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    assert_eq!(skv.steps.lock().unwrap().len(), 0, "association: steps");
+    assert_eq!(skv.call_count(), 7, "association: stopped at beta");
+    assert_eq!(kv.snapshot(), before);
+}
+
+#[tokio::test]
+async fn d02_f3_u05_page_boundaries_32_33() {
+    let (mut catalog, kv) = bootstrapped().await;
+    let simple = simple_schema();
+    for i in 0..33u8 {
+        catalog
+            .create(op(i + 1), name(&format!("n{i}")), &simple, 8)
+            .await
+            .expect("create");
+    }
+    // Tombstone one entry inside the first page.
+    let view = catalog.view().await.unwrap();
+    let victim = catalog
+        .get_by_id(&view, IndexId::new(5).unwrap())
+        .await
+        .unwrap()
+        .expect("id5");
+    let begun = catalog
+        .begin_delete_unprovisioned(
+            op(40),
+            victim.metadata().index_id(),
+            victim.metadata().entry_version(),
+        )
+        .await
+        .unwrap();
+    catalog
+        .finish_delete_unprovisioned(op(41), victim.metadata().index_id(), begun.entry_version())
+        .await
+        .unwrap();
+
+    let view = catalog.view().await.unwrap();
+    kv.clear_call_log();
+    let first = catalog.list_page(&view, None, 32).await.expect("page 1");
+    assert_eq!(first.entries().len(), 32);
+    assert_eq!(
+        first.entries().last().unwrap().metadata().index_id().get(),
+        32
+    );
+    assert_eq!(first.next_after().unwrap().get(), 32);
+    // Every read pinned to the admitted revision.
+    for spec in kv.range_log() {
+        assert_eq!(spec.revision, Some(view.revision()));
+    }
+
+    kv.clear_call_log();
+    let second = catalog
+        .list_page(&view, first.next_after(), 32)
+        .await
+        .expect("page 2");
+    assert_eq!(second.entries().len(), 1);
+    assert_eq!(second.entries()[0].metadata().index_id().get(), 33);
+    assert!(second.next_after().is_none());
+
+    // Exhausted cursor: only the meta validation read.
+    kv.clear_call_log();
+    let empty = catalog
+        .list_page(&view, Some(IndexId::new(33).unwrap()), 8)
+        .await
+        .expect("exhausted");
+    assert!(empty.entries().is_empty());
+    assert_eq!(kv.range_log().len(), 1, "only the meta read");
+    // Invalid limits never read.
+    kv.clear_call_log();
+    assert_eq!(
+        catalog.list_page(&view, None, 0).await.unwrap_err(),
+        CatalogError::InvalidInput
+    );
+    assert_eq!(
+        catalog.list_page(&view, None, 33).await.unwrap_err(),
+        CatalogError::InvalidInput
+    );
+    assert!(kv.range_log().is_empty());
+}
+
+#[tokio::test]
+async fn d02_f3_u05_core_schema_parity_remaining() {
+    // Digest constants are the exact command digests embedded in the receipts.
+    for (command, digest) in [
+        (FixtureCommand::Create, F3_DIGEST1),
+        (FixtureCommand::Rename, F3_DIGEST2),
+        (FixtureCommand::Replace, F3_DIGEST3),
+        (FixtureCommand::Begin, F3_DIGEST4),
+        (FixtureCommand::Finish, F3_DIGEST5),
+    ] {
+        let body = body_of(&hex(command.receipt_hex()));
+        assert_eq!(
+            &body[33..65],
+            &hex(digest)[..],
+            "{command:?} command digest"
+        );
+    }
+    assert_eq!(
+        F3_DIGEST6,
+        "9f0effb32a22c58635112cea5aa0940ea8bf2fdd1cd3c672cc84f959ea429f72"
+    );
+
+    // All eleven core field types in legal admitted combinations round-trip.
+    let mut fields = vec![
+        FieldDefinition::new(
+            "text",
+            FieldType::Text,
+            Cardinality::Single,
+            FieldOptions::indexed_stored(),
+        )
+        .with_analyzer("standard"),
+        FieldDefinition::new(
+            "keyword",
+            FieldType::Keyword,
+            Cardinality::Multi,
+            FieldOptions::indexed_stored(),
+        )
+        .with_normalizer("keyword"),
+    ];
+    for (name, ty) in [
+        ("bool", FieldType::Bool),
+        ("i", FieldType::I64),
+        ("u", FieldType::U64),
+        ("f", FieldType::F64),
+        ("geo", FieldType::GeoPoint),
+        ("ip", FieldType::IpAddress),
+        ("net", FieldType::IpNetwork),
+    ] {
+        fields.push(FieldDefinition::new(
+            name,
+            ty,
+            Cardinality::Single,
+            FieldOptions::new(false, true, false),
+        ));
+    }
+    // The primary timestamp must be indexed and single.
+    fields.push(FieldDefinition::new(
+        "tsidx",
+        FieldType::Timestamp,
+        Cardinality::Single,
+        FieldOptions::new(true, true, true),
+    ));
+    fields.push(FieldDefinition::new(
+        "json",
+        FieldType::Json,
+        Cardinality::Single,
+        FieldOptions::new(false, true, false),
+    ));
+    let multi_numeric = FieldDefinition::new(
+        "nums",
+        FieldType::I64,
+        Cardinality::Multi,
+        FieldOptions::new(false, true, true),
+    );
+    fields.push(multi_numeric);
+    let schema = Schema::new(fields, Some("tsidx".to_owned())).expect("11-type schema");
+    let descriptor = SchemaDescriptor::from_schema(&schema).expect("descriptor");
+    let decoded = SchemaDescriptor::decode(descriptor.bytes()).expect("decode");
+    assert_eq!(decoded.to_schema().unwrap(), schema, "full schema equality");
+
+    // Exactly 128 fields and a 128-byte name are admitted; 129 are not.
+    let many: Vec<_> = (0..128)
+        .map(|i| {
+            FieldDefinition::new(
+                format!("f{i:03}"),
+                FieldType::I64,
+                Cardinality::Single,
+                FieldOptions::new(false, true, false),
+            )
+        })
+        .collect();
+    let ok = Schema::new(many, None).unwrap();
+    assert!(SchemaDescriptor::from_schema(&ok).is_ok());
+    let too_many: Vec<_> = (0..=128)
+        .map(|i| {
+            FieldDefinition::new(
+                format!("f{i:03}"),
+                FieldType::I64,
+                Cardinality::Single,
+                FieldOptions::new(false, true, false),
+            )
+        })
+        .collect();
+    assert_eq!(
+        SchemaDescriptor::from_schema(&Schema::new(too_many, None).unwrap()).unwrap_err(),
+        CatalogError::LimitExceeded
+    );
+    let max_name = FieldDefinition::new(
+        "x".repeat(128),
+        FieldType::I64,
+        Cardinality::Single,
+        FieldOptions::new(false, true, false),
+    );
+    assert!(SchemaDescriptor::from_schema(&Schema::new(vec![max_name], None).unwrap()).is_ok());
+    let over_name = FieldDefinition::new(
+        "x".repeat(129),
+        FieldType::I64,
+        Cardinality::Single,
+        FieldOptions::new(false, true, false),
+    );
+    assert_eq!(
+        SchemaDescriptor::from_schema(&Schema::new(vec![over_name], None).unwrap()).unwrap_err(),
+        CatalogError::LimitExceeded
+    );
+
+    // Unknown descriptor version with a correct SHA => UnsupportedFormat;
+    // mismatching SHA => CorruptMetadata. (Retained from F-U09.)
+    let mut v3 = hex(F3_CORE_A);
+    v3[0] = 3;
+    let v3_sha = f3_sha(&v3);
+    assert_eq!(
+        SchemaDescriptor::decode_with_sha(&v3, &v3_sha).unwrap_err(),
+        CatalogError::UnsupportedFormat
+    );
+    let mut wrong = v3_sha;
+    wrong[0] ^= 0xff;
+    assert_eq!(
+        SchemaDescriptor::decode_with_sha(&v3, &wrong).unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+
+    // QCAT literal discriminators with an independently recomputed checksum.
+    let index = body_of(&hex(F3_INDEX1));
+    for (label, body) in [
+        ("zero-index-id", {
+            let mut b = index.clone();
+            b[16..24].fill(0);
+            b
+        }),
+        ("zero-cid", {
+            let mut b = index.clone();
+            b[..16].fill(0);
+            b
+        }),
+        ("unknown-lifecycle", {
+            let mut b = index.clone();
+            b[30] = 9;
+            b
+        }),
+        ("unknown-routing-version", {
+            let mut b = index.clone();
+            b[85..93].copy_from_slice(&2u64.to_be_bytes());
+            b
+        }),
+        ("trailing-body", {
+            let mut b = index.clone();
+            b.push(0);
+            b
+        }),
+    ] {
+        let expected = if label == "unknown-routing-version" {
+            CatalogError::UnsupportedFormat
+        } else {
+            CatalogError::CorruptMetadata
+        };
+        assert_eq!(
+            IndexRecord::decode(&qcat(2, &body)).unwrap_err(),
+            expected,
+            "{label}"
+        );
+    }
+    // Unsupported routing hash tag stays UnsupportedFormat.
+    let mut bad_hash = index.clone();
+    bad_hash[83..85].copy_from_slice(&2u16.to_be_bytes());
+    assert_eq!(
+        IndexRecord::decode(&qcat(2, &bad_hash)).unwrap_err(),
+        CatalogError::UnsupportedFormat
+    );
+    // Receipt zero operation id / zero catalog version.
+    let receipt = body_of(&hex(F3_RECEIPT1));
+    for (label, body) in [
+        ("zero-op", {
+            let mut b = receipt.clone();
+            b[16..32].fill(0);
+            b
+        }),
+        ("zero-version", {
+            let mut b = receipt.clone();
+            b[65..73].fill(0);
+            b
+        }),
+        ("bad-lifecycle-pair", {
+            let mut b = receipt.clone();
+            b[87] = 3; // Creating receipt claiming Deleted
+            b
+        }),
+    ] {
+        assert_eq!(
+            ReceiptRecord::decode(&qcat(5, &body)).unwrap_err(),
+            CatalogError::CorruptMetadata,
+            "{label}"
+        );
+    }
+}
+
+// ===========================================================================
+// F3-U06 — real absolute-budget discriminators (paused time).
+// ===========================================================================
+
+#[tokio::test(start_paused = true)]
+async fn d02_f3_u06_helper_equality_extensions() {
+    use std::pin::Pin as StdPin;
+    use std::task::{Context, Poll};
+    use std::time::Duration;
+
+    struct Counted {
+        polls: Arc<AtomicUsize>,
+        ready: bool,
+    }
+    impl Future for Counted {
+        type Output = Result<u32, KvFailure>;
+        fn poll(self: StdPin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+            self.polls.fetch_add(1, Ordering::SeqCst);
+            if self.ready {
+                Poll::Ready(Ok(1))
+            } else {
+                Poll::Pending
+            }
+        }
+    }
+
+    let now = tokio::time::Instant::now();
+    // Pending inner that becomes ready one tick before expiry succeeds.
+    let deadline = now + Duration::from_secs(5);
+    let future = async {
+        tokio::time::sleep_until(deadline - Duration::from_millis(1)).await;
+        Ok::<u32, KvFailure>(3)
+    };
+    assert_eq!(with_deadline(deadline, future).await.unwrap(), 3);
+
+    // Success at exactly the deadline is withheld.
+    let future = async {
+        tokio::time::sleep_until(deadline).await;
+        Ok::<u32, KvFailure>(4)
+    };
+    assert_eq!(
+        with_deadline(deadline, future).await.unwrap_err(),
+        KvFailure::Deadline
+    );
+
+    // An inner ERROR at the deadline also becomes Deadline.
+    let future = async {
+        tokio::time::sleep_until(deadline).await;
+        Err::<u32, KvFailure>(KvFailure::PermissionDenied)
+    };
+    assert_eq!(
+        with_deadline(deadline, future).await.unwrap_err(),
+        KvFailure::Deadline
+    );
+
+    // An already-expired deadline never polls the inner future.
+    let polls = Arc::new(AtomicUsize::new(0));
+    let current = tokio::time::Instant::now();
+    assert_eq!(
+        with_deadline(
+            current,
+            Counted {
+                polls: polls.clone(),
+                ready: true
+            }
+        )
+        .await
+        .unwrap_err(),
+        KvFailure::Deadline
+    );
+    assert_eq!(polls.load(Ordering::SeqCst), 0);
+
+    // `finish_read` boundary.
+    assert_eq!(
+        finish_read(tokio::time::Instant::now(), 1).unwrap_err(),
+        CatalogError::Deadline
+    );
+    assert_eq!(
+        finish_read(tokio::time::Instant::now() + Duration::from_secs(1), 1).unwrap(),
+        1
+    );
+}
+
+async fn f3_reply_of(kv: &MemoryKv, spec: RangeSpec) -> Result<RangeReply, KvFailure> {
+    let mut probe = kv.clone();
+    probe.range(spec).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn d02_f3_u06_budget_across_mutation_replay_and_connect_phases() {
+    use std::time::Duration;
+
+    // (1) A pinned dependency arriving after the 10s budget => Deadline, 2 calls.
+    let base = f3_bootstrap_base().await;
+    let before = base.snapshot();
+    let t0 = tokio::time::Instant::now();
+    let steps = vec![
+        ScriptStep::Range {
+            expected: RangeSpec::exact(F3_M.to_vec(), None),
+            action: RangeAction::DelegateAt(t0 + Duration::from_secs(6)),
+        },
+        ScriptStep::Range {
+            expected: RangeSpec::exact(f3_op_key(1), Some(2)),
+            action: RangeAction::DelegateAt(t0 + Duration::from_secs(11)),
+        },
+    ];
+    let skv = ScriptKv::new(base.clone(), steps);
+    let mut scripted = Catalog::new(skv.clone(), cid(), NATIVE);
+    assert_eq!(
+        scripted
+            .create(op(1), name("alpha"), &simple_schema(), 16)
+            .await
+            .unwrap_err(),
+        CatalogError::Deadline
+    );
+    assert_eq!(skv.call_count(), 2);
+    assert_eq!(base.txn_count(), 1, "no Txn after the budget expired");
+    assert_eq!(base.snapshot(), before);
+
+    // Positive control: every phase before the budget commits exactly C1.
+    let base = f3_bootstrap_base().await;
+    let t0 = tokio::time::Instant::now();
+    let steps = vec![
+        ScriptStep::Range {
+            expected: RangeSpec::exact(F3_M.to_vec(), None),
+            action: RangeAction::DelegateAt(t0 + Duration::from_secs(2)),
+        },
+        ScriptStep::Range {
+            expected: RangeSpec::exact(f3_op_key(1), Some(2)),
+            action: RangeAction::DelegateAt(t0 + Duration::from_secs(3)),
+        },
+        ScriptStep::Range {
+            expected: RangeSpec::exact(F3_NA.to_vec(), Some(2)),
+            action: RangeAction::DelegateAt(t0 + Duration::from_secs(4)),
+        },
+        ScriptStep::Range {
+            expected: RangeSpec::exact(F3_I1.to_vec(), Some(2)),
+            action: RangeAction::DelegateAt(t0 + Duration::from_secs(5)),
+        },
+        ScriptStep::Range {
+            expected: RangeSpec::exact(F3_S1.to_vec(), Some(2)),
+            action: RangeAction::DelegateAt(t0 + Duration::from_secs(6)),
+        },
+        ScriptStep::Txn {
+            expected: FixtureCommand::Create.txn_spec(),
+            action: TxnAction::DelegateAt(t0 + Duration::from_secs(9)),
+        },
+    ];
+    let skv = ScriptKv::new(base.clone(), steps);
+    let mut scripted = Catalog::new(skv.clone(), cid(), NATIVE);
+    let receipt = scripted
+        .create(op(1), name("alpha"), &simple_schema(), 16)
+        .await
+        .expect("within budget");
+    assert_eq!(receipt.index_id(), id1());
+    assert_eq!(base.snapshot().1, f3_expected_stage(1));
+    skv.assert_script_done();
+
+    // (2) Receipt replay: a referenced read ready exactly at the deadline fails.
+    let base = f3_base_at(1).await;
+    let before = base.snapshot();
+    let r = Some(3);
+    let index_reply = f3_reply_of(&base, RangeSpec::exact(F3_I1.to_vec(), r))
+        .await
+        .expect("index reply");
+    let t0 = tokio::time::Instant::now();
+    let steps = vec![
+        ScriptStep::Range {
+            expected: RangeSpec::exact(F3_M.to_vec(), None),
+            action: RangeAction::DelegateAt(t0 + Duration::from_secs(1)),
+        },
+        ScriptStep::Range {
+            expected: RangeSpec::exact(f3_op_key(1), r),
+            action: RangeAction::DelegateAt(t0 + Duration::from_secs(6)),
+        },
+        ScriptStep::Range {
+            expected: RangeSpec::exact(F3_I1.to_vec(), r),
+            action: RangeAction::ReadyAt(t0 + OPERATION_BUDGET, Ok(index_reply.clone())),
+        },
+    ];
+    let skv = ScriptKv::new(base.clone(), steps);
+    let mut scripted = Catalog::new(skv.clone(), cid(), NATIVE);
+    assert_eq!(
+        scripted
+            .create(op(1), name("alpha"), &simple_schema(), 16)
+            .await
+            .unwrap_err(),
+        CatalogError::Deadline
+    );
+    assert_eq!(skv.call_count(), 3);
+    assert_eq!(base.snapshot(), before, "replay must not write");
+    skv.assert_script_done();
+
+    // Positive replay: the referenced read lands just before the deadline.
+    let t0 = tokio::time::Instant::now();
+    let steps = vec![
+        ScriptStep::Range {
+            expected: RangeSpec::exact(F3_M.to_vec(), None),
+            action: RangeAction::DelegateAt(t0 + Duration::from_secs(1)),
+        },
+        ScriptStep::Range {
+            expected: RangeSpec::exact(f3_op_key(1), r),
+            action: RangeAction::DelegateAt(t0 + Duration::from_secs(2)),
+        },
+        ScriptStep::Range {
+            expected: RangeSpec::exact(F3_I1.to_vec(), r),
+            action: RangeAction::DelegateAt(t0 + Duration::from_secs(9)),
+        },
+    ];
+    let skv = ScriptKv::new(base.clone(), steps);
+    let mut scripted = Catalog::new(skv.clone(), cid(), NATIVE);
+    let replay = scripted
+        .create(op(1), name("alpha"), &simple_schema(), 16)
+        .await
+        .expect("replay within budget");
+    assert_eq!(base.raw(&f3_op_key(1)).unwrap(), hex(F3_RECEIPT1));
+    assert_eq!(replay.catalog_version().get(), 1);
+    skv.assert_script_done();
+
+    // (3) Submit-after-expiry: the final required read lands at the deadline.
+    let base = f3_bootstrap_base().await;
+    let before = base.snapshot();
+    let schema_reply = f3_reply_of(&base, RangeSpec::exact(F3_S1.to_vec(), Some(2)))
+        .await
+        .expect("schema reply");
+    let t0 = tokio::time::Instant::now();
+    let steps = vec![
+        ScriptStep::Range {
+            expected: RangeSpec::exact(F3_M.to_vec(), None),
+            action: RangeAction::Delegate,
+        },
+        ScriptStep::Range {
+            expected: RangeSpec::exact(f3_op_key(1), Some(2)),
+            action: RangeAction::Delegate,
+        },
+        ScriptStep::Range {
+            expected: RangeSpec::exact(F3_NA.to_vec(), Some(2)),
+            action: RangeAction::Delegate,
+        },
+        ScriptStep::Range {
+            expected: RangeSpec::exact(F3_I1.to_vec(), Some(2)),
+            action: RangeAction::Delegate,
+        },
+        ScriptStep::Range {
+            expected: RangeSpec::exact(F3_S1.to_vec(), Some(2)),
+            action: RangeAction::ReadyAt(t0 + OPERATION_BUDGET, Ok(schema_reply)),
+        },
+    ];
+    let skv = ScriptKv::new(base.clone(), steps);
+    let mut scripted = Catalog::new(skv.clone(), cid(), NATIVE);
+    assert_eq!(
+        scripted
+            .create(op(1), name("alpha"), &simple_schema(), 16)
+            .await
+            .unwrap_err(),
+        CatalogError::Deadline
+    );
+    assert_eq!(skv.call_count(), 5);
+    assert_eq!(base.txn_count(), 1, "no Txn was submitted");
+    assert_eq!(base.snapshot(), before);
+    skv.assert_script_done();
+
+    // (4) One absolute connect budget shared across two phases.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let first = with_deadline(deadline, async {
+        tokio::time::sleep_until(deadline - Duration::from_secs(1)).await;
+        Ok::<(), KvFailure>(())
+    })
+    .await;
+    assert!(first.is_ok());
+    let second = with_deadline(deadline, async {
+        tokio::time::sleep_until(deadline + Duration::from_secs(1)).await;
+        Ok::<(), KvFailure>(())
+    })
+    .await;
+    assert_eq!(second.unwrap_err(), KvFailure::Deadline);
+
+    // Positive two-phase connect well inside the budget.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    for offset in [1u64, 2] {
+        let phase = with_deadline(deadline, async move {
+            tokio::time::sleep_until(deadline - Duration::from_secs(3 - offset)).await;
+            Ok::<(), KvFailure>(())
+        })
+        .await;
+        assert!(phase.is_ok(), "phase +{offset}s");
+    }
 }

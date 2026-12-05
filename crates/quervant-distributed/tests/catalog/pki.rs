@@ -168,15 +168,12 @@ pub fn generate(dir: &Path) -> CatalogPki {
     fs::write(&untrusted_ca, untrusted_cert.pem()).expect("write untrusted ca");
     let untrusted_issuer = Issuer::from_params(&untrusted_params, &untrusted_key);
     let untrusted_key_leaf = KeyPair::generate().expect("untrusted client key");
+    // Deliberately claim the AUTHORIZED writer CN but sign with the untrusted
+    // CA, so a TLS-trust failure cannot be mistaken for a missing RBAC role.
     let untrusted = write_leaf(
         dir,
         "untrusted",
-        &leaf_params(
-            "d02-untrusted",
-            &[],
-            ExtendedKeyUsagePurpose::ClientAuth,
-            25,
-        ),
+        &leaf_params("d02-writer", &[], ExtendedKeyUsagePurpose::ClientAuth, 25),
         &untrusted_key_leaf,
         &untrusted_issuer,
     );
