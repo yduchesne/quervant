@@ -165,3 +165,27 @@ The transport architecture does not authorize implementing B2 cross-shard transa
 11. **Core independence:** `quervant-core` works and passes standalone tests with no Tokio network adapter, Tonic, Axum or etcd requirement.
 
 **STOP:** Do not let a low-reasoning implementation agent freeze Protobuf tags, public JSON envelope, crate layout, streaming error semantics or service authorization boundaries without a reviewed implementation plan consistent with this decision.
+
+## DS-001-10 — D01 implementation boundary (implemented transport foundation)
+
+[D01-RPC-FOUNDATION.md](D01-RPC-FOUNDATION.md) records the exact v0.2 transport
+foundation now implemented in `quervant-distributed`:
+
+- Internal package `quervant.internal.control.v1` with **only** `Negotiate` and
+  `ProbeTransport`. There is no shard-execution, search or mutation RPC.
+- DS-001-08 stage 1 (transport-neutral types) and stage 2 (internal transport,
+  authentication, deadline and capability/version tests) are implemented for that
+  bounded surface. The bounded **diagnostic** stream qualifies transport
+  flow-control mechanics; the real `StreamShardResults` producer, attempt identity,
+  generation pins and global merge remain **D07/D12** work and are not proven here.
+- The D01 request context carries authenticated role, correlation ID, negotiated
+  capabilities, a monotonic deadline, cancellation and per-call admission. It
+  deliberately carries **no** tenant, index, snapshot or shard authority; those are
+  added by D02/D04/D07 with their own reviewed contracts.
+- Nothing in DS-001-09 is closed by D01 alone: multi-protocol equivalence, global
+  ordering, snapshot pagination, rolling-upgrade interoperability, public adapters
+  and real etcd/RustFS topology remain outstanding acceptance obligations.
+
+D01 does not freeze the public JSON/HTTP envelope, later Protobuf tags, relation IR,
+index or cursor identifiers, or any distributed authorization boundary beyond its own
+method/role table.

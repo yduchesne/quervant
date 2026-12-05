@@ -1,0 +1,89 @@
+syntax = "proto3";
+
+package quervant.internal.control.v1;
+
+// Internal, versioned node-control transport surface.
+//
+// This is not a public HTTP/gRPC API. D01 exposes exactly two methods:
+//   * Negotiate      - authenticated, unary version/capability negotiation.
+//   * ProbeTransport - authenticated, bounded finite *transport diagnostic*
+//                      server stream. It never carries shard or query data.
+//
+// A successful negotiation or probe says nothing about shard READY state,
+// cluster membership, leadership, index usability or query execution.
+
+service InternalNodeControl {
+  rpc Negotiate(NegotiateRequest) returns (NegotiationReply);
+  rpc ProbeTransport(ProbeRequest) returns (stream ProbeFrame);
+}
+
+message CallHeader {
+  bytes request_id = 1;
+  repeated uint32 supported_versions = 2;
+  repeated uint32 required_capabilities = 3;
+  repeated uint32 optional_capabilities = 4;
+  uint32 timeout_ms = 5;
+}
+
+message NegotiateRequest {
+  CallHeader header = 1;
+}
+
+message TransportLimits {
+  uint32 max_message_bytes = 1;
+  uint32 max_timeout_ms = 2;
+  uint32 max_probe_samples = 3;
+  uint32 max_sample_bytes = 4;
+  uint32 max_interval_ms = 5;
+  uint32 max_probe_payload_bytes = 6;
+}
+
+message NegotiationReply {
+  bytes request_id = 1;
+  uint32 selected_version = 2;
+  repeated uint32 supported_capabilities = 3;
+  repeated uint32 enabled_capabilities = 4;
+  uint32 server_role = 5;
+  TransportLimits limits = 6;
+}
+
+message ProbeRequest {
+  CallHeader header = 1;
+  uint32 sample_count = 2;
+  uint32 sample_bytes = 3;
+  uint32 interval_ms = 4;
+}
+
+message ProbeStart {
+  NegotiationReply negotiated = 1;
+  uint32 sample_count = 2;
+  uint32 sample_bytes = 3;
+  uint32 interval_ms = 4;
+}
+
+message ProbeSample {
+  bytes data = 1;
+}
+
+message ProbeEnd {
+  uint32 emitted_samples = 1;
+  uint64 payload_bytes = 2;
+}
+
+message ProbeFrame {
+  bytes request_id = 1;
+  uint32 sequence = 2;
+  oneof event {
+    ProbeStart start = 3;
+    ProbeSample sample = 4;
+    ProbeEnd end = 5;
+  }
+}
+
+// Private internal gRPC status detail payload. This is deliberately *not* a
+// google.rpc.Status envelope: it is an opaque bounded detail blob understood
+// only by Quervant nodes.
+message ErrorDetail {
+  uint32 code = 1;
+  bytes request_id = 2;
+}

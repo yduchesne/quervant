@@ -14,6 +14,8 @@ Quervant is an early-stage, Rust-based information retrieval system. The design 
 
 The crates share one Git repository but may be versioned and distributed separately. The distributed crate depends on the core, never the reverse. Service binaries (Coordinator, Aggregator, Search Node) will be added as distinct deployable targets in later PRs.
 
+`quervant-distributed` currently provides an **internal** service/RPC foundation only: transport-neutral service contracts, mTLS-authenticated roles, version/capability negotiation, typed errors and one bounded transport-diagnostic stream (`Negotiate`, `ProbeTransport`). It does not provide distributed querying, shard routing, cluster readiness or deployment support, and nothing here is a public API. See [docs/distributed/D01-RPC-FOUNDATION.md](docs/distributed/D01-RPC-FOUNDATION.md).
+
 ## Planned releases
 
 - **v0.1 — Single-shard lexical core:** independent index writer/reader/searcher, configurable analysis, BM25, Boolean/phrase/prefix/glob/regex queries, immutable segments, durable commits and ObjectStore recovery. No distributed infrastructure required.

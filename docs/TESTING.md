@@ -558,3 +558,39 @@ cargo +1.98.1 test -p quervant-core --test perf06_c2_physical perf07h_i01_real_f
 The five existing F reference bodies arm the scoped H-disable guard so they keep
 asserting F's own mechanism counts. H-on/H-off parity is tested separately by the
 Q bodies. No fake adapter substitutes for the real filesystem or RustFS paths.
+
+## D01 internal RPC foundation acceptance (implemented)
+
+D01 adds the first real service/transport boundary in `quervant-distributed`, so its
+acceptance combines unit, contract and real two-process tests.
+
+- **Unit / adversarial (`U01`–`U32`)** live in inline `#[cfg(test)]` modules under
+  `crates/quervant-distributed/src/service/` and `src/rpc/`. They cover envelope and
+  capability matrices (exhaustive small-domain loops with a literal truth table),
+  binding uniqueness, exact-leaf authentication with a published SHA-256 vector,
+  the method/role table, limit validation, `grpc-timeout` parsing units and exact
+  deadline equality (paused time), permit accounting, shutdown/registration races,
+  producer spacing/queue/terminal states and redaction.
+- **Wire/contract (`W01`–`W05`) and public API** live in
+  `crates/quervant-distributed/tests/rpc_contract.rs`. Wire fixtures are hand-authored
+  literal byte arrays decoded with the generated types; expected bytes are never
+  produced by the encoder under test.
+- **Real cross-process (`N01`–`N19`)** live in
+  `crates/quervant-distributed/tests/rpc_process.rs` with support in
+  `tests/rpc/{pki,fixtures,process}.rs`. Each scenario spawns a **separate OS process**
+  running the production `RpcServer::serve` on an OS-assigned loopback port, reached
+  by the production `RpcClient` (or a raw generated stub for wire-conformance cases)
+  over real TCP with mutual TLS. PKI is generated at runtime by `rcgen`; no key
+  material is committed and no Docker/etcd/RustFS/network dependency is used.
+- The single `#[ignore]` test is `d01_child_server`, the child harness entry point
+  invoked explicitly by each parent. It is not a skipped acceptance scenario.
+- Local terminal verification runs **one** comprehensive affected-package coverage
+  execution (`cargo llvm-cov -p quervant-distributed --all-targets --all-features`)
+  with the ≥85% per-package floor, then report-only commands plus
+  `tests/qa/check_coverage.py`. Because the child is the same instrumented binary, its
+  profiles cover the server/transport modules the client-side tests do not execute;
+  `coverage-inventory.md` records the per-file rows.
+- Hosted CI owns the broad workspace default/all-feature regression. D01 runs no local
+  etcd, RustFS, cross-engine or performance campaign; there is no throughput claim.
+- D01 proves an authenticated, bounded **transport** boundary. It does not prove
+  end-to-end query transport, shard-result streaming, global merge or any W0 gate.

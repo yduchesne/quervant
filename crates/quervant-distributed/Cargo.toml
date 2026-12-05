@@ -8,3 +8,44 @@ description = "Source-available distributed search foundation for Quervant"
 
 [dependencies]
 quervant-core = { version = "0.1.0", path = "../quervant-core" }
+tokio = { version = "=1.53.3", default-features = false, features = [
+    "rt-multi-thread",
+    "macros",
+    "net",
+    "sync",
+    "time",
+    "io-util",
+] }
+tokio-util = { version = "=0.7.20", default-features = false, features = ["rt"] }
+futures = { version = "=0.3.34", default-features = false, features = [
+    "std",
+    "async-await",
+] }
+bytes = "=1.12.1"
+sha2 = "=0.11.0"
+tracing = "=0.1.44"
+tonic = { version = "=0.14.9", default-features = false, features = [
+    "transport",
+    "router",
+    "codegen",
+    "tls-ring",
+] }
+tonic-prost = "=0.14.9"
+prost = "=0.14.4"
+
+[build-dependencies]
+tonic-prost-build = "=0.14.9"
+protoc-bin-vendored = "=3.2.0"
+
+[dev-dependencies]
+tokio = { version = "=1.53.3", default-features = false, features = [
+    "test-util",
+    "process",
+    "io-util",
+] }
+rcgen = { version = "=0.14.10", default-features = false, features = [
+    "crypto",
+    "pem",
+    "ring",
+] }
+tempfile = "=3.27.0"
