@@ -189,6 +189,23 @@ pub enum ProbeError {
     Fatal,
 }
 
+fn transient_connect(label: &str) -> bool {
+    matches!(label, "connect" | "connect timeout" | "from_channel")
+}
+
+fn structural_connect(label: &str) -> bool {
+    matches!(
+        label,
+        "read ca"
+            | "read cert"
+            | "read key"
+            | "endpoint"
+            | "tls config"
+            | "auth denied"
+            | "invalid response"
+    )
+}
+
 pub struct RawClient {
     client: Client,
     expected_native: Option<u64>,
@@ -214,7 +231,21 @@ impl RawClient {
                 ),
             )
             .await
-            .map_err(|_| "from_channel".to_owned())
+            .map_err(|error| match error {
+                etcd_client::Error::GRpcStatus(status) => match status.code() {
+                    tonic::Code::PermissionDenied | tonic::Code::Unauthenticated => {
+                        "auth denied".to_owned()
+                    }
+                    tonic::Code::DataLoss | tonic::Code::InvalidArgument => {
+                        "invalid response".to_owned()
+                    }
+                    _ => "from_channel".to_owned(),
+                },
+                etcd_client::Error::TransportError(_) | etcd_client::Error::IoError(_) => {
+                    "from_channel".to_owned()
+                }
+                _ => "invalid response".to_owned(),
+            })
         };
         let client = tokio::time::timeout(RAW_BUDGET, work)
             .await
@@ -817,15 +848,12 @@ impl ClusterFixture {
         .await
         {
             Ok(Ok(client)) => client,
-            Ok(Err(label))
-                if matches!(
-                    label.as_str(),
-                    "read ca" | "read cert" | "read key" | "endpoint" | "tls config"
-                ) =>
-            {
+            Ok(Err(label)) if transient_connect(&label) => return None,
+            Ok(Err(label)) if structural_connect(&label) => {
                 panic!("fatal probe connect: {label}");
             }
-            _ => return None,
+            Ok(Err(label)) => panic!("unknown probe connect: {label}"),
+            Err(_) => return None,
         };
         let mut client = connect;
         let status = match before_deadline(deadline, client.status_full()).await {
@@ -982,7 +1010,12 @@ impl ClusterFixture {
                 .await
                 {
                     Ok(Ok(client)) => client,
-                    _ => continue,
+                    Ok(Err(label)) if transient_connect(&label) => continue,
+                    Ok(Err(label)) if structural_connect(&label) => {
+                        panic!("fatal exact connect: {label}");
+                    }
+                    Ok(Err(label)) => panic!("unknown exact connect: {label}"),
+                    Err(_) => continue,
                 };
                 client.bind_native(self.native);
                 if let Some(member) = self.members[index].member_id {
@@ -1029,7 +1062,12 @@ impl ClusterFixture {
                 .await
                 {
                     Ok(Ok(client)) => client,
-                    _ => continue,
+                    Ok(Err(label)) if transient_connect(&label) => continue,
+                    Ok(Err(label)) if structural_connect(&label) => {
+                        panic!("fatal snapshot connect: {label}");
+                    }
+                    Ok(Err(label)) => panic!("unknown snapshot connect: {label}"),
+                    Err(_) => continue,
                 };
                 client.bind_native(self.native);
                 if let Some(member) = self.members[index].member_id {
@@ -1143,14 +1181,18 @@ impl ClusterFixture {
             .await;
             let mut client = match connect {
                 Ok(Ok(client)) => client,
-                Ok(Err(label))
-                    if matches!(
-                        label.as_str(),
-                        "read ca" | "read cert" | "read key" | "endpoint" | "tls config"
-                    ) =>
-                {
+                Ok(Err(label)) if transient_connect(&label) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        panic!("linearizable range did not fail without quorum");
+                    }
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    tokio::time::sleep(remaining.min(Duration::from_millis(100))).await;
+                    continue;
+                }
+                Ok(Err(label)) if structural_connect(&label) => {
                     panic!("fatal no-quorum connect: {label}");
                 }
+                Ok(Err(label)) => panic!("unknown no-quorum connect: {label}"),
                 _ => {
                     if tokio::time::Instant::now() >= deadline {
                         panic!("linearizable range did not fail without quorum");
@@ -1275,15 +1317,29 @@ impl ClusterFixture {
             _ => panic!("member {} exited before shutdown", index + 1),
         }
         member.pid = None;
+        let mut drain = OwnedDrain::new(member.stderr_task.take().expect("drain task"));
         let deadline = tokio::time::Instant::now() + SHUTDOWN_BUDGET;
-        assert!(child.start_kill().is_ok());
+        if child.start_kill().is_err() {
+            let cleanup = tokio::time::Instant::now() + Duration::from_secs(1);
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout_at(cleanup, child.wait()).await;
+            drain.abort_and_join_before(cleanup).await;
+            panic!("member {} start_kill failed", index + 1);
+        }
         let status = match tokio::time::timeout_at(deadline, child.wait()).await {
             Ok(Ok(status)) => status,
-            _ => panic!("member {} wait failed", index + 1),
+            _ => {
+                let cleanup = tokio::time::Instant::now() + Duration::from_secs(1);
+                if !matches!(child.try_wait(), Ok(Some(_))) {
+                    let _ = child.start_kill();
+                    let _ = tokio::time::timeout_at(cleanup, child.wait()).await;
+                }
+                drain.abort_and_join_before(cleanup).await;
+                panic!("member {} wait failed", index + 1);
+            }
         };
         assert!(!status.success(), "killed child must not exit cleanly");
         assert!(matches!(child.try_wait(), Ok(Some(_))));
-        let mut drain = OwnedDrain::new(member.stderr_task.take().expect("drain task"));
         let drained = match drain.join_before(deadline).await {
             Ok(drained) => drained,
             Err(_) => {

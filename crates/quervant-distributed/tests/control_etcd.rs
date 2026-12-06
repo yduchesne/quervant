@@ -1403,6 +1403,7 @@ async fn d03_r03_client_partition_and_automatic_coordinator_failover() {
             "stale CAS must change desired state"
         );
         let stale = stale_desired_cas(&meta, &term, &state, &leader, changed_state);
+        let initial = fixture.root().snapshot(b"/quervant/v1/").await;
 
         let mut b = coordinator(&fixture, &fixture.pki.coord_b, 2);
         assert!(matches!(b.tick().await.unwrap(), CoordinatorTick::Standby));
@@ -1419,7 +1420,12 @@ async fn d03_r03_client_partition_and_automatic_coordinator_failover() {
             Err(ControlError::Unavailable | ControlError::Deadline | ControlError::LeaseLost) => {}
             other => panic!("unexpected partitioned tick: {other:?}"),
         }
-        // Successor acquires a strictly higher term automatically.
+        assert!(matches!(
+            a.configure_node(profile(2, 2, RoleMask::READER, 1, 0, 1))
+                .await,
+            Err(ControlError::NotLeader | ControlError::LeaseLost)
+        ));
+        // Successor acquires exactly term 2.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         loop {
             if tokio::time::Instant::now() >= deadline {
@@ -1427,7 +1433,7 @@ async fn d03_r03_client_partition_and_automatic_coordinator_failover() {
             }
             let view = view(&fixture, &fixture.pki.observer).await;
             if let Some(leader) = view.leader()
-                && leader.term().get() >= 2
+                && leader.term().get() == 2
                 && leader.coordinator_id().get() == 2
             {
                 break;
@@ -1440,22 +1446,60 @@ async fn d03_r03_client_partition_and_automatic_coordinator_failover() {
             .await
             .unwrap();
         assert_eq!(
-            state_under_b.value, state.value,
-            "successor preserves the original desired state"
+            state_under_b, state,
+            "successor preserves the complete original state record"
         );
-
-        proxy.restore().await.expect("restore");
-        let mut stale_client = fixture.raw_client(&fixture.pki.coord_a).await;
-        let (succeeded, _) = stale_client.try_txn(stale).await.expect("stale txn");
-        assert!(!succeeded, "stale term/lease transaction must be refused");
-        let state_after = fixture
+        let term2 = fixture
             .root()
-            .exact(b"/quervant/v1/control/state")
+            .exact(b"/quervant/v1/control/term")
+            .await
+            .unwrap();
+        let leader2 = fixture
+            .root()
+            .exact(b"/quervant/v1/control/leader")
             .await
             .unwrap();
         assert_eq!(
-            state_under_b, state_after,
-            "desired state unchanged by stale CAS"
+            term2.value,
+            qctl_record(1, fixture.native(), &2u64.to_be_bytes())
+        );
+        assert_eq!(
+            leader2.value,
+            qctl_record(
+                3,
+                fixture.native(),
+                &[
+                    2u64.to_be_bytes(),
+                    2u64.to_be_bytes(),
+                    u64::try_from(leader2.lease).unwrap().to_be_bytes()
+                ]
+                .concat()
+            )
+        );
+        assert!(leader2.lease > 0 && leader2.lease != leader.lease);
+        assert_eq!(term2.mod_revision, leader2.mod_revision);
+        assert_eq!(term2.version, 3, "term increments once from version 2");
+        assert_eq!(leader2.version, 1);
+        let meta_now = fixture.root().exact(META_KEY).await.unwrap();
+        assert_eq!(
+            initial
+                .records
+                .get(b"/quervant/v1/catalog/meta".as_slice())
+                .unwrap(),
+            &meta_now,
+            "catalog metadata unchanged"
+        );
+
+        proxy.restore().await.expect("restore");
+        assert!(matches!(a.tick().await.unwrap(), CoordinatorTick::Standby));
+        let mut stale_client = fixture.raw_client(&fixture.pki.coord_a).await;
+        let before_stale = fixture.root().snapshot(b"/quervant/v1/").await;
+        let (succeeded, _) = stale_client.try_txn(stale).await.expect("stale txn");
+        assert!(!succeeded, "stale term/lease transaction must be refused");
+        let after_stale = fixture.root().snapshot(b"/quervant/v1/").await;
+        assert_eq!(
+            before_stale, after_stale,
+            "refused stale CAS changes nothing"
         );
         assert!(matches!(
             a.configure_node(profile(2, 2, RoleMask::READER, 1, 0, 1))
@@ -1505,6 +1549,11 @@ async fn d03_r04_real_raft_member_failure_quorum_loss_and_recovery() {
         .unwrap();
     coord.manage_index(index, policy()).await.unwrap();
     let table_before = fixture.root().snapshot(b"/quervant/v1/catalog/").await;
+    let original_state = fixture
+        .root()
+        .exact(b"/quervant/v1/control/state")
+        .await
+        .unwrap();
 
     // Abruptly stop the actual Raft leader.
     fixture.stop_member(leader_ordinal).await;
@@ -1535,9 +1584,25 @@ async fn d03_r04_real_raft_member_failure_quorum_loss_and_recovery() {
     let term2_state = fixture
         .exact_retry(b"/quervant/v1/control/state", Duration::from_secs(30))
         .await;
+    assert_eq!(
+        term2_state, original_state,
+        "term2 preserves the complete original state record"
+    );
     let term2_term = fixture
         .exact_retry(b"/quervant/v1/control/term", Duration::from_secs(30))
         .await;
+    let actual_term = u64::from_be_bytes(
+        term2_term.value[36..44]
+            .try_into()
+            .expect("term body width"),
+    );
+    assert!(actual_term >= 2, "successor term advanced");
+    let term2_leader = fixture
+        .exact_retry(b"/quervant/v1/control/leader", Duration::from_secs(30))
+        .await;
+    assert!(actual_term >= 2, "successor term advanced");
+    assert!(term2_leader.lease > 0);
+    assert_eq!(term2_leader.version, 1);
 
     // Stop one survivor, leaving exactly one member: no quorum.
     let survivors = fixture.live_ordinals();
@@ -2105,12 +2170,25 @@ async fn d03_r06_scoped_mtls_rbac_and_wrong_cluster() {
                 .await,
             Err(tonic::Code::PermissionDenied)
         );
-        // Node A cannot write leader/term or another node's live/epoch or meta.
+        assert_eq!(
+            coord_raw
+                .try_put(b"/quervant/v1/control/nodes/0000000000000001/live", b"x")
+                .await,
+            Err(tonic::Code::PermissionDenied)
+        );
+        // Node A cannot write leader/term/state, another node's live/epoch or meta.
         let mut node_raw = fixture.raw_client_at(&fixture.pki.nodes[0], 0).await;
+        let b_live = fixture
+            .root()
+            .exact(b"/quervant/v1/control/nodes/0000000000000002/live")
+            .await
+            .expect("B live lease");
         for key in [
             b"/quervant/v1/control/term".as_slice(),
+            b"/quervant/v1/control/state".as_slice(),
             b"/quervant/v1/control/leader".as_slice(),
             b"/quervant/v1/control/nodes/0000000000000002/epoch".as_slice(),
+            b"/quervant/v1/control/nodes/0000000000000002/live".as_slice(),
             META_KEY,
         ] {
             assert_eq!(
@@ -2125,20 +2203,15 @@ async fn d03_r06_scoped_mtls_rbac_and_wrong_cluster() {
                 .await,
             Err(tonic::Code::PermissionDenied)
         );
-        assert!(
+        assert_eq!(
             node_raw
                 .try_exact(b"/quervant/v1/control/nodes/0000000000000002/live")
-                .await
-                .is_ok(),
-            "node A may read node B's live record"
+                .await,
+            Ok(Some(b_live.clone())),
+            "node A reads the exact B live record"
         );
         // Renewing B's attached live lease with node A's identity is denied by
         // actual upstream lease permission checking.
-        let b_live = fixture
-            .root()
-            .exact(b"/quervant/v1/control/nodes/0000000000000002/live")
-            .await
-            .expect("B live lease");
         let ttl = fixture
             .root()
             .lease_time_to_live(b_live.lease)
@@ -2175,6 +2248,20 @@ async fn d03_r06_scoped_mtls_rbac_and_wrong_cluster() {
         );
         assert_eq!(
             wrong_reader.view().await.unwrap_err(),
+            ControlError::WrongCluster
+        );
+        let wrong_logical = EtcdCatalogConfig::new(
+            format!("https://127.0.0.1:{}", fixture.client_port_at(0)),
+            fixture.tls(&fixture.pki.observer),
+            quervant_distributed::catalog::ClusterId::from_bytes([0x22; 16]).unwrap(),
+            fixture.native(),
+        )
+        .unwrap();
+        let mut wrong_logical_reader = ControlReader::new(
+            quervant_distributed::control::ControlEndpoints::new(vec![wrong_logical]).unwrap(),
+        );
+        assert_eq!(
+            wrong_logical_reader.view().await.unwrap_err(),
             ControlError::WrongCluster
         );
         // Product-level TLS negatives use the same structurally valid PEMs.
@@ -2283,59 +2370,58 @@ async fn d03_r06_scoped_mtls_rbac_and_wrong_cluster() {
         assert_raw_scope(&before, &after_denials, &[], &[]);
 
         // TLS negatives: a connection that never completes an authenticated Range.
-        async fn tls_rejected(
+        async fn tls_transport_negative(
             ca: &std::path::Path,
             identity: Option<(&std::path::Path, &std::path::Path)>,
             dns: &str,
             port: u16,
-        ) -> bool {
+        ) {
             match control::fixture::RawClient::connect(ca, identity, dns, port).await {
-                Err(_) => true,
-                Ok(mut client) => client.try_exact(META_KEY).await.is_err(),
+                Err(label)
+                    if matches!(
+                        label.as_str(),
+                        "connect" | "connect timeout" | "from_channel"
+                    ) => {}
+                Err(label) => panic!("unexpected TLS stage: {label}"),
+                Ok(mut client) => match client.try_exact(META_KEY).await {
+                    Err(
+                        tonic::Code::Unavailable
+                        | tonic::Code::DeadlineExceeded
+                        | tonic::Code::Cancelled
+                        | tonic::Code::Unknown,
+                    ) => {}
+                    other => panic!("expected TLS transport failure, got {other:?}"),
+                },
             }
         }
         renew_r06(&mut fixture, &mut coord, &mut node_a, &mut node_b, 1).await;
         let port = fixture.client_port_at(0);
-        assert!(tls_rejected(&fixture.pki.ca, None, "localhost", port).await);
-        assert!(
-            tls_rejected(
-                &fixture.pki.untrusted_ca,
-                Some((&fixture.pki.observer.cert, &fixture.pki.observer.key)),
-                "localhost",
-                port,
-            )
-            .await
-        );
-        assert!(
-            tls_rejected(
-                &fixture.pki.ca,
-                Some((&fixture.pki.observer.cert, &fixture.pki.observer.key)),
-                "wrong.example",
-                port,
-            )
-            .await
-        );
-        assert!(
-            tls_rejected(
-                &fixture.pki.ca,
-                Some((
-                    &fixture.pki.untrusted_dup.cert,
-                    &fixture.pki.untrusted_dup.key
-                )),
-                "localhost",
-                port,
-            )
-            .await
-        );
-        assert!(
-            tls_rejected(
-                &fixture.pki.ca,
-                Some((&fixture.pki.coord_a.cert, &fixture.pki.coord_b.key)),
-                "localhost",
-                port,
-            )
-            .await
-        );
+        tls_transport_negative(&fixture.pki.ca, None, "localhost", port).await;
+        tls_transport_negative(
+            &fixture.pki.untrusted_ca,
+            Some((&fixture.pki.observer.cert, &fixture.pki.observer.key)),
+            "localhost",
+            port,
+        )
+        .await;
+        tls_transport_negative(
+            &fixture.pki.ca,
+            Some((&fixture.pki.observer.cert, &fixture.pki.observer.key)),
+            "wrong.example",
+            port,
+        )
+        .await;
+        tls_transport_negative(
+            &fixture.pki.ca,
+            Some((
+                &fixture.pki.untrusted_dup.cert,
+                &fixture.pki.untrusted_dup.key,
+            )),
+            "localhost",
+            port,
+        )
+        .await;
+        // Mismatched cert/key is asserted exactly under R06-tls-key below.
 
         renew_r06(&mut fixture, &mut coord, &mut node_a, &mut node_b, 1).await;
         let after_denials = fixture.root().snapshot(b"/quervant/v1/").await;
