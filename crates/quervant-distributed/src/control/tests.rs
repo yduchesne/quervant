@@ -11045,6 +11045,7 @@ async fn d03_f5_command_ownership() {
         read_view(&connector).await.leader().unwrap().term().get(),
         1
     );
+    println!("\nD03_F5_CASE CMD-SetMode-FalseAtR-own PASS");
 
     // Applied-then-error Manage drops the local session: the same handle is
     // NotLeader and issues no further transaction.
@@ -11079,6 +11080,7 @@ async fn d03_f5_command_ownership() {
         1,
         "ambiguous commit is durable"
     );
+    println!("\nD03_F5_CASE CMD-Manage-ApplyThenError-own PASS");
 
     // Error-after-invoke Configure is ambiguous and the same handle is dead.
     let (model, _seed) = model_with_catalog(1);
@@ -11110,6 +11112,7 @@ async fn d03_f5_command_ownership() {
         txns,
         "no retry after ambiguity"
     );
+    println!("\nD03_F5_CASE CMD-Configure-ErrorAfterInvoke-own PASS");
 }
 
 // F5 — ownership for Resign, Leave and Register ambiguity.
@@ -11134,6 +11137,7 @@ async fn d03_f5_ownership_resign_leave_register() {
             .current(&leader_key())
             .is_none()
     );
+    println!("\nD03_F5_CASE CMD-Resign-ApplyThenError-own PASS");
 
     let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
     coord
@@ -11157,6 +11161,7 @@ async fn d03_f5_ownership_resign_leave_register() {
     let txns = txn_invocations(&connector);
     assert_eq!(node.leave().await.unwrap_err(), ControlError::LeaseLost);
     assert_eq!(txn_invocations(&connector), txns);
+    println!("\nD03_F5_CASE CMD-Leave-ErrorAfterInvoke-own PASS");
 
     let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
     coord
@@ -11183,4 +11188,5 @@ async fn d03_f5_ownership_resign_leave_register() {
             .current(&live_key(NodeId::new(1).unwrap()))
             .is_some()
     );
+    println!("\nD03_F5_CASE CMD-Register-ApplyThenError-own PASS");
 }
