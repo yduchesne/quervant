@@ -151,19 +151,25 @@ impl OwnedCoordinatorRun {
 
     async fn stop(mut self) -> ControlResult<()> {
         self.cancel.cancel();
-        let mut task = self.task.take().expect("owned run task");
         let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
-        match tokio::time::timeout_at(deadline, &mut task).await {
-            Ok(Ok(result)) => result,
+        let task = self.task.as_mut().expect("owned run task");
+        let joined = match tokio::time::timeout_at(deadline, task).await {
+            Ok(Ok(result)) if tokio::time::Instant::now() < deadline => result,
+            Ok(Ok(_)) => {
+                self.task.as_mut().expect("owned run task").abort();
+                panic!("R03 run join crossed deadline");
+            }
             Ok(Err(error)) => {
-                task.abort();
+                self.task.as_mut().expect("owned run task").abort();
                 panic!("R03 run join error: {error}");
             }
             Err(_) => {
-                task.abort();
+                self.task.as_mut().expect("owned run task").abort();
                 panic!("R03 run join timeout");
             }
-        }
+        };
+        let _completed = self.task.take().expect("completed run task");
+        joined
     }
 }
 

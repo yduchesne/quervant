@@ -807,7 +807,7 @@ impl ClusterFixture {
         index: usize,
         deadline: tokio::time::Instant,
     ) -> Option<(u64, u64, u64, i64)> {
-        let connect = before_deadline(
+        let connect = match before_deadline(
             deadline,
             RawClient::connect(
                 &self.pki.ca,
@@ -817,10 +817,25 @@ impl ClusterFixture {
             ),
         )
         .await
-        .ok()?;
-        let mut client = connect.ok()?;
-        let status = before_deadline(deadline, client.status_full()).await.ok()?;
-        let (native, version, revision, member, leader) = status.ok()?;
+        {
+            Ok(Ok(client)) => client,
+            Ok(Err(label))
+                if matches!(
+                    label.as_str(),
+                    "read ca" | "read cert" | "read key" | "endpoint" | "tls config"
+                ) =>
+            {
+                panic!("fatal probe connect: {label}");
+            }
+            _ => return None,
+        };
+        let mut client = connect;
+        let status = match before_deadline(deadline, client.status_full()).await {
+            Ok(Ok(status)) => status,
+            Ok(Err(ProbeError::Transient)) | Err(_) => return None,
+            Ok(Err(ProbeError::Fatal)) => panic!("fatal probe status"),
+        };
+        let (native, version, revision, member, leader) = status;
         if version != ETCD_VERSION || revision <= 0 {
             return None;
         }
@@ -834,10 +849,15 @@ impl ClusterFixture {
         }
         client.bind_native(native);
         client.bind_member(member);
-        let range = before_deadline(deadline, client.exact_with_header(META_KEY))
-            .await
-            .ok()?;
-        let (range_native, range_member, range_revision, _) = range.ok()?;
+        let (range_native, range_member, range_revision, _) =
+            match before_deadline(deadline, client.exact_with_header(META_KEY)).await {
+                Ok(Ok(range)) => range,
+                Ok(Err(tonic::Code::Unavailable | tonic::Code::DeadlineExceeded)) | Err(_) => {
+                    return None;
+                }
+                Ok(Err(tonic::Code::Cancelled | tonic::Code::Unknown)) => return None,
+                Ok(Err(other)) => panic!("fatal probe range: {other:?}"),
+            };
         if range_native != native || range_member != member || range_revision < revision {
             return None;
         }

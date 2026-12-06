@@ -6980,6 +6980,416 @@ async fn d03_f2_u07_literal_command_vectors() {
     assert_eq!(raw(&tkey).unwrap().version, 2);
 }
 
+// F2-U02 — remaining deadline and no-op boundaries.
+#[tokio::test(start_paused = true)]
+async fn d03_f2_u02_all_deadline_boundaries() {
+    // Connect at +3s equality and +4s is Deadline; +2s succeeds.
+    for (millis, ok) in [(2_000u64, true), (3_000, false), (4_000, false)] {
+        let (model, _seed) = model_with_catalog(1);
+        let connector = FakeConnector::new(model);
+        let at = tokio::time::Instant::now() + Duration::from_millis(millis);
+        connector.script().push(
+            ScriptInvocation::Connect(0),
+            ScriptAction::Delay(at, Box::new(ScriptAction::Delegate)),
+        );
+        let started = tokio::time::Instant::now();
+        let result = super::driver::bootstrap_with(&connector).await;
+        if ok {
+            assert!(result.is_ok(), "connect +{millis}ms");
+        } else {
+            assert_eq!(result.unwrap_err(), ControlError::Deadline);
+        }
+        let (_, deadline) = connector.connect_deadlines()[0];
+        assert!(
+            deadline <= started + Duration::from_secs(3),
+            "connect bound is 3s"
+        );
+    }
+    // Grant TTL30 is accepted by the verified lease policy.
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model);
+    bootstrap(&connector).await;
+    connector
+        .script()
+        .push(ScriptInvocation::AnyGrant, ScriptAction::GrantThenTtl(30));
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    assert!(matches!(
+        coord.tick().await.unwrap(),
+        CoordinatorTick::Acquired { .. }
+    ));
+
+    // Node renewal TTL4 accepts only until start+1s.
+    let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
+    coord
+        .configure_node(profile(1, 1, RoleMask::READER, 2, 0, 1))
+        .await
+        .unwrap();
+    let mut node = NodeDriver::new(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::READER),
+    );
+    node.tick().await.unwrap();
+    let start = tokio::time::Instant::now();
+    connector
+        .script()
+        .push(ScriptInvocation::AnyRenew, ScriptAction::RenewThenTtl(4));
+    assert!(matches!(
+        node.tick().await.unwrap(),
+        NodeTick::Renewed { .. }
+    ));
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let renews = count_invocations(&connector, |inv| matches!(inv, ScriptInvocation::Renew(_)));
+    assert_eq!(node.tick().await.unwrap_err(), ControlError::LeaseLost);
+    assert_eq!(
+        count_invocations(&connector, |inv| matches!(inv, ScriptInvocation::Renew(_))),
+        renews
+    );
+    let _ = start;
+
+    // A no-op report whose final required read completes at the bound is Deadline.
+    let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
+    coord
+        .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+        .await
+        .unwrap();
+    coord.manage_index(id1(), policy()).await.unwrap();
+    let mut node = NodeDriver::new(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::BOTH),
+    );
+    node.tick().await.unwrap();
+    for _ in 0..4 {
+        let _ = coord.tick().await.unwrap();
+    }
+    let view = read_view(&connector).await;
+    let assignment = view.managed()[0].shards()[0].readers()[0].assignment();
+    let rev = assignment.assignment_revision();
+    let inc = assignment.incarnation();
+    let boot = ReportRequest::new(id1(), 0, rev, inc, ReaderReport::Bootstrapping).unwrap();
+    node.report(boot).await.unwrap();
+    let ready = ReportRequest::new(
+        id1(),
+        0,
+        rev,
+        inc,
+        ReaderReport::ReportedReady {
+            generation: 7,
+            manifest_digest: [0x71; 32],
+        },
+    )
+    .unwrap();
+    node.report(ready).await.unwrap();
+    let revision = connector.model.lock().unwrap().revision;
+    let at = tokio::time::Instant::now() + Duration::from_secs(10);
+    connector.script().push(
+        ScriptInvocation::Range(RangeSpec::exact(
+            live_key(NodeId::new(1).unwrap()),
+            Some(revision),
+        )),
+        ScriptAction::Delay(at, Box::new(ScriptAction::Delegate)),
+    );
+    assert_eq!(
+        node.report(ready).await.unwrap_err(),
+        ControlError::Deadline
+    );
+}
+
+// F2-U03 — active pending cancellation and node telemetry.
+#[tokio::test(start_paused = true)]
+async fn d03_f2_u03_owned_cancellation_and_trace() {
+    // Pending active renewal: drop the tick future, proof is not retained.
+    let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
+    connector
+        .script()
+        .push(ScriptInvocation::AnyRenew, ScriptAction::Pending);
+    let mut future = Box::pin(coord.tick());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while count_invocations(&connector, |inv| matches!(inv, ScriptInvocation::Renew(_))) == 0 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::select! {
+            biased;
+            _ = &mut future => panic!("pending renewal completed"),
+            _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+        }
+    }
+    drop(future);
+    assert_eq!(connector.drops(), 1);
+    assert_eq!(
+        coord
+            .configure_node(profile(2, 2, RoleMask::READER, 1, 0, 1))
+            .await
+            .unwrap_err(),
+        ControlError::NotLeader
+    );
+
+    // A real applied Txn followed by a pending ack keeps durable state.
+    let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
+    coord
+        .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+        .await
+        .unwrap();
+    let txns = txn_invocations(&connector);
+    connector
+        .script()
+        .push(ScriptInvocation::AnyTxn, ScriptAction::TxnApplyThenPending);
+    let mut future = Box::pin(coord.set_node_mode(NodeId::new(1).unwrap(), NodeMode::Draining));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while txn_invocations(&connector) == txns {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::select! {
+            biased;
+            _ = &mut future => panic!("applied-then-pending completed"),
+            _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+        }
+    }
+    drop(future);
+    assert_eq!(connector.drops(), 1);
+    let view = read_view(&connector).await;
+    assert_eq!(view.nodes()[0].mode(), NodeMode::Draining);
+}
+
+// Helper for the two-index pruning fixture.
+fn replace_schema_index1(model: &mut Model, schema: &Schema) {
+    let at = model.revision + 1;
+    let descriptor = SchemaDescriptor::from_schema(schema).unwrap();
+    let sha = *descriptor.sha();
+    let mut meta = Vec::new();
+    meta.extend_from_slice(&CID_BYTES);
+    meta.extend_from_slice(&NATIVE.to_be_bytes());
+    meta.extend_from_slice(&3u64.to_be_bytes());
+    meta.extend_from_slice(&3u64.to_be_bytes());
+    model.put_at(at, meta_key(), qcat(1, &meta), 0);
+    let mut index = Vec::new();
+    index.extend_from_slice(&CID_BYTES);
+    index.extend_from_slice(&1u64.to_be_bytes());
+    index.push(6);
+    index.extend_from_slice(b"index0");
+    index.push(1);
+    index.extend_from_slice(&3u64.to_be_bytes());
+    index.extend_from_slice(&2u64.to_be_bytes());
+    index.extend_from_slice(&sha);
+    index.extend_from_slice(&1u32.to_be_bytes());
+    index.extend_from_slice(&1u16.to_be_bytes());
+    index.extend_from_slice(&1u64.to_be_bytes());
+    model.put_at(at, index_key(1), qcat(2, &index), 0);
+    let bytes = descriptor.bytes();
+    let mut schema_body = Vec::new();
+    schema_body.extend_from_slice(&CID_BYTES);
+    schema_body.extend_from_slice(&1u64.to_be_bytes());
+    schema_body.extend_from_slice(&2u64.to_be_bytes());
+    schema_body.extend_from_slice(&u32::try_from(bytes.len()).unwrap().to_be_bytes());
+    schema_body.extend_from_slice(bytes);
+    schema_body.extend_from_slice(&sha);
+    model.put_at(at, schema_key(1, 2), qcat(4, &schema_body), 0);
+}
+
+async fn report_ready_for(
+    connector: &FakeConnector,
+    node: &mut NodeDriver<FakeConnector>,
+    index: IndexId,
+) {
+    let view = read_view(connector).await;
+    let managed = view
+        .managed()
+        .iter()
+        .find(|managed| managed.index_id() == index)
+        .unwrap();
+    let assignment = managed.shards()[0].readers()[0].assignment();
+    let rev = assignment.assignment_revision();
+    let inc = assignment.incarnation();
+    node.report(ReportRequest::new(index, 0, rev, inc, ReaderReport::Bootstrapping).unwrap())
+        .await
+        .unwrap();
+    node.report(
+        ReportRequest::new(
+            index,
+            0,
+            rev,
+            inc,
+            ReaderReport::ReportedReady {
+                generation: 7,
+                manifest_digest: [0x71; 32],
+            },
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+}
+
+// F2-U04 — an accepted report prunes a stale report on an invalidated index.
+#[tokio::test]
+async fn d03_f2_u04_record_context_and_pruning() {
+    let mut model = Model::new();
+    let indexes = seed_indexes(&mut model, &[(1, 1), (2, 1)]);
+    let model = Arc::new(Mutex::new(model));
+    let connector = FakeConnector::new(model.clone());
+    bootstrap(&connector).await;
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    coord.tick().await.unwrap();
+    coord
+        .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 2))
+        .await
+        .unwrap();
+    coord
+        .manage_index(indexes[0].0, policy_one())
+        .await
+        .unwrap();
+    coord
+        .manage_index(indexes[1].0, policy_one())
+        .await
+        .unwrap();
+    let mut node = NodeDriver::new(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::BOTH),
+    );
+    node.tick().await.unwrap();
+    for _ in 0..12 {
+        let view = read_view(&connector).await;
+        let placed = view
+            .managed()
+            .iter()
+            .filter(|managed| {
+                managed
+                    .shards()
+                    .first()
+                    .is_some_and(|shard| !shard.readers().is_empty())
+            })
+            .count();
+        if placed == 2 {
+            break;
+        }
+        let _ = coord.tick().await.unwrap();
+    }
+    let view = read_view(&connector).await;
+    assert_eq!(
+        view.managed()
+            .iter()
+            .filter(|managed| managed
+                .shards()
+                .first()
+                .is_some_and(|shard| !shard.readers().is_empty()))
+            .count(),
+        2,
+        "both indexes have readers"
+    );
+    report_ready_for(&connector, &mut node, indexes[0].0).await;
+    report_ready_for(&connector, &mut node, indexes[1].0).await;
+    let state_before = model
+        .lock()
+        .unwrap()
+        .current(&state_key())
+        .unwrap()
+        .value
+        .clone();
+    replace_schema_index1(&mut model.lock().unwrap(), &simple_schema_u64());
+    let view = read_view(&connector).await;
+    assert!(
+        !view
+            .managed()
+            .iter()
+            .find(|managed| managed.index_id() == indexes[0].0)
+            .unwrap()
+            .catalog_current()
+    );
+    // A matching no-op on beta leaves the whole V (including stale alpha) intact.
+    let beta_view = view
+        .managed()
+        .iter()
+        .find(|managed| managed.index_id() == indexes[1].0)
+        .unwrap();
+    let beta = beta_view.shards()[0].readers()[0].assignment();
+    let before_live = model
+        .lock()
+        .unwrap()
+        .current(&live_key(NodeId::new(1).unwrap()))
+        .unwrap()
+        .value
+        .clone();
+    node.report(
+        ReportRequest::new(
+            indexes[1].0,
+            0,
+            beta.assignment_revision(),
+            beta.incarnation(),
+            ReaderReport::ReportedReady {
+                generation: 7,
+                manifest_digest: [0x71; 32],
+            },
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        before_live,
+        model
+            .lock()
+            .unwrap()
+            .current(&live_key(NodeId::new(1).unwrap()))
+            .unwrap()
+            .value
+            .clone(),
+        "no-op preserves stale rows"
+    );
+    // An accepted beta advance prunes only the invalidated alpha report.
+    node.report(
+        ReportRequest::new(
+            indexes[1].0,
+            0,
+            beta.assignment_revision(),
+            beta.incarnation(),
+            ReaderReport::ReportedReady {
+                generation: 8,
+                manifest_digest: [0x72; 32],
+            },
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let live = model
+        .lock()
+        .unwrap()
+        .current(&live_key(NodeId::new(1).unwrap()))
+        .unwrap()
+        .value
+        .clone();
+    let decoded = codec::decode_live(&live, &CID_BYTES, NATIVE).unwrap();
+    assert_eq!(decoded.reports.len(), 1);
+    assert_eq!(decoded.reports[0].index_id, indexes[1].0);
+    assert!(matches!(
+        decoded.reports[0].report,
+        ReaderReport::ReportedReady { generation: 8, .. }
+    ));
+    assert_eq!(
+        state_before,
+        model
+            .lock()
+            .unwrap()
+            .current(&state_key())
+            .unwrap()
+            .value
+            .clone(),
+        "pruning does not write S"
+    );
+    // One reconcile resets only alpha.
+    for _ in 0..3 {
+        let _ = coord.tick().await.unwrap();
+    }
+    let view = read_view(&connector).await;
+    let beta_view = view
+        .managed()
+        .iter()
+        .find(|managed| managed.index_id() == indexes[1].0)
+        .unwrap();
+    assert!(beta_view.catalog_current());
+    assert_eq!(beta_view.shards()[0].readers().len(), 1);
+}
+
 // F2-U08 — representative applied/late outcome matrix for desired and report.
 #[tokio::test(start_paused = true)]
 async fn d03_f2_u08_command_outcome_matrix() {
@@ -8092,6 +8502,10 @@ async fn d03_f3_u09_guard_isolation_and_pinning() {
     );
     node.tick().await.unwrap();
     coord.manage_index(id1(), policy_one()).await.unwrap();
+    coord
+        .configure_node(profile(2, 2, RoleMask::READER, 2, 0, 1))
+        .await
+        .unwrap();
     coord.tick().await.unwrap();
     coord.tick().await.unwrap();
     let pre = model.lock().unwrap().clone();
@@ -8184,6 +8598,40 @@ async fn d03_f3_u09_guard_isolation_and_pinning() {
                     .mod_revision = at;
             }),
         ),
+        (
+            "epoch2 present",
+            changed(pre.clone(), |model| {
+                let at = model.revision + 1;
+                let epoch = codec::encode_epoch(
+                    &CID_BYTES,
+                    NATIVE,
+                    EpochRecord {
+                        node_id: NodeId::new(2).unwrap(),
+                        incarnation: Incarnation::new(1).unwrap(),
+                    },
+                );
+                model.put_at(at, epoch_key(NodeId::new(2).unwrap()), epoch, 0);
+            }),
+        ),
+        (
+            "live2 present",
+            changed(pre.clone(), |model| {
+                let at = model.revision + 1;
+                let live = codec::encode_live(
+                    &CID_BYTES,
+                    NATIVE,
+                    &LiveRecord {
+                        node_id: NodeId::new(2).unwrap(),
+                        incarnation: Incarnation::new(1).unwrap(),
+                        lease_id: 102,
+                        report_seq: 0,
+                        advert: Advertisement::new(RoleMask::READER, 1, 0).unwrap(),
+                        reports: Vec::new(),
+                    },
+                );
+                model.put_at(at, live_key(NodeId::new(2).unwrap()), live, 102);
+            }),
+        ),
     ];
     for (label, mut candidate) in mutations {
         let before = model_image(&candidate);
@@ -8223,7 +8671,11 @@ async fn d03_f3_u09_guard_isolation_and_pinning() {
     assert_eq!(pinned.term.term, 0);
     assert!(pinned.leader.is_none());
     assert!(pinned.catalog_entries.is_empty(), "no managed indexes");
-    let _ = meta_value;
+    assert_eq!(
+        model.lock().unwrap().current(&mkey).unwrap().value,
+        meta_value,
+        "meta bytes unchanged by election"
+    );
     connector.script().assert_done();
     let backend = connector.connect(0, deadline()).await.unwrap();
     let mut store = Store::new(backend, cid(), NATIVE);
@@ -8246,7 +8698,8 @@ async fn d03_f3_u09_guard_isolation_and_pinning() {
         ScriptInvocation::Range(RangeSpec::exact(mkey.clone(), None)),
         ScriptAction::CaptureRangeThen(Box::new(move |model| {
             let at = model.revision + 1;
-            model.put_at(at, term_key(), vec![1], 0);
+            let term = codec::encode_term(&CID_BYTES, NATIVE, TermRecord { term: 1 });
+            model.put_at(at, term_key(), term, 0);
             model.compact(r + 1);
         })),
     );
@@ -8336,13 +8789,26 @@ async fn d03_f3_u01_run_actual_transient_paths() {
                 model.lock().unwrap().expire(lease);
             }
         }
+        let calls = connector.invocations().len();
         let cancel = tokio_util::sync::CancellationToken::new();
         let task = tokio::spawn({
             let cancel = cancel.clone();
             async move { coord.run(cancel).await }
         });
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        let advance = if matches!(case, Case::Deadline) {
+            Duration::from_secs(11)
+        } else {
+            Duration::from_secs(3)
+        };
+        tokio::time::advance(advance).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!task.is_finished(), "run must continue on {case:?}");
+        if matches!(case, Case::Deadline) {
+            assert!(
+                connector.invocations().len() > calls + 1,
+                "deadline run must perform a subsequent operation"
+            );
+        }
         cancel.cancel();
         let joined = tokio::time::timeout(Duration::from_secs(5), task)
             .await
@@ -8578,8 +9044,63 @@ fn d03_f3_u02_all_kind_corruption() {
         out[offset] = value;
         resign(&out)
     }
+    fn u16b(v: u16) -> Vec<u8> {
+        v.to_be_bytes().to_vec()
+    }
+    fn u32b(v: u32) -> Vec<u8> {
+        v.to_be_bytes().to_vec()
+    }
+    fn u64b(v: u64) -> Vec<u8> {
+        v.to_be_bytes().to_vec()
+    }
+    fn profile_tail() -> Vec<u8> {
+        let mut out = u64b(1);
+        out.extend(u32b(1));
+        out.push(3);
+        out.push(1);
+        out.push(2);
+        out.push(2);
+        out.push(1);
+        out.extend(u16b(12));
+        out.extend(u16b(16));
+        out
+    }
+    fn managed_tail() -> Vec<u8> {
+        let sha = *SchemaDescriptor::from_schema(&simple_schema())
+            .unwrap()
+            .sha();
+        let mut out = u64b(1);
+        out.extend(u64b(1));
+        out.extend_from_slice(&sha);
+        out.extend(u32b(1));
+        out.extend(u16b(1));
+        out.extend(u64b(1));
+        out.push(1);
+        out.extend(u16b(2));
+        out.extend(u16b(3));
+        out.extend(u16b(3));
+        out.extend(u16b(4));
+        out.extend(u32b(0));
+        out.push(1);
+        out.extend(u64b(1));
+        out.extend(u64b(1));
+        out.extend(u64b(1));
+        out.push(1);
+        out.extend(u64b(1));
+        out.extend(u64b(1));
+        out.extend(u64b(1));
+        out.push(1);
+        out
+    }
     let term = qctl(1, NATIVE, &0u64.to_be_bytes());
-    let state = qctl(2, NATIVE, &[0u8; 18]);
+    let mut state_tail = Vec::new();
+    state_tail.extend(u64b(1));
+    state_tail.extend(u64b(1));
+    state_tail.push(1);
+    state_tail.extend(profile_tail());
+    state_tail.push(1);
+    state_tail.extend(managed_tail());
+    let state = qctl(2, NATIVE, &state_tail);
     let leader = qctl(
         3,
         NATIVE,
@@ -8591,52 +9112,95 @@ fn d03_f3_u02_all_kind_corruption() {
         &[1u64.to_be_bytes(), 1u64.to_be_bytes()].concat(),
     );
     let mut live_tail = Vec::new();
-    live_tail.extend_from_slice(&1u64.to_be_bytes());
-    live_tail.extend_from_slice(&1u64.to_be_bytes());
-    live_tail.extend_from_slice(&101u64.to_be_bytes());
-    live_tail.extend_from_slice(&0u64.to_be_bytes());
+    live_tail.extend(u64b(1));
+    live_tail.extend(u64b(1));
+    live_tail.extend(u64b(101));
+    live_tail.extend(u64b(1));
     live_tail.push(3);
-    live_tail.extend_from_slice(&1u16.to_be_bytes());
-    live_tail.extend_from_slice(&0u16.to_be_bytes());
-    live_tail.push(0);
+    live_tail.extend(u16b(1));
+    live_tail.extend(u16b(0));
+    live_tail.push(1);
+    live_tail.extend(u64b(1));
+    live_tail.extend(u32b(0));
+    live_tail.extend(u64b(1));
+    live_tail.push(2);
+    live_tail.extend(u64b(7));
+    live_tail.extend_from_slice(&[0x71; 32]);
     let live = qctl(5, NATIVE, &live_tail);
     type DecodeFn = fn(&[u8], &[u8; 16], u64) -> ControlResult<()>;
-    let kinds: [(&[u8], DecodeFn); 5] = [
-        (&term, |bytes, cid, native| {
-            codec::decode_term(bytes, cid, native).map(|_| ())
-        }),
-        (&state, |bytes, cid, native| {
-            codec::decode_state(bytes, cid, native).map(|_| ())
-        }),
-        (&leader, |bytes, cid, native| {
-            codec::decode_leader(bytes, cid, native).map(|_| ())
-        }),
-        (&epoch, |bytes, cid, native| {
-            codec::decode_epoch(bytes, cid, native).map(|_| ())
-        }),
-        (&live, |bytes, cid, native| {
-            codec::decode_live(bytes, cid, native).map(|_| ())
-        }),
+    let kinds: [(&[u8], DecodeFn, u8); 5] = [
+        (
+            &term,
+            |bytes, cid, native| codec::decode_term(bytes, cid, native).map(|_| ()),
+            1,
+        ),
+        (
+            &state,
+            |bytes, cid, native| codec::decode_state(bytes, cid, native).map(|_| ()),
+            2,
+        ),
+        (
+            &leader,
+            |bytes, cid, native| codec::decode_leader(bytes, cid, native).map(|_| ()),
+            3,
+        ),
+        (
+            &epoch,
+            |bytes, cid, native| codec::decode_epoch(bytes, cid, native).map(|_| ()),
+            4,
+        ),
+        (
+            &live,
+            |bytes, cid, native| codec::decode_live(bytes, cid, native).map(|_| ()),
+            5,
+        ),
     ];
-    for (frame, decode) in kinds {
-        assert!(decode(frame, &CID_BYTES, NATIVE).is_ok());
+    for (frame, decode, kind) in kinds {
+        if let Err(error) = decode(frame, &CID_BYTES, NATIVE) {
+            panic!("kind={kind} baseline decode error: {error:?}");
+        }
         for cut in 0..frame.len() {
-            assert!(
-                decode(&frame[..cut], &CID_BYTES, NATIVE).is_err(),
-                "cut={cut}"
+            assert_eq!(
+                decode(&frame[..cut], &CID_BYTES, NATIVE).unwrap_err(),
+                ControlError::CorruptMetadata,
+                "kind={kind} cut={cut}"
             );
         }
         let mut extra = frame.to_vec();
         extra.push(0);
-        assert!(decode(&extra, &CID_BYTES, NATIVE).is_err());
+        assert_eq!(
+            decode(&extra, &CID_BYTES, NATIVE).unwrap_err(),
+            ControlError::CorruptMetadata
+        );
         let mut magic = frame.to_vec();
         magic[0] ^= 0xff;
-        assert!(decode(&magic, &CID_BYTES, NATIVE).is_err());
+        assert_eq!(
+            decode(&magic, &CID_BYTES, NATIVE).unwrap_err(),
+            ControlError::CorruptMetadata
+        );
         let mut length = frame.to_vec();
         length[8..12].copy_from_slice(&(u32::MAX).to_be_bytes());
-        assert!(decode(&length, &CID_BYTES, NATIVE).is_err());
+        assert_eq!(
+            decode(&length, &CID_BYTES, NATIVE).unwrap_err(),
+            ControlError::CorruptMetadata
+        );
         let reserved = mutate(frame, 7, 1);
-        assert!(decode(&reserved, &CID_BYTES, NATIVE).is_err());
+        assert_eq!(
+            decode(&reserved, &CID_BYTES, NATIVE).unwrap_err(),
+            ControlError::CorruptMetadata
+        );
+        let mut checksum = frame.to_vec();
+        let last = checksum.len() - 1;
+        checksum[last] ^= 0x01;
+        assert_eq!(
+            decode(&checksum, &CID_BYTES, NATIVE).unwrap_err(),
+            ControlError::CorruptMetadata
+        );
+        let wrong_kind = mutate(frame, 6, if kind == 1 { 2 } else { 1 });
+        assert_eq!(
+            decode(&wrong_kind, &CID_BYTES, NATIVE).unwrap_err(),
+            ControlError::CorruptMetadata
+        );
         let mut version = frame.to_vec();
         version[4..6].copy_from_slice(&2u16.to_be_bytes());
         let version = resign(&version);
