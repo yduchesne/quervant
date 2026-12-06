@@ -6,12 +6,14 @@
 //! producer and the mTLS Tonic/Prost transport that carries them.
 //!
 //! No distributed search execution is implemented here. The `catalog` module
-//! provides only a metadata-only etcd-backed index catalog (D02); it advertises
-//! no shard readiness, placement or query capability.
+//! provides only a metadata-only etcd-backed index catalog (D02); the `control`
+//! module provides a trusted metadata-only Coordinator control plane (D03).
+//! Neither advertises shard readiness, physical placement or query capability.
 
 #![forbid(unsafe_code)]
 
 pub mod catalog;
+pub mod control;
 pub mod rpc;
 pub mod service;
 

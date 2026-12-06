@@ -14,7 +14,7 @@ Quervant is an early-stage, Rust-based information retrieval system. The design 
 
 The crates share one Git repository but may be versioned and distributed separately. The distributed crate depends on the core, never the reverse. Service binaries (Coordinator, Aggregator, Search Node) will be added as distinct deployable targets in later PRs.
 
-`quervant-distributed` currently provides an **internal** service/RPC foundation: transport-neutral service contracts, mTLS-authenticated roles, version/capability negotiation, typed errors and one bounded transport-diagnostic stream (`Negotiate`, `ProbeTransport`). It also provides a **metadata-only** embedded index catalog backed by real etcd v3 (`catalog`): logical cluster/index/shard identity, fixed versioned routing, versioned core schema descriptors, a `Creating`/`DeletingUnprovisioned`/`Deleted` lifecycle, pinned views, bounded pages and atomic mutations with immutable operation receipts. It does **not** provide distributed querying, placement, writer fencing, shard publication, physical deletion, index-set authorization, cluster readiness or deployment support, and nothing here is a public API. See [docs/distributed/D01-RPC-FOUNDATION.md](docs/distributed/D01-RPC-FOUNDATION.md) and [docs/distributed/D02-CATALOG-TOPOLOGY.md](docs/distributed/D02-CATALOG-TOPOLOGY.md).
+`quervant-distributed` currently provides an **internal** service/RPC foundation: transport-neutral service contracts, mTLS-authenticated roles, version/capability negotiation, typed errors and one bounded transport-diagnostic stream (`Negotiate`, `ProbeTransport`). It also provides a **metadata-only** embedded index catalog backed by real etcd v3 (`catalog`): logical cluster/index/shard identity, fixed versioned routing, versioned core schema descriptors, a `Creating`/`DeletingUnprovisioned`/`Deleted` lifecycle, pinned views, bounded pages and atomic mutations with immutable operation receipts. On top of that it provides a trusted **metadata-only Coordinator control plane** (`control`, D03): durable leadership term with a lease-backed election, term/lease/meta/observation-fenced desired state, per-node incarnation and live records, observational (not attested) readiness, and a deterministic sticky scheduler. It does **not** provide distributed querying, writer fencing, shard publication, true readiness, physical deletion, index-set authorization or deployment support, and nothing here is a public API. See [docs/distributed/D01-RPC-FOUNDATION.md](docs/distributed/D01-RPC-FOUNDATION.md), [docs/distributed/D02-CATALOG-TOPOLOGY.md](docs/distributed/D02-CATALOG-TOPOLOGY.md) and [docs/distributed/D03-COORDINATOR-PLACEMENT.md](docs/distributed/D03-COORDINATOR-PLACEMENT.md).
 
 Building `quervant-distributed` (or the workspace) requires the pinned vendored `protoc` because the upstream `etcd-client` codegen needs it:
 
@@ -24,7 +24,7 @@ export PROTOC="$(python3 tests/etcd/protoc-path.py)"
 cargo build --locked -p quervant-distributed
 ```
 
-Standalone `quervant-core` and `quervant-objectstore` do not require `PROTOC`. The D02 real-etcd acceptance runs with `bash tests/etcd/run.sh` (pinned official etcd v3.6.17, isolated mTLS + RBAC fixture).
+Standalone `quervant-core` and `quervant-objectstore` do not require `PROTOC`. The D02/D03 real-etcd acceptance runs with `bash tests/etcd/run.sh` (pinned official etcd v3.6.17; D02 single-member mTLS + RBAC fixture and D03 authenticated three-member fixture, each independently validated).
 
 ## Planned releases
 

@@ -4,6 +4,9 @@
 from __future__ import annotations
 
 import re
+import subprocess
+import sys
+import tempfile
 import tomllib
 import unittest
 from pathlib import Path
@@ -605,3 +608,244 @@ class D02RealRunnerValidationTests(unittest.TestCase):
         workflow = text()
         self.assertIn("run: bash tests/etcd/run.sh", workflow)
         self.assertNotIn("continue-on-error", job_block(workflow, "etcd-catalog"))
+
+
+# ---------------------------------------------------------------------------
+# D03 real three-member coordinator acceptance (QA01–QA06).
+# ---------------------------------------------------------------------------
+
+D03_NAMES = {
+    "R01": "d03_r01_atomic_bootstrap_and_leader_election",
+    "R02": "d03_r02_deterministic_placement_reports_and_drain",
+    "R03": "d03_r03_client_partition_and_automatic_coordinator_failover",
+    "R04": "d03_r04_real_raft_member_failure_quorum_loss_and_recovery",
+    "R05": "d03_r05_node_incarnation_schema_and_tombstone_reconcile",
+    "R06": "d03_r06_scoped_mtls_rbac_and_wrong_cluster",
+}
+D03_VALIDATOR = ROOT / "tests" / "etcd" / "validate-control-log.py"
+D03_SCRIPT = ROOT / "crates" / "quervant-distributed" / "tests" / "control_etcd.rs"
+
+
+def d03_ready(case, member, run, pid, native, mid, port):
+    return (
+        f"D03_MEMBER_READY case={case} member={member} run={run} pid={pid} "
+        f"native={native} member_id={mid} port={port} version=3.6.17"
+    )
+
+
+def d03_reap(case, member, run, pid, native, mid):
+    return (
+        f"D03_MEMBER_REAP case={case} member={member} run={run} pid={pid} "
+        f"native={native} member_id={mid}"
+    )
+
+
+def d03_valid_lines(restarts=(1, 3)):
+    lines = ["running 6 tests"]
+    native = 0x0102030405060708
+    for case_index, (case, name) in enumerate(D03_NAMES.items()):
+        lines.append(f"test {name} ... ok")
+        pids = {}
+        mids = {}
+        for member in (1, 2, 3):
+            pid = 1000 + case_index * 10 + member
+            mid = member * 7 + case_index * 100
+            pids[member] = pid
+            mids[member] = mid
+            lines.append(d03_ready(case, member, 1, pid, native, mid, 20000 + case_index * 10 + member))
+        for member in (1, 2, 3):
+            lines.append(d03_reap(case, member, 1, pids[member], native, mids[member]))
+        if case == "R04":
+            for member in restarts:
+                pid = 5000 + member
+                lines.append(d03_ready(case, member, 2, pid, native, mids[member], 20000 + case_index * 10 + member))
+            for member in restarts:
+                pid = 5000 + member
+                lines.append(d03_reap(case, member, 2, pid, native, mids[member]))
+        lines.append(f"D03_REAL_PASS case={case}")
+    lines.append("test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.0s")
+    return lines
+
+
+class D03RealRunnerValidationTests(unittest.TestCase):
+    def run_validator(self, lines, trailing=b""):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "control-run.log"
+            payload = ("\n".join(lines) + "\n").encode("utf-8") + trailing
+            log.write_bytes(payload)
+            return subprocess.run(
+                [sys.executable, str(D03_VALIDATOR), str(log)],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+
+    def assert_ok(self, lines):
+        result = self.run_validator(lines)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("D03_REAL_ETCD_GATE_PASS parents=6 members=20", result.stdout)
+
+    def assert_fail(self, lines, trailing=b""):
+        result = self.run_validator(lines, trailing)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn("D03_REAL_ETCD_GATE_PASS", result.stdout)
+
+    # --- QA01: valid roster, including alternate R04 ordinals ----------------
+    def test_qa01_d03_valid_roster(self):
+        self.assert_ok(d03_valid_lines((1, 3)))
+        self.assert_ok(d03_valid_lines((2, 3)))
+
+    # --- QA02: parent roster and summary -------------------------------------
+    def test_qa02_d03_parent_roster(self):
+        base = d03_valid_lines()
+        self.assert_fail(["running 5 tests"] + base[1:])
+        self.assert_fail(["running 7 tests"] + base[1:])
+        wrong = list(base)
+        wrong[1] = "test d03_r99_unknown ... ok"
+        self.assert_fail(wrong)
+        duplicate = list(base)
+        duplicate.insert(2, duplicate[1])
+        self.assert_fail(duplicate)
+        missing_pass = [line for line in base if line != "D03_REAL_PASS case=R06"]
+        self.assert_fail(missing_pass)
+        failed = list(base)
+        failed[-1] = "test result: FAILED. 5 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out"
+        self.assert_fail(failed)
+        ignored = list(base)
+        ignored[-1] = "test result: ok. 6 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out"
+        self.assert_fail(ignored)
+        duplicate_summary = list(base) + [base[-1]]
+        self.assert_fail(duplicate_summary)
+        early = list(base)
+        early.insert(1, "D03_REAL_PASS case=R01")
+        self.assert_fail(early)
+
+    # --- QA03: member identity ----------------------------------------------
+    def test_qa03_d03_member_identity(self):
+        base = d03_valid_lines()
+        self.assert_fail([line for line in base if not line.startswith("D03_MEMBER_READY case=R02 member=2 ")])
+        self.assert_fail([line for line in base if not line.startswith("D03_MEMBER_REAP case=R03 member=1 ")])
+        malformed = list(base)
+        malformed[1] = "D03_MEMBER_READY case=R01 member=1 run=1 pid=0 native=1 member_id=1 port=1 version=3.6.17"
+        self.assert_fail(malformed)
+        duplicate_ready = list(base)
+        duplicate_ready.insert(2, duplicate_ready[1])
+        self.assert_fail(duplicate_ready)
+        unknown_member = list(base)
+        for index, line in enumerate(unknown_member):
+            if line.startswith("D03_MEMBER_READY case=R01 "):
+                unknown_member[index] = line.replace("member=1", "member=9", 1)
+                break
+        self.assert_fail(unknown_member)
+        bad_reap_pid = list(base)
+        for index, line in enumerate(bad_reap_pid):
+            if line.startswith("D03_MEMBER_REAP case=R01 member=1 "):
+                bad_reap_pid[index] = line.replace("pid=1001", "pid=9999")
+                break
+        self.assert_fail(bad_reap_pid)
+        dup_live_port = list(base)
+        first_port = None
+        for index, line in enumerate(dup_live_port):
+            if line.startswith("D03_MEMBER_READY case=R01 member=1 "):
+                first_port = re.search(r"port=(\d+)", line).group(1)
+            if line.startswith("D03_MEMBER_READY case=R01 member=2 ") and first_port is not None:
+                dup_live_port[index] = re.sub(r"port=\d+", f"port={first_port}", line)
+                break
+        self.assert_fail(dup_live_port)
+
+    # --- QA04: restart and reap order ---------------------------------------
+    def test_qa04_d03_restart_and_reap_order(self):
+        self.assert_fail(d03_valid_lines((1,)))
+        self.assert_fail(d03_valid_lines((1, 2, 3)))
+        base = d03_valid_lines()
+        third = list(base)
+        # A third R04 restart is rejected by the per-case restart bound.
+        last_reap = max(i for i, line in enumerate(third) if line.startswith("D03_MEMBER_REAP case=R04"))
+        third.insert(last_reap + 1, d03_ready("R04", 2, 2, 7777, 0x0102030405060708, 1507, 20041))
+        third.insert(last_reap + 2, d03_reap("R04", 2, 2, 7777, 0x0102030405060708, 1507))
+        self.assert_fail(third)
+        # Restart in another case is rejected.
+        other = d03_valid_lines((1, 3))
+        for index, line in enumerate(other):
+            if line.startswith("D03_MEMBER_REAP case=R02 member=3 "):
+                other.insert(index + 1, d03_ready("R02", 3, 2, 7000, 0x0102030405060708, 702, 20023))
+                other.insert(index + 2, d03_reap("R02", 3, 2, 7000, 0x0102030405060708, 702))
+                break
+        self.assert_fail(other)
+        # Restart before the prior reap is rejected.
+        pre = d03_valid_lines((1, 3))
+        first_ready = next(i for i, line in enumerate(pre) if line.startswith("D03_MEMBER_READY case=R04 member=1 "))
+        pre.insert(first_ready - 1, d03_ready("R04", 1, 2, 8000, 0x0102030405060708, 1401, 20040))
+        self.assert_fail(pre)
+        # Different restart pid / identity is rejected.
+        ident = d03_valid_lines((1, 3))
+        for index, line in enumerate(ident):
+            if line.startswith("D03_MEMBER_READY case=R04 member=1 run=2 "):
+                ident[index] = line.replace("pid=5001", "pid=5002")
+                break
+        self.assert_fail(ident)
+        # PASS before a final member reap is rejected.
+        early = d03_valid_lines()
+        pass_index = early.index("D03_REAL_PASS case=R04")
+        early.insert(pass_index, early.pop(pass_index - 1))
+        self.assert_fail(early)
+
+    # --- QA05: runner requires both suites -----------------------------------
+    def test_qa05_d03_runner_requires_both(self):
+        runner = RUN_SCRIPT.read_text(encoding="utf-8")
+        d02 = runner.index("validate_log \"$work/real-run.log\"")
+        d03 = runner.index("--test control_etcd")
+        self.assertGreater(d03, d02, "D03 runs after D02 validation")
+        self.assertIn("QUERVANT_D03_REAL_ETCD=1", runner)
+        self.assertEqual(runner.count("--test control_etcd"), 1)
+        self.assertIn("| tee \"$work/control-run.log\"", runner)
+        self.assertIn('python3 tests/etcd/validate-control-log.py "$work/control-run.log"', runner)
+        self.assertIn("set -euo pipefail", runner)
+        self.assertNotIn("continue-on-error", runner)
+        self.assertNotIn("--skip", runner)
+        checked = subprocess.run(["bash", "-n", str(RUN_SCRIPT)], capture_output=True, text=True, timeout=30)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        workflow = text()
+        self.assertIn("run: bash tests/etcd/run.sh", workflow)
+        self.assertNotIn("continue-on-error", job_block(workflow, "etcd-catalog"))
+        self.assertIn("needs: [scope, workspace, etcd-catalog", text())
+
+    # --- QA06: validator exit and main guard ---------------------------------
+    def test_qa06_d03_validator_exit_and_main_guard(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "empty.log"
+            log.write_text("", encoding="utf-8")
+            no_args = subprocess.run(
+                [sys.executable, str(D03_VALIDATOR)], cwd=ROOT, capture_output=True, text=True, timeout=10
+            )
+            self.assertNotEqual(no_args.returncode, 0)
+            empty = subprocess.run(
+                [sys.executable, str(D03_VALIDATOR), str(log)],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertNotEqual(empty.returncode, 0)
+            self.assertNotIn("D03_REAL_ETCD_GATE_PASS", empty.stdout)
+        self.assert_fail([], trailing="\xff\xfe".encode("latin-1"))
+        # The runner is sourceable and side-effect free (existing D02 property).
+        sourced = subprocess.run(
+            [
+                "bash",
+                "-c",
+                f'source "{RUN_SCRIPT}" >/dev/null 2>&1; declare -F validate_log >/dev/null && '
+                f'declare -F main >/dev/null && echo SOURCED',
+            ],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(sourced.returncode, 0, sourced.stderr)
+        self.assertIn("SOURCED", sourced.stdout)
+        # The real control suite is not part of the ordinary workspace run.
+        workflow = text()
+        workspace = job_block(workflow, "workspace")
+        self.assertNotIn("control_etcd", workspace)

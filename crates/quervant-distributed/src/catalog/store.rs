@@ -1650,3 +1650,67 @@ fn push_len_prefixed(bytes: &mut Vec<u8>, payload: &[u8]) {
     );
     bytes.extend_from_slice(payload);
 }
+
+// ---------------------------------------------------------------------------
+// D03 read-only control bridge (D03 §4.1).
+//
+// These entry points deliberately expose only what the Coordinator needs: a
+// pinned, validated D02 meta anchor plus one exact index entry at that same
+// anchor. They never mutate the catalog and never bypass the existing
+// descriptor/name/tombstone/MVCC validation.
+// ---------------------------------------------------------------------------
+
+/// A pinned D02 catalog admission: the admitted view plus the exact `meta`
+/// bytes/mod revision the control CAS must guard. Crate-private fields; the
+/// control module may compare the raw bytes but cannot fabricate a guard.
+#[derive(Debug)]
+pub(crate) struct ControlCatalogGuard {
+    pub(crate) view: CatalogView,
+    pub(crate) meta_bytes: Vec<u8>,
+    pub(crate) meta_mod_revision: i64,
+}
+
+impl<K: Kv + Send> Catalog<K> {
+    /// Admit the latest D02 catalog meta as the single authoritative anchor.
+    ///
+    /// Missing meta is `NotInitialized`; malformed/foreign meta fails closed.
+    pub(crate) async fn control_admit(
+        &mut self,
+        deadline: tokio::time::Instant,
+    ) -> CatalogResult<ControlCatalogGuard> {
+        let Some(meta) = self.read_meta_latest(deadline).await? else {
+            return Err(CatalogError::NotInitialized);
+        };
+        finish_read(
+            deadline,
+            ControlCatalogGuard {
+                view: meta.view,
+                meta_bytes: meta.meta_bytes,
+                meta_mod_revision: meta.meta_mod_revision,
+            },
+        )
+    }
+
+    /// Re-read one exact index entry pinned to the guard's view, re-validating
+    /// the anchor meta bytes/mod revision so an unrelated concurrent write is
+    /// detected rather than silently accepted.
+    pub(crate) async fn control_index_at(
+        &mut self,
+        deadline: tokio::time::Instant,
+        guard: &ControlCatalogGuard,
+        id: IndexId,
+    ) -> CatalogResult<Option<IndexMetadata>> {
+        let meta = self.read_meta_at(deadline, &guard.view).await?;
+        if meta.meta_mod_revision != guard.meta_mod_revision || meta.meta_bytes != guard.meta_bytes
+        {
+            return Err(CatalogError::CorruptMetadata);
+        }
+        let loaded = self
+            .load_entry_inner(deadline, guard.view, meta.next_index, id, None)
+            .await?;
+        finish_read(
+            deadline,
+            loaded.map(|entry| entry.into_entry(self.cluster_id).metadata),
+        )
+    }
+}

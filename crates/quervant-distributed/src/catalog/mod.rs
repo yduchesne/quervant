@@ -12,12 +12,13 @@
 //! execution or any notion of readiness. Those belong to D03/D04/D05/D08/D13/
 //! D14. No catalog metadata here is evidence that a shard exists or is active.
 //!
-//! The only durable authority is etcd; local memory is never authoritative and
-//! no watch or cache exists yet (D03 owns that).
+//! The only durable authority is etcd; local memory is never authoritative.
+//! D03 desired placement lives in the separate `control` module, which reads
+//! the catalog only through the crate-private bridge in `store`.
 
 mod codec;
-mod kv;
-mod store;
+pub(crate) mod kv;
+pub(crate) mod store;
 
 pub mod etcd;
 pub mod schema;
