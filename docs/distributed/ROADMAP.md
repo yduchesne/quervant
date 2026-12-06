@@ -29,7 +29,7 @@ The [W0 contract review](W0-CONTRACT-REVIEW.md) identifies which v0.1 APIs D01 c
 
 ```text
 D01 Service/RPC
- └─ D02 Catalog, identities, index topology ─┬─ D03 HA/placement ─ D04 publication/fencing ─ D05 nodes ─ D06 ingestion
+ └─ D02 Catalog, identities, index topology ─┬─ D03 HA/placement ─ PRE-D04-TEST ─ D04 publication/fencing ─ D05 nodes ─ D06 ingestion
                                             │                                           └─ D07 distributed queries
                                             └───────────────────────────────────────────────┬─ D08 cross-index contracts
                                                                                            ├─ D09 BM25
@@ -48,7 +48,8 @@ The graph denotes **functional prerequisites**, not a mandate for a purely seque
 | **D01** | Service contracts and RPC foundation | Protocol-neutral service interfaces and typed errors; internal Tonic/Prost gRPC with version/capability negotiation; transport security and roles; bound messages, deadlines; real two-process RPC test. `quervant-core` stays standalone. | None |
 | **D02** | Distributed index catalog and topology | Stable cluster/index IDs distinct from names; schema/version/catalog updates, shard count/hash/routing version, creation/tombstone lifecycle and index authority in etcd; metadata consistency/restart tests. Reserve index-set resolution interface. | D01 |
 | **D03** | Coordinator HA and placement | Leadership-term fencing, desired vs observed placement, node incarnation/readiness, anti-affinity/resource budgets, reconcile after election and partition; actual etcd failover tests. | D02 |
-| **D04** | Publication Authority and fenced writer grants | FP-002 sole authoritative ObjectStore CAS pointer, ownership epoch/incarnation/recovery generation, exclusive pointer credentials, ambiguous-CAS reconciliation, stale-writer rejection; real RustFS qualification **STOP if provider semantics unproven**. | D02–03 |
+| **PRE-D04-TEST** | Distributed testing infrastructure refactoring | Rust test definitions, reusable fixtures, native test runner results; preserve every D03 acceptance behavior and existing regression tests. Eliminate qualification ledgers, receipts and output validators. | D03 |
+| **D04** | Publication Authority and fenced writer grants | FP-002 sole authoritative ObjectStore CAS pointer, ownership epoch/incarnation/recovery generation, exclusive pointer credentials, ambiguous-CAS reconciliation, stale-writer rejection; real RustFS qualification **STOP if provider semantics unproven**. | D02–03, PRE-D04-TEST |
 | **D05** | Search Node shard lifecycle | Recovery from authoritative manifest, independently activated readers, single writer/shard, cold-cache bootstrap, readiness by generation, safe activation/drain and node incarnation checks. | D03–04 |
 | **D06** | Distributed ingestion | Indexing Coordinator routes deterministic explicit-key/`Keys` atomic shard batches; stable whole-batch replay and B2 scope; ack `ACCEPTED`/`DURABLE`/`SEARCHABLE`; typed per-shard partial outcomes; failover/replay tests. | D04–05 |
 | **D07** | Distributed query foundation | Versioned plan dispatch, shard pruning, READY replica selection, pinned generation vectors, strict vs opt-in partial completeness, global C5 work reservations and snapshot-bound retries. | D05 |
@@ -59,11 +60,11 @@ The graph denotes **functional prerequisites**, not a mandate for a purely seque
 | **D12** | C7 streaming and external protocols | Demand-driven bounded shard/Aggregator streams; public native gRPC server streaming and Axum structured NDJSON via common `SearchService`; explicit terminal success/error, cancellation, slow-client backpressure, CLI-friendly records. | D07–11 |
 | **D13** | Operations and recovery | Coordinator/node failover, replica replacement, placement transitions, index create/delete tombstones, administrative APIs, versioned rolling upgrade, documented recovery/backup procedures and failure injection. | D03–07 |
 | **D14** | Retention/GC and disaster recovery | GC-002 publication-intent / claim barrier, snapshot/index-set pin ownership, DR-002 recovery-generation barrier and restored metadata reconciliation. **Keep destructive GC disabled until safety proof & real-provider qualification**. | D04–07, D11 for multi-index pins |
-| **D15** | Qualification / release signoff | Multi-node real etcd + RustFS/S3 path; fault-injection matrix for pointer CAS, elections, shard crash, snapshot expiry, partial index failure, cursor/resume, backpressure, authz; parity oracle and repeatable benchmarks; >=85% Rust line coverage per testing policy. Record all PASS/BLOCKED with exact SHA and commands. | All |
+| **D15** | Qualification / release signoff | Multi-node real etcd + RustFS/S3 path; fault-injection matrix for pointer CAS, elections, shard crash, snapshot expiry, partial index failure, cursor/resume, backpressure, authz; parity oracle and repeatable benchmarks; >=85% Rust line coverage per testing policy. Require the applicable executable suites and ordinary CI checks to succeed. | All |
 
 ### Per-work-package completion policy
 
-Each PR plan MUST include: baseline SHA and evidence of implemented core APIs, precise changed files/modules, input/output contracts and wire/version constraints, migration implications, a small independently runnable acceptance matrix, deterministic and real-service adversarial tests, rollback/STOP instructions, and reproducible validation commands. Do not ask the coding agent to invent architecture or choose protocols. A work package can be split into smaller PRs without changing its acceptance boundary; statuses remain PLANNED until evidence exists.
+Each PR plan MUST include: current baseline and implemented core APIs, precise changed files/modules, input/output contracts and wire/version constraints, migration implications, named executable acceptance suites, deterministic and real-service adversarial tests, rollback/STOP instructions, and reproducible validation commands. Do not ask the coding agent to invent architecture or choose protocols. A work package can be split into smaller PRs without changing its acceptance boundary; statuses remain PLANNED until the applicable suites pass and review is complete.
 
 ## Cross-index-specific release tests
 
@@ -111,7 +112,8 @@ Native graph QGS-001–008 and ontology QOS-001–004 remain distinct standalone
 |---|---|---|
 | D01 | IMPLEMENTED — local/hosted acceptance PASS; review/merge pending | [D01-RPC-FOUNDATION.md](D01-RPC-FOUNDATION.md); [test traceability](../pr-artifacts/d01-service-rpc/test-traceability.md); [verification](../pr-artifacts/d01-service-rpc/implementation-and-verification.md). Internal `Negotiate`/`ProbeTransport` only; no query or shard-ready capability is advertised. W0 IG-01–04 remain OPEN. |
 | D02 | IMPLEMENTED — local qualification complete; review/merge pending | Metadata-only etcd-backed catalog, identity/routing, schema descriptors, atomic receipts, pinned views and the real etcd acceptance job. No query, placement, writer fencing, shard publication, readiness or physical deletion is claimed. See [D02-CATALOG-TOPOLOGY.md](D02-CATALOG-TOPOLOGY.md). |
-| D03 | IMPLEMENTED — local qualification complete; review/merge pending | Trusted embedded Coordinator control plane in `quervant-distributed::control`: durable term + lease election, fenced desired-state CAS, per-node incarnation/live records, observational readiness, deterministic sticky placement, and a real authenticated three-member etcd suite. No publication, writer grant, query readiness, physical shard lifecycle, GC or DR. See [D03-COORDINATOR-PLACEMENT.md](D03-COORDINATOR-PLACEMENT.md). |
+| D03 | DONE — merged, required CI passed | Trusted embedded Coordinator control plane in `quervant-distributed::control`: durable term + lease election, fenced desired-state CAS, per-node incarnation/live records, observational readiness, deterministic sticky placement, and a real authenticated three-member etcd suite. No publication, writer grant, query readiness, physical shard lifecycle, GC or DR. See [D03-COORDINATOR-PLACEMENT.md](D03-COORDINATOR-PLACEMENT.md). |
+| PRE-D04-TEST | IMPLEMENTED ON BRANCH — local verification and review pending | Behavior-oriented Rust suites and direct fixture assertions; no qualification ledger or receipts. |
 | D04 | PLANNED | No runtime implementation or acceptance evidence claimed by this documentation PR |
 | D05 | PLANNED | No runtime implementation or acceptance evidence claimed by this documentation PR |
 | D06 | PLANNED | No runtime implementation or acceptance evidence claimed by this documentation PR |
@@ -125,4 +127,4 @@ Native graph QGS-001–008 and ontology QOS-001–004 remain distinct standalone
 | D14 | PLANNED | No runtime implementation or acceptance evidence claimed by this documentation PR |
 | D15 | PLANNED | No runtime implementation or acceptance evidence claimed by this documentation PR |
 
-Update this ledger only after source verification, CI/test evidence and explicit completion review.
+Update the implementation status only after applicable tests and CI pass and completion is approved.

@@ -3,9 +3,7 @@
 //! Every test is `#[ignore]` because it requires the owned, isolated real etcd
 //! v3.6.17 fixture. Select them explicitly with `tests/etcd/run.sh`.
 //!
-//! The ten parents own exactly 25 child runs: R01(1) R02(1) R03(1) R04(1)
-//! R05(2) R06(10) R07(1) R08(2 runs) R09(4) R10(2 runs). Raw MVCC inspection is
-//! performed by an independent etcd-client oracle, never by product code.
+//! Raw MVCC inspection uses an independent etcd-client oracle.
 
 #[path = "catalog/fixture.rs"]
 mod fixture;
@@ -493,7 +491,7 @@ fn assert_entry_schema(
 
 #[tokio::test]
 #[ignore = "requires owned real etcd v3.6.17 fixture; run tests/etcd/run.sh"]
-async fn d02_r01_explicit_bootstrap_is_atomic_and_open_is_read_only() {
+async fn explicit_bootstrap_is_atomic_and_open_is_read_only() {
     let mut fx = EtcdFixture::start("R01", 1).await;
 
     let parent_before = fx.root().snapshot(b"/quervant/v1/").await;
@@ -561,7 +559,6 @@ async fn d02_r01_explicit_bootstrap_is_atomic_and_open_is_read_only() {
     assert_unchanged(&parent_after, &after, "R01 reader bootstrap attempt");
 
     fx.finish().await;
-    fixture::emit_parent_pass("R01");
 }
 
 // ---------------------------------------------------------------------------
@@ -646,7 +643,7 @@ fn assert_receipt_digest(
 
 #[tokio::test]
 #[ignore = "requires owned real etcd v3.6.17 fixture; run tests/etcd/run.sh"]
-async fn d02_r02_catalog_lifecycle_routing_schema_history_and_names() {
+async fn catalog_lifecycle_routing_schema_history_and_names() {
     let mut fx = EtcdFixture::start("R02", 1).await;
     let mut catalog = bootstrapped(&fx).await;
     let descriptor_a = quervant_distributed::catalog::SchemaDescriptor::from_schema(&schema_a())
@@ -1146,7 +1143,6 @@ async fn d02_r02_catalog_lifecycle_routing_schema_history_and_names() {
     assert_unchanged(&settled_after, &settled, "R02 illegal transition");
 
     fx.finish().await;
-    fixture::emit_parent_pass("R02");
 }
 
 // ===========================================================================
@@ -1155,7 +1151,7 @@ async fn d02_r02_catalog_lifecycle_routing_schema_history_and_names() {
 
 #[tokio::test]
 #[ignore = "requires owned real etcd v3.6.17 fixture; run tests/etcd/run.sh"]
-async fn d02_r03_concurrent_create_never_duplicates_name_or_id() {
+async fn concurrent_create_never_duplicates_name_or_id() {
     let mut fx = EtcdFixture::start("R03", 1).await;
     let _ = bootstrapped(&fx).await;
     let simple = schema_simple();
@@ -1291,7 +1287,6 @@ async fn d02_r03_concurrent_create_never_duplicates_name_or_id() {
     );
 
     fx.finish().await;
-    fixture::emit_parent_pass("R03");
 }
 
 // ===========================================================================
@@ -1300,7 +1295,7 @@ async fn d02_r03_concurrent_create_never_duplicates_name_or_id() {
 
 #[tokio::test]
 #[ignore = "requires owned real etcd v3.6.17 fixture; run tests/etcd/run.sh"]
-async fn d02_r04_conflicting_entry_mutations_and_name_reservations() {
+async fn conflicting_entry_mutations_and_name_reservations() {
     let mut fx = EtcdFixture::start("R04", 1).await;
     let mut setup = bootstrapped(&fx).await;
     let simple = schema_simple();
@@ -1448,7 +1443,6 @@ async fn d02_r04_conflicting_entry_mutations_and_name_reservations() {
     );
 
     fx.finish().await;
-    fixture::emit_parent_pass("R04");
 }
 
 // ===========================================================================
@@ -1457,7 +1451,7 @@ async fn d02_r04_conflicting_entry_mutations_and_name_reservations() {
 
 #[tokio::test]
 #[ignore = "requires owned real etcd v3.6.17 fixture; run tests/etcd/run.sh"]
-async fn d02_r05_receipts_replay_exactly_and_detect_changed_commands() {
+async fn receipts_replay_exactly_and_detect_changed_commands() {
     let mut fx = EtcdFixture::start("R05", 1).await;
     let mut catalog = bootstrapped(&fx).await;
     let simple = schema_simple();
@@ -1626,7 +1620,6 @@ async fn d02_r05_receipts_replay_exactly_and_detect_changed_commands() {
 
     fx.finish().await;
     fx2.finish().await;
-    fixture::emit_parent_pass("R05");
 }
 
 // ===========================================================================
@@ -1794,7 +1787,7 @@ async fn r06_boot_create(ordinal: u32, names: &[&str]) -> (EtcdFixture, EtcdCata
 
 #[tokio::test]
 #[ignore = "requires owned real etcd v3.6.17 fixture; run tests/etcd/run.sh"]
-async fn d02_r06_pinned_pages_compaction_and_corruption_fail_closed() {
+async fn pinned_pages_compaction_and_corruption_fail_closed() {
     // ---- Ordinal 1: valid pinned pages, tombstone, compaction ----
     let (mut fx, mut catalog) = r06_boot_create(1, &["alpha", "beta", "gamma", "delta"]).await;
     let view = catalog.view().await.expect("view");
@@ -2193,7 +2186,6 @@ async fn d02_r06_pinned_pages_compaction_and_corruption_fail_closed() {
     )
     .await;
     fx.finish().await;
-    fixture::emit_parent_pass("R06");
 }
 
 /// Independent NameRecord body (cid | u8 len | name | id BE).
@@ -2212,7 +2204,7 @@ fn name_body(text: &str, id: u64) -> Vec<u8> {
 
 #[tokio::test]
 #[ignore = "requires owned real etcd v3.6.17 fixture; run tests/etcd/run.sh"]
-async fn d02_r07_actual_mtls_rbac_and_wrong_identity_rejection() {
+async fn actual_mtls_rbac_and_wrong_identity_rejection() {
     let mut fx = EtcdFixture::start("R07", 1).await;
     let mut catalog = bootstrapped(&fx).await;
     let simple = schema_simple();
@@ -2485,7 +2477,6 @@ async fn d02_r07_actual_mtls_rbac_and_wrong_identity_rejection() {
     assert_eq!(created.catalog_version().get(), 2);
 
     fx.finish().await;
-    fixture::emit_parent_pass("R07");
 }
 
 // ===========================================================================
@@ -2494,7 +2485,7 @@ async fn d02_r07_actual_mtls_rbac_and_wrong_identity_rejection() {
 
 #[tokio::test]
 #[ignore = "requires owned real etcd v3.6.17 fixture; run tests/etcd/run.sh"]
-async fn d02_r08_abrupt_restart_preserves_catalog_and_replay() {
+async fn abrupt_restart_preserves_catalog_and_replay() {
     let mut fx = EtcdFixture::start("R08", 1).await;
     let mut catalog = bootstrapped(&fx).await;
     let cid = fixture::cluster_id();
@@ -2750,8 +2741,7 @@ async fn d02_r08_abrupt_restart_preserves_catalog_and_replay() {
     assert_eq!((next_id, cv), (4, 7));
     assert_eq!(replace.index_id(), idx(1));
 
-    fx.finish().await;
-    fixture::emit_parent_pass("R08");
+    fx.finish_after_restart().await;
 }
 
 // ===========================================================================
@@ -2760,7 +2750,7 @@ async fn d02_r08_abrupt_restart_preserves_catalog_and_replay() {
 
 #[tokio::test]
 #[ignore = "requires owned real etcd v3.6.17 fixture; run tests/etcd/run.sh"]
-async fn d02_r09_orphans_and_foreign_etcd_cannot_be_bootstrapped_over() {
+async fn orphans_and_foreign_etcd_cannot_be_bootstrapped_over() {
     // A: parent-namespace sentinel blocks bootstrap.
     let mut a = EtcdFixture::start("R09", 1).await;
     a.root()
@@ -2913,7 +2903,6 @@ async fn d02_r09_orphans_and_foreign_etcd_cannot_be_bootstrapped_over() {
 
     c.finish().await;
     d.finish().await;
-    fixture::emit_parent_pass("R09");
 }
 
 // ===========================================================================
@@ -2922,7 +2911,7 @@ async fn d02_r09_orphans_and_foreign_etcd_cannot_be_bootstrapped_over() {
 
 #[tokio::test]
 #[ignore = "requires owned real etcd v3.6.17 fixture; run tests/etcd/run.sh"]
-async fn d02_r10_unavailable_backend_never_returns_cached_success() {
+async fn unavailable_backend_never_returns_cached_success() {
     use std::time::Duration;
     let mut fx = EtcdFixture::start("R10", 1).await;
     let mut catalog = bootstrapped(&fx).await;
@@ -3020,6 +3009,5 @@ async fn d02_r10_unavailable_backend_never_returns_cached_success() {
         meta_fields(&record(&fx.root().snapshot(CATALOG).await.records, META_KEY).value);
     assert_eq!((next, cv), (3, 2));
 
-    fx.finish().await;
-    fixture::emit_parent_pass("R10");
+    fx.finish_after_restart().await;
 }

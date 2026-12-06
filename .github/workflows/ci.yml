@@ -113,7 +113,7 @@ jobs:
           cargo fetch --locked
           protoc_path="$(python3 tests/etcd/protoc-path.py)"
           printf 'PROTOC=%s\n' "$protoc_path" >> "$GITHUB_ENV"
-      - name: D02 catalog acceptance (real authenticated etcd)
+      - name: Catalog and coordinator integration tests (real authenticated etcd)
         shell: bash
         run: bash tests/etcd/run.sh
       - name: Lockfile must not drift

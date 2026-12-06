@@ -111,7 +111,7 @@ These instructions apply across the Quervant repository.
 
 - **Do not configure overlapping automatic CI triggers that execute the same full test suite twice for the same PR update.** In particular, never add a PR branch (for example `dev/bm09-real-qualification`) to a workflow's `push.branches` while that workflow already runs on `pull_request`. A push to an open PR branch would then start both a push run and a PR run for substantially the same change.
 - **Default triggering pattern:** run ordinary CI on `pull_request` for PR changes and on `push` to `main` for post-merge changes. Keep feature/PR branches out of automatic `push.branches` filters unless there is a demonstrated, documented need and duplicate execution is explicitly prevented.
-- For checks that genuinely require the **exact PR-head commit** rather than GitHub's PR merge ref, use a narrowly scoped, deliberately invoked `workflow_dispatch` (or another nonduplicating design) with verified source identity. Do not add a branch-specific push trigger merely to obtain head-SHA evidence.
+- For checks that genuinely require the **exact PR-head commit** rather than GitHub's PR merge ref, use a narrowly scoped, deliberately invoked `workflow_dispatch` (or another nonduplicating design) with verified source identity. Do not add a branch-specific push trigger merely to duplicate existing CI results.
 - Use workflow `concurrency` and `cancel-in-progress` where appropriate to cancel obsolete runs after newer commits arrive; **concurrency is not a substitute for removing overlapping event triggers**. Do not cancel distinct required validations with different semantics (such as a required merge-integration check versus an explicitly requested head-only check).
 - When editing `.github/workflows/`, inspect all relevant `push`, `pull_request`, `workflow_dispatch`, `workflow_run`, and reusable-workflow entry points. State which events trigger each required job and confirm a single PR update does not launch redundant equivalent full suites. Preserve mandatory checks, coverage, security controls, and branch-protection-required statuses; do not eliminate required coverage simply to reduce CI usage.
 
@@ -122,10 +122,12 @@ Follow [docs/QA_EXECUTION_POLICY.md](docs/QA_EXECUTION_POLICY.md) for the change
 - Locally run formatting, warnings-denied Clippy, docs, complete affected package tests under coverage and real-boundary acceptance of changed functionality. Require >=85% line coverage of each changed production Rust crate. Coverage replaces equivalent ordinary execution; keep distinct feature regimes and required real-service tests.
 - Hosted CI owns broad workspace regression and >=85% workspace coverage plus >=85% Distributed report from the same profiles. Preserve required `rust` context on all PRs; never skip selected jobs or treat cancelled/skipped jobs as PASS.
 - Follow [docs/TESTING.md](docs/TESTING.md) for independent oracles, real boundaries, fakes and coverage exclusions. Never weaken assertions or thresholds.
-- Freeze and record exact local tested SHA and hosted merge/commit SHA. Repeat affected gates after invalidating changes, not each partial edit. Report local and hosted evidence separately (counts, coverage, selected/skipped gates and reasons). Local acceptance may precede CI; DONE requires selected hosted gates and owning-plan acceptance. Missing required infrastructure is BLOCKED.
-- Docs-only changes run applicable documentation/diff checks. Historical plans and immutable receipts remain source-qualified records; do not copy obsolete command matrices into new plans.
+- Run applicable local tests on the current code, rerun affected gates after relevant edits, and require selected hosted CI jobs to pass. Report failures and unavailable infrastructure; normal test output is sufficient. Do not create separate qualification manifests, ledgers, receipts, log hashes, evidence-only commits or synthetic merge-tree qualification fixtures.
+- Docs-only changes run applicable documentation/diff checks. Historical plans and qualification records remain historical, not active requirements.
 
 ## Testing direction
+
+- Define acceptance in Rust test code, preferably independently discoverable behavior-oriented cases with reusable fixtures and direct assertions. Use existing Python tests for Python tooling and thin Bash orchestration for external services. No custom PASS markers or post-processing of test logs. Preserve substantive assertions and required coverage.
 
 - Fast unit tests and deterministic in-memory ObjectStore/failure-injection tests.
 - Shared ObjectStore adapter conformance suite.

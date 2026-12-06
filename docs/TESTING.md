@@ -8,6 +8,14 @@ This document is the authoritative Quervant testing policy for human contributor
 
 The purpose of tests is to establish correct indexing, query semantics, immutable snapshot visibility, durability, recovery, and operational behavior—not merely to confirm that methods were invoked. A passing mock expectation cannot prove segment integrity, BM25 correctness, filesystem durability, or RustFS compatibility.
 
+## Executable tests are the specification
+
+Tests are defined in Rust wherever practical, using the standard Cargo test runner. Existing Python tests may remain where they exercise Python tooling. Prefer small reusable fixtures, independent expected results and behavior-oriented test modules. Independent parameterized cases should be individually discoverable; a stateful integration scenario may assert a coherent sequence in one test. Thin Bash scripts may prepare infrastructure, invoke suites and clean up; they must propagate failures.
+
+**Acceptance is the successful execution of all applicable test suites.** The test code and assertions are authoritative; normal Cargo and CI results are sufficient execution evidence. No separate acceptance manifests, manually maintained test inventories, qualification ledgers, case PASS markers, log-parsing acceptance validators, command receipts, source/log SHA certification, or evidence-only commits. Historical plans and qualification records are archival, not instructions for new testing. Independent review checks that the test code covers the required behavior; do not weaken or remove existing assertions to obtain a pass.
+
+This rule does not change product integrity checks, cryptographic test vectors, pinned dependency/download verification, ordinary version control or standard CI routing. Existing coverage and static-analysis gates remain engineering requirements. A required real-service test must fail rather than silently skip when its prerequisites are unavailable.
+
 ## Testing techniques and intended use
 
 | Technique | Primary purpose | Quervant examples |
@@ -119,9 +127,9 @@ A fake ObjectStore validates core failure handling; only the real RustFS integra
 [QA execution policy](QA_EXECUTION_POLICY.md) defines the local/hosted split, conservative classifier, single compiler, required check and full qualification schedule implemented by PRE-D01-QA. It becomes effective for new work when the implementing PR merges with verified hosted CI; this document does not claim that acceptance.
 
 - Rust 1.98.1 only; distinct feature regimes remain. Local >=85% line coverage for each changed production Rust crate; hosted >=85% full production workspace coverage and a separate Distributed >=85% report from the same profiles when Rust validation is selected.
-- Coverage replaces an ordinary run only for identical test inventory, features, configuration and topology. Prove required tests executed. No new coverage exclusions without review.
+- Coverage replaces an ordinary run only when it executes the same suite, features, configuration and topology. No new coverage exclusions without review.
 - Execute relevant unit/integration and adversarial real-boundary tests locally. Hosted broad regression is canonical, not a duplicate local workspace campaign. Do not repeat a broad workspace suite locally merely because hosted CI runs it; rerun only the affected package/regime and the owning-plan real-boundary gates. Full standard CI on schedule/dispatch/release; applicable real-service safety gates remain pre-merge obligations.
-- Record source, counts, actual coverage, tool version, exclusions, feature regime, topology, commands and result. Selected jobs must succeed. Documentation-only changes need relevant documentation validation, not fictitious code-test evidence.
+- Report ordinary test and coverage results and any failing or unavailable gate. Selected CI jobs must succeed; do not maintain a second execution record.
 
 ## Deterministic fault and state cases
 
@@ -622,37 +630,19 @@ boundary contracts. It changes no product scope, wire format or dependency.
   also bounds its whole STOP exchange (write + sentinel + reap) with one watchdog and
   fails on stderr capture truncation instead of inspecting a prefix.
 
-## D02 real etcd catalog acceptance
+## Distributed test suites
 
-`catalog_etcd` parents (`d02_r01`–`d02_r10`) are `#[ignore]` in ordinary runs and
-must be selected explicitly. `bash tests/etcd/run.sh` installs the pinned official
-etcd v3.6.17 archive (SHA-256 verified) into an owned, pre-created temporary directory,
-generates runtime PKI, starts a single-member loopback HTTPS etcd with mTLS and real
-RBAC, and runs exactly the ten parents serially. The ten parents own exactly 25 bounded
-child runs, each emitting a real-PID `D02_CHILD_READY`/`D02_CHILD_REAP` receipt; an
-independent etcd-client raw oracle asserts actual MVCC state, injected corruption,
-scoped RBAC/TLS denial and restart identity. The runner then re-parses the log and only
-prints `D02_REAL_ETCD_GATE_PASS parents=10 children=25` when the exact roster and a
-clean libtest summary hold. Missing fixture environment when selected is a hard failure,
-never a silent skip. This is not multi-member quorum, HA or DR evidence.
+Run the ordinary Distributed Rust suites and the real-etcd integration suites from the repository root:
 
-## D03 real three-member coordinator acceptance
+```bash
+bash tests/distributed/run.sh
+```
 
-`control_etcd` parents (`d03_r01`–`d03_r06`) are `#[ignore]` in ordinary runs and
-must be selected explicitly. The same `bash tests/etcd/run.sh` invocation runs them
-**after** the D02 ordinary test and its log validator succeed, under
-`QUERVANT_D03_REAL_ETCD=1`, reusing the same verified etcd/etcdctl binaries and work
-directory. Every D03 parent owns a genuine, isolated **three-member** etcd v3.6.17
-cluster with real peer mTLS and real client RBAC (no single-member substitute). Across
-the six parents the suite owns exactly 20 checked member runs (three initial members
-per parent plus two genuine R04 restarts), each emitting a real-PID
-`D03_MEMBER_READY`/`D03_MEMBER_REAP` receipt. The parents cover atomic explicit
-bootstrap, concurrent election/resignation, stale term/lease rejection, node
-incarnation/readiness reporting, schema/tombstone reconciliation, resource and
-failure-domain budgets, a client-path relay partition with automatic failover, actual
-Raft leader loss/quorum loss/restart recovery, and real mTLS/RBAC negatives with
-wrong-cluster rejection. `python3 tests/etcd/validate-control-log.py` independently
-re-parses the log and prints `D03_REAL_ETCD_GATE_PASS parents=6 members=20` only for the
-exact current roster, restart identity and a clean libtest summary. A failing D02 stage
-prevents D03 from running; a failing D03 command or validator fails the required job.
-This is not a production HA SLO, peer-link partition matrix, DR or large-scale evidence.
+Run only the real-etcd suites with `bash tests/etcd/run.sh`. This script provisions the pinned official etcd v3.6.17 release, resolves vendored protoc, sets the fixture environment, runs both Cargo integration targets serially, and cleans up the owned temporary directory. Missing infrastructure or a failing Cargo command is a failure; no output parser or separate acceptance certification is involved.
+
+- `crates/quervant-distributed/src/control/tests/`: shared independent MVCC fixtures and functional test modules for admission, catalog pinning, election, guards, membership, placement, telemetry, timing/sessions, and transactions. Command and reply combinations are individually registered Rust tests in `command_outcomes.rs`.
+- `crates/quervant-distributed/tests/control/scenarios/`: real authenticated three-member etcd scenarios for bootstrap/election, placement/report/drain, client-path partition/failover, actual Raft member/quorum loss and recovery, incarnation/catalog reconciliation, and scoped mTLS/RBAC. Every scenario owns its infrastructure; fixture code checks identity, deadlines, actual shutdown/reaping and restart identity directly. Additional fixture tests exercise strict deadlines and owned drain cleanup.
+- `crates/quervant-distributed/tests/catalog_etcd.rs`: real authenticated single-member etcd catalog integration tests, with independent raw MVCC assertions and checked fixture lifecycle.
+- Existing catalog contract and RPC contract/process tests remain part of ordinary package testing.
+
+Real-etcd scenarios are ignored only in the ordinary service-free Cargo regime and are explicitly selected by the real runner. Do not run an ignored suite as though it had passed. These loopback tests establish metadata/control-plane behavior, not production HA SLOs, a peer-link partition matrix, data-plane readiness, DR or performance.
