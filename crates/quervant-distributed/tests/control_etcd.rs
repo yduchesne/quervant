@@ -761,6 +761,40 @@ async fn d03_r02_deterministic_placement_reports_and_drain() {
             assert_eq!(view.state_revision(), seq);
         }
 
+        async fn report_exact(
+            fixture: &mut ClusterFixture,
+            node: &mut NodeAgent,
+            request: ReportRequest,
+            node_info: (u64, u8, u64),
+            report: (u64, u64, u8, u64, [u8; 32]),
+        ) {
+            let (node_id, roles, seq) = node_info;
+            let (rev, index, phase, generation, digest) = report;
+            let before = fixture.root().snapshot(b"/quervant/v1/").await;
+            let live = format!("/quervant/v1/control/nodes/{node_id:016x}/live").into_bytes();
+            let lease = before.records.get(&live).expect("live lease").lease;
+            assert!(lease > 0);
+            assert_eq!(node.report(request).await.unwrap(), ChangeOutcome::Changed);
+            let after = fixture.root().snapshot(b"/quervant/v1/").await;
+            assert_raw_delta(
+                &before,
+                &after,
+                &[(
+                    live,
+                    qctl_record(
+                        5,
+                        fixture.native(),
+                        &live_report_body(
+                            (node_id, 1, u64::try_from(lease).unwrap(), seq, roles),
+                            (index, 0, rev, phase, generation, digest),
+                        ),
+                    ),
+                    lease,
+                )],
+                &[],
+            );
+        }
+
         let mut coord = coordinator(&fixture, &fixture.pki.coord_a, 1);
         assert!(matches!(
             coord.tick().await.unwrap(),
@@ -990,46 +1024,74 @@ async fn d03_r02_deterministic_placement_reports_and_drain() {
 
         let (rev_b, inc_b) = reader_assignment(&fixture, 0, 2).await;
         let (rev_c, inc_c) = reader_assignment(&fixture, 0, 3).await;
-        let before_reports = fixture.root().snapshot(b"/quervant/v1/control/").await;
-        for position in [1usize, 2] {
-            let (rev, inc) = if position == 1 {
-                (rev_b, inc_b)
+        let (mut node_b, mut node_c) = {
+            let rest = std::mem::take(&mut nodes);
+            let mut iter = rest.into_iter();
+            let a = iter.next().expect("A");
+            let b = iter.next().expect("B");
+            let c = iter.next().expect("C");
+            let d = iter.next().expect("D");
+            nodes = vec![a, d];
+            (b, c)
+        };
+        for (seq, phase, generation, digest, ready) in [
+            (1u64, 1u8, 0u64, [0u8; 32], false),
+            (2, 2, 7, [0x71; 32], true),
+        ] {
+            let request = if ready {
+                ReportRequest::new(
+                    index,
+                    0,
+                    rev_b,
+                    inc_b,
+                    ReaderReport::ReportedReady {
+                        generation: 7,
+                        manifest_digest: [0x71; 32],
+                    },
+                )
+                .unwrap()
             } else {
-                (rev_c, inc_c)
+                ReportRequest::new(index, 0, rev_b, inc_b, ReaderReport::Bootstrapping).unwrap()
             };
-            nodes[position]
-                .report(
-                    ReportRequest::new(index, 0, rev, inc, ReaderReport::Bootstrapping).unwrap(),
-                )
-                .await
-                .unwrap();
-            nodes[position]
-                .report(
-                    ReportRequest::new(
-                        index,
-                        0,
-                        rev,
-                        inc,
-                        ReaderReport::ReportedReady {
-                            generation: 7,
-                            manifest_digest: [0x71; 32],
-                        },
-                    )
-                    .unwrap(),
-                )
-                .await
-                .unwrap();
+            report_exact(
+                &mut fixture,
+                &mut node_b,
+                request,
+                (2, 3, seq),
+                (rev_b.get(), index.get(), phase, generation, digest),
+            )
+            .await;
         }
-        let after_reports = fixture.root().snapshot(b"/quervant/v1/control/").await;
-        assert_raw_scope(
-            &before_reports,
-            &after_reports,
-            &[
-                "/quervant/v1/control/nodes/0000000000000002/live",
-                "/quervant/v1/control/nodes/0000000000000003/live",
-            ],
-            &[],
-        );
+        for (seq, phase, generation, digest, ready) in [
+            (1u64, 1u8, 0u64, [0u8; 32], false),
+            (2, 2, 7, [0x71; 32], true),
+        ] {
+            let request = if ready {
+                ReportRequest::new(
+                    index,
+                    0,
+                    rev_c,
+                    inc_c,
+                    ReaderReport::ReportedReady {
+                        generation: 7,
+                        manifest_digest: [0x71; 32],
+                    },
+                )
+                .unwrap()
+            } else {
+                ReportRequest::new(index, 0, rev_c, inc_c, ReaderReport::Bootstrapping).unwrap()
+            };
+            report_exact(
+                &mut fixture,
+                &mut node_c,
+                request,
+                (3, 3, seq),
+                (rev_c.get(), index.get(), phase, generation, digest),
+            )
+            .await;
+        }
+        nodes.insert(1, node_b);
+        nodes.insert(2, node_c);
 
         let profiles_b_drain = vec![
             profile_body_mode(1, 1, 3, 2, 2, 1, 1),
