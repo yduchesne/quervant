@@ -9671,8 +9671,9 @@ async fn d03_f3_u03_cancellation_matrix() {
         }
         assert_eq!(connector.drops(), usize::from(phase == 2));
         let stopped = connector.invocations().len();
-        tokio::time::advance(Duration::from_secs(20)).await;
-        assert_eq!(connector.invocations().len(), stopped);
+        let polls = connector.calls().len();
+        // Check the same handle immediately, before time could expire a
+        // wrongly retained proof and make this assertion vacuous.
         assert_eq!(
             coord
                 .configure_node(profile(1, 1, RoleMask::READER, 1, 0, 1))
@@ -9681,6 +9682,10 @@ async fn d03_f3_u03_cancellation_matrix() {
             ControlError::NotLeader
         );
         assert_eq!(connector.invocations().len(), stopped);
+        assert_eq!(connector.calls().len(), polls);
+        tokio::time::advance(Duration::from_secs(20)).await;
+        assert_eq!(connector.invocations().len(), stopped);
+        assert_eq!(connector.calls().len(), polls);
         assert_eq!(model_image(&model.lock().unwrap()), before);
     }
     println!("D03_F6_CASE RUN-cancel PASS");
@@ -11229,7 +11234,9 @@ async fn d03_f6_range_prefix_and_headers() {
     let (connector, _coord) = acquired(model_with_catalog(1).0).await;
     let backend = connector.connect(0, deadline()).await.unwrap();
     let mut store = Store::new(backend, cid(), NATIVE);
-    let revision = connector.model.lock().unwrap().revision;
+    let before = model_image(&connector.model.lock().unwrap());
+    let revision = before.0;
+    let txns = txn_invocations(&connector);
     let prefix = b"/quervant/v1/control/".to_vec();
     let spec = RangeSpec::prefix(&prefix, Some(revision), 2);
     let pair = |key: &[u8]| KvPair {
@@ -11260,11 +11267,14 @@ async fn d03_f6_range_prefix_and_headers() {
     ] {
         connector.script().push(
             ScriptInvocation::Range(spec.clone()),
-            ScriptAction::RangeReply(reply),
+            ScriptAction::RangeReply(reply.clone()),
         );
-        assert!(store.range(deadline(), spec.clone()).await.is_ok());
+        assert_eq!(store.range(deadline(), spec.clone()).await.unwrap(), reply);
         connector.script().assert_done();
+        assert_eq!(model_image(&connector.model.lock().unwrap()), before);
+        assert_eq!(txn_invocations(&connector), txns);
     }
+    println!("\nD03_F6_CASE E-range-prefix-positive PASS");
     let invalid = [
         RangeReply {
             native_cluster_id: NATIVE,
@@ -11317,7 +11327,10 @@ async fn d03_f6_range_prefix_and_headers() {
             ControlError::CorruptMetadata
         );
         connector.script().assert_done();
+        assert_eq!(model_image(&connector.model.lock().unwrap()), before);
+        assert_eq!(txn_invocations(&connector), txns);
     }
+    println!("\nD03_F6_CASE E-range-prefix-invalid PASS");
     // Header/relation negatives on an exact read.
     let exact = RangeSpec::exact(b"/quervant/v1/control/term".to_vec(), Some(revision));
     for (reply, expected) in [
@@ -11334,7 +11347,22 @@ async fn d03_f6_range_prefix_and_headers() {
             RangeReply {
                 native_cluster_id: NATIVE,
                 revision: revision - 1,
-                pairs: vec![pair(b"/quervant/v1/control/term")],
+                pairs: vec![KvPair {
+                    mod_revision: revision - 1,
+                    ..pair(b"/quervant/v1/control/term")
+                }],
+                more: false,
+            },
+            ControlError::CorruptMetadata,
+        ),
+        (
+            RangeReply {
+                native_cluster_id: NATIVE,
+                revision: revision + 1,
+                pairs: vec![KvPair {
+                    mod_revision: revision + 1,
+                    ..pair(b"/quervant/v1/control/term")
+                }],
                 more: false,
             },
             ControlError::CorruptMetadata,
@@ -11349,17 +11377,67 @@ async fn d03_f6_range_prefix_and_headers() {
             expected
         );
         connector.script().assert_done();
+        assert_eq!(model_image(&connector.model.lock().unwrap()), before);
+        assert_eq!(txn_invocations(&connector), txns);
     }
-    println!("\nD03_F6_CASE E-range-prefix-positive PASS");
-    println!("D03_F6_CASE E-range-prefix-invalid PASS");
-    println!("D03_F6_CASE E-range-headers PASS");
+
+    let latest = RangeSpec::exact(term_key(), None);
+    for pairs in [vec![], vec![pair(&term_key())]] {
+        let reply = RangeReply {
+            native_cluster_id: NATIVE,
+            revision,
+            pairs,
+            more: false,
+        };
+        connector.script().push(
+            ScriptInvocation::Range(latest.clone()),
+            ScriptAction::RangeReply(reply.clone()),
+        );
+        assert_eq!(store.range(deadline(), latest.clone()).await.unwrap(), reply);
+        connector.script().assert_done();
+        assert_eq!(model_image(&connector.model.lock().unwrap()), before);
+        assert_eq!(txn_invocations(&connector), txns);
+    }
+
+    // Keep the overlong returned key within the requested prefix so only
+    // the key-length bound is violated.
+    let mut long_key = prefix.clone();
+    long_key.resize(257, b'x');
+    for (request, bad_pair) in [
+        (spec, pair(&long_key)),
+        (
+            latest,
+            KvPair {
+                value: vec![1; 65_537],
+                ..pair(&term_key())
+            },
+        ),
+    ] {
+        connector.script().push(
+            ScriptInvocation::Range(request.clone()),
+            ScriptAction::RangeReply(RangeReply {
+                native_cluster_id: NATIVE,
+                revision,
+                pairs: vec![bad_pair],
+                more: false,
+            }),
+        );
+        assert_eq!(
+            store.range(deadline(), request).await.unwrap_err(),
+            ControlError::CorruptMetadata
+        );
+        connector.script().assert_done();
+        assert_eq!(model_image(&connector.model.lock().unwrap()), before);
+        assert_eq!(txn_invocations(&connector), txns);
+    }
+    println!("\nD03_F6_CASE E-range-headers PASS");
 }
 
 // F6 — constructor, profile, policy and status-map boundaries.
 #[test]
 fn d03_f6_constructors_and_error_map() {
     // IDs.
-    for id in [0u64, u64::MAX] {
+    for id in [0u64, 1, u64::MAX] {
         if id == 0 {
             assert_eq!(NodeId::new(id).unwrap_err(), ControlError::InvalidInput);
             assert_eq!(
@@ -11373,6 +11451,8 @@ fn d03_f6_constructors_and_error_map() {
     }
     assert_eq!(NodeId::parse("0000000000000001").unwrap().get(), 1);
     assert_eq!(NodeId::parse("ffffffffffffffff").unwrap().get(), u64::MAX);
+    assert_eq!(CoordinatorId::parse("0000000000000001").unwrap().get(), 1);
+    assert_eq!(CoordinatorId::parse("ffffffffffffffff").unwrap().get(), u64::MAX);
     for text in [
         "0000000000000000",
         "000000000000001",
@@ -11380,41 +11460,30 @@ fn d03_f6_constructors_and_error_map() {
         "000000000000000A",
         "000000000000000g",
     ] {
-        assert!(NodeId::parse(text).is_err(), "{text}");
-        assert!(CoordinatorId::parse(text).is_err(), "{text}");
+        assert_eq!(NodeId::parse(text).unwrap_err(), ControlError::InvalidInput, "{text}");
+        assert_eq!(CoordinatorId::parse(text).unwrap_err(), ControlError::InvalidInput, "{text}");
     }
-    assert_eq!(
-        LeadershipTerm::new(0).unwrap_err(),
-        ControlError::InvalidInput
-    );
-    assert_eq!(
-        LeadershipTerm::new(VERSION_CAP + 1).unwrap_err(),
-        ControlError::InvalidInput
-    );
-    assert_eq!(LeadershipTerm::new(1).unwrap().get(), 1);
-    assert_eq!(LeadershipTerm::new(VERSION_CAP).unwrap().get(), VERSION_CAP);
-    assert_eq!(
-        LeadershipTerm::new(VERSION_CAP - 1)
-            .unwrap()
-            .checked_next()
-            .unwrap()
-            .get(),
-        VERSION_CAP
-    );
-    assert_eq!(
-        LeadershipTerm::new(VERSION_CAP)
-            .unwrap()
-            .checked_next()
-            .unwrap_err(),
-        ControlError::LimitExceeded
-    );
-    assert_eq!(Incarnation::new(0).unwrap_err(), ControlError::InvalidInput);
-    assert_eq!(Incarnation::new(1).unwrap().get(), 1);
-    assert_eq!(
-        AssignmentRevision::new(0).unwrap_err(),
-        ControlError::InvalidInput
-    );
-    assert_eq!(AssignmentRevision::new(1).unwrap().get(), 1);
+    macro_rules! bounded_identity {
+        ($kind:ident) => {
+            for invalid in [0, VERSION_CAP + 1] {
+                assert_eq!($kind::new(invalid).unwrap_err(), ControlError::InvalidInput);
+            }
+            for valid in [1, VERSION_CAP - 1, VERSION_CAP] {
+                assert_eq!($kind::new(valid).unwrap().get(), valid);
+            }
+            assert_eq!(
+                $kind::new(VERSION_CAP - 1).unwrap().checked_next().unwrap().get(),
+                VERSION_CAP
+            );
+            assert_eq!(
+                $kind::new(VERSION_CAP).unwrap().checked_next().unwrap_err(),
+                ControlError::LimitExceeded
+            );
+        };
+    }
+    bounded_identity!(LeadershipTerm);
+    bounded_identity!(Incarnation);
+    bounded_identity!(AssignmentRevision);
     println!("\nD03_F6_CASE E-identities PASS");
 
     // Capacity/profile.
@@ -11447,6 +11516,27 @@ fn d03_f6_constructors_and_error_map() {
         FailureDomain::new(0).unwrap_err(),
         ControlError::InvalidInput
     );
+    assert_eq!(RoleMask::new(0).unwrap_err(), ControlError::InvalidInput);
+    assert_eq!(RoleMask::new(4).unwrap_err(), ControlError::InvalidInput);
+    for (roles, r, w, b) in [
+        (RoleMask::BOTH, 0, 2, 1),
+        (RoleMask::BOTH, 2, 0, 1),
+        (RoleMask::BOTH, 2, 2, 0),
+        (RoleMask::BOTH, 1, 2, 2),
+        (RoleMask::READER, 2, 1, 1),
+        (RoleMask::WRITER, 1, 2, 0),
+        (RoleMask::WRITER, 0, 2, 1),
+    ] {
+        assert_eq!(
+            NodeProfile::new(
+                NodeId::new(1).unwrap(),
+                FailureDomain::new(1).unwrap(),
+                roles,
+                NodeCapacity::new(r, w, b, 12, 16).unwrap(),
+            ).unwrap_err(),
+            ControlError::InvalidInput
+        );
+    }
     let both = profile(1, 1, RoleMask::BOTH, 2, 2, 1);
     assert_eq!(both.node_id().get(), 1);
     assert_eq!(both.roles(), RoleMask::BOTH);
@@ -11512,6 +11602,12 @@ fn d03_f6_constructors_and_error_map() {
         crate::catalog::etcd::map_status(&tonic::Status::out_of_range("other")),
         KvFailure::InvalidResponse
     );
+    let denied = crate::catalog::etcd::map_status(&tonic::Status::permission_denied(
+        "F6-private-upstream-sentinel",
+    ));
+    assert_eq!(denied, KvFailure::PermissionDenied);
+    assert!(!format!("{denied:?}").contains("F6-private-upstream-sentinel"));
+    assert!(!ControlError::PermissionDenied.to_string().contains("F6-private-upstream-sentinel"));
     println!("\nD03_F6_CASE E-error-map PASS");
 }
 
@@ -11751,6 +11847,20 @@ async fn f6_context_setup() -> (FakeConnector, Arc<Mutex<Model>>) {
     node.tick().await.unwrap();
     coord.tick().await.unwrap();
     coord.tick().await.unwrap();
+    let snap = snapshot_of(&connector, None, None).await.unwrap();
+    let n = NodeId::new(1).unwrap();
+    let obs = &snap.nodes[&n];
+    let epoch = obs.epoch_pair.as_ref().unwrap();
+    let live = obs.live_pair.as_ref().unwrap();
+    assert_eq!(epoch.version, 1);
+    assert_eq!(live.version, 1);
+    assert_eq!(live.create_revision, epoch.mod_revision);
+    assert_eq!(live.lease, obs.live.as_ref().unwrap().lease_id);
+    let view = snap.to_view().unwrap();
+    let reader = &view.managed()[0].shards()[0].readers()[0];
+    assert_eq!(reader.assignment().assignment_revision().get(), 3);
+    assert_eq!(reader.assignment().incarnation().get(), 1);
+    assert_eq!(reader.observed(), ObservedReader::NotObserved);
     (connector, model)
 }
 
@@ -11760,12 +11870,16 @@ async fn d03_f6_context_mutations() {
     let vkey = live_key(NodeId::new(1).unwrap());
     async fn expect_corrupt(connector: &FakeConnector) {
         let before = model_image(&connector.model.lock().unwrap());
+        let grants = grant_invocations(connector);
+        let txns = txn_invocations(connector);
         assert_eq!(
             snapshot_of(connector, None, None).await.unwrap_err(),
             ControlError::CorruptMetadata
         );
         let after = model_image(&connector.model.lock().unwrap());
         assert_eq!(before, after, "failed read writes nothing");
+        assert_eq!(grant_invocations(connector), grants);
+        assert_eq!(txn_invocations(connector), txns);
     }
     // E body id mismatch.
     let (connector, _model) = f6_context_setup().await;
@@ -11878,6 +11992,23 @@ async fn d03_f6_context_mutations() {
         view.managed()[0].shards()[0].readers()[0].observed(),
         crate::control::ObservedReader::NotObserved
     );
+    let reader = &view.managed()[0].shards()[0].readers()[0];
+    assert_eq!(reader.assignment().assignment_revision().get(), 3);
+    assert_eq!(reader.assignment().incarnation().get(), 1);
+    assert_eq!(view.nodes()[0].live_incarnation().unwrap().get(), 2);
+    let before = model_image(&model.lock().unwrap());
+    let grants = grant_invocations(&connector);
+    let txns = txn_invocations(&connector);
+    assert_eq!(
+        fresh.report(ReportRequest::new(
+            id1(), 0, AssignmentRevision::new(3).unwrap(),
+            Incarnation::new(1).unwrap(), ReaderReport::Bootstrapping,
+        ).unwrap()).await.unwrap_err(),
+        ControlError::StaleAssignment
+    );
+    assert_eq!(grant_invocations(&connector), grants);
+    assert_eq!(txn_invocations(&connector), txns);
+    assert_eq!(model_image(&model.lock().unwrap()), before);
     println!("\nD03_F6_CASE E-context-old-inc PASS");
 }
 
@@ -13352,9 +13483,9 @@ fn d03_f6_endpoints_structural() {
     const CERT: &[u8] = b"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
     const KEY: &[u8] = b"-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----\n";
     let cid = crate::catalog::ClusterId::from_bytes([0x21; 16]).unwrap();
-    let mk = |port: u16, cid: crate::catalog::ClusterId, native: u64| {
+    let mk_url = |url: String, cid: crate::catalog::ClusterId, native: u64| {
         crate::catalog::EtcdCatalogConfig::new(
-            format!("https://127.0.0.1:{port}"),
+            url,
             crate::rpc::tls::ClientTlsMaterial::new(
                 CERT.to_vec(),
                 KEY.to_vec(),
@@ -13366,6 +13497,9 @@ fn d03_f6_endpoints_structural() {
             native,
         )
         .unwrap()
+    };
+    let mk = |port: u16, cid: crate::catalog::ClusterId, native: u64| {
+        mk_url(format!("https://127.0.0.1:{port}"), cid, native)
     };
     use super::etcd::ControlEndpoints;
     assert_eq!(
@@ -13383,7 +13517,10 @@ fn d03_f6_endpoints_structural() {
         ControlError::InvalidInput
     );
     assert_eq!(
-        ControlEndpoints::new(vec![mk(12379, cid, 1), mk(12379, cid, 1)]).unwrap_err(),
+        ControlEndpoints::new(vec![
+            mk(12379, cid, 1),
+            mk_url("https://127.0.0.1:12379/".to_owned(), cid, 1),
+        ]).unwrap_err(),
         ControlError::InvalidInput
     );
     assert_eq!(
@@ -13402,15 +13539,18 @@ fn d03_f6_endpoints_structural() {
         ControlEndpoints::new(vec![mk(12379, cid, 1), mk(22379, cid, 2)]).unwrap_err(),
         ControlError::WrongCluster
     );
-    assert!(ControlEndpoints::new(vec![mk(12379, cid, 1)]).is_ok());
-    assert!(
-        ControlEndpoints::new(vec![
-            mk(12379, cid, 1),
-            mk(22379, cid, 1),
-            mk(32379, cid, 1)
-        ])
-        .is_ok()
-    );
+    for count in [1, 3] {
+        let configs = [12379, 22379, 32379].into_iter().take(count)
+            .map(|port| mk(port, cid, 1)).collect();
+        let endpoints = ControlEndpoints::new(configs).unwrap();
+        assert_eq!(endpoints.len(), count);
+        assert_eq!(endpoints.cluster_id(), cid);
+        assert_eq!(endpoints.native_id(), 1);
+        let debug = format!("{endpoints:?}");
+        for sentinel in ["127.0.0.1", "12379", "MIIB", "PRIVATE KEY", "CERTIFICATE"] {
+            assert!(!debug.contains(sentinel), "{debug}");
+        }
+    }
     println!("\nD03_F6_CASE E-endpoints PASS");
 }
 
