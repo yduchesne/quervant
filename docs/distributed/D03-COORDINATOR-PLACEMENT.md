@@ -1,7 +1,6 @@
 # D03 — Coordinator HA, membership and deterministic desired placement
 
-**Status:** implemented in `quervant-distributed::control`; local and hosted
-qualification pending independent review and merge. D03 is a roadmap work-package
+**Status:** implemented and merged in D03; metadata-only. D03 is a roadmap work-package
 ID, not a PR number.
 
 D03 is a **trusted embedded Coordinator control-plane library**, not a service
@@ -254,49 +253,15 @@ binding.
 
 ## Verification
 
-Ordinary unit tests run with the package; the real suite is `#[ignore]`d and is
-selected by `bash tests/etcd/run.sh` (pinned official etcd v3.6.17). The same
-required `etcd-catalog` job now runs both the D02 single-member suite and the D03
-authenticated **three-member** suite, then validates each roster independently.
-D03 prints `D03_MEMBER_READY`/`D03_MEMBER_REAP` receipts (20 checked member runs
-across 6 parents, including two genuine restarts) and the validator prints
-`D03_REAL_ETCD_GATE_PASS parents=6 members=20`. The D02 markers and validator
-are unchanged.
+Run `bash tests/distributed/run.sh` for ordinary Distributed Rust tests and real etcd integration, or `bash tests/etcd/run.sh` for the real suites alone. The same required CI job runs both the D02 authenticated single-member and D03 authenticated three-member integration targets. The assertions in the Rust suites and their fixtures are the acceptance mechanism; no separate qualification ledger or log validator is required.
 
-The F2 continuation additionally exercises a renewed-TTL conflict bound,
-stale-report pruning on an invalidated catalog binding, exact no-op Deadline
-classification, empty/zero record admission, the unobserved-Drain release cell,
-literal QCTL command vectors, guard-race witnesses and the remaining counter
-caps. The corrected suite additionally exercises recoverable `run` continuation,
-strict old/new proof bounds and post-submit ambiguity, state/term/incarnation
-caps, contextual corruption and stale observations, exact key/lease/header
-admission, a complete R02 drain transition, an R03 independently built valid
-stale CAS with absent epoch/live guards, retained old R05 process identity and
-same released-name reuse, and actual attached-lease permission denial in R06.
+The control tests cover exact independent command and reply outcomes (including pre-submit and post-submit ambiguity), guard races and stale leadership, pinned catalog reads and compaction, bounded deadlines and proof ownership, typed admission and counter limits, report pruning and placement constraints, and structured telemetry. The real scenarios verify atomic bootstrap, concurrent election/resignation, exact raw control-state transitions, original node incarnation/report continuity, schema/tombstone reconciliation, client-path partition and automatic failover, actual Raft leader/quorum loss and restart recovery, and scoped mTLS/RBAC with wrong-cluster rejection. Fixtures assert native identities, bounded waits and owned process/task cleanup.
 
-The F3/F5 closure separates ambiguity from provable loss in structured
-telemetry: a node emits `control_error/ambiguous` for an applied-but-uncertain
-write and `control_error/lost` for a provably lost lease; a coordinator emits
-`leader_lost/lost` for its ambiguous or lost leadership; a node never emits
-`leader_lost`. The real-test seam is strict (exact invocation match, no
-wildcard, exact push/take), records drop witnesses for cancelled or ambiguous
-actions, and asserts the post-image under a single lock. Real parents
-additionally check exact raw pre/post control images, held relay and
-cancellation receipts, per-await absolute deadlines, and owned task/child
-shutdown. These are observed control-plane outcomes, not a physical writer or
-reader stop.
-
-D03 acceptance covers: atomic explicit bootstrap; concurrent election and
-resignation; stale term/lease rejection; node registration/renewal/reporting and
-incarnation replacement; schema/reset and tombstone reconciliation; resource,
-failure-domain and bootstrap budgets; client-path partition with automatic
-failover; actual Raft leader loss, quorum loss and restart recovery; and real
-mTLS/RBAC negative matrix with wrong-cluster rejection.
+These tests establish observed metadata/control-plane outcomes, not physical writer or reader readiness or stop. See [testing policy](../TESTING.md) for executable test organization and commands.
 
 ## Not in D03
 
 No publication pointer/owner epoch, real writer grant, manifest/generation
 validation, query-readiness, physical shard start/stop, destructive cleanup,
 pin/GC, DR restore, mutable capacity, elective rebalance, watch API, tenant
-authorization or public admin RPC. D04 may only start after D03 is accepted and
-merged.
+authorization or public admin RPC. D04 may only start after D03 is merged and PRE-D04-TEST is accepted.

@@ -1,6 +1,6 @@
 # QA execution policy — change-aware verification
 
-**Status:** PRE-D01-QA implementation is in source; it becomes effective for new work when the implementing PR merges with verified hosted CI. This document is not itself acceptance evidence and does not claim hosted selective-route observation. This policy owns execution scope and evidence assignment; [TESTING.md](TESTING.md) owns test design; [RUST_TOOLCHAIN.md](RUST_TOOLCHAIN.md) owns compiler selection. Preserve historical SHA-qualified plans and evidence.
+This policy owns change-aware execution scope; [TESTING.md](TESTING.md) owns test design and [RUST_TOOLCHAIN.md](RUST_TOOLCHAIN.md) owns compiler selection. The executable test suites and standard runner outcomes are authoritative. Historical qualification records are archival.
 
 ## Responsibilities
 
@@ -8,7 +8,7 @@
 - Hosted: canonical broad workspace regression and >=85% workspace production Rust line coverage, plus >=85% Distributed coverage reported from the same all-feature profiles. Default workspace tests run once; all-feature workspace tests run once under coverage; there is no duplicate ordinary all-feature suite. The all-targets inventory is retained. Python benchmark tests run once under branch coverage (>=85%). Rust 1.98.1 only.
 - Real services: select actual production-boundary suites for changes that can affect their behavior; execute owning-plan targeted real-boundary acceptance locally and hosted applicable regressions. No fake substitutes, no deferral of safety prerequisites to release. Explicitly classify N/A. Full scheduled/dispatch runs exercise the existing standard CI suite, including real RustFS, adapters and Python, without timing.
 - Documentation-only: applicable link/diff checks, no broad code tests or Rust setup if safe docs scope is proven. Executable tooling, dependency policy and source changes are not docs-only.
-- Local PASS, hosted PASS and release qualification are distinct. Deliver locally accepted work pending CI; DONE requires selected hosted jobs and task-specific gates. Record tested commit/tree, hosted merge/commit identity, feature selection, topology, commands, coverage and selection reasons. FAIL, BLOCKED, NOT RUN and N/A are distinct; no silent waivers.
+- Local and hosted test results are distinct. A change is ready for review when applicable local suites pass; completion requires selected hosted jobs and applicable test suites to succeed. Ordinary runner output and the CI run suffice. Do not require separate evidence ledgers, command receipts, log hashes, synthetic merge fixtures, or evidence-only commits. A required unavailable environment is BLOCKED, not PASS.
 
 ## Standard CI routing
 
@@ -103,7 +103,7 @@ The `workspace` and `etcd-catalog` jobs each resolve the pinned vendored `protoc
 | Workspace line floor and test execution | `cargo llvm-cov --workspace --all-targets --all-features --locked --no-cfg-coverage --fail-under-lines 85` |
 | Same-profile JSON export (no tests re-run) | `cargo llvm-cov report --workspace --locked --json --summary-only --output-path "$RUNNER_TEMP/quervant-coverage.json"` |
 | Distributed floor from that export | `python3 tests/qa/check_coverage.py --root "$PWD" --report "$RUNNER_TEMP/quervant-coverage.json" --package quervant-distributed` |
-| Real etcd catalog acceptance (D02) and coordinator acceptance (D03) | `bash tests/etcd/run.sh` (pinned official etcd v3.6.17; D02 single-member mTLS + RBAC, ten `d02_r01`–`d02_r10` parents; then D03 authenticated three-member, six `d03_r01`–`d03_r06` parents; both serial and independently validated) |
+| Real etcd catalog and coordinator integration and coordinator acceptance (D03) | `bash tests/etcd/run.sh` (pinned official etcd v3.6.17; D02 single-member mTLS + RBAC, ten `d02_r01`–`d02_r10` parents; then D03 authenticated three-member, six `d03_r01`–`d03_r06` parents; both serial and independently validated) |
 
 `cargo llvm-cov report` only reads existing profiles; build-only flags such as `--all-features` are invalid for it and are not passed. The coverage tool's normal file exclusions are retained; this policy adds no exclusion regex. `check_coverage.py` uses integer LLVM line counts, rejects zero denominators, duplicate or untracked package files, sibling prefixes and traversal, and requires covered `src/` rows. It aggregates Distributed by covered/total lines, not by averaging file percentages.
 
@@ -146,6 +146,8 @@ Local: policy/version check; formatting; `cargo clippy -p quervant-distributed -
 
 ## Milestones and preservation
 
+PRE-D04-TEST replaces the D02/D03 log-validation gates with direct Rust assertions. The existing CI job `etcd-catalog` invokes `bash tests/etcd/run.sh` for both real suites and propagates Cargo exit status. Use `bash tests/distributed/run.sh` locally when a complete ordinary-plus-real run without coverage is needed. For coverage, run the applicable ordinary package under `cargo llvm-cov` and run the real-etcd script separately; do not repeat an equivalent ordinary suite.
+
 Full standard CI runs on a frozen release candidate and whenever owning safety plans require it (especially D04/D14/D15). D15 also requires real multi-node etcd/RustFS, correctness and failure matrices. The weekly schedule is regression surveillance, not release acceptance or a waiver. Explicit full comparative correctness, controlled real AWS and qualified performance evidence remain separately required where prescribed. Preserve all existing floors, provider qualification, adversarial oracles and historical results. No dependency or product behavior change is implied.
 
-D02 and later plans must extend the router and acceptance roster before a new catalog, etcd, publication, writer, reader, query or stream boundary becomes executable; the RPC path exception belongs to the initial D01 boundary, not to future distributed work. Likewise, inspect real dependencies before allowing any skip when a docs or benchmark path becomes an executable input.
+D04 and later plans must extend the router and applicable test suites before a new catalog, etcd, publication, writer, reader, query or stream boundary becomes executable; the RPC path exception belongs to the initial D01 boundary, not to future distributed work. Likewise, inspect real dependencies before allowing any skip when a docs or benchmark path becomes an executable input.

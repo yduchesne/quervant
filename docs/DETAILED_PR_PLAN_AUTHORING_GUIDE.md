@@ -193,6 +193,8 @@ Do not instruct the coding agent to rewrite working code merely because the orig
 
 # 3B. Execution evidence and completion discipline
 
+**Executable testing rule:** All behavioral acceptance belongs in ordinary test code (Rust preferred). Plans describe behaviors and applicable suites; the test runner's successful execution in the required topology is sufficient. Do not require a separate case manifest, manual test inventory, qualification ledger, per-case PASS marker, log validator, command receipt, log/source hash certification, synthetic merge fixture, evidence-only commit or secondary acceptance collector. A plan may describe expected behaviors, but it must not require a duplicate case-tracking artifact. Existing historical evidence is archival. Ordinary CI routing, pinned dependency verification, product integrity, coverage and static analysis are unaffected. This rule supersedes older qualification-document requirements.
+
 For every mandatory quality or acceptance gate, distinguish three different facts:
 
 ```text
@@ -333,10 +335,10 @@ The plan **MUST** instruct the agent:
 
 Every generated plan **MUST** include the following checkpoint and termination rules in executable terms, adapted to its actual task IDs, dependencies, gate schedule and authorized commit/push boundaries. Referencing this section alone is insufficient.
 
-- A **checkpoint** records durable progress: the completed task IDs, evidence, any classified blockers, and the next unfinished task. Create a checkpoint commit only where authorized. A checkpoint is neither a completion disposition nor a request for renewed approval; it does not authorize pushing an incomplete candidate.
+- A **checkpoint** is an ordinary progress boundary. Commit completed code if authorized; continue with the next unfinished task. No separate checkpoint ledger or evidence commit is required.
 - A **blocker** is an evidenced condition that prevents a specific authorized task from proceeding under the approved design and decision matrix. Missing implementation, missing assertions, unexecuted required tests, a failed readiness predicate, or the need to do more prescribed work are not blockers by themselves. A failed test requires classification and the prescribed corrective action or diagnosis; it is not evidence of an inability to finish merely because it failed.
-- **Default action: CONTINUE.** After persisting checkpoint evidence, select and begin the next unblocked authorized task without ending the current execution turn. If a stage is incomplete, complete its remaining cases before advancing where required by dependencies. If terminal readiness is false, return to the exact missing implementation, focused verification or prerequisite; do not freeze or launch the terminal gate.
-- A **terminal response or handoff** is permitted only under the termination admission rules below. Intermediate status reports may be emitted through a nonterminal reporting mechanism, or written to the work ledger if no such mechanism exists. Do not substitute a final response for an intermediate update.
+- **Default action: CONTINUE.** Select and begin the next unblocked authorized task without ending the current execution turn. If a stage is incomplete, complete its remaining cases before advancing where required by dependencies. If terminal readiness is false, return to the exact missing implementation, focused verification or prerequisite; do not freeze or launch the terminal gate.
+- A **terminal response or handoff** is permitted only under the termination admission rules below. Intermediate status reports may be emitted through a nonterminal reporting mechanism. Do not substitute a final response for an intermediate update.
 
 ### Mandatory continuation decision
 
@@ -357,7 +359,7 @@ Before issuing a final response while any required task is unfinished, the agent
 2. The user has explicitly stopped execution or the expressly approved authorization boundary has been reached. Do not infer such a boundary from a routine phase, checkpoint, or commit. An explicitly prescribed hosted-pending handoff is allowed only when its prerequisites are satisfied and no independent authorized work remains.
 3. An actual externally imposed execution limit or interruption prevents further work (for example, a runtime-enforced tool/session limit or explicit cancellation). If still able to act, preserve the latest safe checkpoint and exact next unfinished task, record the observed limit or interruption to the extent known, and use the incomplete/interrupted disposition. Do not fabricate a limit or evidence; abrupt host termination may prevent reporting.
 
-Voluntary termination based on task size, anticipated context exhaustion, elapsed time alone, a desire to report progress, or completion of a local checkpoint is prohibited. An actual enforced limit is not permission to weaken gates, push an incomplete candidate contrary to the plan, or mark unfinished work complete. If context compaction or another supported continuation mechanism is available, preserve the working ledger and resume the next task within the authorized execution session.
+Voluntary termination based on task size, anticipated context exhaustion, elapsed time alone, a desire to report progress, or completion of a local checkpoint is prohibited. An actual enforced limit is not permission to weaken gates, push an incomplete candidate contrary to the plan, or mark unfinished work complete. If context compaction or another supported continuation mechanism is available, preserve the current code and resume the next task within the authorized execution session.
 
 **Pre-final-response check:** if a safe authorized unfinished task exists and none of the applicable termination conditions prevents it, do not send a terminal response. Execute that task instead. When genuinely interrupted, distinguish unfinished work from blocked work, preserve recoverable state, and identify the exact first unfinished task and next action. A resume request continues the existing authorization and plan; it is not a new design phase.
 
@@ -385,9 +387,9 @@ Classify by **dependencies, cost, invalidation risk and the purpose of the evide
 
 For each terminal gate or terminal group, the plan author MUST define an observable, deterministic **ready-to-run predicate**. Unless a gate has a separately justified earlier dependency, the predicate must require:
 
-1. **Implementation inventory closed:** all mandatory implementation steps, fixtures, acceptance-test bodies, assertions, negative cases and work-item dependencies that can affect the gate are implemented. An outstanding required row is **not** closed by a green test suite or by declaring the PR `BLOCKED`.
+1. **Implementation inventory closed:** all mandatory implementation steps, fixtures, acceptance-test bodies, assertions, negative cases and work-item dependencies that can affect the gate are implemented. Review test source to ensure the required scenarios exist; an omitted required test is not made acceptable by a green unrelated suite.
 2. **Focused verification passed:** relevant targeted checks and representative real-boundary tests have executed on the current candidate; defects and expected error behavior have been addressed. These do not substitute for final gates.
-3. **Candidate stable:** source, tests, dependency manifests, feature configuration and any other inputs relevant to the gate have been committed and identified by a fixed revision (or an equally explicit immutable input identity). The plan states which changes invalidate that identity.
+3. **Candidate stable:** source, tests, dependency manifests, feature configuration and any other inputs relevant to the gate are ready for normal verification. Rerun affected tests after relevant changes; no separate tested/evidence revision or source certification is required.
 4. **Execution prerequisites available:** the required topology, dependencies, resource limits, harness inputs and credentials are ready, or a specific documented blocker has been classified under the exception matrix. A genuine isolated blocker does not prevent independent authorized work.
 
 **If readiness is false, the generated plan must direct continued implementation or targeted diagnosis, not start terminal verification merely to record progress.** The negative readiness decision applies to the terminal gate, not to the execution session. Apply CONTINUE to the next missing authorized task, then re-evaluate readiness. An unfinished case is not a blocker. If readiness cannot be achieved because of a concrete HARD STOP or external dependency, preserve the incomplete status and do not claim terminal acceptance. Continue other safe, independent work under Section 3F; a terminal response requires the termination admission conditions in that section.
@@ -399,27 +401,27 @@ The plan author MUST include a gate schedule (table or equivalent) that supplies
 | Required field | What the generated plan must decide |
 |---|---|
 | **Gate and acceptance purpose** | What invariant or outcome the gate establishes; whether it is baseline, incremental or terminal. |
-| **Timing / prerequisite** | The exact step or observable condition that permits execution. For terminal gates, reference the plan's readiness predicate and fixed candidate identity. |
+| **Timing / prerequisite** | The exact step or observable condition that permits execution. For terminal gates, reference the plan's readiness predicate. |
 | **Invocation / topology** | Authoritative commands, versions, feature sets, environment, real-service topology, repetitions and evidence artifacts where they affect correctness. |
 | **Invalidation / rerun policy** | Which changes or failures require repeating this gate, its dependent gates or the whole acceptance matrix. |
 | **Outcome and disposition** | PASS/FAIL/BLOCKED/NOT APPLICABLE rules, required evidence and the next authorized action. |
 
-Assign gates explicitly to local focused/package, hosted broad, selected real-service, full milestone or N/A. State the owning policy/gate for each acceptance claim, classifier admission and scope proof (a complete verified delta, conservative `FULL` fallback, and a final aggregator that requires every selected job while omitted jobs skip), manifest/lock impact, real-service dependencies and conservative fallback. Explain distinct feature regimes and equivalent coverage substitution. CI owns broad workspace regression; do not duplicate it locally solely because CI runs it. Path selection never waives owning-plan real-boundary acceptance.
+Assign gates explicitly to local focused/package, hosted broad, selected real-service, full milestone or N/A. State the owning policy/gate for each acceptance claim, CI routing and the existing conservative `FULL` fallback and required aggregate check, manifest/lock impact, real-service dependencies and conservative fallback. Explain distinct feature regimes and equivalent coverage substitution. CI owns broad workspace regression; do not duplicate it locally solely because CI runs it. Path selection never waives owning-plan real-boundary acceptance.
 
 Use a **two-stage validation cadence** in the generated implementation sequence:
 
-1. **Implement and validate incrementally.** Execute scoped, inexpensive checks after affected edits; finish all mandatory behavior and tests. Before any expensive final sweep, perform an explicit source-level inventory audit. Do not freeze a candidate while known mandatory rows are unfinished.
-2. **Admit and verify the final candidate.** Once the readiness predicate is true, freeze the candidate and run each mandatory terminal gate in the plan's specified order, recording its exact input revision and results. Only after all required gates pass may the plan authorize completion-status updates; human approvals, merges or releases remain separately controlled.
+1. **Implement and validate incrementally.** Execute scoped, inexpensive checks after affected edits; finish all mandatory behavior and tests. Before any expensive final sweep, review the source for missing required tests and assertions. Do not run an expensive terminal campaign while known required implementation remains unfinished.
+2. **Admit and verify the final candidate.** Once the readiness predicate is true, run each mandatory terminal gate in the plan's specified order, using normal test output. Only after all required gates pass may the plan authorize completion-status updates; human approvals, merges or releases remain separately controlled.
 
 For the normal successful path, **avoid repeated complete terminal campaigns on partial candidates**. A plan may group related terminal commands to minimize setup and compilation duplication, but must preserve every required configuration and acceptance topology. Prior results may be reused only where the plan explicitly demonstrates that the inputs, relevant code/test/configuration, toolchain, topology and acceptance scope are equivalent and the governing testing policy permits reuse.
 
-**A terminal failure is not permission to weaken or skip a gate.** Classify it under Section 3C, apply an authorized correction, and rerun affected mandatory checks after any invalidating change. If a source/test/manifest/CI change invalidates the full final matrix under [`AGENTS.md`](../AGENTS.md), the plan must require the full affected rerun on a new immutable candidate. “Normally once” is a scheduling goal, **not** a cap on necessary reruns. Documentation-only follow-ups need an explicit determination of whether they change any verification input; they cannot silently invalidate or waive evidence.
+**A terminal failure is not permission to weaken or skip a gate.** Classify it under Section 3C, apply an authorized correction, and rerun affected mandatory checks after any invalidating change. If a source/test/manifest/CI change invalidates the full final matrix under [`AGENTS.md`](../AGENTS.md), the plan must require the full affected rerun after the correction. “Normally once” is a scheduling goal, **not** a cap on necessary reruns. Documentation-only follow-ups need an explicit determination of whether they change any verification input; they cannot silently invalidate or waive evidence.
 
 Automated CI may run on pushes regardless of the locally planned sequence. Do not suppress required CI or treat its premature green result as proof that unfinished acceptance cases exist. Similarly, do not postpone a safety-critical prerequisite, a test required to choose a design, or an authoritative gate that the repository explicitly mandates earlier; classify it as baseline/incremental and record why.
 
 ## Applicability to fixups and interrupted PRs
 
-When writing a fixup or continuation plan, reconcile the current branch and existing receipts with Section 3A. Preserve verified work and reuse qualifying evidence. List all still-open work before scheduling the next terminal campaign; **do not instruct the agent to repeat a full QA sweep after each small fix**. Specify the new readiness boundary, frozen revision, invalidation policy and any genuinely needed reruns.
+When writing a fixup or continuation plan, reconcile the current branch and existing test results with Section 3A. Preserve verified work and reuse qualifying evidence. List all still-open work before scheduling the next terminal campaign; **do not instruct the agent to repeat a full QA sweep after each small fix**. Specify the new readiness boundary, affected-suite rerun policy and any genuinely needed reruns.
 
 The generated plan must encode these timing rules in the **opening execution contract, implementation sequence, gate schedule, decision matrix and closeout criteria**. The agent must not have to infer which gate is terminal, whether readiness has been reached or whether another run is justified.
 
@@ -648,7 +650,7 @@ Every production Rust PR plan requires >=85% line coverage of each changed produ
 
 Specify **both relevant unit tests and relevant integration tests**. Integration tests must exercise real production boundaries wherever the PR affects them; examples include filesystem durability/restart, RustFS S3 interactions, cache eviction/reload, commit/reader visibility, and end-to-end lexical indexing/search. Deterministic fakes and fault injection supplement but do not replace required real-boundary acceptance. A feature is not complete merely because unit tests pass or the coverage threshold is met.
 
-Required acceptance evidence: coverage command executed and threshold met; targeted unit suite passed; named integration harness/topology executed and passed; relevant failure and recovery scenarios passed. Classify missing infrastructure as BLOCKED and failures using the guide's required failure taxonomy. The roadmap may be marked DONE only after all mandatory gates succeed.
+Required acceptance: coverage threshold met; targeted unit suite passed; named integration harness/topology executed and passed; relevant failure and recovery scenarios passed. Standard test runner and CI results suffice. Classify missing infrastructure as BLOCKED and failures using the guide's required failure taxonomy. The roadmap may be marked DONE only after all mandatory gates succeed.
 
 ---
 
@@ -741,7 +743,7 @@ CONTINUE is the mandatory normal-execution decision, not an exception or an arch
 
 | Category | Trigger | Required agent behavior | Evidence and acceptance |
 |---|---|---|---|
-| **CONTINUE** | A prescribed task is authorized and unblocked, including after a checkpoint or when terminal readiness is false because prescribed work remains unfinished | Record the required checkpoint evidence and immediately execute the next such task in the approved order. If readiness is false, continue the missing work, not the terminal gate. | Record completed and next task IDs in the working ledger; no renewed approval or terminal response. Existing scope and approval boundaries remain binding. |
+| **CONTINUE** | A prescribed task is authorized and unblocked, including after a checkpoint or when terminal readiness is false because prescribed work remains unfinished | Record the required checkpoint evidence and immediately execute the next such task in the approved order. If readiness is false, continue the missing work, not the terminal gate. | Continue the next authorized task; no renewed approval or terminal response. Existing scope and approval boundaries remain binding. |
 | **AUTO-RESOLVE** | An exact, applicable rule is expressly preauthorized in the plan and its source-level preconditions hold | Apply only that rule, verify its bounds, and continue. Never generalize it or override existing invariants. | Record the trigger, rule ID, source evidence, action, and verification. |
 | **DEFER AND CONTINUE** | An architectural question remains open, but independent work can safely proceed without assuming its resolution | Record the question, options, implications, and recommendation; continue independent investigation/testing/documentation. Do not implement the dependent choice or finalize its contract. | Mark the affected gate DECISION REQUIRED/BLOCKED, identify dependent work, and obtain human approval before closure. |
 | **HARD STOP** | Continuing affected work would violate an approved invariant, risk corruption/data loss, exceed scope, rely on an unverified safety-critical assumption, or require an unapproved irreversible architectural choice | Halt affected work immediately; do not improvise or weaken tests/contracts. Continue other tasks only if isolation and safety are demonstrable; otherwise halt the PR. | Report exact file/symbol, observation, invariant/authorization issue, impact, alternatives, and the smallest decision required from a human reviewer. |
@@ -752,7 +754,7 @@ Every foreseeable condition must specify **ID, observable trigger/source check, 
 
 | ID | Trigger / source check | Category | Authorized response | Prohibited action | Gate / escalation |
 |---|---|---|---|---|---|
-| D-00 | Routine checkpoint or unfinished authorized task; no applicable blocker | CONTINUE | Record actual evidence and next task ID; execute that task immediately | Terminal response, routine approval request, premature terminal gate | Continue authorized work; no escalation |
+| D-00 | Routine checkpoint or unfinished authorized task; no applicable blocker | CONTINUE | Execute the next task immediately | Terminal response, routine approval request, premature terminal gate | Continue authorized work; no escalation |
 | D-01 | Verified implementation differs from proposed design | DEFER AND CONTINUE | Preserve working behavior, document delta, continue unrelated audit | Rewrite implementation or approve a new contract | Affected contract DECISION REQUIRED; human reviewer |
 | D-02 | Exact approved compatibility rule applies, all preconditions verified | AUTO-RESOLVE | Apply stated rule and record proof | Generalize beyond the rule | Record rule ID and evidence |
 | D-03 | Next step would weaken durable publication or immutable snapshot visibility | HARD STOP | Halt affected work and request decision | Ship weaker guarantees | Human architecture approval |
@@ -787,9 +789,9 @@ Phase 4: complete required implementation and test oracles; run **focused** dete
 
 Phase 5: audit terminal-gate readiness under Section 3G; if required implementation, fixtures or focused evidence are missing, CONTINUE the affected earlier phase. Run any required early diagnostic benchmarks only when independently justified as prerequisites or incremental checks. Do not freeze or execute final qualification on an incomplete candidate.
 
-Phase 6: once pre-freeze readiness is satisfied, freeze the completed candidate and verify terminal execution readiness against its immutable identity. Execute the **terminal** repository-prescribed verification matrix (including formatting, linting, testing, coverage, real-boundary gates, final correctness-gated benchmarks and instrumentation-overhead qualification as applicable), and reconcile documentation with verified results.
+Phase 6: once pre-freeze readiness is satisfied, verify the completed implementation. Execute the **terminal** repository-prescribed verification matrix (including formatting, linting, testing, coverage, real-boundary gates, final correctness-gated benchmarks and instrumentation-overhead qualification as applicable), and reconcile documentation with delivered behavior.
 
-Each phase transition is a routine continuation unless an express approval boundary or applicable blocker prevents it. Record checkpoint evidence, then immediately execute the next prescribed unblocked task. Only the termination admission rules in §3F permit an incomplete handoff.
+Each phase transition is a routine continuation unless an express approval boundary or applicable blocker prevents it. Immediately execute the next prescribed unblocked task. Only the termination admission rules in §3F permit an incomplete handoff.
 
 Do not invent exact command names; inspect the repository's current CI and scripts. The plan's stage definitions must distinguish routine focused checks from terminal campaigns and specify which changes require rerunning final checks. Required preliminary, safety-critical, CI and recovery gates remain mandatory.
 

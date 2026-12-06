@@ -191,6 +191,8 @@ cargo doc --workspace --no-deps
 `rust-toolchain.toml` selects the compiler; `./install.sh` installs exactly that
 release plus its components. See [docs/RUST_TOOLCHAIN.md](docs/RUST_TOOLCHAIN.md).
 
+For Distributed development, use `bash tests/distributed/run.sh` to run ordinary Rust tests and the real authenticated etcd suites. To run just the real suites use `bash tests/etcd/run.sh`. Test definitions and fixtures are Rust code; standard Cargo test results are the acceptance mechanism. See [testing policy](docs/TESTING.md).
+
 The foundation requires no async runtime or remote service for local mode; content digests use the audited RustCrypto `sha2` crate rather than project-authored cryptography. The opt-in remote S3/RustFS adapter and its real-backend acceptance tests are described above.
 
 ## Maintenance
