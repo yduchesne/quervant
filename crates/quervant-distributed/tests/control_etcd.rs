@@ -1171,6 +1171,10 @@ async fn d03_r03_client_partition_and_automatic_coordinator_failover() {
             .exact(b"/quervant/v1/control/state")
             .await
             .unwrap();
+        assert_eq!(
+            state_under_b.value, state.value,
+            "successor preserves the original desired state"
+        );
 
         proxy.restore().await.expect("restore");
         let mut stale_client = fixture.raw_client(&fixture.pki.coord_a).await;

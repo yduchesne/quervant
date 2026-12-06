@@ -9046,54 +9046,51 @@ async fn d03_f3_u09_guard_isolation_and_pinning() {
         assert_eq!(model_image(&candidate), before, "{label} writes nothing");
     }
 
-    // Pinned snapshot: M is captured at R, then an external election advances R.
+    // Pinned snapshot: M is captured at R, then an external valid state update
+    // advances R. The pinned view retains the old managed schema and revision.
     let (model, _seed) = model_with_catalog(1);
     let connector = FakeConnector::new(model.clone());
     bootstrap(&connector).await;
+    let mut setup = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    setup.tick().await.unwrap();
+    setup
+        .configure_node(profile(1, 1, RoleMask::READER, 2, 0, 1))
+        .await
+        .unwrap();
+    setup.manage_index(id1(), policy_one()).await.unwrap();
     let r = model.lock().unwrap().revision;
     let meta_value = model.lock().unwrap().current(&mkey).unwrap().value.clone();
+    let updated_state = qctl(
+        2,
+        NATIVE,
+        &f4_state_tail(3, 1, 1, Some(f4_managed_tail(None, &[]))),
+    );
     connector.script().push(
         ScriptInvocation::Range(RangeSpec::exact(mkey.clone(), None)),
-        ScriptAction::CaptureRangeThen(Box::new(|model| {
+        ScriptAction::CaptureRangeThen(Box::new(move |model| {
             let at = model.revision + 1;
-            let term = codec::encode_term(&CID_BYTES, NATIVE, TermRecord { term: 1 });
-            let leader = codec::encode_leader(
-                &CID_BYTES,
-                NATIVE,
-                LeaderRecord {
-                    term: LeadershipTerm::new(1).unwrap(),
-                    coordinator_id: CoordinatorId::new(1).unwrap(),
-                    lease_id: 100,
-                },
-            );
-            model.put_at(at, term_key(), term, 0);
-            model.put_at(at, leader_key(), leader, 100);
+            model.put_at(at, state_key(), updated_state.clone(), 0);
         })),
     );
     let backend = connector.connect(0, deadline()).await.unwrap();
     let mut store = Store::new(backend, cid(), NATIVE);
     let pinned = store.snapshot(deadline(), None, None).await.unwrap();
     assert_eq!(pinned.revision, r);
-    assert_eq!(pinned.term.term, 0);
-    assert!(pinned.leader.is_none());
-    assert!(pinned.catalog_entries.is_empty(), "no managed indexes");
-    assert_eq!(
-        model.lock().unwrap().current(&mkey).unwrap().value,
-        meta_value,
-        "meta bytes unchanged by election"
-    );
+    assert_eq!(pinned.term.term, 1);
+    assert_eq!(pinned.state.state_rev, 2, "pinned pre-update state");
+    let entry = pinned
+        .catalog_entries
+        .get(&id1())
+        .and_then(|entry| entry.as_ref())
+        .expect("pinned managed entry");
+    assert_eq!(entry.index_id(), id1());
+    let _ = meta_value;
     connector.script().assert_done();
     let backend = connector.connect(0, deadline()).await.unwrap();
     let mut store = Store::new(backend, cid(), NATIVE);
-    assert_eq!(
-        store
-            .snapshot(deadline(), None, None)
-            .await
-            .unwrap()
-            .term
-            .term,
-        1
-    );
+    let fresh = store.snapshot(deadline(), None, None).await.unwrap();
+    assert_eq!(fresh.state.state_rev, 3, "fresh view sees the update");
+    assert_eq!(fresh.catalog_entries.len(), 1);
 
     // Compaction after the captured anchor yields SnapshotExpired.
     let (model, _seed) = model_with_catalog(1);
