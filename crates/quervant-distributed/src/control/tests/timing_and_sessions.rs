@@ -923,209 +923,241 @@ async fn seam_actions_and_connector_deadline() {
     );
 }
 
-#[tokio::test(start_paused = true)]
-async fn run_actual_transient_paths() {
-    #[derive(Clone, Copy, Debug)]
-    enum Case {
-        Conflict,
-        SnapshotExpired,
-        Ambiguous,
-        Unavailable,
-        Deadline,
-        LeaseUncertain,
-        LeaseLost,
-        NotLeader,
-    }
-    for (case, _run_id) in [
-        (Case::Conflict, "RUN-Conflict"),
-        (Case::SnapshotExpired, "RUN-SnapshotExpired"),
-        (Case::Ambiguous, "RUN-AmbiguousWrite"),
-        (Case::Unavailable, "RUN-Unavailable"),
-        (Case::Deadline, "RUN-Deadline"),
-        (Case::LeaseUncertain, "RUN-LeaseUncertain"),
-        (Case::LeaseLost, "RUN-LeaseLost"),
-        (Case::NotLeader, "RUN-NotLeader"),
-    ] {
-        let (model, _seed) = model_with_catalog(1);
-        let connector = FakeConnector::new(model.clone());
-        bootstrap(&connector).await;
-        let active = matches!(
-            case,
-            Case::LeaseUncertain | Case::LeaseLost | Case::NotLeader
-        );
-        let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
-        if active {
-            assert!(
-                matches!(coord.tick().await.unwrap(), CoordinatorTick::Acquired { term } if term.get() == 1)
-            );
-        }
-        if matches!(case, Case::LeaseLost) {
-            tokio::time::advance(Duration::from_secs(13)).await;
-        }
-        if matches!(case, Case::NotLeader) {
-            model.lock().unwrap().expire(100);
-        }
-        let before = model_image(&model.lock().unwrap());
-        let mut compacted = model.lock().unwrap().clone();
-        if matches!(case, Case::SnapshotExpired) {
-            replace_schema_in_place(&mut compacted, 1, "alpha", 1, &simple_schema_u64());
-            compacted.compact(before.0 + 1);
-        }
-        let start = tokio::time::Instant::now();
-        let meta_range = RangeSpec::exact(meta_key(), None);
-        let original_elect = f6_election_spec(&before, 1, 1, 100);
-        match case {
-            Case::Conflict => connector.script().push(
-                ScriptInvocation::Txn(original_elect.clone()),
-                ScriptAction::BeforeTxn(Box::new(|model| {
-                    let pre = model_image(model);
-                    let lease = model.grant(15);
-                    assert_eq!((lease.id, lease.ttl), (101, 15));
-                    let spec = f6_election_spec(&pre, 1, 2, 101);
-                    let reply = model.txn(&spec).unwrap();
-                    assert!(reply.succeeded);
-                    assert_delta_image(
-                        &pre,
-                        &model_image(model),
-                        &f6_election_writes(1, 2, 101),
-                        &[],
-                    );
-                })),
-            ),
-            Case::SnapshotExpired => connector.script().push(
-                ScriptInvocation::Range(meta_range.clone()),
-                ScriptAction::CaptureRangeThen(Box::new(|model| {
-                    replace_schema_in_place(model, 1, "alpha", 1, &simple_schema_u64());
-                    model.compact(model.revision);
-                })),
-            ),
-            Case::Ambiguous => connector.script().push(
-                ScriptInvocation::Txn(original_elect.clone()),
-                ScriptAction::TxnApplyThenError,
-            ),
-            Case::Unavailable => connector.script().push(
-                ScriptInvocation::Connect(0),
-                ScriptAction::ControlError(ControlError::Unavailable),
-            ),
-            Case::Deadline => connector.script().push(
-                ScriptInvocation::Range(meta_range),
-                ScriptAction::Delay(
-                    start + Duration::from_secs(10),
-                    Box::new(ScriptAction::Delegate),
-                ),
-            ),
-            Case::LeaseUncertain => connector.script().push(
-                ScriptInvocation::Renew(100),
-                ScriptAction::ControlError(ControlError::LeaseUncertain),
-            ),
-            Case::LeaseLost | Case::NotLeader => {}
-        }
-        let invocations = connector.invocations().len();
-        let connects = connect_invocations(&connector);
-        let txns = txn_invocations(&connector);
-        let grants = grant_invocations(&connector);
-        let renews = count_invocations(&connector, |i| matches!(i, ScriptInvocation::Renew(_)));
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let mut run = Box::pin(coord.run(cancel.clone()));
-        f6_poll_pending(run.as_mut()).await;
-        let expected_first_connects = connects + usize::from(!matches!(case, Case::LeaseLost));
-        let expected_first_txns =
-            txns + usize::from(matches!(case, Case::Conflict | Case::Ambiguous));
-        let expected_first_grants =
-            grants + usize::from(matches!(case, Case::Conflict | Case::Ambiguous));
-        assert_eq!(connect_invocations(&connector), expected_first_connects);
-        assert_eq!(txn_invocations(&connector), expected_first_txns);
-        assert_eq!(grant_invocations(&connector), expected_first_grants);
-        assert_eq!(
-            count_invocations(&connector, |i| matches!(i, ScriptInvocation::Renew(_))),
-            renews + usize::from(matches!(case, Case::LeaseUncertain))
-        );
-        if matches!(case, Case::LeaseLost) {
-            assert_eq!(connector.invocations().len(), invocations);
-        }
-        if matches!(case, Case::Deadline) {
-            assert_eq!(model_image(&model.lock().unwrap()), before);
-            assert_eq!(connector.drops(), 0);
-            tokio::time::advance(Duration::from_secs(9)).await;
-            f6_poll_pending(run.as_mut()).await;
-            assert_eq!(connect_invocations(&connector), connects + 1);
-            assert_eq!(txn_invocations(&connector), txns);
-            assert_eq!(grant_invocations(&connector), grants);
-            assert_eq!(connector.drops(), 0);
-            tokio::time::advance(Duration::from_secs(1)).await;
-            f6_poll_pending(run.as_mut()).await;
-            assert_eq!(tokio::time::Instant::now(), start + Duration::from_secs(10));
-            assert_eq!(connector.drops(), 1);
-        } else {
-            assert_eq!(tokio::time::Instant::now(), start);
-        }
-        connector.script().assert_done();
-        assert_eq!(connect_invocations(&connector), expected_first_connects);
-        assert_eq!(txn_invocations(&connector), expected_first_txns);
-        assert_eq!(grant_invocations(&connector), expected_first_grants);
-        let first = model_image(&model.lock().unwrap());
-        match case {
-            Case::Conflict => {
-                let (spec, pre, external, reply) =
-                    connector.race_witness().expect("competing election");
-                assert_eq!(spec, original_elect);
-                assert_eq!(pre, before);
-                assert_eq!(external, first);
-                assert!(!reply.succeeded);
-                assert_delta_image(&before, &first, &f6_election_writes(1, 2, 101), &[]);
-            }
-            Case::SnapshotExpired => {
-                assert_eq!(first, model_image(&compacted));
-                assert_eq!(model.lock().unwrap().compact_floor, before.0 + 1);
-            }
-            Case::Ambiguous => {
-                assert_delta_image(&before, &first, &f6_election_writes(1, 1, 100), &[]);
-            }
-            _ => assert_eq!(first, before),
-        }
-        let first_invocations = connector.invocations().len();
-        tokio::time::advance(Duration::from_millis(999)).await;
-        f6_poll_pending(run.as_mut()).await;
-        assert_eq!(connector.invocations().len(), first_invocations);
-        tokio::time::advance(Duration::from_millis(1)).await;
-        f6_poll_pending(run.as_mut()).await;
-        assert_eq!(connect_invocations(&connector), expected_first_connects + 1);
-        let next = model_image(&model.lock().unwrap());
-        let acquire = match case {
-            Case::SnapshotExpired | Case::Unavailable | Case::Deadline => Some((1, 100)),
-            Case::NotLeader => Some((2, 101)),
-            _ => None,
-        };
-        if let Some((term, lease)) = acquire {
-            assert_eq!(txn_invocations(&connector), expected_first_txns + 1);
-            assert_eq!(grant_invocations(&connector), expected_first_grants + 1);
-            assert_eq!(
-                f4_last_spec(&connector),
-                f6_election_spec(&first, term, 1, lease)
-            );
-            assert_delta_image(&first, &next, &f6_election_writes(term, 1, lease), &[]);
-        } else {
-            assert_eq!(txn_invocations(&connector), expected_first_txns);
-            assert_eq!(grant_invocations(&connector), expected_first_grants);
-            assert_eq!(next, first);
-        }
-        let after_next = connector.invocations().len();
-        cancel.cancel();
-        assert_eq!(run.as_mut().await, Ok(()));
-        drop(run);
-        tokio::time::advance(Duration::from_secs(20)).await;
-        assert_eq!(connector.invocations().len(), after_next);
-        assert_eq!(
-            coord
-                .configure_node(profile(1, 1, RoleMask::READER, 1, 0, 1))
-                .await
-                .unwrap_err(),
-            ControlError::NotLeader
-        );
-        assert_eq!(connector.invocations().len(), after_next);
-        assert_eq!(model_image(&model.lock().unwrap()), next);
-    }
+#[derive(Clone, Copy, Debug)]
+enum RunFailure {
+    Conflict,
+    SnapshotExpired,
+    Ambiguous,
+    Unavailable,
+    Deadline,
+    LeaseUncertain,
+    LeaseLost,
+    NotLeader,
+}
 
+async fn verify_run_recovers(case: RunFailure) {
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    bootstrap(&connector).await;
+    let active = matches!(
+        case,
+        RunFailure::LeaseUncertain | RunFailure::LeaseLost | RunFailure::NotLeader
+    );
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    if active {
+        assert!(
+            matches!(coord.tick().await.unwrap(), CoordinatorTick::Acquired { term } if term.get() == 1)
+        );
+    }
+    if matches!(case, RunFailure::LeaseLost) {
+        tokio::time::advance(Duration::from_secs(13)).await;
+    }
+    if matches!(case, RunFailure::NotLeader) {
+        model.lock().unwrap().expire(100);
+    }
+    let before = model_image(&model.lock().unwrap());
+    let mut compacted = model.lock().unwrap().clone();
+    if matches!(case, RunFailure::SnapshotExpired) {
+        replace_schema_in_place(&mut compacted, 1, "alpha", 1, &simple_schema_u64());
+        compacted.compact(before.0 + 1);
+    }
+    let start = tokio::time::Instant::now();
+    let meta_range = RangeSpec::exact(meta_key(), None);
+    let original_elect = f6_election_spec(&before, 1, 1, 100);
+    match case {
+        RunFailure::Conflict => connector.script().push(
+            ScriptInvocation::Txn(original_elect.clone()),
+            ScriptAction::BeforeTxn(Box::new(|model| {
+                let pre = model_image(model);
+                let lease = model.grant(15);
+                assert_eq!((lease.id, lease.ttl), (101, 15));
+                let spec = f6_election_spec(&pre, 1, 2, 101);
+                let reply = model.txn(&spec).unwrap();
+                assert!(reply.succeeded);
+                assert_delta_image(
+                    &pre,
+                    &model_image(model),
+                    &f6_election_writes(1, 2, 101),
+                    &[],
+                );
+            })),
+        ),
+        RunFailure::SnapshotExpired => connector.script().push(
+            ScriptInvocation::Range(meta_range.clone()),
+            ScriptAction::CaptureRangeThen(Box::new(|model| {
+                replace_schema_in_place(model, 1, "alpha", 1, &simple_schema_u64());
+                model.compact(model.revision);
+            })),
+        ),
+        RunFailure::Ambiguous => connector.script().push(
+            ScriptInvocation::Txn(original_elect.clone()),
+            ScriptAction::TxnApplyThenError,
+        ),
+        RunFailure::Unavailable => connector.script().push(
+            ScriptInvocation::Connect(0),
+            ScriptAction::ControlError(ControlError::Unavailable),
+        ),
+        RunFailure::Deadline => connector.script().push(
+            ScriptInvocation::Range(meta_range),
+            ScriptAction::Delay(
+                start + Duration::from_secs(10),
+                Box::new(ScriptAction::Delegate),
+            ),
+        ),
+        RunFailure::LeaseUncertain => connector.script().push(
+            ScriptInvocation::Renew(100),
+            ScriptAction::ControlError(ControlError::LeaseUncertain),
+        ),
+        RunFailure::LeaseLost | RunFailure::NotLeader => {}
+    }
+    let invocations = connector.invocations().len();
+    let connects = connect_invocations(&connector);
+    let txns = txn_invocations(&connector);
+    let grants = grant_invocations(&connector);
+    let renews = count_invocations(&connector, |i| matches!(i, ScriptInvocation::Renew(_)));
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let mut run = Box::pin(coord.run(cancel.clone()));
+    f6_poll_pending(run.as_mut()).await;
+    let expected_first_connects = connects + usize::from(!matches!(case, RunFailure::LeaseLost));
+    let expected_first_txns =
+        txns + usize::from(matches!(case, RunFailure::Conflict | RunFailure::Ambiguous));
+    let expected_first_grants =
+        grants + usize::from(matches!(case, RunFailure::Conflict | RunFailure::Ambiguous));
+    assert_eq!(connect_invocations(&connector), expected_first_connects);
+    assert_eq!(txn_invocations(&connector), expected_first_txns);
+    assert_eq!(grant_invocations(&connector), expected_first_grants);
+    assert_eq!(
+        count_invocations(&connector, |i| matches!(i, ScriptInvocation::Renew(_))),
+        renews + usize::from(matches!(case, RunFailure::LeaseUncertain))
+    );
+    if matches!(case, RunFailure::LeaseLost) {
+        assert_eq!(connector.invocations().len(), invocations);
+    }
+    if matches!(case, RunFailure::Deadline) {
+        assert_eq!(model_image(&model.lock().unwrap()), before);
+        assert_eq!(connector.drops(), 0);
+        tokio::time::advance(Duration::from_secs(9)).await;
+        f6_poll_pending(run.as_mut()).await;
+        assert_eq!(connect_invocations(&connector), connects + 1);
+        assert_eq!(txn_invocations(&connector), txns);
+        assert_eq!(grant_invocations(&connector), grants);
+        assert_eq!(connector.drops(), 0);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        f6_poll_pending(run.as_mut()).await;
+        assert_eq!(tokio::time::Instant::now(), start + Duration::from_secs(10));
+        assert_eq!(connector.drops(), 1);
+    } else {
+        assert_eq!(tokio::time::Instant::now(), start);
+    }
+    connector.script().assert_done();
+    assert_eq!(connect_invocations(&connector), expected_first_connects);
+    assert_eq!(txn_invocations(&connector), expected_first_txns);
+    assert_eq!(grant_invocations(&connector), expected_first_grants);
+    let first = model_image(&model.lock().unwrap());
+    match case {
+        RunFailure::Conflict => {
+            let (spec, pre, external, reply) =
+                connector.race_witness().expect("competing election");
+            assert_eq!(spec, original_elect);
+            assert_eq!(pre, before);
+            assert_eq!(external, first);
+            assert!(!reply.succeeded);
+            assert_delta_image(&before, &first, &f6_election_writes(1, 2, 101), &[]);
+        }
+        RunFailure::SnapshotExpired => {
+            assert_eq!(first, model_image(&compacted));
+            assert_eq!(model.lock().unwrap().compact_floor, before.0 + 1);
+        }
+        RunFailure::Ambiguous => {
+            assert_delta_image(&before, &first, &f6_election_writes(1, 1, 100), &[]);
+        }
+        _ => assert_eq!(first, before),
+    }
+    let first_invocations = connector.invocations().len();
+    tokio::time::advance(Duration::from_millis(999)).await;
+    f6_poll_pending(run.as_mut()).await;
+    assert_eq!(connector.invocations().len(), first_invocations);
+    tokio::time::advance(Duration::from_millis(1)).await;
+    f6_poll_pending(run.as_mut()).await;
+    assert_eq!(connect_invocations(&connector), expected_first_connects + 1);
+    let next = model_image(&model.lock().unwrap());
+    let acquire = match case {
+        RunFailure::SnapshotExpired | RunFailure::Unavailable | RunFailure::Deadline => Some((1, 100)),
+        RunFailure::NotLeader => Some((2, 101)),
+        _ => None,
+    };
+    if let Some((term, lease)) = acquire {
+        assert_eq!(txn_invocations(&connector), expected_first_txns + 1);
+        assert_eq!(grant_invocations(&connector), expected_first_grants + 1);
+        assert_eq!(
+            f4_last_spec(&connector),
+            f6_election_spec(&first, term, 1, lease)
+        );
+        assert_delta_image(&first, &next, &f6_election_writes(term, 1, lease), &[]);
+    } else {
+        assert_eq!(txn_invocations(&connector), expected_first_txns);
+        assert_eq!(grant_invocations(&connector), expected_first_grants);
+        assert_eq!(next, first);
+    }
+    let after_next = connector.invocations().len();
+    cancel.cancel();
+    assert_eq!(run.as_mut().await, Ok(()));
+    drop(run);
+    tokio::time::advance(Duration::from_secs(20)).await;
+    assert_eq!(connector.invocations().len(), after_next);
+    assert_eq!(
+        coord
+            .configure_node(profile(1, 1, RoleMask::READER, 1, 0, 1))
+            .await
+            .unwrap_err(),
+        ControlError::NotLeader
+    );
+    assert_eq!(connector.invocations().len(), after_next);
+    assert_eq!(model_image(&model.lock().unwrap()), next);
+}
+
+#[tokio::test(start_paused = true)]
+async fn run_recovers_after_conflict() {
+    verify_run_recovers(RunFailure::Conflict).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn run_recovers_after_snapshot_expired() {
+    verify_run_recovers(RunFailure::SnapshotExpired).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn run_recovers_after_ambiguous_write() {
+    verify_run_recovers(RunFailure::Ambiguous).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn run_recovers_after_unavailable() {
+    verify_run_recovers(RunFailure::Unavailable).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn run_recovers_after_deadline() {
+    verify_run_recovers(RunFailure::Deadline).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn run_recovers_after_lease_uncertain() {
+    verify_run_recovers(RunFailure::LeaseUncertain).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn run_recovers_after_lease_lost() {
+    verify_run_recovers(RunFailure::LeaseLost).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn run_recovers_after_not_leader() {
+    verify_run_recovers(RunFailure::NotLeader).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn run_stops_after_wrong_cluster() {
     // Fatal identity failure stops the loop once.
     let (model, _seed) = model_with_catalog(1);
     let connector = FakeConnector::new(model);

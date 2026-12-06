@@ -326,43 +326,42 @@ async fn sticky_connect_and_bootstrap() {
     );
 }
 
+async fn verify_bootstrap_presend(fault: KvFailure, expected: ControlError) {
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    let before = model_image(&model.lock().unwrap());
+    connector.script().push(
+        ScriptInvocation::Range(RangeSpec::exact(meta_key(), None)),
+        ScriptAction::KvFailure(fault),
+    );
+    assert_eq!(
+        super::super::driver::bootstrap_with(&connector).await.unwrap_err(),
+        expected
+    );
+    assert_eq!(txn_invocations(&connector), 0);
+    assert_eq!(connector.txn_calls(), 0);
+    assert_eq!(grant_invocations(&connector), 0);
+    assert_eq!(model_image(&model.lock().unwrap()), before);
+    connector.script().assert_done();
+}
+
 #[tokio::test(start_paused = true)]
-async fn bootstrap_confirmation_and_presend() {
-    for (fault, expected, case) in [
-        (
-            KvFailure::PermissionDenied,
-            ControlError::PermissionDenied,
-            "B-presend-permission",
-        ),
-        (
-            KvFailure::Unavailable,
-            ControlError::Unavailable,
-            "B-presend-unavailable",
-        ),
-        (
-            KvFailure::Compacted,
-            ControlError::SnapshotExpired,
-            "B-presend-compacted",
-        ),
-    ] {
-        let (model, _seed) = model_with_catalog(1);
-        let connector = FakeConnector::new(model.clone());
-        let before = model_image(&model.lock().unwrap());
-        connector.script().push(
-            ScriptInvocation::Range(RangeSpec::exact(meta_key(), None)),
-            ScriptAction::KvFailure(fault),
-        );
-        assert_eq!(
-            super::super::driver::bootstrap_with(&connector).await.unwrap_err(),
-            expected,
-            "{case}"
-        );
-        assert_eq!(txn_invocations(&connector), 0);
-        assert_eq!(connector.txn_calls(), 0);
-        assert_eq!(grant_invocations(&connector), 0);
-        assert_eq!(model_image(&model.lock().unwrap()), before);
-        connector.script().assert_done();
-    }
+async fn bootstrap_presend_permission_denied() {
+    verify_bootstrap_presend(KvFailure::PermissionDenied, ControlError::PermissionDenied).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn bootstrap_presend_unavailable() {
+    verify_bootstrap_presend(KvFailure::Unavailable, ControlError::Unavailable).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn bootstrap_presend_compaction() {
+    verify_bootstrap_presend(KvFailure::Compacted, ControlError::SnapshotExpired).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn bootstrap_presend_deadline() {
     let (model, _seed) = model_with_catalog(1);
     let connector = FakeConnector::new(model.clone());
     let before = model_image(&model.lock().unwrap());
@@ -381,56 +380,65 @@ async fn bootstrap_confirmation_and_presend() {
     assert_eq!(grant_invocations(&connector), 0);
     assert_eq!(model_image(&model.lock().unwrap()), before);
     connector.script().assert_done();
+}
 
-    // Actual commit followed by failed confirmation, not a synthetic true reply.
-    for late in [false, true] {
-        let (model, _seed) = model_with_catalog(1);
-        let connector = FakeConnector::new(model.clone());
-        let before = model_image(&model.lock().unwrap());
-        let writes = [
-            (term_key(), qctl(1, NATIVE, &f4_u64b(0)), 0),
-            (state_key(), qctl(2, NATIVE, &[0; 18]), 0),
-        ];
-        let expected = f4_expected(
-            [
-                f4_guard_mv(&before, &meta_key()),
-                vec![ControlCompare::PrefixVersionZero(
-                    b"/quervant/v1/control/".to_vec(),
-                )],
-            ]
-            .concat(),
-            &writes,
-            &[],
-        );
-        let d = deadline();
-        connector.script().push(
-            ScriptInvocation::Txn(expected.clone()),
-            ScriptAction::Delegate,
-        );
-        connector.script().push(
-            ScriptInvocation::Range(RangeSpec::exact(meta_key(), None)),
-            if late {
-                ScriptAction::Delay(d, Box::new(ScriptAction::Delegate))
-            } else {
-                ScriptAction::KvFailure(KvFailure::PermissionDenied)
-            },
-        );
-        assert_eq!(
-            super::super::driver::bootstrap_with(&connector).await.unwrap_err(),
-            ControlError::AmbiguousWrite
-        );
+async fn verify_bootstrap_confirmation_failure(late: bool) {
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    let before = model_image(&model.lock().unwrap());
+    let writes = [
+        (term_key(), qctl(1, NATIVE, &f4_u64b(0)), 0),
+        (state_key(), qctl(2, NATIVE, &[0; 18]), 0),
+    ];
+    let expected = f4_expected(
+        [
+            f4_guard_mv(&before, &meta_key()),
+            vec![ControlCompare::PrefixVersionZero(
+                b"/quervant/v1/control/".to_vec(),
+            )],
+        ]
+        .concat(),
+        &writes,
+        &[],
+    );
+    let d = deadline();
+    connector.script().push(
+        ScriptInvocation::Txn(expected.clone()),
+        ScriptAction::Delegate,
+    );
+    connector.script().push(
+        ScriptInvocation::Range(RangeSpec::exact(meta_key(), None)),
         if late {
-            assert_eq!(tokio::time::Instant::now(), d);
-        }
-        assert_eq!(txn_invocations(&connector), 1);
-        assert_eq!(connector.txn_calls(), 1);
-        assert_eq!(grant_invocations(&connector), 0);
-        assert_eq!(f4_last_spec(&connector), expected);
-        let after = model_image(&model.lock().unwrap());
-        assert_delta_image(&before, &after, &writes, &[]);
-        connector.script().assert_done();
-        assert!(snapshot_of(&connector, None, None).await.is_ok());
-        assert_eq!(model_image(&model.lock().unwrap()), after);
-        assert_eq!(txn_invocations(&connector), 1);
+            ScriptAction::Delay(d, Box::new(ScriptAction::Delegate))
+        } else {
+            ScriptAction::KvFailure(KvFailure::PermissionDenied)
+        },
+    );
+    assert_eq!(
+        super::super::driver::bootstrap_with(&connector).await.unwrap_err(),
+        ControlError::AmbiguousWrite
+    );
+    if late {
+        assert_eq!(tokio::time::Instant::now(), d);
     }
+    assert_eq!(txn_invocations(&connector), 1);
+    assert_eq!(connector.txn_calls(), 1);
+    assert_eq!(grant_invocations(&connector), 0);
+    assert_eq!(f4_last_spec(&connector), expected);
+    let after = model_image(&model.lock().unwrap());
+    assert_delta_image(&before, &after, &writes, &[]);
+    connector.script().assert_done();
+    assert!(snapshot_of(&connector, None, None).await.is_ok());
+    assert_eq!(model_image(&model.lock().unwrap()), after);
+    assert_eq!(txn_invocations(&connector), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn bootstrap_committed_but_confirmation_denied() {
+    verify_bootstrap_confirmation_failure(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn bootstrap_committed_but_confirmation_late() {
+    verify_bootstrap_confirmation_failure(true).await;
 }
