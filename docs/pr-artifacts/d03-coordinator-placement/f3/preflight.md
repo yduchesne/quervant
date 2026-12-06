@@ -1,0 +1,21 @@
+# D03-F3 preflight
+
+- BASE: `8d8e395581fbaaf11b07a1f5c00bd6339a163665`.
+- F3 START / remote PR head: `994a6c6dbcbc57e9d3fa213cc98cc3aa7f81d4b2` (tree `61f3247e…`).
+- Resume checkpoint 1: `7ed902701a975068774626dfc46b104363c233fd`.
+- Resume checkpoint 2: `361d5a781197a2e68ae572fb00ba7e4c9c4da4e7`.
+- Resume checkpoint 3: `ae91d1ff0cd10eade3997240fe187cc658e404f6`.
+- Resume checkpoint 4: `f24c26929d6146cb1b3aa03d6de182f5ffade31c`.
+- Resume checkpoint 5: `abae7806dea25aac9fe0b2e2607ae3d7156c73ee`.
+- **TESTED_F3: `86f1309be8aff6aab5f7619169d678d04cdcdc98` (tree `63a6b5cb783e926b001ff14a1e6eed89dfdf91f0`, parent `abae7806dea25aac9fe0b2e2607ae3d7156c73ee`).**
+- Approved F3 plan copy: `DETAILED_QUALIFICATION_PLAN.md`, SHA-256 `aa69f6f457feb1e7c2d2e24c32babf43ede9a7d2aa68ed086ccaf5962c7304e9`; source and copy are byte-identical.
+- Resume addendum: `D03-F3-RESUME-FROM-CHECKPOINT.md`, SHA-256 `50c4ed907d5ab5f1fdf81bd15729254e165503925422072ce1693c2bf5bc2500`.
+- Toolchain: rustc/cargo `1.98.1`, cargo-llvm-cov `0.9.1`, Python `3.12.3`, vendored `libprotoc 31.1`.
+- Pinned fixture: official etcd `3.6.17`, binary SHA-256 `b185e71ff67f3f35661fea57967bca11225b3e6268288fccae0cf5d23aecf8c8`.
+- Foreign untracked path `docs/pr-artifacts/perf-06-b/evidence/f2-ci-status.txt` has the admitted SHA-256 `c286db999aeaf3943fdb3f731cf823a9336eedc79311fa77254a66976ea3e7c7`; untouched and never staged.
+- No `Cargo.toml`/`Cargo.lock`/toolchain/CI/classifier/runner/validator/installer change between BASE and TESTED_F3. Dependency graph is unchanged.
+- F3 file allowlist (START → TESTED_F3): `control/driver.rs` (production telemetry only), `control/tests.rs`, `tests/control/fixture.rs`, `tests/control_etcd.rs`, `docs/distributed/D03-COORDINATOR-PLACEMENT.md`.
+- Production delta is exactly 11 inserted / 5 removed lines in `driver.rs`: node `AmbiguousWrite` emits `control_error/ambiguous`; node `LeaseLost`/`LeaseUncertain` emits `control_error/lost`; coordinator local proof expiry emits `leader_lost/lost`; node local proof expiry emits `control_error/lost`; node inactive/active errors use `emit_node_lost`.
+- Test inventory: **278** library tests (65 → 76 D03 `d03_` functions, 11 new), **6** ignored D03 real, **10** ignored D02 real, **108** QA tests.
+- Focused pre-freeze execution: 278/278 library pass; 108/108 QA pass; all six real parents pass against the pinned 3-member fixture; Clippy `-D warnings`, fmt, docs and shell syntax clean.
+- No waived case, no ignored new ordinary test, no feature/dependency/coverage-exclusion change.
