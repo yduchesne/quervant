@@ -9982,3 +9982,543 @@ async fn d03_f4_run_fatal_variants() {
     }
     expect_fatal(connector, ControlError::NotInitialized).await;
 }
+
+// F4 — independent literal expected ControlTxn for each command family.
+fn f4_u16b(v: u16) -> Vec<u8> {
+    v.to_be_bytes().to_vec()
+}
+fn f4_u32b(v: u32) -> Vec<u8> {
+    v.to_be_bytes().to_vec()
+}
+fn f4_u64b(v: u64) -> Vec<u8> {
+    v.to_be_bytes().to_vec()
+}
+fn f4_profile_tail(mode: u8) -> Vec<u8> {
+    let mut out = f4_u64b(1);
+    out.extend(f4_u32b(1));
+    out.push(3);
+    out.push(mode);
+    out.push(2);
+    out.push(2);
+    out.push(1);
+    out.extend(f4_u16b(12));
+    out.extend(f4_u16b(16));
+    out
+}
+fn f4_reader_row(node: u64, inc: u64, rev: u64, mode: u8) -> Vec<u8> {
+    let mut out = f4_u64b(node);
+    out.extend(f4_u64b(inc));
+    out.extend(f4_u64b(rev));
+    out.push(mode);
+    out
+}
+fn f4_managed_tail(writer: Option<(u64, u64, u64)>, readers: &[(u64, u64, u64, u8)]) -> Vec<u8> {
+    let sha = *SchemaDescriptor::from_schema(&simple_schema())
+        .unwrap()
+        .sha();
+    let mut out = f4_u64b(1);
+    out.extend(f4_u64b(1));
+    out.extend_from_slice(&sha);
+    out.extend(f4_u32b(1));
+    out.extend(f4_u16b(1));
+    out.extend(f4_u64b(1));
+    out.push(1);
+    out.extend(f4_u16b(2));
+    out.extend(f4_u16b(3));
+    out.extend(f4_u16b(3));
+    out.extend(f4_u16b(4));
+    out.extend(f4_u32b(0));
+    match writer {
+        Some((node, inc, rev)) => {
+            out.push(1);
+            out.extend(f4_u64b(node));
+            out.extend(f4_u64b(inc));
+            out.extend(f4_u64b(rev));
+        }
+        None => out.push(0),
+    }
+    out.push(u8::try_from(readers.len()).unwrap());
+    for (node, inc, rev, mode) in readers {
+        out.extend(f4_reader_row(*node, *inc, *rev, *mode));
+    }
+    out
+}
+fn f4_state_tail(seq: u64, last_term: u64, mode: u8, managed: Option<Vec<u8>>) -> Vec<u8> {
+    let mut out = f4_u64b(seq);
+    out.extend(f4_u64b(last_term));
+    out.push(1);
+    out.extend(f4_profile_tail(mode));
+    match managed {
+        Some(managed) => {
+            out.push(1);
+            out.extend(managed);
+        }
+        None => out.push(0),
+    }
+    out
+}
+fn f4_live_tail(lease: u64, seq: u64, reports: &[(u32, u64, u8, u64, [u8; 32])]) -> Vec<u8> {
+    let mut out = f4_u64b(1);
+    out.extend(f4_u64b(1));
+    out.extend(f4_u64b(lease));
+    out.extend(f4_u64b(seq));
+    out.push(3);
+    out.extend(f4_u16b(1));
+    out.extend(f4_u16b(0));
+    out.push(u8::try_from(reports.len()).unwrap());
+    for (shard, rev, phase, generation, digest) in reports {
+        out.extend(f4_u64b(1));
+        out.extend(f4_u32b(*shard));
+        out.extend(f4_u64b(*rev));
+        out.push(*phase);
+        out.extend(f4_u64b(*generation));
+        out.extend_from_slice(digest);
+    }
+    out
+}
+fn f4_guard_mv(image: &Image, key: &[u8]) -> Vec<ControlCompare> {
+    match image.1.get(key) {
+        Some(v) => vec![
+            ControlCompare::ModRevisionEq(key.to_vec(), v.mod_revision),
+            ControlCompare::ValueEq(key.to_vec(), v.value.clone()),
+        ],
+        None => vec![ControlCompare::VersionEq(key.to_vec(), 0)],
+    }
+}
+fn f4_guard_mv_lease(image: &Image, key: &[u8]) -> Vec<ControlCompare> {
+    match image.1.get(key) {
+        Some(v) => vec![
+            ControlCompare::ModRevisionEq(key.to_vec(), v.mod_revision),
+            ControlCompare::ValueEq(key.to_vec(), v.value.clone()),
+            ControlCompare::LeaseEq(key.to_vec(), v.lease),
+        ],
+        None => vec![ControlCompare::VersionEq(key.to_vec(), 0)],
+    }
+}
+fn f4_guard_mod(image: &Image, key: &[u8]) -> Vec<ControlCompare> {
+    match image.1.get(key) {
+        Some(v) => vec![ControlCompare::ModRevisionEq(key.to_vec(), v.mod_revision)],
+        None => vec![ControlCompare::VersionEq(key.to_vec(), 0)],
+    }
+}
+fn f4_guard_live(image: &Image, key: &[u8]) -> Vec<ControlCompare> {
+    match image.1.get(key) {
+        Some(v) => vec![
+            ControlCompare::ModRevisionEq(key.to_vec(), v.mod_revision),
+            ControlCompare::LeaseEq(key.to_vec(), v.lease),
+        ],
+        None => vec![ControlCompare::VersionEq(key.to_vec(), 0)],
+    }
+}
+fn f4_guard_live_full(image: &Image, key: &[u8]) -> Vec<ControlCompare> {
+    match image.1.get(key) {
+        Some(v) => vec![
+            ControlCompare::ModRevisionEq(key.to_vec(), v.mod_revision),
+            ControlCompare::ValueEq(key.to_vec(), v.value.clone()),
+            ControlCompare::LeaseEq(key.to_vec(), v.lease),
+        ],
+        None => vec![ControlCompare::VersionEq(key.to_vec(), 0)],
+    }
+}
+fn f4_expected(
+    compares: Vec<ControlCompare>,
+    writes: &[(Vec<u8>, Vec<u8>, i64)],
+    deletes: &[Vec<u8>],
+) -> ControlTxn {
+    ControlTxn {
+        compares,
+        writes: writes
+            .iter()
+            .map(|(key, value, lease)| ControlWrite::Put {
+                key: key.clone(),
+                value: value.clone(),
+                lease: (*lease != 0).then_some(*lease),
+            })
+            .chain(
+                deletes
+                    .iter()
+                    .map(|key| ControlWrite::DeleteExact(key.clone())),
+            )
+            .collect(),
+    }
+}
+fn f4_last_spec(connector: &FakeConnector) -> ControlTxn {
+    connector
+        .calls()
+        .into_iter()
+        .rev()
+        .find_map(|call| match call {
+            Call::Txn(spec) => Some(spec),
+            _ => None,
+        })
+        .expect("submitted txn")
+}
+
+#[tokio::test(start_paused = true)]
+async fn d03_f4_cmd_literal_specs() {
+    let mkey = b"/quervant/v1/catalog/meta".to_vec();
+    let tkey = term_key();
+    let skey = state_key();
+    let lkey = leader_key();
+    let ekey = epoch_key(NodeId::new(1).unwrap());
+    let vkey = live_key(NodeId::new(1).unwrap());
+
+    // Bootstrap.
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    let before = model_image(&model.lock().unwrap());
+    bootstrap(&connector).await;
+    assert_eq!(
+        f4_last_spec(&connector),
+        f4_expected(
+            [
+                f4_guard_mv(&before, &mkey),
+                vec![ControlCompare::PrefixVersionZero(
+                    b"/quervant/v1/control/".to_vec()
+                )],
+            ]
+            .concat(),
+            &[
+                (tkey.clone(), qctl(1, NATIVE, &f4_u64b(0)), 0),
+                (
+                    skey.clone(),
+                    qctl(
+                        2,
+                        NATIVE,
+                        &[f4_u64b(0), f4_u64b(0), vec![0], vec![0]].concat()
+                    ),
+                    0,
+                ),
+            ],
+            &[],
+        )
+    );
+
+    // Elect.
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    bootstrap(&connector).await;
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    let before = model_image(&model.lock().unwrap());
+    coord.tick().await.unwrap();
+    assert_eq!(
+        f4_last_spec(&connector),
+        f4_expected(
+            [
+                f4_guard_mv(&before, &mkey),
+                f4_guard_mv(&before, &tkey),
+                f4_guard_mv(&before, &skey),
+                f4_guard_mv_lease(&before, &lkey),
+            ]
+            .concat(),
+            &[
+                (tkey.clone(), qctl(1, NATIVE, &f4_u64b(1)), 0),
+                (
+                    lkey.clone(),
+                    qctl(3, NATIVE, &[f4_u64b(1), f4_u64b(1), f4_u64b(100)].concat()),
+                    100,
+                ),
+            ],
+            &[],
+        )
+    );
+
+    // Configure.
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    bootstrap(&connector).await;
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    coord.tick().await.unwrap();
+    let before = model_image(&model.lock().unwrap());
+    coord
+        .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+        .await
+        .unwrap();
+    assert_eq!(
+        f4_last_spec(&connector),
+        f4_expected(
+            [
+                f4_guard_mv(&before, &mkey),
+                f4_guard_mv(&before, &tkey),
+                f4_guard_mv(&before, &skey),
+                f4_guard_mv_lease(&before, &lkey),
+                f4_guard_mod(&before, &ekey),
+                f4_guard_live(&before, &vkey),
+            ]
+            .concat(),
+            &[(
+                skey.clone(),
+                qctl(2, NATIVE, &f4_state_tail(1, 1, 1, None)),
+                0
+            )],
+            &[],
+        )
+    );
+
+    // Register.
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    bootstrap(&connector).await;
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    coord.tick().await.unwrap();
+    coord
+        .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+        .await
+        .unwrap();
+    let mut node = NodeDriver::new(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::BOTH),
+    );
+    let before = model_image(&model.lock().unwrap());
+    node.tick().await.unwrap();
+    assert_eq!(
+        f4_last_spec(&connector),
+        f4_expected(
+            [
+                f4_guard_mv(&before, &mkey),
+                f4_guard_mv(&before, &skey),
+                f4_guard_mod(&before, &ekey),
+                f4_guard_live(&before, &vkey),
+            ]
+            .concat(),
+            &[
+                (
+                    ekey.clone(),
+                    qctl(4, NATIVE, &[f4_u64b(1), f4_u64b(1)].concat()),
+                    0
+                ),
+                (
+                    vkey.clone(),
+                    qctl(5, NATIVE, &f4_live_tail(101, 0, &[])),
+                    101
+                ),
+            ],
+            &[],
+        )
+    );
+
+    // Manage.
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    bootstrap(&connector).await;
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    coord.tick().await.unwrap();
+    coord
+        .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+        .await
+        .unwrap();
+    let before = model_image(&model.lock().unwrap());
+    coord.manage_index(id1(), policy_one()).await.unwrap();
+    assert_eq!(
+        f4_last_spec(&connector),
+        f4_expected(
+            [
+                f4_guard_mv(&before, &mkey),
+                f4_guard_mv(&before, &tkey),
+                f4_guard_mv(&before, &skey),
+                f4_guard_mv_lease(&before, &lkey),
+                f4_guard_mod(&before, &ekey),
+                f4_guard_live(&before, &vkey),
+            ]
+            .concat(),
+            &[(
+                skey.clone(),
+                qctl(
+                    2,
+                    NATIVE,
+                    &f4_state_tail(2, 1, 1, Some(f4_managed_tail(None, &[]))),
+                ),
+                0,
+            )],
+            &[],
+        )
+    );
+
+    // Scheduler P0.
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    bootstrap(&connector).await;
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    coord.tick().await.unwrap();
+    coord
+        .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+        .await
+        .unwrap();
+    coord.manage_index(id1(), policy_one()).await.unwrap();
+    let mut node = NodeDriver::new(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::BOTH),
+    );
+    node.tick().await.unwrap();
+    let before = model_image(&model.lock().unwrap());
+    coord.tick().await.unwrap();
+    assert_eq!(
+        f4_last_spec(&connector),
+        f4_expected(
+            [
+                f4_guard_mv(&before, &mkey),
+                f4_guard_mv(&before, &tkey),
+                f4_guard_mv(&before, &skey),
+                f4_guard_mv_lease(&before, &lkey),
+                f4_guard_mod(&before, &ekey),
+                f4_guard_live(&before, &vkey),
+            ]
+            .concat(),
+            &[(
+                skey.clone(),
+                qctl(
+                    2,
+                    NATIVE,
+                    &f4_state_tail(3, 1, 1, Some(f4_managed_tail(Some((1, 1, 3)), &[]))),
+                ),
+                0,
+            )],
+            &[],
+        )
+    );
+
+    // Report Bootstrapping.
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    bootstrap(&connector).await;
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    coord.tick().await.unwrap();
+    coord
+        .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+        .await
+        .unwrap();
+    coord.manage_index(id1(), policy_one()).await.unwrap();
+    let mut node = NodeDriver::new(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::BOTH),
+    );
+    node.tick().await.unwrap();
+    coord.tick().await.unwrap();
+    coord.tick().await.unwrap();
+    let before = model_image(&model.lock().unwrap());
+    node.report(
+        ReportRequest::new(
+            id1(),
+            0,
+            AssignmentRevision::new(4).unwrap(),
+            Incarnation::new(1).unwrap(),
+            ReaderReport::Bootstrapping,
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        f4_last_spec(&connector),
+        f4_expected(
+            [
+                f4_guard_mv(&before, &mkey),
+                f4_guard_mv(&before, &skey),
+                f4_guard_mod(&before, &ekey),
+                f4_guard_live_full(&before, &vkey),
+            ]
+            .concat(),
+            &[(
+                vkey.clone(),
+                qctl(5, NATIVE, &f4_live_tail(101, 1, &[(0, 4, 1, 0, [0u8; 32])])),
+                101,
+            )],
+            &[],
+        )
+    );
+
+    // SetMode Draining.
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    bootstrap(&connector).await;
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    coord.tick().await.unwrap();
+    coord
+        .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+        .await
+        .unwrap();
+    let before = model_image(&model.lock().unwrap());
+    coord
+        .set_node_mode(NodeId::new(1).unwrap(), NodeMode::Draining)
+        .await
+        .unwrap();
+    assert_eq!(
+        f4_last_spec(&connector),
+        f4_expected(
+            [
+                f4_guard_mv(&before, &mkey),
+                f4_guard_mv(&before, &tkey),
+                f4_guard_mv(&before, &skey),
+                f4_guard_mv_lease(&before, &lkey),
+                f4_guard_mod(&before, &ekey),
+                f4_guard_live(&before, &vkey),
+            ]
+            .concat(),
+            &[(
+                skey.clone(),
+                qctl(2, NATIVE, &f4_state_tail(2, 1, 2, None)),
+                0
+            )],
+            &[],
+        )
+    );
+
+    // Resign.
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    bootstrap(&connector).await;
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    coord.tick().await.unwrap();
+    let before = model_image(&model.lock().unwrap());
+    coord.resign().await.unwrap();
+    assert_eq!(
+        f4_last_spec(&connector),
+        f4_expected(
+            [
+                f4_guard_mv(&before, &mkey),
+                f4_guard_mv(&before, &tkey),
+                f4_guard_mv(&before, &skey),
+                f4_guard_mv_lease(&before, &lkey),
+            ]
+            .concat(),
+            &[],
+            std::slice::from_ref(&lkey),
+        )
+    );
+
+    // Leave.
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    bootstrap(&connector).await;
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    coord.tick().await.unwrap();
+    coord
+        .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+        .await
+        .unwrap();
+    let mut node = NodeDriver::new(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::BOTH),
+    );
+    node.tick().await.unwrap();
+    let before = model_image(&model.lock().unwrap());
+    node.leave().await.unwrap();
+    assert_eq!(
+        f4_last_spec(&connector),
+        f4_expected(
+            [
+                f4_guard_mv(&before, &mkey),
+                f4_guard_mv(&before, &skey),
+                f4_guard_mod(&before, &ekey),
+                f4_guard_live_full(&before, &vkey),
+            ]
+            .concat(),
+            &[],
+            std::slice::from_ref(&vkey),
+        )
+    );
+}
