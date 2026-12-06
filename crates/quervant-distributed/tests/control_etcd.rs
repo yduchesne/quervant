@@ -2770,7 +2770,10 @@ async fn d03_r06_scoped_mtls_rbac_and_wrong_cluster() {
                 "D03_F6_TLS_DIAG {case} side={side} stage={stage} variant={variant} code={code} source={source} outer={outer}"
             );
         }
-        fn tls_admitted_label(error: &control::fixture::TlsFirstReadError) -> Option<&'static str> {
+        fn tls_admitted_label(
+            case: &str,
+            error: &control::fixture::TlsFirstReadError,
+        ) -> Option<&'static str> {
             use control::fixture::TlsFirstReadError as E;
             match error {
                 E::Config(_) | E::BadResponse(_) => None,
@@ -2795,6 +2798,11 @@ async fn d03_r06_scoped_mtls_rbac_and_wrong_cluster() {
                         tonic::Code::Unavailable => Some("rpc-unavailable-first"),
                         tonic::Code::DeadlineExceeded => Some("rpc-deadline-first"),
                         tonic::Code::Cancelled => Some("rpc-cancelled-first"),
+                        // Narrow owner-approved amendment: Unknown is admissible
+                        // only for the untrusted-duplicate negative's first Range RPC.
+                        tonic::Code::Unknown if case == "R06-tls-untrusted" => {
+                            Some("rpc-unknown-first-untrusted")
+                        }
                         _ => None,
                     },
                     _ => None,
@@ -2834,7 +2842,7 @@ async fn d03_r06_scoped_mtls_rbac_and_wrong_cluster() {
                 Ok(_) => panic!("{case}: negative TLS read unexpectedly succeeded"),
                 Err(error) => {
                     tls_diag(case, "negative", error);
-                    let label = tls_admitted_label(error)
+                    let label = tls_admitted_label(case, error)
                         .unwrap_or_else(|| panic!("{case}: non-admissible TLS rejection"));
                     println!("D03_F6_TLS_PROVENANCE {case} {label}");
                 }
