@@ -2720,8 +2720,90 @@ async fn d03_r06_scoped_mtls_rbac_and_wrong_cluster() {
             Option<(&'a std::path::Path, &'a std::path::Path)>,
             &'a str,
         );
+        // Only the direct, explicitly amended first-Range status can admit
+        // Unknown. Independently exposed nested statuses remain fail-closed.
+        fn tls_nested_status_allowed(code: tonic::Code) -> bool {
+            matches!(
+                code,
+                tonic::Code::Unavailable | tonic::Code::DeadlineExceeded | tonic::Code::Cancelled
+            )
+        }
+
+        fn tls_exposed_source(
+            error: &(dyn std::error::Error + 'static),
+        ) -> Option<&(dyn std::error::Error + 'static)> {
+            // Preserve typed inner errors even if a wrapper's Error::source
+            // implementation does not expose its immediate contained error.
+            if let Some(error) = error.downcast_ref::<etcd_client::Error>() {
+                match error {
+                    etcd_client::Error::GRpcStatus(status) => return Some(status),
+                    etcd_client::Error::TransportError(transport) => return Some(transport),
+                    etcd_client::Error::IoError(io) => return Some(io),
+                    _ => {}
+                }
+            }
+            if let Some(error) = error.downcast_ref::<std::io::Error>()
+                && let Some(inner) = error.get_ref()
+            {
+                return Some(inner);
+            }
+            error.source()
+        }
+
+        fn tls_source_audit(root: &(dyn std::error::Error + 'static)) -> (String, bool) {
+            let mut next = tls_exposed_source(root);
+            let mut kinds = Vec::new();
+            let mut admissible = true;
+            for _ in 0..8 {
+                let Some(source) = next else {
+                    break;
+                };
+                if let Some(status) = source.downcast_ref::<tonic::Status>() {
+                    kinds.push(format!("status:{:?}", status.code()));
+                    admissible &= tls_nested_status_allowed(status.code());
+                } else if source.downcast_ref::<etcd_client::Error>().is_some() {
+                    kinds.push("etcd".to_owned());
+                } else {
+                    let kind = if source.downcast_ref::<tonic::transport::Error>().is_some() {
+                        "transport".to_owned()
+                    } else if let Some(error) = source.downcast_ref::<std::io::Error>() {
+                        format!("io:{:?}", error.kind())
+                    } else {
+                        "other".to_owned()
+                    };
+                    kinds.push(kind);
+                }
+                next = tls_exposed_source(source);
+            }
+            if next.is_some() {
+                kinds.push("truncated".to_owned());
+                // Do not claim the absence of a disallowed status beyond
+                // the inspected bound.
+                admissible = false;
+            }
+            if kinds.is_empty() {
+                kinds.push("none".to_owned());
+            }
+            (kinds.join(">"), admissible)
+        }
+
+        fn tls_error_sources(error: &control::fixture::TlsFirstReadError) -> (String, bool) {
+            use control::fixture::TlsFirstReadError as E;
+            match error {
+                E::Connect(error) => tls_source_audit(error),
+                E::FromChannel(error) | E::Range(error) => match error {
+                    // The outer status is matched separately below. Audit its
+                    // descendants without counting that direct status twice.
+                    etcd_client::Error::GRpcStatus(status) => tls_source_audit(status),
+                    _ => tls_source_audit(error),
+                },
+                E::Config(_) | E::BadResponse(_) | E::Budget { .. } => ("none".to_owned(), true),
+            }
+        }
+
         fn tls_diag(case: &str, side: &str, error: &control::fixture::TlsFirstReadError) {
             use control::fixture::TlsFirstReadError as E;
+            let (chain, _) = tls_error_sources(error);
             let (stage, variant, code, source, outer) = match error {
                 E::Config(label) => ("config", "config", label.clone(), "none", "na"),
                 E::Connect(err) => {
@@ -2767,7 +2849,7 @@ async fn d03_r06_scoped_mtls_rbac_and_wrong_cluster() {
                 ),
             };
             println!(
-                "D03_F6_TLS_DIAG {case} side={side} stage={stage} variant={variant} code={code} source={source} outer={outer}"
+                "D03_F6_TLS_DIAG {case} side={side} stage={stage} variant={variant} code={code} source={source} outer={outer} chain={chain}"
             );
         }
         fn tls_admitted_label(
@@ -2775,6 +2857,9 @@ async fn d03_r06_scoped_mtls_rbac_and_wrong_cluster() {
             error: &control::fixture::TlsFirstReadError,
         ) -> Option<&'static str> {
             use control::fixture::TlsFirstReadError as E;
+            if !tls_error_sources(error).1 {
+                return None;
+            }
             match error {
                 E::Config(_) | E::BadResponse(_) => None,
                 E::Connect(_) => Some("connect-stage"),
@@ -2814,6 +2899,74 @@ async fn d03_r06_scoped_mtls_rbac_and_wrong_cluster() {
                 },
             }
         }
+        // Exercise the classification guard itself within the existing R06
+        // parent. These are local oracle checks, not extra real cases or
+        // substitutions for the real differential.
+        fn check_tls_classifier() {
+            use control::fixture::TlsFirstReadError as E;
+            use tonic::Code;
+
+            #[derive(Debug)]
+            struct Nested(Box<dyn std::error::Error>);
+            impl std::fmt::Display for Nested {
+                fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("R06 nested error oracle")
+                }
+            }
+            impl std::error::Error for Nested {
+                fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                    Some(self.0.as_ref())
+                }
+            }
+
+            for (code, permitted) in [
+                (Code::Unavailable, true),
+                (Code::DeadlineExceeded, true),
+                (Code::Cancelled, true),
+                (Code::Unknown, false),
+                (Code::PermissionDenied, false),
+                (Code::Unauthenticated, false),
+                (Code::DataLoss, false),
+                (Code::InvalidArgument, false),
+            ] {
+                let status = tonic::Status::new(code, "R06 oracle check");
+                let error = Nested(Box::new(Nested(Box::new(status))));
+                let (chain, admitted) = tls_source_audit(&error);
+                assert_eq!(chain, format!("other>status:{code:?}"));
+                assert_eq!(admitted, permitted);
+                let nested = Nested(Box::new(etcd_client::Error::GRpcStatus(
+                    tonic::Status::new(code, "R06 oracle check"),
+                )));
+                assert_eq!(tls_source_audit(&nested).1, permitted);
+            }
+
+            let unknown = E::Range(etcd_client::Error::GRpcStatus(tonic::Status::new(
+                Code::Unknown,
+                "R06 oracle check",
+            )));
+            assert_eq!(
+                tls_admitted_label("R06-tls-untrusted", &unknown),
+                Some("rpc-unknown-first-untrusted")
+            );
+            assert_eq!(tls_admitted_label("R06-tls-dns", &unknown), None);
+            let unknown_connect = E::FromChannel(etcd_client::Error::GRpcStatus(
+                tonic::Status::new(Code::Unknown, "R06 oracle check"),
+            ));
+            assert_eq!(
+                tls_admitted_label("R06-tls-untrusted", &unknown_connect),
+                None
+            );
+
+            let mut tail: Box<dyn std::error::Error> =
+                Box::new(tonic::Status::new(Code::Unavailable, "R06 oracle check"));
+            for _ in 0..9 {
+                tail = Box::new(Nested(tail));
+            }
+            let (chain, admitted) = tls_source_audit(tail.as_ref());
+            assert!(chain.ends_with(">truncated"));
+            assert!(!admitted);
+        }
+
         async fn tls_differential(
             fixture: &mut ClusterFixture,
             case: &str,
@@ -2838,15 +2991,14 @@ async fn d03_r06_scoped_mtls_rbac_and_wrong_cluster() {
                 neg.0, neg.1, neg.2, port, deadline, native, member,
             )
             .await;
-            match &negative {
+            let label = match &negative {
                 Ok(_) => panic!("{case}: negative TLS read unexpectedly succeeded"),
                 Err(error) => {
                     tls_diag(case, "negative", error);
-                    let label = tls_admitted_label(case, error)
-                        .unwrap_or_else(|| panic!("{case}: non-admissible TLS rejection"));
-                    println!("D03_F6_TLS_PROVENANCE {case} {label}");
+                    tls_admitted_label(case, error)
+                        .unwrap_or_else(|| panic!("{case}: non-admissible TLS rejection"))
                 }
-            }
+            };
             let positive = control::fixture::RawClient::tls_first_read(
                 pos.0, pos.1, pos.2, port, deadline, native, member,
             )
@@ -2865,11 +3017,12 @@ async fn d03_r06_scoped_mtls_rbac_and_wrong_cluster() {
                 tokio::time::Instant::now() < deadline,
                 "{case}: positive crossed deadline"
             );
+            let after = fixture.root().snapshot(b"/quervant/v1/").await;
+            assert_eq!(before, after, "{case}: persisted state changed");
+            println!("D03_F6_TLS_PROVENANCE {case} {label}");
             println!(
                 "D03_F6_TLS_POSITIVE {case} exact-meta native={pos_native} member={pos_member} revision={pos_revision}"
             );
-            let after = fixture.root().snapshot(b"/quervant/v1/").await;
-            assert_eq!(before, after, "{case}: persisted state changed");
         }
 
         let expected_meta = before
@@ -2887,6 +3040,8 @@ async fn d03_r06_scoped_mtls_rbac_and_wrong_cluster() {
         let coord_key = fixture.pki.coord_a.key.clone();
         let dup_cert = fixture.pki.untrusted_dup.cert.clone();
         let dup_key = fixture.pki.untrusted_dup.key.clone();
+
+        check_tls_classifier();
 
         // Fixed order and exact single-dimension differential tuples.
         let cases: Vec<(&str, TlsProbe<'_>, TlsProbe<'_>, Option<ClientTlsMaterial>)> = vec![
