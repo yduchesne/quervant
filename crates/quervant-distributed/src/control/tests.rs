@@ -8258,3 +8258,122 @@ async fn d03_f3_u09_guard_isolation_and_pinning() {
     );
     connector.script().assert_done();
 }
+
+// F3 Batch D — actual run continuation for transient errors and one fatal stop.
+#[tokio::test(start_paused = true)]
+async fn d03_f3_u01_run_actual_transient_paths() {
+    #[derive(Clone, Copy, Debug)]
+    enum Case {
+        Conflict,
+        SnapshotExpired,
+        Ambiguous,
+        Unavailable,
+        Deadline,
+        LeaseUncertain,
+        LeaseLost,
+        NotLeader,
+    }
+    for case in [
+        Case::Conflict,
+        Case::SnapshotExpired,
+        Case::Ambiguous,
+        Case::Unavailable,
+        Case::Deadline,
+        Case::LeaseUncertain,
+        Case::LeaseLost,
+        Case::NotLeader,
+    ] {
+        let (model, _seed) = model_with_catalog(1);
+        let connector = FakeConnector::new(model.clone());
+        bootstrap(&connector).await;
+        let acquired_case = matches!(
+            case,
+            Case::LeaseUncertain | Case::LeaseLost | Case::NotLeader
+        );
+        let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+        if acquired_case {
+            coord.tick().await.unwrap();
+        }
+        match case {
+            Case::Conflict => {
+                let r = model.lock().unwrap().revision;
+                connector.script().push(
+                    ScriptInvocation::AnyTxn,
+                    ScriptAction::TxnReply(TxnReply {
+                        native_cluster_id: NATIVE,
+                        revision: r,
+                        succeeded: false,
+                    }),
+                );
+            }
+            Case::SnapshotExpired => connector.script().push(
+                ScriptInvocation::AnyRange,
+                ScriptAction::KvFailure(KvFailure::Compacted),
+            ),
+            Case::Ambiguous => connector
+                .script()
+                .push(ScriptInvocation::AnyTxn, ScriptAction::TxnApplyThenError),
+            Case::Unavailable => connector.script().push(
+                ScriptInvocation::AnyConnect,
+                ScriptAction::ControlError(ControlError::Unavailable),
+            ),
+            Case::Deadline => connector.script().push(
+                ScriptInvocation::AnyRange,
+                ScriptAction::Delay(
+                    tokio::time::Instant::now() + Duration::from_secs(10),
+                    Box::new(ScriptAction::Delegate),
+                ),
+            ),
+            Case::LeaseUncertain => connector.script().push(
+                ScriptInvocation::AnyRenew,
+                ScriptAction::ControlError(ControlError::LeaseUncertain),
+            ),
+            Case::LeaseLost => {
+                tokio::time::advance(Duration::from_secs(13)).await;
+            }
+            Case::NotLeader => {
+                let lease = model.lock().unwrap().current(&leader_key()).unwrap().lease;
+                model.lock().unwrap().expire(lease);
+            }
+        }
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let task = tokio::spawn({
+            let cancel = cancel.clone();
+            async move { coord.run(cancel).await }
+        });
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(!task.is_finished(), "run must continue on {case:?}");
+        cancel.cancel();
+        let joined = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("run join")
+            .expect("task");
+        assert!(joined.is_ok(), "transient {case:?} returns Ok on cancel");
+    }
+
+    // Fatal identity failure stops the loop once.
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model);
+    bootstrap(&connector).await;
+    let connects = count_invocations(&connector, |inv| {
+        matches!(inv, ScriptInvocation::Connect(_))
+    });
+    connector.script().push(
+        ScriptInvocation::AnyConnect,
+        ScriptAction::ControlError(ControlError::WrongCluster),
+    );
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let result = tokio::time::timeout(Duration::from_secs(5), coord.run(cancel))
+        .await
+        .expect("fatal run terminates");
+    assert_eq!(result.unwrap_err(), ControlError::WrongCluster);
+    assert_eq!(
+        count_invocations(&connector, |inv| matches!(
+            inv,
+            ScriptInvocation::Connect(_)
+        )),
+        connects + 1,
+        "fatal error does not reconnect"
+    );
+}
