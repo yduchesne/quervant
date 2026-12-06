@@ -20,7 +20,7 @@ The job roster and order are exactly:
 |---|---|---|
 | `scope` | Always | Classifier, deterministic QA tests, whitespace and documentation-link checks |
 | `workspace` | `RPC`, `BENCHMARK`, `FULL` | Broad workspace tests, Clippy, docs and coverage |
-| `etcd-catalog` | `RPC`, `FULL` | Real authenticated etcd v3.6.17 D02 single-member catalog acceptance and D03 three-member coordinator acceptance (`tests/etcd/run.sh`; independent validators for both suites) |
+| `etcd-catalog` | `RPC`, `FULL` | Real authenticated etcd v3.6.17 D02 single-member catalog acceptance and D03 three-member coordinator acceptance (`tests/etcd/run.sh`; native Rust assertions and Cargo exit status) |
 | `rustfs` | `FULL` only | Existing real-RustFS acceptance roster |
 | `benchmark-adapter-contract` | `BENCHMARK`, `FULL` | Existing adapter unit tests and Lucene compile |
 | `python-benchmark-framework` | `BENCHMARK`, `FULL` | Existing Python benchmark suite, once under coverage |
@@ -103,7 +103,7 @@ The `workspace` and `etcd-catalog` jobs each resolve the pinned vendored `protoc
 | Workspace line floor and test execution | `cargo llvm-cov --workspace --all-targets --all-features --locked --no-cfg-coverage --fail-under-lines 85` |
 | Same-profile JSON export (no tests re-run) | `cargo llvm-cov report --workspace --locked --json --summary-only --output-path "$RUNNER_TEMP/quervant-coverage.json"` |
 | Distributed floor from that export | `python3 tests/qa/check_coverage.py --root "$PWD" --report "$RUNNER_TEMP/quervant-coverage.json" --package quervant-distributed` |
-| Real etcd catalog and coordinator integration and coordinator acceptance (D03) | `bash tests/etcd/run.sh` (pinned official etcd v3.6.17; D02 single-member mTLS + RBAC, ten `d02_r01`–`d02_r10` parents; then D03 authenticated three-member, six `d03_r01`–`d03_r06` parents; both serial and independently validated) |
+| Real etcd catalog and coordinator integration | `bash tests/etcd/run.sh` (pinned official etcd v3.6.17; D02 single-member mTLS + RBAC, followed by D03 authenticated three-member scenarios; both serial, with native fixture assertions and Cargo exit status) |
 
 `cargo llvm-cov report` only reads existing profiles; build-only flags such as `--all-features` are invalid for it and are not passed. The coverage tool's normal file exclusions are retained; this policy adds no exclusion regex. `check_coverage.py` uses integer LLVM line counts, rejects zero denominators, duplicate or untracked package files, sibling prefixes and traversal, and requires covered `src/` rows. It aggregates Distributed by covered/total lines, not by averaging file percentages.
 
