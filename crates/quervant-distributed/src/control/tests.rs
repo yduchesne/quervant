@@ -9144,78 +9144,81 @@ async fn d03_f3_u02_endpoint_rotation_and_deadlines() {
 // F3 Batch D — pending Range/Grant/Renew cancellation.
 #[tokio::test(start_paused = true)]
 async fn d03_f3_u03_cancellation_matrix() {
-    // Pending Range.
-    let (model, _seed) = model_with_catalog(1);
-    let connector = FakeConnector::new(model);
+    // Poll into the exact pending operation and verify no later calls.
+    let (model, _) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
     bootstrap(&connector).await;
-    connector
-        .script()
-        .push(ScriptInvocation::AnyRange, ScriptAction::Pending);
+    let before = model_image(&model.lock().unwrap());
+    connector.script().push(ScriptInvocation::Range(RangeSpec::exact(meta_key(), None)), ScriptAction::Pending);
     let mut reader = super::driver::ControlDriver::new(connector.clone());
     let polls = connector.calls().len();
     let mut future = Box::pin(reader.view());
-    let until = tokio::time::Instant::now() + Duration::from_secs(5);
-    while connector.calls().len() == polls {
-        assert!(tokio::time::Instant::now() < until);
-        tokio::select! {
-            biased;
-            _ = &mut future => panic!("pending range completed"),
-            _ = tokio::time::sleep(Duration::from_millis(10)) => {}
-        }
-    }
+    f6_poll_pending(future.as_mut()).await;
+    assert_eq!(connector.calls().len(), polls + 1);
+    assert!(matches!(connector.calls().last(), Some(Call::Range)));
+    connector.script().assert_done();
     drop(future);
-    assert_eq!(connector.drops(), 1);
+    f6_dropped_image(&connector, &before).await;
 
-    // Pending Grant during inactive coordinator tick.
-    let (model, _seed) = model_with_catalog(1);
-    let connector = FakeConnector::new(model);
+    let (model, _) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
     bootstrap(&connector).await;
-    connector
-        .script()
-        .push(ScriptInvocation::AnyGrant, ScriptAction::Pending);
+    let before = model_image(&model.lock().unwrap());
+    connector.script().push(ScriptInvocation::Grant(15), ScriptAction::Pending);
     let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
-    let polls = connector.calls().len();
+    let grants = grant_invocations(&connector);
     let mut future = Box::pin(coord.tick());
-    let until = tokio::time::Instant::now() + Duration::from_secs(5);
-    while connector.calls().len() == polls {
-        assert!(tokio::time::Instant::now() < until);
-        tokio::select! {
-            biased;
-            _ = &mut future => panic!("pending grant completed"),
-            _ = tokio::time::sleep(Duration::from_millis(10)) => {}
-        }
-    }
+    f6_poll_pending(future.as_mut()).await;
+    assert_eq!(grant_invocations(&connector), grants + 1);
+    assert!(matches!(connector.calls().last(), Some(Call::Grant(15))));
+    connector.script().assert_done();
     drop(future);
-    assert_eq!(connector.drops(), 1);
-    let calls = connector.invocations().len();
-    tokio::time::advance(Duration::from_secs(20)).await;
-    assert_eq!(connector.invocations().len(), calls, "no call after drop");
+    assert!(model.lock().unwrap().leases.is_empty());
+    let n = connector.invocations().len();
+    assert_eq!(coord.configure_node(profile(1, 1, RoleMask::READER, 1, 0, 1)).await.unwrap_err(), ControlError::NotLeader);
+    assert_eq!(connector.invocations().len(), n);
+    f6_dropped_image(&connector, &before).await;
 
-    // Pending active renewal leaves no proof.
     let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
-    connector
-        .script()
-        .push(ScriptInvocation::AnyRenew, ScriptAction::Pending);
-    let polls = connector.calls().len();
+    let before = model_image(&connector.model.lock().unwrap());
+    connector.script().push(ScriptInvocation::Renew(100), ScriptAction::Pending);
     let mut future = Box::pin(coord.tick());
-    let until = tokio::time::Instant::now() + Duration::from_secs(5);
-    while connector.calls().len() == polls {
-        assert!(tokio::time::Instant::now() < until);
-        tokio::select! {
-            biased;
-            _ = &mut future => panic!("pending renew completed"),
-            _ = tokio::time::sleep(Duration::from_millis(10)) => {}
-        }
-    }
+    f6_poll_pending(future.as_mut()).await;
+    assert!(matches!(connector.calls().last(), Some(Call::Renew(100))));
+    connector.script().assert_done();
     drop(future);
-    assert_eq!(connector.drops(), 1);
-    assert_eq!(
-        coord
-            .configure_node(profile(1, 1, RoleMask::READER, 1, 0, 1))
-            .await
-            .unwrap_err(),
-        ControlError::NotLeader
-    );
+    let n = connector.invocations().len();
+    assert_eq!(coord.configure_node(profile(1, 1, RoleMask::READER, 1, 0, 1)).await.unwrap_err(), ControlError::NotLeader);
+    assert_eq!(connector.invocations().len(), n);
+    f6_dropped_image(&connector, &before).await;
+
+    for applied in [false, true] {
+        let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
+        coord.configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1)).await.unwrap();
+        let before = model_image(&connector.model.lock().unwrap());
+        let writes = [(state_key(), qctl(2, NATIVE, &f4_state_tail(2, 1, 2, None)), 0)];
+        let expected = f6_desired_spec(&before, &[1], &writes);
+        connector.script().push(ScriptInvocation::Txn(expected.clone()), if applied { ScriptAction::TxnApplyThenPending } else { ScriptAction::Pending });
+        let txns = txn_invocations(&connector);
+        let polls = connector.txn_calls();
+        let mut future = Box::pin(coord.set_node_mode(NodeId::new(1).unwrap(), NodeMode::Draining));
+        f6_poll_pending(future.as_mut()).await;
+        assert_eq!(txn_invocations(&connector), txns + 1);
+        assert_eq!(connector.txn_calls(), polls + 1);
+        assert_eq!(f4_last_spec(&connector), expected);
+        connector.script().assert_done();
+        drop(future);
+        let after = model_image(&connector.model.lock().unwrap());
+        if applied {
+            assert_delta_image(&before, &after, &writes, &[]);
+        } else {
+            assert_eq!(after, before);
+        }
+        let n = connector.invocations().len();
+        assert_eq!(coord.configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1)).await.unwrap_err(), ControlError::NotLeader);
+        assert_eq!(connector.invocations().len(), n);
+        f6_dropped_image(&connector, &after).await;
+    }
     println!("\nD03_F6_CASE DROP-ownership PASS");
     // Actual run cancellation in all three phases: pre-cancel, idle, and
     // pending renewal. Retain the same handle and verify proof loss.
@@ -9254,6 +9257,16 @@ async fn d03_f3_u03_cancellation_matrix() {
         assert_eq!(model_image(&model.lock().unwrap()), before);
     }
     println!("D03_F6_CASE RUN-cancel PASS");
+}
+
+async fn f6_dropped_image(connector: &FakeConnector, expected: &Image) {
+    assert_eq!(connector.drops(), 1);
+    let invocations = connector.invocations().len();
+    let polls = connector.calls().len();
+    tokio::time::advance(Duration::from_secs(20)).await;
+    assert_eq!(connector.invocations().len(), invocations);
+    assert_eq!(connector.calls().len(), polls);
+    assert_eq!(&model_image(&connector.model.lock().unwrap()), expected);
 }
 
 // F3 Batch E — all-kind QCTL corruption and truncation.
@@ -9476,160 +9489,115 @@ async fn d03_f3_u17_managed_inventory_cap() {
 // F3 Batch E — remaining CAP boundaries: manage and report sequence.
 #[tokio::test]
 async fn d03_f3_u10_remaining_caps() {
-    // Manage at state cap is rejected.
+    // Configure: CAP-1 -> CAP; a new profile is refused, an identical one is not.
     let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
-    let state = {
-        let backend = connector.connect(0, deadline()).await.unwrap();
-        let mut store = Store::new(backend, cid(), NATIVE);
-        store.snapshot(deadline(), None, None).await.unwrap().state
-    };
     force_state(
         &mut connector.model.lock().unwrap(),
-        &StateRecord {
-            state_rev: VERSION_CAP,
-            last_writing_term: 1,
-            profiles: state.profiles.clone(),
-            managed: Vec::new(),
-        },
-        (VERSION_CAP + 1) as i64,
+        &StateRecord { state_rev: VERSION_CAP - 1, last_writing_term: 1, profiles: Vec::new(), managed: Vec::new() },
+        VERSION_CAP as i64,
     );
-    assert_eq!(
-        coord.manage_index(id1(), policy_one()).await.unwrap_err(),
-        ControlError::LimitExceeded
-    );
+    let before = model_image(&connector.model.lock().unwrap());
+    let p = profile(1, 1, RoleMask::READER, 2, 0, 1);
+    assert_eq!(coord.configure_node(p).await.unwrap(), ChangeOutcome::Changed);
+    let after = model_image(&connector.model.lock().unwrap());
+    let writes = [(state_key(), qctl(2, NATIVE, &f6_state(VERSION_CAP, 1, &[f6_profile(1, 1, 1, 2, 0, 1, 1)], None)), 0)];
+    assert_delta_image(&before, &after, &writes, &[]);
+    assert_eq!(after.1[&state_key()].version, i64::MAX);
+    assert_eq!(read_view(&connector).await.state_revision(), VERSION_CAP);
+    let txns = txn_invocations(&connector);
+    assert_eq!(coord.configure_node(profile(2, 2, RoleMask::READER, 2, 0, 1)).await.unwrap_err(), ControlError::LimitExceeded);
+    assert_eq!(coord.configure_node(p).await.unwrap(), ChangeOutcome::Unchanged);
+    assert_eq!(txn_invocations(&connector), txns);
+    assert_eq!(model_image(&connector.model.lock().unwrap()), after);
+    println!("\nD03_F6_CASE E-cap-config PASS");
 
-    // Configure: CAP-1 succeeds to CAP; the next change is refused with no write.
+    // SetMode: exercise the final valid transition before refusal.
     let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
     force_state(
         &mut connector.model.lock().unwrap(),
         &StateRecord {
-            state_rev: VERSION_CAP - 1,
-            last_writing_term: 1,
-            profiles: Vec::new(),
-            managed: Vec::new(),
+            state_rev: VERSION_CAP - 1, last_writing_term: 1,
+            profiles: vec![ProfileRecord { profile: p, mode: NodeMode::Enabled }], managed: Vec::new(),
         },
         VERSION_CAP as i64,
     );
-    assert_eq!(
-        coord
-            .configure_node(profile(1, 1, RoleMask::READER, 2, 0, 1))
-            .await
-            .unwrap(),
-        ChangeOutcome::Changed
-    );
-    assert_eq!(read_view(&connector).await.state_revision(), VERSION_CAP);
     let before = model_image(&connector.model.lock().unwrap());
-    assert_eq!(
-        coord
-            .configure_node(profile(2, 2, RoleMask::READER, 2, 0, 1))
-            .await
-            .unwrap_err(),
-        ControlError::LimitExceeded
-    );
-    assert_eq!(model_image(&connector.model.lock().unwrap()), before);
+    let n = NodeId::new(1).unwrap();
+    assert_eq!(coord.set_node_mode(n, NodeMode::Draining).await.unwrap(), ChangeOutcome::Changed);
+    let after = model_image(&connector.model.lock().unwrap());
+    let writes = [(state_key(), qctl(2, NATIVE, &f6_state(VERSION_CAP, 1, &[f6_profile(1, 1, 1, 2, 0, 1, 2)], None)), 0)];
+    assert_delta_image(&before, &after, &writes, &[]);
+    assert_eq!(after.1[&state_key()].version, i64::MAX);
+    assert_eq!(read_view(&connector).await.state_revision(), VERSION_CAP);
+    let txns = txn_invocations(&connector);
+    assert_eq!(coord.set_node_mode(n, NodeMode::Enabled).await.unwrap_err(), ControlError::LimitExceeded);
+    assert_eq!(coord.set_node_mode(n, NodeMode::Draining).await.unwrap(), ChangeOutcome::Unchanged);
+    assert_eq!(txn_invocations(&connector), txns);
+    assert_eq!(model_image(&connector.model.lock().unwrap()), after);
+    println!("\nD03_F6_CASE E-cap-mode PASS");
 
-    // SetMode at CAP is refused without mutation.
-    let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
-    let profiles = vec![ProfileRecord {
-        profile: profile(1, 1, RoleMask::READER, 2, 0, 1),
-        mode: NodeMode::Enabled,
-    }];
+    // Manage: use two genuinely admitted D02 entries, not an invalid ID.
+    let mut raw = Model::new();
+    let indexes = seed_indexes(&mut raw, &[(1, 1), (2, 1)]);
+    let (connector, mut coord) = acquired(Arc::new(Mutex::new(raw))).await;
     force_state(
         &mut connector.model.lock().unwrap(),
         &StateRecord {
-            state_rev: VERSION_CAP,
-            last_writing_term: 1,
-            profiles,
-            managed: Vec::new(),
+            state_rev: VERSION_CAP - 1, last_writing_term: 1,
+            profiles: vec![ProfileRecord { profile: p, mode: NodeMode::Enabled }], managed: Vec::new(),
         },
-        (VERSION_CAP + 1) as i64,
+        VERSION_CAP as i64,
     );
     let before = model_image(&connector.model.lock().unwrap());
-    assert_eq!(
-        coord
-            .set_node_mode(NodeId::new(1).unwrap(), NodeMode::Draining)
-            .await
-            .unwrap_err(),
-        ControlError::LimitExceeded
-    );
-    assert_eq!(model_image(&connector.model.lock().unwrap()), before);
+    assert_eq!(coord.manage_index(indexes[0].0, policy_one()).await.unwrap(), ChangeOutcome::Changed);
+    let after = model_image(&connector.model.lock().unwrap());
+    let writes = [(state_key(), qctl(2, NATIVE, &f6_state(VERSION_CAP, 1, &[f6_profile(1, 1, 1, 2, 0, 1, 1)], Some(f4_managed_tail(None, &[])))), 0)];
+    assert_delta_image(&before, &after, &writes, &[]);
+    assert_eq!(after.1[&state_key()].version, i64::MAX);
+    assert_eq!(read_view(&connector).await.state_revision(), VERSION_CAP);
+    let txns = txn_invocations(&connector);
+    assert_eq!(coord.manage_index(indexes[1].0, policy_one()).await.unwrap_err(), ControlError::LimitExceeded);
+    assert_eq!(coord.manage_index(indexes[0].0, policy_one()).await.unwrap(), ChangeOutcome::Unchanged);
+    assert_eq!(txn_invocations(&connector), txns);
+    assert_eq!(model_image(&connector.model.lock().unwrap()), after);
+    println!("\nD03_F6_CASE E-cap-manage PASS");
 
-    // Report sequence cap: a live reader at seq CAP cannot advance.
+    // Report: valid prior Ready7, CAP-1 -> CAP for Ready8; Ready9 refuses.
     let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
-    coord
-        .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
-        .await
-        .unwrap();
+    coord.configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1)).await.unwrap();
     coord.manage_index(id1(), policy_one()).await.unwrap();
-    let mut node = NodeDriver::new(
-        connector.clone(),
-        NodeId::new(1).unwrap(),
-        advert(RoleMask::BOTH),
-    );
+    let mut node = NodeDriver::new(connector.clone(), n, advert(RoleMask::BOTH));
     node.tick().await.unwrap();
     coord.tick().await.unwrap();
     coord.tick().await.unwrap();
-    let view = read_view(&connector).await;
-    let reader = view.managed()[0].shards()[0].readers()[0].assignment();
-    node.report(
-        ReportRequest::new(
-            id1(),
-            0,
-            reader.assignment_revision(),
-            reader.incarnation(),
-            ReaderReport::Bootstrapping,
-        )
-        .unwrap(),
-    )
-    .await
-    .unwrap();
-    node.report(
-        ReportRequest::new(
-            id1(),
-            0,
-            reader.assignment_revision(),
-            reader.incarnation(),
-            ReaderReport::ReportedReady {
-                generation: 7,
-                manifest_digest: [0x71; 32],
-            },
-        )
-        .unwrap(),
-    )
-    .await
-    .unwrap();
+    let request = |report| ReportRequest::new(id1(), 0, AssignmentRevision::new(4).unwrap(), Incarnation::new(1).unwrap(), report).unwrap();
+    assert_eq!(node.report(request(ReaderReport::Bootstrapping)).await.unwrap(), ChangeOutcome::Changed);
+    assert_eq!(node.report(request(ReaderReport::ReportedReady { generation: 7, manifest_digest: [0x71; 32] })).await.unwrap(), ChangeOutcome::Changed);
+    let key = live_key(n);
     {
         let mut raw = connector.model.lock().unwrap();
-        let key = live_key(NodeId::new(1).unwrap());
-        let lease = raw.current(&key).unwrap().lease;
-        let mut live =
-            codec::decode_live(&raw.current(&key).unwrap().value, &CID_BYTES, NATIVE).unwrap();
-        live.report_seq = VERSION_CAP;
-        let bytes = codec::encode_live(&CID_BYTES, NATIVE, &live);
+        let record = raw.current(&key).unwrap();
+        assert_eq!(record.lease, 101);
+        let mut live = codec::decode_live(&record.value, &CID_BYTES, NATIVE).unwrap();
+        live.report_seq = VERSION_CAP - 1;
         let at = raw.revision + 1;
-        raw.put_at(at, key.clone(), bytes, lease);
-        raw.data.get_mut(&key).unwrap().last_mut().unwrap().version = (VERSION_CAP + 1) as i64;
+        raw.put_at(at, key.clone(), codec::encode_live(&CID_BYTES, NATIVE, &live), 101);
+        raw.data.get_mut(&key).unwrap().last_mut().unwrap().version = VERSION_CAP as i64;
     }
-    let result = node
-        .report(
-            ReportRequest::new(
-                id1(),
-                0,
-                reader.assignment_revision(),
-                reader.incarnation(),
-                ReaderReport::ReportedReady {
-                    generation: 8,
-                    manifest_digest: [0x72; 32],
-                },
-            )
-            .unwrap(),
-        )
-        .await;
-    assert_eq!(result.unwrap_err(), ControlError::LimitExceeded);
-    println!("\nD03_F6_CASE E-cap-config PASS");
-    println!("D03_F6_CASE E-cap-mode PASS");
-    println!("D03_F6_CASE E-cap-manage PASS");
-    println!("D03_F6_CASE E-cap-report PASS");
+    let before = model_image(&connector.model.lock().unwrap());
+    let ready8 = request(ReaderReport::ReportedReady { generation: 8, manifest_digest: [0x72; 32] });
+    assert_eq!(node.report(ready8).await.unwrap(), ChangeOutcome::Changed);
+    let after = model_image(&connector.model.lock().unwrap());
+    let writes = [(key.clone(), qctl(5, NATIVE, &f4_live_tail(101, VERSION_CAP, &[(0, 4, 2, 8, [0x72; 32])])), 101)];
+    assert_delta_image(&before, &after, &writes, &[]);
+    assert_eq!(after.1[&key].version, i64::MAX);
+    assert_eq!(read_view(&connector).await.managed()[0].shards()[0].readers()[0].observed(), ObservedReader::ReportedReady { generation: 8, manifest_digest: [0x72; 32] });
+    let txns = txn_invocations(&connector);
+    assert_eq!(node.report(request(ReaderReport::ReportedReady { generation: 9, manifest_digest: [0x73; 32] })).await.unwrap_err(), ControlError::LimitExceeded);
+    assert_eq!(node.report(ready8).await.unwrap(), ChangeOutcome::Unchanged);
+    assert_eq!(txn_invocations(&connector), txns);
+    assert_eq!(model_image(&connector.model.lock().unwrap()), after);
+    println!("\nD03_F6_CASE E-cap-report PASS");
 }
 
 // F4 — Elect and Report representative reply matrices (SetMode retained above).
