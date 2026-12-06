@@ -9174,6 +9174,42 @@ async fn d03_f3_u03_cancellation_matrix() {
         ControlError::NotLeader
     );
     println!("\nD03_F6_CASE DROP-ownership PASS");
+    // Actual run cancellation in all three phases: pre-cancel, idle, and
+    // pending renewal. Retain the same handle and verify proof loss.
+    for phase in 0..3 {
+        let (model, _seed) = model_with_catalog(1);
+        let connector = FakeConnector::new(model.clone());
+        bootstrap(&connector).await;
+        let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+        assert!(matches!(coord.tick().await.unwrap(), CoordinatorTick::Acquired { term } if term.get() == 1));
+        let before = model_image(&model.lock().unwrap());
+        let start = connector.invocations().len();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        if phase == 0 {
+            cancel.cancel();
+        } else if phase == 2 {
+            connector.script().push(ScriptInvocation::Renew(100), ScriptAction::Pending);
+        }
+        let mut run = Box::pin(coord.run(cancel.clone()));
+        if phase != 0 {
+            f6_poll_pending(run.as_mut()).await;
+            assert!(connector.invocations()[start..].iter().any(|call| matches!(call, ScriptInvocation::Renew(100))));
+            cancel.cancel();
+        }
+        assert_eq!(run.as_mut().await, Ok(()));
+        drop(run);
+        connector.script().assert_done();
+        if phase == 0 {
+            assert_eq!(connector.invocations().len(), start);
+        }
+        assert_eq!(connector.drops(), usize::from(phase == 2));
+        let stopped = connector.invocations().len();
+        tokio::time::advance(Duration::from_secs(20)).await;
+        assert_eq!(connector.invocations().len(), stopped);
+        assert_eq!(coord.configure_node(profile(1, 1, RoleMask::READER, 1, 0, 1)).await.unwrap_err(), ControlError::NotLeader);
+        assert_eq!(connector.invocations().len(), stopped);
+        assert_eq!(model_image(&model.lock().unwrap()), before);
+    }
     println!("D03_F6_CASE RUN-cancel PASS");
 }
 
@@ -10873,117 +10909,124 @@ fn d03_f6_constructors_and_error_map() {
 }
 
 // F6 — true D02 schema update under a captured M anchor, and compaction recovery.
-async fn f6_pin_setup() -> (Arc<Mutex<Model>>, FakeConnector, i64, Vec<u8>) {
+async fn f6_pin_setup() -> (Arc<Mutex<Model>>, FakeConnector, i64, Image) {
     let (model, _seed) = model_with_catalog(1);
     let connector = FakeConnector::new(model.clone());
     bootstrap(&connector).await;
     let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
-    coord.tick().await.unwrap();
-    coord
-        .configure_node(profile(1, 1, RoleMask::READER, 2, 0, 1))
-        .await
-        .unwrap();
-    coord.manage_index(id1(), policy_one()).await.unwrap();
-    let mut node = NodeDriver::new(
-        connector.clone(),
-        NodeId::new(1).unwrap(),
-        advert(RoleMask::READER),
-    );
-    node.tick().await.unwrap();
-    coord.tick().await.unwrap();
-    coord.tick().await.unwrap();
-    let r = model.lock().unwrap().revision;
-    let meta = model
-        .lock()
-        .unwrap()
-        .current(b"/quervant/v1/catalog/meta")
-        .unwrap()
-        .value
-        .clone();
-    (model, connector, r, meta)
+    assert!(matches!(coord.tick().await.unwrap(), CoordinatorTick::Acquired { term } if term.get() == 1));
+    assert_eq!(coord.configure_node(profile(1, 1, RoleMask::READER, 2, 0, 1)).await.unwrap(), ChangeOutcome::Changed);
+    assert_eq!(coord.manage_index(id1(), policy_one()).await.unwrap(), ChangeOutcome::Changed);
+    let mut node = NodeDriver::new(connector.clone(), NodeId::new(1).unwrap(), advert(RoleMask::READER));
+    assert!(matches!(node.tick().await.unwrap(), NodeTick::Registered { incarnation } if incarnation.get() == 1));
+    assert!(matches!(coord.tick().await.unwrap(), CoordinatorTick::Changed { term, state_revision } if term.get() == 1 && state_revision.get() == 3));
+    assert_eq!(coord.tick().await.unwrap(), CoordinatorTick::Stable { term: LeadershipTerm::new(1).unwrap() });
+    for report in [ReaderReport::Bootstrapping, ReaderReport::ReportedReady { generation: 7, manifest_digest: [0x71; 32] }] {
+        assert_eq!(node.report(ReportRequest::new(id1(), 0, AssignmentRevision::new(3).unwrap(), Incarnation::new(1).unwrap(), report).unwrap()).await.unwrap(), ChangeOutcome::Changed);
+    }
+    let before = model_image(&model.lock().unwrap());
+    (model, connector, before.0, before)
+}
+
+fn f6_pin_ranges(revision: i64, schema: u64) -> Vec<ScriptInvocation> {
+    let n1 = NodeId::new(1).unwrap();
+    let mut expected = vec![ScriptInvocation::Range(RangeSpec::exact(meta_key(), None))];
+    for key in [
+        term_key(), state_key(), leader_key(), epoch_key(n1), live_key(n1),
+        meta_key(), index_key(1), name_key("alpha"), schema_key(1, schema),
+    ] {
+        expected.push(ScriptInvocation::Range(RangeSpec::exact(key, Some(revision))));
+    }
+    expected
+}
+
+fn f6_pin_check_calls(connector: &FakeConnector, start: usize, expected: &[ScriptInvocation]) {
+    let calls = connector.invocations();
+    let ranges = calls[start..].iter().filter(|call| matches!(call, ScriptInvocation::Range(_))).cloned().collect::<Vec<_>>();
+    assert_eq!(ranges, expected);
+    assert!(calls[start..].iter().all(|call| matches!(call, ScriptInvocation::Connect(_) | ScriptInvocation::Range(_))));
 }
 
 #[tokio::test]
 async fn d03_f6_pin_schema_and_compaction() {
-    // Pinned old schema, fresh invalidated schema.
-    let (_model, connector, r, _meta) = f6_pin_setup().await;
-    connector.script().push(
-        ScriptInvocation::Range(RangeSpec::exact(
-            b"/quervant/v1/catalog/meta".to_vec(),
-            None,
-        )),
-        ScriptAction::CaptureRangeThen(Box::new(|model| {
-            replace_schema_in_place(model, 1, "alpha", 1, &simple_schema_u64());
-        })),
-    );
-    let backend = connector.connect(0, deadline()).await.unwrap();
-    let mut store = Store::new(backend, cid(), NATIVE);
-    let pinned = store.snapshot(deadline(), None, None).await.unwrap();
-    assert_eq!(pinned.revision, r);
-    assert_eq!(pinned.term.term, 1);
-    let entry = pinned
-        .catalog_entries
-        .get(&id1())
-        .and_then(|entry| entry.as_ref())
-        .expect("pinned entry");
-    assert_eq!(entry.schema_version().get(), 1);
-    connector.script().assert_done();
-    let view = pinned.to_view().unwrap();
-    assert!(view.managed()[0].catalog_current());
-    assert_eq!(
-        view.managed()[0].shards()[0].readers()[0]
-            .assignment()
-            .assignment_revision()
-            .get(),
-        3
-    );
-    println!("\nD03_F6_CASE PIN-old PASS");
-
-    let backend = connector.connect(0, deadline()).await.unwrap();
-    let mut store = Store::new(backend, cid(), NATIVE);
-    let fresh = store.snapshot(deadline(), None, None).await.unwrap();
-    let entry = fresh
-        .catalog_entries
-        .get(&id1())
-        .and_then(|entry| entry.as_ref())
-        .expect("fresh entry");
-    assert_eq!(entry.schema_version().get(), 2);
-    let fresh_view = fresh.to_view().unwrap();
-    assert!(!fresh_view.managed()[0].catalog_current());
-    println!("\nD03_F6_CASE PIN-fresh PASS");
-
-    // Compaction after the captured anchor: typed SnapshotExpired, fresh recovery.
-    let (_model, connector, r, _meta) = f6_pin_setup().await;
-    connector.script().push(
-        ScriptInvocation::Range(RangeSpec::exact(
-            b"/quervant/v1/catalog/meta".to_vec(),
-            None,
-        )),
-        ScriptAction::CaptureRangeThen(Box::new(move |model| {
-            replace_schema_in_place(model, 1, "alpha", 1, &simple_schema_u64());
-            model.compact(r + 1);
-        })),
-    );
-    let backend = connector.connect(0, deadline()).await.unwrap();
-    let mut store = Store::new(backend, cid(), NATIVE);
-    assert_eq!(
-        store.snapshot(deadline(), None, None).await.unwrap_err(),
-        ControlError::SnapshotExpired
-    );
-    connector.script().assert_done();
-    println!("\nD03_F6_CASE PIN-compaction PASS");
-    let backend = connector.connect(0, deadline()).await.unwrap();
-    let mut store = Store::new(backend, cid(), NATIVE);
-    let recovered = store.snapshot(deadline(), None, None).await.unwrap();
-    assert_eq!(recovered.revision, r + 1);
-    let entry = recovered
-        .catalog_entries
-        .get(&id1())
-        .and_then(|entry| entry.as_ref())
-        .expect("recovered entry");
-    assert_eq!(entry.schema_version().get(), 2);
-    assert!(!recovered.to_view().unwrap().managed()[0].catalog_current());
-    println!("\nD03_F6_CASE PIN-recovery PASS");
+    for compact in [false, true] {
+        let (model, connector, r, before) = f6_pin_setup().await;
+        let mut external = model.lock().unwrap().clone();
+        replace_schema_in_place(&mut external, 1, "alpha", 1, &simple_schema_u64());
+        if compact {
+            external.compact(r + 1);
+        }
+        let external_image = model_image(&external);
+        assert_eq!(external_image.0, r + 1);
+        let changed = [meta_key(), index_key(1), schema_key(1, 2)];
+        for (key, pair) in &before.1 {
+            if !changed.contains(key) {
+                assert_eq!(external_image.1.get(key), Some(pair));
+            }
+        }
+        assert_eq!(external_image.1.len(), before.1.len() + 1);
+        connector.script().push(
+            ScriptInvocation::Range(RangeSpec::exact(meta_key(), None)),
+            ScriptAction::CaptureRangeThen(Box::new(move |model| {
+                replace_schema_in_place(model, 1, "alpha", 1, &simple_schema_u64());
+                if compact {
+                    model.compact(r + 1);
+                }
+            })),
+        );
+        let start = connector.invocations().len();
+        let backend = connector.connect(0, deadline()).await.unwrap();
+        let mut store = Store::new(backend, cid(), NATIVE);
+        let result = store.snapshot(deadline(), None, None).await;
+        assert_eq!(model_image(&model.lock().unwrap()), external_image);
+        connector.script().assert_done();
+        if compact {
+            assert_eq!(result.unwrap_err(), ControlError::SnapshotExpired);
+            f6_pin_check_calls(&connector, start, &f6_pin_ranges(r, 1)[..2]);
+            println!("\nD03_F6_CASE PIN-compaction PASS");
+        } else {
+            let pinned = result.unwrap();
+            assert_eq!(pinned.revision, r);
+            assert_eq!(pinned.term.term, 1);
+            let entry = pinned.catalog_entries.get(&id1()).and_then(|entry| entry.as_ref()).expect("pinned entry");
+            assert_eq!(entry.schema_version().get(), 1);
+            let view = pinned.to_view().unwrap();
+            let managed = &view.managed()[0];
+            assert_eq!(managed.schema_version().get(), 1);
+            assert_eq!(managed.schema_sha(), SchemaDescriptor::from_schema(&simple_schema()).unwrap().sha());
+            assert!(managed.catalog_current());
+            let reader = &managed.shards()[0].readers()[0];
+            assert_eq!(reader.assignment().assignment_revision().get(), 3);
+            assert_eq!(reader.assignment().incarnation().get(), 1);
+            assert_eq!(reader.observed(), ObservedReader::ReportedReady { generation: 7, manifest_digest: [0x71; 32] });
+            f6_pin_check_calls(&connector, start, &f6_pin_ranges(r, 1));
+            println!("\nD03_F6_CASE PIN-old PASS");
+        }
+        let start = connector.invocations().len();
+        let backend = connector.connect(0, deadline()).await.unwrap();
+        let mut store = Store::new(backend, cid(), NATIVE);
+        let fresh = store.snapshot(deadline(), None, None).await.unwrap();
+        assert_eq!(fresh.revision, r + 1);
+        assert_eq!(fresh.term.term, 1);
+        let entry = fresh.catalog_entries.get(&id1()).and_then(|entry| entry.as_ref()).expect("fresh entry");
+        assert_eq!(entry.schema_version().get(), 2);
+        let view = fresh.to_view().unwrap();
+        let managed = &view.managed()[0];
+        assert_eq!(managed.schema_version().get(), 1);
+        assert_eq!(managed.schema_sha(), SchemaDescriptor::from_schema(&simple_schema()).unwrap().sha());
+        assert!(!managed.catalog_current());
+        let reader = &managed.shards()[0].readers()[0];
+        assert_eq!(reader.assignment().assignment_revision().get(), 3);
+        assert_eq!(reader.assignment().incarnation().get(), 1);
+        assert_eq!(reader.observed(), ObservedReader::NotObserved);
+        assert_eq!(model_image(&model.lock().unwrap()), external_image);
+        f6_pin_check_calls(&connector, start, &f6_pin_ranges(r + 1, 2));
+        if compact {
+            println!("\nD03_F6_CASE PIN-recovery PASS");
+        } else {
+            println!("\nD03_F6_CASE PIN-fresh PASS");
+        }
+    }
 }
 
 // F6 — contextual E/V mutations beside an admitted assignment.
