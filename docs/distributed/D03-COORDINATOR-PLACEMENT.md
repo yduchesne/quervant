@@ -274,6 +274,16 @@ admission, a complete R02 drain transition, an R03 independently built valid
 stale CAS with absent epoch/live guards, retained old R05 process identity and
 same released-name reuse, and actual attached-lease permission denial in R06.
 
+The F3 closure separates ambiguous from provably lost outcomes in structured
+telemetry: a coordinator that observes lease expiry emits `leader_lost/lost`,
+while a node/coordinator that cannot distinguish a lost lease from a failed
+write emits `control_error/ambiguous`; a node never emits `leader_lost`. The
+real-test seam is strict (exact invocation match, no wildcard, exact push/take),
+records drop witnesses for cancelled or ambiguous actions, and asserts the
+post-image under a single lock. Real parents additionally check complete raw
+pre/post control images, held relay/cancellation receipts, per-await absolute
+deadlines and owned task/child shutdown.
+
 D03 acceptance covers: atomic explicit bootstrap; concurrent election and
 resignation; stale term/lease rejection; node registration/renewal/reporting and
 incarnation replacement; schema/reset and tombstone reconciliation; resource,

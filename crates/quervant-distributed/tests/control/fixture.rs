@@ -183,6 +183,12 @@ where
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeError {
+    Transient,
+    Fatal,
+}
+
 pub struct RawClient {
     client: Client,
     expected_native: Option<u64>,
@@ -236,18 +242,25 @@ impl RawClient {
         }
     }
 
-    pub async fn status_full(&mut self) -> Result<(u64, String, i64, u64, u64), String> {
+    pub async fn status_full(&mut self) -> Result<(u64, String, i64, u64, u64), ProbeError> {
         let expected = self.expected_native;
         let work = async {
-            let response = self
-                .client
-                .status()
-                .await
-                .map_err(|_| "status".to_owned())?;
+            let response = match self.client.status().await {
+                Ok(response) => response,
+                Err(status) => {
+                    return Err(match map_error(status) {
+                        tonic::Code::Unavailable
+                        | tonic::Code::DeadlineExceeded
+                        | tonic::Code::Cancelled
+                        | tonic::Code::Unknown => ProbeError::Transient,
+                        _ => ProbeError::Fatal,
+                    });
+                }
+            };
             let (native, member, revision) =
                 checked_header(response.header(), expected, self.expected_member)
-                    .map_err(|_| "status identity".to_owned())?;
-            Ok::<(u64, String, i64, u64, u64), String>((
+                    .unwrap_or_else(|_| panic!("status identity is fatal"));
+            Ok::<(u64, String, i64, u64, u64), ProbeError>((
                 native,
                 response.version().to_owned(),
                 revision,
@@ -257,7 +270,7 @@ impl RawClient {
         };
         tokio::time::timeout(RAW_BUDGET, work)
             .await
-            .map_err(|_| "status timeout".to_owned())?
+            .map_err(|_| ProbeError::Transient)?
     }
 
     pub async fn exact_with_header(
@@ -405,7 +418,7 @@ impl RawClient {
                 return Err(tonic::Code::Unknown);
             }
             checked_header(response.header(), expected_native, expected_member)?;
-            if response.id() <= 0 || response.ttl() <= 0 {
+            if response.id() <= 0 || !(15..=30).contains(&response.ttl()) {
                 return Err(tonic::Code::DataLoss);
             }
             Ok((response.id(), response.ttl()))
@@ -885,7 +898,8 @@ impl ClusterFixture {
                 self.members[index].member_id = Some(member);
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            tokio::time::sleep(remaining.min(Duration::from_millis(100))).await;
         }
     }
 
@@ -928,34 +942,39 @@ impl ClusterFixture {
         let deadline = tokio::time::Instant::now() + budget;
         loop {
             for index in self.live_ordinals() {
-                let Ok(mut client) = RawClient::connect(
-                    &self.pki.ca,
-                    Some((&self.pki.root.cert, &self.pki.root.key)),
-                    "localhost",
-                    self.client_port(index),
+                let mut client = match before_deadline(
+                    deadline,
+                    RawClient::connect(
+                        &self.pki.ca,
+                        Some((&self.pki.root.cert, &self.pki.root.key)),
+                        "localhost",
+                        self.client_port(index),
+                    ),
                 )
                 .await
-                else {
-                    continue;
+                {
+                    Ok(Ok(client)) => client,
+                    _ => continue,
                 };
                 client.bind_native(self.native);
                 if let Some(member) = self.members[index].member_id {
                     client.bind_member(member);
                 }
-                match client.try_exact(key).await {
-                    Ok(Some(record)) => {
+                match before_deadline(deadline, client.try_exact(key)).await {
+                    Ok(Ok(Some(record))) => {
                         self.root = Some(client);
                         return record;
                     }
-                    Ok(None) => panic!("required raw record absent"),
-                    Err(tonic::Code::Unavailable | tonic::Code::DeadlineExceeded) => {}
-                    Err(other) => panic!("unexpected raw exact error: {other:?}"),
+                    Ok(Ok(None)) => panic!("required raw record absent"),
+                    Ok(Err(tonic::Code::Unavailable | tonic::Code::DeadlineExceeded)) | Err(_) => {}
+                    Ok(Err(other)) => panic!("unexpected raw exact error: {other:?}"),
                 }
             }
             if tokio::time::Instant::now() >= deadline {
                 panic!("raw exact read did not succeed within budget");
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            tokio::time::sleep(remaining.min(Duration::from_millis(100))).await;
         }
     }
 
@@ -964,33 +983,38 @@ impl ClusterFixture {
         let deadline = tokio::time::Instant::now() + budget;
         loop {
             for index in self.live_ordinals() {
-                let Ok(mut client) = RawClient::connect(
-                    &self.pki.ca,
-                    Some((&self.pki.root.cert, &self.pki.root.key)),
-                    "localhost",
-                    self.client_port(index),
+                let mut client = match before_deadline(
+                    deadline,
+                    RawClient::connect(
+                        &self.pki.ca,
+                        Some((&self.pki.root.cert, &self.pki.root.key)),
+                        "localhost",
+                        self.client_port(index),
+                    ),
                 )
                 .await
-                else {
-                    continue;
+                {
+                    Ok(Ok(client)) => client,
+                    _ => continue,
                 };
                 client.bind_native(self.native);
                 if let Some(member) = self.members[index].member_id {
                     client.bind_member(member);
                 }
-                match client.try_snapshot(prefix).await {
-                    Ok(snapshot) => {
+                match before_deadline(deadline, client.try_snapshot(prefix)).await {
+                    Ok(Ok(snapshot)) => {
                         self.root = Some(client);
                         return snapshot;
                     }
-                    Err(tonic::Code::Unavailable | tonic::Code::DeadlineExceeded) => {}
-                    Err(other) => panic!("unexpected raw snapshot error: {other:?}"),
+                    Ok(Err(tonic::Code::Unavailable | tonic::Code::DeadlineExceeded)) | Err(_) => {}
+                    Ok(Err(other)) => panic!("unexpected raw snapshot error: {other:?}"),
                 }
             }
             if tokio::time::Instant::now() >= deadline {
                 panic!("raw snapshot did not succeed within budget");
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            tokio::time::sleep(remaining.min(Duration::from_millis(100))).await;
         }
     }
 
@@ -1047,7 +1071,8 @@ impl ClusterFixture {
                     return leader;
                 }
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            tokio::time::sleep(remaining.min(Duration::from_millis(100))).await;
         }
     }
 
@@ -1059,11 +1084,14 @@ impl ClusterFixture {
                 self.member_alive(index),
                 "no-quorum proof requires the survivor to be alive"
             );
-            if let Ok(mut client) = RawClient::connect(
-                &self.pki.ca,
-                Some((&self.pki.root.cert, &self.pki.root.key)),
-                "localhost",
-                self.client_port(index),
+            if let Ok(Ok(mut client)) = before_deadline(
+                deadline,
+                RawClient::connect(
+                    &self.pki.ca,
+                    Some((&self.pki.root.cert, &self.pki.root.key)),
+                    "localhost",
+                    self.client_port(index),
+                ),
             )
             .await
             {
@@ -1071,22 +1099,23 @@ impl ClusterFixture {
                 if let Some(member) = self.members[index].member_id {
                     client.bind_member(member);
                 }
-                match client.try_exact(META_KEY).await {
-                    Err(tonic::Code::Unavailable | tonic::Code::DeadlineExceeded) => {
+                match before_deadline(deadline, client.try_exact(META_KEY)).await {
+                    Ok(Err(tonic::Code::Unavailable | tonic::Code::DeadlineExceeded)) => {
                         assert!(self.member_alive(index));
                         return;
                     }
-                    Ok(_) => {}
+                    Ok(Ok(_)) | Err(_) => {}
                     // A leader-change cancellation is a transient transport
                     // failure, not quorum-loss proof; retry within the bound.
-                    Err(tonic::Code::Cancelled | tonic::Code::Unknown) => {}
-                    Err(other) => panic!("unexpected no-quorum error: {other:?}"),
+                    Ok(Err(tonic::Code::Cancelled | tonic::Code::Unknown)) => {}
+                    Ok(Err(other)) => panic!("unexpected no-quorum error: {other:?}"),
                 }
             }
             if tokio::time::Instant::now() >= deadline {
                 panic!("linearizable range did not fail without quorum");
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            tokio::time::sleep(remaining.min(Duration::from_millis(100))).await;
         }
     }
 
@@ -1306,6 +1335,10 @@ impl ClusterFixture {
             Ok(())
         };
         if let Err(reason) = work.await {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            out_task.abort();
+            err_task.abort();
             panic!("{reason}");
         }
     }

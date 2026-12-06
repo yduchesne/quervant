@@ -220,6 +220,46 @@ fn assert_raw_delta(
     assert_eq!(after.records, expected, "complete raw image equality");
 }
 
+fn raw_scope(
+    before: &control::fixture::RawSnapshot,
+    after: &control::fixture::RawSnapshot,
+) -> (Vec<String>, Vec<String>) {
+    let mut changed = Vec::new();
+    for (key, record) in &after.records {
+        match before.records.get(key) {
+            Some(previous)
+                if previous.value == record.value
+                    && previous.mod_revision == record.mod_revision
+                    && previous.lease == record.lease => {}
+            _ => changed.push(String::from_utf8_lossy(key).into_owned()),
+        }
+    }
+    let mut deleted: Vec<String> = before
+        .records
+        .keys()
+        .filter(|key| !after.records.contains_key(*key))
+        .map(|key| String::from_utf8_lossy(key).into_owned())
+        .collect();
+    changed.sort();
+    deleted.sort();
+    (changed, deleted)
+}
+
+fn assert_raw_scope(
+    before: &control::fixture::RawSnapshot,
+    after: &control::fixture::RawSnapshot,
+    changed: &[&str],
+    deleted: &[&str],
+) {
+    let (actual_changed, actual_deleted) = raw_scope(before, after);
+    let mut expected_changed: Vec<String> = changed.iter().map(|key| (*key).to_owned()).collect();
+    let mut expected_deleted: Vec<String> = deleted.iter().map(|key| (*key).to_owned()).collect();
+    expected_changed.sort();
+    expected_deleted.sort();
+    assert_eq!(actual_changed, expected_changed, "changed control keys");
+    assert_eq!(actual_deleted, expected_deleted, "deleted control keys");
+}
+
 async fn parent_watchdog<F>(case: &'static str, secs: u64, body: F)
 where
     F: std::future::Future<Output = ()>,
@@ -506,7 +546,7 @@ async fn d03_r01_atomic_bootstrap_and_leader_election() {
 #[ignore = "requires owned three-member etcd v3.6.17; run tests/etcd/run.sh"]
 async fn d03_r02_deterministic_placement_reports_and_drain() {
     parent_watchdog("R02", 180, async move {
-        let fixture = ClusterFixture::start("R02").await;
+        let mut fixture = ClusterFixture::start("R02").await;
         let index = bootstrap_d02(&fixture, 1).await;
         bootstrap_control_or_panic(&fixture).await;
 
@@ -535,6 +575,7 @@ async fn d03_r02_deterministic_placement_reports_and_drain() {
             coord.manage_index(index, policy()).await.unwrap(),
             ChangeOutcome::Changed
         );
+        let before_noop = fixture.root().snapshot(b"/quervant/v1/control/").await;
         assert_eq!(
             coord
                 .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
@@ -542,6 +583,8 @@ async fn d03_r02_deterministic_placement_reports_and_drain() {
                 .unwrap(),
             ChangeOutcome::Unchanged
         );
+        let after_noop = fixture.root().snapshot(b"/quervant/v1/control/").await;
+        assert_raw_scope(&before_noop, &after_noop, &[], &[]);
 
         let mut nodes: Vec<NodeAgent> = (0..4)
             .map(|position| {
@@ -574,6 +617,7 @@ async fn d03_r02_deterministic_placement_reports_and_drain() {
 
         let (rev_b, inc_b) = reader_assignment(&fixture, 0, 2).await;
         let (rev_c, inc_c) = reader_assignment(&fixture, 0, 3).await;
+        let before_reports = fixture.root().snapshot(b"/quervant/v1/control/").await;
         for position in [1usize, 2] {
             let (rev, inc) = if position == 1 {
                 (rev_b, inc_b)
@@ -603,6 +647,16 @@ async fn d03_r02_deterministic_placement_reports_and_drain() {
                 .await
                 .unwrap();
         }
+        let after_reports = fixture.root().snapshot(b"/quervant/v1/control/").await;
+        assert_raw_scope(
+            &before_reports,
+            &after_reports,
+            &[
+                "/quervant/v1/control/nodes/0000000000000002/live",
+                "/quervant/v1/control/nodes/0000000000000003/live",
+            ],
+            &[],
+        );
 
         coord
             .set_node_mode(NodeId::new(2).unwrap(), NodeMode::Draining)
@@ -1179,15 +1233,29 @@ async fn d03_r05_node_incarnation_schema_and_tombstone_reconcile() {
 
     // New incarnation re-registers with the same stable id.
     let mut node = node_agent(&fixture, 0, RoleMask::READER);
+    let before_register = fixture.root().snapshot(b"/quervant/v1/control/").await;
     assert!(
         matches!(node.tick().await.unwrap(), NodeTick::Registered { incarnation } if incarnation.get() == 2)
     );
-    // A stale token report is refused.
+    let after_register = fixture.root().snapshot(b"/quervant/v1/control/").await;
+    assert_raw_scope(
+        &before_register,
+        &after_register,
+        &[
+            "/quervant/v1/control/nodes/0000000000000001/epoch",
+            "/quervant/v1/control/nodes/0000000000000001/live",
+        ],
+        &[],
+    );
+    // A stale token report is refused without any write.
     let stale_report = ReportRequest::new(index, 0, rev1, inc1, ReaderReport::Released).unwrap();
+    let before_stale = fixture.root().snapshot(b"/quervant/v1/control/").await;
     assert_eq!(
         node.report(stale_report).await.unwrap_err(),
         ControlError::StaleAssignment
     );
+    let after_stale = fixture.root().snapshot(b"/quervant/v1/control/").await;
+    assert_raw_scope(&before_stale, &after_stale, &[], &[]);
     drive_until_stable(&mut coord, 8).await;
     let (rev2, inc2) = reader_assignment(&fixture, 0, 1).await;
     assert_ne!((rev2.get(), inc2.get()), (rev1.get(), inc1.get()));
@@ -1476,6 +1544,8 @@ async fn d03_r06_scoped_mtls_rbac_and_wrong_cluster() {
             wrong_reader.view().await.unwrap_err(),
             ControlError::WrongCluster
         );
+        let after_denials = fixture.root().snapshot(b"/quervant/v1/").await;
+        assert_raw_scope(&before, &after_denials, &[], &[]);
 
         // TLS negatives: a connection that never completes an authenticated Range.
         async fn tls_rejected(
