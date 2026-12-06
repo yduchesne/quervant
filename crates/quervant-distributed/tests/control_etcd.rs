@@ -9,7 +9,7 @@ use quervant_core::contract::schema::{FieldDefinition, FieldOptions, Schema};
 use quervant_core::contract::value::FieldType;
 
 use quervant_distributed::catalog::{
-    EtcdCatalog, EtcdCatalogConfig, IndexId, IndexName, OperationId,
+    EtcdCatalog, EtcdCatalogConfig, IndexId, IndexName, OperationId, SchemaDescriptor,
 };
 use quervant_distributed::control::{
     Advertisement, AssignmentRevision, ChangeOutcome, ControlError, ControlReader, ControlResult,
@@ -38,6 +38,73 @@ fn qctl_record(kind: u8, native: u64, tail: &[u8]) -> Vec<u8> {
     hasher.update(&frame);
     frame.extend_from_slice(&hasher.finalize());
     frame
+}
+
+fn profile_body(id: u64, domain: u32, roles: u8, reader: u8, writer: u8, boot: u8) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&id.to_be_bytes());
+    out.extend_from_slice(&domain.to_be_bytes());
+    out.push(roles);
+    out.push(1);
+    out.push(reader);
+    out.push(writer);
+    out.push(boot);
+    out.extend_from_slice(&12u16.to_be_bytes());
+    out.extend_from_slice(&16u16.to_be_bytes());
+    out
+}
+
+fn managed_alpha_body() -> Vec<u8> {
+    let sha = *SchemaDescriptor::from_schema(&simple_schema())
+        .unwrap()
+        .sha();
+    let mut out = Vec::new();
+    out.extend_from_slice(&1u64.to_be_bytes());
+    out.extend_from_slice(&1u64.to_be_bytes());
+    out.extend_from_slice(&sha);
+    out.extend_from_slice(&1u32.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&1u64.to_be_bytes());
+    out.push(2);
+    out.extend_from_slice(&2u16.to_be_bytes());
+    out.extend_from_slice(&3u16.to_be_bytes());
+    out.extend_from_slice(&3u16.to_be_bytes());
+    out.extend_from_slice(&4u16.to_be_bytes());
+    out.extend_from_slice(&0u32.to_be_bytes());
+    out.push(0);
+    out.push(0);
+    out
+}
+
+fn state_body(seq: u64, profiles: &[Vec<u8>], managed: Option<Vec<u8>>) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&seq.to_be_bytes());
+    out.extend_from_slice(&1u64.to_be_bytes());
+    out.push(u8::try_from(profiles.len()).unwrap());
+    for profile in profiles {
+        out.extend_from_slice(profile);
+    }
+    match managed {
+        Some(managed) => {
+            out.push(1);
+            out.extend(managed);
+        }
+        None => out.push(0),
+    }
+    out
+}
+
+fn live_body(node: u64, inc: u64, lease: u64, roles: u8) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&node.to_be_bytes());
+    out.extend_from_slice(&inc.to_be_bytes());
+    out.extend_from_slice(&lease.to_be_bytes());
+    out.extend_from_slice(&0u64.to_be_bytes());
+    out.push(roles);
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.push(0);
+    out
 }
 
 fn simple_schema() -> Schema {
@@ -127,6 +194,26 @@ fn node_agent(fixture: &ClusterFixture, index: usize, roles: RoleMask) -> NodeAg
         NodeId::new(index as u64 + 1).unwrap(),
         advert(roles),
     )
+}
+
+async fn renew_r06(coord: &mut Coordinator, node_a: &mut NodeAgent, node_b: &mut NodeAgent) {
+    match coord.tick().await {
+        Ok(CoordinatorTick::Stable { .. }) | Ok(CoordinatorTick::Changed { .. }) => {}
+        Err(
+            ControlError::Unavailable
+            | ControlError::Deadline
+            | ControlError::LeaseUncertain
+            | ControlError::LeaseLost
+            | ControlError::NotLeader,
+        ) => {}
+        other => panic!("unexpected renewal tick: {other:?}"),
+    }
+    for node in [node_a, node_b] {
+        match node.tick().await {
+            Ok(NodeTick::Renewed { incarnation }) => assert_eq!(incarnation.get(), 1),
+            other => panic!("node renewal failed: {other:?}"),
+        }
+    }
 }
 
 struct OwnedCoordinatorRun {
@@ -560,25 +647,110 @@ async fn d03_r02_deterministic_placement_reports_and_drain() {
             coord.tick().await.unwrap(),
             CoordinatorTick::Acquired { .. }
         ));
+        let state_key = b"/quervant/v1/control/state".to_vec();
+        let a = profile_body(1, 1, 3, 2, 2, 1);
+        let b = profile_body(2, 2, 3, 2, 2, 1);
+        let c = profile_body(3, 3, 3, 2, 2, 1);
+        let d = profile_body(4, 1, 1, 2, 0, 1);
+        let mut before = fixture.root().snapshot(b"/quervant/v1/control/").await;
         coord
             .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
             .await
             .unwrap();
+        let after = fixture.root().snapshot(b"/quervant/v1/control/").await;
+        assert_raw_delta(
+            &before,
+            &after,
+            &[(
+                state_key.clone(),
+                qctl_record(2, fixture.native(), &state_body(1, std::slice::from_ref(&a), None)),
+                0,
+            )],
+            &[],
+        );
+        before = after;
         coord
             .configure_node(profile(2, 2, RoleMask::BOTH, 2, 2, 1))
             .await
             .unwrap();
+        let after = fixture.root().snapshot(b"/quervant/v1/control/").await;
+        assert_raw_delta(
+            &before,
+            &after,
+            &[(
+                state_key.clone(),
+                qctl_record(
+                    2,
+                    fixture.native(),
+                    &state_body(2, &[a.clone(), b.clone()], None),
+                ),
+                0,
+            )],
+            &[],
+        );
+        before = after;
         coord
             .configure_node(profile(3, 3, RoleMask::BOTH, 2, 2, 1))
             .await
             .unwrap();
+        let after = fixture.root().snapshot(b"/quervant/v1/control/").await;
+        assert_raw_delta(
+            &before,
+            &after,
+            &[(
+                state_key.clone(),
+                qctl_record(
+                    2,
+                    fixture.native(),
+                    &state_body(3, &[a.clone(), b.clone(), c.clone()], None),
+                ),
+                0,
+            )],
+            &[],
+        );
+        before = after;
         coord
             .configure_node(profile(4, 1, RoleMask::READER, 2, 0, 1))
             .await
             .unwrap();
+        let after = fixture.root().snapshot(b"/quervant/v1/control/").await;
+        assert_raw_delta(
+            &before,
+            &after,
+            &[(
+                state_key.clone(),
+                qctl_record(
+                    2,
+                    fixture.native(),
+                    &state_body(4, &[a.clone(), b.clone(), c.clone(), d.clone()], None),
+                ),
+                0,
+            )],
+            &[],
+        );
+        before = after;
         assert_eq!(
             coord.manage_index(index, policy()).await.unwrap(),
             ChangeOutcome::Changed
+        );
+        let after = fixture.root().snapshot(b"/quervant/v1/control/").await;
+        assert_raw_delta(
+            &before,
+            &after,
+            &[(
+                state_key.clone(),
+                qctl_record(
+                    2,
+                    fixture.native(),
+                    &state_body(
+                        5,
+                        &[a.clone(), b.clone(), c.clone(), d.clone()],
+                        Some(managed_alpha_body()),
+                    ),
+                ),
+                0,
+            )],
+            &[],
         );
         let before_noop = fixture.root().snapshot(b"/quervant/v1/control/").await;
         assert_eq!(
@@ -1248,12 +1420,36 @@ async fn d03_r05_node_incarnation_schema_and_tombstone_reconcile() {
         matches!(node.tick().await.unwrap(), NodeTick::Registered { incarnation } if incarnation.get() == 2)
     );
     let after_register = fixture.root().snapshot(b"/quervant/v1/control/").await;
-    assert_raw_scope(
+    let epoch_key = b"/quervant/v1/control/nodes/0000000000000001/epoch".to_vec();
+    let live_key = b"/quervant/v1/control/nodes/0000000000000001/live".to_vec();
+    let lease = after_register
+        .records
+        .get(&live_key)
+        .expect("new live record")
+        .lease;
+    assert!(lease > 0);
+    assert_raw_delta(
         &before_register,
         &after_register,
         &[
-            "/quervant/v1/control/nodes/0000000000000001/epoch",
-            "/quervant/v1/control/nodes/0000000000000001/live",
+            (
+                epoch_key,
+                qctl_record(
+                    4,
+                    fixture.native(),
+                    &[1u64.to_be_bytes(), 2u64.to_be_bytes()].concat(),
+                ),
+                0,
+            ),
+            (
+                live_key,
+                qctl_record(
+                    5,
+                    fixture.native(),
+                    &live_body(1, 2, u64::try_from(lease).unwrap(), 1),
+                ),
+                lease,
+            ),
         ],
         &[],
     );
@@ -1468,6 +1664,7 @@ async fn d03_r06_scoped_mtls_rbac_and_wrong_cluster() {
             .await
             .unwrap();
 
+        renew_r06(&mut coord, &mut node_a, &mut node_b).await;
         let before = fixture.root().snapshot(b"/quervant/v1/").await;
 
         // Coordinator cannot write catalog meta or a node epoch.
@@ -1554,6 +1751,7 @@ async fn d03_r06_scoped_mtls_rbac_and_wrong_cluster() {
             wrong_reader.view().await.unwrap_err(),
             ControlError::WrongCluster
         );
+        renew_r06(&mut coord, &mut node_a, &mut node_b).await;
         let after_denials = fixture.root().snapshot(b"/quervant/v1/").await;
         assert_raw_scope(&before, &after_denials, &[], &[]);
 
@@ -1569,6 +1767,7 @@ async fn d03_r06_scoped_mtls_rbac_and_wrong_cluster() {
                 Ok(mut client) => client.try_exact(META_KEY).await.is_err(),
             }
         }
+        renew_r06(&mut coord, &mut node_a, &mut node_b).await;
         let port = fixture.client_port_at(0);
         assert!(tls_rejected(&fixture.pki.ca, None, "localhost", port).await);
         assert!(
@@ -1611,6 +1810,7 @@ async fn d03_r06_scoped_mtls_rbac_and_wrong_cluster() {
             .await
         );
 
+        renew_r06(&mut coord, &mut node_a, &mut node_b).await;
         let after_denials = fixture.root().snapshot(b"/quervant/v1/").await;
         assert_eq!(
             before.records, after_denials.records,
@@ -1638,36 +1838,11 @@ async fn d03_r06_scoped_mtls_rbac_and_wrong_cluster() {
         let mut winner = coordinator(&fixture, &fixture.pki.coord_b, 2);
         let acquired = winner.tick().await.unwrap();
         assert!(matches!(acquired, CoordinatorTick::Acquired { term } if term.get() == 2));
-        // The node lease may have elapsed during the long denial phase; renew if
-        // possible, otherwise re-register a fresh incarnation and report from it.
-        let node_a = if node_a.tick().await.is_ok() {
-            let _ = node_a.tick().await;
-            node_a
-        } else {
-            let mut fresh = node_agent(&fixture, 0, RoleMask::READER);
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-            loop {
-                match fresh.tick().await {
-                    Ok(NodeTick::Registered { .. }) => break fresh,
-                    Ok(NodeTick::Busy) | Ok(NodeTick::Renewed { .. }) => {
-                        assert!(
-                            tokio::time::Instant::now() < deadline,
-                            "old node lease stuck"
-                        );
-                        tokio::time::sleep(Duration::from_millis(250)).await;
-                    }
-                    Err(_) => {
-                        assert!(
-                            tokio::time::Instant::now() < deadline,
-                            "node did not re-register"
-                        );
-                        tokio::time::sleep(Duration::from_millis(250)).await;
-                    }
-                }
-            }
-        };
         drive_until_stable(&mut winner, 6).await;
-        let mut node_a = node_a;
+        match node_a.tick().await {
+            Ok(NodeTick::Renewed { incarnation }) => assert_eq!(incarnation.get(), 1),
+            other => panic!("original node must renew inc1 after reacquisition: {other:?}"),
+        }
         let mut reported = false;
         for _ in 0..8 {
             let (rev, inc) = reader_assignment(&fixture, 0, 1).await;
