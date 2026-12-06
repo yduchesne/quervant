@@ -1181,35 +1181,39 @@ async fn d03_r02_deterministic_placement_reports_and_drain() {
             ));
         }
         // D's wrong tuple cannot start draining B.
-        nodes[3]
-            .report(
-                ReportRequest::new(
-                    index,
-                    0,
-                    d_rev_inc.0,
-                    d_rev_inc.1,
-                    ReaderReport::Bootstrapping,
-                )
-                .unwrap(),
+        report_exact(
+            &mut fixture,
+            &mut nodes[3],
+            ReportRequest::new(
+                index,
+                0,
+                d_rev_inc.0,
+                d_rev_inc.1,
+                ReaderReport::Bootstrapping,
             )
-            .await
-            .unwrap();
-        nodes[3]
-            .report(
-                ReportRequest::new(
-                    index,
-                    0,
-                    d_rev_inc.0,
-                    d_rev_inc.1,
-                    ReaderReport::ReportedReady {
-                        generation: 9,
-                        manifest_digest: [0x72; 32],
-                    },
-                )
-                .unwrap(),
+            .unwrap(),
+            (4, 1, 1),
+            (d_rev_inc.0.get(), index.get(), 1, 0, [0u8; 32]),
+        )
+        .await;
+        report_exact(
+            &mut fixture,
+            &mut nodes[3],
+            ReportRequest::new(
+                index,
+                0,
+                d_rev_inc.0,
+                d_rev_inc.1,
+                ReaderReport::ReportedReady {
+                    generation: 9,
+                    manifest_digest: [0x72; 32],
+                },
             )
-            .await
-            .unwrap();
+            .unwrap(),
+            (4, 1, 2),
+            (d_rev_inc.0.get(), index.get(), 2, 9, [0x72; 32]),
+        )
+        .await;
         assert!(matches!(
             coord.tick().await.unwrap(),
             CoordinatorTick::Stable { .. }
