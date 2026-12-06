@@ -2242,6 +2242,36 @@ async fn d03_trace_redaction_and_outcomes() {
     .unwrap();
 
     {
+        let events = scope.events();
+        let field = |kind: &str, key: &str| -> Vec<String> {
+            events
+                .iter()
+                .filter(|event| event.fields.get("event_kind").map(String::as_str) == Some(kind))
+                .map(|event| event.fields.get(key).cloned().unwrap_or_default())
+                .collect()
+        };
+        assert_eq!(field("leader_acquired", "outcome"), vec!["committed"]);
+        assert_eq!(field("leader_acquired", "term"), vec!["1"]);
+        assert_eq!(field("desired_changed", "outcome"), vec!["committed"; 4]);
+        assert_eq!(field("desired_changed", "term"), vec!["1"; 4]);
+        assert_eq!(
+            field("desired_changed", "state_rev"),
+            vec!["1", "2", "3", "4"]
+        );
+        assert_eq!(
+            field("desired_changed", "step_kind"),
+            vec!["", "", "assign_writer", "add_reader"]
+        );
+        assert_eq!(field("node_registered", "node_id"), vec!["1"]);
+        assert_eq!(field("node_registered", "incarnation"), vec!["1"]);
+        assert_eq!(field("node_registered", "outcome"), vec!["committed"]);
+        assert_eq!(field("reader_reported", "node_id"), vec!["1", "1"]);
+        assert_eq!(
+            field("reader_reported", "outcome"),
+            vec!["committed", "committed"]
+        );
+    }
+    {
         let captured = scope.lines();
         for expected in [
             "leader_acquired",

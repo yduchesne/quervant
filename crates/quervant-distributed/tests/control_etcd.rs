@@ -9,7 +9,7 @@ use quervant_core::contract::schema::{FieldDefinition, FieldOptions, Schema};
 use quervant_core::contract::value::FieldType;
 
 use quervant_distributed::catalog::{
-    EtcdCatalog, EtcdCatalogConfig, IndexId, IndexName, OperationId, SchemaDescriptor,
+    ClusterId, EtcdCatalog, EtcdCatalogConfig, IndexId, IndexName, OperationId, SchemaDescriptor,
     SchemaVersion,
 };
 use quervant_distributed::control::{
@@ -22,6 +22,7 @@ use quervant_distributed::control::{
 use control::fixture::{ClusterFixture, META_KEY, emit_parent_pass, stale_desired_cas};
 use control::pki::Leaf;
 use control::proxy::Proxy;
+use quervant_distributed::rpc::tls::ClientTlsMaterial;
 
 fn qctl_record(kind: u8, native: u64, tail: &[u8]) -> Vec<u8> {
     use sha2::{Digest, Sha256};
@@ -1882,6 +1883,66 @@ async fn d03_r06_scoped_mtls_rbac_and_wrong_cluster() {
             wrong_reader.view().await.unwrap_err(),
             ControlError::WrongCluster
         );
+        // Product-level TLS negatives use the same structurally valid PEMs.
+        fn material(
+            cert: &std::path::Path,
+            key: &std::path::Path,
+            ca: &std::path::Path,
+            dns: &str,
+        ) -> ClientTlsMaterial {
+            ClientTlsMaterial::new(
+                std::fs::read(cert).unwrap(),
+                std::fs::read(key).unwrap(),
+                std::fs::read(ca).unwrap(),
+                dns,
+            )
+            .unwrap()
+        }
+        let product_negative = |mat: ClientTlsMaterial| {
+            let config = EtcdCatalogConfig::new(
+                format!("https://127.0.0.1:{}", fixture.client_port_at(0)),
+                mat,
+                ClusterId::from_bytes([0x21; 16]).unwrap(),
+                fixture.native(),
+            )
+            .unwrap();
+            let endpoints = ControlEndpoints::new(vec![config]).unwrap();
+            let mut reader = ControlReader::new(endpoints);
+            async move { reader.view().await }
+        };
+        match product_negative(material(
+            &fixture.pki.observer.cert,
+            &fixture.pki.observer.key,
+            &fixture.pki.untrusted_ca,
+            "localhost",
+        ))
+        .await
+        {
+            Err(ControlError::Unavailable | ControlError::Deadline) => {}
+            other => panic!("wrong CA must fail closed: {other:?}"),
+        }
+        match product_negative(material(
+            &fixture.pki.observer.cert,
+            &fixture.pki.observer.key,
+            &fixture.pki.ca,
+            "wrong.example",
+        ))
+        .await
+        {
+            Err(ControlError::Unavailable | ControlError::Deadline) => {}
+            other => panic!("wrong DNS must fail closed: {other:?}"),
+        }
+        match product_negative(material(
+            &fixture.pki.untrusted_dup.cert,
+            &fixture.pki.untrusted_dup.key,
+            &fixture.pki.ca,
+            "localhost",
+        ))
+        .await
+        {
+            Err(ControlError::Unavailable | ControlError::Deadline) => {}
+            other => panic!("untrusted duplicate CN must fail closed: {other:?}"),
+        }
         renew_r06(&mut coord, &mut node_a, &mut node_b).await;
         let after_denials = fixture.root().snapshot(b"/quervant/v1/").await;
         assert_raw_scope(&before, &after_denials, &[], &[]);
