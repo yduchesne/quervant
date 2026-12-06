@@ -212,6 +212,54 @@ pub struct RawClient {
     expected_member: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TlsProbeStage {
+    Connect,
+    Range,
+}
+
+pub enum TlsFirstReadError {
+    Config(String),
+    Connect(tonic::transport::Error),
+    FromChannel(etcd_client::Error),
+    Range(etcd_client::Error),
+    BadResponse(tonic::Code),
+    Budget {
+        stage: TlsProbeStage,
+        outer: bool,
+    },
+}
+
+async fn tls_probe_budget<F, T>(
+    deadline: tokio::time::Instant,
+    stage: TlsProbeStage,
+    future: F,
+) -> Result<T, TlsFirstReadError>
+where
+    F: std::future::Future<Output = T>,
+{
+    let now = tokio::time::Instant::now();
+    if now >= deadline {
+        return Err(TlsFirstReadError::Budget {
+            stage,
+            outer: true,
+        });
+    }
+    let end = deadline.min(now + RAW_BUDGET);
+    let result = tokio::time::timeout_at(end, future).await;
+    let now = tokio::time::Instant::now();
+    if now >= end || result.is_err() {
+        return Err(TlsFirstReadError::Budget {
+            stage,
+            outer: end == deadline || now >= deadline,
+        });
+    }
+    match result {
+        Ok(value) => Ok(value),
+        Err(_) => unreachable!("timeout classified above"),
+    }
+}
+
 impl RawClient {
     pub async fn connect(
         ca: &std::path::Path,
@@ -341,6 +389,76 @@ impl RawClient {
         tokio::time::timeout(RAW_BUDGET, work)
             .await
             .map_err(|_| tonic::Code::DeadlineExceeded)?
+    }
+
+    pub async fn tls_first_read(
+        ca: &std::path::Path,
+        identity: Option<(&std::path::Path, &std::path::Path)>,
+        dns: &str,
+        port: u16,
+        deadline: tokio::time::Instant,
+        expected_native: u64,
+        expected_member: u64,
+    ) -> Result<(u64, u64, i64, Option<RawRecord>), TlsFirstReadError> {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(TlsFirstReadError::Budget {
+                stage: TlsProbeStage::Connect,
+                outer: true,
+            });
+        }
+        let endpoint = build_endpoint(ca, identity, dns, port)
+            .map_err(TlsFirstReadError::Config)?;
+        let client = tls_probe_budget(deadline, TlsProbeStage::Connect, async {
+            let channel = endpoint
+                .connect()
+                .await
+                .map_err(TlsFirstReadError::Connect)?;
+            Client::from_channel(
+                etcd_client::Channel::Tonic(channel),
+                Some(
+                    ConnectOptions::new()
+                        .with_require_leader(true)
+                        .with_auto_token_refresh(false),
+                ),
+            )
+            .await
+            .map_err(TlsFirstReadError::FromChannel)
+        })
+        .await??;
+        let response = tls_probe_budget(deadline, TlsProbeStage::Range, async {
+            client
+                .kv_client()
+                .get(
+                    META_KEY.to_vec(),
+                    Some(GetOptions::new().with_limit(1)),
+                )
+                .await
+        })
+        .await?
+        .map_err(TlsFirstReadError::Range)?;
+        let (native, member, revision) =
+            checked_header(response.header(), Some(expected_native), Some(expected_member))
+                .map_err(TlsFirstReadError::BadResponse)?;
+        let kvs = response.kvs();
+        if kvs.len() > 1 || response.more() {
+            return Err(TlsFirstReadError::BadResponse(tonic::Code::DataLoss));
+        }
+        let record = match kvs.first() {
+            None => None,
+            Some(pair) => {
+                if pair.key() != META_KEY {
+                    return Err(TlsFirstReadError::BadResponse(tonic::Code::DataLoss));
+                }
+                Some(to_raw(pair, revision).map_err(TlsFirstReadError::BadResponse)?)
+            }
+        };
+        if tokio::time::Instant::now() >= deadline {
+            return Err(TlsFirstReadError::Budget {
+                stage: TlsProbeStage::Range,
+                outer: true,
+            });
+        }
+        Ok((native, member, revision, record))
     }
 
     pub async fn try_exact(&mut self, key: &[u8]) -> Result<Option<RawRecord>, tonic::Code> {

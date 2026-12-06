@@ -2720,111 +2720,221 @@ async fn d03_r06_scoped_mtls_rbac_and_wrong_cluster() {
             Option<(&'a std::path::Path, &'a std::path::Path)>,
             &'a str,
         );
+        fn tls_diag(case: &str, side: &str, error: &control::fixture::TlsFirstReadError) {
+            use control::fixture::TlsFirstReadError as E;
+            let (stage, variant, code, source, outer) = match error {
+                E::Config(label) => ("config", "config", label.clone(), "none", "na"),
+                E::Connect(err) => {
+                    let source = if std::error::Error::source(err).is_some() {
+                        "transport-source"
+                    } else {
+                        "transport"
+                    };
+                    ("connect", "transport", "none".to_owned(), source, "na")
+                }
+                E::FromChannel(err) => {
+                    let (code, source) = match err {
+                        etcd_client::Error::TransportError(_) => ("none".to_owned(), "transport"),
+                        etcd_client::Error::IoError(e) => (format!("{:?}", e.kind()), "io"),
+                        etcd_client::Error::GRpcStatus(status) => {
+                            (format!("{:?}", status.code()), "status")
+                        }
+                        _ => ("none".to_owned(), "other"),
+                    };
+                    ("from-channel", "etcd", code, source, "na")
+                }
+                E::Range(err) => {
+                    let (code, source) = match err {
+                        etcd_client::Error::TransportError(_) => ("none".to_owned(), "transport"),
+                        etcd_client::Error::IoError(e) => (format!("{:?}", e.kind()), "io"),
+                        etcd_client::Error::GRpcStatus(status) => {
+                            (format!("{:?}", status.code()), "status")
+                        }
+                        _ => ("none".to_owned(), "other"),
+                    };
+                    ("range", "etcd", code, source, "na")
+                }
+                E::BadResponse(code) => ("response", "bad-response", format!("{code:?}"), "none", "na"),
+                E::Budget { stage, outer } => (
+                    match stage {
+                        control::fixture::TlsProbeStage::Connect => "connect",
+                        control::fixture::TlsProbeStage::Range => "range",
+                    },
+                    "budget",
+                    "none".to_owned(),
+                    "none",
+                    if *outer { "true" } else { "false" },
+                ),
+            };
+            println!(
+                "D03_F6_TLS_DIAG {case} side={side} stage={stage} variant={variant} code={code} source={source} outer={outer}"
+            );
+        }
+        fn tls_admitted_label(error: &control::fixture::TlsFirstReadError) -> Option<&'static str> {
+            use control::fixture::TlsFirstReadError as E;
+            match error {
+                E::Config(_) | E::BadResponse(_) => None,
+                E::Connect(_) => Some("connect-stage"),
+                E::FromChannel(err) => match err {
+                    etcd_client::Error::TransportError(_) | etcd_client::Error::IoError(_) => {
+                        Some("from-channel-transport")
+                    }
+                    etcd_client::Error::GRpcStatus(status) => match status.code() {
+                        tonic::Code::Unavailable => Some("from-channel-unavailable"),
+                        tonic::Code::DeadlineExceeded => Some("from-channel-deadline"),
+                        tonic::Code::Cancelled => Some("from-channel-cancelled"),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                E::Range(err) => match err {
+                    etcd_client::Error::TransportError(_) | etcd_client::Error::IoError(_) => {
+                        Some("rpc-typed-transport")
+                    }
+                    etcd_client::Error::GRpcStatus(status) => match status.code() {
+                        tonic::Code::Unavailable => Some("rpc-unavailable-first"),
+                        tonic::Code::DeadlineExceeded => Some("rpc-deadline-first"),
+                        tonic::Code::Cancelled => Some("rpc-cancelled-first"),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                E::Budget { stage, outer } => match (stage, outer) {
+                    (_, true) => None,
+                    (control::fixture::TlsProbeStage::Connect, false) => Some("connect-budget"),
+                    (control::fixture::TlsProbeStage::Range, false) => Some("rpc-budget"),
+                },
+            }
+        }
         async fn tls_differential(
             fixture: &mut ClusterFixture,
-            label: &str,
+            case: &str,
             neg: TlsProbe<'_>,
             pos: TlsProbe<'_>,
+            expected_meta: control::fixture::RawRecord,
+            native: u64,
+            member: u64,
         ) {
-            let (neg_ca, neg_identity, neg_dns) = neg;
-            let (pos_ca, pos_identity, pos_dns) = pos;
             let port = fixture.client_port_at(0);
             let before = fixture.root().snapshot(b"/quervant/v1/").await;
+            assert_eq!(before.native_id, native, "{case}: native");
+            assert!(before.revision > 0, "{case}: revision");
+            assert_eq!(
+                before.records.get(META_KEY),
+                Some(&expected_meta),
+                "{case}: admitted metadata"
+            );
+            assert_eq!(expected_meta.lease, 0, "{case}: metadata is durable");
             let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-            // One fresh client, exactly one invalid TLS dimension, exactly one
-            // first RPC, no caller cancellation, bounded by the existing deadline.
-            let code = match tokio::time::timeout_at(
-                deadline,
-                control::fixture::RawClient::connect(neg_ca, neg_identity, neg_dns, port),
+            let negative = control::fixture::RawClient::tls_first_read(
+                neg.0, neg.1, neg.2, port, deadline, native, member,
             )
-            .await
-            {
-                Ok(Ok(mut client)) => match tokio::time::timeout_at(
-                    deadline,
-                    client.try_exact(META_KEY),
-                )
-                .await
-                {
-                    Ok(Ok(_)) => panic!("{label}: negative read unexpectedly succeeded"),
-                    Ok(Err(tonic::Code::Unavailable | tonic::Code::DeadlineExceeded)) => {
-                        "rpc-transport"
-                    }
-                    // Cancelled is admissible only for a fresh client on its
-                    // first RPC, with the differential positive below.
-                    Ok(Err(tonic::Code::Cancelled)) => "rpc-cancelled-first",
-                    Ok(Err(other)) => panic!("{label}: unexpected negative code {other:?}"),
-                    Err(_) => panic!("{label}: negative RPC crossed the deadline"),
-                },
-                Ok(Err(label))
-                    if matches!(label.as_str(), "connect" | "connect timeout" | "from_channel") =>
-                {
-                    "connect-stage"
+            .await;
+            match &negative {
+                Ok(_) => panic!("{case}: negative TLS read unexpectedly succeeded"),
+                Err(error) => {
+                    tls_diag(case, "negative", error);
+                    let label = tls_admitted_label(error)
+                        .unwrap_or_else(|| panic!("{case}: non-admissible TLS rejection"));
+                    println!("D03_F6_TLS_PROVENANCE {case} {label}");
                 }
-                Ok(Err(label)) => panic!("{label}: unexpected raw TLS stage: {label}"),
-                Err(_) => panic!("{label}: negative connect crossed the deadline"),
-            };
-            println!("D03_F6_TLS_PROVENANCE {label} {code}");
-            // Positive counterpart corrects only the invalid TLS dimension and
-            // must succeed against the same member.
-            let mut positive = match tokio::time::timeout_at(
-                deadline,
-                control::fixture::RawClient::connect(pos_ca, pos_identity, pos_dns, port),
-            )
-            .await
-            {
-                Ok(Ok(client)) => client,
-                Ok(Err(stage)) => panic!("{label}: positive connect stage {stage}"),
-                Err(_) => panic!("{label}: positive connect crossed the deadline"),
-            };
-            match tokio::time::timeout_at(deadline, positive.try_exact(META_KEY)).await {
-                Ok(Ok(_)) => {}
-                other => panic!("{label}: positive counterpart failed: {other:?}"),
             }
+            let positive = control::fixture::RawClient::tls_first_read(
+                pos.0, pos.1, pos.2, port, deadline, native, member,
+            )
+            .await;
+            let (pos_native, pos_member, pos_revision, pos_record) = match positive {
+                Ok(value) => value,
+                Err(error) => {
+                    tls_diag(case, "positive", &error);
+                    panic!("{case}: positive TLS counterpart failed");
+                }
+            };
+            assert_eq!((pos_native, pos_member), (native, member), "{case}: positive identity");
+            assert_eq!(pos_revision, before.revision, "{case}: positive revision");
+            assert_eq!(pos_record.as_ref(), Some(&expected_meta), "{case}: positive META");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{case}: positive crossed deadline"
+            );
+            println!(
+                "D03_F6_TLS_POSITIVE {case} exact-meta native={pos_native} member={pos_member} revision={pos_revision}"
+            );
             let after = fixture.root().snapshot(b"/quervant/v1/").await;
-            assert_eq!(before, after, "{label}: persisted state changed");
-            println!("\nD03_F6_CASE {label} PASS");
+            assert_eq!(before, after, "{case}: persisted state changed");
         }
 
-        valid_observer_at(&fixture).await;
+        let expected_meta = before
+            .records
+            .get(META_KEY)
+            .expect("admitted metadata")
+            .clone();
+        let member = fixture.member_id(0).expect("ready member");
+        let native = fixture.native();
         let ca = fixture.pki.ca.clone();
+        let untrusted_ca = fixture.pki.untrusted_ca.clone();
         let obs_cert = fixture.pki.observer.cert.clone();
         let obs_key = fixture.pki.observer.key.clone();
-        tls_differential(
-            &mut fixture,
-            "R06-tls-no-client",
-            (&ca, None, "localhost"),
-            (&ca, Some((&obs_cert, &obs_key)), "localhost"),
-        )
-        .await;
-        valid_observer_at(&fixture).await;
-        renew_r06(&mut fixture, &mut coord, &mut node_a, &mut node_b, 1).await;
-        assert_eq!(before, fixture.root().snapshot(b"/quervant/v1/").await);
+        let coord_cert = fixture.pki.coord_a.cert.clone();
+        let coord_key = fixture.pki.coord_a.key.clone();
+        let dup_cert = fixture.pki.untrusted_dup.cert.clone();
+        let dup_key = fixture.pki.untrusted_dup.key.clone();
 
-        let cases = [
-            ("R06-tls-ca", fixture.pki.untrusted_ca.clone(), fixture.pki.observer.cert.clone(), fixture.pki.observer.key.clone(), "localhost", fixture.pki.ca.clone()),
-            ("R06-tls-dns", fixture.pki.ca.clone(), fixture.pki.observer.cert.clone(), fixture.pki.observer.key.clone(), "wrong.example", fixture.pki.ca.clone()),
-            ("R06-tls-untrusted", fixture.pki.ca.clone(), fixture.pki.untrusted_dup.cert.clone(), fixture.pki.untrusted_dup.key.clone(), "localhost", fixture.pki.ca.clone()),
+        // Fixed order and exact single-dimension differential tuples.
+        let cases: Vec<(&str, TlsProbe<'_>, TlsProbe<'_>, Option<ClientTlsMaterial>)> = vec![
+            (
+                "R06-tls-no-client",
+                (&ca, None, "localhost"),
+                (&ca, Some((&obs_cert, &obs_key)), "localhost"),
+                None,
+            ),
+            (
+                "R06-tls-ca",
+                (&untrusted_ca, Some((&obs_cert, &obs_key)), "localhost"),
+                (&ca, Some((&obs_cert, &obs_key)), "localhost"),
+                Some(material(&obs_cert, &obs_key, &untrusted_ca, "localhost")),
+            ),
+            (
+                "R06-tls-dns",
+                (&ca, Some((&obs_cert, &obs_key)), "wrong.example"),
+                (&ca, Some((&obs_cert, &obs_key)), "localhost"),
+                Some(material(&obs_cert, &obs_key, &ca, "wrong.example")),
+            ),
+            (
+                "R06-tls-untrusted",
+                (&ca, Some((&dup_cert, &dup_key)), "localhost"),
+                (&ca, Some((&coord_cert, &coord_key)), "localhost"),
+                Some(material(&dup_cert, &dup_key, &ca, "localhost")),
+            ),
         ];
-        let obs_cert = fixture.pki.observer.cert.clone();
-        let obs_key = fixture.pki.observer.key.clone();
-        for (_case, ca, cert, key, dns, pos_ca) in cases {
+        for (case, neg, pos, product) in cases {
             valid_observer_at(&fixture).await;
             tls_differential(
                 &mut fixture,
-                _case,
-                (&ca, Some((&cert, &key)), dns),
-                (&pos_ca, Some((&obs_cert, &obs_key)), "localhost"),
+                case,
+                neg,
+                pos,
+                expected_meta.clone(),
+                native,
+                member,
             )
             .await;
             valid_observer_at(&fixture).await;
             renew_r06(&mut fixture, &mut coord, &mut node_a, &mut node_b, 1).await;
-            match product_negative(material(&cert, &key, &ca, dns)).await {
-                Err(ControlError::Unavailable | ControlError::Deadline) => {}
-                other => panic!("{_case}: unexpected product TLS result: {other:?}"),
-            }
-            valid_observer_at(&fixture).await;
-            renew_r06(&mut fixture, &mut coord, &mut node_a, &mut node_b, 1).await;
             assert_eq!(before, fixture.root().snapshot(b"/quervant/v1/").await);
+            if let Some(mat) = product {
+                valid_observer_at(&fixture).await;
+                match product_negative(mat).await {
+                    Err(error @ (ControlError::Unavailable | ControlError::Deadline)) => {
+                        println!("D03_F6_TLS_PRODUCT {case} {error:?}");
+                    }
+                    other => panic!("{case}: unexpected product TLS result: {other:?}"),
+                }
+                valid_observer_at(&fixture).await;
+                renew_r06(&mut fixture, &mut coord, &mut node_a, &mut node_b, 1).await;
+                assert_eq!(before, fixture.root().snapshot(b"/quervant/v1/").await);
+            }
+            println!("\nD03_F6_CASE {case} PASS");
         }
         // Mismatched cert/key is a local TLS-configuration negative: the raw
         // constructor fails exactly at tls config, and the product maps that
