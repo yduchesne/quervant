@@ -10,12 +10,13 @@ use quervant_core::contract::value::FieldType;
 
 use quervant_distributed::catalog::{
     EtcdCatalog, EtcdCatalogConfig, IndexId, IndexName, OperationId, SchemaDescriptor,
+    SchemaVersion,
 };
 use quervant_distributed::control::{
-    Advertisement, AssignmentRevision, ChangeOutcome, ControlError, ControlReader, ControlResult,
-    ControlView, Coordinator, CoordinatorId, CoordinatorTick, FailureDomain, Incarnation,
-    NodeAgent, NodeCapacity, NodeId, NodeMode, NodeProfile, NodeTick, PlacementPolicy, ReaderMode,
-    ReaderReport, ReportRequest, RoleMask, bootstrap_control,
+    Advertisement, AssignmentRevision, ChangeOutcome, ControlEndpoints, ControlError,
+    ControlReader, ControlResult, ControlView, Coordinator, CoordinatorId, CoordinatorTick,
+    FailureDomain, Incarnation, NodeAgent, NodeCapacity, NodeId, NodeMode, NodeProfile, NodeTick,
+    PlacementPolicy, ReaderMode, ReaderReport, ReportRequest, RoleMask, bootstrap_control,
 };
 
 use control::fixture::{ClusterFixture, META_KEY, emit_parent_pass, stale_desired_cas};
@@ -420,11 +421,11 @@ async fn d03_r01_atomic_bootstrap_and_leader_election() {
         let left = fixture.endpoints(&fixture.pki.bootstrap);
         let right = fixture.endpoints(&fixture.pki.bootstrap);
         let (first, second) = tokio::join!(bootstrap_control(left), bootstrap_control(right));
-        assert_eq!(
-            usize::from(first.is_ok()) + usize::from(second.is_ok()),
-            1,
-            "exactly one concurrent bootstrap wins"
-        );
+        match (&first, &second) {
+            (Ok(_), Err(ControlError::AlreadyInitialized | ControlError::Conflict))
+            | (Err(ControlError::AlreadyInitialized | ControlError::Conflict), Ok(_)) => {}
+            other => panic!("unexpected concurrent bootstrap pair: {other:?}"),
+        }
         let control_after_bootstrap = fixture.root().snapshot(b"/quervant/v1/control/").await;
         assert_raw_delta(
             &control_before_bootstrap,
@@ -777,11 +778,48 @@ async fn d03_r02_deterministic_placement_reports_and_drain() {
                 node_agent(&fixture, position, roles)
             })
             .collect();
-        for node in &mut nodes {
+        for (position, node) in nodes.iter_mut().enumerate() {
+            let id = u64::try_from(position).unwrap() + 1;
+            let before = fixture.root().snapshot(b"/quervant/v1/control/").await;
             assert!(matches!(
                 node.tick().await.unwrap(),
-                NodeTick::Registered { .. }
+                NodeTick::Registered { incarnation } if incarnation.get() == 1
             ));
+            let after = fixture.root().snapshot(b"/quervant/v1/control/").await;
+            let epoch_key = format!("/quervant/v1/control/nodes/{id:016x}/epoch").into_bytes();
+            let live_key = format!("/quervant/v1/control/nodes/{id:016x}/live").into_bytes();
+            let lease = after.records.get(&live_key).expect("live lease").lease;
+            assert!(lease > 0);
+            let roles = if position == 3 {
+                RoleMask::READER.get()
+            } else {
+                RoleMask::BOTH.get()
+            };
+            assert_raw_delta(
+                &before,
+                &after,
+                &[
+                    (
+                        epoch_key,
+                        qctl_record(
+                            4,
+                            fixture.native(),
+                            &[id.to_be_bytes(), 1u64.to_be_bytes()].concat(),
+                        ),
+                        0,
+                    ),
+                    (
+                        live_key,
+                        qctl_record(
+                            5,
+                            fixture.native(),
+                            &live_body(id, 1, u64::try_from(lease).unwrap(), roles),
+                        ),
+                        lease,
+                    ),
+                ],
+                &[],
+            );
         }
         drive_until_stable(&mut coord, 10).await;
 
@@ -1247,6 +1285,32 @@ async fn d03_r04_real_raft_member_failure_quorum_loss_and_recovery() {
         ) => {}
         other => panic!("unexpected no-quorum tick: {other:?}"),
     }
+    let survivor = remaining[0];
+    let survivor_endpoints = ControlEndpoints::new(vec![
+        fixture.config_at(&fixture.pki.observer, fixture.client_port_at(survivor)),
+    ])
+    .unwrap();
+    let mut fresh_reader = ControlReader::new(
+        ControlEndpoints::new(vec![
+            fixture.config_at(&fixture.pki.observer, fixture.client_port_at(survivor)),
+        ])
+        .unwrap(),
+    );
+    match fresh_reader.view().await {
+        Err(ControlError::Unavailable | ControlError::Deadline) => {}
+        other => panic!("fresh survivor-only reader must fail: {other:?}"),
+    }
+    let mut fresh_coord = Coordinator::new(survivor_endpoints, CoordinatorId::new(7).unwrap());
+    match fresh_coord.tick().await {
+        Err(ControlError::Unavailable | ControlError::Deadline) => {}
+        other => panic!("fresh survivor-only coordinator must fail: {other:?}"),
+    }
+    assert!(matches!(
+        coord
+            .configure_node(profile(2, 2, RoleMask::READER, 1, 0, 1))
+            .await,
+        Err(ControlError::NotLeader | ControlError::LeaseLost)
+    ));
 
     // Restore both stopped members and recover.
     fixture.restart_member(leader_ordinal).await;
@@ -1505,12 +1569,22 @@ async fn d03_r05_node_incarnation_schema_and_tombstone_reconcile() {
         .await
         .unwrap();
     let catalog_view = catalog.view().await.unwrap();
+    let receipt1 = catalog
+        .get_receipt(&catalog_view, op(1))
+        .await
+        .unwrap()
+        .expect("op1 receipt");
+    let schema1 = catalog
+        .get_schema(&catalog_view, index, SchemaVersion::new(1).unwrap())
+        .await
+        .unwrap()
+        .expect("schema1");
     let entry = catalog
         .get_by_id(&catalog_view, index)
         .await
         .unwrap()
         .expect("entry");
-    catalog
+    let receipt2 = catalog
         .rename(
             op(2),
             index,
@@ -1534,10 +1608,16 @@ async fn d03_r05_node_incarnation_schema_and_tombstone_reconcile() {
         .await
         .unwrap()
         .expect("entry");
-    catalog
+    let receipt3 = catalog
         .replace_schema(op(3), index, entry.metadata().entry_version(), &schema_b())
         .await
         .unwrap();
+    let catalog_view = catalog.view().await.unwrap();
+    let schema2 = catalog
+        .get_schema(&catalog_view, index, SchemaVersion::new(2).unwrap())
+        .await
+        .unwrap()
+        .expect("schema2");
     let invalidated = view(&fixture, &fixture.pki.observer).await;
     assert!(!invalidated.managed()[0].catalog_current());
     // The first successful reconcile resets the whole binding before any new
@@ -1581,7 +1661,7 @@ async fn d03_r05_node_incarnation_schema_and_tombstone_reconcile() {
         .await
         .unwrap()
         .expect("entry");
-    catalog
+    let receipt4 = catalog
         .begin_delete_unprovisioned(op(4), index, entry.metadata().entry_version())
         .await
         .unwrap();
@@ -1591,7 +1671,7 @@ async fn d03_r05_node_incarnation_schema_and_tombstone_reconcile() {
         .await
         .unwrap()
         .expect("entry");
-    catalog
+    let receipt5 = catalog
         .finish_delete_unprovisioned(op(5), index, entry.metadata().entry_version())
         .await
         .unwrap();
@@ -1599,11 +1679,11 @@ async fn d03_r05_node_incarnation_schema_and_tombstone_reconcile() {
     let removed = view(&fixture, &fixture.pki.observer).await;
     assert!(removed.managed().is_empty());
 
-    let receipt = catalog
+    let receipt6 = catalog
         .create(op(6), name("gamma"), &simple_schema(), 16)
         .await
         .unwrap();
-    let recreated = receipt.index_id();
+    let recreated = receipt6.index_id();
     assert_ne!(recreated.get(), index.get());
     let before_manage = view(&fixture, &fixture.pki.observer).await;
     assert!(before_manage.managed().is_empty(), "no implicit placement");
@@ -1619,6 +1699,41 @@ async fn d03_r05_node_incarnation_schema_and_tombstone_reconcile() {
             .shards()
             .iter()
             .all(|shard| shard.readers().is_empty())
+    );
+    let final_view = catalog.view().await.unwrap();
+    for (operation, expected) in [
+        (op(1), &receipt1),
+        (op(2), &receipt2),
+        (op(3), &receipt3),
+        (op(4), &receipt4),
+        (op(5), &receipt5),
+        (op(6), &receipt6),
+    ] {
+        assert_eq!(
+            catalog
+                .get_receipt(&final_view, operation)
+                .await
+                .unwrap()
+                .expect("historical receipt"),
+            *expected,
+            "historical receipt"
+        );
+    }
+    assert_eq!(
+        catalog
+            .get_schema(&final_view, index, SchemaVersion::new(1).unwrap())
+            .await
+            .unwrap()
+            .expect("schema1"),
+        schema1
+    );
+    assert_eq!(
+        catalog
+            .get_schema(&final_view, index, SchemaVersion::new(2).unwrap())
+            .await
+            .unwrap()
+            .expect("schema2"),
+        schema2
     );
 
     fixture.finish().await;

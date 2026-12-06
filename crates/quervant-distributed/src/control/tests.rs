@@ -8708,6 +8708,7 @@ async fn d03_f3_u08_extended_reply_matrix() {
         ZeroRevision,
         InvalidResponse,
         PermissionDenied,
+        DeadlineAfterInvoke,
         LateFalseAtDeadline,
     }
     for reply in [
@@ -8720,6 +8721,7 @@ async fn d03_f3_u08_extended_reply_matrix() {
         Reply::ZeroRevision,
         Reply::InvalidResponse,
         Reply::PermissionDenied,
+        Reply::DeadlineAfterInvoke,
         Reply::LateFalseAtDeadline,
     ] {
         let (model, _seed) = model_with_catalog(1);
@@ -8798,6 +8800,10 @@ async fn d03_f3_u08_extended_reply_matrix() {
             Reply::PermissionDenied => script.push(
                 ScriptInvocation::AnyTxn,
                 ScriptAction::KvFailure(KvFailure::PermissionDenied),
+            ),
+            Reply::DeadlineAfterInvoke => script.push(
+                ScriptInvocation::AnyTxn,
+                ScriptAction::KvFailure(KvFailure::Deadline),
             ),
             Reply::LateFalseAtDeadline => script.push(
                 ScriptInvocation::AnyTxn,
@@ -9797,6 +9803,7 @@ async fn d03_f4_reply_matrix_elect_and_report() {
         ZeroRevision,
         InvalidResponse,
         PermissionDenied,
+        DeadlineAfterInvoke,
         LateFalseAtDeadline,
     }
     fn arm(connector: &FakeConnector, reply: Reply, r: i64) {
@@ -9828,6 +9835,10 @@ async fn d03_f4_reply_matrix_elect_and_report() {
                 ScriptInvocation::AnyTxn,
                 ScriptAction::KvFailure(KvFailure::PermissionDenied),
             ),
+            Reply::DeadlineAfterInvoke => script.push(
+                ScriptInvocation::AnyTxn,
+                ScriptAction::KvFailure(KvFailure::Deadline),
+            ),
             Reply::LateFalseAtDeadline => script.push(
                 ScriptInvocation::AnyTxn,
                 ScriptAction::Delay(
@@ -9848,6 +9859,7 @@ async fn d03_f4_reply_matrix_elect_and_report() {
             Reply::ZeroRevision,
             Reply::InvalidResponse,
             Reply::PermissionDenied,
+            Reply::DeadlineAfterInvoke,
             Reply::LateFalseAtDeadline,
         ] {
             let (model, _seed) = model_with_catalog(1);
