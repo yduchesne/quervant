@@ -414,12 +414,28 @@ fn assert_election_delta(
     let lease = after.records.get(LEADER_KEY).expect("elected leader").lease;
     assert!(lease > 0 && lease != old_lease);
     assert_raw_delta(
-        before, after,
+        before,
+        after,
         &[
-            (TERM_KEY.to_vec(), qctl_record(1, before.native_id, &term.to_be_bytes()), 0),
-            (LEADER_KEY.to_vec(), qctl_record(3, before.native_id, &[
-                term.to_be_bytes(), coord.to_be_bytes(), u64::try_from(lease).unwrap().to_be_bytes(),
-            ].concat()), lease),
+            (
+                TERM_KEY.to_vec(),
+                qctl_record(1, before.native_id, &term.to_be_bytes()),
+                0,
+            ),
+            (
+                LEADER_KEY.to_vec(),
+                qctl_record(
+                    3,
+                    before.native_id,
+                    &[
+                        term.to_be_bytes(),
+                        coord.to_be_bytes(),
+                        u64::try_from(lease).unwrap().to_be_bytes(),
+                    ]
+                    .concat(),
+                ),
+                lease,
+            ),
         ],
         &[],
     );
@@ -438,11 +454,18 @@ fn assert_expire_then_elect(
     assert_election_delta(&expired, after, term, coord, old.lease);
 }
 
-fn durable_records(image: &control::fixture::RawSnapshot) -> std::collections::BTreeMap<Vec<u8>, control::fixture::RawRecord> {
-    image.records.iter().filter(|(key, _)| {
-        key.as_slice() != LEADER_KEY
-            && !(key.starts_with(b"/quervant/v1/control/nodes/") && key.ends_with(b"/live"))
-    }).map(|(key, record)| (key.clone(), record.clone())).collect()
+fn durable_records(
+    image: &control::fixture::RawSnapshot,
+) -> std::collections::BTreeMap<Vec<u8>, control::fixture::RawRecord> {
+    image
+        .records
+        .iter()
+        .filter(|(key, _)| {
+            key.as_slice() != LEADER_KEY
+                && !(key.starts_with(b"/quervant/v1/control/nodes/") && key.ends_with(b"/live"))
+        })
+        .map(|(key, record)| (key.clone(), record.clone()))
+        .collect()
 }
 
 fn raw_scope(
@@ -732,7 +755,10 @@ async fn d03_r01_atomic_bootstrap_and_leader_election() {
             loser.tick().await.unwrap(),
             CoordinatorTick::Stable { term } if term.get() == 2
         ));
-        assert_eq!(successor_before_stable, fixture.root().snapshot(b"/quervant/v1/").await);
+        assert_eq!(
+            successor_before_stable,
+            fixture.root().snapshot(b"/quervant/v1/").await
+        );
         let control_after_reacquire = fixture.root().snapshot(b"/quervant/v1/").await;
         let loser_id = if a_won { 2u64 } else { 1u64 };
         let lease = control_after_reacquire
@@ -745,7 +771,10 @@ async fn d03_r01_atomic_bootstrap_and_leader_election() {
             .get(b"/quervant/v1/control/leader".as_slice())
             .expect("old leader")
             .lease;
-        assert!(lease > 0 && lease != old_lease, "successor uses a new lease");
+        assert!(
+            lease > 0 && lease != old_lease,
+            "successor uses a new lease"
+        );
         assert_raw_delta(
             &control_before_reacquire,
             &control_after_reacquire,
@@ -1029,11 +1058,17 @@ async fn d03_r02_deterministic_placement_reports_and_drain() {
         let after_noop = fixture.root().snapshot(b"/quervant/v1/").await;
         assert_eq!(before_noop, after_noop, "no-op configure rewrites nothing");
         assert_eq!(
-            coord.configure_node(profile(1, 1, RoleMask::BOTH, 1, 2, 1)).await.unwrap_err(),
+            coord
+                .configure_node(profile(1, 1, RoleMask::BOTH, 1, 2, 1))
+                .await
+                .unwrap_err(),
             ControlError::InvalidInput
         );
         assert_eq!(after_noop, fixture.root().snapshot(b"/quervant/v1/").await);
-        assert_eq!(coord.manage_index(index, policy()).await.unwrap(), ChangeOutcome::Unchanged);
+        assert_eq!(
+            coord.manage_index(index, policy()).await.unwrap(),
+            ChangeOutcome::Unchanged
+        );
         assert_eq!(after_noop, fixture.root().snapshot(b"/quervant/v1/").await);
         println!("\nD03_F6_CASE R02-config-noop PASS");
 
@@ -1134,12 +1169,16 @@ async fn d03_r02_deterministic_placement_reports_and_drain() {
         assert_eq!(writer.incarnation().get(), 1);
         assert_eq!(writer.assignment_revision().get(), 6);
         assert_eq!(
-            shard.readers().iter().map(|reader| (
-                reader.assignment().node_id().get(),
-                reader.assignment().incarnation().get(),
-                reader.assignment().assignment_revision().get(),
-                reader.desired_mode()
-            )).collect::<Vec<_>>(),
+            shard
+                .readers()
+                .iter()
+                .map(|reader| (
+                    reader.assignment().node_id().get(),
+                    reader.assignment().incarnation().get(),
+                    reader.assignment().assignment_revision().get(),
+                    reader.desired_mode()
+                ))
+                .collect::<Vec<_>>(),
             vec![(2, 1, 7, ReaderMode::Assign), (3, 1, 8, ReaderMode::Assign)]
         );
         let mut reader_nodes: Vec<u64> = shard
@@ -1149,10 +1188,19 @@ async fn d03_r02_deterministic_placement_reports_and_drain() {
             .collect();
         reader_nodes.sort_unstable();
         assert_eq!(reader_nodes, vec![2, 3]);
-        let domains = reader_nodes.iter().map(|id| {
-            placed.nodes().iter().find(|node| node.profile().node_id().get() == *id)
-                .unwrap().profile().domain().get()
-        }).collect::<Vec<_>>();
+        let domains = reader_nodes
+            .iter()
+            .map(|id| {
+                placed
+                    .nodes()
+                    .iter()
+                    .find(|node| node.profile().node_id().get() == *id)
+                    .unwrap()
+                    .profile()
+                    .domain()
+                    .get()
+            })
+            .collect::<Vec<_>>();
         assert_eq!(domains, vec![2, 3]);
         println!("\nD03_F6_CASE R02-placement PASS");
         renew_nodes(&mut fixture, &mut nodes).await;
@@ -1233,12 +1281,43 @@ async fn d03_r02_deterministic_placement_reports_and_drain() {
         nodes.insert(2, node_c);
         renew_nodes(&mut fixture, &mut nodes).await;
         for (case, report, expected) in [
-            ("R02-B-duplicate", ReaderReport::ReportedReady { generation: 7, manifest_digest: [0x71; 32] }, Ok(ChangeOutcome::Unchanged)),
-            ("R02-B-digest", ReaderReport::ReportedReady { generation: 7, manifest_digest: [0x72; 32] }, Err(ControlError::InvalidTransition)),
-            ("R02-B-lower", ReaderReport::ReportedReady { generation: 6, manifest_digest: [0x71; 32] }, Err(ControlError::InvalidTransition)),
-            ("R02-B-early-release", ReaderReport::Released, Err(ControlError::InvalidTransition)),
+            (
+                "R02-B-duplicate",
+                ReaderReport::ReportedReady {
+                    generation: 7,
+                    manifest_digest: [0x71; 32],
+                },
+                Ok(ChangeOutcome::Unchanged),
+            ),
+            (
+                "R02-B-digest",
+                ReaderReport::ReportedReady {
+                    generation: 7,
+                    manifest_digest: [0x72; 32],
+                },
+                Err(ControlError::InvalidTransition),
+            ),
+            (
+                "R02-B-lower",
+                ReaderReport::ReportedReady {
+                    generation: 6,
+                    manifest_digest: [0x71; 32],
+                },
+                Err(ControlError::InvalidTransition),
+            ),
+            (
+                "R02-B-early-release",
+                ReaderReport::Released,
+                Err(ControlError::InvalidTransition),
+            ),
         ] {
-            report_no_write(&mut fixture, &mut nodes[1], ReportRequest::new(index, 0, rev_b, inc_b, report).unwrap(), expected).await;
+            report_no_write(
+                &mut fixture,
+                &mut nodes[1],
+                ReportRequest::new(index, 0, rev_b, inc_b, report).unwrap(),
+                expected,
+            )
+            .await;
             println!("\nD03_F6_CASE {case} PASS");
         }
 
@@ -1324,10 +1403,20 @@ async fn d03_r02_deterministic_placement_reports_and_drain() {
             .unwrap();
         assert_eq!((d_rev_inc.0.get(), d_rev_inc.1.get()), (10, 1));
         assert_eq!(shard.readers().len(), 3);
-        let domains = shard.readers().iter().map(|reader| {
-            draining.nodes().iter().find(|node| node.profile().node_id() == reader.assignment().node_id())
-                .unwrap().profile().domain().get()
-        }).collect::<std::collections::BTreeSet<_>>();
+        let domains = shard
+            .readers()
+            .iter()
+            .map(|reader| {
+                draining
+                    .nodes()
+                    .iter()
+                    .find(|node| node.profile().node_id() == reader.assignment().node_id())
+                    .unwrap()
+                    .profile()
+                    .domain()
+                    .get()
+            })
+            .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(domains, std::collections::BTreeSet::from([1, 2, 3]));
         stable_exact(&mut fixture, &mut coord).await;
         println!("\nD03_F6_CASE R02-spare PASS");
@@ -1453,8 +1542,18 @@ async fn d03_r02_deterministic_placement_reports_and_drain() {
         );
         assert_eq!(drain_view.managed()[0].shards()[0].readers().len(), 3);
         assert_eq!(
-            drain_view.managed()[0].shards()[0].readers().iter().map(|reader| reader.observed()).collect::<Vec<_>>(),
-            vec![quervant_distributed::control::ObservedReader::ReportedReady { generation: 9, manifest_digest: [0x72; 32] }; 3]
+            drain_view.managed()[0].shards()[0]
+                .readers()
+                .iter()
+                .map(|reader| reader.observed())
+                .collect::<Vec<_>>(),
+            vec![
+                quervant_distributed::control::ObservedReader::ReportedReady {
+                    generation: 9,
+                    manifest_digest: [0x72; 32]
+                };
+                3
+            ]
         );
         println!("\nD03_F6_CASE R02-mark PASS");
         renew_nodes(&mut fixture, &mut nodes).await;
@@ -1467,9 +1566,13 @@ async fn d03_r02_deterministic_placement_reports_and_drain() {
             (7, index.get(), 3, 0, [0u8; 32]),
         )
         .await;
-        report_no_write(&mut fixture, &mut nodes[1],
+        report_no_write(
+            &mut fixture,
+            &mut nodes[1],
             ReportRequest::new(index, 0, rev_b, inc_b, ReaderReport::Released).unwrap(),
-            Ok(ChangeOutcome::Unchanged)).await;
+            Ok(ChangeOutcome::Unchanged),
+        )
+        .await;
         println!("\nD03_F6_CASE R02-release PASS");
         tick_exact(
             &mut fixture,
@@ -1489,9 +1592,13 @@ async fn d03_r02_deterministic_placement_reports_and_drain() {
                 .iter()
                 .all(|reader| reader.assignment().node_id().get() != 2)
         );
-        report_no_write(&mut fixture, &mut nodes[1],
+        report_no_write(
+            &mut fixture,
+            &mut nodes[1],
             ReportRequest::new(index, 0, rev_b, inc_b, ReaderReport::Released).unwrap(),
-            Err(ControlError::StaleAssignment)).await;
+            Err(ControlError::StaleAssignment),
+        )
+        .await;
         stable_exact(&mut fixture, &mut coord).await;
         println!("\nD03_F6_CASE R02-remove PASS");
         // Re-enabling B causes no elective movement.
@@ -1533,7 +1640,12 @@ async fn d03_r02_deterministic_placement_reports_and_drain() {
         let before_leave = fixture.root().snapshot(b"/quervant/v1/").await;
         assert_eq!(nodes[1].leave().await.unwrap(), ChangeOutcome::Changed);
         let after_leave = fixture.root().snapshot(b"/quervant/v1/").await;
-        assert_raw_delta(&before_leave, &after_leave, &[], &[b"/quervant/v1/control/nodes/0000000000000002/live".to_vec()]);
+        assert_raw_delta(
+            &before_leave,
+            &after_leave,
+            &[],
+            &[b"/quervant/v1/control/nodes/0000000000000002/live".to_vec()],
+        );
         println!("\nD03_F6_CASE R02-leave PASS");
         let before_c_drain = fixture.root().snapshot(b"/quervant/v1/").await;
         assert_eq!(
@@ -1575,13 +1687,29 @@ async fn d03_r02_deterministic_placement_reports_and_drain() {
         assert_eq!(c.desired_mode(), ReaderMode::Assign);
         assert_eq!(c.assignment().assignment_revision(), rev_c);
         assert_eq!(c.assignment().incarnation(), inc_c);
-        assert_eq!(c.observed(), quervant_distributed::control::ObservedReader::ReportedReady { generation: 9, manifest_digest: [0x72; 32] });
-        assert_eq!(no_spare.managed()[0].shards()[0].readers().iter().map(|reader| (
-            reader.assignment().node_id().get(),
-            reader.assignment().incarnation().get(),
-            reader.assignment().assignment_revision().get(),
-            reader.desired_mode()
-        )).collect::<Vec<_>>(), vec![(3, 1, 8, ReaderMode::Assign), (4, 1, 10, ReaderMode::Assign)]);
+        assert_eq!(
+            c.observed(),
+            quervant_distributed::control::ObservedReader::ReportedReady {
+                generation: 9,
+                manifest_digest: [0x72; 32]
+            }
+        );
+        assert_eq!(
+            no_spare.managed()[0].shards()[0]
+                .readers()
+                .iter()
+                .map(|reader| (
+                    reader.assignment().node_id().get(),
+                    reader.assignment().incarnation().get(),
+                    reader.assignment().assignment_revision().get(),
+                    reader.desired_mode()
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                (3, 1, 8, ReaderMode::Assign),
+                (4, 1, 10, ReaderMode::Assign)
+            ]
+        );
         assert!(
             no_spare.managed()[0].shards()[0]
                 .diagnostics()
@@ -1648,11 +1776,31 @@ async fn d03_r03_client_partition_and_automatic_coordinator_failover() {
             .exact(b"/quervant/v1/control/leader")
             .await
             .unwrap();
-        assert_eq!(state.value, qctl_record(2, fixture.native(), &state_body(2,
-            &[profile_body(1, 1, 3, 2, 2, 1)], Some(managed_alpha_body()))));
-        let changed_state = qctl_record(2, fixture.native(), &state_body(3,
-            &[profile_body_mode(1, 1, 3, 2, 2, 1, 2)], Some(managed_alpha_body())));
-        assert_eq!(changed_state, control::fixture::qctl_state_with_mode(&state.value, 2));
+        assert_eq!(
+            state.value,
+            qctl_record(
+                2,
+                fixture.native(),
+                &state_body(
+                    2,
+                    &[profile_body(1, 1, 3, 2, 2, 1)],
+                    Some(managed_alpha_body())
+                )
+            )
+        );
+        let changed_state = qctl_record(
+            2,
+            fixture.native(),
+            &state_body(
+                3,
+                &[profile_body_mode(1, 1, 3, 2, 2, 1, 2)],
+                Some(managed_alpha_body()),
+            ),
+        );
+        assert_eq!(
+            changed_state,
+            control::fixture::qctl_state_with_mode(&state.value, 2)
+        );
         assert_ne!(
             changed_state, state.value,
             "stale CAS must change desired state"
@@ -1663,7 +1811,12 @@ async fn d03_r03_client_partition_and_automatic_coordinator_failover() {
         assert_eq!(initial.records.get(TERM_KEY), Some(&term));
         assert_eq!(initial.records.get(LEADER_KEY), Some(&leader));
         assert_eq!(initial.records.get(META_KEY), Some(&meta));
-        assert!(!initial.records.keys().any(|key| key.starts_with(b"/quervant/v1/control/nodes/")));
+        assert!(
+            !initial
+                .records
+                .keys()
+                .any(|key| key.starts_with(b"/quervant/v1/control/nodes/"))
+        );
 
         let mut b = coordinator(&fixture, &fixture.pki.coord_b, 2);
         assert!(matches!(b.tick().await.unwrap(), CoordinatorTick::Standby));
@@ -1696,7 +1849,8 @@ async fn d03_r03_client_partition_and_automatic_coordinator_failover() {
                 panic!("successor did not acquire after partition");
             }
             let view = tokio::time::timeout_at(deadline, view(&fixture, &fixture.pki.observer))
-                .await.expect("successor view deadline");
+                .await
+                .expect("successor view deadline");
             assert!(tokio::time::Instant::now() < deadline);
             if let Some(leader) = view.leader() {
                 assert!(leader.term().get() <= 2, "unexpected later term");
@@ -1705,7 +1859,11 @@ async fn d03_r03_client_partition_and_automatic_coordinator_failover() {
                     break;
                 }
             }
-            tokio::time::sleep(Duration::from_millis(200).min(deadline.saturating_duration_since(tokio::time::Instant::now()))).await;
+            tokio::time::sleep(
+                Duration::from_millis(200)
+                    .min(deadline.saturating_duration_since(tokio::time::Instant::now())),
+            )
+            .await;
         }
         let state_under_b = fixture
             .root()
@@ -1765,7 +1923,10 @@ async fn d03_r03_client_partition_and_automatic_coordinator_failover() {
         assert!(matches!(a.tick().await.unwrap(), CoordinatorTick::Standby));
         let restored = scoped.view().await.expect("restored scoped relay view");
         let observed = restored.leader().expect("successor leader");
-        assert_eq!((observed.term().get(), observed.coordinator_id().get()), (2, 2));
+        assert_eq!(
+            (observed.term().get(), observed.coordinator_id().get()),
+            (2, 2)
+        );
         assert_eq!(elected, fixture.root().snapshot(b"/quervant/v1/").await);
         println!("\nD03_F6_CASE R03-restore PASS");
         let mut stale_client = fixture.raw_client(&fixture.pki.coord_a).await;

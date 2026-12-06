@@ -1688,22 +1688,56 @@ async fn d03_u24_priority_and_stickiness() {
     let model = Arc::new(Mutex::new(raw));
     let (connector, mut coord) = acquired(model.clone()).await;
     for id in 1..=2 {
-        assert_eq!(coord.configure_node(wide_profile(id, id as u32, RoleMask::BOTH, 2, 2, 2)).await.unwrap(), ChangeOutcome::Changed);
+        assert_eq!(
+            coord
+                .configure_node(wide_profile(id, id as u32, RoleMask::BOTH, 2, 2, 2))
+                .await
+                .unwrap(),
+            ChangeOutcome::Changed
+        );
     }
     for (index, _) in &indexes {
-        assert_eq!(coord.manage_index(*index, policy_one()).await.unwrap(), ChangeOutcome::Changed);
+        assert_eq!(
+            coord.manage_index(*index, policy_one()).await.unwrap(),
+            ChangeOutcome::Changed
+        );
     }
-    let mut a = NodeDriver::new(connector.clone(), NodeId::new(1).unwrap(), advert(RoleMask::BOTH));
-    let mut b = NodeDriver::new(connector.clone(), NodeId::new(2).unwrap(), advert(RoleMask::BOTH));
+    let mut a = NodeDriver::new(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::BOTH),
+    );
+    let mut b = NodeDriver::new(
+        connector.clone(),
+        NodeId::new(2).unwrap(),
+        advert(RoleMask::BOTH),
+    );
     a.tick().await.unwrap();
     b.tick().await.unwrap();
-    assert!(matches!(coord.tick().await.unwrap(), CoordinatorTick::Changed { state_revision, .. } if state_revision.get() == 5));
+    assert!(
+        matches!(coord.tick().await.unwrap(), CoordinatorTick::Changed { state_revision, .. } if state_revision.get() == 5)
+    );
     let snap = snapshot_of(&connector, None, None).await.unwrap();
-    assert_eq!(snap.state.managed[0].shards[0].writer.unwrap().node_id.get(), 1);
+    assert_eq!(
+        snap.state.managed[0].shards[0]
+            .writer
+            .unwrap()
+            .node_id
+            .get(),
+        1
+    );
     assert!(snap.state.managed[0].shards[0].readers.is_empty());
     assert!(snap.state.managed[1].shards[0].writer.is_none());
     let step = choose_step(&snap).unwrap().unwrap();
-    assert_eq!(step, Step::AssignWriter { index: indexes[1].0, shard: 0, node: NodeId::new(2).unwrap(), incarnation: Incarnation::new(1).unwrap() });
+    assert_eq!(
+        step,
+        Step::AssignWriter {
+            index: indexes[1].0,
+            shard: 0,
+            node: NodeId::new(2).unwrap(),
+            incarnation: Incarnation::new(1).unwrap()
+        }
+    );
     let mut expected = snap.state.clone();
     expected.state_rev = 6;
     expected.managed[1].shards[0].writer = Some(WriterRecord {
@@ -1712,16 +1746,33 @@ async fn d03_u24_priority_and_stickiness() {
         assignment_rev: AssignmentRevision::new(6).unwrap(),
     });
     assert_eq!(apply_step(&snap, step).unwrap(), expected);
-    assert!(matches!(coord.tick().await.unwrap(), CoordinatorTick::Changed { state_revision, .. } if state_revision.get() == 6));
-    assert_eq!(snapshot_of(&connector, None, None).await.unwrap().state, expected);
+    assert!(
+        matches!(coord.tick().await.unwrap(), CoordinatorTick::Changed { state_revision, .. } if state_revision.get() == 6)
+    );
+    assert_eq!(
+        snapshot_of(&connector, None, None).await.unwrap().state,
+        expected
+    );
     // Actual valid D02 schema change of beta preempts either missing reader.
-    replace_schema_in_two_index_catalog(&mut model.lock().unwrap(), 2, "index1", &simple_schema_u64());
+    replace_schema_in_two_index_catalog(
+        &mut model.lock().unwrap(),
+        2,
+        "index1",
+        &simple_schema_u64(),
+    );
     let snap = snapshot_of(&connector, None, None).await.unwrap();
-    let sha = *SchemaDescriptor::from_schema(&simple_schema_u64()).unwrap().sha();
+    let sha = *SchemaDescriptor::from_schema(&simple_schema_u64())
+        .unwrap()
+        .sha();
     assert_eq!(snap.state, expected);
-    assert_eq!(choose_step(&snap).unwrap(), Some(Step::ResetSchema {
-        index: indexes[1].0, schema_version: SchemaVersion::new(2).unwrap(), schema_sha: sha,
-    }));
+    assert_eq!(
+        choose_step(&snap).unwrap(),
+        Some(Step::ResetSchema {
+            index: indexes[1].0,
+            schema_version: SchemaVersion::new(2).unwrap(),
+            schema_sha: sha,
+        })
+    );
     println!("\nD03_F6_CASE E-priority PASS");
 }
 
@@ -2210,7 +2261,6 @@ async fn d03_u35_bridge_uses_real_d02_validation() {
     assert!(store.snapshot(deadline(), None, None).await.is_err());
 }
 
-
 // Each corrupt fixture starts from an actually admitted managed index. Merely
 // acquiring a coordinator does not cause snapshot() to read an unmanaged index.
 #[tokio::test]
@@ -2281,7 +2331,8 @@ async fn d03_f6_bridge_managed_admission() {
                     schema_body.extend_from_slice(&CID_BYTES);
                     schema_body.extend_from_slice(&1u64.to_be_bytes());
                     schema_body.extend_from_slice(&1u64.to_be_bytes());
-                    schema_body.extend_from_slice(&u32::try_from(bytes.len()).unwrap().to_be_bytes());
+                    schema_body
+                        .extend_from_slice(&u32::try_from(bytes.len()).unwrap().to_be_bytes());
                     schema_body.extend_from_slice(&bytes);
                     schema_body.extend_from_slice(&sha);
                     // Both seeded records were written at the same synthetic
@@ -2990,8 +3041,23 @@ async fn d03_u08_desired_fence_full_compare_set() {
     ));
 
     let before = model_image(&base);
-    let writes = [(state_key(), qctl(2, NATIVE, &f6_state(
-        3, 1, &[f6_profile(1, 1, 3, 2, 2, 1, 2), f6_profile(2, 2, 3, 2, 2, 1, 1)], None)), 0)];
+    let writes = [(
+        state_key(),
+        qctl(
+            2,
+            NATIVE,
+            &f6_state(
+                3,
+                1,
+                &[
+                    f6_profile(1, 1, 3, 2, 2, 1, 2),
+                    f6_profile(2, 2, 3, 2, 2, 1, 1),
+                ],
+                None,
+            ),
+        ),
+        0,
+    )];
     let expected = f6_desired_spec(&before, &[1, 2], &writes);
     assert_eq!(spec, expected);
     let mut replay = base.clone();
@@ -3690,35 +3756,99 @@ async fn d03_u21_bootstrap_pending_budget() {
     }
     assert_eq!(pending as u32, super::types::MAX_PENDING_BOOTSTRAP);
     let placements = |view: &ControlView| {
-        view.managed()[0].shards().iter().enumerate().flat_map(|(shard, entry)| {
-            entry.readers().iter().map(move |reader| (shard, reader.assignment().node_id().get(), reader.assignment().assignment_revision().get()))
-        }).collect::<Vec<_>>()
+        view.managed()[0]
+            .shards()
+            .iter()
+            .enumerate()
+            .flat_map(|(shard, entry)| {
+                entry.readers().iter().map(move |reader| {
+                    (
+                        shard,
+                        reader.assignment().node_id().get(),
+                        reader.assignment().assignment_revision().get(),
+                    )
+                })
+            })
+            .collect::<Vec<_>>()
     };
     let pending_count = |view: &ControlView| {
-        view.managed()[0].shards().iter().flat_map(|shard| shard.readers()).filter(|reader| {
-            reader.desired_mode() == ReaderMode::Assign && !matches!(reader.observed(), ObservedReader::ReportedReady { .. })
-        }).count()
+        view.managed()[0]
+            .shards()
+            .iter()
+            .flat_map(|shard| shard.readers())
+            .filter(|reader| {
+                reader.desired_mode() == ReaderMode::Assign
+                    && !matches!(reader.observed(), ObservedReader::ReportedReady { .. })
+            })
+            .count()
     };
-    assert_eq!(placements(&view), vec![(0, 1, 5), (0, 2, 8), (1, 2, 6), (2, 3, 7)]);
+    assert_eq!(
+        placements(&view),
+        vec![(0, 1, 5), (0, 2, 8), (1, 2, 6), (2, 3, 7)]
+    );
     assert_eq!(pending_count(&view), 4);
     let before = model_image(&connector.model.lock().unwrap());
     let txns = txn_invocations(&connector);
-    assert!(matches!(coord.tick().await.unwrap(), CoordinatorTick::Stable { .. }));
-    let request = |rev, report| ReportRequest::new(id1(), 0, AssignmentRevision::new(rev).unwrap(), Incarnation::new(1).unwrap(), report).unwrap();
-    assert_eq!(nodes[0].report(request(8, ReaderReport::Bootstrapping)).await.unwrap_err(), ControlError::StaleAssignment);
+    assert!(matches!(
+        coord.tick().await.unwrap(),
+        CoordinatorTick::Stable { .. }
+    ));
+    let request = |rev, report| {
+        ReportRequest::new(
+            id1(),
+            0,
+            AssignmentRevision::new(rev).unwrap(),
+            Incarnation::new(1).unwrap(),
+            report,
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        nodes[0]
+            .report(request(8, ReaderReport::Bootstrapping))
+            .await
+            .unwrap_err(),
+        ControlError::StaleAssignment
+    );
     assert_eq!(txn_invocations(&connector), txns);
     assert_eq!(model_image(&connector.model.lock().unwrap()), before);
-    assert_eq!(nodes[0].report(request(5, ReaderReport::Bootstrapping)).await.unwrap(), ChangeOutcome::Changed);
+    assert_eq!(
+        nodes[0]
+            .report(request(5, ReaderReport::Bootstrapping))
+            .await
+            .unwrap(),
+        ChangeOutcome::Changed
+    );
     assert_eq!(pending_count(&read_view(&connector).await), 4);
-    assert_eq!(nodes[0].report(request(5, ReaderReport::ReportedReady { generation: 7, manifest_digest: [0x71; 32] })).await.unwrap(), ChangeOutcome::Changed);
+    assert_eq!(
+        nodes[0]
+            .report(request(
+                5,
+                ReaderReport::ReportedReady {
+                    generation: 7,
+                    manifest_digest: [0x71; 32]
+                }
+            ))
+            .await
+            .unwrap(),
+        ChangeOutcome::Changed
+    );
     assert_eq!(pending_count(&read_view(&connector).await), 3);
-    assert!(matches!(coord.tick().await.unwrap(), CoordinatorTick::Changed { state_revision, .. } if state_revision.get() == 9));
+    assert!(
+        matches!(coord.tick().await.unwrap(), CoordinatorTick::Changed { state_revision, .. } if state_revision.get() == 9)
+    );
     let view = read_view(&connector).await;
-    assert_eq!(placements(&view), vec![(0, 1, 5), (0, 2, 8), (1, 1, 9), (1, 2, 6), (2, 3, 7)]);
+    assert_eq!(
+        placements(&view),
+        vec![(0, 1, 5), (0, 2, 8), (1, 1, 9), (1, 2, 6), (2, 3, 7)]
+    );
     assert_eq!(pending_count(&view), 4);
     let before = model_image(&connector.model.lock().unwrap());
     let txns = txn_invocations(&connector);
-    assert!(matches!(coord.tick().await.unwrap(), CoordinatorTick::Stable { .. }));
+    assert!(matches!(
+        coord.tick().await.unwrap(),
+        CoordinatorTick::Stable { .. }
+    ));
     assert_eq!(txn_invocations(&connector), txns);
     assert_eq!(model_image(&connector.model.lock().unwrap()), before);
     // A single node with boot_slots=1 hosts at most one bootstrapping reader.
@@ -4195,12 +4325,33 @@ fn d03_u26_drain_cancellation_and_writer_intent() {
     ));
     // A different digest at the same generation is not a matching Ready.
     let mut mismatch = synthetic_snapshot(state.clone(), &live, &reports);
-    let live1 = mismatch.nodes.get_mut(&NodeId::new(1).unwrap()).unwrap().live.as_mut().unwrap();
-    let report = live1.reports.iter_mut().find(|r| r.assignment_rev.get() == 1).unwrap();
-    report.report = ReaderReport::ReportedReady { generation: 7, manifest_digest: [0x72; 32] };
+    let live1 = mismatch
+        .nodes
+        .get_mut(&NodeId::new(1).unwrap())
+        .unwrap()
+        .live
+        .as_mut()
+        .unwrap();
+    let report = live1
+        .reports
+        .iter_mut()
+        .find(|r| r.assignment_rev.get() == 1)
+        .unwrap();
+    report.report = ReaderReport::ReportedReady {
+        generation: 7,
+        manifest_digest: [0x72; 32],
+    };
     assert_eq!(choose_step(&mismatch).unwrap(), None);
     let step = choose_step(&snapshot).unwrap().unwrap();
-    assert_eq!(step, Step::MarkDrain { index: id1(), shard: 0, node: NodeId::new(2).unwrap(), rev: AssignmentRevision::new(2).unwrap() });
+    assert_eq!(
+        step,
+        Step::MarkDrain {
+            index: id1(),
+            shard: 0,
+            node: NodeId::new(2).unwrap(),
+            rev: AssignmentRevision::new(2).unwrap()
+        }
+    );
     let mut expected = state.clone();
     expected.state_rev = 3;
     expected.managed[0].shards[0].readers[1].mode = ReaderMode::Drain;
@@ -5620,16 +5771,33 @@ async fn d03_f1_u08_state_revision_and_term_caps() {
     {
         let mut raw = model.lock().unwrap();
         let at = raw.revision + 1;
-        raw.put_at(at, term_key(), qctl(1, NATIVE, &f4_u64b(VERSION_CAP - 1)), 0);
-        raw.data.get_mut(&term_key()).unwrap().last_mut().unwrap().version = VERSION_CAP as i64;
+        raw.put_at(
+            at,
+            term_key(),
+            qctl(1, NATIVE, &f4_u64b(VERSION_CAP - 1)),
+            0,
+        );
+        raw.data
+            .get_mut(&term_key())
+            .unwrap()
+            .last_mut()
+            .unwrap()
+            .version = VERSION_CAP as i64;
     }
     let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
     let before = model_image(&model.lock().unwrap());
     let grants = grant_invocations(&connector);
     let txns = txn_invocations(&connector);
-    assert!(matches!(coord.tick().await.unwrap(), CoordinatorTick::Acquired { term } if term.get() == VERSION_CAP));
+    assert!(
+        matches!(coord.tick().await.unwrap(), CoordinatorTick::Acquired { term } if term.get() == VERSION_CAP)
+    );
     let acquired_image = model_image(&model.lock().unwrap());
-    assert_delta_image(&before, &acquired_image, &f6_election_writes(VERSION_CAP, 1, 100), &[]);
+    assert_delta_image(
+        &before,
+        &acquired_image,
+        &f6_election_writes(VERSION_CAP, 1, 100),
+        &[],
+    );
     assert_eq!(acquired_image.1[&term_key()].version, i64::MAX);
     assert_eq!(grant_invocations(&connector), grants + 1);
     assert_eq!(txn_invocations(&connector), txns + 1);
@@ -5693,19 +5861,38 @@ async fn d03_f1_u08_state_revision_and_term_caps() {
     let before = model_image(&model.lock().unwrap());
     let grants = grant_invocations(&connector);
     let txns = txn_invocations(&connector);
-    assert!(matches!(fresh.tick().await.unwrap(), NodeTick::Registered { incarnation } if incarnation.get() == VERSION_CAP));
+    assert!(
+        matches!(fresh.tick().await.unwrap(), NodeTick::Registered { incarnation } if incarnation.get() == VERSION_CAP)
+    );
     let registered = model_image(&model.lock().unwrap());
     let epoch = [f4_u64b(1), f4_u64b(VERSION_CAP)].concat();
-    let live = [f4_u64b(1), f4_u64b(VERSION_CAP), f4_u64b(102), f4_u64b(0),
-        vec![1], f4_u16b(1), f4_u16b(0), vec![0]].concat();
-    assert_delta_image(&before, &registered, &[
-        (epoch_key(n), qctl(4, NATIVE, &epoch), 0),
-        (live_key(n), qctl(5, NATIVE, &live), 102),
-    ], &[]);
+    let live = [
+        f4_u64b(1),
+        f4_u64b(VERSION_CAP),
+        f4_u64b(102),
+        f4_u64b(0),
+        vec![1],
+        f4_u16b(1),
+        f4_u16b(0),
+        vec![0],
+    ]
+    .concat();
+    assert_delta_image(
+        &before,
+        &registered,
+        &[
+            (epoch_key(n), qctl(4, NATIVE, &epoch), 0),
+            (live_key(n), qctl(5, NATIVE, &live), 102),
+        ],
+        &[],
+    );
     assert_eq!(registered.1[&epoch_key(n)].version, VERSION_CAP as i64);
     assert_eq!(registered.1[&live_key(n)].version, 1);
     let view = read_view(&connector).await;
-    assert_eq!(view.nodes()[0].live_incarnation().unwrap().get(), VERSION_CAP);
+    assert_eq!(
+        view.nodes()[0].live_incarnation().unwrap().get(),
+        VERSION_CAP
+    );
     assert_eq!(txn_invocations(&connector), txns + 1);
     assert_eq!(grant_invocations(&connector), grants + 1);
     assert_eq!(fresh.leave().await.unwrap(), ChangeOutcome::Changed);
@@ -6906,7 +7093,11 @@ async fn d03_f2_u09_guard_races_and_pinning() {
         .unwrap();
     let saved = connector.model.lock().unwrap().clone();
     let before = model_image(&saved);
-    let writes = [(state_key(), qctl(2, NATIVE, &f4_state_tail(2, 1, 2, None)), 0)];
+    let writes = [(
+        state_key(),
+        qctl(2, NATIVE, &f4_state_tail(2, 1, 2, None)),
+        0,
+    )];
     let expected = f6_desired_spec(&before, &[1], &writes);
     let script = connector.script();
     script.push(
@@ -6949,7 +7140,12 @@ async fn d03_f2_u09_guard_races_and_pinning() {
             .unwrap(),
         ChangeOutcome::Changed
     );
-    assert_delta_image(&external, &model_image(&connector.model.lock().unwrap()), &writes, &[]);
+    assert_delta_image(
+        &external,
+        &model_image(&connector.model.lock().unwrap()),
+        &writes,
+        &[],
+    );
     // Captured pinned range is unaffected by a later external mutation.
     let backend = connector.connect(0, deadline()).await.unwrap();
     let mut store = Store::new(backend, cid(), NATIVE);
@@ -8555,9 +8751,23 @@ async fn d03_f3_u09_guard_isolation_and_pinning() {
     coord.tick().await.unwrap();
     let pre = model.lock().unwrap().clone();
     let before = model_image(&pre);
-    let writes = [(state_key(), qctl(2, NATIVE, &f6_state(
-        6, 1, &[f6_profile(1, 1, 3, 2, 2, 1, 2), f6_profile(2, 2, 1, 2, 0, 1, 1)],
-        Some(f4_managed_tail(Some((1, 1, 4)), &[(1, 1, 5, 1)])))), 0)];
+    let writes = [(
+        state_key(),
+        qctl(
+            2,
+            NATIVE,
+            &f6_state(
+                6,
+                1,
+                &[
+                    f6_profile(1, 1, 3, 2, 2, 1, 2),
+                    f6_profile(2, 2, 1, 2, 0, 1, 1),
+                ],
+                Some(f4_managed_tail(Some((1, 1, 4)), &[(1, 1, 5, 1)])),
+            ),
+        ),
+        0,
+    )];
     let expected = f6_desired_spec(&before, &[1, 2], &writes);
     coord
         .set_node_mode(NodeId::new(1).unwrap(), NodeMode::Draining)
@@ -8573,7 +8783,11 @@ async fn d03_f3_u09_guard_isolation_and_pinning() {
         })
         .expect("desired spec");
     assert_eq!(spec, expected);
-    assert!(spec.compares.iter().all(|compare| pre.compare_holds(compare)));
+    assert!(
+        spec.compares
+            .iter()
+            .all(|compare| pre.compare_holds(compare))
+    );
     let mut replay = pre.clone();
     let reply = replay.txn(&spec).unwrap();
     assert!(reply.succeeded, "untouched pre-state replay succeeds");
@@ -8905,20 +9119,30 @@ fn f6_election_writes(term: u64, coordinator: u64, lease: i64) -> Vec<(Vec<u8>, 
             qctl(
                 3,
                 NATIVE,
-                &[f4_u64b(term), f4_u64b(coordinator), lease.to_be_bytes().to_vec()].concat(),
+                &[
+                    f4_u64b(term),
+                    f4_u64b(coordinator),
+                    lease.to_be_bytes().to_vec(),
+                ]
+                .concat(),
             ),
             lease,
         ),
     ]
 }
 
-fn f6_desired_spec(before: &Image, nodes: &[u64], writes: &[(Vec<u8>, Vec<u8>, i64)]) -> ControlTxn {
+fn f6_desired_spec(
+    before: &Image,
+    nodes: &[u64],
+    writes: &[(Vec<u8>, Vec<u8>, i64)],
+) -> ControlTxn {
     let mut compares = [
         f4_guard_mv(before, &meta_key()),
         f4_guard_mv(before, &term_key()),
         f4_guard_mv(before, &state_key()),
         f4_guard_mv_lease(before, &leader_key()),
-    ].concat();
+    ]
+    .concat();
     for &node in nodes {
         let id = NodeId::new(node).unwrap();
         compares.extend(f4_guard_mod(before, &epoch_key(id)));
@@ -8968,10 +9192,15 @@ async fn d03_f3_u01_run_actual_transient_paths() {
         let (model, _seed) = model_with_catalog(1);
         let connector = FakeConnector::new(model.clone());
         bootstrap(&connector).await;
-        let active = matches!(case, Case::LeaseUncertain | Case::LeaseLost | Case::NotLeader);
+        let active = matches!(
+            case,
+            Case::LeaseUncertain | Case::LeaseLost | Case::NotLeader
+        );
         let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
         if active {
-            assert!(matches!(coord.tick().await.unwrap(), CoordinatorTick::Acquired { term } if term.get() == 1));
+            assert!(
+                matches!(coord.tick().await.unwrap(), CoordinatorTick::Acquired { term } if term.get() == 1)
+            );
         }
         if matches!(case, Case::LeaseLost) {
             tokio::time::advance(Duration::from_secs(13)).await;
@@ -8998,7 +9227,12 @@ async fn d03_f3_u01_run_actual_transient_paths() {
                     let spec = f6_election_spec(&pre, 1, 2, 101);
                     let reply = model.txn(&spec).unwrap();
                     assert!(reply.succeeded);
-                    assert_delta_image(&pre, &model_image(model), &f6_election_writes(1, 2, 101), &[]);
+                    assert_delta_image(
+                        &pre,
+                        &model_image(model),
+                        &f6_election_writes(1, 2, 101),
+                        &[],
+                    );
                 })),
             ),
             Case::SnapshotExpired => connector.script().push(
@@ -9038,8 +9272,10 @@ async fn d03_f3_u01_run_actual_transient_paths() {
         let mut run = Box::pin(coord.run(cancel.clone()));
         f6_poll_pending(run.as_mut()).await;
         let expected_first_connects = connects + usize::from(!matches!(case, Case::LeaseLost));
-        let expected_first_txns = txns + usize::from(matches!(case, Case::Conflict | Case::Ambiguous));
-        let expected_first_grants = grants + usize::from(matches!(case, Case::Conflict | Case::Ambiguous));
+        let expected_first_txns =
+            txns + usize::from(matches!(case, Case::Conflict | Case::Ambiguous));
+        let expected_first_grants =
+            grants + usize::from(matches!(case, Case::Conflict | Case::Ambiguous));
         assert_eq!(connect_invocations(&connector), expected_first_connects);
         assert_eq!(txn_invocations(&connector), expected_first_txns);
         assert_eq!(grant_invocations(&connector), expected_first_grants);
@@ -9073,7 +9309,8 @@ async fn d03_f3_u01_run_actual_transient_paths() {
         let first = model_image(&model.lock().unwrap());
         match case {
             Case::Conflict => {
-                let (spec, pre, external, reply) = connector.race_witness().expect("competing election");
+                let (spec, pre, external, reply) =
+                    connector.race_witness().expect("competing election");
                 assert_eq!(spec, original_elect);
                 assert_eq!(pre, before);
                 assert_eq!(external, first);
@@ -9105,7 +9342,10 @@ async fn d03_f3_u01_run_actual_transient_paths() {
         if let Some((term, lease)) = acquire {
             assert_eq!(txn_invocations(&connector), expected_first_txns + 1);
             assert_eq!(grant_invocations(&connector), expected_first_grants + 1);
-            assert_eq!(f4_last_spec(&connector), f6_election_spec(&first, term, 1, lease));
+            assert_eq!(
+                f4_last_spec(&connector),
+                f6_election_spec(&first, term, 1, lease)
+            );
             assert_delta_image(&first, &next, &f6_election_writes(term, 1, lease), &[]);
         } else {
             assert_eq!(txn_invocations(&connector), expected_first_txns);
@@ -9119,7 +9359,10 @@ async fn d03_f3_u01_run_actual_transient_paths() {
         tokio::time::advance(Duration::from_secs(20)).await;
         assert_eq!(connector.invocations().len(), after_next);
         assert_eq!(
-            coord.configure_node(profile(1, 1, RoleMask::READER, 1, 0, 1)).await.unwrap_err(),
+            coord
+                .configure_node(profile(1, 1, RoleMask::READER, 1, 0, 1))
+                .await
+                .unwrap_err(),
             ControlError::NotLeader
         );
         assert_eq!(connector.invocations().len(), after_next);
@@ -9280,7 +9523,10 @@ async fn d03_f3_u03_cancellation_matrix() {
     let connector = FakeConnector::new(model.clone());
     bootstrap(&connector).await;
     let before = model_image(&model.lock().unwrap());
-    connector.script().push(ScriptInvocation::Range(RangeSpec::exact(meta_key(), None)), ScriptAction::Pending);
+    connector.script().push(
+        ScriptInvocation::Range(RangeSpec::exact(meta_key(), None)),
+        ScriptAction::Pending,
+    );
     let mut reader = super::driver::ControlDriver::new(connector.clone());
     let polls = connector.calls().len();
     let mut future = Box::pin(reader.view());
@@ -9295,7 +9541,9 @@ async fn d03_f3_u03_cancellation_matrix() {
     let connector = FakeConnector::new(model.clone());
     bootstrap(&connector).await;
     let before = model_image(&model.lock().unwrap());
-    connector.script().push(ScriptInvocation::Grant(15), ScriptAction::Pending);
+    connector
+        .script()
+        .push(ScriptInvocation::Grant(15), ScriptAction::Pending);
     let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
     let grants = grant_invocations(&connector);
     let mut future = Box::pin(coord.tick());
@@ -9306,30 +9554,58 @@ async fn d03_f3_u03_cancellation_matrix() {
     drop(future);
     assert!(model.lock().unwrap().leases.is_empty());
     let n = connector.invocations().len();
-    assert_eq!(coord.configure_node(profile(1, 1, RoleMask::READER, 1, 0, 1)).await.unwrap_err(), ControlError::NotLeader);
+    assert_eq!(
+        coord
+            .configure_node(profile(1, 1, RoleMask::READER, 1, 0, 1))
+            .await
+            .unwrap_err(),
+        ControlError::NotLeader
+    );
     assert_eq!(connector.invocations().len(), n);
     f6_dropped_image(&connector, &before).await;
 
     let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
     let before = model_image(&connector.model.lock().unwrap());
-    connector.script().push(ScriptInvocation::Renew(100), ScriptAction::Pending);
+    connector
+        .script()
+        .push(ScriptInvocation::Renew(100), ScriptAction::Pending);
     let mut future = Box::pin(coord.tick());
     f6_poll_pending(future.as_mut()).await;
     assert!(matches!(connector.calls().last(), Some(Call::Renew(100))));
     connector.script().assert_done();
     drop(future);
     let n = connector.invocations().len();
-    assert_eq!(coord.configure_node(profile(1, 1, RoleMask::READER, 1, 0, 1)).await.unwrap_err(), ControlError::NotLeader);
+    assert_eq!(
+        coord
+            .configure_node(profile(1, 1, RoleMask::READER, 1, 0, 1))
+            .await
+            .unwrap_err(),
+        ControlError::NotLeader
+    );
     assert_eq!(connector.invocations().len(), n);
     f6_dropped_image(&connector, &before).await;
 
     for applied in [false, true] {
         let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
-        coord.configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1)).await.unwrap();
+        coord
+            .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+            .await
+            .unwrap();
         let before = model_image(&connector.model.lock().unwrap());
-        let writes = [(state_key(), qctl(2, NATIVE, &f4_state_tail(2, 1, 2, None)), 0)];
+        let writes = [(
+            state_key(),
+            qctl(2, NATIVE, &f4_state_tail(2, 1, 2, None)),
+            0,
+        )];
         let expected = f6_desired_spec(&before, &[1], &writes);
-        connector.script().push(ScriptInvocation::Txn(expected.clone()), if applied { ScriptAction::TxnApplyThenPending } else { ScriptAction::Pending });
+        connector.script().push(
+            ScriptInvocation::Txn(expected.clone()),
+            if applied {
+                ScriptAction::TxnApplyThenPending
+            } else {
+                ScriptAction::Pending
+            },
+        );
         let txns = txn_invocations(&connector);
         let polls = connector.txn_calls();
         let mut future = Box::pin(coord.set_node_mode(NodeId::new(1).unwrap(), NodeMode::Draining));
@@ -9346,7 +9622,13 @@ async fn d03_f3_u03_cancellation_matrix() {
             assert_eq!(after, before);
         }
         let n = connector.invocations().len();
-        assert_eq!(coord.configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1)).await.unwrap_err(), ControlError::NotLeader);
+        assert_eq!(
+            coord
+                .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+                .await
+                .unwrap_err(),
+            ControlError::NotLeader
+        );
         assert_eq!(connector.invocations().len(), n);
         f6_dropped_image(&connector, &after).await;
     }
@@ -9358,19 +9640,27 @@ async fn d03_f3_u03_cancellation_matrix() {
         let connector = FakeConnector::new(model.clone());
         bootstrap(&connector).await;
         let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
-        assert!(matches!(coord.tick().await.unwrap(), CoordinatorTick::Acquired { term } if term.get() == 1));
+        assert!(
+            matches!(coord.tick().await.unwrap(), CoordinatorTick::Acquired { term } if term.get() == 1)
+        );
         let before = model_image(&model.lock().unwrap());
         let start = connector.invocations().len();
         let cancel = tokio_util::sync::CancellationToken::new();
         if phase == 0 {
             cancel.cancel();
         } else if phase == 2 {
-            connector.script().push(ScriptInvocation::Renew(100), ScriptAction::Pending);
+            connector
+                .script()
+                .push(ScriptInvocation::Renew(100), ScriptAction::Pending);
         }
         let mut run = Box::pin(coord.run(cancel.clone()));
         if phase != 0 {
             f6_poll_pending(run.as_mut()).await;
-            assert!(connector.invocations()[start..].iter().any(|call| matches!(call, ScriptInvocation::Renew(100))));
+            assert!(
+                connector.invocations()[start..]
+                    .iter()
+                    .any(|call| matches!(call, ScriptInvocation::Renew(100)))
+            );
             cancel.cancel();
         }
         assert_eq!(run.as_mut().await, Ok(()));
@@ -9383,7 +9673,13 @@ async fn d03_f3_u03_cancellation_matrix() {
         let stopped = connector.invocations().len();
         tokio::time::advance(Duration::from_secs(20)).await;
         assert_eq!(connector.invocations().len(), stopped);
-        assert_eq!(coord.configure_node(profile(1, 1, RoleMask::READER, 1, 0, 1)).await.unwrap_err(), ControlError::NotLeader);
+        assert_eq!(
+            coord
+                .configure_node(profile(1, 1, RoleMask::READER, 1, 0, 1))
+                .await
+                .unwrap_err(),
+            ControlError::NotLeader
+        );
         assert_eq!(connector.invocations().len(), stopped);
         assert_eq!(model_image(&model.lock().unwrap()), before);
     }
@@ -9624,20 +9920,45 @@ async fn d03_f3_u10_remaining_caps() {
     let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
     force_state(
         &mut connector.model.lock().unwrap(),
-        &StateRecord { state_rev: VERSION_CAP - 1, last_writing_term: 1, profiles: Vec::new(), managed: Vec::new() },
+        &StateRecord {
+            state_rev: VERSION_CAP - 1,
+            last_writing_term: 1,
+            profiles: Vec::new(),
+            managed: Vec::new(),
+        },
         VERSION_CAP as i64,
     );
     let before = model_image(&connector.model.lock().unwrap());
     let p = profile(1, 1, RoleMask::READER, 2, 0, 1);
-    assert_eq!(coord.configure_node(p).await.unwrap(), ChangeOutcome::Changed);
+    assert_eq!(
+        coord.configure_node(p).await.unwrap(),
+        ChangeOutcome::Changed
+    );
     let after = model_image(&connector.model.lock().unwrap());
-    let writes = [(state_key(), qctl(2, NATIVE, &f6_state(VERSION_CAP, 1, &[f6_profile(1, 1, 1, 2, 0, 1, 1)], None)), 0)];
+    let writes = [(
+        state_key(),
+        qctl(
+            2,
+            NATIVE,
+            &f6_state(VERSION_CAP, 1, &[f6_profile(1, 1, 1, 2, 0, 1, 1)], None),
+        ),
+        0,
+    )];
     assert_delta_image(&before, &after, &writes, &[]);
     assert_eq!(after.1[&state_key()].version, i64::MAX);
     assert_eq!(read_view(&connector).await.state_revision(), VERSION_CAP);
     let txns = txn_invocations(&connector);
-    assert_eq!(coord.configure_node(profile(2, 2, RoleMask::READER, 2, 0, 1)).await.unwrap_err(), ControlError::LimitExceeded);
-    assert_eq!(coord.configure_node(p).await.unwrap(), ChangeOutcome::Unchanged);
+    assert_eq!(
+        coord
+            .configure_node(profile(2, 2, RoleMask::READER, 2, 0, 1))
+            .await
+            .unwrap_err(),
+        ControlError::LimitExceeded
+    );
+    assert_eq!(
+        coord.configure_node(p).await.unwrap(),
+        ChangeOutcome::Unchanged
+    );
     assert_eq!(txn_invocations(&connector), txns);
     assert_eq!(model_image(&connector.model.lock().unwrap()), after);
     println!("\nD03_F6_CASE E-cap-config PASS");
@@ -9647,22 +9968,44 @@ async fn d03_f3_u10_remaining_caps() {
     force_state(
         &mut connector.model.lock().unwrap(),
         &StateRecord {
-            state_rev: VERSION_CAP - 1, last_writing_term: 1,
-            profiles: vec![ProfileRecord { profile: p, mode: NodeMode::Enabled }], managed: Vec::new(),
+            state_rev: VERSION_CAP - 1,
+            last_writing_term: 1,
+            profiles: vec![ProfileRecord {
+                profile: p,
+                mode: NodeMode::Enabled,
+            }],
+            managed: Vec::new(),
         },
         VERSION_CAP as i64,
     );
     let before = model_image(&connector.model.lock().unwrap());
     let n = NodeId::new(1).unwrap();
-    assert_eq!(coord.set_node_mode(n, NodeMode::Draining).await.unwrap(), ChangeOutcome::Changed);
+    assert_eq!(
+        coord.set_node_mode(n, NodeMode::Draining).await.unwrap(),
+        ChangeOutcome::Changed
+    );
     let after = model_image(&connector.model.lock().unwrap());
-    let writes = [(state_key(), qctl(2, NATIVE, &f6_state(VERSION_CAP, 1, &[f6_profile(1, 1, 1, 2, 0, 1, 2)], None)), 0)];
+    let writes = [(
+        state_key(),
+        qctl(
+            2,
+            NATIVE,
+            &f6_state(VERSION_CAP, 1, &[f6_profile(1, 1, 1, 2, 0, 1, 2)], None),
+        ),
+        0,
+    )];
     assert_delta_image(&before, &after, &writes, &[]);
     assert_eq!(after.1[&state_key()].version, i64::MAX);
     assert_eq!(read_view(&connector).await.state_revision(), VERSION_CAP);
     let txns = txn_invocations(&connector);
-    assert_eq!(coord.set_node_mode(n, NodeMode::Enabled).await.unwrap_err(), ControlError::LimitExceeded);
-    assert_eq!(coord.set_node_mode(n, NodeMode::Draining).await.unwrap(), ChangeOutcome::Unchanged);
+    assert_eq!(
+        coord.set_node_mode(n, NodeMode::Enabled).await.unwrap_err(),
+        ControlError::LimitExceeded
+    );
+    assert_eq!(
+        coord.set_node_mode(n, NodeMode::Draining).await.unwrap(),
+        ChangeOutcome::Unchanged
+    );
     assert_eq!(txn_invocations(&connector), txns);
     assert_eq!(model_image(&connector.model.lock().unwrap()), after);
     println!("\nD03_F6_CASE E-cap-mode PASS");
@@ -9674,36 +10017,97 @@ async fn d03_f3_u10_remaining_caps() {
     force_state(
         &mut connector.model.lock().unwrap(),
         &StateRecord {
-            state_rev: VERSION_CAP - 1, last_writing_term: 1,
-            profiles: vec![ProfileRecord { profile: p, mode: NodeMode::Enabled }], managed: Vec::new(),
+            state_rev: VERSION_CAP - 1,
+            last_writing_term: 1,
+            profiles: vec![ProfileRecord {
+                profile: p,
+                mode: NodeMode::Enabled,
+            }],
+            managed: Vec::new(),
         },
         VERSION_CAP as i64,
     );
     let before = model_image(&connector.model.lock().unwrap());
-    assert_eq!(coord.manage_index(indexes[0].0, policy_one()).await.unwrap(), ChangeOutcome::Changed);
+    assert_eq!(
+        coord
+            .manage_index(indexes[0].0, policy_one())
+            .await
+            .unwrap(),
+        ChangeOutcome::Changed
+    );
     let after = model_image(&connector.model.lock().unwrap());
-    let writes = [(state_key(), qctl(2, NATIVE, &f6_state(VERSION_CAP, 1, &[f6_profile(1, 1, 1, 2, 0, 1, 1)], Some(f4_managed_tail(None, &[])))), 0)];
+    let writes = [(
+        state_key(),
+        qctl(
+            2,
+            NATIVE,
+            &f6_state(
+                VERSION_CAP,
+                1,
+                &[f6_profile(1, 1, 1, 2, 0, 1, 1)],
+                Some(f4_managed_tail(None, &[])),
+            ),
+        ),
+        0,
+    )];
     assert_delta_image(&before, &after, &writes, &[]);
     assert_eq!(after.1[&state_key()].version, i64::MAX);
     assert_eq!(read_view(&connector).await.state_revision(), VERSION_CAP);
     let txns = txn_invocations(&connector);
-    assert_eq!(coord.manage_index(indexes[1].0, policy_one()).await.unwrap_err(), ControlError::LimitExceeded);
-    assert_eq!(coord.manage_index(indexes[0].0, policy_one()).await.unwrap(), ChangeOutcome::Unchanged);
+    assert_eq!(
+        coord
+            .manage_index(indexes[1].0, policy_one())
+            .await
+            .unwrap_err(),
+        ControlError::LimitExceeded
+    );
+    assert_eq!(
+        coord
+            .manage_index(indexes[0].0, policy_one())
+            .await
+            .unwrap(),
+        ChangeOutcome::Unchanged
+    );
     assert_eq!(txn_invocations(&connector), txns);
     assert_eq!(model_image(&connector.model.lock().unwrap()), after);
     println!("\nD03_F6_CASE E-cap-manage PASS");
 
     // Report: valid prior Ready7, CAP-1 -> CAP for Ready8; Ready9 refuses.
     let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
-    coord.configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1)).await.unwrap();
+    coord
+        .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+        .await
+        .unwrap();
     coord.manage_index(id1(), policy_one()).await.unwrap();
     let mut node = NodeDriver::new(connector.clone(), n, advert(RoleMask::BOTH));
     node.tick().await.unwrap();
     coord.tick().await.unwrap();
     coord.tick().await.unwrap();
-    let request = |report| ReportRequest::new(id1(), 0, AssignmentRevision::new(4).unwrap(), Incarnation::new(1).unwrap(), report).unwrap();
-    assert_eq!(node.report(request(ReaderReport::Bootstrapping)).await.unwrap(), ChangeOutcome::Changed);
-    assert_eq!(node.report(request(ReaderReport::ReportedReady { generation: 7, manifest_digest: [0x71; 32] })).await.unwrap(), ChangeOutcome::Changed);
+    let request = |report| {
+        ReportRequest::new(
+            id1(),
+            0,
+            AssignmentRevision::new(4).unwrap(),
+            Incarnation::new(1).unwrap(),
+            report,
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        node.report(request(ReaderReport::Bootstrapping))
+            .await
+            .unwrap(),
+        ChangeOutcome::Changed
+    );
+    assert_eq!(
+        node.report(request(ReaderReport::ReportedReady {
+            generation: 7,
+            manifest_digest: [0x71; 32]
+        }))
+        .await
+        .unwrap(),
+        ChangeOutcome::Changed
+    );
     let key = live_key(n);
     {
         let mut raw = connector.model.lock().unwrap();
@@ -9712,19 +10116,49 @@ async fn d03_f3_u10_remaining_caps() {
         let mut live = codec::decode_live(&record.value, &CID_BYTES, NATIVE).unwrap();
         live.report_seq = VERSION_CAP - 1;
         let at = raw.revision + 1;
-        raw.put_at(at, key.clone(), codec::encode_live(&CID_BYTES, NATIVE, &live), 101);
+        raw.put_at(
+            at,
+            key.clone(),
+            codec::encode_live(&CID_BYTES, NATIVE, &live),
+            101,
+        );
         raw.data.get_mut(&key).unwrap().last_mut().unwrap().version = VERSION_CAP as i64;
     }
     let before = model_image(&connector.model.lock().unwrap());
-    let ready8 = request(ReaderReport::ReportedReady { generation: 8, manifest_digest: [0x72; 32] });
+    let ready8 = request(ReaderReport::ReportedReady {
+        generation: 8,
+        manifest_digest: [0x72; 32],
+    });
     assert_eq!(node.report(ready8).await.unwrap(), ChangeOutcome::Changed);
     let after = model_image(&connector.model.lock().unwrap());
-    let writes = [(key.clone(), qctl(5, NATIVE, &f4_live_tail(101, VERSION_CAP, &[(0, 4, 2, 8, [0x72; 32])])), 101)];
+    let writes = [(
+        key.clone(),
+        qctl(
+            5,
+            NATIVE,
+            &f4_live_tail(101, VERSION_CAP, &[(0, 4, 2, 8, [0x72; 32])]),
+        ),
+        101,
+    )];
     assert_delta_image(&before, &after, &writes, &[]);
     assert_eq!(after.1[&key].version, i64::MAX);
-    assert_eq!(read_view(&connector).await.managed()[0].shards()[0].readers()[0].observed(), ObservedReader::ReportedReady { generation: 8, manifest_digest: [0x72; 32] });
+    assert_eq!(
+        read_view(&connector).await.managed()[0].shards()[0].readers()[0].observed(),
+        ObservedReader::ReportedReady {
+            generation: 8,
+            manifest_digest: [0x72; 32]
+        }
+    );
     let txns = txn_invocations(&connector);
-    assert_eq!(node.report(request(ReaderReport::ReportedReady { generation: 9, manifest_digest: [0x73; 32] })).await.unwrap_err(), ControlError::LimitExceeded);
+    assert_eq!(
+        node.report(request(ReaderReport::ReportedReady {
+            generation: 9,
+            manifest_digest: [0x73; 32]
+        }))
+        .await
+        .unwrap_err(),
+        ControlError::LimitExceeded
+    );
     assert_eq!(node.report(ready8).await.unwrap(), ChangeOutcome::Unchanged);
     assert_eq!(txn_invocations(&connector), txns);
     assert_eq!(model_image(&connector.model.lock().unwrap()), after);
@@ -10676,9 +11110,21 @@ async fn d03_f5_ownership_resign_leave_register() {
 #[tokio::test(start_paused = true)]
 async fn d03_f6_bootstrap_confirmation_and_presend() {
     for (fault, expected, case) in [
-        (KvFailure::PermissionDenied, ControlError::PermissionDenied, "B-presend-permission"),
-        (KvFailure::Unavailable, ControlError::Unavailable, "B-presend-unavailable"),
-        (KvFailure::Compacted, ControlError::SnapshotExpired, "B-presend-compacted"),
+        (
+            KvFailure::PermissionDenied,
+            ControlError::PermissionDenied,
+            "B-presend-permission",
+        ),
+        (
+            KvFailure::Unavailable,
+            ControlError::Unavailable,
+            "B-presend-unavailable",
+        ),
+        (
+            KvFailure::Compacted,
+            ControlError::SnapshotExpired,
+            "B-presend-compacted",
+        ),
     ] {
         let (model, _seed) = model_with_catalog(1);
         let connector = FakeConnector::new(model.clone());
@@ -10687,7 +11133,10 @@ async fn d03_f6_bootstrap_confirmation_and_presend() {
             ScriptInvocation::Range(RangeSpec::exact(meta_key(), None)),
             ScriptAction::KvFailure(fault),
         );
-        assert_eq!(super::driver::bootstrap_with(&connector).await.unwrap_err(), expected);
+        assert_eq!(
+            super::driver::bootstrap_with(&connector).await.unwrap_err(),
+            expected
+        );
         assert_eq!(txn_invocations(&connector), 0);
         assert_eq!(connector.txn_calls(), 0);
         assert_eq!(grant_invocations(&connector), 0);
@@ -10703,7 +11152,10 @@ async fn d03_f6_bootstrap_confirmation_and_presend() {
         ScriptInvocation::Range(RangeSpec::exact(meta_key(), None)),
         ScriptAction::Delay(d, Box::new(ScriptAction::Delegate)),
     );
-    assert_eq!(super::driver::bootstrap_with(&connector).await.unwrap_err(), ControlError::Deadline);
+    assert_eq!(
+        super::driver::bootstrap_with(&connector).await.unwrap_err(),
+        ControlError::Deadline
+    );
     assert_eq!(tokio::time::Instant::now(), d);
     assert_eq!(txn_invocations(&connector), 0);
     assert_eq!(connector.txn_calls(), 0);
@@ -10724,13 +11176,19 @@ async fn d03_f6_bootstrap_confirmation_and_presend() {
         let expected = f4_expected(
             [
                 f4_guard_mv(&before, &meta_key()),
-                vec![ControlCompare::PrefixVersionZero(b"/quervant/v1/control/".to_vec())],
-            ].concat(),
+                vec![ControlCompare::PrefixVersionZero(
+                    b"/quervant/v1/control/".to_vec(),
+                )],
+            ]
+            .concat(),
             &writes,
             &[],
         );
         let d = deadline();
-        connector.script().push(ScriptInvocation::Txn(expected.clone()), ScriptAction::Delegate);
+        connector.script().push(
+            ScriptInvocation::Txn(expected.clone()),
+            ScriptAction::Delegate,
+        );
         connector.script().push(
             ScriptInvocation::Range(RangeSpec::exact(meta_key(), None)),
             if late {
@@ -10739,7 +11197,10 @@ async fn d03_f6_bootstrap_confirmation_and_presend() {
                 ScriptAction::KvFailure(KvFailure::PermissionDenied)
             },
         );
-        assert_eq!(super::driver::bootstrap_with(&connector).await.unwrap_err(), ControlError::AmbiguousWrite);
+        assert_eq!(
+            super::driver::bootstrap_with(&connector).await.unwrap_err(),
+            ControlError::AmbiguousWrite
+        );
         if late {
             assert_eq!(tokio::time::Instant::now(), d);
         }
@@ -10753,7 +11214,11 @@ async fn d03_f6_bootstrap_confirmation_and_presend() {
         assert!(snapshot_of(&connector, None, None).await.is_ok());
         assert_eq!(model_image(&model.lock().unwrap()), after);
         assert_eq!(txn_invocations(&connector), 1);
-        let case = if late { "B-confirm-late" } else { "B-confirm-permission" };
+        let case = if late {
+            "B-confirm-late"
+        } else {
+            "B-confirm-permission"
+        };
         println!("\nD03_F6_CASE {case} PASS");
     }
 }
@@ -11056,15 +11521,59 @@ async fn f6_pin_setup() -> (Arc<Mutex<Model>>, FakeConnector, i64, Image) {
     let connector = FakeConnector::new(model.clone());
     bootstrap(&connector).await;
     let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
-    assert!(matches!(coord.tick().await.unwrap(), CoordinatorTick::Acquired { term } if term.get() == 1));
-    assert_eq!(coord.configure_node(profile(1, 1, RoleMask::READER, 2, 0, 1)).await.unwrap(), ChangeOutcome::Changed);
-    assert_eq!(coord.manage_index(id1(), policy_one()).await.unwrap(), ChangeOutcome::Changed);
-    let mut node = NodeDriver::new(connector.clone(), NodeId::new(1).unwrap(), advert(RoleMask::READER));
-    assert!(matches!(node.tick().await.unwrap(), NodeTick::Registered { incarnation } if incarnation.get() == 1));
-    assert!(matches!(coord.tick().await.unwrap(), CoordinatorTick::Changed { term, state_revision } if term.get() == 1 && state_revision.get() == 3));
-    assert_eq!(coord.tick().await.unwrap(), CoordinatorTick::Stable { term: LeadershipTerm::new(1).unwrap() });
-    for report in [ReaderReport::Bootstrapping, ReaderReport::ReportedReady { generation: 7, manifest_digest: [0x71; 32] }] {
-        assert_eq!(node.report(ReportRequest::new(id1(), 0, AssignmentRevision::new(3).unwrap(), Incarnation::new(1).unwrap(), report).unwrap()).await.unwrap(), ChangeOutcome::Changed);
+    assert!(
+        matches!(coord.tick().await.unwrap(), CoordinatorTick::Acquired { term } if term.get() == 1)
+    );
+    assert_eq!(
+        coord
+            .configure_node(profile(1, 1, RoleMask::READER, 2, 0, 1))
+            .await
+            .unwrap(),
+        ChangeOutcome::Changed
+    );
+    assert_eq!(
+        coord.manage_index(id1(), policy_one()).await.unwrap(),
+        ChangeOutcome::Changed
+    );
+    let mut node = NodeDriver::new(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::READER),
+    );
+    assert!(
+        matches!(node.tick().await.unwrap(), NodeTick::Registered { incarnation } if incarnation.get() == 1)
+    );
+    assert!(
+        matches!(coord.tick().await.unwrap(), CoordinatorTick::Changed { term, state_revision } if term.get() == 1 && state_revision.get() == 3)
+    );
+    assert_eq!(
+        coord.tick().await.unwrap(),
+        CoordinatorTick::Stable {
+            term: LeadershipTerm::new(1).unwrap()
+        }
+    );
+    for report in [
+        ReaderReport::Bootstrapping,
+        ReaderReport::ReportedReady {
+            generation: 7,
+            manifest_digest: [0x71; 32],
+        },
+    ] {
+        assert_eq!(
+            node.report(
+                ReportRequest::new(
+                    id1(),
+                    0,
+                    AssignmentRevision::new(3).unwrap(),
+                    Incarnation::new(1).unwrap(),
+                    report
+                )
+                .unwrap()
+            )
+            .await
+            .unwrap(),
+            ChangeOutcome::Changed
+        );
     }
     let before = model_image(&model.lock().unwrap());
     (model, connector, before.0, before)
@@ -11074,10 +11583,20 @@ fn f6_pin_ranges(revision: i64, schema: u64) -> Vec<ScriptInvocation> {
     let n1 = NodeId::new(1).unwrap();
     let mut expected = vec![ScriptInvocation::Range(RangeSpec::exact(meta_key(), None))];
     for key in [
-        term_key(), state_key(), leader_key(), epoch_key(n1), live_key(n1),
-        meta_key(), index_key(1), name_key("alpha"), schema_key(1, schema),
+        term_key(),
+        state_key(),
+        leader_key(),
+        epoch_key(n1),
+        live_key(n1),
+        meta_key(),
+        index_key(1),
+        name_key("alpha"),
+        schema_key(1, schema),
     ] {
-        expected.push(ScriptInvocation::Range(RangeSpec::exact(key, Some(revision))));
+        expected.push(ScriptInvocation::Range(RangeSpec::exact(
+            key,
+            Some(revision),
+        )));
     }
     expected
 }
@@ -11085,7 +11604,8 @@ fn f6_pin_ranges(revision: i64, schema: u64) -> Vec<ScriptInvocation> {
 fn f6_pin_check_calls(connector: &FakeConnector, start: usize, expected: &[ScriptInvocation]) {
     let calls = connector.invocations();
     let exact: Vec<_> = std::iter::once(ScriptInvocation::Connect(0))
-        .chain(expected.iter().cloned()).collect();
+        .chain(expected.iter().cloned())
+        .collect();
     assert_eq!(&calls[start..], exact.as_slice());
 }
 
@@ -11132,18 +11652,38 @@ async fn d03_f6_pin_schema_and_compaction() {
             assert_eq!(pinned.term.term, 1);
             assert_eq!(pinned.state_pair, before.1[&state_key()]);
             assert_eq!(pinned.guard.meta_bytes, before.1[&meta_key()].value);
-            let entry = pinned.catalog_entries.get(&id1()).and_then(|entry| entry.as_ref()).expect("pinned entry");
+            let entry = pinned
+                .catalog_entries
+                .get(&id1())
+                .and_then(|entry| entry.as_ref())
+                .expect("pinned entry");
             assert_eq!(entry.schema_version().get(), 1);
-            assert_eq!(entry.schema_sha(), SchemaDescriptor::from_schema(&simple_schema()).unwrap().sha());
+            assert_eq!(
+                entry.schema_sha(),
+                SchemaDescriptor::from_schema(&simple_schema())
+                    .unwrap()
+                    .sha()
+            );
             let view = pinned.to_view().unwrap();
             let managed = &view.managed()[0];
             assert_eq!(managed.schema_version().get(), 1);
-            assert_eq!(managed.schema_sha(), SchemaDescriptor::from_schema(&simple_schema()).unwrap().sha());
+            assert_eq!(
+                managed.schema_sha(),
+                SchemaDescriptor::from_schema(&simple_schema())
+                    .unwrap()
+                    .sha()
+            );
             assert!(managed.catalog_current());
             let reader = &managed.shards()[0].readers()[0];
             assert_eq!(reader.assignment().assignment_revision().get(), 3);
             assert_eq!(reader.assignment().incarnation().get(), 1);
-            assert_eq!(reader.observed(), ObservedReader::ReportedReady { generation: 7, manifest_digest: [0x71; 32] });
+            assert_eq!(
+                reader.observed(),
+                ObservedReader::ReportedReady {
+                    generation: 7,
+                    manifest_digest: [0x71; 32]
+                }
+            );
             f6_pin_check_calls(&connector, start, &f6_pin_ranges(r, 1));
             println!("\nD03_F6_CASE PIN-old PASS");
         }
@@ -11155,13 +11695,27 @@ async fn d03_f6_pin_schema_and_compaction() {
         assert_eq!(fresh.term.term, 1);
         assert_eq!(fresh.state_pair, before.1[&state_key()]);
         assert_eq!(fresh.guard.meta_bytes, external_image.1[&meta_key()].value);
-        let entry = fresh.catalog_entries.get(&id1()).and_then(|entry| entry.as_ref()).expect("fresh entry");
+        let entry = fresh
+            .catalog_entries
+            .get(&id1())
+            .and_then(|entry| entry.as_ref())
+            .expect("fresh entry");
         assert_eq!(entry.schema_version().get(), 2);
-        assert_eq!(entry.schema_sha(), SchemaDescriptor::from_schema(&simple_schema_u64()).unwrap().sha());
+        assert_eq!(
+            entry.schema_sha(),
+            SchemaDescriptor::from_schema(&simple_schema_u64())
+                .unwrap()
+                .sha()
+        );
         let view = fresh.to_view().unwrap();
         let managed = &view.managed()[0];
         assert_eq!(managed.schema_version().get(), 1);
-        assert_eq!(managed.schema_sha(), SchemaDescriptor::from_schema(&simple_schema()).unwrap().sha());
+        assert_eq!(
+            managed.schema_sha(),
+            SchemaDescriptor::from_schema(&simple_schema())
+                .unwrap()
+                .sha()
+        );
         assert!(!managed.catalog_current());
         let reader = &managed.shards()[0].readers()[0];
         assert_eq!(reader.assignment().assignment_revision().get(), 3);
@@ -11408,11 +11962,20 @@ async fn d03_f6_time_absolute_reads() {
         ),
     );
     assert!(store.range(bound, spec.clone()).await.is_ok());
-    for (late, response) in [(10, ScriptAction::Delegate), (11, ScriptAction::KvFailure(KvFailure::PermissionDenied))] {
+    for (late, response) in [
+        (10, ScriptAction::Delegate),
+        (11, ScriptAction::KvFailure(KvFailure::PermissionDenied)),
+    ] {
         let start = tokio::time::Instant::now();
         let bound = start + Duration::from_secs(10);
-        connector.script().push(ScriptInvocation::Range(spec.clone()), ScriptAction::Delay(start + Duration::from_secs(late), Box::new(response)));
-        assert_eq!(store.range(bound, spec.clone()).await.unwrap_err(), ControlError::Deadline);
+        connector.script().push(
+            ScriptInvocation::Range(spec.clone()),
+            ScriptAction::Delay(start + Duration::from_secs(late), Box::new(response)),
+        );
+        assert_eq!(
+            store.range(bound, spec.clone()).await.unwrap_err(),
+            ControlError::Deadline
+        );
         assert_eq!(tokio::time::Instant::now(), bound);
     }
     connector.script().assert_done();
@@ -11420,13 +11983,32 @@ async fn d03_f6_time_absolute_reads() {
     let pre = model_image(&connector.model.lock().unwrap());
     let invokes = connector.invocations().len();
     let polls = connector.calls().len();
-    let txn = f4_expected(f4_guard_mv(&pre, &state_key()), &[(state_key(),
-        qctl(2, NATIVE, &f4_state_tail(1,1,1,None)),0)], &[]);
+    let txn = f4_expected(
+        f4_guard_mv(&pre, &state_key()),
+        &[(
+            state_key(),
+            qctl(2, NATIVE, &f4_state_tail(1, 1, 1, None)),
+            0,
+        )],
+        &[],
+    );
     assert!(txn.validate().is_ok());
-    assert_eq!(store.range(expired, spec).await.unwrap_err(), ControlError::Deadline);
-    assert_eq!(store.grant(expired).await.unwrap_err(), ControlError::Deadline);
-    assert_eq!(store.renew(expired,100).await.unwrap_err(), ControlError::Deadline);
-    assert_eq!(store.submit(expired,txn,pre.0).await.unwrap_err(),ControlError::Deadline);
+    assert_eq!(
+        store.range(expired, spec).await.unwrap_err(),
+        ControlError::Deadline
+    );
+    assert_eq!(
+        store.grant(expired).await.unwrap_err(),
+        ControlError::Deadline
+    );
+    assert_eq!(
+        store.renew(expired, 100).await.unwrap_err(),
+        ControlError::Deadline
+    );
+    assert_eq!(
+        store.submit(expired, txn, pre.0).await.unwrap_err(),
+        ControlError::Deadline
+    );
     assert_eq!(connector.invocations().len(), invokes);
     assert_eq!(connector.calls().len(), polls);
     assert_eq!(model_image(&connector.model.lock().unwrap()), pre);
@@ -11436,31 +12018,88 @@ async fn d03_f6_time_absolute_reads() {
 #[tokio::test(start_paused = true)]
 async fn d03_f6_time_refreshed_scheduler_proof() {
     let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
-    assert_eq!(coord.configure_node(profile(1,1,RoleMask::BOTH,2,2,1)).await.unwrap(),ChangeOutcome::Changed);
-    assert_eq!(coord.manage_index(id1(),policy_one()).await.unwrap(),ChangeOutcome::Changed);
-    let mut node = NodeDriver::new(connector.clone(),NodeId::new(1).unwrap(),advert(RoleMask::BOTH));
-    assert!(matches!(node.tick().await.unwrap(),NodeTick::Registered {incarnation} if incarnation.get()==1));
+    assert_eq!(
+        coord
+            .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+            .await
+            .unwrap(),
+        ChangeOutcome::Changed
+    );
+    assert_eq!(
+        coord.manage_index(id1(), policy_one()).await.unwrap(),
+        ChangeOutcome::Changed
+    );
+    let mut node = NodeDriver::new(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::BOTH),
+    );
+    assert!(
+        matches!(node.tick().await.unwrap(),NodeTick::Registered {incarnation} if incarnation.get()==1)
+    );
     let before = model_image(&connector.model.lock().unwrap());
-    let expected = f4_expected([
-        f4_guard_mv(&before,&meta_key()), f4_guard_mv(&before,&term_key()), f4_guard_mv(&before,&state_key()),
-        f4_guard_mv_lease(&before,&leader_key()), f4_guard_mod(&before,&epoch_key(NodeId::new(1).unwrap())),
-        f4_guard_live(&before,&live_key(NodeId::new(1).unwrap())),
-    ].concat(), &[(state_key(),qctl(2,NATIVE,&f4_state_tail(3,1,1,Some(f4_managed_tail(Some((1,1,3)),&[])))),0)], &[]);
+    let expected = f4_expected(
+        [
+            f4_guard_mv(&before, &meta_key()),
+            f4_guard_mv(&before, &term_key()),
+            f4_guard_mv(&before, &state_key()),
+            f4_guard_mv_lease(&before, &leader_key()),
+            f4_guard_mod(&before, &epoch_key(NodeId::new(1).unwrap())),
+            f4_guard_live(&before, &live_key(NodeId::new(1).unwrap())),
+        ]
+        .concat(),
+        &[(
+            state_key(),
+            qctl(
+                2,
+                NATIVE,
+                &f4_state_tail(3, 1, 1, Some(f4_managed_tail(Some((1, 1, 3)), &[]))),
+            ),
+            0,
+        )],
+        &[],
+    );
     let start = tokio::time::Instant::now();
     let d = start + Duration::from_secs(1);
-    connector.script().push(ScriptInvocation::Renew(100),ScriptAction::RenewThenTtl(4));
-    connector.script().push(ScriptInvocation::Txn(expected.clone()),ScriptAction::TxnApplyThenDelay(d));
-    let txns=txn_invocations(&connector);
-    assert_eq!(coord.tick().await.unwrap_err(),ControlError::AmbiguousWrite);
+    connector
+        .script()
+        .push(ScriptInvocation::Renew(100), ScriptAction::RenewThenTtl(4));
+    connector.script().push(
+        ScriptInvocation::Txn(expected.clone()),
+        ScriptAction::TxnApplyThenDelay(d),
+    );
+    let txns = txn_invocations(&connector);
+    assert_eq!(
+        coord.tick().await.unwrap_err(),
+        ControlError::AmbiguousWrite
+    );
     assert_eq!(tokio::time::Instant::now(), d);
-    assert_eq!(txn_invocations(&connector),txns+1);
-    assert_eq!(f4_last_spec(&connector),expected);
-    assert_delta_image(&before,&model_image(&connector.model.lock().unwrap()),
-        &[(state_key(),qctl(2,NATIVE,&f4_state_tail(3,1,1,Some(f4_managed_tail(Some((1,1,3)),&[])))),0)],&[]);
+    assert_eq!(txn_invocations(&connector), txns + 1);
+    assert_eq!(f4_last_spec(&connector), expected);
+    assert_delta_image(
+        &before,
+        &model_image(&connector.model.lock().unwrap()),
+        &[(
+            state_key(),
+            qctl(
+                2,
+                NATIVE,
+                &f4_state_tail(3, 1, 1, Some(f4_managed_tail(Some((1, 1, 3)), &[]))),
+            ),
+            0,
+        )],
+        &[],
+    );
     connector.script().assert_done();
-    let n=connector.invocations().len();
-    assert_eq!(coord.configure_node(profile(1,1,RoleMask::BOTH,2,2,1)).await.unwrap_err(),ControlError::NotLeader);
-    assert_eq!(connector.invocations().len(),n);
+    let n = connector.invocations().len();
+    assert_eq!(
+        coord
+            .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+            .await
+            .unwrap_err(),
+        ControlError::NotLeader
+    );
+    assert_eq!(connector.invocations().len(), n);
     println!("\nD03_F6_CASE TIME-proof PASS");
 }
 
@@ -11678,7 +12317,11 @@ async fn d03_f6_guard_driver_races() {
         .unwrap();
     let saved = model.lock().unwrap().clone();
     let before = model_image(&saved);
-    let writes = [(state_key(), qctl(2, NATIVE, &f4_state_tail(2, 1, 2, None)), 0)];
+    let writes = [(
+        state_key(),
+        qctl(2, NATIVE, &f4_state_tail(2, 1, 2, None)),
+        0,
+    )];
     let expected = f6_desired_spec(&before, &[1], &writes);
     connector.script().push(
         ScriptInvocation::Txn(expected.clone()),
@@ -11711,8 +12354,19 @@ async fn d03_f6_guard_driver_races() {
     let mut replay = saved;
     assert!(replay.txn(&expected).unwrap().succeeded);
     assert_delta_image(&before, &model_image(&replay), &writes, &[]);
-    assert_eq!(coord.set_node_mode(NodeId::new(1).unwrap(), NodeMode::Draining).await.unwrap(), ChangeOutcome::Changed);
-    assert_delta_image(&external, &model_image(&model.lock().unwrap()), &writes, &[]);
+    assert_eq!(
+        coord
+            .set_node_mode(NodeId::new(1).unwrap(), NodeMode::Draining)
+            .await
+            .unwrap(),
+        ChangeOutcome::Changed
+    );
+    assert_delta_image(
+        &external,
+        &model_image(&model.lock().unwrap()),
+        &writes,
+        &[],
+    );
     connector.script().assert_done();
     println!("\nD03_F6_CASE GUARD-driver-race PASS");
 
@@ -11722,16 +12376,39 @@ async fn d03_f6_guard_driver_races() {
         let connector = FakeConnector::new(model.clone());
         bootstrap(&connector).await;
         let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
-        assert!(matches!(coord.tick().await.unwrap(), CoordinatorTick::Acquired { term } if term.get() == 1));
-        assert_eq!(coord.configure_node(profile(1, 1, RoleMask::READER, 2, 0, 1)).await.unwrap(), ChangeOutcome::Changed);
-        assert_eq!(coord.manage_index(id1(), policy_one()).await.unwrap(), ChangeOutcome::Changed);
-        let mut old = NodeDriver::new(connector.clone(), NodeId::new(1).unwrap(), advert(RoleMask::READER));
-        assert!(matches!(old.tick().await.unwrap(), NodeTick::Registered { incarnation } if incarnation.get() == 1));
-        assert!(matches!(coord.tick().await.unwrap(), CoordinatorTick::Changed { state_revision, .. } if state_revision.get() == 3));
+        assert!(
+            matches!(coord.tick().await.unwrap(), CoordinatorTick::Acquired { term } if term.get() == 1)
+        );
+        assert_eq!(
+            coord
+                .configure_node(profile(1, 1, RoleMask::READER, 2, 0, 1))
+                .await
+                .unwrap(),
+            ChangeOutcome::Changed
+        );
+        assert_eq!(
+            coord.manage_index(id1(), policy_one()).await.unwrap(),
+            ChangeOutcome::Changed
+        );
+        let mut old = NodeDriver::new(
+            connector.clone(),
+            NodeId::new(1).unwrap(),
+            advert(RoleMask::READER),
+        );
+        assert!(
+            matches!(old.tick().await.unwrap(), NodeTick::Registered { incarnation } if incarnation.get() == 1)
+        );
+        assert!(
+            matches!(coord.tick().await.unwrap(), CoordinatorTick::Changed { state_revision, .. } if state_revision.get() == 3)
+        );
         let before = model_image(&model.lock().unwrap());
         let grants = grant_invocations(&connector);
         let txns = txn_invocations(&connector);
-        let mut contender = NodeDriver::new(connector.clone(), NodeId::new(1).unwrap(), advert(RoleMask::READER));
+        let mut contender = NodeDriver::new(
+            connector.clone(),
+            NodeId::new(1).unwrap(),
+            advert(RoleMask::READER),
+        );
         assert_eq!(contender.tick().await.unwrap(), NodeTick::Busy);
         assert_eq!(grant_invocations(&connector), grants);
         assert_eq!(txn_invocations(&connector), txns);
@@ -11739,15 +12416,31 @@ async fn d03_f6_guard_driver_races() {
         model.lock().unwrap().expire(101);
         let expired = model_image(&model.lock().unwrap());
         assert_delta_image(&before, &expired, &[], &[live_key(NodeId::new(1).unwrap())]);
-        let stale = ReportRequest::new(id1(), 0, AssignmentRevision::new(3).unwrap(), Incarnation::new(1).unwrap(), ReaderReport::Bootstrapping).unwrap();
-        let result = if leave { old.leave().await } else { old.report(stale).await };
+        let stale = ReportRequest::new(
+            id1(),
+            0,
+            AssignmentRevision::new(3).unwrap(),
+            Incarnation::new(1).unwrap(),
+            ReaderReport::Bootstrapping,
+        )
+        .unwrap();
+        let result = if leave {
+            old.leave().await
+        } else {
+            old.report(stale).await
+        };
         assert_eq!(result.unwrap_err(), ControlError::LeaseLost);
         assert_eq!(txn_invocations(&connector), txns);
         assert_eq!(model_image(&model.lock().unwrap()), expired);
-        assert!(matches!(contender.tick().await.unwrap(), NodeTick::Registered { incarnation } if incarnation.get() == 2));
+        assert!(
+            matches!(contender.tick().await.unwrap(), NodeTick::Registered { incarnation } if incarnation.get() == 2)
+        );
         let successor = model_image(&model.lock().unwrap());
         assert_eq!(grant_invocations(&connector), grants + 1);
-        assert_eq!(contender.report(stale).await.unwrap_err(), ControlError::StaleAssignment);
+        assert_eq!(
+            contender.report(stale).await.unwrap_err(),
+            ControlError::StaleAssignment
+        );
         assert_eq!(txn_invocations(&connector), txns + 1);
         assert_eq!(model_image(&model.lock().unwrap()), successor);
     }
@@ -11766,7 +12459,11 @@ async fn d03_f6_guard_driver_races() {
         .unwrap();
     let saved = model.lock().unwrap().clone();
     let before = model_image(&saved);
-    let writes = [(state_key(), qctl(2, NATIVE, &f4_state_tail(2, 1, 2, None)), 0)];
+    let writes = [(
+        state_key(),
+        qctl(2, NATIVE, &f4_state_tail(2, 1, 2, None)),
+        0,
+    )];
     let old_spec = f6_desired_spec(&before, &[1], &writes);
     assert_eq!(before, captured_old_pre);
     assert_eq!(old_spec, captured_old_spec);
@@ -11949,12 +12646,24 @@ async fn f6_literal_outcomes(group: u8) {
         Outcome::ApplyThenAtDeadline,
     ];
     let reply_outcomes = [
-        Outcome::FalseAtRPlus1, Outcome::FalseAtRMinus1, Outcome::TrueAtR,
-        Outcome::TrueAtRMinus1, Outcome::ForeignNative, Outcome::ZeroNative,
-        Outcome::ZeroRevision, Outcome::InvalidResponse, Outcome::PermissionDenied,
-        Outcome::DeadlineAfterInvoke, Outcome::LateFalseAtDeadline, Outcome::DelegateAtDMinus1,
+        Outcome::FalseAtRPlus1,
+        Outcome::FalseAtRMinus1,
+        Outcome::TrueAtR,
+        Outcome::TrueAtRMinus1,
+        Outcome::ForeignNative,
+        Outcome::ZeroNative,
+        Outcome::ZeroRevision,
+        Outcome::InvalidResponse,
+        Outcome::PermissionDenied,
+        Outcome::DeadlineAfterInvoke,
+        Outcome::LateFalseAtDeadline,
+        Outcome::DelegateAtDMinus1,
     ];
-    let outcomes: &[Outcome] = if group < 2 { &command_outcomes } else { &reply_outcomes };
+    let outcomes: &[Outcome] = if group < 2 {
+        &command_outcomes
+    } else {
+        &reply_outcomes
+    };
     let mkey = b"/quervant/v1/catalog/meta".to_vec();
     let tkey = term_key();
     let skey = state_key();
@@ -11975,71 +12684,189 @@ async fn f6_literal_outcomes(group: u8) {
         for &outcome in outcomes {
             let (model, _seed) = model_with_catalog(1);
             let connector = FakeConnector::new(model.clone());
-            let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
-            let mut node = NodeDriver::new(connector.clone(), NodeId::new(1).unwrap(), advert(RoleMask::BOTH));
-            let request = || ReportRequest::new(id1(), 0, AssignmentRevision::new(4).unwrap(),
-                Incarnation::new(1).unwrap(), ReaderReport::Bootstrapping).unwrap();
+            let mut coord =
+                CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+            let mut node = NodeDriver::new(
+                connector.clone(),
+                NodeId::new(1).unwrap(),
+                advert(RoleMask::BOTH),
+            );
+            let request = || {
+                ReportRequest::new(
+                    id1(),
+                    0,
+                    AssignmentRevision::new(4).unwrap(),
+                    Incarnation::new(1).unwrap(),
+                    ReaderReport::Bootstrapping,
+                )
+                .unwrap()
+            };
             let image = || model_image(&model.lock().unwrap());
             let lease_image = || {
                 let m = model.lock().unwrap();
-                (m.next_lease, m.leases.iter().map(|(&id, lease)| (id, lease.alive, lease.ttl)).collect::<Vec<_>>())
+                (
+                    m.next_lease,
+                    m.leases
+                        .iter()
+                        .map(|(&id, lease)| (id, lease.alive, lease.ttl))
+                        .collect::<Vec<_>>(),
+                )
             };
             let seed_image = image();
             assert_eq!(seed_image.0, 2);
             assert_eq!(lease_image(), (100, vec![]));
             if !matches!(cmd, Cmd::Bootstrap) {
                 assert_eq!(super::driver::bootstrap_with(&connector).await, Ok(()));
-                assert_delta_image(&seed_image, &image(), &[
-                    (tkey.clone(), qctl(1, NATIVE, &f4_u64b(0)), 0),
-                    (skey.clone(), qctl(2, NATIVE, &[0;18]), 0),
-                ], &[]);
+                assert_delta_image(
+                    &seed_image,
+                    &image(),
+                    &[
+                        (tkey.clone(), qctl(1, NATIVE, &f4_u64b(0)), 0),
+                        (skey.clone(), qctl(2, NATIVE, &[0; 18]), 0),
+                    ],
+                    &[],
+                );
             }
             if !matches!(cmd, Cmd::Bootstrap | Cmd::Elect) {
                 let pre = image();
-                assert!(matches!(coord.tick().await.unwrap(), CoordinatorTick::Acquired { term } if term.get() == 1));
-                assert_delta_image(&pre, &image(), &[
-                    (tkey.clone(), qctl(1, NATIVE, &f4_u64b(1)), 0),
-                    (lkey.clone(), qctl(3, NATIVE, &[f4_u64b(1), f4_u64b(1), f4_u64b(100)].concat()), 100),
-                ], &[]);
+                assert!(
+                    matches!(coord.tick().await.unwrap(), CoordinatorTick::Acquired { term } if term.get() == 1)
+                );
+                assert_delta_image(
+                    &pre,
+                    &image(),
+                    &[
+                        (tkey.clone(), qctl(1, NATIVE, &f4_u64b(1)), 0),
+                        (
+                            lkey.clone(),
+                            qctl(3, NATIVE, &[f4_u64b(1), f4_u64b(1), f4_u64b(100)].concat()),
+                            100,
+                        ),
+                    ],
+                    &[],
+                );
             }
-            if matches!(cmd, Cmd::Manage | Cmd::Scheduler | Cmd::SetMode | Cmd::Register | Cmd::Report | Cmd::Leave) {
+            if matches!(
+                cmd,
+                Cmd::Manage
+                    | Cmd::Scheduler
+                    | Cmd::SetMode
+                    | Cmd::Register
+                    | Cmd::Report
+                    | Cmd::Leave
+            ) {
                 let pre = image();
-                assert_eq!(coord.configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1)).await.unwrap(), ChangeOutcome::Changed);
-                assert_delta_image(&pre, &image(), &[(skey.clone(), qctl(2, NATIVE, &f4_state_tail(1, 1, 1, None)), 0)], &[]);
+                assert_eq!(
+                    coord
+                        .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+                        .await
+                        .unwrap(),
+                    ChangeOutcome::Changed
+                );
+                assert_delta_image(
+                    &pre,
+                    &image(),
+                    &[(
+                        skey.clone(),
+                        qctl(2, NATIVE, &f4_state_tail(1, 1, 1, None)),
+                        0,
+                    )],
+                    &[],
+                );
             }
             if matches!(cmd, Cmd::Scheduler | Cmd::Report) {
                 let pre = image();
-                assert_eq!(coord.manage_index(id1(), policy_one()).await.unwrap(), ChangeOutcome::Changed);
-                assert_delta_image(&pre, &image(), &[(skey.clone(), qctl(2, NATIVE, &f4_state_tail(2, 1, 1, Some(f4_managed_tail(None, &[])))), 0)], &[]);
+                assert_eq!(
+                    coord.manage_index(id1(), policy_one()).await.unwrap(),
+                    ChangeOutcome::Changed
+                );
+                assert_delta_image(
+                    &pre,
+                    &image(),
+                    &[(
+                        skey.clone(),
+                        qctl(
+                            2,
+                            NATIVE,
+                            &f4_state_tail(2, 1, 1, Some(f4_managed_tail(None, &[]))),
+                        ),
+                        0,
+                    )],
+                    &[],
+                );
             }
             if matches!(cmd, Cmd::Scheduler | Cmd::Report | Cmd::Leave) {
                 let pre = image();
-                assert!(matches!(node.tick().await.unwrap(), NodeTick::Registered { incarnation } if incarnation.get() == 1));
-                assert_delta_image(&pre, &image(), &[
-                    (ekey.clone(), qctl(4, NATIVE, &[1u64.to_be_bytes(), 1u64.to_be_bytes()].concat()), 0),
-                    (vkey.clone(), qctl(5, NATIVE, &f4_live_tail(101, 0, &[])), 101),
-                ], &[]);
+                assert!(
+                    matches!(node.tick().await.unwrap(), NodeTick::Registered { incarnation } if incarnation.get() == 1)
+                );
+                assert_delta_image(
+                    &pre,
+                    &image(),
+                    &[
+                        (
+                            ekey.clone(),
+                            qctl(
+                                4,
+                                NATIVE,
+                                &[1u64.to_be_bytes(), 1u64.to_be_bytes()].concat(),
+                            ),
+                            0,
+                        ),
+                        (
+                            vkey.clone(),
+                            qctl(5, NATIVE, &f4_live_tail(101, 0, &[])),
+                            101,
+                        ),
+                    ],
+                    &[],
+                );
             }
             if matches!(cmd, Cmd::Report) {
                 for (seq, readers) in [(3, vec![]), (4, vec![(1, 1, 4, 1)])] {
                     let pre = image();
-                    assert!(matches!(coord.tick().await.unwrap(), CoordinatorTick::Changed { term, state_revision } if term.get() == 1 && state_revision.get() == seq));
-                    assert_delta_image(&pre, &image(), &[(skey.clone(), qctl(2, NATIVE,
-                        &f4_state_tail(seq, 1, 1, Some(f4_managed_tail(Some((1,1,3)), &readers)))), 0)], &[]);
+                    assert!(
+                        matches!(coord.tick().await.unwrap(), CoordinatorTick::Changed { term, state_revision } if term.get() == 1 && state_revision.get() == seq)
+                    );
+                    assert_delta_image(
+                        &pre,
+                        &image(),
+                        &[(
+                            skey.clone(),
+                            qctl(
+                                2,
+                                NATIVE,
+                                &f4_state_tail(
+                                    seq,
+                                    1,
+                                    1,
+                                    Some(f4_managed_tail(Some((1, 1, 3)), &readers)),
+                                ),
+                            ),
+                            0,
+                        )],
+                        &[],
+                    );
                 }
             }
             let before = image();
             let expected_r = match cmd {
-                Cmd::Bootstrap => 2, Cmd::Elect => 3, Cmd::Configure | Cmd::Resign => 4,
-                Cmd::Manage | Cmd::Register | Cmd::SetMode => 5, Cmd::Leave => 6,
-                Cmd::Scheduler => 7, Cmd::Report => 9,
+                Cmd::Bootstrap => 2,
+                Cmd::Elect => 3,
+                Cmd::Configure | Cmd::Resign => 4,
+                Cmd::Manage | Cmd::Register | Cmd::SetMode => 5,
+                Cmd::Leave => 6,
+                Cmd::Scheduler => 7,
+                Cmd::Report => 9,
             };
             assert_eq!(before.0, expected_r);
             let before_leases = lease_image();
             let expected_leases = match cmd {
                 Cmd::Bootstrap | Cmd::Elect => (100, vec![]),
-                Cmd::Scheduler | Cmd::Report | Cmd::Leave => (102, vec![(100,true,15),(101,true,15)]),
-                _ => (101, vec![(100,true,15)]),
+                Cmd::Scheduler | Cmd::Report | Cmd::Leave => {
+                    (102, vec![(100, true, 15), (101, true, 15)])
+                }
+                _ => (101, vec![(100, true, 15)]),
             };
             assert_eq!(before_leases, expected_leases);
             let g = |key: &[u8]| f4_guard_mv(&before, key);
@@ -12048,11 +12875,32 @@ async fn f6_literal_outcomes(group: u8) {
             let gv = |key: &[u8]| f4_guard_live(&before, key);
             let gvf = |key: &[u8]| f4_guard_live_full(&before, key);
             let expected = match cmd {
-                Cmd::Bootstrap => f4_expected([g(&mkey), vec![ControlCompare::PrefixVersionZero(b"/quervant/v1/control/".to_vec())]].concat(),
-                    &[(tkey.clone(), qctl(1, NATIVE, &f4_u64b(0)), 0), (skey.clone(), qctl(2, NATIVE, &[0;18]), 0)], &[]),
-                Cmd::Elect => f4_expected([g(&mkey),g(&tkey),g(&skey),gl(&lkey)].concat(),
-                    &[(tkey.clone(),qctl(1,NATIVE,&f4_u64b(1)),0),
-                      (lkey.clone(),qctl(3,NATIVE,&[f4_u64b(1),f4_u64b(1),f4_u64b(100)].concat()),100)], &[]),
+                Cmd::Bootstrap => f4_expected(
+                    [
+                        g(&mkey),
+                        vec![ControlCompare::PrefixVersionZero(
+                            b"/quervant/v1/control/".to_vec(),
+                        )],
+                    ]
+                    .concat(),
+                    &[
+                        (tkey.clone(), qctl(1, NATIVE, &f4_u64b(0)), 0),
+                        (skey.clone(), qctl(2, NATIVE, &[0; 18]), 0),
+                    ],
+                    &[],
+                ),
+                Cmd::Elect => f4_expected(
+                    [g(&mkey), g(&tkey), g(&skey), gl(&lkey)].concat(),
+                    &[
+                        (tkey.clone(), qctl(1, NATIVE, &f4_u64b(1)), 0),
+                        (
+                            lkey.clone(),
+                            qctl(3, NATIVE, &[f4_u64b(1), f4_u64b(1), f4_u64b(100)].concat()),
+                            100,
+                        ),
+                    ],
+                    &[],
+                ),
                 Cmd::Configure => f4_expected(
                     [
                         g(&mkey),
@@ -12171,15 +13019,21 @@ async fn f6_literal_outcomes(group: u8) {
             };
             let start = tokio::time::Instant::now();
             let r = before.0;
-            let tx = |native_cluster_id, revision, succeeded| ScriptAction::TxnReply(TxnReply {
-                native_cluster_id, revision, succeeded,
-            });
+            let tx = |native_cluster_id, revision, succeeded| {
+                ScriptAction::TxnReply(TxnReply {
+                    native_cluster_id,
+                    revision,
+                    succeeded,
+                })
+            };
             let action = match outcome {
                 Outcome::Delegate => ScriptAction::Delegate,
                 Outcome::FalseAtR => tx(NATIVE, r, false),
                 Outcome::ErrorAfterInvoke => ScriptAction::KvFailure(KvFailure::Unavailable),
                 Outcome::ApplyThenError => ScriptAction::TxnApplyThenError,
-                Outcome::ApplyThenAtDeadline => ScriptAction::TxnApplyThenDelay(start + Duration::from_secs(10)),
+                Outcome::ApplyThenAtDeadline => {
+                    ScriptAction::TxnApplyThenDelay(start + Duration::from_secs(10))
+                }
                 Outcome::FalseAtRPlus1 => tx(NATIVE, r + 1, false),
                 Outcome::FalseAtRMinus1 => tx(NATIVE, r - 1, false),
                 Outcome::TrueAtR => tx(NATIVE, r, true),
@@ -12190,10 +13044,18 @@ async fn f6_literal_outcomes(group: u8) {
                 Outcome::InvalidResponse => ScriptAction::KvFailure(KvFailure::InvalidResponse),
                 Outcome::PermissionDenied => ScriptAction::KvFailure(KvFailure::PermissionDenied),
                 Outcome::DeadlineAfterInvoke => ScriptAction::KvFailure(KvFailure::Deadline),
-                Outcome::LateFalseAtDeadline => ScriptAction::Delay(start + Duration::from_secs(10), Box::new(tx(NATIVE, r, false))),
-                Outcome::DelegateAtDMinus1 => ScriptAction::Delay(start + Duration::from_millis(9_999), Box::new(ScriptAction::Delegate)),
+                Outcome::LateFalseAtDeadline => ScriptAction::Delay(
+                    start + Duration::from_secs(10),
+                    Box::new(tx(NATIVE, r, false)),
+                ),
+                Outcome::DelegateAtDMinus1 => ScriptAction::Delay(
+                    start + Duration::from_millis(9_999),
+                    Box::new(ScriptAction::Delegate),
+                ),
             };
-            connector.script().push(ScriptInvocation::Txn(expected.clone()), action);
+            connector
+                .script()
+                .push(ScriptInvocation::Txn(expected.clone()), action);
             let inv_start = connector.invocations().len();
             let poll_start = connector.calls().len();
             let txns = txn_invocations(&connector);
@@ -12213,7 +13075,11 @@ async fn f6_literal_outcomes(group: u8) {
             let success = matches!(outcome, Outcome::Delegate | Outcome::DelegateAtDMinus1);
             let conflict = matches!(outcome, Outcome::FalseAtR | Outcome::FalseAtRPlus1);
             let ambiguous = !success && !conflict;
-            let applied = success || matches!(outcome, Outcome::ApplyThenError | Outcome::ApplyThenAtDeadline);
+            let applied = success
+                || matches!(
+                    outcome,
+                    Outcome::ApplyThenError | Outcome::ApplyThenAtDeadline
+                );
             if success {
                 assert_eq!(result, Ok(()), "{cmd:?} {outcome:?}");
             } else if conflict {
@@ -12222,9 +13088,15 @@ async fn f6_literal_outcomes(group: u8) {
                 assert_eq!(result.unwrap_err(), ControlError::AmbiguousWrite);
             }
             if matches!(outcome, Outcome::DelegateAtDMinus1) {
-                assert_eq!(tokio::time::Instant::now(), start + Duration::from_millis(9_999));
+                assert_eq!(
+                    tokio::time::Instant::now(),
+                    start + Duration::from_millis(9_999)
+                );
             }
-            if matches!(outcome, Outcome::ApplyThenAtDeadline | Outcome::LateFalseAtDeadline) {
+            if matches!(
+                outcome,
+                Outcome::ApplyThenAtDeadline | Outcome::LateFalseAtDeadline
+            ) {
                 assert_eq!(tokio::time::Instant::now(), start + Duration::from_secs(10));
             }
             assert_eq!(txn_invocations(&connector), txns + 1);
@@ -12233,33 +13105,103 @@ async fn f6_literal_outcomes(group: u8) {
             let calls = connector.calls();
             let target_inv = &invocations[inv_start..];
             let target_calls = &calls[poll_start..];
-            assert_eq!(target_inv.iter().filter_map(|i| if let ScriptInvocation::Txn(spec)=i {Some(spec)} else {None}).collect::<Vec<_>>(), vec![&expected]);
-            assert_eq!(target_calls.iter().filter_map(|i| if let Call::Txn(spec)=i {Some(spec)} else {None}).collect::<Vec<_>>(), vec![&expected]);
+            assert_eq!(
+                target_inv
+                    .iter()
+                    .filter_map(|i| if let ScriptInvocation::Txn(spec) = i {
+                        Some(spec)
+                    } else {
+                        None
+                    })
+                    .collect::<Vec<_>>(),
+                vec![&expected]
+            );
+            assert_eq!(
+                target_calls
+                    .iter()
+                    .filter_map(|i| if let Call::Txn(spec) = i {
+                        Some(spec)
+                    } else {
+                        None
+                    })
+                    .collect::<Vec<_>>(),
+                vec![&expected]
+            );
             let mut expected_after_leases = before_leases.clone();
-            let grants = match cmd { Cmd::Elect => vec![15], Cmd::Register => vec![15], _ => vec![] };
-            let renews = if matches!(cmd, Cmd::Scheduler) { vec![100] } else { vec![] };
-            assert_eq!(target_inv.iter().filter_map(|i| if let ScriptInvocation::Grant(ttl)=i {Some(*ttl)} else {None}).collect::<Vec<_>>(), grants);
-            assert_eq!(target_calls.iter().filter_map(|i| if let Call::Grant(ttl)=i {Some(*ttl)} else {None}).collect::<Vec<_>>(), grants);
-            assert_eq!(target_inv.iter().filter_map(|i| if let ScriptInvocation::Renew(id)=i {Some(*id)} else {None}).collect::<Vec<_>>(), renews);
-            assert_eq!(target_calls.iter().filter_map(|i| if let Call::Renew(id)=i {Some(*id)} else {None}).collect::<Vec<_>>(), renews);
+            let grants = match cmd {
+                Cmd::Elect => vec![15],
+                Cmd::Register => vec![15],
+                _ => vec![],
+            };
+            let renews = if matches!(cmd, Cmd::Scheduler) {
+                vec![100]
+            } else {
+                vec![]
+            };
+            assert_eq!(
+                target_inv
+                    .iter()
+                    .filter_map(|i| if let ScriptInvocation::Grant(ttl) = i {
+                        Some(*ttl)
+                    } else {
+                        None
+                    })
+                    .collect::<Vec<_>>(),
+                grants
+            );
+            assert_eq!(
+                target_calls
+                    .iter()
+                    .filter_map(|i| if let Call::Grant(ttl) = i {
+                        Some(*ttl)
+                    } else {
+                        None
+                    })
+                    .collect::<Vec<_>>(),
+                grants
+            );
+            assert_eq!(
+                target_inv
+                    .iter()
+                    .filter_map(|i| if let ScriptInvocation::Renew(id) = i {
+                        Some(*id)
+                    } else {
+                        None
+                    })
+                    .collect::<Vec<_>>(),
+                renews
+            );
+            assert_eq!(
+                target_calls
+                    .iter()
+                    .filter_map(|i| if let Call::Renew(id) = i {
+                        Some(*id)
+                    } else {
+                        None
+                    })
+                    .collect::<Vec<_>>(),
+                renews
+            );
             if !grants.is_empty() {
-                expected_after_leases.1.push((expected_after_leases.0,true,15));
+                expected_after_leases
+                    .1
+                    .push((expected_after_leases.0, true, 15));
                 expected_after_leases.0 += 1;
             }
             assert_eq!(lease_image(), expected_after_leases);
             let after = model_image(&model.lock().unwrap());
             if applied {
-                    let mut writes = Vec::new();
-                    let mut deletes = Vec::new();
-                    for write in &expected.writes {
-                        match write {
-                            ControlWrite::Put { key, value, lease } => {
-                                writes.push((key.clone(), value.clone(), lease.unwrap_or(0)));
-                            }
-                            ControlWrite::DeleteExact(key) => deletes.push(key.clone()),
+                let mut writes = Vec::new();
+                let mut deletes = Vec::new();
+                for write in &expected.writes {
+                    match write {
+                        ControlWrite::Put { key, value, lease } => {
+                            writes.push((key.clone(), value.clone(), lease.unwrap_or(0)));
                         }
+                        ControlWrite::DeleteExact(key) => deletes.push(key.clone()),
                     }
-                    assert_delta_image(&before, &after, &writes, &deletes);
+                }
+                assert_delta_image(&before, &after, &writes, &deletes);
             } else {
                 assert_eq!(after, before);
             }
@@ -12279,11 +13221,19 @@ async fn f6_literal_outcomes(group: u8) {
                 }
                 Cmd::Elect => {
                     if success {
-                        assert!(matches!(coord.tick().await.unwrap(), CoordinatorTick::Stable {term} if term.get()==1));
+                        assert!(
+                            matches!(coord.tick().await.unwrap(), CoordinatorTick::Stable {term} if term.get()==1)
+                        );
                     } else if applied {
                         assert_eq!(coord.tick().await.unwrap(), CoordinatorTick::Standby);
                     } else {
-                        assert_eq!(coord.configure_node(profile(1,1,RoleMask::BOTH,2,2,1)).await.unwrap_err(), ControlError::NotLeader);
+                        assert_eq!(
+                            coord
+                                .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+                                .await
+                                .unwrap_err(),
+                            ControlError::NotLeader
+                        );
                         assert_eq!(connector.invocations().len(), n);
                     }
                     assert_eq!(image(), after);
@@ -12291,7 +13241,9 @@ async fn f6_literal_outcomes(group: u8) {
                 }
                 Cmd::Register => {
                     if success {
-                        assert!(matches!(node.tick().await.unwrap(), NodeTick::Renewed {incarnation} if incarnation.get()==1));
+                        assert!(
+                            matches!(node.tick().await.unwrap(), NodeTick::Renewed {incarnation} if incarnation.get()==1)
+                        );
                     } else if applied {
                         assert_eq!(node.tick().await.unwrap(), NodeTick::Busy);
                     } else {
@@ -12317,36 +13269,77 @@ async fn f6_literal_outcomes(group: u8) {
                         assert_eq!(connector.invocations().len(), n);
                         assert_eq!(image(), after);
                     } else if success {
-                        assert_eq!(node.report(request()).await.unwrap(), ChangeOutcome::Unchanged);
+                        assert_eq!(
+                            node.report(request()).await.unwrap(),
+                            ChangeOutcome::Unchanged
+                        );
                         assert_eq!(image(), after);
                     } else {
-                        assert_eq!(node.report(request()).await.unwrap(), ChangeOutcome::Changed);
+                        assert_eq!(
+                            node.report(request()).await.unwrap(),
+                            ChangeOutcome::Changed
+                        );
                         assert_eq!(f4_last_spec(&connector), expected);
                     }
                     assert_eq!(lease_image(), expected_after_leases);
                 }
                 _ => {
                     if ambiguous {
-                        assert_eq!(coord.configure_node(profile(1,1,RoleMask::BOTH,2,2,1)).await.unwrap_err(), ControlError::NotLeader);
+                        assert_eq!(
+                            coord
+                                .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+                                .await
+                                .unwrap_err(),
+                            ControlError::NotLeader
+                        );
                         assert_eq!(connector.invocations().len(), n);
                         assert_eq!(image(), after);
                     } else if conflict {
                         match cmd {
-                            Cmd::Configure => assert_eq!(coord.configure_node(profile(1,1,RoleMask::BOTH,2,2,1)).await.unwrap(), ChangeOutcome::Changed),
-                            Cmd::Manage => assert_eq!(coord.manage_index(id1(),policy_one()).await.unwrap(), ChangeOutcome::Changed),
-                            Cmd::SetMode => assert_eq!(coord.set_node_mode(NodeId::new(1).unwrap(),NodeMode::Draining).await.unwrap(), ChangeOutcome::Changed),
-                            Cmd::Scheduler => assert!(matches!(coord.tick().await.unwrap(),CoordinatorTick::Changed {term,state_revision} if term.get()==1 && state_revision.get()==3)),
+                            Cmd::Configure => assert_eq!(
+                                coord
+                                    .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+                                    .await
+                                    .unwrap(),
+                                ChangeOutcome::Changed
+                            ),
+                            Cmd::Manage => assert_eq!(
+                                coord.manage_index(id1(), policy_one()).await.unwrap(),
+                                ChangeOutcome::Changed
+                            ),
+                            Cmd::SetMode => assert_eq!(
+                                coord
+                                    .set_node_mode(NodeId::new(1).unwrap(), NodeMode::Draining)
+                                    .await
+                                    .unwrap(),
+                                ChangeOutcome::Changed
+                            ),
+                            Cmd::Scheduler => assert!(
+                                matches!(coord.tick().await.unwrap(),CoordinatorTick::Changed {term,state_revision} if term.get()==1 && state_revision.get()==3)
+                            ),
                             _ => unreachable!(),
                         }
                         assert_eq!(f4_last_spec(&connector), expected);
                     } else {
-                        assert_eq!(coord.configure_node(profile(1,1,RoleMask::BOTH,2,2,1)).await.unwrap(), ChangeOutcome::Unchanged);
+                        assert_eq!(
+                            coord
+                                .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+                                .await
+                                .unwrap(),
+                            ChangeOutcome::Unchanged
+                        );
                         assert_eq!(image(), after);
                     }
                     assert_eq!(lease_image(), expected_after_leases);
                 }
             }
-            assert_eq!(grant_invocations(&connector), invocations.iter().filter(|i| matches!(i, ScriptInvocation::Grant(_))).count());
+            assert_eq!(
+                grant_invocations(&connector),
+                invocations
+                    .iter()
+                    .filter(|i| matches!(i, ScriptInvocation::Grant(_)))
+                    .count()
+            );
             let family = if group < 2 { "CMD" } else { "REPLY" };
             println!("\nD03_F6_CASE {family}-{cmd:?}-{outcome:?} PASS");
         }
@@ -12451,8 +13444,20 @@ async fn d03_f6_cap_scheduler() {
         CoordinatorTick::Changed { state_revision, .. } if state_revision.get() == VERSION_CAP
     ));
     let before = model_image(&connector.model.lock().unwrap());
-    let writes = [(state_key(), qctl(2, NATIVE, &f4_state_tail(VERSION_CAP, 1, 1,
-        Some(f4_managed_tail(Some((1, 1, VERSION_CAP)), &[])))), 0)];
+    let writes = [(
+        state_key(),
+        qctl(
+            2,
+            NATIVE,
+            &f4_state_tail(
+                VERSION_CAP,
+                1,
+                1,
+                Some(f4_managed_tail(Some((1, 1, VERSION_CAP)), &[])),
+            ),
+        ),
+        0,
+    )];
     assert_delta_image(&initial, &before, &writes, &[]);
     assert_eq!(before.1[&state_key()].version, i64::MAX);
     assert_eq!(read_view(&connector).await.state_revision(), VERSION_CAP);
@@ -12463,18 +13468,34 @@ async fn d03_f6_cap_scheduler() {
 
     // An already satisfied state at CAP is Stable, not LimitExceeded.
     let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
-    coord.configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1)).await.unwrap();
+    coord
+        .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+        .await
+        .unwrap();
     coord.manage_index(id1(), policy_one()).await.unwrap();
-    let mut node = NodeDriver::new(connector.clone(), NodeId::new(1).unwrap(), advert(RoleMask::BOTH));
+    let mut node = NodeDriver::new(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::BOTH),
+    );
     node.tick().await.unwrap();
-    assert!(matches!(coord.tick().await.unwrap(), CoordinatorTick::Changed { state_revision, .. } if state_revision.get() == 3));
-    assert!(matches!(coord.tick().await.unwrap(), CoordinatorTick::Changed { state_revision, .. } if state_revision.get() == 4));
+    assert!(
+        matches!(coord.tick().await.unwrap(), CoordinatorTick::Changed { state_revision, .. } if state_revision.get() == 3)
+    );
+    assert!(
+        matches!(coord.tick().await.unwrap(), CoordinatorTick::Changed { state_revision, .. } if state_revision.get() == 4)
+    );
     let mut satisfied = snapshot_of(&connector, None, None).await.unwrap().state;
     satisfied.state_rev = VERSION_CAP;
     force_state(&mut connector.model.lock().unwrap(), &satisfied, i64::MAX);
     let capped = model_image(&connector.model.lock().unwrap());
     let txns = txn_invocations(&connector);
-    assert_eq!(coord.tick().await.unwrap(), CoordinatorTick::Stable { term: LeadershipTerm::new(1).unwrap() });
+    assert_eq!(
+        coord.tick().await.unwrap(),
+        CoordinatorTick::Stable {
+            term: LeadershipTerm::new(1).unwrap()
+        }
+    );
     assert_eq!(txn_invocations(&connector), txns);
     assert_eq!(model_image(&connector.model.lock().unwrap()), capped);
     println!("\nD03_F6_CASE E-cap-scheduler PASS");
