@@ -9648,6 +9648,62 @@ async fn d03_f3_u10_remaining_caps() {
         ControlError::LimitExceeded
     );
 
+    // Configure: CAP-1 succeeds to CAP; the next change is refused with no write.
+    let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
+    force_state(
+        &mut connector.model.lock().unwrap(),
+        &StateRecord {
+            state_rev: VERSION_CAP - 1,
+            last_writing_term: 1,
+            profiles: Vec::new(),
+            managed: Vec::new(),
+        },
+        VERSION_CAP as i64,
+    );
+    assert_eq!(
+        coord
+            .configure_node(profile(1, 1, RoleMask::READER, 2, 0, 1))
+            .await
+            .unwrap(),
+        ChangeOutcome::Changed
+    );
+    assert_eq!(read_view(&connector).await.state_revision(), VERSION_CAP);
+    let before = model_image(&connector.model.lock().unwrap());
+    assert_eq!(
+        coord
+            .configure_node(profile(2, 2, RoleMask::READER, 2, 0, 1))
+            .await
+            .unwrap_err(),
+        ControlError::LimitExceeded
+    );
+    assert_eq!(model_image(&connector.model.lock().unwrap()), before);
+
+    // SetMode at CAP is refused without mutation.
+    let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
+    let profiles = vec![ProfileRecord {
+        profile: profile(1, 1, RoleMask::READER, 2, 0, 1),
+        mode: NodeMode::Enabled,
+    }];
+    force_state(
+        &mut connector.model.lock().unwrap(),
+        &StateRecord {
+            state_rev: VERSION_CAP,
+            last_writing_term: 1,
+            profiles,
+            managed: Vec::new(),
+        },
+        (VERSION_CAP + 1) as i64,
+    );
+    let before = model_image(&connector.model.lock().unwrap());
+    assert_eq!(
+        coord
+            .set_node_mode(NodeId::new(1).unwrap(), NodeMode::Draining)
+            .await
+            .unwrap_err(),
+        ControlError::LimitExceeded
+    );
+    assert_eq!(model_image(&connector.model.lock().unwrap()), before);
+
     // Report sequence cap: a live reader at seq CAP cannot advance.
     let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
     coord

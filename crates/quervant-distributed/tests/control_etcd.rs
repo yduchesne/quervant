@@ -663,7 +663,11 @@ async fn d03_r02_deterministic_placement_reports_and_drain() {
             &after,
             &[(
                 state_key.clone(),
-                qctl_record(2, fixture.native(), &state_body(1, std::slice::from_ref(&a), None)),
+                qctl_record(
+                    2,
+                    fixture.native(),
+                    &state_body(1, std::slice::from_ref(&a), None),
+                ),
                 0,
             )],
             &[],
@@ -1060,6 +1064,16 @@ async fn d03_r03_client_partition_and_automatic_coordinator_failover() {
             .unwrap();
         a.manage_index(index, policy()).await.unwrap();
 
+        // An additional owned loopback stream is held open while a separate
+        // scoped product read succeeds through the same relay.
+        let held = tokio::net::TcpStream::connect(("127.0.0.1", proxy.port()))
+            .await
+            .expect("held relay stream");
+        let reader_endpoints = fixture.endpoint_for_proxy(&fixture.pki.observer, proxy.port());
+        let mut scoped = ControlReader::new(reader_endpoints);
+        let observed = scoped.view().await.expect("scoped relay view");
+        assert_eq!(observed.leader().expect("leader").coordinator_id().get(), 1);
+
         let meta = fixture.root().exact(META_KEY).await;
         let term = fixture
             .root()
@@ -1084,6 +1098,7 @@ async fn d03_r03_client_partition_and_automatic_coordinator_failover() {
         let stale = stale_desired_cas(meta.as_ref(), &term, &state, &leader, changed_state);
 
         let mut b = coordinator(&fixture, &fixture.pki.coord_b, 2);
+        assert!(matches!(b.tick().await.unwrap(), CoordinatorTick::Standby));
         let cancel = tokio_util::sync::CancellationToken::new();
         let task = tokio::spawn({
             let cancel = cancel.clone();
@@ -1092,6 +1107,7 @@ async fn d03_r03_client_partition_and_automatic_coordinator_failover() {
         let owned = OwnedCoordinatorRun::new(cancel, task);
 
         proxy.partition().await.expect("partition");
+        drop(held);
         match a.tick().await {
             Err(ControlError::Unavailable | ControlError::Deadline | ControlError::LeaseLost) => {}
             other => panic!("unexpected partitioned tick: {other:?}"),
