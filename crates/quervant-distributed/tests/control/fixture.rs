@@ -163,6 +163,26 @@ fn map_error(error: etcd_client::Error) -> tonic::Code {
     }
 }
 
+/// Strict absolute-deadline await for one fixture probe attempt.
+async fn before_deadline<F, T>(deadline: tokio::time::Instant, future: F) -> Result<T, tonic::Code>
+where
+    F: std::future::Future<Output = T>,
+{
+    if tokio::time::Instant::now() >= deadline {
+        return Err(tonic::Code::DeadlineExceeded);
+    }
+    match tokio::time::timeout_at(deadline, future).await {
+        Err(_) => Err(tonic::Code::DeadlineExceeded),
+        Ok(value) => {
+            if tokio::time::Instant::now() >= deadline {
+                Err(tonic::Code::DeadlineExceeded)
+            } else {
+                Ok(value)
+            }
+        }
+    }
+}
+
 pub struct RawClient {
     client: Client,
     expected_native: Option<u64>,
@@ -769,16 +789,25 @@ impl ClusterFixture {
         }
     }
 
-    async fn probe_member(&self, index: usize) -> Option<(u64, u64, u64, i64)> {
-        let mut client = RawClient::connect(
-            &self.pki.ca,
-            Some((&self.pki.root.cert, &self.pki.root.key)),
-            "localhost",
-            self.client_port(index),
+    async fn probe_member(
+        &self,
+        index: usize,
+        deadline: tokio::time::Instant,
+    ) -> Option<(u64, u64, u64, i64)> {
+        let connect = before_deadline(
+            deadline,
+            RawClient::connect(
+                &self.pki.ca,
+                Some((&self.pki.root.cert, &self.pki.root.key)),
+                "localhost",
+                self.client_port(index),
+            ),
         )
         .await
         .ok()?;
-        let (native, version, revision, member, leader) = client.status_full().await.ok()?;
+        let mut client = connect.ok()?;
+        let status = before_deadline(deadline, client.status_full()).await.ok()?;
+        let (native, version, revision, member, leader) = status.ok()?;
         if version != ETCD_VERSION || revision <= 0 {
             return None;
         }
@@ -792,8 +821,10 @@ impl ClusterFixture {
         }
         client.bind_native(native);
         client.bind_member(member);
-        let (range_native, range_member, range_revision, _) =
-            client.exact_with_header(META_KEY).await.ok()?;
+        let range = before_deadline(deadline, client.exact_with_header(META_KEY))
+            .await
+            .ok()?;
+        let (range_native, range_member, range_revision, _) = range.ok()?;
         if range_native != native || range_member != member || range_revision < revision {
             return None;
         }
@@ -810,7 +841,7 @@ impl ClusterFixture {
                 if !self.member_alive(index) {
                     continue;
                 }
-                if let Some(result) = self.probe_member(index).await {
+                if let Some(result) = self.probe_member(index, deadline).await {
                     results.push((index, result));
                 }
             }
@@ -845,7 +876,7 @@ impl ClusterFixture {
                 panic!("member {} did not become ready", index + 1);
             }
             if self.member_alive(index)
-                && let Some((native, member, _, _)) = self.probe_member(index).await
+                && let Some((native, member, _, _)) = self.probe_member(index, deadline).await
                 && (self.native == 0 || native == self.native)
             {
                 if let Some(expected) = self.members[index].member_id {
@@ -859,9 +890,10 @@ impl ClusterFixture {
     }
 
     async fn verify_members(&mut self) {
+        let deadline = tokio::time::Instant::now() + STARTUP_BUDGET;
         for index in 0..3 {
             let proof = self
-                .probe_member(index)
+                .probe_member(index, deadline)
                 .await
                 .unwrap_or_else(|| panic!("member {} post-auth probe failed", index + 1));
             assert_eq!(proof.0, self.native);
@@ -1001,7 +1033,7 @@ impl ClusterFixture {
             let live = self.live_ordinals();
             let mut results = Vec::new();
             for index in &live {
-                if let Some(result) = self.probe_member(*index).await {
+                if let Some(result) = self.probe_member(*index, deadline).await {
                     results.push((*index, result));
                 }
             }

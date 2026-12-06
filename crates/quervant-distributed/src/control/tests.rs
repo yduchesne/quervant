@@ -8377,3 +8377,413 @@ async fn d03_f3_u01_run_actual_transient_paths() {
         "fatal error does not reconnect"
     );
 }
+
+// F3 Batch D — endpoint rotation and both-driver deadlines.
+#[tokio::test(start_paused = true)]
+async fn d03_f3_u02_endpoint_rotation_and_deadlines() {
+    // Bootstrap uses exactly endpoint 0 and never falls back in the same call.
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model).with_endpoints(3);
+    connector.script().push(
+        ScriptInvocation::Connect(0),
+        ScriptAction::ControlError(ControlError::Unavailable),
+    );
+    assert_eq!(
+        super::driver::bootstrap_with(&connector).await.unwrap_err(),
+        ControlError::Unavailable
+    );
+    assert_eq!(connector.connects(), vec![0]);
+    assert!(super::driver::bootstrap_with(&connector).await.is_ok());
+
+    // Successful election on endpoint 0; transport failure rotates only the next op.
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model).with_endpoints(3);
+    bootstrap(&connector).await;
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    coord.tick().await.unwrap();
+    let connects = connector.connects();
+    assert_eq!(*connects.last().unwrap(), 0);
+    connector.script().push(
+        ScriptInvocation::Connect(0),
+        ScriptAction::ControlError(ControlError::Unavailable),
+    );
+    assert_eq!(coord.tick().await.unwrap_err(), ControlError::Unavailable);
+    assert!(matches!(
+        coord.tick().await.unwrap(),
+        CoordinatorTick::Standby
+    ));
+    assert_eq!(*connector.connects().last().unwrap(), 1);
+    // Permission failure is fatal for rotation: the next op stays on endpoint 1.
+    let before = connector.connects().len();
+    connector.script().push(
+        ScriptInvocation::Connect(1),
+        ScriptAction::ControlError(ControlError::PermissionDenied),
+    );
+    assert_eq!(
+        coord.tick().await.unwrap_err(),
+        ControlError::PermissionDenied
+    );
+    assert_eq!(connector.connects().len(), before + 1);
+    assert!(matches!(
+        coord.tick().await.unwrap(),
+        CoordinatorTick::Standby
+    ));
+    assert_eq!(*connector.connects().last().unwrap(), 1);
+
+    // Reader view rotates only on the next operation.
+    let mut reader = super::driver::ControlDriver::new(connector.clone());
+    connector.script().push(
+        ScriptInvocation::Connect(0),
+        ScriptAction::ControlError(ControlError::Unavailable),
+    );
+    assert_eq!(reader.view().await.unwrap_err(), ControlError::Unavailable);
+    assert!(reader.view().await.is_ok());
+    assert_eq!(*connector.connects().last().unwrap(), 1);
+
+    // Node TTL4 proof: accepted at 0.5s, expired at start+1s.
+    let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
+    coord
+        .configure_node(profile(1, 1, RoleMask::READER, 2, 0, 1))
+        .await
+        .unwrap();
+    let mut node = NodeDriver::new(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::READER),
+    );
+    node.tick().await.unwrap();
+    let start = tokio::time::Instant::now();
+    connector.script().push(
+        ScriptInvocation::AnyRenew,
+        ScriptAction::Delay(
+            start + Duration::from_millis(500),
+            Box::new(ScriptAction::RenewThenTtl(4)),
+        ),
+    );
+    assert!(matches!(
+        node.tick().await.unwrap(),
+        NodeTick::Renewed { .. }
+    ));
+    tokio::time::advance(Duration::from_millis(500)).await;
+    let renews = count_invocations(&connector, |inv| matches!(inv, ScriptInvocation::Renew(_)));
+    assert_eq!(node.tick().await.unwrap_err(), ControlError::LeaseLost);
+    assert_eq!(
+        count_invocations(&connector, |inv| matches!(inv, ScriptInvocation::Renew(_))),
+        renews,
+        "expired node proof is not renewed"
+    );
+
+    // Node TTL30 clamps to a 12s local proof.
+    let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
+    coord
+        .configure_node(profile(1, 1, RoleMask::READER, 2, 0, 1))
+        .await
+        .unwrap();
+    let mut node = NodeDriver::new(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::READER),
+    );
+    node.tick().await.unwrap();
+    connector
+        .script()
+        .push(ScriptInvocation::AnyRenew, ScriptAction::RenewThenTtl(30));
+    assert!(matches!(
+        node.tick().await.unwrap(),
+        NodeTick::Renewed { .. }
+    ));
+    tokio::time::advance(Duration::from_secs(12)).await;
+    assert_eq!(node.tick().await.unwrap_err(), ControlError::LeaseLost);
+}
+
+// F3 Batch D — pending Range/Grant/Renew cancellation.
+#[tokio::test(start_paused = true)]
+async fn d03_f3_u03_cancellation_matrix() {
+    // Pending Range.
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model);
+    bootstrap(&connector).await;
+    connector
+        .script()
+        .push(ScriptInvocation::AnyRange, ScriptAction::Pending);
+    let mut reader = super::driver::ControlDriver::new(connector.clone());
+    let polls = connector.calls().len();
+    let mut future = Box::pin(reader.view());
+    let until = tokio::time::Instant::now() + Duration::from_secs(5);
+    while connector.calls().len() == polls {
+        assert!(tokio::time::Instant::now() < until);
+        tokio::select! {
+            biased;
+            _ = &mut future => panic!("pending range completed"),
+            _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+        }
+    }
+    drop(future);
+    assert_eq!(connector.drops(), 1);
+
+    // Pending Grant during inactive coordinator tick.
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model);
+    bootstrap(&connector).await;
+    connector
+        .script()
+        .push(ScriptInvocation::AnyGrant, ScriptAction::Pending);
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    let polls = connector.calls().len();
+    let mut future = Box::pin(coord.tick());
+    let until = tokio::time::Instant::now() + Duration::from_secs(5);
+    while connector.calls().len() == polls {
+        assert!(tokio::time::Instant::now() < until);
+        tokio::select! {
+            biased;
+            _ = &mut future => panic!("pending grant completed"),
+            _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+        }
+    }
+    drop(future);
+    assert_eq!(connector.drops(), 1);
+
+    // Pending active renewal leaves no proof.
+    let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
+    connector
+        .script()
+        .push(ScriptInvocation::AnyRenew, ScriptAction::Pending);
+    let polls = connector.calls().len();
+    let mut future = Box::pin(coord.tick());
+    let until = tokio::time::Instant::now() + Duration::from_secs(5);
+    while connector.calls().len() == polls {
+        assert!(tokio::time::Instant::now() < until);
+        tokio::select! {
+            biased;
+            _ = &mut future => panic!("pending renew completed"),
+            _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+        }
+    }
+    drop(future);
+    assert_eq!(connector.drops(), 1);
+    assert_eq!(
+        coord
+            .configure_node(profile(1, 1, RoleMask::READER, 1, 0, 1))
+            .await
+            .unwrap_err(),
+        ControlError::NotLeader
+    );
+}
+
+// F3 Batch E — all-kind QCTL corruption and truncation.
+#[test]
+fn d03_f3_u02_all_kind_corruption() {
+    fn mutate(frame: &[u8], offset: usize, value: u8) -> Vec<u8> {
+        let mut out = frame.to_vec();
+        out[offset] = value;
+        resign(&out)
+    }
+    let term = qctl(1, NATIVE, &0u64.to_be_bytes());
+    let state = qctl(2, NATIVE, &[0u8; 18]);
+    let leader = qctl(
+        3,
+        NATIVE,
+        &[1u64.to_be_bytes(), 1u64.to_be_bytes(), 100u64.to_be_bytes()].concat(),
+    );
+    let epoch = qctl(
+        4,
+        NATIVE,
+        &[1u64.to_be_bytes(), 1u64.to_be_bytes()].concat(),
+    );
+    let mut live_tail = Vec::new();
+    live_tail.extend_from_slice(&1u64.to_be_bytes());
+    live_tail.extend_from_slice(&1u64.to_be_bytes());
+    live_tail.extend_from_slice(&101u64.to_be_bytes());
+    live_tail.extend_from_slice(&0u64.to_be_bytes());
+    live_tail.push(3);
+    live_tail.extend_from_slice(&1u16.to_be_bytes());
+    live_tail.extend_from_slice(&0u16.to_be_bytes());
+    live_tail.push(0);
+    let live = qctl(5, NATIVE, &live_tail);
+    type DecodeFn = fn(&[u8], &[u8; 16], u64) -> ControlResult<()>;
+    let kinds: [(&[u8], DecodeFn); 5] = [
+        (&term, |bytes, cid, native| {
+            codec::decode_term(bytes, cid, native).map(|_| ())
+        }),
+        (&state, |bytes, cid, native| {
+            codec::decode_state(bytes, cid, native).map(|_| ())
+        }),
+        (&leader, |bytes, cid, native| {
+            codec::decode_leader(bytes, cid, native).map(|_| ())
+        }),
+        (&epoch, |bytes, cid, native| {
+            codec::decode_epoch(bytes, cid, native).map(|_| ())
+        }),
+        (&live, |bytes, cid, native| {
+            codec::decode_live(bytes, cid, native).map(|_| ())
+        }),
+    ];
+    for (frame, decode) in kinds {
+        assert!(decode(frame, &CID_BYTES, NATIVE).is_ok());
+        for cut in 0..frame.len() {
+            assert!(
+                decode(&frame[..cut], &CID_BYTES, NATIVE).is_err(),
+                "cut={cut}"
+            );
+        }
+        let mut extra = frame.to_vec();
+        extra.push(0);
+        assert!(decode(&extra, &CID_BYTES, NATIVE).is_err());
+        let mut magic = frame.to_vec();
+        magic[0] ^= 0xff;
+        assert!(decode(&magic, &CID_BYTES, NATIVE).is_err());
+        let mut length = frame.to_vec();
+        length[8..12].copy_from_slice(&(u32::MAX).to_be_bytes());
+        assert!(decode(&length, &CID_BYTES, NATIVE).is_err());
+        let reserved = mutate(frame, 7, 1);
+        assert!(decode(&reserved, &CID_BYTES, NATIVE).is_err());
+        let mut version = frame.to_vec();
+        version[4..6].copy_from_slice(&2u16.to_be_bytes());
+        let version = resign(&version);
+        assert_eq!(
+            decode(&version, &CID_BYTES, NATIVE).unwrap_err(),
+            ControlError::UnsupportedFormat
+        );
+    }
+    // A valid-checksum frame at the size cap is rejected before body decode.
+    let body_len = 32_769 - 44;
+    let mut body = vec![0u8; body_len];
+    body[..16].copy_from_slice(&CID_BYTES);
+    body[16..24].copy_from_slice(&NATIVE.to_be_bytes());
+    let frame = qctl(1, NATIVE, &body[24..]);
+    assert_eq!(frame.len(), 32_769);
+    assert_eq!(
+        codec::decode_term(&frame, &CID_BYTES, NATIVE).unwrap_err(),
+        ControlError::CorruptMetadata
+    );
+}
+
+// F3 Batch E — managed inventory limit.
+#[tokio::test]
+async fn d03_f3_u17_managed_inventory_cap() {
+    let mut model = Model::new();
+    let specs: Vec<(u64, u32)> = (1..=17u64).map(|id| (id, 1)).collect();
+    let indexes = seed_indexes(&mut model, &specs);
+    let connector = FakeConnector::new(Arc::new(Mutex::new(model)));
+    bootstrap(&connector).await;
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    coord.tick().await.unwrap();
+    for index in &indexes[..16] {
+        assert_eq!(
+            coord.manage_index(index.0, policy_one()).await.unwrap(),
+            ChangeOutcome::Changed
+        );
+    }
+    let before = read_view(&connector).await.state_revision();
+    assert_eq!(
+        coord
+            .manage_index(indexes[16].0, policy_one())
+            .await
+            .unwrap_err(),
+        ControlError::LimitExceeded
+    );
+    assert_eq!(
+        read_view(&connector).await.state_revision(),
+        before,
+        "no partial write"
+    );
+}
+
+// F3 Batch E — remaining CAP boundaries: manage and report sequence.
+#[tokio::test]
+async fn d03_f3_u10_remaining_caps() {
+    // Manage at state cap is rejected.
+    let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
+    let state = {
+        let backend = connector.connect(0, deadline()).await.unwrap();
+        let mut store = Store::new(backend, cid(), NATIVE);
+        store.snapshot(deadline(), None, None).await.unwrap().state
+    };
+    force_state(
+        &mut connector.model.lock().unwrap(),
+        &StateRecord {
+            state_rev: VERSION_CAP,
+            last_writing_term: 1,
+            profiles: state.profiles.clone(),
+            managed: Vec::new(),
+        },
+        (VERSION_CAP + 1) as i64,
+    );
+    assert_eq!(
+        coord.manage_index(id1(), policy_one()).await.unwrap_err(),
+        ControlError::LimitExceeded
+    );
+
+    // Report sequence cap: a live reader at seq CAP cannot advance.
+    let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
+    coord
+        .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+        .await
+        .unwrap();
+    coord.manage_index(id1(), policy_one()).await.unwrap();
+    let mut node = NodeDriver::new(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::BOTH),
+    );
+    node.tick().await.unwrap();
+    coord.tick().await.unwrap();
+    coord.tick().await.unwrap();
+    let view = read_view(&connector).await;
+    let reader = view.managed()[0].shards()[0].readers()[0].assignment();
+    node.report(
+        ReportRequest::new(
+            id1(),
+            0,
+            reader.assignment_revision(),
+            reader.incarnation(),
+            ReaderReport::Bootstrapping,
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    node.report(
+        ReportRequest::new(
+            id1(),
+            0,
+            reader.assignment_revision(),
+            reader.incarnation(),
+            ReaderReport::ReportedReady {
+                generation: 7,
+                manifest_digest: [0x71; 32],
+            },
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    {
+        let mut raw = connector.model.lock().unwrap();
+        let key = live_key(NodeId::new(1).unwrap());
+        let lease = raw.current(&key).unwrap().lease;
+        let mut live =
+            codec::decode_live(&raw.current(&key).unwrap().value, &CID_BYTES, NATIVE).unwrap();
+        live.report_seq = VERSION_CAP;
+        let bytes = codec::encode_live(&CID_BYTES, NATIVE, &live);
+        let at = raw.revision + 1;
+        raw.put_at(at, key.clone(), bytes, lease);
+        raw.data.get_mut(&key).unwrap().last_mut().unwrap().version = (VERSION_CAP + 1) as i64;
+    }
+    let result = node
+        .report(
+            ReportRequest::new(
+                id1(),
+                0,
+                reader.assignment_revision(),
+                reader.incarnation(),
+                ReaderReport::ReportedReady {
+                    generation: 8,
+                    manifest_digest: [0x72; 32],
+                },
+            )
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(result.unwrap_err(), ControlError::LimitExceeded);
+}

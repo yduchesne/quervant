@@ -12,9 +12,9 @@ use quervant_distributed::catalog::{
     EtcdCatalog, EtcdCatalogConfig, IndexId, IndexName, OperationId,
 };
 use quervant_distributed::control::{
-    Advertisement, AssignmentRevision, ChangeOutcome, ControlError, ControlReader, ControlView,
-    Coordinator, CoordinatorId, CoordinatorTick, FailureDomain, Incarnation, NodeAgent,
-    NodeCapacity, NodeId, NodeMode, NodeProfile, NodeTick, PlacementPolicy, ReaderMode,
+    Advertisement, AssignmentRevision, ChangeOutcome, ControlError, ControlReader, ControlResult,
+    ControlView, Coordinator, CoordinatorId, CoordinatorTick, FailureDomain, Incarnation,
+    NodeAgent, NodeCapacity, NodeId, NodeMode, NodeProfile, NodeTick, PlacementPolicy, ReaderMode,
     ReaderReport, ReportRequest, RoleMask, bootstrap_control,
 };
 
@@ -129,6 +129,97 @@ fn node_agent(fixture: &ClusterFixture, index: usize, roles: RoleMask) -> NodeAg
     )
 }
 
+struct OwnedCoordinatorRun {
+    cancel: tokio_util::sync::CancellationToken,
+    task: Option<tokio::task::JoinHandle<ControlResult<()>>>,
+}
+
+impl OwnedCoordinatorRun {
+    fn new(
+        cancel: tokio_util::sync::CancellationToken,
+        task: tokio::task::JoinHandle<ControlResult<()>>,
+    ) -> Self {
+        Self {
+            cancel,
+            task: Some(task),
+        }
+    }
+
+    fn is_finished(&self) -> bool {
+        self.task.as_ref().is_some_and(|task| task.is_finished())
+    }
+
+    async fn stop(mut self) -> ControlResult<()> {
+        self.cancel.cancel();
+        let mut task = self.task.take().expect("owned run task");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+        match tokio::time::timeout_at(deadline, &mut task).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(error)) => {
+                task.abort();
+                panic!("R03 run join error: {error}");
+            }
+            Err(_) => {
+                task.abort();
+                panic!("R03 run join timeout");
+            }
+        }
+    }
+}
+
+impl Drop for OwnedCoordinatorRun {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+fn assert_raw_delta(
+    before: &control::fixture::RawSnapshot,
+    after: &control::fixture::RawSnapshot,
+    writes: &[(Vec<u8>, Vec<u8>, i64)],
+    deletes: &[Vec<u8>],
+) {
+    use control::fixture::RawRecord;
+    assert_eq!(after.native_id, before.native_id);
+    let mut expected = before.records.clone();
+    for key in deletes {
+        assert!(expected.remove(key).is_some(), "deleted key must exist");
+    }
+    let commit = before.revision + 1;
+    for (key, value, lease) in writes {
+        let (create_revision, version) = match expected.get(key) {
+            Some(previous) => (previous.create_revision, previous.version + 1),
+            None => (commit, 1),
+        };
+        expected.insert(
+            key.clone(),
+            RawRecord {
+                key: key.clone(),
+                value: value.clone(),
+                create_revision,
+                mod_revision: commit,
+                version,
+                lease: *lease,
+            },
+        );
+    }
+    assert_eq!(after.revision, commit, "one committed revision");
+    for key in expected.keys().chain(after.records.keys()) {
+        if after.records.get(key) != expected.get(key) {
+            panic!(
+                "raw delta mismatch at {}: expected {:?}, got {:?}",
+                String::from_utf8_lossy(key),
+                expected.get(key),
+                after.records.get(key)
+            );
+        }
+    }
+    assert_eq!(after.records, expected, "complete raw image equality");
+}
+
 async fn parent_watchdog<F>(case: &'static str, secs: u64, body: F)
 where
     F: std::future::Future<Output = ()>,
@@ -193,6 +284,7 @@ async fn d03_r01_atomic_bootstrap_and_leader_election() {
             ControlError::NotInitialized
         );
 
+        let control_before_bootstrap = fixture.root().snapshot(b"/quervant/v1/control/").await;
         let left = fixture.endpoints(&fixture.pki.bootstrap);
         let right = fixture.endpoints(&fixture.pki.bootstrap);
         let (first, second) = tokio::join!(bootstrap_control(left), bootstrap_control(right));
@@ -200,6 +292,24 @@ async fn d03_r01_atomic_bootstrap_and_leader_election() {
             usize::from(first.is_ok()) + usize::from(second.is_ok()),
             1,
             "exactly one concurrent bootstrap wins"
+        );
+        let control_after_bootstrap = fixture.root().snapshot(b"/quervant/v1/control/").await;
+        assert_raw_delta(
+            &control_before_bootstrap,
+            &control_after_bootstrap,
+            &[
+                (
+                    b"/quervant/v1/control/term".to_vec(),
+                    qctl_record(1, fixture.native(), &0u64.to_be_bytes()),
+                    0,
+                ),
+                (
+                    b"/quervant/v1/control/state".to_vec(),
+                    qctl_record(2, fixture.native(), &[0u8; 18]),
+                    0,
+                ),
+            ],
+            &[],
         );
         assert_eq!(
             bootstrap_control(fixture.endpoints(&fixture.pki.bootstrap))
@@ -243,6 +353,7 @@ async fn d03_r01_atomic_bootstrap_and_leader_election() {
 
         let mut a = coordinator(&fixture, &fixture.pki.coord_a, 1);
         let mut b = coordinator(&fixture, &fixture.pki.coord_b, 2);
+        let control_before_election = fixture.root().snapshot(b"/quervant/v1/control/").await;
         let (ra, rb) = tokio::join!(a.tick(), b.tick());
         let a_won = matches!(ra, Ok(CoordinatorTick::Acquired { .. }));
         let b_won = matches!(rb, Ok(CoordinatorTick::Acquired { .. }));
@@ -259,6 +370,39 @@ async fn d03_r01_atomic_bootstrap_and_leader_election() {
             other => panic!("unexpected loser tick: {other:?}"),
         }
 
+        let control_after_election = fixture.root().snapshot(b"/quervant/v1/control/").await;
+        let winner_id = if a_won { 1u64 } else { 2u64 };
+        let leader_lease = control_after_election
+            .records
+            .get(b"/quervant/v1/control/leader".as_slice())
+            .expect("leader record")
+            .lease;
+        assert_raw_delta(
+            &control_before_election,
+            &control_after_election,
+            &[
+                (
+                    b"/quervant/v1/control/term".to_vec(),
+                    qctl_record(1, fixture.native(), &1u64.to_be_bytes()),
+                    0,
+                ),
+                (
+                    b"/quervant/v1/control/leader".to_vec(),
+                    qctl_record(
+                        3,
+                        fixture.native(),
+                        &[
+                            1u64.to_be_bytes(),
+                            winner_id.to_be_bytes(),
+                            u64::try_from(leader_lease).unwrap().to_be_bytes(),
+                        ]
+                        .concat(),
+                    ),
+                    leader_lease,
+                ),
+            ],
+            &[],
+        );
         let term = fixture
             .root()
             .exact(b"/quervant/v1/control/term")
@@ -278,25 +422,62 @@ async fn d03_r01_atomic_bootstrap_and_leader_election() {
             .expect("lease ttl");
         assert!(ttl > 0);
 
-        let before = fixture
-            .root()
-            .exact(b"/quervant/v1/control/state")
-            .await
-            .unwrap();
+        let control_before_stable = fixture.root().snapshot(b"/quervant/v1/control/").await;
         assert!(matches!(
             winner.tick().await.unwrap(),
             CoordinatorTick::Stable { .. }
         ));
-        let after = fixture
-            .root()
-            .exact(b"/quervant/v1/control/state")
-            .await
-            .unwrap();
-        assert_eq!(before.mod_revision, after.mod_revision);
+        let control_after_stable = fixture.root().snapshot(b"/quervant/v1/control/").await;
+        assert_eq!(
+            control_before_stable, control_after_stable,
+            "idle Stable writes nothing"
+        );
 
+        let control_before_resign = fixture.root().snapshot(b"/quervant/v1/control/").await;
         assert_eq!(winner.resign().await.unwrap(), ChangeOutcome::Changed);
+        let control_after_resign = fixture.root().snapshot(b"/quervant/v1/control/").await;
+        assert_raw_delta(
+            &control_before_resign,
+            &control_after_resign,
+            &[],
+            &[b"/quervant/v1/control/leader".to_vec()],
+        );
+        let control_before_reacquire = fixture.root().snapshot(b"/quervant/v1/control/").await;
         let acquired = loser.tick().await.unwrap();
         assert!(matches!(acquired, CoordinatorTick::Acquired { term } if term.get() >= 2));
+        let control_after_reacquire = fixture.root().snapshot(b"/quervant/v1/control/").await;
+        let loser_id = if a_won { 2u64 } else { 1u64 };
+        let lease = control_after_reacquire
+            .records
+            .get(b"/quervant/v1/control/leader".as_slice())
+            .expect("leader record")
+            .lease;
+        assert_raw_delta(
+            &control_before_reacquire,
+            &control_after_reacquire,
+            &[
+                (
+                    b"/quervant/v1/control/term".to_vec(),
+                    qctl_record(1, fixture.native(), &2u64.to_be_bytes()),
+                    0,
+                ),
+                (
+                    b"/quervant/v1/control/leader".to_vec(),
+                    qctl_record(
+                        3,
+                        fixture.native(),
+                        &[
+                            2u64.to_be_bytes(),
+                            loser_id.to_be_bytes(),
+                            u64::try_from(lease).unwrap().to_be_bytes(),
+                        ]
+                        .concat(),
+                    ),
+                    lease,
+                ),
+            ],
+            &[],
+        );
         assert!(matches!(
             winner
                 .configure_node(profile(1, 1, RoleMask::READER, 1, 0, 1))
@@ -677,13 +858,18 @@ async fn d03_r03_client_partition_and_automatic_coordinator_failover() {
             let cancel = cancel.clone();
             async move { b.run(cancel).await }
         });
+        let owned = OwnedCoordinatorRun::new(cancel, task);
 
         proxy.partition().await.expect("partition");
-        let a_tick = a.tick().await;
-        assert!(
-            a_tick.is_err(),
-            "partitioned coordinator must not renew or commit: {a_tick:?}"
-        );
+        match a.tick().await {
+            Err(
+                ControlError::Unavailable
+                | ControlError::Deadline
+                | ControlError::LeaseLost
+                | ControlError::LeaseUncertain,
+            ) => {}
+            other => panic!("unexpected partitioned tick: {other:?}"),
+        }
         // Successor acquires a strictly higher term automatically.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         loop {
@@ -724,12 +910,8 @@ async fn d03_r03_client_partition_and_automatic_coordinator_failover() {
             Err(ControlError::NotLeader | ControlError::LeaseLost)
         ));
 
-        cancel.cancel();
-        let joined = tokio::time::timeout(Duration::from_secs(12), task)
-            .await
-            .expect("run joined")
-            .expect("run task");
-        assert!(joined.is_ok(), "run returns a typed result on cancel");
+        assert!(!owned.is_finished(), "run still active before cancellation");
+        owned.stop().await.expect("R03 run join");
         proxy.stop().await.expect("proxy stop");
 
         fixture.finish().await;
