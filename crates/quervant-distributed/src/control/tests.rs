@@ -1929,6 +1929,75 @@ fn d03_u34_control_txn_bounds_and_key_policy() {
     };
     assert!(ok.validate().is_ok());
 
+    // The accepted contract rejects an empty write set or compare set.
+    assert_eq!(
+        ControlTxn {
+            compares: ok.compares.clone(),
+            writes: Vec::new(),
+        }
+        .validate()
+        .unwrap_err(),
+        ControlError::CorruptMetadata
+    );
+    assert_eq!(
+        ControlTxn {
+            compares: Vec::new(),
+            writes: ok.writes.clone(),
+        }
+        .validate()
+        .unwrap_err(),
+        ControlError::CorruptMetadata
+    );
+    // Four distinct writes exceed the accepted write bound.
+    let writes4 = ControlTxn {
+        compares: ok.compares.clone(),
+        writes: (0..4)
+            .map(|index| ControlWrite::Put {
+                key: format!("/quervant/v1/control/w{index}").into_bytes(),
+                value: vec![1],
+                lease: None,
+            })
+            .collect(),
+    };
+    assert_eq!(
+        writes4.validate().unwrap_err(),
+        ControlError::CorruptMetadata
+    );
+    // Value boundary and empty key.
+    let max_value = ControlTxn {
+        compares: ok.compares.clone(),
+        writes: vec![ControlWrite::Put {
+            key: b"/quervant/v1/control/state".to_vec(),
+            value: vec![0u8; 65_536],
+            lease: None,
+        }],
+    };
+    assert!(max_value.validate().is_ok());
+    let over_value = ControlTxn {
+        compares: ok.compares.clone(),
+        writes: vec![ControlWrite::Put {
+            key: b"/quervant/v1/control/state".to_vec(),
+            value: vec![0u8; 65_537],
+            lease: None,
+        }],
+    };
+    assert_eq!(
+        over_value.validate().unwrap_err(),
+        ControlError::CorruptMetadata
+    );
+    let empty_key = ControlTxn {
+        compares: ok.compares.clone(),
+        writes: vec![ControlWrite::Put {
+            key: Vec::new(),
+            value: vec![1],
+            lease: None,
+        }],
+    };
+    assert_eq!(
+        empty_key.validate().unwrap_err(),
+        ControlError::CorruptMetadata
+    );
+
     let too_many = ControlTxn {
         compares: (0..=MAX_CONTROL_COMPARES)
             .map(|index| {
@@ -6159,6 +6228,121 @@ async fn d03_f2_u05_store_range_admission() {
                     ..pair.clone()
                 }],
                 more: false,
+            },
+            Some(ControlError::CorruptMetadata),
+        ),
+        (
+            RangeReply {
+                native_cluster_id: NATIVE,
+                revision,
+                pairs: vec![KvPair {
+                    key: b"/quervant/v1/control/other".to_vec(),
+                    ..pair.clone()
+                }],
+                more: false,
+            },
+            Some(ControlError::CorruptMetadata),
+        ),
+        (
+            RangeReply {
+                native_cluster_id: NATIVE,
+                revision,
+                pairs: vec![pair.clone(), pair.clone()],
+                more: false,
+            },
+            Some(ControlError::CorruptMetadata),
+        ),
+        (
+            RangeReply {
+                native_cluster_id: NATIVE,
+                revision: revision - 1,
+                pairs: vec![KvPair {
+                    mod_revision: revision - 1,
+                    ..pair.clone()
+                }],
+                more: false,
+            },
+            Some(ControlError::CorruptMetadata),
+        ),
+        (
+            RangeReply {
+                native_cluster_id: NATIVE,
+                revision,
+                pairs: vec![KvPair {
+                    create_revision: 0,
+                    ..pair.clone()
+                }],
+                more: false,
+            },
+            Some(ControlError::CorruptMetadata),
+        ),
+        (
+            RangeReply {
+                native_cluster_id: NATIVE,
+                revision,
+                pairs: vec![KvPair {
+                    create_revision: revision,
+                    mod_revision: revision - 1,
+                    ..pair.clone()
+                }],
+                more: false,
+            },
+            Some(ControlError::CorruptMetadata),
+        ),
+        (
+            RangeReply {
+                native_cluster_id: NATIVE,
+                revision,
+                pairs: vec![KvPair {
+                    version: 0,
+                    ..pair.clone()
+                }],
+                more: false,
+            },
+            Some(ControlError::CorruptMetadata),
+        ),
+        (
+            RangeReply {
+                native_cluster_id: NATIVE,
+                revision,
+                pairs: vec![KvPair {
+                    lease: -1,
+                    ..pair.clone()
+                }],
+                more: false,
+            },
+            Some(ControlError::CorruptMetadata),
+        ),
+        (
+            RangeReply {
+                native_cluster_id: NATIVE,
+                revision,
+                pairs: vec![KvPair {
+                    value: vec![0u8; 65_537],
+                    ..pair.clone()
+                }],
+                more: false,
+            },
+            Some(ControlError::CorruptMetadata),
+        ),
+        (
+            RangeReply {
+                native_cluster_id: NATIVE,
+                revision,
+                pairs: vec![KvPair {
+                    key: Vec::new(),
+                    ..pair.clone()
+                }],
+                more: false,
+            },
+            Some(ControlError::CorruptMetadata),
+        ),
+        (
+            RangeReply {
+                native_cluster_id: NATIVE,
+                revision,
+                pairs: vec![pair.clone()],
+                more: true,
             },
             Some(ControlError::CorruptMetadata),
         ),
@@ -10925,5 +11109,78 @@ async fn d03_f5_command_ownership() {
         txn_invocations(&connector),
         txns,
         "no retry after ambiguity"
+    );
+}
+
+// F5 — ownership for Resign, Leave and Register ambiguity.
+#[tokio::test(start_paused = true)]
+async fn d03_f5_ownership_resign_leave_register() {
+    let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
+    connector
+        .script()
+        .push(ScriptInvocation::AnyTxn, ScriptAction::TxnApplyThenError);
+    assert_eq!(
+        coord.resign().await.unwrap_err(),
+        ControlError::AmbiguousWrite
+    );
+    let txns = txn_invocations(&connector);
+    assert_eq!(coord.resign().await.unwrap_err(), ControlError::NotLeader);
+    assert_eq!(txn_invocations(&connector), txns);
+    assert!(
+        connector
+            .model
+            .lock()
+            .unwrap()
+            .current(&leader_key())
+            .is_none()
+    );
+
+    let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
+    coord
+        .configure_node(profile(1, 1, RoleMask::READER, 2, 0, 1))
+        .await
+        .unwrap();
+    let mut node = NodeDriver::new(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::READER),
+    );
+    node.tick().await.unwrap();
+    connector.script().push(
+        ScriptInvocation::AnyTxn,
+        ScriptAction::KvFailure(KvFailure::Unavailable),
+    );
+    assert_eq!(
+        node.leave().await.unwrap_err(),
+        ControlError::AmbiguousWrite
+    );
+    let txns = txn_invocations(&connector);
+    assert_eq!(node.leave().await.unwrap_err(), ControlError::LeaseLost);
+    assert_eq!(txn_invocations(&connector), txns);
+
+    let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
+    coord
+        .configure_node(profile(1, 1, RoleMask::READER, 2, 0, 1))
+        .await
+        .unwrap();
+    let mut node = NodeDriver::new(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::READER),
+    );
+    connector
+        .script()
+        .push(ScriptInvocation::AnyTxn, ScriptAction::TxnApplyThenError);
+    assert_eq!(node.tick().await.unwrap_err(), ControlError::AmbiguousWrite);
+    let txns = txn_invocations(&connector);
+    assert_eq!(node.leave().await.unwrap_err(), ControlError::LeaseLost);
+    assert_eq!(txn_invocations(&connector), txns);
+    assert!(
+        connector
+            .model
+            .lock()
+            .unwrap()
+            .current(&live_key(NodeId::new(1).unwrap()))
+            .is_some()
     );
 }
