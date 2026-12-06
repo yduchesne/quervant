@@ -2906,6 +2906,7 @@ async fn d03_u08_desired_fence_full_compare_set() {
         advert(RoleMask::BOTH),
     );
     node.tick().await.unwrap();
+    let base = model.lock().unwrap().clone();
     assert_eq!(
         coord
             .set_node_mode(NodeId::new(1).unwrap(), NodeMode::Draining)
@@ -2948,10 +2949,20 @@ async fn d03_u08_desired_fence_full_compare_set() {
         ControlWrite::Put { key, lease: None, .. } if key == b"/quervant/v1/control/state"
     ));
 
-    let base = model.lock().unwrap().clone();
+    let before = model_image(&base);
+    let writes = [(state_key(), qctl(2, NATIVE, &f6_state(
+        3, 1, &[f6_profile(1, 1, 3, 2, 2, 1, 2), f6_profile(2, 2, 3, 2, 2, 1, 1)], None)), 0)];
+    let expected = f6_desired_spec(&before, &[1, 2], &writes);
+    assert_eq!(spec, expected);
+    let mut replay = base.clone();
+    assert!(replay.txn(&expected).unwrap().succeeded);
+    let replay_image = model_image(&replay);
+    assert_delta_image(&before, &replay_image, &writes, &[]);
+    assert_eq!(replay_image, model_image(&model.lock().unwrap()));
     let check = |mutate: &dyn Fn(&mut Model)| {
         let mut candidate = base.clone();
         mutate(&mut candidate);
+        let full_before = model_image(&candidate);
         let revision = candidate.revision;
         let state_revision = candidate
             .current(b"/quervant/v1/control/state")
@@ -2972,6 +2983,7 @@ async fn d03_u08_desired_fence_full_compare_set() {
             state_revision,
             "state is untouched by a failed compare"
         );
+        assert_eq!(model_image(&candidate), full_before);
     };
     let at = base.revision + 1;
     check(&|m| m.put_at(at, b"/quervant/v1/catalog/meta".to_vec(), vec![1], 0));
@@ -3017,7 +3029,9 @@ async fn d03_u08_desired_fence_full_compare_set() {
         vec![6],
         0,
     );
+    let full_before = model_image(&candidate);
     assert!(!candidate.txn(&spec_absent).unwrap().succeeded);
+    assert_eq!(model_image(&candidate), full_before);
 }
 
 // U13 — pinned snapshot never falls back to a newer revision.
@@ -6765,9 +6779,13 @@ async fn d03_f2_u09_guard_races_and_pinning() {
         .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
         .await
         .unwrap();
+    let saved = connector.model.lock().unwrap().clone();
+    let before = model_image(&saved);
+    let writes = [(state_key(), qctl(2, NATIVE, &f4_state_tail(2, 1, 2, None)), 0)];
+    let expected = f6_desired_spec(&before, &[1], &writes);
     let script = connector.script();
     script.push(
-        ScriptInvocation::AnyTxn,
+        ScriptInvocation::Txn(expected.clone()),
         ScriptAction::BeforeTxn(Box::new(|model| {
             let key = state_key();
             let at = model.revision + 1;
@@ -6792,12 +6810,12 @@ async fn d03_f2_u09_guard_races_and_pinning() {
     assert!(!reply.succeeded);
     assert_ne!(pre, external);
     assert_eq!(pre.0 + 1, external.0);
-    // The exact prepared spec succeeds on the untouched pre-state model.
-    let mut model = connector.model.lock().unwrap().clone();
-    // Restore the pre-state by using a model built from the same seed path would
-    // be ideal; instead the witness proves the store observed a real false compare.
-    let _ = &mut model;
-    let _ = spec;
+    assert_eq!(spec, expected);
+    assert_eq!(pre, before);
+    assert_eq!(external, model_image(&connector.model.lock().unwrap()));
+    let mut replay = saved;
+    assert!(replay.txn(&expected).unwrap().succeeded);
+    assert_delta_image(&before, &model_image(&replay), &writes, &[]);
     // Next operation works after the bounded exact recheck.
     assert_eq!(
         coord
@@ -6806,6 +6824,7 @@ async fn d03_f2_u09_guard_races_and_pinning() {
             .unwrap(),
         ChangeOutcome::Changed
     );
+    assert_delta_image(&external, &model_image(&connector.model.lock().unwrap()), &writes, &[]);
     // Captured pinned range is unaffected by a later external mutation.
     let backend = connector.connect(0, deadline()).await.unwrap();
     let mut store = Store::new(backend, cid(), NATIVE);
@@ -8404,6 +8423,11 @@ async fn d03_f3_u09_guard_isolation_and_pinning() {
     coord.tick().await.unwrap();
     coord.tick().await.unwrap();
     let pre = model.lock().unwrap().clone();
+    let before = model_image(&pre);
+    let writes = [(state_key(), qctl(2, NATIVE, &f6_state(
+        6, 1, &[f6_profile(1, 1, 3, 2, 2, 1, 2), f6_profile(2, 2, 1, 2, 0, 1, 1)],
+        Some(f4_managed_tail(Some((1, 1, 4)), &[(1, 1, 5, 1)])))), 0)];
+    let expected = f6_desired_spec(&before, &[1, 2], &writes);
     coord
         .set_node_mode(NodeId::new(1).unwrap(), NodeMode::Draining)
         .await
@@ -8417,10 +8441,14 @@ async fn d03_f3_u09_guard_isolation_and_pinning() {
             _ => None,
         })
         .expect("desired spec");
+    assert_eq!(spec, expected);
+    assert!(spec.compares.iter().all(|compare| pre.compare_holds(compare)));
     let mut replay = pre.clone();
     let reply = replay.txn(&spec).unwrap();
     assert!(reply.succeeded, "untouched pre-state replay succeeds");
     assert_eq!(replay.revision, pre.revision + 1);
+    assert_delta_image(&before, &model_image(&replay), &writes, &[]);
+    assert_eq!(model_image(&replay), model_image(&model.lock().unwrap()));
     println!("\nD03_F6_CASE GUARD-positive PASS");
 
     fn changed(mut model: Model, mutate: impl FnOnce(&mut Model)) -> Model {
@@ -8751,6 +8779,21 @@ fn f6_election_writes(term: u64, coordinator: u64, lease: i64) -> Vec<(Vec<u8>, 
             lease,
         ),
     ]
+}
+
+fn f6_desired_spec(before: &Image, nodes: &[u64], writes: &[(Vec<u8>, Vec<u8>, i64)]) -> ControlTxn {
+    let mut compares = [
+        f4_guard_mv(before, &meta_key()),
+        f4_guard_mv(before, &term_key()),
+        f4_guard_mv(before, &state_key()),
+        f4_guard_mv_lease(before, &leader_key()),
+    ].concat();
+    for &node in nodes {
+        let id = NodeId::new(node).unwrap();
+        compares.extend(f4_guard_mod(before, &epoch_key(id)));
+        compares.extend(f4_guard_live(before, &live_key(id)));
+    }
+    f4_expected(compares, writes, &[])
 }
 
 fn f6_election_spec(before: &Image, term: u64, coordinator: u64, lease: i64) -> ControlTxn {
@@ -11528,8 +11571,12 @@ async fn d03_f6_guard_driver_races() {
         .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
         .await
         .unwrap();
+    let saved = model.lock().unwrap().clone();
+    let before = model_image(&saved);
+    let writes = [(state_key(), qctl(2, NATIVE, &f4_state_tail(2, 1, 2, None)), 0)];
+    let expected = f6_desired_spec(&before, &[1], &writes);
     connector.script().push(
-        ScriptInvocation::AnyTxn,
+        ScriptInvocation::Txn(expected.clone()),
         ScriptAction::BeforeTxn(Box::new(|model| {
             let at = model.revision + 1;
             model.revision = at;
@@ -11549,69 +11596,54 @@ async fn d03_f6_guard_driver_races() {
             .unwrap_err(),
         ControlError::Conflict
     );
-    assert_eq!(
-        coord
-            .set_node_mode(NodeId::new(1).unwrap(), NodeMode::Draining)
-            .await
-            .unwrap(),
-        ChangeOutcome::Changed
-    );
+    let (spec, pre, external, reply) = connector.race_witness().expect("race witness");
+    assert_eq!(spec, expected);
+    assert_eq!(pre, before);
+    assert!(!reply.succeeded);
+    assert_eq!(external, model_image(&model.lock().unwrap()));
+    let mut replay = saved;
+    assert!(replay.txn(&expected).unwrap().succeeded);
+    assert_delta_image(&before, &model_image(&replay), &writes, &[]);
+    assert_eq!(coord.set_node_mode(NodeId::new(1).unwrap(), NodeMode::Draining).await.unwrap(), ChangeOutcome::Changed);
+    assert_delta_image(&external, &model_image(&model.lock().unwrap()), &writes, &[]);
+    connector.script().assert_done();
     println!("\nD03_F6_CASE GUARD-driver-race PASS");
 
-    // A competing same-id registration is Busy with no grant; the old handle
-    // loses proof only after expiry and the new incarnation refuses its token.
-    let (model, _seed) = model_with_catalog(1);
-    let connector = FakeConnector::new(model.clone());
-    bootstrap(&connector).await;
-    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
-    coord.tick().await.unwrap();
-    coord
-        .configure_node(profile(1, 1, RoleMask::READER, 2, 0, 1))
-        .await
-        .unwrap();
-    let mut old = NodeDriver::new(
-        connector.clone(),
-        NodeId::new(1).unwrap(),
-        advert(RoleMask::READER),
-    );
-    old.tick().await.unwrap();
-    let grants = grant_invocations(&connector);
-    let mut contender = NodeDriver::new(
-        connector.clone(),
-        NodeId::new(1).unwrap(),
-        advert(RoleMask::READER),
-    );
-    assert!(matches!(contender.tick().await.unwrap(), NodeTick::Busy));
-    assert_eq!(grant_invocations(&connector), grants, "no second grant");
-    let lease = model
-        .lock()
-        .unwrap()
-        .current(&live_key(NodeId::new(1).unwrap()))
-        .unwrap()
-        .lease;
-    model.lock().unwrap().expire(lease);
-    assert_eq!(old.tick().await.unwrap_err(), ControlError::LeaseLost);
-    let mut fresh = NodeDriver::new(
-        connector.clone(),
-        NodeId::new(1).unwrap(),
-        advert(RoleMask::READER),
-    );
-    assert!(matches!(
-        fresh.tick().await.unwrap(),
-        NodeTick::Registered { incarnation } if incarnation.get() == 2
-    ));
-    let stale = ReportRequest::new(
-        id1(),
-        0,
-        AssignmentRevision::new(1).unwrap(),
-        Incarnation::new(1).unwrap(),
-        ReaderReport::Released,
-    )
-    .unwrap();
-    assert_eq!(
-        fresh.report(stale).await.unwrap_err(),
-        ControlError::StaleAssignment
-    );
+    // Independent old-handle report and leave tests, with an actual token.
+    for leave in [false, true] {
+        let (model, _seed) = model_with_catalog(1);
+        let connector = FakeConnector::new(model.clone());
+        bootstrap(&connector).await;
+        let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+        assert!(matches!(coord.tick().await.unwrap(), CoordinatorTick::Acquired { term } if term.get() == 1));
+        assert_eq!(coord.configure_node(profile(1, 1, RoleMask::READER, 2, 0, 1)).await.unwrap(), ChangeOutcome::Changed);
+        assert_eq!(coord.manage_index(id1(), policy_one()).await.unwrap(), ChangeOutcome::Changed);
+        let mut old = NodeDriver::new(connector.clone(), NodeId::new(1).unwrap(), advert(RoleMask::READER));
+        assert!(matches!(old.tick().await.unwrap(), NodeTick::Registered { incarnation } if incarnation.get() == 1));
+        assert!(matches!(coord.tick().await.unwrap(), CoordinatorTick::Changed { state_revision, .. } if state_revision.get() == 3));
+        let before = model_image(&model.lock().unwrap());
+        let grants = grant_invocations(&connector);
+        let txns = txn_invocations(&connector);
+        let mut contender = NodeDriver::new(connector.clone(), NodeId::new(1).unwrap(), advert(RoleMask::READER));
+        assert_eq!(contender.tick().await.unwrap(), NodeTick::Busy);
+        assert_eq!(grant_invocations(&connector), grants);
+        assert_eq!(txn_invocations(&connector), txns);
+        assert_eq!(model_image(&model.lock().unwrap()), before);
+        model.lock().unwrap().expire(101);
+        let expired = model_image(&model.lock().unwrap());
+        assert_delta_image(&before, &expired, &[], &[live_key(NodeId::new(1).unwrap())]);
+        let stale = ReportRequest::new(id1(), 0, AssignmentRevision::new(3).unwrap(), Incarnation::new(1).unwrap(), ReaderReport::Bootstrapping).unwrap();
+        let result = if leave { old.leave().await } else { old.report(stale).await };
+        assert_eq!(result.unwrap_err(), ControlError::LeaseLost);
+        assert_eq!(txn_invocations(&connector), txns);
+        assert_eq!(model_image(&model.lock().unwrap()), expired);
+        assert!(matches!(contender.tick().await.unwrap(), NodeTick::Registered { incarnation } if incarnation.get() == 2));
+        let successor = model_image(&model.lock().unwrap());
+        assert_eq!(grant_invocations(&connector), grants + 1);
+        assert_eq!(contender.report(stale).await.unwrap_err(), ControlError::StaleAssignment);
+        assert_eq!(txn_invocations(&connector), txns + 1);
+        assert_eq!(model_image(&model.lock().unwrap()), successor);
+    }
     println!("\nD03_F6_CASE GUARD-node-race PASS");
 
     // Successor term2 invalidates the old desired spec; the old active handle
@@ -11625,11 +11657,13 @@ async fn d03_f6_guard_driver_races() {
         .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
         .await
         .unwrap();
-    coord
-        .set_node_mode(NodeId::new(1).unwrap(), NodeMode::Draining)
-        .await
-        .unwrap();
-    let old_spec = f4_last_spec(&connector);
+    let saved = model.lock().unwrap().clone();
+    let before = model_image(&saved);
+    let writes = [(state_key(), qctl(2, NATIVE, &f4_state_tail(2, 1, 2, None)), 0)];
+    let old_spec = f6_desired_spec(&before, &[1], &writes);
+    let mut valid_replay = saved;
+    assert!(valid_replay.txn(&old_spec).unwrap().succeeded);
+    assert_delta_image(&before, &model_image(&valid_replay), &writes, &[]);
     let lease = model.lock().unwrap().current(&leader_key()).unwrap().lease;
     model.lock().unwrap().expire(lease);
     let mut successor = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
@@ -11637,6 +11671,9 @@ async fn d03_f6_guard_driver_races() {
         successor.tick().await.unwrap(),
         CoordinatorTick::Acquired { term } if term.get() == 2
     ));
+    let successor_image = model_image(&model.lock().unwrap());
+    assert_eq!(successor_image.1[&state_key()], before.1[&state_key()]);
+    let txns = txn_invocations(&connector);
     assert_eq!(
         coord
             .configure_node(profile(2, 2, RoleMask::READER, 1, 0, 1))
@@ -11645,7 +11682,12 @@ async fn d03_f6_guard_driver_races() {
         ControlError::NotLeader
     );
     let mut replay = model.lock().unwrap().clone();
+    assert_eq!(txn_invocations(&connector), txns);
+    assert_eq!(model_image(&model.lock().unwrap()), successor_image);
+    assert!(!replay.compare_holds(&old_spec.compares[2]));
+    assert!(!replay.compare_holds(&old_spec.compares[6]));
     assert!(!replay.txn(&old_spec).unwrap().succeeded);
+    assert_eq!(model_image(&replay), successor_image);
     println!("\nD03_F6_CASE GUARD-successor PASS");
 }
 
