@@ -2256,7 +2256,7 @@ async fn d03_r05_node_incarnation_schema_and_tombstone_reconcile() {
         assert!(renamed.managed()[0].catalog_current());
         assert_eq!(reader_assignment(&fixture, 0, 1).await, token2);
         assert_eq!(renamed.managed()[0].shards()[0].readers()[0].observed(),
-            ObservedReader::Ready { generation: 8, manifest_digest: [0x72; 32] });
+            ObservedReader::ReportedReady { generation: 8, manifest_digest: [0x72; 32] });
         let catalog_view = catalog.view().await.unwrap();
         let entry = catalog.get_by_id(&catalog_view, index).await.unwrap().expect("renamed entry");
         assert_eq!(entry.metadata().name(), &name("gamma"));
