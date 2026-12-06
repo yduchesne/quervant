@@ -588,7 +588,9 @@ async fn literal_command_vectors() {
     let vkey = live_key(NodeId::new(1).unwrap());
 
     let bootstrap_before = model_image(&model.lock().unwrap());
-    super::super::driver::bootstrap_with(&connector).await.unwrap();
+    super::super::driver::bootstrap_with(&connector)
+        .await
+        .unwrap();
     assert_step(
         &connector,
         &bootstrap_before,

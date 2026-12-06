@@ -96,8 +96,7 @@ async fn verify_bridge_admission(fault: BridgeFault) {
                 schema_body.extend_from_slice(&CID_BYTES);
                 schema_body.extend_from_slice(&1u64.to_be_bytes());
                 schema_body.extend_from_slice(&1u64.to_be_bytes());
-                schema_body
-                    .extend_from_slice(&u32::try_from(bytes.len()).unwrap().to_be_bytes());
+                schema_body.extend_from_slice(&u32::try_from(bytes.len()).unwrap().to_be_bytes());
                 schema_body.extend_from_slice(&bytes);
                 schema_body.extend_from_slice(&sha);
                 // Both seeded records were written at the same synthetic

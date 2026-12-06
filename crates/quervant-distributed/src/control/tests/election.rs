@@ -285,13 +285,19 @@ async fn sticky_connect_and_bootstrap() {
         ScriptAction::ControlError(ControlError::Unavailable),
     );
     assert_eq!(
-        super::super::driver::bootstrap_with(&connector).await.unwrap_err(),
+        super::super::driver::bootstrap_with(&connector)
+            .await
+            .unwrap_err(),
         ControlError::Unavailable
     );
     assert_eq!(connector.connects(), vec![0], "no same-operation fallback");
     assert_eq!(connect_invocations(&connector), 1);
     assert_eq!(txn_invocations(&connector), 0);
-    assert!(super::super::driver::bootstrap_with(&connector).await.is_ok());
+    assert!(
+        super::super::driver::bootstrap_with(&connector)
+            .await
+            .is_ok()
+    );
 
     let mut reader = super::super::driver::ControlDriver::new(connector.clone());
     connector.script().push(
@@ -335,7 +341,9 @@ async fn verify_bootstrap_presend(fault: KvFailure, expected: ControlError) {
         ScriptAction::KvFailure(fault),
     );
     assert_eq!(
-        super::super::driver::bootstrap_with(&connector).await.unwrap_err(),
+        super::super::driver::bootstrap_with(&connector)
+            .await
+            .unwrap_err(),
         expected
     );
     assert_eq!(txn_invocations(&connector), 0);
@@ -371,7 +379,9 @@ async fn bootstrap_presend_deadline() {
         ScriptAction::Delay(d, Box::new(ScriptAction::Delegate)),
     );
     assert_eq!(
-        super::super::driver::bootstrap_with(&connector).await.unwrap_err(),
+        super::super::driver::bootstrap_with(&connector)
+            .await
+            .unwrap_err(),
         ControlError::Deadline
     );
     assert_eq!(tokio::time::Instant::now(), d);
@@ -415,7 +425,9 @@ async fn verify_bootstrap_confirmation_failure(late: bool) {
         },
     );
     assert_eq!(
-        super::super::driver::bootstrap_with(&connector).await.unwrap_err(),
+        super::super::driver::bootstrap_with(&connector)
+            .await
+            .unwrap_err(),
         ControlError::AmbiguousWrite
     );
     if late {

@@ -555,15 +555,15 @@ async fn reader_assignment(
     )
 }
 
-#[path = "control/scenarios/bootstrap.rs"]
-mod bootstrap;
-#[path = "control/scenarios/placement.rs"]
-mod placement;
-#[path = "control/scenarios/failover.rs"]
-mod failover;
-#[path = "control/scenarios/quorum.rs"]
-mod quorum;
-#[path = "control/scenarios/membership.rs"]
-mod membership;
 #[path = "control/scenarios/authentication.rs"]
 mod authentication;
+#[path = "control/scenarios/bootstrap.rs"]
+mod bootstrap;
+#[path = "control/scenarios/failover.rs"]
+mod failover;
+#[path = "control/scenarios/membership.rs"]
+mod membership;
+#[path = "control/scenarios/placement.rs"]
+mod placement;
+#[path = "control/scenarios/quorum.rs"]
+mod quorum;

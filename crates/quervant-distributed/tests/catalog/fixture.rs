@@ -879,8 +879,15 @@ impl EtcdFixture {
         assert_eq!(self.child.as_ref().and_then(|child| child.id()), Some(pid));
         assert!(self.stderr_task.is_some());
         if self.run_ordinal > 1 {
-            assert!(self.last_reaped_pid.is_some(), "restart requires prior reap");
-            assert_ne!(Some(pid), self.last_reaped_pid, "restart must use a new pid");
+            assert!(
+                self.last_reaped_pid.is_some(),
+                "restart requires prior reap"
+            );
+            assert_ne!(
+                Some(pid),
+                self.last_reaped_pid,
+                "restart must use a new pid"
+            );
         } else {
             assert!(self.last_reaped_pid.is_none());
         }
@@ -964,7 +971,10 @@ impl EtcdFixture {
         self.stop_owned().await;
         assert!(self.child.is_none(), "finish requires no live child");
         assert!(self.child_pid.is_none(), "finish requires a cleared pid");
-        assert!(self.last_reaped_pid.is_some(), "finish requires checked reaping");
+        assert!(
+            self.last_reaped_pid.is_some(),
+            "finish requires checked reaping"
+        );
         assert!(
             self.stderr_task.is_none(),
             "finish requires a joined drain task"

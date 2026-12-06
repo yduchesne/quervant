@@ -768,13 +768,17 @@ async fn verify_guard_rejects(mutation: GuardMutation) {
         .filter(|(_, compare)| !candidate.compare_holds(compare))
         .map(|(index, _)| index)
         .collect();
-    assert_eq!(
-        failed, expected_indices,
-        "{mutation:?} exact discriminator"
-    );
+    assert_eq!(failed, expected_indices, "{mutation:?} exact discriminator");
     let reply = candidate.txn(&spec).unwrap();
-    assert!(!reply.succeeded, "{mutation:?} must fail the prepared guard");
-    assert_eq!(model_image(&candidate), before, "{mutation:?} writes nothing");
+    assert!(
+        !reply.succeeded,
+        "{mutation:?} must fail the prepared guard"
+    );
+    assert_eq!(
+        model_image(&candidate),
+        before,
+        "{mutation:?} writes nothing"
+    );
 }
 
 #[tokio::test]
@@ -851,4 +855,3 @@ async fn guard_rejects_epoch2_present() {
 async fn guard_rejects_live2_present() {
     verify_guard_rejects(GuardMutation::Live2Present).await;
 }
-

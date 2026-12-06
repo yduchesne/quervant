@@ -392,6 +392,13 @@ class StandardWorkflowContractTests(unittest.TestCase):
         self.assertIn("QUERVANT_D03_REAL_ETCD=1", runner)
         self.assertIn("--test catalog_etcd", runner)
         self.assertIn("--test control_etcd", runner)
+        # Both opt-in suites are explicitly selected, serially, catalog first.
+        self.assertEqual(runner.count("-- --ignored --test-threads=1"), 2)
+        self.assertLess(
+            runner.index("--test catalog_etcd"),
+            runner.index("--test control_etcd"),
+            "coordinator integration must run after the catalog suite",
+        )
         self.assertNotIn("--skip", runner)
         self.assertNotIn("validate_log", runner)
         self.assertNotIn("validate-control-log", runner)
@@ -410,6 +417,17 @@ class StandardWorkflowContractTests(unittest.TestCase):
         self.assertIn("--max-time 120", installer)
         self.assertIn(' [ ! -L "$dest" ]'.strip(), installer)
         self.assertIn("must be empty", installer)
+
+    def test_distributed_runner_runs_ordinary_suites_then_real_etcd(self) -> None:
+        runner = (ROOT / "tests" / "distributed" / "run.sh").read_text(encoding="utf-8")
+        self.assertIn("set -euo pipefail", runner)
+        self.assertIn("cargo fetch --locked", runner)
+        self.assertIn('export PROTOC="$(python3 tests/etcd/protoc-path.py)"', runner)
+        ordinary = runner.index("cargo test --locked -p quervant-distributed --all-targets --all-features")
+        real = runner.index("bash tests/etcd/run.sh")
+        self.assertLess(ordinary, real, "real etcd suites run after ordinary tests")
+        self.assertNotIn("continue-on-error", runner)
+        self.assertNotIn("--skip", runner)
 
 
 if __name__ == "__main__":

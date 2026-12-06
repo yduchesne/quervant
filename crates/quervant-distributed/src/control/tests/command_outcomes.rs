@@ -45,8 +45,7 @@ async fn verify(cmd: Cmd, outcome: Outcome) {
     let vkey = live_key(NodeId::new(1).unwrap());
     let (model, _seed) = model_with_catalog(1);
     let connector = FakeConnector::new(model.clone());
-    let mut coord =
-        CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
     let mut node = NodeDriver::new(
         connector.clone(),
         NodeId::new(1).unwrap(),
@@ -77,7 +76,10 @@ async fn verify(cmd: Cmd, outcome: Outcome) {
     assert_eq!(seed_image.0, 2);
     assert_eq!(lease_image(), (100, vec![]));
     if !matches!(cmd, Cmd::Bootstrap) {
-        assert_eq!(super::super::driver::bootstrap_with(&connector).await, Ok(()));
+        assert_eq!(
+            super::super::driver::bootstrap_with(&connector).await,
+            Ok(())
+        );
         assert_delta_image(
             &seed_image,
             &image(),
@@ -109,12 +111,7 @@ async fn verify(cmd: Cmd, outcome: Outcome) {
     }
     if matches!(
         cmd,
-        Cmd::Manage
-            | Cmd::Scheduler
-            | Cmd::SetMode
-            | Cmd::Register
-            | Cmd::Report
-            | Cmd::Leave
+        Cmd::Manage | Cmd::Scheduler | Cmd::SetMode | Cmd::Register | Cmd::Report | Cmd::Leave
     ) {
         let pre = image();
         assert_eq!(
@@ -197,12 +194,7 @@ async fn verify(cmd: Cmd, outcome: Outcome) {
                     qctl(
                         2,
                         NATIVE,
-                        &f4_state_tail(
-                            seq,
-                            1,
-                            1,
-                            Some(f4_managed_tail(Some((1, 1, 3)), &readers)),
-                        ),
+                        &f4_state_tail(seq, 1, 1, Some(f4_managed_tail(Some((1, 1, 3)), &readers))),
                     ),
                     0,
                 )],
@@ -224,9 +216,7 @@ async fn verify(cmd: Cmd, outcome: Outcome) {
     let before_leases = lease_image();
     let expected_leases = match cmd {
         Cmd::Bootstrap | Cmd::Elect => (100, vec![]),
-        Cmd::Scheduler | Cmd::Report | Cmd::Leave => {
-            (102, vec![(100, true, 15), (101, true, 15)])
-        }
+        Cmd::Scheduler | Cmd::Report | Cmd::Leave => (102, vec![(100, true, 15), (101, true, 15)]),
         _ => (101, vec![(100, true, 15)]),
     };
     assert_eq!(before_leases, expected_leases);

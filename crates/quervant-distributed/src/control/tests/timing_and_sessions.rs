@@ -392,7 +392,9 @@ async fn absolute_budget_and_invocation() {
         ),
     );
     assert_eq!(
-        super::super::driver::bootstrap_with(&connector).await.unwrap_err(),
+        super::super::driver::bootstrap_with(&connector)
+            .await
+            .unwrap_err(),
         ControlError::Deadline
     );
     assert_eq!(txn_invocations(&connector), 0);
@@ -406,7 +408,11 @@ async fn absolute_budget_and_invocation() {
             Box::new(ScriptAction::Delegate),
         ),
     );
-    assert!(super::super::driver::bootstrap_with(&connector).await.is_ok());
+    assert!(
+        super::super::driver::bootstrap_with(&connector)
+            .await
+            .is_ok()
+    );
 
     // Expired local proof before entry: no backend call.
     let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
@@ -880,7 +886,9 @@ async fn seam_actions_and_connector_deadline() {
     let (model, _seed) = model_with_catalog(1);
     let connector = FakeConnector::new(model);
     let start = tokio::time::Instant::now();
-    super::super::driver::bootstrap_with(&connector).await.unwrap();
+    super::super::driver::bootstrap_with(&connector)
+        .await
+        .unwrap();
     let (_, captured) = *connector.connect_deadlines().last().unwrap();
     assert!(captured <= start + Duration::from_secs(3));
 
@@ -1082,7 +1090,9 @@ async fn verify_run_recovers(case: RunFailure) {
     assert_eq!(connect_invocations(&connector), expected_first_connects + 1);
     let next = model_image(&model.lock().unwrap());
     let acquire = match case {
-        RunFailure::SnapshotExpired | RunFailure::Unavailable | RunFailure::Deadline => Some((1, 100)),
+        RunFailure::SnapshotExpired | RunFailure::Unavailable | RunFailure::Deadline => {
+            Some((1, 100))
+        }
         RunFailure::NotLeader => Some((2, 101)),
         _ => None,
     };
@@ -1195,11 +1205,17 @@ async fn endpoint_rotation_and_deadlines() {
         ScriptAction::ControlError(ControlError::Unavailable),
     );
     assert_eq!(
-        super::super::driver::bootstrap_with(&connector).await.unwrap_err(),
+        super::super::driver::bootstrap_with(&connector)
+            .await
+            .unwrap_err(),
         ControlError::Unavailable
     );
     assert_eq!(connector.connects(), vec![0]);
-    assert!(super::super::driver::bootstrap_with(&connector).await.is_ok());
+    assert!(
+        super::super::driver::bootstrap_with(&connector)
+            .await
+            .is_ok()
+    );
 
     // Successful election on endpoint 0; transport failure rotates only the next op.
     let (model, _seed) = model_with_catalog(1);

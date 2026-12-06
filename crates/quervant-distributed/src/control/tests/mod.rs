@@ -1086,7 +1086,6 @@ fn policy_one() -> PlacementPolicy {
 // U01 — identity, profile and policy bounds.
 // ===========================================================================
 
-
 // ===========================================================================
 // U02 — literal codec vectors and corruption.
 // ===========================================================================
@@ -1099,7 +1098,6 @@ const EPOCH1: &str = "5143544c00010400000000282121212121212121212121212121212101
 const LIVE1: &str = "5143544c000105000000003e2121212121212121212121212121212101020304050607080000000000000001000000000000000100000000000000650000000000000000030001000000b65a9880d262e68b8c279de13e02b61dff8277fd4f3a8692bcf266cd05252e93";
 const LIVE_READY: &str = "5143544c000105000000007b212121212121212121212121212121210102030405060708000000000000000100000000000000010000000000000065000000000000000203000100000100000000000000010000000000000000000000040200000000000000077171717171717171717171717171717171717171717171717171717171717171c1b0ff120e8118a655b27b254166f84e88c1c094e8d940b012b5d44ec5c100d5";
 const STATE_PROFILE_MANAGED: &str = "5143544c000102000000008c21212121212121212121212121212121010203040506070800000000000000020000000000000001010000000000000001000000010301020201000c001001000000000000000100000000000000010a4f46f5b7d5abfd028468fac4ed2de1d6e18ee6db4f4f674ff0ae9760d84dad00000001000100000000000000010200020003000300040000000000008d6bcc94b55239300e95d6b8ef216ca6dfe9174724745d2afe53144f44b227bf";
-
 
 /// Recompute the QCTL checksum after a header/body mutation (test helper).
 fn resign(frame: &[u8]) -> Vec<u8> {
@@ -1120,11 +1118,9 @@ fn resign(frame: &[u8]) -> Vec<u8> {
 // U04 — exact election and standby.
 // ===========================================================================
 
-
 // ===========================================================================
 // U05 — stale leader fence and term exhaustion.
 // ===========================================================================
-
 
 // ===========================================================================
 // U09/U10/U11/U12 — node registration, reports and corruption.
@@ -1133,7 +1129,6 @@ fn resign(frame: &[u8]) -> Vec<u8> {
 // ===========================================================================
 // U19/U20/U21/U24/U25 — scheduler invariants via the real driver.
 // ===========================================================================
-
 
 async fn read_view(connector: &FakeConnector) -> super::types::ControlView {
     let backend = connector.connect(0, deadline()).await.unwrap();
@@ -1150,30 +1145,24 @@ async fn read_view(connector: &FakeConnector) -> super::types::ControlView {
 // U28 — strict deadline helper.
 // ===========================================================================
 
-
 // ===========================================================================
 // U30 — submitted outcomes and no blind retry.
 // ===========================================================================
-
 
 // ===========================================================================
 // U33 — endpoints and Debug redaction.
 // ===========================================================================
 
-
 // ===========================================================================
 // U34 — control transaction bounds.
 // ===========================================================================
-
 
 // ===========================================================================
 // U35 — public contract and D02 bridge regression.
 // ===========================================================================
 
-
 // Each corrupt fixture starts from an actually admitted managed index. Merely
 // acquiring a coordinator does not cause snapshot() to read an unmanaged index.
-
 
 // ===========================================================================
 // Telemetry capture and redaction (the one trace parent beyond the 35 families).
@@ -1335,7 +1324,6 @@ impl Drop for TraceScope {
     }
 }
 
-
 // ===========================================================================
 // Fault-injection and guard families (U06–U08, U13–U15).
 // ===========================================================================
@@ -1495,7 +1483,6 @@ fn seed_deleted_index(model: &mut Model, id: u64) -> IndexId {
     model.put_at(2, schema_key(id, 1), qcat(4, &schema_body), 0);
     IndexId::new(id).unwrap()
 }
-
 
 // U21 — bootstrap pending and per-node boot budgets.
 
@@ -1686,7 +1673,6 @@ fn oracle_select_reader(
     best.map(|(_, node)| node)
 }
 
-
 // U26 — replacement cancellation and writer-intent transitions.
 
 // U27 — observational diagnostics never claim data-plane readiness.
@@ -1698,7 +1684,6 @@ fn oracle_select_reader(
 // ===========================================================================
 // U11 — full report phase matrix.
 // ===========================================================================
-
 
 // ===========================================================================
 // U19 — candidate role, format, domain and draining constraints.
@@ -1758,7 +1743,6 @@ fn candidate_snapshot(
     let live_map: BTreeMap<u64, u32> = live.iter().map(|node| (*node, 1)).collect();
     synthetic_snapshot(state, &live_map, &[])
 }
-
 
 // ===========================================================================
 // U18 — catalog schema reset reconciliation, and U31 — sticky endpoints.
@@ -2319,7 +2303,6 @@ fn f4_last_spec(connector: &FakeConnector) -> ControlTxn {
         .expect("submitted txn")
 }
 
-
 // F4 — record body/context negatives beyond the frame-level corruption matrix.
 
 // F5 — same-handle proof ownership after Conflict and ambiguous outcomes.
@@ -2426,7 +2409,6 @@ fn f6_pin_check_calls(connector: &FakeConnector, start: usize, expected: &[Scrip
     assert_eq!(&calls[start..], exact.as_slice());
 }
 
-
 // F6 — contextual E/V mutations beside an admitted assignment.
 async fn f6_context_setup() -> (FakeConnector, Arc<Mutex<Model>>) {
     let (model, _seed) = model_with_catalog(1);
@@ -2463,7 +2445,6 @@ async fn f6_context_setup() -> (FakeConnector, Arc<Mutex<Model>>) {
     assert_eq!(reader.observed(), ObservedReader::NotObserved);
     (connector, model)
 }
-
 
 // F6 — reader endpoint rotation: one Connect per operation, next-op only.
 
@@ -2538,7 +2519,6 @@ fn f6_managed16(id: u64, schema: u64, sha: &[u8; 32], readers: &[(u64, u64, u64,
     }
     out
 }
-
 
 // F6 item 4 — actual driver guard races.
 

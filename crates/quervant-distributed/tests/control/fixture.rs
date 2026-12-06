@@ -1508,7 +1508,13 @@ impl ClusterFixture {
     }
 
     pub async fn finish_after_restarts(mut self, expected_restarts: u32) {
-        assert_eq!(self.members.iter().map(|member| member.run - 1).sum::<u32>(), expected_restarts);
+        assert_eq!(
+            self.members
+                .iter()
+                .map(|member| member.run - 1)
+                .sum::<u32>(),
+            expected_restarts
+        );
         for index in 0..3 {
             if self.members[index].child.is_some() {
                 self.stop_member(index).await;
@@ -1516,7 +1522,10 @@ impl ClusterFixture {
             assert!(self.members[index].child.is_none());
             assert!(self.members[index].pid.is_none());
             assert!(self.members[index].stderr_task.is_none());
-            assert!(self.members[index].last_reaped_pid.is_some(), "member was not reaped");
+            assert!(
+                self.members[index].last_reaped_pid.is_some(),
+                "member was not reaped"
+            );
         }
     }
 
@@ -1526,18 +1535,31 @@ impl ClusterFixture {
         let pid = member.pid.expect("ready member pid");
         let id = member.member_id.expect("ready native member id");
         assert!(pid > 0 && id > 0 && self.native > 0 && member.client_port > 0);
-        assert_eq!(member.child.as_ref().and_then(|child| child.id()), Some(pid));
+        assert_eq!(
+            member.child.as_ref().and_then(|child| child.id()),
+            Some(pid)
+        );
         assert!(member.stderr_task.is_some());
         if member.run > 1 {
-            assert_ne!(Some(pid), member.last_reaped_pid, "restart must use a different pid");
-            assert!(member.last_reaped_pid.is_some(), "restart requires prior reap");
+            assert_ne!(
+                Some(pid),
+                member.last_reaped_pid,
+                "restart must use a different pid"
+            );
+            assert!(
+                member.last_reaped_pid.is_some(),
+                "restart requires prior reap"
+            );
         } else {
             assert!(member.last_reaped_pid.is_none());
         }
         for (other_index, other) in self.members.iter().enumerate() {
             if other_index != index {
                 assert_ne!(other.member_id, Some(id), "duplicate native member");
-                assert_ne!(other.client_port, member.client_port, "duplicate client port");
+                assert_ne!(
+                    other.client_port, member.client_port,
+                    "duplicate client port"
+                );
                 assert_ne!(other.pid, Some(pid), "duplicate live pid");
             }
         }
@@ -1879,7 +1901,15 @@ mod tests {
             assert!(transient_connect(label));
             assert!(!structural_connect(label));
         }
-        for label in ["read ca", "read cert", "read key", "endpoint", "tls config", "auth denied", "invalid response"] {
+        for label in [
+            "read ca",
+            "read cert",
+            "read key",
+            "endpoint",
+            "tls config",
+            "auth denied",
+            "invalid response",
+        ] {
             assert!(structural_connect(label));
             assert!(!transient_connect(label));
         }
@@ -1897,9 +1927,9 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn timed_out_drain_remains_owned_until_aborted_and_joined() {
-        let mut drain = OwnedDrain::new(tokio::spawn(
-            std::future::pending::<io::Result<(usize, bool)>>(),
-        ));
+        let mut drain = OwnedDrain::new(tokio::spawn(std::future::pending::<
+            io::Result<(usize, bool)>,
+        >()));
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
         assert_eq!(drain.join_before(deadline).await, Err("drain timeout"));
         assert!(drain.0.is_some());
