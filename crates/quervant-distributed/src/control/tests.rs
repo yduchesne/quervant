@@ -1473,7 +1473,6 @@ async fn d03_u05_stale_leader_fence_and_term_exhaustion() {
         ControlError::NotLeader | ControlError::LeaseLost
     ));
     assert_eq!(connector.txn_calls(), before);
-    println!("\nD03_F6_CASE E-cap-term PASS");
 }
 
 // ===========================================================================
@@ -1681,6 +1680,48 @@ async fn d03_u24_priority_and_stickiness() {
     let stable = coord.tick().await.unwrap();
     assert!(matches!(stable, CoordinatorTick::Stable { .. }));
     assert_eq!(connector.txn_calls(), before);
+    // With alpha's writer already present, beta's missing writer takes
+    // precedence over alpha's first missing reader (global P0 before P1).
+    use super::scheduler::{Step, apply_step, choose_step};
+    let mut raw = Model::new();
+    let indexes = seed_indexes(&mut raw, &[(1, 1), (2, 1)]);
+    let model = Arc::new(Mutex::new(raw));
+    let (connector, mut coord) = acquired(model.clone()).await;
+    for id in 1..=2 {
+        assert_eq!(coord.configure_node(wide_profile(id, id as u32, RoleMask::BOTH, 2, 2, 2)).await.unwrap(), ChangeOutcome::Changed);
+    }
+    for (index, _) in &indexes {
+        assert_eq!(coord.manage_index(*index, policy_one()).await.unwrap(), ChangeOutcome::Changed);
+    }
+    let mut a = NodeDriver::new(connector.clone(), NodeId::new(1).unwrap(), advert(RoleMask::BOTH));
+    let mut b = NodeDriver::new(connector.clone(), NodeId::new(2).unwrap(), advert(RoleMask::BOTH));
+    a.tick().await.unwrap();
+    b.tick().await.unwrap();
+    assert!(matches!(coord.tick().await.unwrap(), CoordinatorTick::Changed { state_revision, .. } if state_revision.get() == 5));
+    let snap = snapshot_of(&connector, None, None).await.unwrap();
+    assert_eq!(snap.state.managed[0].shards[0].writer.unwrap().node_id.get(), 1);
+    assert!(snap.state.managed[0].shards[0].readers.is_empty());
+    assert!(snap.state.managed[1].shards[0].writer.is_none());
+    let step = choose_step(&snap).unwrap().unwrap();
+    assert_eq!(step, Step::AssignWriter { index: indexes[1].0, shard: 0, node: NodeId::new(2).unwrap(), incarnation: Incarnation::new(1).unwrap() });
+    let mut expected = snap.state.clone();
+    expected.state_rev = 6;
+    expected.managed[1].shards[0].writer = Some(WriterRecord {
+        node_id: NodeId::new(2).unwrap(),
+        incarnation: Incarnation::new(1).unwrap(),
+        assignment_rev: AssignmentRevision::new(6).unwrap(),
+    });
+    assert_eq!(apply_step(&snap, step).unwrap(), expected);
+    assert!(matches!(coord.tick().await.unwrap(), CoordinatorTick::Changed { state_revision, .. } if state_revision.get() == 6));
+    assert_eq!(snapshot_of(&connector, None, None).await.unwrap().state, expected);
+    // Actual valid D02 schema change of beta preempts either missing reader.
+    replace_schema_in_two_index_catalog(&mut model.lock().unwrap(), 2, "index1", &simple_schema_u64());
+    let snap = snapshot_of(&connector, None, None).await.unwrap();
+    let sha = *SchemaDescriptor::from_schema(&simple_schema_u64()).unwrap().sha();
+    assert_eq!(snap.state, expected);
+    assert_eq!(choose_step(&snap).unwrap(), Some(Step::ResetSchema {
+        index: indexes[1].0, schema_version: SchemaVersion::new(2).unwrap(), schema_sha: sha,
+    }));
     println!("\nD03_F6_CASE E-priority PASS");
 }
 
@@ -1802,7 +1843,6 @@ async fn d03_u25_activate_before_drain() {
             .iter()
             .all(|reader| reader.desired_mode() == ReaderMode::Assign)
     );
-    println!("\nD03_F6_CASE E-drain PASS");
 }
 
 // ===========================================================================
@@ -3649,6 +3689,38 @@ async fn d03_u21_bootstrap_pending_budget() {
         }
     }
     assert_eq!(pending as u32, super::types::MAX_PENDING_BOOTSTRAP);
+    let placements = |view: &ControlView| {
+        view.managed()[0].shards().iter().enumerate().flat_map(|(shard, entry)| {
+            entry.readers().iter().map(move |reader| (shard, reader.assignment().node_id().get(), reader.assignment().assignment_revision().get()))
+        }).collect::<Vec<_>>()
+    };
+    let pending_count = |view: &ControlView| {
+        view.managed()[0].shards().iter().flat_map(|shard| shard.readers()).filter(|reader| {
+            reader.desired_mode() == ReaderMode::Assign && !matches!(reader.observed(), ObservedReader::ReportedReady { .. })
+        }).count()
+    };
+    assert_eq!(placements(&view), vec![(0, 1, 5), (0, 2, 8), (1, 2, 6), (2, 3, 7)]);
+    assert_eq!(pending_count(&view), 4);
+    let before = model_image(&connector.model.lock().unwrap());
+    let txns = txn_invocations(&connector);
+    assert!(matches!(coord.tick().await.unwrap(), CoordinatorTick::Stable { .. }));
+    let request = |rev, report| ReportRequest::new(id1(), 0, AssignmentRevision::new(rev).unwrap(), Incarnation::new(1).unwrap(), report).unwrap();
+    assert_eq!(nodes[0].report(request(8, ReaderReport::Bootstrapping)).await.unwrap_err(), ControlError::StaleAssignment);
+    assert_eq!(txn_invocations(&connector), txns);
+    assert_eq!(model_image(&connector.model.lock().unwrap()), before);
+    assert_eq!(nodes[0].report(request(5, ReaderReport::Bootstrapping)).await.unwrap(), ChangeOutcome::Changed);
+    assert_eq!(pending_count(&read_view(&connector).await), 4);
+    assert_eq!(nodes[0].report(request(5, ReaderReport::ReportedReady { generation: 7, manifest_digest: [0x71; 32] })).await.unwrap(), ChangeOutcome::Changed);
+    assert_eq!(pending_count(&read_view(&connector).await), 3);
+    assert!(matches!(coord.tick().await.unwrap(), CoordinatorTick::Changed { state_revision, .. } if state_revision.get() == 9));
+    let view = read_view(&connector).await;
+    assert_eq!(placements(&view), vec![(0, 1, 5), (0, 2, 8), (1, 1, 9), (1, 2, 6), (2, 3, 7)]);
+    assert_eq!(pending_count(&view), 4);
+    let before = model_image(&connector.model.lock().unwrap());
+    let txns = txn_invocations(&connector);
+    assert!(matches!(coord.tick().await.unwrap(), CoordinatorTick::Stable { .. }));
+    assert_eq!(txn_invocations(&connector), txns);
+    assert_eq!(model_image(&connector.model.lock().unwrap()), before);
     // A single node with boot_slots=1 hosts at most one bootstrapping reader.
     let (model, _seed) = model_with_catalog(2);
     let connector = FakeConnector::new(model);
@@ -4066,7 +4138,7 @@ fn d03_u23_finite_small_scheduler_oracle() {
 // U26 — replacement cancellation and writer-intent transitions.
 #[test]
 fn d03_u26_drain_cancellation_and_writer_intent() {
-    use super::scheduler::{Step, choose_step};
+    use super::scheduler::{Step, apply_step, choose_step};
     // Two Assign readers over target=1 after an old node is re-enabled: the
     // deterministic highest node id is marked Drain only with matching reports.
     let profiles = vec![
@@ -4121,6 +4193,19 @@ fn d03_u26_drain_cancellation_and_writer_intent() {
         choose_step(&snapshot).unwrap(),
         Some(Step::MarkDrain { node, .. }) if node.get() == 2
     ));
+    // A different digest at the same generation is not a matching Ready.
+    let mut mismatch = synthetic_snapshot(state.clone(), &live, &reports);
+    let live1 = mismatch.nodes.get_mut(&NodeId::new(1).unwrap()).unwrap().live.as_mut().unwrap();
+    let report = live1.reports.iter_mut().find(|r| r.assignment_rev.get() == 1).unwrap();
+    report.report = ReaderReport::ReportedReady { generation: 7, manifest_digest: [0x72; 32] };
+    assert_eq!(choose_step(&mismatch).unwrap(), None);
+    let step = choose_step(&snapshot).unwrap().unwrap();
+    assert_eq!(step, Step::MarkDrain { index: id1(), shard: 0, node: NodeId::new(2).unwrap(), rev: AssignmentRevision::new(2).unwrap() });
+    let mut expected = state.clone();
+    expected.state_rev = 3;
+    expected.managed[0].shards[0].readers[1].mode = ReaderMode::Drain;
+    assert_eq!(apply_step(&snapshot, step).unwrap(), expected);
+    println!("\nD03_F6_CASE E-drain PASS");
     // Without matching reports the extra reader is retained.
     let snapshot = synthetic_snapshot(state, &live, &[]);
     assert!(choose_step(&snapshot).unwrap().is_none());
@@ -5527,24 +5612,40 @@ async fn d03_f1_u08_state_revision_and_term_caps() {
     );
     assert_eq!(coord.tick().await.unwrap_err(), ControlError::LimitExceeded);
 
-    // Term cap is refused before a grant.
-    let (model, _seed) = model_with_catalog(1);
+    // Term: CAP-1 admits its last legal election. Resignation preserves
+    // the durable CAP term and a fresh election cannot allocate a lease.
+    let (model, _) = model_with_catalog(1);
     let connector = FakeConnector::new(model.clone());
     bootstrap(&connector).await;
     {
         let mut raw = model.lock().unwrap();
         let at = raw.revision + 1;
-        let bytes = codec::encode_term(&CID_BYTES, NATIVE, TermRecord { term: VERSION_CAP });
-        raw.put_at(at, term_key(), bytes, 0);
-        let versions = raw.data.get_mut(&term_key()).unwrap();
-        versions.last_mut().unwrap().version = (VERSION_CAP + 1) as i64;
+        raw.put_at(at, term_key(), qctl(1, NATIVE, &f4_u64b(VERSION_CAP - 1)), 0);
+        raw.data.get_mut(&term_key()).unwrap().last_mut().unwrap().version = VERSION_CAP as i64;
     }
     let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    let before = model_image(&model.lock().unwrap());
     let grants = grant_invocations(&connector);
-    assert_eq!(coord.tick().await.unwrap_err(), ControlError::LimitExceeded);
-    assert_eq!(grant_invocations(&connector), grants);
+    let txns = txn_invocations(&connector);
+    assert!(matches!(coord.tick().await.unwrap(), CoordinatorTick::Acquired { term } if term.get() == VERSION_CAP));
+    let acquired_image = model_image(&model.lock().unwrap());
+    assert_delta_image(&before, &acquired_image, &f6_election_writes(VERSION_CAP, 1, 100), &[]);
+    assert_eq!(acquired_image.1[&term_key()].version, i64::MAX);
+    assert_eq!(grant_invocations(&connector), grants + 1);
+    assert_eq!(txn_invocations(&connector), txns + 1);
+    assert_eq!(read_view(&connector).await.term(), VERSION_CAP);
+    assert_eq!(coord.resign().await.unwrap(), ChangeOutcome::Changed);
+    let resigned = model_image(&model.lock().unwrap());
+    assert_delta_image(&acquired_image, &resigned, &[], &[leader_key()]);
+    let mut fresh = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(2).unwrap());
+    let txns = txn_invocations(&connector);
+    assert_eq!(fresh.tick().await.unwrap_err(), ControlError::LimitExceeded);
+    assert_eq!(grant_invocations(&connector), grants + 1);
+    assert_eq!(txn_invocations(&connector), txns);
+    assert_eq!(model_image(&model.lock().unwrap()), resigned);
+    println!("\nD03_F6_CASE E-cap-term PASS");
 
-    // Incarnation cap is refused before a grant.
+    // Incarnation: actual final legal re-registration, then exact refusal.
     let (model, _seed) = model_with_catalog(1);
     let connector = FakeConnector::new(model.clone());
     bootstrap(&connector).await;
@@ -5573,7 +5674,7 @@ async fn d03_f1_u08_state_revision_and_term_caps() {
             NATIVE,
             EpochRecord {
                 node_id: NodeId::new(1).unwrap(),
-                incarnation: Incarnation::new(VERSION_CAP).unwrap(),
+                incarnation: Incarnation::new(VERSION_CAP - 1).unwrap(),
             },
         );
         raw.put_at(at, epoch_key(NodeId::new(1).unwrap()), bytes, 0);
@@ -5581,16 +5682,40 @@ async fn d03_f1_u08_state_revision_and_term_caps() {
             .data
             .get_mut(&epoch_key(NodeId::new(1).unwrap()))
             .unwrap();
-        versions.last_mut().unwrap().version = VERSION_CAP as i64;
+        versions.last_mut().unwrap().version = (VERSION_CAP - 1) as i64;
     }
     let mut fresh = NodeDriver::new(
         connector.clone(),
         NodeId::new(1).unwrap(),
         advert(RoleMask::READER),
     );
+    let n = NodeId::new(1).unwrap();
+    let before = model_image(&model.lock().unwrap());
     let grants = grant_invocations(&connector);
+    let txns = txn_invocations(&connector);
+    assert!(matches!(fresh.tick().await.unwrap(), NodeTick::Registered { incarnation } if incarnation.get() == VERSION_CAP));
+    let registered = model_image(&model.lock().unwrap());
+    let epoch = [f4_u64b(1), f4_u64b(VERSION_CAP)].concat();
+    let live = [f4_u64b(1), f4_u64b(VERSION_CAP), f4_u64b(102), f4_u64b(0),
+        vec![1], f4_u16b(1), f4_u16b(0), vec![0]].concat();
+    assert_delta_image(&before, &registered, &[
+        (epoch_key(n), qctl(4, NATIVE, &epoch), 0),
+        (live_key(n), qctl(5, NATIVE, &live), 102),
+    ], &[]);
+    assert_eq!(registered.1[&epoch_key(n)].version, VERSION_CAP as i64);
+    assert_eq!(registered.1[&live_key(n)].version, 1);
+    let view = read_view(&connector).await;
+    assert_eq!(view.nodes()[0].live_incarnation().unwrap().get(), VERSION_CAP);
+    assert_eq!(txn_invocations(&connector), txns + 1);
+    assert_eq!(grant_invocations(&connector), grants + 1);
+    assert_eq!(fresh.leave().await.unwrap(), ChangeOutcome::Changed);
+    let left = model_image(&model.lock().unwrap());
+    assert_delta_image(&registered, &left, &[], &[live_key(n)]);
+    let txns = txn_invocations(&connector);
     assert_eq!(fresh.tick().await.unwrap_err(), ControlError::LimitExceeded);
-    assert_eq!(grant_invocations(&connector), grants);
+    assert_eq!(grant_invocations(&connector), grants + 1);
+    assert_eq!(txn_invocations(&connector), txns);
+    assert_eq!(model_image(&model.lock().unwrap()), left);
     println!("\nD03_F6_CASE E-cap-inc PASS");
 }
 
@@ -7647,6 +7772,12 @@ async fn d03_f2_u03_owned_cancellation_and_trace() {
 
 // Helper for the two-index pruning fixture.
 fn replace_schema_index1(model: &mut Model, schema: &Schema) {
+    replace_schema_in_two_index_catalog(model, 1, "index0", schema);
+}
+
+// Both seeded indexes already exist at catalog version 2. A schema update
+// advances catalog version to 3, preserving the allocator and name mapping.
+fn replace_schema_in_two_index_catalog(model: &mut Model, id: u64, name: &str, schema: &Schema) {
     let at = model.revision + 1;
     let descriptor = SchemaDescriptor::from_schema(schema).unwrap();
     let sha = *descriptor.sha();
@@ -7658,9 +7789,9 @@ fn replace_schema_index1(model: &mut Model, schema: &Schema) {
     model.put_at(at, meta_key(), qcat(1, &meta), 0);
     let mut index = Vec::new();
     index.extend_from_slice(&CID_BYTES);
-    index.extend_from_slice(&1u64.to_be_bytes());
-    index.push(6);
-    index.extend_from_slice(b"index0");
+    index.extend_from_slice(&id.to_be_bytes());
+    index.push(u8::try_from(name.len()).unwrap());
+    index.extend_from_slice(name.as_bytes());
     index.push(1);
     index.extend_from_slice(&3u64.to_be_bytes());
     index.extend_from_slice(&2u64.to_be_bytes());
@@ -7668,16 +7799,16 @@ fn replace_schema_index1(model: &mut Model, schema: &Schema) {
     index.extend_from_slice(&1u32.to_be_bytes());
     index.extend_from_slice(&1u16.to_be_bytes());
     index.extend_from_slice(&1u64.to_be_bytes());
-    model.put_at(at, index_key(1), qcat(2, &index), 0);
+    model.put_at(at, index_key(id), qcat(2, &index), 0);
     let bytes = descriptor.bytes();
     let mut schema_body = Vec::new();
     schema_body.extend_from_slice(&CID_BYTES);
-    schema_body.extend_from_slice(&1u64.to_be_bytes());
+    schema_body.extend_from_slice(&id.to_be_bytes());
     schema_body.extend_from_slice(&2u64.to_be_bytes());
     schema_body.extend_from_slice(&u32::try_from(bytes.len()).unwrap().to_be_bytes());
     schema_body.extend_from_slice(bytes);
     schema_body.extend_from_slice(&sha);
-    model.put_at(at, schema_key(1, 2), qcat(4, &schema_body), 0);
+    model.put_at(at, schema_key(id, 2), qcat(4, &schema_body), 0);
 }
 
 async fn report_ready_for(
@@ -10953,9 +11084,9 @@ fn f6_pin_ranges(revision: i64, schema: u64) -> Vec<ScriptInvocation> {
 
 fn f6_pin_check_calls(connector: &FakeConnector, start: usize, expected: &[ScriptInvocation]) {
     let calls = connector.invocations();
-    let ranges = calls[start..].iter().filter(|call| matches!(call, ScriptInvocation::Range(_))).cloned().collect::<Vec<_>>();
-    assert_eq!(ranges, expected);
-    assert!(calls[start..].iter().all(|call| matches!(call, ScriptInvocation::Connect(_) | ScriptInvocation::Range(_))));
+    let exact: Vec<_> = std::iter::once(ScriptInvocation::Connect(0))
+        .chain(expected.iter().cloned()).collect();
+    assert_eq!(&calls[start..], exact.as_slice());
 }
 
 #[tokio::test]
@@ -10999,8 +11130,11 @@ async fn d03_f6_pin_schema_and_compaction() {
             let pinned = result.unwrap();
             assert_eq!(pinned.revision, r);
             assert_eq!(pinned.term.term, 1);
+            assert_eq!(pinned.state_pair, before.1[&state_key()]);
+            assert_eq!(pinned.guard.meta_bytes, before.1[&meta_key()].value);
             let entry = pinned.catalog_entries.get(&id1()).and_then(|entry| entry.as_ref()).expect("pinned entry");
             assert_eq!(entry.schema_version().get(), 1);
+            assert_eq!(entry.schema_sha(), SchemaDescriptor::from_schema(&simple_schema()).unwrap().sha());
             let view = pinned.to_view().unwrap();
             let managed = &view.managed()[0];
             assert_eq!(managed.schema_version().get(), 1);
@@ -11019,8 +11153,11 @@ async fn d03_f6_pin_schema_and_compaction() {
         let fresh = store.snapshot(deadline(), None, None).await.unwrap();
         assert_eq!(fresh.revision, r + 1);
         assert_eq!(fresh.term.term, 1);
+        assert_eq!(fresh.state_pair, before.1[&state_key()]);
+        assert_eq!(fresh.guard.meta_bytes, external_image.1[&meta_key()].value);
         let entry = fresh.catalog_entries.get(&id1()).and_then(|entry| entry.as_ref()).expect("fresh entry");
         assert_eq!(entry.schema_version().get(), 2);
+        assert_eq!(entry.schema_sha(), SchemaDescriptor::from_schema(&simple_schema_u64()).unwrap().sha());
         let view = fresh.to_view().unwrap();
         let managed = &view.managed()[0];
         assert_eq!(managed.schema_version().get(), 1);
@@ -11567,6 +11704,8 @@ async fn d03_f6_guard_driver_races() {
     let (spec, pre, external, reply) = connector.race_witness().expect("race witness");
     assert_eq!(spec, expected);
     assert_eq!(pre, before);
+    let captured_old_spec = spec.clone();
+    let captured_old_pre = pre.clone();
     assert!(!reply.succeeded);
     assert_eq!(external, model_image(&model.lock().unwrap()));
     let mut replay = saved;
@@ -11629,6 +11768,8 @@ async fn d03_f6_guard_driver_races() {
     let before = model_image(&saved);
     let writes = [(state_key(), qctl(2, NATIVE, &f4_state_tail(2, 1, 2, None)), 0)];
     let old_spec = f6_desired_spec(&before, &[1], &writes);
+    assert_eq!(before, captured_old_pre);
+    assert_eq!(old_spec, captured_old_spec);
     let mut valid_replay = saved;
     assert!(valid_replay.txn(&old_spec).unwrap().succeeded);
     assert_delta_image(&before, &model_image(&valid_replay), &writes, &[]);
@@ -12303,13 +12444,38 @@ async fn d03_f6_cap_scheduler() {
         &state,
         VERSION_CAP as i64,
     );
+    let initial = model_image(&connector.model.lock().unwrap());
     let changed = coord.tick().await.unwrap();
     assert!(matches!(
         changed,
         CoordinatorTick::Changed { state_revision, .. } if state_revision.get() == VERSION_CAP
     ));
     let before = model_image(&connector.model.lock().unwrap());
+    let writes = [(state_key(), qctl(2, NATIVE, &f4_state_tail(VERSION_CAP, 1, 1,
+        Some(f4_managed_tail(Some((1, 1, VERSION_CAP)), &[])))), 0)];
+    assert_delta_image(&initial, &before, &writes, &[]);
+    assert_eq!(before.1[&state_key()].version, i64::MAX);
+    assert_eq!(read_view(&connector).await.state_revision(), VERSION_CAP);
+    let txns = txn_invocations(&connector);
     assert_eq!(coord.tick().await.unwrap_err(), ControlError::LimitExceeded);
+    assert_eq!(txn_invocations(&connector), txns);
     assert_eq!(model_image(&connector.model.lock().unwrap()), before);
+
+    // An already satisfied state at CAP is Stable, not LimitExceeded.
+    let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
+    coord.configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1)).await.unwrap();
+    coord.manage_index(id1(), policy_one()).await.unwrap();
+    let mut node = NodeDriver::new(connector.clone(), NodeId::new(1).unwrap(), advert(RoleMask::BOTH));
+    node.tick().await.unwrap();
+    assert!(matches!(coord.tick().await.unwrap(), CoordinatorTick::Changed { state_revision, .. } if state_revision.get() == 3));
+    assert!(matches!(coord.tick().await.unwrap(), CoordinatorTick::Changed { state_revision, .. } if state_revision.get() == 4));
+    let mut satisfied = snapshot_of(&connector, None, None).await.unwrap().state;
+    satisfied.state_rev = VERSION_CAP;
+    force_state(&mut connector.model.lock().unwrap(), &satisfied, i64::MAX);
+    let capped = model_image(&connector.model.lock().unwrap());
+    let txns = txn_invocations(&connector);
+    assert_eq!(coord.tick().await.unwrap(), CoordinatorTick::Stable { term: LeadershipTerm::new(1).unwrap() });
+    assert_eq!(txn_invocations(&connector), txns);
+    assert_eq!(model_image(&connector.model.lock().unwrap()), capped);
     println!("\nD03_F6_CASE E-cap-scheduler PASS");
 }
