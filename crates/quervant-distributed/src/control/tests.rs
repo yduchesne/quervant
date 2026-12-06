@@ -11656,3 +11656,337 @@ fn d03_f6_constructors_and_error_map() {
     );
     println!("\nD03_F6_CASE E-error-map PASS");
 }
+
+// F6 — true D02 schema update under a captured M anchor, and compaction recovery.
+async fn f6_pin_setup() -> (Arc<Mutex<Model>>, FakeConnector, i64, Vec<u8>) {
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    bootstrap(&connector).await;
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    coord.tick().await.unwrap();
+    coord
+        .configure_node(profile(1, 1, RoleMask::READER, 2, 0, 1))
+        .await
+        .unwrap();
+    coord.manage_index(id1(), policy_one()).await.unwrap();
+    let mut node = NodeDriver::new(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::READER),
+    );
+    node.tick().await.unwrap();
+    coord.tick().await.unwrap();
+    coord.tick().await.unwrap();
+    let r = model.lock().unwrap().revision;
+    let meta = model
+        .lock()
+        .unwrap()
+        .current(b"/quervant/v1/catalog/meta")
+        .unwrap()
+        .value
+        .clone();
+    (model, connector, r, meta)
+}
+
+#[tokio::test]
+async fn d03_f6_pin_schema_and_compaction() {
+    // Pinned old schema, fresh invalidated schema.
+    let (_model, connector, r, _meta) = f6_pin_setup().await;
+    connector.script().push(
+        ScriptInvocation::Range(RangeSpec::exact(
+            b"/quervant/v1/catalog/meta".to_vec(),
+            None,
+        )),
+        ScriptAction::CaptureRangeThen(Box::new(|model| {
+            replace_schema_in_place(model, 1, "alpha", 1, &simple_schema_u64());
+        })),
+    );
+    let backend = connector.connect(0, deadline()).await.unwrap();
+    let mut store = Store::new(backend, cid(), NATIVE);
+    let pinned = store.snapshot(deadline(), None, None).await.unwrap();
+    assert_eq!(pinned.revision, r);
+    assert_eq!(pinned.term.term, 1);
+    let entry = pinned
+        .catalog_entries
+        .get(&id1())
+        .and_then(|entry| entry.as_ref())
+        .expect("pinned entry");
+    assert_eq!(entry.schema_version().get(), 1);
+    connector.script().assert_done();
+    let view = pinned.to_view().unwrap();
+    assert!(view.managed()[0].catalog_current());
+    assert_eq!(
+        view.managed()[0].shards()[0].readers()[0]
+            .assignment()
+            .assignment_revision()
+            .get(),
+        3
+    );
+    println!("\nD03_F6_CASE PIN-old PASS");
+
+    let backend = connector.connect(0, deadline()).await.unwrap();
+    let mut store = Store::new(backend, cid(), NATIVE);
+    let fresh = store.snapshot(deadline(), None, None).await.unwrap();
+    let entry = fresh
+        .catalog_entries
+        .get(&id1())
+        .and_then(|entry| entry.as_ref())
+        .expect("fresh entry");
+    assert_eq!(entry.schema_version().get(), 2);
+    let fresh_view = fresh.to_view().unwrap();
+    assert!(!fresh_view.managed()[0].catalog_current());
+    println!("\nD03_F6_CASE PIN-fresh PASS");
+
+    // Compaction after the captured anchor: typed SnapshotExpired, fresh recovery.
+    let (_model, connector, r, _meta) = f6_pin_setup().await;
+    connector.script().push(
+        ScriptInvocation::Range(RangeSpec::exact(
+            b"/quervant/v1/catalog/meta".to_vec(),
+            None,
+        )),
+        ScriptAction::CaptureRangeThen(Box::new(move |model| {
+            replace_schema_in_place(model, 1, "alpha", 1, &simple_schema_u64());
+            model.compact(r + 1);
+        })),
+    );
+    let backend = connector.connect(0, deadline()).await.unwrap();
+    let mut store = Store::new(backend, cid(), NATIVE);
+    assert_eq!(
+        store.snapshot(deadline(), None, None).await.unwrap_err(),
+        ControlError::SnapshotExpired
+    );
+    connector.script().assert_done();
+    println!("\nD03_F6_CASE PIN-compaction PASS");
+    let backend = connector.connect(0, deadline()).await.unwrap();
+    let mut store = Store::new(backend, cid(), NATIVE);
+    let recovered = store.snapshot(deadline(), None, None).await.unwrap();
+    assert_eq!(recovered.revision, r + 1);
+    let entry = recovered
+        .catalog_entries
+        .get(&id1())
+        .and_then(|entry| entry.as_ref())
+        .expect("recovered entry");
+    assert_eq!(entry.schema_version().get(), 2);
+    assert!(!recovered.to_view().unwrap().managed()[0].catalog_current());
+    println!("\nD03_F6_CASE PIN-recovery PASS");
+}
+
+// F6 — contextual E/V mutations beside an admitted assignment.
+async fn f6_context_setup() -> (FakeConnector, Arc<Mutex<Model>>) {
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    bootstrap(&connector).await;
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    coord.tick().await.unwrap();
+    coord
+        .configure_node(profile(1, 1, RoleMask::READER, 2, 0, 1))
+        .await
+        .unwrap();
+    coord.manage_index(id1(), policy_one()).await.unwrap();
+    let mut node = NodeDriver::new(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::READER),
+    );
+    node.tick().await.unwrap();
+    coord.tick().await.unwrap();
+    coord.tick().await.unwrap();
+    (connector, model)
+}
+
+#[tokio::test]
+async fn d03_f6_context_mutations() {
+    let ekey = epoch_key(NodeId::new(1).unwrap());
+    let vkey = live_key(NodeId::new(1).unwrap());
+    async fn expect_corrupt(connector: &FakeConnector) {
+        let before = model_image(&connector.model.lock().unwrap());
+        assert_eq!(
+            snapshot_of(connector, None, None).await.unwrap_err(),
+            ControlError::CorruptMetadata
+        );
+        let after = model_image(&connector.model.lock().unwrap());
+        assert_eq!(before, after, "failed read writes nothing");
+    }
+    // E body id mismatch.
+    let (connector, _model) = f6_context_setup().await;
+    {
+        let mut raw = connector.model.lock().unwrap();
+        let value = &mut raw.data.get_mut(&ekey).unwrap().last_mut().unwrap().value;
+        value[36..44].copy_from_slice(&2u64.to_be_bytes());
+        let signed = resign(value);
+        *value = signed;
+    }
+    expect_corrupt(&connector).await;
+    println!("\nD03_F6_CASE E-context-key PASS");
+    // E KV version.
+    let (connector, _model) = f6_context_setup().await;
+    connector
+        .model
+        .lock()
+        .unwrap()
+        .data
+        .get_mut(&ekey)
+        .unwrap()
+        .last_mut()
+        .unwrap()
+        .version = 2;
+    expect_corrupt(&connector).await;
+    println!("\nD03_F6_CASE E-context-epoch-version PASS");
+    // V metadata lease differs from body.
+    let (connector, _model) = f6_context_setup().await;
+    connector
+        .model
+        .lock()
+        .unwrap()
+        .data
+        .get_mut(&vkey)
+        .unwrap()
+        .last_mut()
+        .unwrap()
+        .lease = 102;
+    expect_corrupt(&connector).await;
+    println!("\nD03_F6_CASE E-context-live-lease PASS");
+    // V KV version.
+    let (connector, _model) = f6_context_setup().await;
+    connector
+        .model
+        .lock()
+        .unwrap()
+        .data
+        .get_mut(&vkey)
+        .unwrap()
+        .last_mut()
+        .unwrap()
+        .version = 2;
+    expect_corrupt(&connector).await;
+    println!("\nD03_F6_CASE E-context-live-version PASS");
+    // V create differs from E mod.
+    let (connector, _model) = f6_context_setup().await;
+    {
+        let mut raw = connector.model.lock().unwrap();
+        let epoch_mod = raw.data.get(&ekey).unwrap().last().unwrap().mod_revision;
+        raw.data
+            .get_mut(&vkey)
+            .unwrap()
+            .last_mut()
+            .unwrap()
+            .create_revision = epoch_mod - 1;
+    }
+    expect_corrupt(&connector).await;
+    println!("\nD03_F6_CASE E-context-live-create PASS");
+    // E absent while V present.
+    let (connector, _model) = f6_context_setup().await;
+    {
+        let mut raw = connector.model.lock().unwrap();
+        let at = raw.revision + 1;
+        raw.delete_at(at, &ekey);
+    }
+    expect_corrupt(&connector).await;
+    println!("\nD03_F6_CASE E-context-no-epoch PASS");
+    // Future V incarnation.
+    let (connector, _model) = f6_context_setup().await;
+    {
+        let mut raw = connector.model.lock().unwrap();
+        let value = &mut raw.data.get_mut(&vkey).unwrap().last_mut().unwrap().value;
+        value[44..52].copy_from_slice(&2u64.to_be_bytes());
+        let signed = resign(value);
+        *value = signed;
+    }
+    expect_corrupt(&connector).await;
+    println!("\nD03_F6_CASE E-context-future-inc PASS");
+}
+
+// F6 — reader endpoint rotation: one Connect per operation, next-op only.
+#[tokio::test(start_paused = true)]
+async fn d03_f6_endpoint_reader_sequence() {
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model).with_endpoints(3);
+    bootstrap(&connector).await;
+    let base = connector.connects().len();
+    let mut reader = super::driver::ControlDriver::new(connector.clone());
+    assert!(reader.view().await.is_ok());
+    assert!(reader.view().await.is_ok());
+    connector.script().push(
+        ScriptInvocation::Connect(0),
+        ScriptAction::ControlError(ControlError::Unavailable),
+    );
+    assert_eq!(reader.view().await.unwrap_err(), ControlError::Unavailable);
+    assert!(reader.view().await.is_ok());
+    connector.script().push(
+        ScriptInvocation::Connect(1),
+        ScriptAction::ControlError(ControlError::Unavailable),
+    );
+    assert_eq!(reader.view().await.unwrap_err(), ControlError::Unavailable);
+    assert!(reader.view().await.is_ok());
+    connector.script().push(
+        ScriptInvocation::Connect(2),
+        ScriptAction::ControlError(ControlError::Unavailable),
+    );
+    assert_eq!(reader.view().await.unwrap_err(), ControlError::Unavailable);
+    assert!(reader.view().await.is_ok());
+    connector.script().push(
+        ScriptInvocation::Connect(0),
+        ScriptAction::ControlError(ControlError::PermissionDenied),
+    );
+    assert_eq!(
+        reader.view().await.unwrap_err(),
+        ControlError::PermissionDenied
+    );
+    assert!(reader.view().await.is_ok());
+    assert_eq!(
+        &connector.connects()[base..],
+        &[0, 0, 0, 1, 1, 2, 2, 0, 0, 0]
+    );
+    println!("\nD03_F6_CASE ENDPOINT-reader PASS");
+}
+
+// F6 — one absolute operation deadline across dependent ranges.
+#[tokio::test(start_paused = true)]
+async fn d03_f6_time_absolute_reads() {
+    let (connector, _coord) = acquired(model_with_catalog(1).0).await;
+    let backend = connector.connect(0, deadline()).await.unwrap();
+    let mut store = Store::new(backend, cid(), NATIVE);
+    let revision = connector.model.lock().unwrap().revision;
+    let spec = RangeSpec::exact(b"/quervant/v1/control/term".to_vec(), Some(revision));
+    let start = tokio::time::Instant::now();
+    let bound = start + Duration::from_secs(10);
+    for delay in [6u64, 11] {
+        connector.script().push(
+            ScriptInvocation::Range(spec.clone()),
+            ScriptAction::Delay(
+                start + Duration::from_secs(delay),
+                Box::new(ScriptAction::Delegate),
+            ),
+        );
+    }
+    // First read completes at +6s; the second crosses the same +10s bound.
+    assert!(store.range(bound, spec.clone()).await.is_ok());
+    assert_eq!(
+        store.range(bound, spec.clone()).await.unwrap_err(),
+        ControlError::Deadline
+    );
+    // Single read: +9s succeeds, +11s against a +10s bound is Deadline.
+    let start = tokio::time::Instant::now();
+    let bound = start + Duration::from_secs(10);
+    connector.script().push(
+        ScriptInvocation::Range(spec.clone()),
+        ScriptAction::Delay(
+            start + Duration::from_secs(9),
+            Box::new(ScriptAction::Delegate),
+        ),
+    );
+    assert!(store.range(bound, spec.clone()).await.is_ok());
+    connector.script().push(
+        ScriptInvocation::Range(spec.clone()),
+        ScriptAction::Delay(
+            start + Duration::from_secs(11),
+            Box::new(ScriptAction::Delegate),
+        ),
+    );
+    assert_eq!(
+        store.range(bound, spec).await.unwrap_err(),
+        ControlError::Deadline
+    );
+    connector.script().assert_done();
+    println!("\nD03_F6_CASE TIME-absolute PASS");
+}

@@ -2516,9 +2516,11 @@ async fn d03_r06_scoped_mtls_rbac_and_wrong_cluster() {
             fixture.endpoints(&fixture.pki.observer),
             CoordinatorId::new(9).unwrap(),
         );
-        match observer.tick().await {
-            Err(ControlError::PermissionDenied) | Err(ControlError::AmbiguousWrite) => {}
-            other => panic!("observer election must fail closed: {other:?}"),
+        let observer_election = observer.tick().await.unwrap_err();
+        if observer_grant.is_ok() {
+            assert_eq!(observer_election, ControlError::AmbiguousWrite);
+        } else {
+            assert_eq!(observer_election, ControlError::PermissionDenied);
         }
         let after_resign = fixture.root().snapshot(b"/quervant/v1/control/").await;
         assert_eq!(before_resign, after_resign, "denied election wrote nothing");
