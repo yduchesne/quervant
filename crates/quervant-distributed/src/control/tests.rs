@@ -392,6 +392,13 @@ enum ScriptInvocation {
 }
 
 impl ScriptInvocation {
+    fn is_exact(&self) -> bool {
+        matches!(
+            self,
+            Self::Connect(_) | Self::Range(_) | Self::Txn(_) | Self::Grant(_) | Self::Renew(_)
+        )
+    }
+
     fn matches(&self, actual: &ScriptInvocation) -> bool {
         match (self, actual) {
             (Self::AnyConnect, Self::Connect(_))
@@ -454,29 +461,13 @@ impl Script {
         *self.strict.lock().unwrap() = false;
     }
 
-    fn same_kind(expected: &ScriptInvocation, actual: &ScriptInvocation) -> bool {
-        matches!(
-            (expected, actual),
-            (
-                ScriptInvocation::Connect(_) | ScriptInvocation::AnyConnect,
-                ScriptInvocation::Connect(_)
-            ) | (
-                ScriptInvocation::Range(_) | ScriptInvocation::AnyRange,
-                ScriptInvocation::Range(_)
-            ) | (
-                ScriptInvocation::Txn(_) | ScriptInvocation::AnyTxn,
-                ScriptInvocation::Txn(_)
-            ) | (
-                ScriptInvocation::Grant(_) | ScriptInvocation::AnyGrant,
-                ScriptInvocation::Grant(_)
-            ) | (
-                ScriptInvocation::Renew(_) | ScriptInvocation::AnyRenew,
-                ScriptInvocation::Renew(_)
-            )
-        )
-    }
-
     fn push(&self, expected: ScriptInvocation, action: ScriptAction) {
+        if *self.strict.lock().unwrap() {
+            assert!(
+                expected.is_exact(),
+                "strict scripts require exact invocations"
+            );
+        }
         self.queue
             .lock()
             .unwrap()
@@ -486,24 +477,33 @@ impl Script {
     fn take(&self, invocation: &ScriptInvocation) -> Option<ScriptAction> {
         let strict = *self.strict.lock().unwrap();
         let mut queue = self.queue.lock().unwrap();
-        if let Some(front) = queue.front() {
-            let matches = front.expected.matches(invocation);
-            if matches {
-                return queue.pop_front().map(|call| call.action);
-            }
-            if strict && Self::same_kind(&front.expected, invocation) {
-                panic!("strict script expected a different invocation");
-            }
+        if strict {
+            let front = queue
+                .front()
+                .expect("unexpected invocation after strict script exhausted");
+            assert!(
+                front.expected.is_exact() && front.expected == *invocation,
+                "strict script invocation mismatch"
+            );
+            return queue.pop_front().map(|call| call.action);
         }
-        None
+        if queue
+            .front()
+            .is_some_and(|call| call.expected.matches(invocation))
+        {
+            queue.pop_front().map(|call| call.action)
+        } else {
+            None
+        }
     }
 }
 
-async fn resolve_action(action: ScriptAction) -> ScriptAction {
+async fn resolve_action(action: ScriptAction, drops: Arc<Mutex<usize>>) -> ScriptAction {
     let mut action = action;
     loop {
         match action {
             ScriptAction::Delay(at, inner) => {
+                let _witness = DropWitness(drops.clone());
                 tokio::time::sleep_until(at).await;
                 action = *inner;
             }
@@ -548,13 +548,14 @@ impl Kv for FakeBackend {
             self.calls.lock().unwrap().push(Call::Range);
             let invocation = ScriptInvocation::Range(spec.clone());
             if let Some(action) = self.script.take(&invocation) {
-                match resolve_action(action).await {
+                match resolve_action(action, self.drops.clone()).await {
                     ScriptAction::Delegate => {}
                     ScriptAction::KvFailure(error) => return Err(error),
                     ScriptAction::RangeReply(reply) => return Ok(reply),
                     ScriptAction::CaptureRangeThen(mutate) => {
-                        let captured = self.model.lock().unwrap().range(&spec)?;
-                        mutate(&mut self.model.lock().unwrap());
+                        let mut model = self.model.lock().unwrap();
+                        let captured = model.range(&spec)?;
+                        mutate(&mut model);
                         return Ok(captured);
                     }
                     ScriptAction::Pending => {
@@ -629,7 +630,7 @@ impl ControlBackend for FakeBackend {
             self.calls.lock().unwrap().push(Call::Txn(spec.clone()));
             let invocation = ScriptInvocation::Txn(spec.clone());
             if let Some(action) = self.script.take(&invocation) {
-                match resolve_action(action).await {
+                match resolve_action(action, self.drops.clone()).await {
                     ScriptAction::Delegate => {}
                     ScriptAction::KvFailure(error) => return Err(error),
                     ScriptAction::TxnReply(reply) => return Ok(reply),
@@ -645,6 +646,7 @@ impl ControlBackend for FakeBackend {
                         if !reply.succeeded {
                             panic!("apply-then-delay requires a successful actual apply");
                         }
+                        let _witness = DropWitness(self.drops.clone());
                         tokio::time::sleep_until(at).await;
                         return Ok(reply);
                     }
@@ -664,11 +666,16 @@ impl ControlBackend for FakeBackend {
                             mutate(&mut model);
                             let external = model_image(&model);
                             let reply = model.txn(&spec)?;
+                            if reply.succeeded {
+                                panic!("BeforeTxn conflict fixture must produce a false compare");
+                            }
+                            assert_eq!(
+                                model_image(&model),
+                                external,
+                                "false compare must leave the external-only image"
+                            );
                             (pre, external, reply)
                         };
-                        if reply.succeeded {
-                            panic!("BeforeTxn conflict fixture must produce a false compare");
-                        }
                         *self.race.lock().unwrap() = Some((spec.clone(), pre, external, reply));
                         return Ok(reply);
                     }
@@ -689,7 +696,10 @@ impl ControlBackend for FakeBackend {
                 }
                 Some(TxnFault::FailBeforeApply) => Err(KvFailure::Unavailable),
                 Some(TxnFault::ApplyThenFail) => {
-                    let _ = self.model.lock().unwrap().txn(&spec)?;
+                    let reply = self.model.lock().unwrap().txn(&spec)?;
+                    if !reply.succeeded {
+                        panic!("apply-then-fail requires a successful actual apply");
+                    }
                     Err(KvFailure::Unavailable)
                 }
                 Some(TxnFault::WrongNative) => Ok(TxnReply {
@@ -720,7 +730,7 @@ impl ControlBackend for FakeBackend {
             self.calls.lock().unwrap().push(Call::Grant(ttl));
             let invocation = ScriptInvocation::Grant(ttl);
             if let Some(action) = self.script.take(&invocation) {
-                match resolve_action(action).await {
+                match resolve_action(action, self.drops.clone()).await {
                     ScriptAction::Delegate => {}
                     ScriptAction::ControlError(error) => return Err(error),
                     ScriptAction::Lease(reply) => return Ok(reply),
@@ -760,7 +770,7 @@ impl ControlBackend for FakeBackend {
             self.calls.lock().unwrap().push(Call::Renew(id));
             let invocation = ScriptInvocation::Renew(id);
             if let Some(action) = self.script.take(&invocation) {
-                match resolve_action(action).await {
+                match resolve_action(action, self.drops.clone()).await {
                     ScriptAction::Delegate => {}
                     ScriptAction::ControlError(error) => return Err(error),
                     ScriptAction::Lease(reply) => return Ok(reply),
@@ -895,7 +905,7 @@ impl Connector for FakeConnector {
             self.connects.lock().unwrap().push(index);
             let invocation = ScriptInvocation::Connect(index);
             if let Some(action) = self.script.take(&invocation) {
-                match resolve_action(action).await {
+                match resolve_action(action, self.drops.clone()).await {
                     ScriptAction::Delegate => {}
                     ScriptAction::ControlError(error) => return Err(error),
                     ScriptAction::Pending => {
@@ -2029,32 +2039,53 @@ async fn d03_u35_bridge_uses_real_d02_validation() {
 // Telemetry capture and redaction (the one trace parent beyond the 35 families).
 // ===========================================================================
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CapturedEvent {
+    target: String,
+    level: tracing::Level,
+    fields: BTreeMap<String, String>,
+}
+
 #[derive(Default)]
 struct FieldVisitor {
-    event_kind: Option<String>,
-    outcome: Option<String>,
+    fields: BTreeMap<String, String>,
+}
+
+impl FieldVisitor {
+    fn insert(&mut self, name: &str, value: String) {
+        if self.fields.insert(name.to_owned(), value).is_some() {
+            panic!("duplicate tracing field");
+        }
+    }
 }
 
 impl tracing::field::Visit for FieldVisitor {
     fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-        match field.name() {
-            "event_kind" => self.event_kind = Some(value.to_owned()),
-            "outcome" => self.outcome = Some(value.to_owned()),
-            _ => {}
-        }
+        self.insert(field.name(), value.to_owned());
     }
 
-    fn record_debug(&mut self, _field: &tracing::field::Field, _value: &dyn std::fmt::Debug) {}
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        self.insert(field.name(), value.to_string());
+    }
+
+    fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+        self.insert(field.name(), value.to_string());
+    }
+
+    fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
+        self.insert(field.name(), value.to_string());
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.insert(field.name(), format!("{value:?}"));
+    }
 }
 
 thread_local! {
-    static TRACE_CAPTURE: std::cell::RefCell<Option<Arc<Mutex<Vec<String>>>>> =
+    static TRACE_CAPTURE: std::cell::RefCell<Option<Arc<Mutex<Vec<CapturedEvent>>>>> =
         const { std::cell::RefCell::new(None) };
 }
 
-/// A process-global subscriber that captures only on a thread with an active
-/// test capture. This avoids `callsite` interest races between parallel tests
-/// while keeping production code free of any subscriber installation.
 struct GlobalCapture;
 
 impl tracing::Subscriber for GlobalCapture {
@@ -2084,15 +2115,14 @@ impl tracing::Subscriber for GlobalCapture {
     fn event(&self, event: &tracing::Event<'_>) {
         let mut visitor = FieldVisitor::default();
         event.record(&mut visitor);
-        let line = format!(
-            "{}/{}/{}",
-            event.metadata().target(),
-            visitor.event_kind.unwrap_or_default(),
-            visitor.outcome.unwrap_or_default()
-        );
+        let captured = CapturedEvent {
+            target: event.metadata().target().to_owned(),
+            level: *event.metadata().level(),
+            fields: visitor.fields,
+        };
         let _ = TRACE_CAPTURE.try_with(|slot| {
             if let Some(events) = slot.borrow().as_ref() {
-                events.lock().unwrap().push(line.clone());
+                events.lock().unwrap().push(captured.clone());
             }
         });
     }
@@ -2110,7 +2140,7 @@ fn install_global_capture() {
 }
 
 struct TraceScope {
-    events: Arc<Mutex<Vec<String>>>,
+    events: Arc<Mutex<Vec<CapturedEvent>>>,
 }
 
 impl TraceScope {
@@ -2122,8 +2152,40 @@ impl TraceScope {
         Self { events }
     }
 
-    fn lines(&self) -> Vec<String> {
+    fn events(&self) -> Vec<CapturedEvent> {
         self.events.lock().unwrap().clone()
+    }
+
+    fn lines(&self) -> Vec<String> {
+        self.events()
+            .iter()
+            .map(|event| {
+                format!(
+                    "{}/{}/{}",
+                    event.target,
+                    event
+                        .fields
+                        .get("event_kind")
+                        .map(String::as_str)
+                        .unwrap_or(""),
+                    event
+                        .fields
+                        .get("outcome")
+                        .map(String::as_str)
+                        .unwrap_or("")
+                )
+            })
+            .collect()
+    }
+
+    fn count(&self, event_kind: &str, outcome: &str) -> usize {
+        self.events()
+            .iter()
+            .filter(|event| {
+                event.fields.get("event_kind").map(String::as_str) == Some(event_kind)
+                    && event.fields.get("outcome").map(String::as_str) == Some(outcome)
+            })
+            .count()
     }
 }
 
@@ -5843,7 +5905,6 @@ async fn d03_f2_u01_renewed_conflict_bound() {
     let (connector, mut coord) = setup().await;
     let revision = connector.model.lock().unwrap().revision;
     let script = connector.script();
-    script.strict();
     let start = tokio::time::Instant::now();
     script.push(ScriptInvocation::Renew(100), ScriptAction::RenewThenTtl(4));
     script.push(
@@ -5887,7 +5948,6 @@ async fn d03_f2_u01_renewed_conflict_bound() {
     let (connector, mut coord) = setup().await;
     let revision = connector.model.lock().unwrap().revision;
     let script = connector.script();
-    script.strict();
     let start = tokio::time::Instant::now();
     script.push(ScriptInvocation::Renew(100), ScriptAction::RenewThenTtl(4));
     script.push(
@@ -6893,4 +6953,222 @@ async fn d03_f2_u08_command_outcome_matrix() {
         node.report(ready).await.unwrap_err(),
         ControlError::LeaseLost
     );
+}
+
+// F3 — strict seam and telemetry contract.
+#[tokio::test(start_paused = true)]
+async fn d03_f3_seam_strict_and_invocation() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let strict = Script::new();
+    strict.strict();
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| {
+            strict.push(ScriptInvocation::AnyTxn, ScriptAction::Delegate)
+        }))
+        .is_err(),
+        "strict scripts reject wildcard invocations"
+    );
+    let strict = Script::new();
+    strict.strict();
+    strict.push(ScriptInvocation::Connect(0), ScriptAction::Delegate);
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| {
+            strict.take(&ScriptInvocation::Connect(1))
+        }))
+        .is_err(),
+        "strict scripts reject a different exact invocation"
+    );
+    let strict = Script::new();
+    strict.strict();
+    strict.push(ScriptInvocation::Connect(0), ScriptAction::Delegate);
+    assert!(strict.take(&ScriptInvocation::Connect(0)).is_some());
+    strict.assert_done();
+
+    let loose = Script::new();
+    loose.push(ScriptInvocation::AnyRange, ScriptAction::Delegate);
+    assert!(loose.take(&ScriptInvocation::Connect(0)).is_none());
+    assert!(
+        loose
+            .take(&ScriptInvocation::Range(RangeSpec::exact(
+                b"/k".to_vec(),
+                None
+            )))
+            .is_some()
+    );
+    loose.assert_done();
+
+    // Invocation is recorded at call time, before the boxed future is polled.
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model);
+    let mut backend = connector.connect(0, deadline()).await.unwrap();
+    assert_eq!(connector.calls().len(), 0);
+    let before = connector.invocations().len();
+    let future = backend.range(RangeSpec::exact(
+        b"/quervant/v1/control/term".to_vec(),
+        None,
+    ));
+    drop(future);
+    assert_eq!(connector.invocations().len(), before + 1);
+    assert_eq!(
+        connector.calls().len(),
+        0,
+        "dropped future was never polled"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn d03_f3_t01_telemetry_loss_outcomes() {
+    // Coordinator expired proof: one leader_lost/lost WARN.
+    let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
+    let scope = TraceScope::new();
+    tokio::time::advance(Duration::from_secs(13)).await;
+    assert_eq!(coord.tick().await.unwrap_err(), ControlError::LeaseLost);
+    assert_eq!(scope.count("leader_lost", "lost"), 1);
+    assert_eq!(scope.count("control_error", "lost"), 0);
+    drop(scope);
+    let _ = connector;
+
+    // Node expired proof: one control_error/lost WARN, never leader_lost.
+    let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
+    coord
+        .configure_node(profile(1, 1, RoleMask::READER, 2, 0, 1))
+        .await
+        .unwrap();
+    let mut node = NodeDriver::new(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::READER),
+    );
+    node.tick().await.unwrap();
+    let scope = TraceScope::new();
+    tokio::time::advance(Duration::from_secs(13)).await;
+    assert_eq!(node.tick().await.unwrap_err(), ControlError::LeaseLost);
+    assert_eq!(scope.count("control_error", "lost"), 1);
+    assert_eq!(scope.count("leader_lost", "lost"), 0);
+    drop(scope);
+
+    // Inactive node applied-then-lost registration: ambiguous, no committed event.
+    let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
+    coord
+        .configure_node(profile(1, 1, RoleMask::READER, 2, 0, 1))
+        .await
+        .unwrap();
+    connector
+        .script()
+        .push(ScriptInvocation::AnyTxn, ScriptAction::TxnApplyThenError);
+    let mut node = NodeDriver::new(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::READER),
+    );
+    let scope = TraceScope::new();
+    assert_eq!(node.tick().await.unwrap_err(), ControlError::AmbiguousWrite);
+    assert_eq!(scope.count("control_error", "ambiguous"), 1);
+    assert_eq!(scope.count("node_registered", "committed"), 0);
+    drop(scope);
+
+    // Coordinator ambiguous election: control_error/ambiguous.
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model);
+    bootstrap(&connector).await;
+    connector
+        .script()
+        .push(ScriptInvocation::AnyTxn, ScriptAction::TxnApplyThenError);
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    let scope = TraceScope::new();
+    assert_eq!(
+        coord.tick().await.unwrap_err(),
+        ControlError::AmbiguousWrite
+    );
+    assert_eq!(scope.count("control_error", "ambiguous"), 1);
+    assert_eq!(scope.count("leader_acquired", "committed"), 0);
+    drop(scope);
+
+    // Fatal run: exactly one control_error/fatal.
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model);
+    bootstrap(&connector).await;
+    connector.script().push(
+        ScriptInvocation::AnyConnect,
+        ScriptAction::ControlError(ControlError::WrongCluster),
+    );
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    let scope = TraceScope::new();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let result = tokio::time::timeout(Duration::from_secs(5), coord.run(cancel))
+        .await
+        .expect("fatal run");
+    assert_eq!(result.unwrap_err(), ControlError::WrongCluster);
+    assert_eq!(scope.count("control_error", "fatal"), 1);
+    drop(scope);
+
+    // Admin committed event carries the actual state revision.
+    let (_connector, mut coord) = acquired(model_with_catalog(1).0).await;
+    let scope = TraceScope::new();
+    coord
+        .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+        .await
+        .unwrap();
+    let event = scope
+        .events()
+        .into_iter()
+        .find(|event| event.fields.get("event_kind").map(String::as_str) == Some("desired_changed"))
+        .expect("admin committed event");
+    assert_eq!(event.fields.get("term").map(String::as_str), Some("1"));
+    assert_eq!(event.fields.get("state_rev").map(String::as_str), Some("1"));
+    assert_eq!(
+        event.fields.get("outcome").map(String::as_str),
+        Some("committed")
+    );
+    drop(scope);
+
+    // Scheduler committed event carries the step kind.
+    let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
+    coord
+        .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+        .await
+        .unwrap();
+    coord.manage_index(id1(), policy()).await.unwrap();
+    let mut node = NodeDriver::new(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::BOTH),
+    );
+    node.tick().await.unwrap();
+    let scope = TraceScope::new();
+    assert!(matches!(
+        coord.tick().await.unwrap(),
+        CoordinatorTick::Changed { .. }
+    ));
+    let event = scope
+        .events()
+        .into_iter()
+        .find(|event| event.fields.contains_key("step_kind"))
+        .expect("scheduler committed event");
+    assert_eq!(
+        event.fields.get("step_kind").map(String::as_str),
+        Some("assign_writer")
+    );
+    assert_eq!(
+        event.fields.get("outcome").map(String::as_str),
+        Some("committed")
+    );
+    drop(scope);
+
+    // No-op admin emits no new committed change event.
+    let (_connector, mut coord) = acquired(model_with_catalog(1).0).await;
+    coord
+        .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+        .await
+        .unwrap();
+    let scope = TraceScope::new();
+    assert_eq!(
+        coord
+            .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+            .await
+            .unwrap(),
+        ChangeOutcome::Unchanged
+    );
+    assert_eq!(scope.count("desired_changed", "committed"), 0);
 }

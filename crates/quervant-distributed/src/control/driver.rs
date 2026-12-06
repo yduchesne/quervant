@@ -127,11 +127,14 @@ fn emit_lost(error: ControlError) {
 }
 
 fn emit_node_lost(error: ControlError) {
-    if matches!(
-        error,
-        ControlError::AmbiguousWrite | ControlError::LeaseLost | ControlError::LeaseUncertain
-    ) {
-        tracing::warn!(target: TELEMETRY_TARGET, event_kind = "control_error", outcome = "lost");
+    match error {
+        ControlError::AmbiguousWrite => {
+            tracing::warn!(target: TELEMETRY_TARGET, event_kind = "control_error", outcome = "ambiguous");
+        }
+        ControlError::LeaseLost | ControlError::LeaseUncertain => {
+            tracing::warn!(target: TELEMETRY_TARGET, event_kind = "control_error", outcome = "lost");
+        }
+        _ => {}
     }
 }
 
@@ -311,6 +314,7 @@ impl<C: Connector> CoordinatorDriver<C> {
             return result;
         };
         if Instant::now() >= session.valid_until {
+            emit_lost(ControlError::LeaseLost);
             return Err(ControlError::LeaseLost);
         }
         let result = self.active_inner(session, deadline).await;
@@ -978,11 +982,13 @@ impl<C: Connector> NodeDriver<C> {
         let Some(session) = self.session.take() else {
             let result = self.register_inner(deadline).await;
             if let Err(error) = &result {
+                emit_node_lost(*error);
                 self.maybe_rotate(*error);
             }
             return result;
         };
         if Instant::now() >= session.valid_until {
+            emit_node_lost(ControlError::LeaseLost);
             return Err(ControlError::LeaseLost);
         }
         let result = self.renew_inner(session, deadline).await;
