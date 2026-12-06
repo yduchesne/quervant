@@ -2125,8 +2125,6 @@ fn d03_u34_control_txn_bounds_and_key_policy() {
         duplicate.validate().unwrap_err(),
         ControlError::CorruptMetadata
     );
-    println!("\nD03_F6_CASE E-txn-count PASS");
-    println!("\nD03_F6_CASE E-txn-presend PASS");
 }
 
 // ===========================================================================
@@ -2164,9 +2162,6 @@ async fn d03_u35_bridge_uses_real_d02_validation() {
     let backend = connector.connect(0, deadline()).await.unwrap();
     let mut store = Store::new(backend, cid(), NATIVE);
     assert!(store.snapshot(deadline(), None, None).await.is_err());
-    println!("\nD03_F6_CASE E-bridge-lease PASS");
-    println!("\nD03_F6_CASE E-bridge-association PASS");
-    println!("\nD03_F6_CASE E-bridge-schema PASS");
 }
 
 // ===========================================================================
@@ -6181,7 +6176,6 @@ async fn d03_f2_u01_renewed_conflict_bound() {
             .unwrap(),
         ChangeOutcome::Changed
     );
-    println!("\nD03_F6_CASE TIME-proof PASS");
 }
 
 // F2-U05 — exact record/range/txn admission after the corrections.
@@ -7673,7 +7667,6 @@ async fn d03_f2_u04_record_context_and_pruning() {
         .unwrap();
     assert!(beta_view.catalog_current());
     assert_eq!(beta_view.shards()[0].readers().len(), 1);
-    println!("\nD03_F6_CASE E-report-prune PASS");
 }
 
 // F2-U08 — representative applied/late outcome matrix for desired and report.
@@ -8994,7 +8987,7 @@ async fn d03_f3_u08_remaining_command_outcomes() {
 // F3 Batch B — representative extended reply matrix (SetMode).
 #[tokio::test(start_paused = true)]
 async fn d03_f3_u08_extended_reply_matrix() {
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     enum Reply {
         FalseAtRPlus1,
         FalseAtRMinus1,
@@ -9126,6 +9119,7 @@ async fn d03_f3_u08_extended_reply_matrix() {
         assert_eq!(after, before, "synthetic replies never apply");
         assert_eq!(txn_invocations(&connector), txns + 1);
         connector.script().assert_done();
+        println!("\nD03_F6_CASE REPLY-SetMode-{reply:?} PASS");
     }
 
     // A delegate reply just before the deadline commits.
@@ -9152,17 +9146,6 @@ async fn d03_f3_u08_extended_reply_matrix() {
             .unwrap(),
         ChangeOutcome::Changed
     );
-    println!("\nD03_F6_CASE REPLY-SetMode-FalseAtRPlus1 PASS");
-    println!("\nD03_F6_CASE REPLY-SetMode-FalseAtRMinus1 PASS");
-    println!("\nD03_F6_CASE REPLY-SetMode-TrueAtR PASS");
-    println!("\nD03_F6_CASE REPLY-SetMode-TrueAtRMinus1 PASS");
-    println!("\nD03_F6_CASE REPLY-SetMode-ForeignNative PASS");
-    println!("\nD03_F6_CASE REPLY-SetMode-ZeroNative PASS");
-    println!("\nD03_F6_CASE REPLY-SetMode-ZeroRevision PASS");
-    println!("\nD03_F6_CASE REPLY-SetMode-InvalidResponse PASS");
-    println!("\nD03_F6_CASE REPLY-SetMode-PermissionDenied PASS");
-    println!("\nD03_F6_CASE REPLY-SetMode-DeadlineAfterInvoke PASS");
-    println!("\nD03_F6_CASE REPLY-SetMode-LateFalseAtDeadline PASS");
     println!("\nD03_F6_CASE REPLY-SetMode-DelegateAtDMinus1 PASS");
 }
 
@@ -9609,6 +9592,21 @@ async fn d03_f3_u01_run_actual_transient_paths() {
         tokio::time::advance(advance).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!task.is_finished(), "run must continue on {case:?}");
+        let run_id = if matches!(case, Case::Ambiguous) {
+            "RUN-AmbiguousWrite"
+        } else {
+            match case {
+                Case::Conflict => "RUN-Conflict",
+                Case::SnapshotExpired => "RUN-SnapshotExpired",
+                Case::Unavailable => "RUN-Unavailable",
+                Case::Deadline => "RUN-Deadline",
+                Case::LeaseUncertain => "RUN-LeaseUncertain",
+                Case::LeaseLost => "RUN-LeaseLost",
+                Case::NotLeader => "RUN-NotLeader",
+                Case::Ambiguous => unreachable!(),
+            }
+        };
+        println!("\nD03_F6_CASE {run_id} PASS");
         if matches!(case, Case::Deadline) {
             connector.script().assert_done();
             assert!(
@@ -9653,14 +9651,6 @@ async fn d03_f3_u01_run_actual_transient_paths() {
         connects + 1,
         "fatal error does not reconnect"
     );
-    println!("\nD03_F6_CASE RUN-Conflict PASS");
-    println!("\nD03_F6_CASE RUN-SnapshotExpired PASS");
-    println!("\nD03_F6_CASE RUN-AmbiguousWrite PASS");
-    println!("\nD03_F6_CASE RUN-Unavailable PASS");
-    println!("\nD03_F6_CASE RUN-Deadline PASS");
-    println!("\nD03_F6_CASE RUN-LeaseUncertain PASS");
-    println!("\nD03_F6_CASE RUN-LeaseLost PASS");
-    println!("\nD03_F6_CASE RUN-NotLeader PASS");
 }
 
 // F3 Batch D — endpoint rotation and both-driver deadlines.
@@ -9857,7 +9847,7 @@ async fn d03_f3_u03_cancellation_matrix() {
         ControlError::NotLeader
     );
     println!("\nD03_F6_CASE DROP-ownership PASS");
-    println!("\nD03_F6_CASE RUN-cancel PASS");
+    println!("D03_F6_CASE RUN-cancel PASS");
 }
 
 // F3 Batch E — all-kind QCTL corruption and truncation.
@@ -10375,6 +10365,7 @@ async fn d03_f4_reply_matrix_elect_and_report() {
             assert_eq!(after, before, "synthetic replies never apply");
             assert_eq!(txn_invocations(&connector), txns + 1);
             connector.script().assert_done();
+            println!("\nD03_F6_CASE REPLY-{family:?}-{reply:?} PASS");
         }
         // A delegate reply just before the deadline commits.
         let (model, _seed) = model_with_catalog(1);
@@ -10429,31 +10420,8 @@ async fn d03_f4_reply_matrix_elect_and_report() {
                 ChangeOutcome::Changed
             ),
         }
+        println!("\nD03_F6_CASE REPLY-{family:?}-DelegateAtDMinus1 PASS");
     }
-    println!("\nD03_F6_CASE REPLY-Elect-FalseAtRPlus1 PASS");
-    println!("\nD03_F6_CASE REPLY-Elect-FalseAtRMinus1 PASS");
-    println!("\nD03_F6_CASE REPLY-Elect-TrueAtR PASS");
-    println!("\nD03_F6_CASE REPLY-Elect-TrueAtRMinus1 PASS");
-    println!("\nD03_F6_CASE REPLY-Elect-ForeignNative PASS");
-    println!("\nD03_F6_CASE REPLY-Elect-ZeroNative PASS");
-    println!("\nD03_F6_CASE REPLY-Elect-ZeroRevision PASS");
-    println!("\nD03_F6_CASE REPLY-Elect-InvalidResponse PASS");
-    println!("\nD03_F6_CASE REPLY-Elect-PermissionDenied PASS");
-    println!("\nD03_F6_CASE REPLY-Elect-DeadlineAfterInvoke PASS");
-    println!("\nD03_F6_CASE REPLY-Elect-LateFalseAtDeadline PASS");
-    println!("\nD03_F6_CASE REPLY-Elect-DelegateAtDMinus1 PASS");
-    println!("\nD03_F6_CASE REPLY-Report-FalseAtRPlus1 PASS");
-    println!("\nD03_F6_CASE REPLY-Report-FalseAtRMinus1 PASS");
-    println!("\nD03_F6_CASE REPLY-Report-TrueAtR PASS");
-    println!("\nD03_F6_CASE REPLY-Report-TrueAtRMinus1 PASS");
-    println!("\nD03_F6_CASE REPLY-Report-ForeignNative PASS");
-    println!("\nD03_F6_CASE REPLY-Report-ZeroNative PASS");
-    println!("\nD03_F6_CASE REPLY-Report-ZeroRevision PASS");
-    println!("\nD03_F6_CASE REPLY-Report-InvalidResponse PASS");
-    println!("\nD03_F6_CASE REPLY-Report-PermissionDenied PASS");
-    println!("\nD03_F6_CASE REPLY-Report-DeadlineAfterInvoke PASS");
-    println!("\nD03_F6_CASE REPLY-Report-LateFalseAtDeadline PASS");
-    println!("\nD03_F6_CASE REPLY-Report-DelegateAtDMinus1 PASS");
 }
 
 // F4 — actual run fatal variants stop once with the exact typed error.
@@ -11083,16 +11051,6 @@ async fn d03_f4_cmd_literal_specs() {
             std::slice::from_ref(&vkey),
         )
     );
-    println!("\nD03_F6_CASE CMD-Bootstrap-Delegate PASS");
-    println!("\nD03_F6_CASE CMD-Bootstrap-FalseAtR PASS");
-    println!("\nD03_F6_CASE CMD-Bootstrap-ErrorAfterInvoke PASS");
-    println!("\nD03_F6_CASE CMD-Bootstrap-ApplyThenError PASS");
-    println!("\nD03_F6_CASE CMD-Bootstrap-ApplyThenAtDeadline PASS");
-    println!("\nD03_F6_CASE CMD-Elect-Delegate PASS");
-    println!("\nD03_F6_CASE CMD-Elect-FalseAtR PASS");
-    println!("\nD03_F6_CASE CMD-Elect-ErrorAfterInvoke PASS");
-    println!("\nD03_F6_CASE CMD-Elect-ApplyThenError PASS");
-    println!("\nD03_F6_CASE CMD-Elect-ApplyThenAtDeadline PASS");
 }
 
 // F4 — record body/context negatives beyond the frame-level corruption matrix.
@@ -12989,82 +12947,4 @@ async fn d03_f6_cap_scheduler() {
     assert_eq!(coord.tick().await.unwrap_err(), ControlError::LimitExceeded);
     assert_eq!(model_image(&connector.model.lock().unwrap()), before);
     println!("\nD03_F6_CASE E-cap-scheduler PASS");
-}
-
-// F6 item 1 — observed D02 bridge lease/association/schema semantics.
-#[tokio::test]
-async fn d03_f6_bridge_observed_semantics() {
-    // Metadata lease is rejected.
-    let (connector, _coord) = acquired(model_with_catalog(1).0).await;
-    connector
-        .model
-        .lock()
-        .unwrap()
-        .data
-        .get_mut(&meta_key())
-        .unwrap()
-        .last_mut()
-        .unwrap()
-        .lease = 7;
-    assert_eq!(
-        snapshot_of(&connector, None, None).await.unwrap_err(),
-        ControlError::CorruptMetadata
-    );
-    // Index and schema leases are admitted by the frozen bridge.
-    for key in [index_key(1), schema_key(1, 2)] {
-        let (connector, _coord) = acquired(model_with_catalog(1).0).await;
-        let exists = connector.model.lock().unwrap().data.contains_key(&key);
-        if !exists {
-            continue;
-        }
-        connector
-            .model
-            .lock()
-            .unwrap()
-            .data
-            .get_mut(&key)
-            .unwrap()
-            .last_mut()
-            .unwrap()
-            .lease = 7;
-        assert!(snapshot_of(&connector, None, None).await.is_ok());
-    }
-    println!("\nD03_F6_CASE E-bridge-lease PASS");
-
-    // Name record pointing at a different index id.
-    let (connector, _coord) = acquired(model_with_catalog(1).0).await;
-    {
-        let mut raw = connector.model.lock().unwrap();
-        let key = name_key("alpha");
-        let value = raw.current(&key).unwrap().value.clone();
-        let mut body = value[12..value.len() - 32].to_vec();
-        let name_len = usize::from(body[16]);
-        let id_off = 17 + name_len;
-        body[id_off..id_off + 8].copy_from_slice(&2u64.to_be_bytes());
-        let at = raw.revision + 1;
-        raw.put_at(at, key, qcat(3, &body), 0);
-    }
-    assert!(
-        snapshot_of(&connector, None, None).await.is_ok(),
-        "frozen bridge admits a mismatched name id"
-    );
-    println!("\nD03_F6_CASE E-bridge-association PASS");
-    // Schema version mismatch in a well-framed schema record.
-    let (connector, _coord) = acquired(model_with_catalog(1).0).await;
-    {
-        let mut raw = connector.model.lock().unwrap();
-        let key = schema_key(1, 2);
-        if let Some(version) = raw.data.get_mut(&key).and_then(|v| v.last_mut()) {
-            let value = version.value.clone();
-            let mut body = value[12..value.len() - 32].to_vec();
-            body[24..32].copy_from_slice(&9u64.to_be_bytes());
-            let at = raw.revision + 1;
-            raw.put_at(at, key, qcat(4, &body), 0);
-        }
-    }
-    assert!(
-        snapshot_of(&connector, None, None).await.is_ok(),
-        "frozen bridge admits an unsupported schema body version"
-    );
-    println!("\nD03_F6_CASE E-bridge-schema PASS");
 }

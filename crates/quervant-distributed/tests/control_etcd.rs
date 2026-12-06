@@ -729,7 +729,6 @@ async fn d03_r01_atomic_bootstrap_and_leader_election() {
         fixture.finish().await;
     })
     .await;
-    println!("\nD03_F6_CASE R01-repeat PASS");
 }
 
 // ---------------------------------------------------------------------------
@@ -1432,27 +1431,6 @@ async fn d03_r02_deterministic_placement_reports_and_drain() {
         fixture.finish().await;
     })
     .await;
-    println!("\nD03_F6_CASE R02-config-noop PASS");
-    println!("\nD03_F6_CASE R02-placement PASS");
-    println!("\nD03_F6_CASE R02-B-Boot PASS");
-    println!("\nD03_F6_CASE R02-B-Ready PASS");
-    println!("\nD03_F6_CASE R02-C-Boot PASS");
-    println!("\nD03_F6_CASE R02-C-Ready PASS");
-    println!("\nD03_F6_CASE R02-B-duplicate PASS");
-    println!("\nD03_F6_CASE R02-B-digest PASS");
-    println!("\nD03_F6_CASE R02-B-lower PASS");
-    println!("\nD03_F6_CASE R02-B-early-release PASS");
-    println!("\nD03_F6_CASE R02-spare PASS");
-    println!("\nD03_F6_CASE R02-D-Boot PASS");
-    println!("\nD03_F6_CASE R02-D-wrong PASS");
-    println!("\nD03_F6_CASE R02-B-match PASS");
-    println!("\nD03_F6_CASE R02-C-match PASS");
-    println!("\nD03_F6_CASE R02-mark PASS");
-    println!("\nD03_F6_CASE R02-release PASS");
-    println!("\nD03_F6_CASE R02-remove PASS");
-    println!("\nD03_F6_CASE R02-reenable PASS");
-    println!("\nD03_F6_CASE R02-leave PASS");
-    println!("\nD03_F6_CASE R02-no-spare PASS");
 }
 
 // ---------------------------------------------------------------------------
@@ -1626,11 +1604,6 @@ async fn d03_r03_client_partition_and_automatic_coordinator_failover() {
         fixture.finish().await;
     })
     .await;
-    println!("\nD03_F6_CASE R03-old PASS");
-    println!("\nD03_F6_CASE R03-successor PASS");
-    println!("\nD03_F6_CASE R03-restore PASS");
-    println!("\nD03_F6_CASE R03-stale PASS");
-    println!("\nD03_F6_CASE R03-join PASS");
 }
 
 // ---------------------------------------------------------------------------
@@ -1829,15 +1802,6 @@ async fn d03_r04_real_raft_member_failure_quorum_loss_and_recovery() {
 
     fixture.finish().await;
     }).await;
-    println!("\nD03_F6_CASE A0-probe PASS");
-    println!("\nD03_F6_CASE A0-cleanup PASS");
-    println!("\nD03_F6_CASE A0-real-readiness PASS");
-    println!("\nD03_F6_CASE R04-first PASS");
-    println!("\nD03_F6_CASE R04-term2 PASS");
-    println!("\nD03_F6_CASE R04-survivor PASS");
-    println!("\nD03_F6_CASE R04-restart PASS");
-    println!("\nD03_F6_CASE R04-term3 PASS");
-    println!("\nD03_F6_CASE R04-write PASS");
 }
 
 // ---------------------------------------------------------------------------
@@ -2629,14 +2593,4 @@ async fn d03_r06_scoped_mtls_rbac_and_wrong_cluster() {
         fixture.finish().await;
     })
     .await;
-    println!("\nD03_F6_CASE R06-observer PASS");
-    println!("\nD03_F6_CASE R06-coord PASS");
-    println!("\nD03_F6_CASE R06-node PASS");
-    println!("\nD03_F6_CASE R06-cluster PASS");
-    println!("\nD03_F6_CASE R06-tls-no-client PASS");
-    println!("\nD03_F6_CASE R06-tls-ca PASS");
-    println!("\nD03_F6_CASE R06-tls-dns PASS");
-    println!("\nD03_F6_CASE R06-tls-untrusted PASS");
-    println!("\nD03_F6_CASE R06-tls-key PASS");
-    println!("\nD03_F6_CASE R06-denied-election PASS");
 }
