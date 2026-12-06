@@ -1991,9 +1991,15 @@ fn d03_u34_control_txn_bounds_and_key_policy() {
         canonical(&[t, st, e1, e2]).validate().unwrap_err(),
         ControlError::CorruptMetadata
     );
+    println!("\nD03_F6_CASE E-txn-count PASS");
 
     // Exact aggregate 262144 boundary with four canonical compare keys and one Put.
-    let keys = [meta_key(), term_key(), state_key(), leader_key()];
+    let keys = [
+        meta_key(),
+        term_key(),
+        state_key(),
+        epoch_key(NodeId::new(1).unwrap()),
+    ];
     let write_key = state_key();
     let base = keys.iter().map(Vec::len).sum::<usize>() + write_key.len() + 1;
     assert!(base < 262_144);
@@ -2162,6 +2168,197 @@ async fn d03_u35_bridge_uses_real_d02_validation() {
     let backend = connector.connect(0, deadline()).await.unwrap();
     let mut store = Store::new(backend, cid(), NATIVE);
     assert!(store.snapshot(deadline(), None, None).await.is_err());
+}
+
+
+// Each corrupt fixture starts from an actually admitted managed index. Merely
+// acquiring a coordinator does not cause snapshot() to read an unmanaged index.
+#[tokio::test]
+async fn d03_f6_bridge_managed_admission() {
+    #[derive(Clone, Copy, Debug)]
+    enum Fault {
+        LeasedMeta,
+        LeasedIndex,
+        LeasedSchema,
+        NameAssociation,
+        Descriptor,
+    }
+    for fault in [
+        Fault::LeasedMeta,
+        Fault::LeasedIndex,
+        Fault::LeasedSchema,
+        Fault::NameAssociation,
+        Fault::Descriptor,
+    ] {
+        let mut raw = Model::new();
+        let seeded = seed_indexes(&mut raw, &[(1, 1), (2, 1)]);
+        let model = Arc::new(Mutex::new(raw));
+        let (connector, mut coord) = acquired(model.clone()).await;
+        assert_eq!(
+            coord.manage_index(id1(), policy()).await.unwrap(),
+            ChangeOutcome::Changed
+        );
+        let view = read_view(&connector).await;
+        assert_eq!(view.managed().len(), 1);
+        assert_eq!(view.managed()[0].schema_version().get(), 1);
+        assert_eq!(view.managed()[0].schema_sha(), &seeded[0].1);
+        assert!(view.managed()[0].catalog_current());
+        assert!(snapshot_of(&connector, None, None).await.is_ok());
+        let original = model.lock().unwrap().clone();
+        {
+            let mut raw = model.lock().unwrap();
+            match fault {
+                Fault::LeasedMeta | Fault::LeasedIndex | Fault::LeasedSchema => {
+                    let key = match fault {
+                        Fault::LeasedMeta => meta_key(),
+                        Fault::LeasedIndex => index_key(1),
+                        Fault::LeasedSchema => schema_key(1, 1),
+                        _ => unreachable!(),
+                    };
+                    let record = raw.data.get_mut(&key).unwrap().last_mut().unwrap();
+                    assert_eq!(record.lease, 0);
+                    record.lease = 7;
+                }
+                Fault::NameAssociation => {
+                    let key = name_key("index0");
+                    assert!(raw.current(&index_key(2)).is_some());
+                    let record = raw.data.get_mut(&key).unwrap().last_mut().unwrap();
+                    let mut body = record.value[12..record.value.len() - 32].to_vec();
+                    let offset = 17 + usize::from(body[16]);
+                    assert_eq!(&body[offset..], &1u64.to_be_bytes());
+                    body[offset..].copy_from_slice(&2u64.to_be_bytes());
+                    record.value = qcat(3, &body);
+                }
+                Fault::Descriptor => {
+                    let schema = schema_key(1, 1);
+                    let index = index_key(1);
+                    let descriptor = SchemaDescriptor::from_schema(&simple_schema()).unwrap();
+                    let mut bytes = descriptor.bytes().to_vec();
+                    assert!(bytes.len() > 2);
+                    bytes.pop();
+                    let sha: [u8; 32] = Sha256::digest(&bytes).into();
+                    let mut schema_body = Vec::new();
+                    schema_body.extend_from_slice(&CID_BYTES);
+                    schema_body.extend_from_slice(&1u64.to_be_bytes());
+                    schema_body.extend_from_slice(&1u64.to_be_bytes());
+                    schema_body.extend_from_slice(&u32::try_from(bytes.len()).unwrap().to_be_bytes());
+                    schema_body.extend_from_slice(&bytes);
+                    schema_body.extend_from_slice(&sha);
+                    // Both seeded records were written at the same synthetic
+                    // revision. Replace their bytes there rather than creating
+                    // a second MVCC version of the immutable schema record.
+                    assert_eq!(
+                        raw.current(&schema).unwrap().mod_revision,
+                        raw.current(&index).unwrap().mod_revision
+                    );
+                    let record = raw.data.get_mut(&schema).unwrap().last_mut().unwrap();
+                    assert_eq!(record.version, 1);
+                    assert_eq!(record.create_revision, record.mod_revision);
+                    record.value = qcat(4, &schema_body);
+                    let record = raw.data.get_mut(&index).unwrap().last_mut().unwrap();
+                    let mut body = record.value[12..record.value.len() - 32].to_vec();
+                    // CID16, id8, name length1/name, lifecycle1, entry8, schema8.
+                    let offset = 24 + 1 + usize::from(body[24]) + 1 + 8 + 8;
+                    assert_eq!(&body[offset..offset + 32], descriptor.sha());
+                    body[offset..offset + 32].copy_from_slice(&sha);
+                    record.value = qcat(2, &body);
+                }
+            }
+        }
+        let before = model_image(&model.lock().unwrap());
+        let txns = txn_invocations(&connector);
+        let grants = grant_invocations(&connector);
+        assert_eq!(
+            snapshot_of(&connector, None, None).await.unwrap_err(),
+            ControlError::CorruptMetadata,
+            "{fault:?}"
+        );
+        assert_eq!(txn_invocations(&connector), txns);
+        assert_eq!(grant_invocations(&connector), grants);
+        assert_eq!(model_image(&model.lock().unwrap()), before);
+        *model.lock().unwrap() = original;
+        assert!(snapshot_of(&connector, None, None).await.is_ok());
+        let view = read_view(&connector).await;
+        assert_eq!(view.managed()[0].schema_sha(), &seeded[0].1);
+        assert!(view.managed()[0].catalog_current());
+        match fault {
+            Fault::LeasedMeta | Fault::LeasedIndex => {}
+            Fault::LeasedSchema => println!("\nD03_F6_CASE E-bridge-lease PASS"),
+            Fault::NameAssociation => println!("\nD03_F6_CASE E-bridge-association PASS"),
+            Fault::Descriptor => println!("\nD03_F6_CASE E-bridge-schema PASS"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn d03_f6_txn_presend_bounds() {
+    let (connector, _coord) = acquired(model_with_catalog(1).0).await;
+    let backend = connector.connect(0, deadline()).await.unwrap();
+    let mut store = Store::new(backend, cid(), NATIVE);
+    let before = model_image(&connector.model.lock().unwrap());
+    let e1 = epoch_key(NodeId::new(1).unwrap());
+    let e2 = epoch_key(NodeId::new(2).unwrap());
+    let writes = [term_key(), state_key(), e1.clone(), e2]
+        .into_iter()
+        .map(|key| ControlWrite::Put {
+            key,
+            value: vec![1],
+            lease: None,
+        })
+        .collect::<Vec<_>>();
+    let guard = vec![ControlCompare::VersionEq(leader_key(), 1)];
+    for count in 1..=3 {
+        assert!(
+            ControlTxn {
+                compares: guard.clone(),
+                writes: writes[..count].to_vec(),
+            }
+            .validate()
+            .is_ok()
+        );
+    }
+    let over_count = ControlTxn {
+        compares: guard,
+        writes,
+    };
+    let keys = [meta_key(), term_key(), state_key(), e1];
+    let write_key = state_key();
+    let key_bytes = keys.iter().map(Vec::len).sum::<usize>() + write_key.len();
+    let last = 262_144 - key_bytes - 3 * 65_536 - 1;
+    assert!(last > 0 && last < 65_536);
+    let make = |last_len: usize| ControlTxn {
+        compares: keys
+            .iter()
+            .enumerate()
+            .map(|(index, key)| {
+                ControlCompare::ValueEq(
+                    key.clone(),
+                    vec![0u8; if index == 3 { last_len } else { 65_536 }],
+                )
+            })
+            .collect(),
+        writes: vec![ControlWrite::Put {
+            key: write_key.clone(),
+            value: vec![1],
+            lease: None,
+        }],
+    };
+    assert_eq!(key_bytes + 3 * 65_536 + last + 1, 262_144);
+    assert!(make(last).validate().is_ok());
+    let over_bytes = make(last + 1);
+    for spec in [over_count, over_bytes] {
+        assert_eq!(spec.validate().unwrap_err(), ControlError::CorruptMetadata);
+        let invokes = connector.invocations().len();
+        let polls = connector.calls().len();
+        assert_eq!(
+            store.submit(deadline(), spec, before.0).await.unwrap_err(),
+            ControlError::CorruptMetadata
+        );
+        assert_eq!(connector.invocations().len(), invokes);
+        assert_eq!(connector.calls().len(), polls);
+        assert_eq!(model_image(&connector.model.lock().unwrap()), before);
+    }
+    println!("\nD03_F6_CASE E-txn-presend PASS");
 }
 
 // ===========================================================================
@@ -11364,10 +11561,10 @@ async fn d03_f5_ownership_resign_leave_register() {
 #[tokio::test(start_paused = true)]
 async fn d03_f6_bootstrap_confirmation_and_presend() {
     // Pre-send Range failures: no Txn and the exact typed error.
-    for (fault, expected) in [
-        (KvFailure::PermissionDenied, ControlError::PermissionDenied),
-        (KvFailure::Unavailable, ControlError::Unavailable),
-        (KvFailure::Compacted, ControlError::SnapshotExpired),
+    for (fault, expected, case) in [
+        (KvFailure::PermissionDenied, ControlError::PermissionDenied, "B-presend-permission"),
+        (KvFailure::Unavailable, ControlError::Unavailable, "B-presend-unavailable"),
+        (KvFailure::Compacted, ControlError::SnapshotExpired, "B-presend-compacted"),
     ] {
         let (model, _seed) = model_with_catalog(1);
         let connector = FakeConnector::new(model);
@@ -11381,6 +11578,7 @@ async fn d03_f6_bootstrap_confirmation_and_presend() {
         );
         assert_eq!(txn_invocations(&connector), txns, "no Txn before submit");
         connector.script().assert_done();
+        println!("\nD03_F6_CASE {case} PASS");
     }
     let (model, _seed) = model_with_catalog(1);
     let connector = FakeConnector::new(model);
@@ -11398,10 +11596,7 @@ async fn d03_f6_bootstrap_confirmation_and_presend() {
     );
     assert_eq!(txn_invocations(&connector), txns);
     connector.script().assert_done();
-    println!("\nD03_F6_CASE B-presend-permission PASS");
-    println!("D03_F6_CASE B-presend-unavailable PASS");
-    println!("D03_F6_CASE B-presend-compacted PASS");
-    println!("D03_F6_CASE B-presend-deadline PASS");
+    println!("\nD03_F6_CASE B-presend-deadline PASS");
 
     // Committed bootstrap, then confirmation Range denied: AmbiguousWrite.
     let (model, _seed) = model_with_catalog(1);
@@ -12801,50 +12996,27 @@ async fn d03_f6_cmd_literal_outcomes() {
                 }
             }
             assert_eq!(txn_invocations(&connector), txns + 1);
+            assert_eq!(f4_last_spec(&connector), expected);
+            let after = model_image(&model.lock().unwrap());
+            match outcome {
+                Outcome::Delegate | Outcome::ApplyThenError | Outcome::ApplyThenAtDeadline => {
+                    let mut writes = Vec::new();
+                    let mut deletes = Vec::new();
+                    for write in &expected.writes {
+                        match write {
+                            ControlWrite::Put { key, value, lease } => {
+                                writes.push((key.clone(), value.clone(), lease.unwrap_or(0)));
+                            }
+                            ControlWrite::DeleteExact(key) => deletes.push(key.clone()),
+                        }
+                    }
+                    assert_delta_image(&before, &after, &writes, &deletes);
+                }
+                Outcome::FalseAtR | Outcome::ErrorAfterInvoke => assert_eq!(after, before),
+            }
             connector.script().assert_done();
-            println!("\nD03_F6_CASE CMD-{cmd:?}-{outcome:?} PASS");
-        }
+                }
     }
-    println!("\nD03_F6_CASE CMD-Configure-Delegate PASS");
-    println!("\nD03_F6_CASE CMD-Configure-FalseAtR PASS");
-    println!("\nD03_F6_CASE CMD-Configure-ErrorAfterInvoke PASS");
-    println!("\nD03_F6_CASE CMD-Configure-ApplyThenError PASS");
-    println!("\nD03_F6_CASE CMD-Configure-ApplyThenAtDeadline PASS");
-    println!("\nD03_F6_CASE CMD-Register-Delegate PASS");
-    println!("\nD03_F6_CASE CMD-Register-FalseAtR PASS");
-    println!("\nD03_F6_CASE CMD-Register-ErrorAfterInvoke PASS");
-    println!("\nD03_F6_CASE CMD-Register-ApplyThenError PASS");
-    println!("\nD03_F6_CASE CMD-Register-ApplyThenAtDeadline PASS");
-    println!("\nD03_F6_CASE CMD-Manage-Delegate PASS");
-    println!("\nD03_F6_CASE CMD-Manage-FalseAtR PASS");
-    println!("\nD03_F6_CASE CMD-Manage-ErrorAfterInvoke PASS");
-    println!("\nD03_F6_CASE CMD-Manage-ApplyThenError PASS");
-    println!("\nD03_F6_CASE CMD-Manage-ApplyThenAtDeadline PASS");
-    println!("\nD03_F6_CASE CMD-Scheduler-Delegate PASS");
-    println!("\nD03_F6_CASE CMD-Scheduler-FalseAtR PASS");
-    println!("\nD03_F6_CASE CMD-Scheduler-ErrorAfterInvoke PASS");
-    println!("\nD03_F6_CASE CMD-Scheduler-ApplyThenError PASS");
-    println!("\nD03_F6_CASE CMD-Scheduler-ApplyThenAtDeadline PASS");
-    println!("\nD03_F6_CASE CMD-Report-Delegate PASS");
-    println!("\nD03_F6_CASE CMD-Report-FalseAtR PASS");
-    println!("\nD03_F6_CASE CMD-Report-ErrorAfterInvoke PASS");
-    println!("\nD03_F6_CASE CMD-Report-ApplyThenError PASS");
-    println!("\nD03_F6_CASE CMD-Report-ApplyThenAtDeadline PASS");
-    println!("\nD03_F6_CASE CMD-SetMode-Delegate PASS");
-    println!("\nD03_F6_CASE CMD-SetMode-FalseAtR PASS");
-    println!("\nD03_F6_CASE CMD-SetMode-ErrorAfterInvoke PASS");
-    println!("\nD03_F6_CASE CMD-SetMode-ApplyThenError PASS");
-    println!("\nD03_F6_CASE CMD-SetMode-ApplyThenAtDeadline PASS");
-    println!("\nD03_F6_CASE CMD-Resign-Delegate PASS");
-    println!("\nD03_F6_CASE CMD-Resign-FalseAtR PASS");
-    println!("\nD03_F6_CASE CMD-Resign-ErrorAfterInvoke PASS");
-    println!("\nD03_F6_CASE CMD-Resign-ApplyThenError PASS");
-    println!("\nD03_F6_CASE CMD-Resign-ApplyThenAtDeadline PASS");
-    println!("\nD03_F6_CASE CMD-Leave-Delegate PASS");
-    println!("\nD03_F6_CASE CMD-Leave-FalseAtR PASS");
-    println!("\nD03_F6_CASE CMD-Leave-ErrorAfterInvoke PASS");
-    println!("\nD03_F6_CASE CMD-Leave-ApplyThenError PASS");
-    println!("\nD03_F6_CASE CMD-Leave-ApplyThenAtDeadline PASS");
 }
 
 // F6 item 5 — ControlEndpoints structural validation with valid PEM material.
