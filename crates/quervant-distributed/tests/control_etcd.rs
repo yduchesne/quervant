@@ -56,6 +56,64 @@ fn profile_body(id: u64, domain: u32, roles: u8, reader: u8, writer: u8, boot: u
     out
 }
 
+fn profile_body_mode(
+    id: u64,
+    domain: u32,
+    roles: u8,
+    reader: u8,
+    writer: u8,
+    boot: u8,
+    mode: u8,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&id.to_be_bytes());
+    out.extend_from_slice(&domain.to_be_bytes());
+    out.push(roles);
+    out.push(mode);
+    out.push(reader);
+    out.push(writer);
+    out.push(boot);
+    out.extend_from_slice(&12u16.to_be_bytes());
+    out.extend_from_slice(&16u16.to_be_bytes());
+    out
+}
+
+fn managed_alpha_rows(writer: Option<(u64, u64, u64)>, readers: &[(u64, u64, u64, u8)]) -> Vec<u8> {
+    let sha = *SchemaDescriptor::from_schema(&simple_schema())
+        .unwrap()
+        .sha();
+    let mut out = Vec::new();
+    out.extend_from_slice(&1u64.to_be_bytes());
+    out.extend_from_slice(&1u64.to_be_bytes());
+    out.extend_from_slice(&sha);
+    out.extend_from_slice(&1u32.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&1u64.to_be_bytes());
+    out.push(2);
+    out.extend_from_slice(&2u16.to_be_bytes());
+    out.extend_from_slice(&3u16.to_be_bytes());
+    out.extend_from_slice(&3u16.to_be_bytes());
+    out.extend_from_slice(&4u16.to_be_bytes());
+    out.extend_from_slice(&0u32.to_be_bytes());
+    match writer {
+        Some((node, inc, rev)) => {
+            out.push(1);
+            out.extend_from_slice(&node.to_be_bytes());
+            out.extend_from_slice(&inc.to_be_bytes());
+            out.extend_from_slice(&rev.to_be_bytes());
+        }
+        None => out.push(0),
+    }
+    out.push(u8::try_from(readers.len()).unwrap());
+    for (node, inc, rev, mode) in readers {
+        out.extend_from_slice(&node.to_be_bytes());
+        out.extend_from_slice(&inc.to_be_bytes());
+        out.extend_from_slice(&rev.to_be_bytes());
+        out.push(*mode);
+    }
+    out
+}
+
 fn managed_alpha_body() -> Vec<u8> {
     let sha = *SchemaDescriptor::from_schema(&simple_schema())
         .unwrap()
@@ -198,17 +256,17 @@ fn node_agent(fixture: &ClusterFixture, index: usize, roles: RoleMask) -> NodeAg
     )
 }
 
-async fn renew_r06(coord: &mut Coordinator, node_a: &mut NodeAgent, node_b: &mut NodeAgent) {
+async fn renew_r06(
+    fixture: &mut ClusterFixture,
+    coord: &mut Coordinator,
+    node_a: &mut NodeAgent,
+    node_b: &mut NodeAgent,
+    term: u64,
+) {
+    let before = fixture.root().snapshot(b"/quervant/v1/control/").await;
     match coord.tick().await {
-        Ok(CoordinatorTick::Stable { .. }) | Ok(CoordinatorTick::Changed { .. }) => {}
-        Err(
-            ControlError::Unavailable
-            | ControlError::Deadline
-            | ControlError::LeaseUncertain
-            | ControlError::LeaseLost
-            | ControlError::NotLeader,
-        ) => {}
-        other => panic!("unexpected renewal tick: {other:?}"),
+        Ok(CoordinatorTick::Stable { term: actual }) => assert_eq!(actual.get(), term),
+        other => panic!("expected Stable term {term}: {other:?}"),
     }
     for node in [node_a, node_b] {
         match node.tick().await {
@@ -216,6 +274,34 @@ async fn renew_r06(coord: &mut Coordinator, node_a: &mut NodeAgent, node_b: &mut
             other => panic!("node renewal failed: {other:?}"),
         }
     }
+    let after = fixture.root().snapshot(b"/quervant/v1/control/").await;
+    assert_eq!(before, after, "renewal changes no durable record");
+}
+
+type ReportTuple = (u64, u32, u64, u8, u64, [u8; 32]);
+
+fn live_report_body(
+    node: (u64, u64, u64, u64, u8),
+    report: ReportTuple,
+) -> Vec<u8> {
+    let (node, inc, lease, seq, roles) = node;
+    let (index, shard, rev, phase, generation, digest) = report;
+    let mut out = Vec::new();
+    out.extend_from_slice(&node.to_be_bytes());
+    out.extend_from_slice(&inc.to_be_bytes());
+    out.extend_from_slice(&lease.to_be_bytes());
+    out.extend_from_slice(&seq.to_be_bytes());
+    out.push(roles);
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.push(1);
+    out.extend_from_slice(&index.to_be_bytes());
+    out.extend_from_slice(&shard.to_be_bytes());
+    out.extend_from_slice(&rev.to_be_bytes());
+    out.push(phase);
+    out.extend_from_slice(&generation.to_be_bytes());
+    out.extend_from_slice(&digest);
+    out
 }
 
 struct OwnedCoordinatorRun {
@@ -644,6 +730,40 @@ async fn d03_r02_deterministic_placement_reports_and_drain() {
         let index = bootstrap_d02(&fixture, 1).await;
         bootstrap_control_or_panic(&fixture).await;
 
+        async fn tick_exact(
+            fixture: &mut ClusterFixture,
+            coord: &mut Coordinator,
+            profiles: &[Vec<u8>],
+            managed: Option<Vec<u8>>,
+            seq: u64,
+        ) {
+            let state_key = b"/quervant/v1/control/state".to_vec();
+            let before = fixture.root().snapshot(b"/quervant/v1/control/").await;
+            match coord.tick().await.unwrap() {
+                CoordinatorTick::Changed {
+                    term,
+                    state_revision,
+                } => {
+                    assert_eq!(term.get(), 1);
+                    assert_eq!(state_revision.get(), seq);
+                }
+                other => panic!("expected Changed({seq}): {other:?}"),
+            }
+            let after = fixture.root().snapshot(b"/quervant/v1/control/").await;
+            assert_raw_delta(
+                &before,
+                &after,
+                &[(
+                    state_key,
+                    qctl_record(2, fixture.native(), &state_body(seq, profiles, managed)),
+                    0,
+                )],
+                &[],
+            );
+            let view = view(fixture, &fixture.pki.observer).await;
+            assert_eq!(view.state_revision(), seq);
+        }
+
         let mut coord = coordinator(&fixture, &fixture.pki.coord_a, 1);
         assert!(matches!(
             coord.tick().await.unwrap(),
@@ -767,7 +887,7 @@ async fn d03_r02_deterministic_placement_reports_and_drain() {
             ChangeOutcome::Unchanged
         );
         let after_noop = fixture.root().snapshot(b"/quervant/v1/control/").await;
-        assert_raw_scope(&before_noop, &after_noop, &[], &[]);
+        assert_eq!(before_noop, after_noop, "no-op configure rewrites nothing");
 
         let mut nodes: Vec<NodeAgent> = (0..4)
             .map(|position| {
@@ -822,7 +942,43 @@ async fn d03_r02_deterministic_placement_reports_and_drain() {
                 &[],
             );
         }
-        drive_until_stable(&mut coord, 10).await;
+        let profiles = vec![
+            profile_body_mode(1, 1, 3, 2, 2, 1, 1),
+            profile_body_mode(2, 2, 3, 2, 2, 1, 1),
+            profile_body_mode(3, 3, 3, 2, 2, 1, 1),
+            profile_body_mode(4, 1, 1, 2, 0, 1, 1),
+        ];
+        tick_exact(
+            &mut fixture,
+            &mut coord,
+            &profiles,
+            Some(managed_alpha_rows(Some((1, 1, 6)), &[])),
+            6,
+        )
+        .await;
+        tick_exact(
+            &mut fixture,
+            &mut coord,
+            &profiles,
+            Some(managed_alpha_rows(Some((1, 1, 6)), &[(2, 1, 7, 1)])),
+            7,
+        )
+        .await;
+        tick_exact(
+            &mut fixture,
+            &mut coord,
+            &profiles,
+            Some(managed_alpha_rows(
+                Some((1, 1, 6)),
+                &[(2, 1, 7, 1), (3, 1, 8, 1)],
+            )),
+            8,
+        )
+        .await;
+        assert!(matches!(
+            coord.tick().await.unwrap(),
+            CoordinatorTick::Stable { .. }
+        ));
 
         let placed = view(&fixture, &fixture.pki.observer).await;
         let shard = &placed.managed()[0].shards()[0];
@@ -878,11 +1034,60 @@ async fn d03_r02_deterministic_placement_reports_and_drain() {
             &[],
         );
 
-        coord
-            .set_node_mode(NodeId::new(2).unwrap(), NodeMode::Draining)
-            .await
-            .unwrap();
-        drive_until_stable(&mut coord, 10).await;
+        let profiles_b_drain = vec![
+            profile_body_mode(1, 1, 3, 2, 2, 1, 1),
+            profile_body_mode(2, 2, 3, 2, 2, 1, 2),
+            profile_body_mode(3, 3, 3, 2, 2, 1, 1),
+            profile_body_mode(4, 1, 1, 2, 0, 1, 1),
+        ];
+        let profiles_c_drain = vec![
+            profile_body_mode(1, 1, 3, 2, 2, 1, 1),
+            profile_body_mode(2, 2, 3, 2, 2, 1, 1),
+            profile_body_mode(3, 3, 3, 2, 2, 1, 2),
+            profile_body_mode(4, 1, 1, 2, 0, 1, 1),
+        ];
+        let state_key = b"/quervant/v1/control/state".to_vec();
+        let before_mode = fixture.root().snapshot(b"/quervant/v1/control/").await;
+        assert_eq!(
+            coord
+                .set_node_mode(NodeId::new(2).unwrap(), NodeMode::Draining)
+                .await
+                .unwrap(),
+            ChangeOutcome::Changed
+        );
+        let after_mode = fixture.root().snapshot(b"/quervant/v1/control/").await;
+        assert_raw_delta(
+            &before_mode,
+            &after_mode,
+            &[(
+                state_key.clone(),
+                qctl_record(
+                    2,
+                    fixture.native(),
+                    &state_body(
+                        9,
+                        &profiles_b_drain,
+                        Some(managed_alpha_rows(
+                            Some((1, 1, 6)),
+                            &[(2, 1, 7, 1), (3, 1, 8, 1)],
+                        )),
+                    ),
+                ),
+                0,
+            )],
+            &[],
+        );
+        tick_exact(
+            &mut fixture,
+            &mut coord,
+            &profiles_b_drain,
+            Some(managed_alpha_rows(
+                Some((1, 1, 6)),
+                &[(2, 1, 7, 1), (3, 1, 8, 1), (4, 1, 10, 1)],
+            )),
+            10,
+        )
+        .await;
         let draining = view(&fixture, &fixture.pki.observer).await;
         let shard = &draining.managed()[0].shards()[0];
         assert!(
@@ -994,10 +1199,17 @@ async fn d03_r02_deterministic_placement_reports_and_drain() {
             )
             .await
             .unwrap();
-        assert!(matches!(
-            coord.tick().await.unwrap(),
-            CoordinatorTick::Changed { .. }
-        ));
+        tick_exact(
+            &mut fixture,
+            &mut coord,
+            &profiles_b_drain,
+            Some(managed_alpha_rows(
+                Some((1, 1, 6)),
+                &[(2, 1, 7, 2), (3, 1, 8, 1), (4, 1, 10, 1)],
+            )),
+            11,
+        )
+        .await;
         let drain_view = view(&fixture, &fixture.pki.observer).await;
         let b = drain_view.managed()[0].shards()[0]
             .readers()
@@ -1024,10 +1236,17 @@ async fn d03_r02_deterministic_placement_reports_and_drain() {
             .report(ReportRequest::new(index, 0, rev_b, inc_b, ReaderReport::Released).unwrap())
             .await
             .unwrap();
-        assert!(matches!(
-            coord.tick().await.unwrap(),
-            CoordinatorTick::Changed { .. }
-        ));
+        tick_exact(
+            &mut fixture,
+            &mut coord,
+            &profiles_b_drain,
+            Some(managed_alpha_rows(
+                Some((1, 1, 6)),
+                &[(3, 1, 8, 1), (4, 1, 10, 1)],
+            )),
+            12,
+        )
+        .await;
         let after_release = view(&fixture, &fixture.pki.observer).await;
         assert!(
             after_release.managed()[0].shards()[0]
@@ -1036,10 +1255,36 @@ async fn d03_r02_deterministic_placement_reports_and_drain() {
                 .all(|reader| reader.assignment().node_id().get() != 2)
         );
         // Re-enabling B causes no elective movement.
-        coord
-            .set_node_mode(NodeId::new(2).unwrap(), NodeMode::Enabled)
-            .await
-            .unwrap();
+        let before_enable = fixture.root().snapshot(b"/quervant/v1/control/").await;
+        assert_eq!(
+            coord
+                .set_node_mode(NodeId::new(2).unwrap(), NodeMode::Enabled)
+                .await
+                .unwrap(),
+            ChangeOutcome::Changed
+        );
+        let after_enable = fixture.root().snapshot(b"/quervant/v1/control/").await;
+        assert_raw_delta(
+            &before_enable,
+            &after_enable,
+            &[(
+                state_key.clone(),
+                qctl_record(
+                    2,
+                    fixture.native(),
+                    &state_body(
+                        13,
+                        &profiles,
+                        Some(managed_alpha_rows(
+                            Some((1, 1, 6)),
+                            &[(3, 1, 8, 1), (4, 1, 10, 1)],
+                        )),
+                    ),
+                ),
+                0,
+            )],
+            &[],
+        );
         nodes[1].tick().await.unwrap();
         assert!(matches!(
             coord.tick().await.unwrap(),
@@ -1048,10 +1293,36 @@ async fn d03_r02_deterministic_placement_reports_and_drain() {
 
         // No-spare case: B withdraws, C drains with no distinct domain left.
         nodes[1].leave().await.unwrap();
-        coord
-            .set_node_mode(NodeId::new(3).unwrap(), NodeMode::Draining)
-            .await
-            .unwrap();
+        let before_c_drain = fixture.root().snapshot(b"/quervant/v1/control/").await;
+        assert_eq!(
+            coord
+                .set_node_mode(NodeId::new(3).unwrap(), NodeMode::Draining)
+                .await
+                .unwrap(),
+            ChangeOutcome::Changed
+        );
+        let after_c_drain = fixture.root().snapshot(b"/quervant/v1/control/").await;
+        assert_raw_delta(
+            &before_c_drain,
+            &after_c_drain,
+            &[(
+                state_key.clone(),
+                qctl_record(
+                    2,
+                    fixture.native(),
+                    &state_body(
+                        14,
+                        &profiles_c_drain,
+                        Some(managed_alpha_rows(
+                            Some((1, 1, 6)),
+                            &[(3, 1, 8, 1), (4, 1, 10, 1)],
+                        )),
+                    ),
+                ),
+                0,
+            )],
+            &[],
+        );
         assert!(matches!(
             coord.tick().await.unwrap(),
             CoordinatorTick::Stable { .. }
@@ -1113,7 +1384,7 @@ async fn d03_r03_client_partition_and_automatic_coordinator_failover() {
         let observed = scoped.view().await.expect("scoped relay view");
         assert_eq!(observed.leader().expect("leader").coordinator_id().get(), 1);
 
-        let meta = fixture.root().exact(META_KEY).await;
+        let meta = fixture.root().exact(META_KEY).await.expect("catalog meta");
         let term = fixture
             .root()
             .exact(b"/quervant/v1/control/term")
@@ -1134,7 +1405,7 @@ async fn d03_r03_client_partition_and_automatic_coordinator_failover() {
             changed_state, state.value,
             "stale CAS must change desired state"
         );
-        let stale = stale_desired_cas(meta.as_ref(), &term, &state, &leader, changed_state);
+        let stale = stale_desired_cas(&meta, &term, &state, &leader, changed_state);
 
         let mut b = coordinator(&fixture, &fixture.pki.coord_b, 2);
         assert!(matches!(b.tick().await.unwrap(), CoordinatorTick::Standby));
@@ -1251,7 +1522,7 @@ async fn d03_r04_real_raft_member_failure_quorum_loss_and_recovery() {
         }
         match coord.tick().await {
             Ok(CoordinatorTick::Acquired { term }) if term.get() == 2 => break,
-            Ok(CoordinatorTick::Standby | CoordinatorTick::Stable { .. } | CoordinatorTick::Changed { .. }) => {
+            Ok(CoordinatorTick::Standby) => {
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
             Err(
@@ -1292,7 +1563,7 @@ async fn d03_r04_real_raft_member_failure_quorum_loss_and_recovery() {
     }
     let survivor = remaining[0];
     let survivor_endpoints = ControlEndpoints::new(vec![
-        fixture.config_at(&fixture.pki.observer, fixture.client_port_at(survivor)),
+        fixture.config_at(&fixture.pki.coord_a, fixture.client_port_at(survivor)),
     ])
     .unwrap();
     let mut fresh_reader = ControlReader::new(
@@ -1350,7 +1621,7 @@ async fn d03_r04_real_raft_member_failure_quorum_loss_and_recovery() {
         }
         match coord.tick().await {
             Ok(CoordinatorTick::Acquired { term }) if term.get() == 3 => break,
-            Ok(CoordinatorTick::Standby | CoordinatorTick::Stable { .. } | CoordinatorTick::Changed { .. }) => {
+            Ok(CoordinatorTick::Standby) => {
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
             Err(
@@ -1546,10 +1817,11 @@ async fn d03_r05_node_incarnation_schema_and_tombstone_reconcile() {
         ControlError::StaleAssignment
     );
     let after_stale = fixture.root().snapshot(b"/quervant/v1/control/").await;
-    assert_raw_scope(&before_stale, &after_stale, &[], &[]);
+    assert_eq!(before_stale, after_stale, "stale report rewrites nothing");
     drive_until_stable(&mut coord, 8).await;
     let (rev2, inc2) = reader_assignment(&fixture, 0, 1).await;
-    assert_ne!((rev2.get(), inc2.get()), (rev1.get(), inc1.get()));
+    assert!(rev2.get() > rev1.get(), "new assignment revision must advance");
+    assert_eq!(inc2.get(), 2, "same stable id renews incarnation 2");
     node.report(ReportRequest::new(index, 0, rev2, inc2, ReaderReport::Bootstrapping).unwrap())
         .await
         .unwrap();
@@ -1800,7 +2072,14 @@ async fn d03_r06_scoped_mtls_rbac_and_wrong_cluster() {
             .await
             .unwrap();
 
-        renew_r06(&mut coord, &mut node_a, &mut node_b).await;
+        let a_lease = fixture
+            .root()
+            .exact(b"/quervant/v1/control/nodes/0000000000000001/live")
+            .await
+            .expect("A live")
+            .lease;
+        assert!(a_lease > 0);
+        renew_r06(&mut fixture, &mut coord, &mut node_a, &mut node_b, 1).await;
         let before = fixture.root().snapshot(b"/quervant/v1/").await;
 
         // Coordinator cannot write catalog meta or a node epoch.
@@ -1947,7 +2226,7 @@ async fn d03_r06_scoped_mtls_rbac_and_wrong_cluster() {
             Err(ControlError::Unavailable | ControlError::Deadline) => {}
             other => panic!("untrusted duplicate CN must fail closed: {other:?}"),
         }
-        renew_r06(&mut coord, &mut node_a, &mut node_b).await;
+        renew_r06(&mut fixture, &mut coord, &mut node_a, &mut node_b, 1).await;
         let after_denials = fixture.root().snapshot(b"/quervant/v1/").await;
         assert_raw_scope(&before, &after_denials, &[], &[]);
 
@@ -1963,7 +2242,7 @@ async fn d03_r06_scoped_mtls_rbac_and_wrong_cluster() {
                 Ok(mut client) => client.try_exact(META_KEY).await.is_err(),
             }
         }
-        renew_r06(&mut coord, &mut node_a, &mut node_b).await;
+        renew_r06(&mut fixture, &mut coord, &mut node_a, &mut node_b, 1).await;
         let port = fixture.client_port_at(0);
         assert!(tls_rejected(&fixture.pki.ca, None, "localhost", port).await);
         assert!(
@@ -2006,12 +2285,9 @@ async fn d03_r06_scoped_mtls_rbac_and_wrong_cluster() {
             .await
         );
 
-        renew_r06(&mut coord, &mut node_a, &mut node_b).await;
+        renew_r06(&mut fixture, &mut coord, &mut node_a, &mut node_b, 1).await;
         let after_denials = fixture.root().snapshot(b"/quervant/v1/").await;
-        assert_eq!(
-            before.records, after_denials.records,
-            "denied attempts changed nothing"
-        );
+        assert_eq!(before, after_denials, "denied attempts changed nothing");
 
         // Observer cannot acquire after an explicit resign.
         assert_eq!(coord.resign().await.unwrap(), ChangeOutcome::Changed);
@@ -2025,60 +2301,50 @@ async fn d03_r06_scoped_mtls_rbac_and_wrong_cluster() {
             other => panic!("observer election must fail closed: {other:?}"),
         }
         let after_resign = fixture.root().snapshot(b"/quervant/v1/control/").await;
-        assert_eq!(
-            before_resign.records, after_resign.records,
-            "denied election wrote nothing"
-        );
+        assert_eq!(before_resign, after_resign, "denied election wrote nothing");
 
         // A valid coordinator reacquires and normal node reporting continues.
         let mut winner = coordinator(&fixture, &fixture.pki.coord_b, 2);
         let acquired = winner.tick().await.unwrap();
         assert!(matches!(acquired, CoordinatorTick::Acquired { term } if term.get() == 2));
         drive_until_stable(&mut winner, 6).await;
-        match node_a.tick().await {
-            Ok(NodeTick::Renewed { incarnation }) => assert_eq!(incarnation.get(), 1),
-            other => panic!("original node must renew inc1 after reacquisition: {other:?}"),
-        }
-        let mut reported = false;
-        for _ in 0..8 {
-            let (rev, inc) = reader_assignment(&fixture, 0, 1).await;
-            let request = ReportRequest::new(
-                index,
-                0,
-                rev,
-                inc,
-                ReaderReport::ReportedReady {
-                    generation: 8,
-                    manifest_digest: [0x72; 32],
-                },
+        renew_r06(&mut fixture, &mut winner, &mut node_a, &mut node_b, 2).await;
+        let before_report = fixture.root().snapshot(b"/quervant/v1/control/").await;
+        let outcome = node_a
+            .report(
+                ReportRequest::new(
+                    index,
+                    0,
+                    rev_a,
+                    inc_a,
+                    ReaderReport::ReportedReady {
+                        generation: 8,
+                        manifest_digest: [0x72; 32],
+                    },
+                )
+                .unwrap(),
             )
-            .unwrap();
-            match node_a.report(request).await {
-                Ok(ChangeOutcome::Changed) | Ok(ChangeOutcome::Unchanged) => {
-                    reported = true;
-                    break;
-                }
-                Err(ControlError::StaleAssignment) => {
-                    // A new incarnation needs a fresh placement token.
-                    drive_until_stable(&mut winner, 6).await;
-                }
-                Err(
-                    ControlError::Conflict
-                    | ControlError::Unavailable
-                    | ControlError::Deadline
-                    | ControlError::LeaseLost,
-                ) => {
-                    let _ = node_a.tick().await;
-                    drive_until_stable(&mut winner, 4).await;
-                }
-                Err(other) => panic!("unexpected report error: {other:?}"),
-            }
-        }
-        assert!(
-            reported,
-            "valid node report must succeed after reacquisition"
+            .await
+            .expect("original token report");
+        assert_eq!(outcome, ChangeOutcome::Changed);
+        let after_report = fixture.root().snapshot(b"/quervant/v1/control/").await;
+        assert_raw_delta(
+            &before_report,
+            &after_report,
+            &[(
+                b"/quervant/v1/control/nodes/0000000000000001/live".to_vec(),
+                qctl_record(
+                    5,
+                    fixture.native(),
+                    &live_report_body(
+                        (1, 1, u64::try_from(a_lease).unwrap(), 3, 1),
+                        (index.get(), 0, rev_a.get(), 2, 8, [0x72; 32]),
+                    ),
+                ),
+                a_lease,
+            )],
+            &[],
         );
-        let _ = (node_b, inc_a, rev_a);
 
         fixture.finish().await;
     })

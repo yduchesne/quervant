@@ -80,15 +80,20 @@ impl Proxy {
     pub async fn stop(mut self) -> io::Result<()> {
         let deadline = tokio::time::Instant::now() + COMMAND_BUDGET;
         let sent = self.send_until(deadline, |ack| Command::Stop { ack }).await;
-        if let Some(mut task) = self.task.take() {
-            match tokio::time::timeout_at(deadline, &mut task).await {
-                Ok(Ok(())) => {}
-                _ => {
+        let joined = match self.task.as_mut() {
+            Some(task) => tokio::time::timeout_at(deadline, task).await,
+            None => return sent,
+        };
+        match joined {
+            Ok(Ok(())) => {
+                let _completed = self.task.take();
+            }
+            _ => {
+                if let Some(task) = self.task.as_mut() {
                     task.abort();
-                    let _ = tokio::time::timeout(Duration::from_secs(1), &mut task).await;
-                    if sent.is_ok() {
-                        return Err(io::Error::other("proxy stop join failed"));
-                    }
+                }
+                if sent.is_ok() {
+                    return Err(io::Error::other("proxy stop join failed"));
                 }
             }
         }

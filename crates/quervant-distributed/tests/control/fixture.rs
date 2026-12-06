@@ -551,25 +551,23 @@ pub fn qctl_state_with_mode(value: &[u8], mode: u8) -> Vec<u8> {
 
 /// Build a stale raw CAS with the exact captured guards and an S write.
 pub fn stale_desired_cas(
-    meta: Option<&RawRecord>,
+    meta: &RawRecord,
     term: &RawRecord,
     state: &RawRecord,
     leader: &RawRecord,
     new_state: Vec<u8>,
 ) -> Txn {
     let mut compares = Vec::new();
-    if let Some(meta) = meta {
-        compares.push(Compare::mod_revision(
-            meta.key.clone(),
-            etcd_client::CompareOp::Equal,
-            meta.mod_revision,
-        ));
-        compares.push(Compare::value(
-            meta.key.clone(),
-            etcd_client::CompareOp::Equal,
-            meta.value.clone(),
-        ));
-    }
+    compares.push(Compare::mod_revision(
+        meta.key.clone(),
+        etcd_client::CompareOp::Equal,
+        meta.mod_revision,
+    ));
+    compares.push(Compare::value(
+        meta.key.clone(),
+        etcd_client::CompareOp::Equal,
+        meta.value.clone(),
+    ));
     for pair in [term, state] {
         compares.push(Compare::mod_revision(
             pair.key.clone(),
@@ -836,8 +834,14 @@ impl ClusterFixture {
             Ok(Err(ProbeError::Fatal)) => panic!("fatal probe status"),
         };
         let (native, version, revision, member, leader) = status;
-        if version != ETCD_VERSION || revision <= 0 {
-            return None;
+        if version != ETCD_VERSION {
+            panic!("probe version mismatch at member {}", index + 1);
+        }
+        if revision <= 0 {
+            panic!("probe revision is not positive at member {}", index + 1);
+        }
+        if self.native != 0 && native != self.native {
+            panic!("probe native mismatch at member {}", index + 1);
         }
         if let Some(expected) = self.members[index].member_id
             && expected != member
@@ -859,7 +863,10 @@ impl ClusterFixture {
                 Ok(Err(other)) => panic!("fatal probe range: {other:?}"),
             };
         if range_native != native || range_member != member || range_revision < revision {
-            return None;
+            panic!(
+                "probe range header/relation mismatch at member {}",
+                index + 1
+            );
         }
         Some((native, member, leader, revision))
     }
@@ -887,6 +894,8 @@ impl ClusterFixture {
                 if results.iter().all(|(_, r)| r.0 == native && r.2 == leader)
                     && members.len() == 3
                     && leader != 0
+                    && members.contains(&leader)
+                    && (0..3).all(|index| self.member_alive(index))
                 {
                     for (index, (_, member, _, _)) in &results {
                         if let Some(expected) = self.members[*index].member_id {
@@ -902,8 +911,7 @@ impl ClusterFixture {
         }
     }
 
-    async fn wait_member_ready(&mut self, index: usize) {
-        let deadline = tokio::time::Instant::now() + STARTUP_BUDGET;
+    async fn wait_member_ready(&mut self, index: usize, deadline: tokio::time::Instant) {
         loop {
             if tokio::time::Instant::now() >= deadline {
                 panic!("member {} did not become ready", index + 1);
@@ -932,7 +940,7 @@ impl ClusterFixture {
                 .unwrap_or_else(|| panic!("member {} post-auth probe failed", index + 1));
             assert_eq!(proof.0, self.native);
             assert_eq!(self.members[index].member_id, Some(proof.1));
-            self.verify_auth_at(index).await;
+            self.verify_auth_at(index, deadline).await;
             assert!(self.member_alive(index));
         }
     }
@@ -986,7 +994,13 @@ impl ClusterFixture {
                         return record;
                     }
                     Ok(Ok(None)) => panic!("required raw record absent"),
-                    Ok(Err(tonic::Code::Unavailable | tonic::Code::DeadlineExceeded)) | Err(_) => {}
+                    Ok(Err(
+                        tonic::Code::Unavailable
+                        | tonic::Code::DeadlineExceeded
+                        | tonic::Code::Cancelled
+                        | tonic::Code::Unknown,
+                    ))
+                    | Err(_) => {}
                     Ok(Err(other)) => panic!("unexpected raw exact error: {other:?}"),
                 }
             }
@@ -1026,7 +1040,13 @@ impl ClusterFixture {
                         self.root = Some(client);
                         return snapshot;
                     }
-                    Ok(Err(tonic::Code::Unavailable | tonic::Code::DeadlineExceeded)) | Err(_) => {}
+                    Ok(Err(
+                        tonic::Code::Unavailable
+                        | tonic::Code::DeadlineExceeded
+                        | tonic::Code::Cancelled
+                        | tonic::Code::Unknown,
+                    ))
+                    | Err(_) => {}
                     Ok(Err(other)) => panic!("unexpected raw snapshot error: {other:?}"),
                 }
             }
@@ -1081,12 +1101,19 @@ impl ClusterFixture {
                     results.push((*index, result));
                 }
             }
-            if results.len() == live.len() && !live.is_empty() {
+            if results.len() == live.len() && live.len() >= 2 {
                 let leader = results[0].1.2;
+                let mut members: Vec<u64> = results.iter().map(|(_, r)| r.1).collect();
+                members.sort_unstable();
+                members.dedup();
                 if leader != 0
+                    && members.len() == results.len()
+                    && members.contains(&leader)
                     && results
                         .iter()
                         .all(|(_, r)| r.2 == leader && r.0 == self.native)
+                    && live.iter().all(|index| self.member_alive(*index))
+                    && tokio::time::Instant::now() < deadline
                 {
                     return leader;
                 }
@@ -1104,7 +1131,7 @@ impl ClusterFixture {
                 self.member_alive(index),
                 "no-quorum proof requires the survivor to be alive"
             );
-            if let Ok(Ok(mut client)) = before_deadline(
+            let connect = before_deadline(
                 deadline,
                 RawClient::connect(
                     &self.pki.ca,
@@ -1113,7 +1140,26 @@ impl ClusterFixture {
                     self.client_port(index),
                 ),
             )
-            .await
+            .await;
+            let mut client = match connect {
+                Ok(Ok(client)) => client,
+                Ok(Err(label))
+                    if matches!(
+                        label.as_str(),
+                        "read ca" | "read cert" | "read key" | "endpoint" | "tls config"
+                    ) =>
+                {
+                    panic!("fatal no-quorum connect: {label}");
+                }
+                _ => {
+                    if tokio::time::Instant::now() >= deadline {
+                        panic!("linearizable range did not fail without quorum");
+                    }
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    tokio::time::sleep(remaining.min(Duration::from_millis(100))).await;
+                    continue;
+                }
+            };
             {
                 client.bind_native(self.native);
                 if let Some(member) = self.members[index].member_id {
@@ -1237,15 +1283,17 @@ impl ClusterFixture {
         };
         assert!(!status.success(), "killed child must not exit cleanly");
         assert!(matches!(child.try_wait(), Ok(Some(_))));
-        let mut task = member.stderr_task.take().expect("drain task");
-        let drained = match tokio::time::timeout_at(deadline, &mut task).await {
-            Ok(Ok(Ok(result))) => result,
-            _ => {
-                task.abort();
+        let mut drain = OwnedDrain::new(member.stderr_task.take().expect("drain task"));
+        let drained = match drain.join_before(deadline).await {
+            Ok(drained) => drained,
+            Err(_) => {
+                let cleanup = tokio::time::Instant::now() + Duration::from_secs(1);
+                drain.abort_and_join_before(cleanup).await;
                 panic!("member {} drain failed", index + 1);
             }
         };
         assert!(!drained.1 && drained.0 <= MAX_CAPTURED_BYTES);
+        assert!(tokio::time::Instant::now() < deadline);
         member.last_reaped_pid = Some(pid);
         self.emit_reap(index, pid);
     }
@@ -1256,10 +1304,12 @@ impl ClusterFixture {
         assert!(self.members[index].stderr_task.is_none());
         assert!(self.members[index].member_id.is_some());
         self.members[index].run += 1;
+        let deadline = tokio::time::Instant::now() + STARTUP_BUDGET;
         self.spawn_member(index).await;
-        self.wait_member_ready(index).await;
-        self.verify_auth_at(index).await;
+        self.wait_member_ready(index, deadline).await;
+        self.verify_auth_at(index, deadline).await;
         assert!(self.member_alive(index));
+        assert!(tokio::time::Instant::now() < deadline);
         self.emit_ready(index);
     }
 
@@ -1324,28 +1374,15 @@ impl ClusterFixture {
         let mut child = command.spawn().expect("spawn etcdctl");
         let stdout = child.stdout.take().expect("stdout");
         let stderr = child.stderr.take().expect("stderr");
-        let mut out_task = tokio::spawn(drain_bounded(stdout));
-        let mut err_task = tokio::spawn(drain_bounded(stderr));
+        let mut stdout_drain = OwnedDrain::new(tokio::spawn(drain_bounded(stdout)));
+        let mut stderr_drain = OwnedDrain::new(tokio::spawn(drain_bounded(stderr)));
         let work = async {
             let status = match tokio::time::timeout_at(deadline, child.wait()).await {
                 Ok(Ok(status)) => status,
                 _ => return Err("etcdctl wait"),
             };
-            let out = match tokio::time::timeout_at(deadline, &mut out_task).await {
-                Ok(Ok(Ok(result))) => result,
-                _ => {
-                    out_task.abort();
-                    err_task.abort();
-                    return Err("etcdctl stdout");
-                }
-            };
-            let err = match tokio::time::timeout_at(deadline, &mut err_task).await {
-                Ok(Ok(Ok(result))) => result,
-                _ => {
-                    err_task.abort();
-                    return Err("etcdctl stderr");
-                }
-            };
+            let out = stdout_drain.join_before(deadline).await?;
+            let err = stderr_drain.join_before(deadline).await?;
             if out.1 || err.1 || out.0 > MAX_CAPTURED_BYTES || err.0 > MAX_CAPTURED_BYTES {
                 return Err("bounded output overflow");
             }
@@ -1355,12 +1392,16 @@ impl ClusterFixture {
             Ok(())
         };
         if let Err(reason) = work.await {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            out_task.abort();
-            err_task.abort();
+            let cleanup = tokio::time::Instant::now() + Duration::from_secs(1);
+            if !matches!(child.try_wait(), Ok(Some(_))) {
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout_at(cleanup, child.wait()).await;
+            }
+            stdout_drain.abort_and_join_before(cleanup).await;
+            stderr_drain.abort_and_join_before(cleanup).await;
             panic!("{reason}");
         }
+        assert!(tokio::time::Instant::now() < deadline);
     }
 
     async fn provision_rbac(&self) {
@@ -1494,14 +1535,101 @@ impl ClusterFixture {
         }
     }
 
-    async fn verify_auth_at(&self, index: usize) {
-        let mut observer = self.raw_client_at(&self.pki.observer, index).await;
-        assert!(observer.try_exact(META_KEY).await.is_ok());
-        let mut outsider = self.raw_client_at(&self.pki.outsider, index).await;
-        assert_eq!(
-            outsider.try_exact(META_KEY).await,
-            Err(tonic::Code::PermissionDenied)
-        );
+    async fn verify_auth_at(&self, index: usize, deadline: tokio::time::Instant) {
+        async fn bounded_client(
+            fixture: &ClusterFixture,
+            leaf: &Leaf,
+            index: usize,
+            deadline: tokio::time::Instant,
+        ) -> RawClient {
+            match before_deadline(
+                deadline,
+                RawClient::connect(
+                    &fixture.pki.ca,
+                    Some((&leaf.cert, &leaf.key)),
+                    "localhost",
+                    fixture.client_port(index),
+                ),
+            )
+            .await
+            {
+                Ok(Ok(mut client)) => {
+                    client.bind_native(fixture.native);
+                    if let Some(member) = fixture.members[index].member_id {
+                        client.bind_member(member);
+                    }
+                    client
+                }
+                Ok(Err(label)) => panic!("auth connect fatal: {label}"),
+                Err(_) => panic!("auth connect crossed deadline"),
+            }
+        }
+        let mut observer = bounded_client(self, &self.pki.observer, index, deadline).await;
+        match before_deadline(deadline, observer.try_exact(META_KEY)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(other)) => panic!("observer auth failed: {other:?}"),
+            Err(_) => panic!("observer auth crossed deadline"),
+        }
+        let mut outsider = bounded_client(self, &self.pki.outsider, index, deadline).await;
+        match before_deadline(deadline, outsider.try_exact(META_KEY)).await {
+            Ok(Err(tonic::Code::PermissionDenied)) => {}
+            Ok(Err(other)) => panic!("outsider auth wrong error: {other:?}"),
+            Ok(Ok(_)) => panic!("outsider read must be denied"),
+            Err(_) => panic!("outsider auth crossed deadline"),
+        }
+    }
+}
+
+struct OwnedDrain(Option<tokio::task::JoinHandle<io::Result<(usize, bool)>>>);
+
+impl OwnedDrain {
+    fn new(handle: tokio::task::JoinHandle<io::Result<(usize, bool)>>) -> Self {
+        Self(Some(handle))
+    }
+
+    async fn join_before(
+        &mut self,
+        deadline: tokio::time::Instant,
+    ) -> Result<(usize, bool), &'static str> {
+        if tokio::time::Instant::now() >= deadline {
+            return Err("drain deadline");
+        }
+        let handle = self.0.as_mut().ok_or("drain missing")?;
+        let joined = tokio::time::timeout_at(deadline, handle).await;
+        let data = match joined {
+            Ok(result) => {
+                let _completed = self.0.take();
+                match result {
+                    Ok(Ok(value)) => value,
+                    _ => return Err("drain join"),
+                }
+            }
+            Err(_) => return Err("drain timeout"),
+        };
+        if tokio::time::Instant::now() >= deadline {
+            return Err("drain crossed deadline");
+        }
+        if data.1 || data.0 > MAX_CAPTURED_BYTES {
+            return Err("bounded output overflow");
+        }
+        Ok(data)
+    }
+
+    async fn abort_and_join_before(&mut self, deadline: tokio::time::Instant) {
+        if let Some(handle) = self.0.as_mut() {
+            handle.abort();
+            if tokio::time::timeout_at(deadline, &mut *handle).await.is_ok() {
+                let _completed = self.0.take();
+            }
+        }
+    }
+}
+
+impl Drop for OwnedDrain {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
     }
 }
 
