@@ -1246,38 +1246,42 @@ async fn d03_r02_deterministic_placement_reports_and_drain() {
             "wrong tuple does not drain"
         );
         // B and C advance to D's exact tuple, then B may drain with its token.
-        nodes[1]
-            .report(
-                ReportRequest::new(
-                    index,
-                    0,
-                    rev_b,
-                    inc_b,
-                    ReaderReport::ReportedReady {
-                        generation: 9,
-                        manifest_digest: [0x72; 32],
-                    },
-                )
-                .unwrap(),
+        report_exact(
+            &mut fixture,
+            &mut nodes[1],
+            ReportRequest::new(
+                index,
+                0,
+                rev_b,
+                inc_b,
+                ReaderReport::ReportedReady {
+                    generation: 9,
+                    manifest_digest: [0x72; 32],
+                },
             )
-            .await
-            .unwrap();
-        nodes[2]
-            .report(
-                ReportRequest::new(
-                    index,
-                    0,
-                    rev_c,
-                    inc_c,
-                    ReaderReport::ReportedReady {
-                        generation: 9,
-                        manifest_digest: [0x72; 32],
-                    },
-                )
-                .unwrap(),
+            .unwrap(),
+            (2, 3, 3),
+            (rev_b.get(), index.get(), 2, 9, [0x72; 32]),
+        )
+        .await;
+        report_exact(
+            &mut fixture,
+            &mut nodes[2],
+            ReportRequest::new(
+                index,
+                0,
+                rev_c,
+                inc_c,
+                ReaderReport::ReportedReady {
+                    generation: 9,
+                    manifest_digest: [0x72; 32],
+                },
             )
-            .await
-            .unwrap();
+            .unwrap(),
+            (3, 3, 3),
+            (rev_c.get(), index.get(), 2, 9, [0x72; 32]),
+        )
+        .await;
         tick_exact(
             &mut fixture,
             &mut coord,
@@ -1311,10 +1315,14 @@ async fn d03_r02_deterministic_placement_reports_and_drain() {
                 <= 2
         );
         // Exact Released removes only the retiring row.
-        nodes[1]
-            .report(ReportRequest::new(index, 0, rev_b, inc_b, ReaderReport::Released).unwrap())
-            .await
-            .unwrap();
+        report_exact(
+            &mut fixture,
+            &mut nodes[1],
+            ReportRequest::new(index, 0, rev_b, inc_b, ReaderReport::Released).unwrap(),
+            (2, 3, 4),
+            (rev_b.get(), index.get(), 3, 0, [0u8; 32]),
+        )
+        .await;
         tick_exact(
             &mut fixture,
             &mut coord,

@@ -5105,6 +5105,9 @@ async fn d03_f1_u07_cancel_owned_proof() {
     }
     drop(future);
     assert_eq!(connector.drops(), 1);
+    let calls = connector.invocations().len();
+    tokio::time::advance(Duration::from_secs(20)).await;
+    assert_eq!(connector.invocations().len(), calls, "no call after drop");
 
     // Pending Grant during an inactive tick.
     let (model, _seed) = model_with_catalog(1);
@@ -9750,6 +9753,9 @@ async fn d03_f3_u03_cancellation_matrix() {
     }
     drop(future);
     assert_eq!(connector.drops(), 1);
+    let calls = connector.invocations().len();
+    tokio::time::advance(Duration::from_secs(20)).await;
+    assert_eq!(connector.invocations().len(), calls, "no call after drop");
 
     // Pending active renewal leaves no proof.
     let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
@@ -9776,6 +9782,7 @@ async fn d03_f3_u03_cancellation_matrix() {
             .unwrap_err(),
         ControlError::NotLeader
     );
+    println!("\nD03_F6_CASE DROP-ownership PASS");
 }
 
 // F3 Batch E — all-kind QCTL corruption and truncation.
@@ -11989,4 +11996,432 @@ async fn d03_f6_time_absolute_reads() {
     );
     connector.script().assert_done();
     println!("\nD03_F6_CASE TIME-absolute PASS");
+}
+
+// F6 item 1 — R05 literal sixteen-shard state sequence.
+fn f6_profile(
+    node: u64,
+    domain: u32,
+    roles: u8,
+    reader: u8,
+    writer: u8,
+    boot: u8,
+    mode: u8,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&node.to_be_bytes());
+    out.extend_from_slice(&domain.to_be_bytes());
+    out.push(roles);
+    out.push(mode);
+    out.push(reader);
+    out.push(writer);
+    out.push(boot);
+    out.extend_from_slice(&12u16.to_be_bytes());
+    out.extend_from_slice(&16u16.to_be_bytes());
+    out
+}
+
+fn f6_state(seq: u64, last_term: u64, profiles: &[Vec<u8>], managed: Option<Vec<u8>>) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&seq.to_be_bytes());
+    out.extend_from_slice(&last_term.to_be_bytes());
+    out.push(u8::try_from(profiles.len()).unwrap());
+    for profile in profiles {
+        out.extend_from_slice(profile);
+    }
+    match managed {
+        Some(managed) => {
+            out.push(1);
+            out.extend(managed);
+        }
+        None => out.push(0),
+    }
+    out
+}
+
+fn f6_managed16(id: u64, schema: u64, sha: &[u8; 32], readers: &[(u64, u64, u64, u8)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&id.to_be_bytes());
+    out.extend_from_slice(&schema.to_be_bytes());
+    out.extend_from_slice(sha);
+    out.extend_from_slice(&16u32.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&1u64.to_be_bytes());
+    out.push(1);
+    out.extend_from_slice(&2u16.to_be_bytes());
+    out.extend_from_slice(&3u16.to_be_bytes());
+    out.extend_from_slice(&3u16.to_be_bytes());
+    out.extend_from_slice(&4u16.to_be_bytes());
+    for shard in 0..16u32 {
+        out.extend_from_slice(&shard.to_be_bytes());
+        out.push(0);
+        if shard == 0 {
+            out.push(u8::try_from(readers.len()).unwrap());
+            for (node, inc, rev, mode) in readers {
+                out.extend_from_slice(&node.to_be_bytes());
+                out.extend_from_slice(&inc.to_be_bytes());
+                out.extend_from_slice(&rev.to_be_bytes());
+                out.push(*mode);
+            }
+        } else {
+            out.push(0);
+        }
+    }
+    out
+}
+
+#[tokio::test(start_paused = true)]
+async fn d03_f6_r05_literal_state_sequence() {
+    let (model, _seed) = model_with_catalog(16);
+    let connector = FakeConnector::new(model.clone());
+    bootstrap(&connector).await;
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    coord.tick().await.unwrap();
+    let profiles = vec![f6_profile(1, 1, 1, 1, 0, 1, 1)];
+    let schema1 = *SchemaDescriptor::from_schema(&simple_schema())
+        .unwrap()
+        .sha();
+    let schema2 = *SchemaDescriptor::from_schema(&simple_schema_u64())
+        .unwrap()
+        .sha();
+    async fn step(
+        connector: &FakeConnector,
+        coord: &mut CoordinatorDriver<FakeConnector>,
+        profile: &[Vec<u8>],
+        managed: Option<Vec<u8>>,
+        seq: u64,
+    ) {
+        let before = model_image(&connector.model.lock().unwrap());
+        match coord.tick().await.unwrap() {
+            CoordinatorTick::Changed {
+                term,
+                state_revision,
+            } => {
+                assert_eq!(term.get(), 1);
+                assert_eq!(state_revision.get(), seq);
+            }
+            other => panic!("expected Changed({seq}): {other:?}"),
+        }
+        assert_delta_image(
+            &before,
+            &model_image(&connector.model.lock().unwrap()),
+            &[(
+                state_key(),
+                qctl(2, NATIVE, &f6_state(seq, 1, profile, managed)),
+                0,
+            )],
+            &[],
+        );
+    }
+    coord
+        .configure_node(profile(1, 1, RoleMask::READER, 1, 0, 1))
+        .await
+        .unwrap();
+    assert_eq!(
+        coord.manage_index(id1(), policy_one()).await.unwrap(),
+        ChangeOutcome::Changed
+    );
+    let mut node = NodeDriver::new(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::READER),
+    );
+    node.tick().await.unwrap();
+    // S3 reader inc1 rev3.
+    step(
+        &connector,
+        &mut coord,
+        &profiles,
+        Some(f6_managed16(1, 1, &schema1, &[(1, 1, 3, 1)])),
+        3,
+    )
+    .await;
+    // Expire V, remove reader S4.
+    let lease = connector
+        .model
+        .lock()
+        .unwrap()
+        .current(&live_key(NodeId::new(1).unwrap()))
+        .unwrap()
+        .lease;
+    connector.model.lock().unwrap().expire(lease);
+    step(
+        &connector,
+        &mut coord,
+        &profiles,
+        Some(f6_managed16(1, 1, &schema1, &[])),
+        4,
+    )
+    .await;
+    // Inc2 register with a fresh handle, S5 reader inc2 rev5.
+    let mut node2 = NodeDriver::new(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::READER),
+    );
+    node2.tick().await.unwrap();
+    step(
+        &connector,
+        &mut coord,
+        &profiles,
+        Some(f6_managed16(1, 1, &schema1, &[(1, 2, 5, 1)])),
+        5,
+    )
+    .await;
+    // Schema reset S6.
+    replace_schema_in_place(
+        &mut connector.model.lock().unwrap(),
+        1,
+        "alpha",
+        16,
+        &simple_schema_u64(),
+    );
+    step(
+        &connector,
+        &mut coord,
+        &profiles,
+        Some(f6_managed16(1, 2, &schema2, &[])),
+        6,
+    )
+    .await;
+    // S7 new assignment inc2 rev7.
+    step(
+        &connector,
+        &mut coord,
+        &profiles,
+        Some(f6_managed16(1, 2, &schema2, &[(1, 2, 7, 1)])),
+        7,
+    )
+    .await;
+    println!("\nD03_F6_CASE R05-initial PASS");
+    println!("D03_F6_CASE R05-expiry PASS");
+    println!("D03_F6_CASE R05-inc2 PASS");
+    println!("D03_F6_CASE R05-reset PASS");
+}
+
+// F6 item 4 — actual driver guard races.
+#[tokio::test(start_paused = true)]
+async fn d03_f6_guard_driver_races() {
+    // S modified between capture and Txn: Conflict, external-only image, then
+    // the same handle succeeds with its retained proof.
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    bootstrap(&connector).await;
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    coord.tick().await.unwrap();
+    coord
+        .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+        .await
+        .unwrap();
+    connector.script().push(
+        ScriptInvocation::AnyTxn,
+        ScriptAction::BeforeTxn(Box::new(|model| {
+            let at = model.revision + 1;
+            model.revision = at;
+            model
+                .data
+                .get_mut(&state_key())
+                .unwrap()
+                .last_mut()
+                .unwrap()
+                .mod_revision = at;
+        })),
+    );
+    assert_eq!(
+        coord
+            .set_node_mode(NodeId::new(1).unwrap(), NodeMode::Draining)
+            .await
+            .unwrap_err(),
+        ControlError::Conflict
+    );
+    assert_eq!(
+        coord
+            .set_node_mode(NodeId::new(1).unwrap(), NodeMode::Draining)
+            .await
+            .unwrap(),
+        ChangeOutcome::Changed
+    );
+    println!("\nD03_F6_CASE GUARD-driver-race PASS");
+
+    // A competing same-id registration is Busy with no grant; the old handle
+    // loses proof only after expiry and the new incarnation refuses its token.
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    bootstrap(&connector).await;
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    coord.tick().await.unwrap();
+    coord
+        .configure_node(profile(1, 1, RoleMask::READER, 2, 0, 1))
+        .await
+        .unwrap();
+    let mut old = NodeDriver::new(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::READER),
+    );
+    old.tick().await.unwrap();
+    let grants = grant_invocations(&connector);
+    let mut contender = NodeDriver::new(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::READER),
+    );
+    assert!(matches!(contender.tick().await.unwrap(), NodeTick::Busy));
+    assert_eq!(grant_invocations(&connector), grants, "no second grant");
+    let lease = model
+        .lock()
+        .unwrap()
+        .current(&live_key(NodeId::new(1).unwrap()))
+        .unwrap()
+        .lease;
+    model.lock().unwrap().expire(lease);
+    assert_eq!(old.tick().await.unwrap_err(), ControlError::LeaseLost);
+    let mut fresh = NodeDriver::new(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::READER),
+    );
+    assert!(matches!(
+        fresh.tick().await.unwrap(),
+        NodeTick::Registered { incarnation } if incarnation.get() == 2
+    ));
+    let stale = ReportRequest::new(
+        id1(),
+        0,
+        AssignmentRevision::new(1).unwrap(),
+        Incarnation::new(1).unwrap(),
+        ReaderReport::Released,
+    )
+    .unwrap();
+    assert_eq!(
+        fresh.report(stale).await.unwrap_err(),
+        ControlError::StaleAssignment
+    );
+    println!("\nD03_F6_CASE GUARD-node-race PASS");
+
+    // Successor term2 invalidates the old desired spec; the old active handle
+    // is rejected before another operation can clear its proof.
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    bootstrap(&connector).await;
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    coord.tick().await.unwrap();
+    coord
+        .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+        .await
+        .unwrap();
+    coord
+        .set_node_mode(NodeId::new(1).unwrap(), NodeMode::Draining)
+        .await
+        .unwrap();
+    let old_spec = f4_last_spec(&connector);
+    let lease = model.lock().unwrap().current(&leader_key()).unwrap().lease;
+    model.lock().unwrap().expire(lease);
+    let mut successor = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    assert!(matches!(
+        successor.tick().await.unwrap(),
+        CoordinatorTick::Acquired { term } if term.get() == 2
+    ));
+    assert_eq!(
+        coord
+            .configure_node(profile(2, 2, RoleMask::READER, 1, 0, 1))
+            .await
+            .unwrap_err(),
+        ControlError::NotLeader
+    );
+    let mut replay = model.lock().unwrap().clone();
+    assert!(!replay.txn(&old_spec).unwrap().succeeded);
+    println!("\nD03_F6_CASE GUARD-successor PASS");
+}
+
+// F6 item 5 — node and coordinator endpoint rotation with proof loss.
+#[tokio::test(start_paused = true)]
+async fn d03_f6_endpoint_node_and_coordinator() {
+    // Node: renew failure rotates only the next operation; old proof is not
+    // re-adopted; a fresh incarnation registers after expiry.
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone()).with_endpoints(3);
+    bootstrap(&connector).await;
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    coord.tick().await.unwrap();
+    coord
+        .configure_node(profile(1, 1, RoleMask::READER, 2, 0, 1))
+        .await
+        .unwrap();
+    let mut node = NodeDriver::new(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::READER),
+    );
+    node.tick().await.unwrap();
+    let base = connector.connects().len();
+    for fail_index in [0usize, 1, 2] {
+        connector.script().push(
+            ScriptInvocation::Connect(fail_index),
+            ScriptAction::ControlError(ControlError::Unavailable),
+        );
+        assert_eq!(node.tick().await.unwrap_err(), ControlError::Unavailable);
+        assert!(matches!(node.tick().await.unwrap(), NodeTick::Busy));
+    }
+    let lease = model
+        .lock()
+        .unwrap()
+        .current(&live_key(NodeId::new(1).unwrap()))
+        .unwrap()
+        .lease;
+    model.lock().unwrap().expire(lease);
+    let mut fresh = NodeDriver::new(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::READER),
+    );
+    assert!(matches!(
+        fresh.tick().await.unwrap(),
+        NodeTick::Registered { incarnation } if incarnation.get() == 2
+    ));
+    assert_eq!(&connector.connects()[base..], &[0, 1, 1, 2, 2, 0, 0]);
+    println!("\nD03_F6_CASE ENDPOINT-node PASS");
+
+    // Coordinator: rotation on transport, no rotation on permission, then a
+    // new term after actual expiry.
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone()).with_endpoints(3);
+    bootstrap(&connector).await;
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    assert!(matches!(
+        coord.tick().await.unwrap(),
+        CoordinatorTick::Acquired { term } if term.get() == 1
+    ));
+    let base = connector.connects().len();
+    for fail_index in [0usize, 1, 2] {
+        connector.script().push(
+            ScriptInvocation::Connect(fail_index),
+            ScriptAction::ControlError(ControlError::Unavailable),
+        );
+        assert_eq!(coord.tick().await.unwrap_err(), ControlError::Unavailable);
+        assert!(matches!(
+            coord.tick().await.unwrap(),
+            CoordinatorTick::Standby
+        ));
+    }
+    connector.script().push(
+        ScriptInvocation::Connect(0),
+        ScriptAction::ControlError(ControlError::PermissionDenied),
+    );
+    assert_eq!(
+        coord.tick().await.unwrap_err(),
+        ControlError::PermissionDenied
+    );
+    assert!(matches!(
+        coord.tick().await.unwrap(),
+        CoordinatorTick::Standby
+    ));
+    let lease = model.lock().unwrap().current(&leader_key()).unwrap().lease;
+    model.lock().unwrap().expire(lease);
+    assert!(matches!(
+        coord.tick().await.unwrap(),
+        CoordinatorTick::Acquired { term } if term.get() == 2
+    ));
+    assert_eq!(&connector.connects()[base..], &[0, 1, 1, 2, 2, 0, 0, 0, 0]);
+    println!("\nD03_F6_CASE ENDPOINT-coord PASS");
 }
