@@ -199,6 +199,13 @@ main() {
   # Unconditional independent roster validation (never a substitute for the
   # Cargo exit status above, which `pipefail` already enforces).
   validate_log "$work/real-run.log"
+
+  export QUERVANT_D03_REAL_ETCD=1
+  echo "== D03 real coordinator acceptance (6 parents / 20 member runs) =="
+  cargo test --locked -p quervant-distributed --test control_etcd \
+    -- --ignored --test-threads=1 --nocapture --color never 2>&1 \
+    | tee "$work/control-run.log"
+  python3 tests/etcd/validate-control-log.py "$work/control-run.log"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

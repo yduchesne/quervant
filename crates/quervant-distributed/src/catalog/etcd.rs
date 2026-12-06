@@ -93,6 +93,12 @@ impl EtcdCatalogConfig {
     pub const fn expected_native_etcd_id(&self) -> u64 {
         self.expected_native_etcd_id
     }
+
+    /// The normalized `https://host:port` endpoint key used for uniqueness.
+    #[must_use]
+    pub(crate) fn endpoint_key(&self) -> &str {
+        &self.endpoint
+    }
 }
 
 impl fmt::Debug for EtcdCatalogConfig {
@@ -227,36 +233,7 @@ impl EtcdKv {
         let deadline = tokio::time::Instant::now()
             .checked_add(CONNECT_TIMEOUT)
             .ok_or(CatalogError::Deadline)?;
-        let endpoint = tonic::transport::Endpoint::from_shared(config.endpoint.clone())
-            .map_err(|_| CatalogError::InvalidInput)?
-            .tls_config(config.tls.client_tls_config())
-            .map_err(|_| CatalogError::InvalidInput)?
-            .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(REQUEST_TIMEOUT)
-            .buffer_size(8)
-            .concurrency_limit(8)
-            .initial_stream_window_size(65_536)
-            .initial_connection_window_size(262_144)
-            .http2_adaptive_window(false);
-        let channel = super::store::with_deadline(deadline, async {
-            endpoint.connect().await.map_err(|_| KvFailure::Unavailable)
-        })
-        .await
-        .map_err(map_connect_failure)?;
-        let client = super::store::with_deadline(deadline, async {
-            Client::from_channel(
-                etcd_client::Channel::Tonic(channel),
-                Some(
-                    ConnectOptions::new()
-                        .with_require_leader(true)
-                        .with_auto_token_refresh(false),
-                ),
-            )
-            .await
-            .map_err(|error| map_error(&error))
-        })
-        .await
-        .map_err(map_connect_failure)?;
+        let client = connect_etcd_client(config, deadline).await?;
         let kv = client
             .kv_client()
             .max_decoding_message_size(MAX_DECODING_BYTES)
@@ -267,7 +244,50 @@ impl EtcdKv {
     }
 }
 
-fn build_get_options(spec: &RangeSpec) -> GetOptions {
+/// Build the exact bounded mTLS channel/client shared by catalog and control.
+///
+/// The caller owns the absolute `deadline`; this helper performs the single
+/// `connect` attempt and the `Client::from_channel` construction under it and
+/// does not publish a handle once the budget has elapsed.
+pub(crate) async fn connect_etcd_client(
+    config: &EtcdCatalogConfig,
+    deadline: tokio::time::Instant,
+) -> CatalogResult<Client> {
+    let endpoint = tonic::transport::Endpoint::from_shared(config.endpoint.clone())
+        .map_err(|_| CatalogError::InvalidInput)?
+        .tls_config(config.tls.client_tls_config())
+        .map_err(|_| CatalogError::InvalidInput)?
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT)
+        .buffer_size(8)
+        .concurrency_limit(8)
+        .initial_stream_window_size(65_536)
+        .initial_connection_window_size(262_144)
+        .http2_adaptive_window(false);
+    let channel = super::store::with_deadline(deadline, async {
+        endpoint.connect().await.map_err(|_| KvFailure::Unavailable)
+    })
+    .await
+    .map_err(map_connect_failure)?;
+    let client = super::store::with_deadline(deadline, async {
+        Client::from_channel(
+            etcd_client::Channel::Tonic(channel),
+            Some(
+                ConnectOptions::new()
+                    .with_require_leader(true)
+                    .with_auto_token_refresh(false),
+            ),
+        )
+        .await
+        .map_err(|error| map_error(&error))
+    })
+    .await
+    .map_err(map_connect_failure)?;
+    super::store::check_deadline(deadline).map_err(map_connect_failure)?;
+    Ok(client)
+}
+
+pub(crate) fn build_get_options(spec: &RangeSpec) -> GetOptions {
     let mut options = GetOptions::new().with_limit(spec.limit);
     if let Some(end) = &spec.end {
         options = options.with_range(end.clone());
@@ -380,11 +400,11 @@ pub(crate) fn txn_reply_from(
     })
 }
 
-fn header_tuple(header: Option<&etcd_client::ResponseHeader>) -> Option<(u64, i64)> {
+pub(crate) fn header_tuple(header: Option<&etcd_client::ResponseHeader>) -> Option<(u64, i64)> {
     header.map(|header| (header.cluster_id(), header.revision()))
 }
 
-fn map_get_response(
+pub(crate) fn map_get_response(
     response: &etcd_client::GetResponse,
     spec: &RangeSpec,
 ) -> Result<RangeReply, KvFailure> {

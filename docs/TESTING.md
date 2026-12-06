@@ -635,3 +635,24 @@ scoped RBAC/TLS denial and restart identity. The runner then re-parses the log a
 prints `D02_REAL_ETCD_GATE_PASS parents=10 children=25` when the exact roster and a
 clean libtest summary hold. Missing fixture environment when selected is a hard failure,
 never a silent skip. This is not multi-member quorum, HA or DR evidence.
+
+## D03 real three-member coordinator acceptance
+
+`control_etcd` parents (`d03_r01`–`d03_r06`) are `#[ignore]` in ordinary runs and
+must be selected explicitly. The same `bash tests/etcd/run.sh` invocation runs them
+**after** the D02 ordinary test and its log validator succeed, under
+`QUERVANT_D03_REAL_ETCD=1`, reusing the same verified etcd/etcdctl binaries and work
+directory. Every D03 parent owns a genuine, isolated **three-member** etcd v3.6.17
+cluster with real peer mTLS and real client RBAC (no single-member substitute). Across
+the six parents the suite owns exactly 20 checked member runs (three initial members
+per parent plus two genuine R04 restarts), each emitting a real-PID
+`D03_MEMBER_READY`/`D03_MEMBER_REAP` receipt. The parents cover atomic explicit
+bootstrap, concurrent election/resignation, stale term/lease rejection, node
+incarnation/readiness reporting, schema/tombstone reconciliation, resource and
+failure-domain budgets, a client-path relay partition with automatic failover, actual
+Raft leader loss/quorum loss/restart recovery, and real mTLS/RBAC negatives with
+wrong-cluster rejection. `python3 tests/etcd/validate-control-log.py` independently
+re-parses the log and prints `D03_REAL_ETCD_GATE_PASS parents=6 members=20` only for the
+exact current roster, restart identity and a clean libtest summary. A failing D02 stage
+prevents D03 from running; a failing D03 command or validator fails the required job.
+This is not a production HA SLO, peer-link partition matrix, DR or large-scale evidence.
