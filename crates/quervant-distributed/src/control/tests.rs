@@ -10617,3 +10617,120 @@ async fn d03_f4_cmd_literal_specs() {
         )
     );
 }
+
+// F4 — record body/context negatives beyond the frame-level corruption matrix.
+#[test]
+fn d03_f4_record_context_negatives() {
+    fn u16b(v: u16) -> Vec<u8> {
+        v.to_be_bytes().to_vec()
+    }
+    fn u32b(v: u32) -> Vec<u8> {
+        v.to_be_bytes().to_vec()
+    }
+    fn u64b(v: u64) -> Vec<u8> {
+        v.to_be_bytes().to_vec()
+    }
+    fn profile(id: u64, domain: u32, mode: u8) -> Vec<u8> {
+        let mut out = u64b(id);
+        out.extend(u32b(domain));
+        out.push(3);
+        out.push(mode);
+        out.push(2);
+        out.push(2);
+        out.push(1);
+        out.extend(u16b(12));
+        out.extend(u16b(16));
+        out
+    }
+    fn managed(id: u64) -> Vec<u8> {
+        let sha = *SchemaDescriptor::from_schema(&simple_schema())
+            .unwrap()
+            .sha();
+        let mut out = u64b(id);
+        out.extend(u64b(1));
+        out.extend_from_slice(&sha);
+        out.extend(u32b(1));
+        out.extend(u16b(1));
+        out.extend(u64b(1));
+        out.push(1);
+        out.extend(u16b(2));
+        out.extend(u16b(3));
+        out.extend(u16b(3));
+        out.extend(u16b(4));
+        out.extend(u32b(0));
+        out.push(0);
+        out.push(0);
+        out
+    }
+    fn state(profiles: &[Vec<u8>], managed: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = u64b(1);
+        out.extend(u64b(1));
+        out.push(u8::try_from(profiles.len()).unwrap());
+        for p in profiles {
+            out.extend_from_slice(p);
+        }
+        out.push(u8::try_from(managed.len()).unwrap());
+        for m in managed {
+            out.extend_from_slice(m);
+        }
+        out
+    }
+    fn report(shard: u32, rev: u64, phase: u8, generation: u64, digest: [u8; 32]) -> Vec<u8> {
+        let mut out = u64b(1);
+        out.extend(u32b(shard));
+        out.extend(u64b(rev));
+        out.push(phase);
+        out.extend(u64b(generation));
+        out.extend_from_slice(&digest);
+        out
+    }
+    fn live(reports: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = u64b(1);
+        out.extend(u64b(1));
+        out.extend(u64b(101));
+        out.extend(u64b(2));
+        out.push(3);
+        out.extend(u16b(1));
+        out.extend(u16b(0));
+        out.push(u8::try_from(reports.len()).unwrap());
+        for r in reports {
+            out.extend_from_slice(r);
+        }
+        out
+    }
+    let decode_state = |tail: Vec<u8>| {
+        codec::decode_state(&qctl(2, NATIVE, &tail), &CID_BYTES, NATIVE).map(|_| ())
+    };
+    let decode_live =
+        |tail: Vec<u8>| codec::decode_live(&qctl(5, NATIVE, &tail), &CID_BYTES, NATIVE).map(|_| ());
+
+    assert!(decode_state(state(&[profile(1, 1, 1), profile(2, 2, 1)], &[managed(1)])).is_ok());
+    assert_eq!(
+        decode_state(state(&[profile(2, 2, 1), profile(1, 1, 1)], &[managed(1)])).unwrap_err(),
+        ControlError::CorruptMetadata
+    );
+    assert_eq!(
+        decode_state(state(&[profile(1, 1, 1)], &[managed(2), managed(1)])).unwrap_err(),
+        ControlError::CorruptMetadata
+    );
+    assert_eq!(
+        decode_state(state(&[profile(1, 1, 0)], &[managed(1)])).unwrap_err(),
+        ControlError::CorruptMetadata
+    );
+
+    let ready7 = report(0, 1, 2, 7, [0x71; 32]);
+    let ready8 = report(0, 2, 2, 8, [0x72; 32]);
+    assert!(decode_live(live(&[ready7.clone(), report(1, 1, 2, 7, [0x73; 32])])).is_ok());
+    assert_eq!(
+        decode_live(live(&[report(1, 1, 2, 7, [0x73; 32]), ready7.clone()])).unwrap_err(),
+        ControlError::CorruptMetadata
+    );
+    assert_eq!(
+        decode_live(live(&[ready7.clone(), ready8])).unwrap_err(),
+        ControlError::CorruptMetadata
+    );
+    assert_eq!(
+        decode_live(live(&[report(0, 1, 0, 0, [0u8; 32])])).unwrap_err(),
+        ControlError::CorruptMetadata
+    );
+}
