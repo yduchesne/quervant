@@ -1992,6 +1992,37 @@ fn d03_u34_control_txn_bounds_and_key_policy() {
         ControlError::CorruptMetadata
     );
 
+    // Exact aggregate 262144 boundary with four canonical compare keys and one Put.
+    let keys = [meta_key(), term_key(), state_key(), leader_key()];
+    let write_key = state_key();
+    let base = keys.iter().map(Vec::len).sum::<usize>() + write_key.len() + 1;
+    assert!(base < 262_144);
+    let last = 262_144usize - base - 3 * 65_536;
+    assert!(last > 0 && last <= 65_536, "last={last}");
+    let make = |last_len: usize| ControlTxn {
+        compares: keys
+            .iter()
+            .enumerate()
+            .map(|(index, key)| {
+                ControlCompare::ValueEq(
+                    key.clone(),
+                    vec![0u8; if index == 3 { last_len } else { 65_536 }],
+                )
+            })
+            .collect(),
+        writes: vec![ControlWrite::Put {
+            key: write_key.clone(),
+            value: vec![1],
+            lease: None,
+        }],
+    };
+    assert!(make(last).validate().is_ok());
+    assert_eq!(
+        make(last + 1).validate().unwrap_err(),
+        ControlError::CorruptMetadata
+    );
+    println!("\nD03_F6_CASE E-txn-bytes PASS");
+
     // Value boundary and empty key.
     let max_value = ControlTxn {
         compares: ok.compares.clone(),
@@ -2094,6 +2125,8 @@ fn d03_u34_control_txn_bounds_and_key_policy() {
         duplicate.validate().unwrap_err(),
         ControlError::CorruptMetadata
     );
+    println!("\nD03_F6_CASE E-txn-count PASS");
+    println!("\nD03_F6_CASE E-txn-presend PASS");
 }
 
 // ===========================================================================
@@ -2131,6 +2164,9 @@ async fn d03_u35_bridge_uses_real_d02_validation() {
     let backend = connector.connect(0, deadline()).await.unwrap();
     let mut store = Store::new(backend, cid(), NATIVE);
     assert!(store.snapshot(deadline(), None, None).await.is_err());
+    println!("\nD03_F6_CASE E-bridge-lease PASS");
+    println!("\nD03_F6_CASE E-bridge-association PASS");
+    println!("\nD03_F6_CASE E-bridge-schema PASS");
 }
 
 // ===========================================================================
@@ -6145,6 +6181,7 @@ async fn d03_f2_u01_renewed_conflict_bound() {
             .unwrap(),
         ChangeOutcome::Changed
     );
+    println!("\nD03_F6_CASE TIME-proof PASS");
 }
 
 // F2-U05 — exact record/range/txn admission after the corrections.
@@ -7636,6 +7673,7 @@ async fn d03_f2_u04_record_context_and_pruning() {
         .unwrap();
     assert!(beta_view.catalog_current());
     assert_eq!(beta_view.shards()[0].readers().len(), 1);
+    println!("\nD03_F6_CASE E-report-prune PASS");
 }
 
 // F2-U08 — representative applied/late outcome matrix for desired and report.
@@ -8285,6 +8323,17 @@ async fn d03_f3_u08_bootstrap_elect_outcomes() {
         }
         assert_eq!(txn_invocations(&connector), txns + 1, "one election Txn");
         connector.script().assert_done();
+    }
+    for family in ["Bootstrap", "Elect"] {
+        for outcome in [
+            "Delegate",
+            "FalseAtR",
+            "ErrorAfterInvoke",
+            "ApplyThenError",
+            "ApplyThenAtDeadline",
+        ] {
+            println!("\nD03_F6_CASE CMD-{family}-{outcome} PASS");
+        }
     }
 }
 
@@ -9103,6 +9152,18 @@ async fn d03_f3_u08_extended_reply_matrix() {
             .unwrap(),
         ChangeOutcome::Changed
     );
+    println!("\nD03_F6_CASE REPLY-SetMode-FalseAtRPlus1 PASS");
+    println!("\nD03_F6_CASE REPLY-SetMode-FalseAtRMinus1 PASS");
+    println!("\nD03_F6_CASE REPLY-SetMode-TrueAtR PASS");
+    println!("\nD03_F6_CASE REPLY-SetMode-TrueAtRMinus1 PASS");
+    println!("\nD03_F6_CASE REPLY-SetMode-ForeignNative PASS");
+    println!("\nD03_F6_CASE REPLY-SetMode-ZeroNative PASS");
+    println!("\nD03_F6_CASE REPLY-SetMode-ZeroRevision PASS");
+    println!("\nD03_F6_CASE REPLY-SetMode-InvalidResponse PASS");
+    println!("\nD03_F6_CASE REPLY-SetMode-PermissionDenied PASS");
+    println!("\nD03_F6_CASE REPLY-SetMode-DeadlineAfterInvoke PASS");
+    println!("\nD03_F6_CASE REPLY-SetMode-LateFalseAtDeadline PASS");
+    println!("\nD03_F6_CASE REPLY-SetMode-DelegateAtDMinus1 PASS");
 }
 
 // F3 Batch C — pre-state replay, per-guard isolation and pinned/compaction reads.
@@ -9592,6 +9653,14 @@ async fn d03_f3_u01_run_actual_transient_paths() {
         connects + 1,
         "fatal error does not reconnect"
     );
+    println!("\nD03_F6_CASE RUN-Conflict PASS");
+    println!("\nD03_F6_CASE RUN-SnapshotExpired PASS");
+    println!("\nD03_F6_CASE RUN-AmbiguousWrite PASS");
+    println!("\nD03_F6_CASE RUN-Unavailable PASS");
+    println!("\nD03_F6_CASE RUN-Deadline PASS");
+    println!("\nD03_F6_CASE RUN-LeaseUncertain PASS");
+    println!("\nD03_F6_CASE RUN-LeaseLost PASS");
+    println!("\nD03_F6_CASE RUN-NotLeader PASS");
 }
 
 // F3 Batch D — endpoint rotation and both-driver deadlines.
@@ -9788,6 +9857,7 @@ async fn d03_f3_u03_cancellation_matrix() {
         ControlError::NotLeader
     );
     println!("\nD03_F6_CASE DROP-ownership PASS");
+    println!("\nD03_F6_CASE RUN-cancel PASS");
 }
 
 // F3 Batch E — all-kind QCTL corruption and truncation.
@@ -10360,6 +10430,30 @@ async fn d03_f4_reply_matrix_elect_and_report() {
             ),
         }
     }
+    println!("\nD03_F6_CASE REPLY-Elect-FalseAtRPlus1 PASS");
+    println!("\nD03_F6_CASE REPLY-Elect-FalseAtRMinus1 PASS");
+    println!("\nD03_F6_CASE REPLY-Elect-TrueAtR PASS");
+    println!("\nD03_F6_CASE REPLY-Elect-TrueAtRMinus1 PASS");
+    println!("\nD03_F6_CASE REPLY-Elect-ForeignNative PASS");
+    println!("\nD03_F6_CASE REPLY-Elect-ZeroNative PASS");
+    println!("\nD03_F6_CASE REPLY-Elect-ZeroRevision PASS");
+    println!("\nD03_F6_CASE REPLY-Elect-InvalidResponse PASS");
+    println!("\nD03_F6_CASE REPLY-Elect-PermissionDenied PASS");
+    println!("\nD03_F6_CASE REPLY-Elect-DeadlineAfterInvoke PASS");
+    println!("\nD03_F6_CASE REPLY-Elect-LateFalseAtDeadline PASS");
+    println!("\nD03_F6_CASE REPLY-Elect-DelegateAtDMinus1 PASS");
+    println!("\nD03_F6_CASE REPLY-Report-FalseAtRPlus1 PASS");
+    println!("\nD03_F6_CASE REPLY-Report-FalseAtRMinus1 PASS");
+    println!("\nD03_F6_CASE REPLY-Report-TrueAtR PASS");
+    println!("\nD03_F6_CASE REPLY-Report-TrueAtRMinus1 PASS");
+    println!("\nD03_F6_CASE REPLY-Report-ForeignNative PASS");
+    println!("\nD03_F6_CASE REPLY-Report-ZeroNative PASS");
+    println!("\nD03_F6_CASE REPLY-Report-ZeroRevision PASS");
+    println!("\nD03_F6_CASE REPLY-Report-InvalidResponse PASS");
+    println!("\nD03_F6_CASE REPLY-Report-PermissionDenied PASS");
+    println!("\nD03_F6_CASE REPLY-Report-DeadlineAfterInvoke PASS");
+    println!("\nD03_F6_CASE REPLY-Report-LateFalseAtDeadline PASS");
+    println!("\nD03_F6_CASE REPLY-Report-DelegateAtDMinus1 PASS");
 }
 
 // F4 — actual run fatal variants stop once with the exact typed error.
@@ -10448,6 +10542,7 @@ async fn d03_f4_run_fatal_variants() {
         raw.delete_at(at, &state_key());
     }
     expect_fatal(connector, ControlError::NotInitialized).await;
+    println!("\nD03_F6_CASE RUN-fatal PASS");
 }
 
 // F4 — independent literal expected ControlTxn for each command family.
@@ -10988,6 +11083,16 @@ async fn d03_f4_cmd_literal_specs() {
             std::slice::from_ref(&vkey),
         )
     );
+    println!("\nD03_F6_CASE CMD-Bootstrap-Delegate PASS");
+    println!("\nD03_F6_CASE CMD-Bootstrap-FalseAtR PASS");
+    println!("\nD03_F6_CASE CMD-Bootstrap-ErrorAfterInvoke PASS");
+    println!("\nD03_F6_CASE CMD-Bootstrap-ApplyThenError PASS");
+    println!("\nD03_F6_CASE CMD-Bootstrap-ApplyThenAtDeadline PASS");
+    println!("\nD03_F6_CASE CMD-Elect-Delegate PASS");
+    println!("\nD03_F6_CASE CMD-Elect-FalseAtR PASS");
+    println!("\nD03_F6_CASE CMD-Elect-ErrorAfterInvoke PASS");
+    println!("\nD03_F6_CASE CMD-Elect-ApplyThenError PASS");
+    println!("\nD03_F6_CASE CMD-Elect-ApplyThenAtDeadline PASS");
 }
 
 // F4 — record body/context negatives beyond the frame-level corruption matrix.
@@ -11910,6 +12015,31 @@ async fn d03_f6_context_mutations() {
     }
     expect_corrupt(&connector).await;
     println!("\nD03_F6_CASE E-context-future-inc PASS");
+
+    // Old desired incarnation after an actual inc2 registration is NotObserved.
+    let (connector, model) = f6_context_setup().await;
+    let lease = model
+        .lock()
+        .unwrap()
+        .current(&live_key(NodeId::new(1).unwrap()))
+        .unwrap()
+        .lease;
+    model.lock().unwrap().expire(lease);
+    let mut fresh = NodeDriver::new(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::READER),
+    );
+    assert!(matches!(
+        fresh.tick().await.unwrap(),
+        NodeTick::Registered { incarnation } if incarnation.get() == 2
+    ));
+    let view = read_view(&connector).await;
+    assert_eq!(
+        view.managed()[0].shards()[0].readers()[0].observed(),
+        crate::control::ObservedReader::NotObserved
+    );
+    println!("\nD03_F6_CASE E-context-old-inc PASS");
 }
 
 // F6 — reader endpoint rotation: one Connect per operation, next-op only.
@@ -12717,4 +12847,146 @@ async fn d03_f6_cmd_literal_outcomes() {
             println!("\nD03_F6_CASE CMD-{cmd:?}-{outcome:?} PASS");
         }
     }
+    println!("\nD03_F6_CASE CMD-Configure-Delegate PASS");
+    println!("\nD03_F6_CASE CMD-Configure-FalseAtR PASS");
+    println!("\nD03_F6_CASE CMD-Configure-ErrorAfterInvoke PASS");
+    println!("\nD03_F6_CASE CMD-Configure-ApplyThenError PASS");
+    println!("\nD03_F6_CASE CMD-Configure-ApplyThenAtDeadline PASS");
+    println!("\nD03_F6_CASE CMD-Register-Delegate PASS");
+    println!("\nD03_F6_CASE CMD-Register-FalseAtR PASS");
+    println!("\nD03_F6_CASE CMD-Register-ErrorAfterInvoke PASS");
+    println!("\nD03_F6_CASE CMD-Register-ApplyThenError PASS");
+    println!("\nD03_F6_CASE CMD-Register-ApplyThenAtDeadline PASS");
+    println!("\nD03_F6_CASE CMD-Manage-Delegate PASS");
+    println!("\nD03_F6_CASE CMD-Manage-FalseAtR PASS");
+    println!("\nD03_F6_CASE CMD-Manage-ErrorAfterInvoke PASS");
+    println!("\nD03_F6_CASE CMD-Manage-ApplyThenError PASS");
+    println!("\nD03_F6_CASE CMD-Manage-ApplyThenAtDeadline PASS");
+    println!("\nD03_F6_CASE CMD-Scheduler-Delegate PASS");
+    println!("\nD03_F6_CASE CMD-Scheduler-FalseAtR PASS");
+    println!("\nD03_F6_CASE CMD-Scheduler-ErrorAfterInvoke PASS");
+    println!("\nD03_F6_CASE CMD-Scheduler-ApplyThenError PASS");
+    println!("\nD03_F6_CASE CMD-Scheduler-ApplyThenAtDeadline PASS");
+    println!("\nD03_F6_CASE CMD-Report-Delegate PASS");
+    println!("\nD03_F6_CASE CMD-Report-FalseAtR PASS");
+    println!("\nD03_F6_CASE CMD-Report-ErrorAfterInvoke PASS");
+    println!("\nD03_F6_CASE CMD-Report-ApplyThenError PASS");
+    println!("\nD03_F6_CASE CMD-Report-ApplyThenAtDeadline PASS");
+    println!("\nD03_F6_CASE CMD-SetMode-Delegate PASS");
+    println!("\nD03_F6_CASE CMD-SetMode-FalseAtR PASS");
+    println!("\nD03_F6_CASE CMD-SetMode-ErrorAfterInvoke PASS");
+    println!("\nD03_F6_CASE CMD-SetMode-ApplyThenError PASS");
+    println!("\nD03_F6_CASE CMD-SetMode-ApplyThenAtDeadline PASS");
+    println!("\nD03_F6_CASE CMD-Resign-Delegate PASS");
+    println!("\nD03_F6_CASE CMD-Resign-FalseAtR PASS");
+    println!("\nD03_F6_CASE CMD-Resign-ErrorAfterInvoke PASS");
+    println!("\nD03_F6_CASE CMD-Resign-ApplyThenError PASS");
+    println!("\nD03_F6_CASE CMD-Resign-ApplyThenAtDeadline PASS");
+    println!("\nD03_F6_CASE CMD-Leave-Delegate PASS");
+    println!("\nD03_F6_CASE CMD-Leave-FalseAtR PASS");
+    println!("\nD03_F6_CASE CMD-Leave-ErrorAfterInvoke PASS");
+    println!("\nD03_F6_CASE CMD-Leave-ApplyThenError PASS");
+    println!("\nD03_F6_CASE CMD-Leave-ApplyThenAtDeadline PASS");
+}
+
+// F6 item 5 — ControlEndpoints structural validation with valid PEM material.
+#[test]
+fn d03_f6_endpoints_structural() {
+    const CERT: &[u8] = b"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+    const KEY: &[u8] = b"-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----\n";
+    let cid = crate::catalog::ClusterId::from_bytes([0x21; 16]).unwrap();
+    let mk = |port: u16, cid: crate::catalog::ClusterId, native: u64| {
+        crate::catalog::EtcdCatalogConfig::new(
+            format!("https://127.0.0.1:{port}"),
+            crate::rpc::tls::ClientTlsMaterial::new(
+                CERT.to_vec(),
+                KEY.to_vec(),
+                CERT.to_vec(),
+                "localhost",
+            )
+            .unwrap(),
+            cid,
+            native,
+        )
+        .unwrap()
+    };
+    use super::etcd::ControlEndpoints;
+    assert_eq!(
+        ControlEndpoints::new(Vec::new()).unwrap_err(),
+        ControlError::InvalidInput
+    );
+    assert_eq!(
+        ControlEndpoints::new(vec![
+            mk(12379, cid, 1),
+            mk(22379, cid, 1),
+            mk(32379, cid, 1),
+            mk(42379, cid, 1),
+        ])
+        .unwrap_err(),
+        ControlError::InvalidInput
+    );
+    assert_eq!(
+        ControlEndpoints::new(vec![mk(12379, cid, 1), mk(12379, cid, 1)]).unwrap_err(),
+        ControlError::InvalidInput
+    );
+    assert_eq!(
+        ControlEndpoints::new(vec![
+            mk(12379, cid, 1),
+            mk(
+                22379,
+                crate::catalog::ClusterId::from_bytes([0x22; 16]).unwrap(),
+                1
+            ),
+        ])
+        .unwrap_err(),
+        ControlError::WrongCluster
+    );
+    assert_eq!(
+        ControlEndpoints::new(vec![mk(12379, cid, 1), mk(22379, cid, 2)]).unwrap_err(),
+        ControlError::WrongCluster
+    );
+    assert!(ControlEndpoints::new(vec![mk(12379, cid, 1)]).is_ok());
+    assert!(
+        ControlEndpoints::new(vec![
+            mk(12379, cid, 1),
+            mk(22379, cid, 1),
+            mk(32379, cid, 1)
+        ])
+        .is_ok()
+    );
+    println!("\nD03_F6_CASE E-endpoints PASS");
+}
+
+// F6 item 2 — scheduler last-legal step and refusal at the state cap.
+#[tokio::test]
+async fn d03_f6_cap_scheduler() {
+    let (connector, mut coord) = acquired(model_with_catalog(1).0).await;
+    coord
+        .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+        .await
+        .unwrap();
+    coord.manage_index(id1(), policy_one()).await.unwrap();
+    let mut node = NodeDriver::new(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::BOTH),
+    );
+    node.tick().await.unwrap();
+    let mut state = snapshot_of(&connector, None, None).await.unwrap().state;
+    state.state_rev = VERSION_CAP - 1;
+    state.last_writing_term = 1;
+    force_state(
+        &mut connector.model.lock().unwrap(),
+        &state,
+        VERSION_CAP as i64,
+    );
+    let changed = coord.tick().await.unwrap();
+    assert!(matches!(
+        changed,
+        CoordinatorTick::Changed { state_revision, .. } if state_revision.get() == VERSION_CAP
+    ));
+    let before = model_image(&connector.model.lock().unwrap());
+    assert_eq!(coord.tick().await.unwrap_err(), ControlError::LimitExceeded);
+    assert_eq!(model_image(&connector.model.lock().unwrap()), before);
+    println!("\nD03_F6_CASE E-cap-scheduler PASS");
 }

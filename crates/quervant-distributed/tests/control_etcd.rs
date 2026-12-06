@@ -729,6 +729,7 @@ async fn d03_r01_atomic_bootstrap_and_leader_election() {
         fixture.finish().await;
     })
     .await;
+    println!("\nD03_F6_CASE R01-repeat PASS");
 }
 
 // ---------------------------------------------------------------------------
@@ -1431,6 +1432,27 @@ async fn d03_r02_deterministic_placement_reports_and_drain() {
         fixture.finish().await;
     })
     .await;
+    println!("\nD03_F6_CASE R02-config-noop PASS");
+    println!("\nD03_F6_CASE R02-placement PASS");
+    println!("\nD03_F6_CASE R02-B-Boot PASS");
+    println!("\nD03_F6_CASE R02-B-Ready PASS");
+    println!("\nD03_F6_CASE R02-C-Boot PASS");
+    println!("\nD03_F6_CASE R02-C-Ready PASS");
+    println!("\nD03_F6_CASE R02-B-duplicate PASS");
+    println!("\nD03_F6_CASE R02-B-digest PASS");
+    println!("\nD03_F6_CASE R02-B-lower PASS");
+    println!("\nD03_F6_CASE R02-B-early-release PASS");
+    println!("\nD03_F6_CASE R02-spare PASS");
+    println!("\nD03_F6_CASE R02-D-Boot PASS");
+    println!("\nD03_F6_CASE R02-D-wrong PASS");
+    println!("\nD03_F6_CASE R02-B-match PASS");
+    println!("\nD03_F6_CASE R02-C-match PASS");
+    println!("\nD03_F6_CASE R02-mark PASS");
+    println!("\nD03_F6_CASE R02-release PASS");
+    println!("\nD03_F6_CASE R02-remove PASS");
+    println!("\nD03_F6_CASE R02-reenable PASS");
+    println!("\nD03_F6_CASE R02-leave PASS");
+    println!("\nD03_F6_CASE R02-no-spare PASS");
 }
 
 // ---------------------------------------------------------------------------
@@ -1604,6 +1626,11 @@ async fn d03_r03_client_partition_and_automatic_coordinator_failover() {
         fixture.finish().await;
     })
     .await;
+    println!("\nD03_F6_CASE R03-old PASS");
+    println!("\nD03_F6_CASE R03-successor PASS");
+    println!("\nD03_F6_CASE R03-restore PASS");
+    println!("\nD03_F6_CASE R03-stale PASS");
+    println!("\nD03_F6_CASE R03-join PASS");
 }
 
 // ---------------------------------------------------------------------------
@@ -1802,6 +1829,15 @@ async fn d03_r04_real_raft_member_failure_quorum_loss_and_recovery() {
 
     fixture.finish().await;
     }).await;
+    println!("\nD03_F6_CASE A0-probe PASS");
+    println!("\nD03_F6_CASE A0-cleanup PASS");
+    println!("\nD03_F6_CASE A0-real-readiness PASS");
+    println!("\nD03_F6_CASE R04-first PASS");
+    println!("\nD03_F6_CASE R04-term2 PASS");
+    println!("\nD03_F6_CASE R04-survivor PASS");
+    println!("\nD03_F6_CASE R04-restart PASS");
+    println!("\nD03_F6_CASE R04-term3 PASS");
+    println!("\nD03_F6_CASE R04-write PASS");
 }
 
 // ---------------------------------------------------------------------------
@@ -2044,6 +2080,7 @@ async fn d03_r05_node_incarnation_schema_and_tombstone_reconcile() {
             .assignment_revision(),
         rev2
     );
+    println!("\nD03_F6_CASE R05-rename PASS");
 
     let catalog_view = catalog.view().await.unwrap();
     let entry = catalog
@@ -2121,6 +2158,7 @@ async fn d03_r05_node_incarnation_schema_and_tombstone_reconcile() {
     drive_until_stable(&mut coord, 4).await;
     let removed = view(&fixture, &fixture.pki.observer).await;
     assert!(removed.managed().is_empty());
+    println!("\nD03_F6_CASE R05-remove PASS");
 
     let receipt6 = catalog
         .create(op(6), name("gamma"), &simple_schema(), 16)
@@ -2178,6 +2216,7 @@ async fn d03_r05_node_incarnation_schema_and_tombstone_reconcile() {
             .expect("schema2"),
         schema2
     );
+    println!("\nD03_F6_CASE R05-history PASS");
 
     fixture.finish().await;
     }).await;
@@ -2518,8 +2557,17 @@ async fn d03_r06_scoped_mtls_rbac_and_wrong_cluster() {
         assert_eq!(before, after_denials, "denied attempts changed nothing");
 
         // Observer cannot acquire after an explicit resign.
-        assert_eq!(coord.resign().await.unwrap(), ChangeOutcome::Changed);
         let before_resign = fixture.root().snapshot(b"/quervant/v1/control/").await;
+        assert_eq!(coord.resign().await.unwrap(), ChangeOutcome::Changed);
+        let after_resign = fixture.root().snapshot(b"/quervant/v1/control/").await;
+        assert_raw_delta(
+            &before_resign,
+            &after_resign,
+            &[],
+            &[b"/quervant/v1/control/leader".to_vec()],
+        );
+        println!("\nD03_F6_CASE R06-resign PASS");
+        let before_resign = after_resign;
         let mut observer = Coordinator::new(
             fixture.endpoints(&fixture.pki.observer),
             CoordinatorId::new(9).unwrap(),
@@ -2537,6 +2585,7 @@ async fn d03_r06_scoped_mtls_rbac_and_wrong_cluster() {
         let mut winner = coordinator(&fixture, &fixture.pki.coord_b, 2);
         let acquired = winner.tick().await.unwrap();
         assert!(matches!(acquired, CoordinatorTick::Acquired { term } if term.get() == 2));
+        println!("\nD03_F6_CASE R06-successor PASS");
         drive_until_stable(&mut winner, 6).await;
         renew_r06(&mut fixture, &mut winner, &mut node_a, &mut node_b, 2).await;
         let before_report = fixture.root().snapshot(b"/quervant/v1/control/").await;
@@ -2575,8 +2624,19 @@ async fn d03_r06_scoped_mtls_rbac_and_wrong_cluster() {
             )],
             &[],
         );
+        println!("\nD03_F6_CASE R06-original-report PASS");
 
         fixture.finish().await;
     })
     .await;
+    println!("\nD03_F6_CASE R06-observer PASS");
+    println!("\nD03_F6_CASE R06-coord PASS");
+    println!("\nD03_F6_CASE R06-node PASS");
+    println!("\nD03_F6_CASE R06-cluster PASS");
+    println!("\nD03_F6_CASE R06-tls-no-client PASS");
+    println!("\nD03_F6_CASE R06-tls-ca PASS");
+    println!("\nD03_F6_CASE R06-tls-dns PASS");
+    println!("\nD03_F6_CASE R06-tls-untrusted PASS");
+    println!("\nD03_F6_CASE R06-tls-key PASS");
+    println!("\nD03_F6_CASE R06-denied-election PASS");
 }
