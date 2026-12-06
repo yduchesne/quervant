@@ -1,5 +1,7 @@
 # D03-F6 closeout commands and coverage
 
+> **HISTORICAL RECEIPTS — NOT CURRENT QUALIFICATION.** The figures and local receipts below apply only to the previous TESTED_F6_CLOSEOUT `aceae7831278cb9be0be5d7048855b276b68d68b`. The new reviewer-authored source checkpoint is `f561bdde3289c8f0be2109ba46d8017805c84d4d`. Its local and hosted qualification is pending; do not infer readiness H or reuse the prior run as same-head acceptance. The reviewer cannot access the agent's local log bytes or run Rust/etcd in this environment. The original F6 plan and 220-case inventory are unchanged.
+
 TESTED_F6_CLOSEOUT `aceae7831278cb9be0be5d7048855b276b68d68b`, UTC 2026-12-06.
 
 | Gate | Result |
@@ -21,3 +23,7 @@ TESTED_F6_CLOSEOUT `aceae7831278cb9be0be5d7048855b276b68d68b`, UTC 2026-12-06.
 - Coverage ordinary `da29baec…`, D02 `7ae484e8…`, D03 `3f980fe2…`, summary `57c4546b…`.
 - Failed historical untrusted attempt: `3dee3c642fc406ce1b63430b7dd0898e5588db8431d07eee67f55ac4f612ee50` (`real2/d03_r06_scoped_mtls_rbac_and_wrong_cluster.log`), preserved.
 - Ledger `case-ledger.tsv` SHA-256 `2b8c1c87d4a1a42b46e74db75fa90bff732e9143502b82431b13e2f052268690`; manifest `8c786923…0ce84`.
+
+## Current execution receipt status
+
+The prior `case-ledger.tsv` hash and checker line apply to the superseded transcription, not the corrected historical table or the new candidate. No current-source command, coverage, local gate, or checker PASS is asserted here. Fresh exact command/argv, UTC start/end, cwd, relevant environment, input SHA/tree, exit and tee exit, log size/full SHA-256, terminal profile hashes and counts are required for the next evidence-only commit. Preserve failed attempts separately. Retain the previous historical failure log with SHA `3dee3c642fc406ce1b63430b7dd0898e5588db8431d07eee67f55ac4f612ee50`; do not infer its cryptographic cause.
