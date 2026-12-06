@@ -191,11 +191,14 @@ fn assert_raw_delta(
     use control::fixture::RawRecord;
     assert_eq!(after.native_id, before.native_id);
     let mut expected = before.records.clone();
+    let mut seen: std::collections::BTreeSet<&[u8]> = std::collections::BTreeSet::new();
     for key in deletes {
+        assert!(seen.insert(key.as_slice()), "duplicate delete key");
         assert!(expected.remove(key).is_some(), "deleted key must exist");
     }
     let commit = before.revision + 1;
     for (key, value, lease) in writes {
+        assert!(seen.insert(key.as_slice()), "overlapping write/delete key");
         let (create_revision, version) = match expected.get(key) {
             Some(previous) => (previous.create_revision, previous.version + 1),
             None => (commit, 1),
@@ -215,15 +218,9 @@ fn assert_raw_delta(
     assert_eq!(after.revision, commit, "one committed revision");
     for key in expected.keys().chain(after.records.keys()) {
         if after.records.get(key) != expected.get(key) {
-            panic!(
-                "raw delta mismatch at {}: expected {:?}, got {:?}",
-                String::from_utf8_lossy(key),
-                expected.get(key),
-                after.records.get(key)
-            );
+            panic!("raw delta mismatch at {}", String::from_utf8_lossy(key));
         }
     }
-    assert_eq!(after.records, expected, "complete raw image equality");
 }
 
 fn raw_scope(
@@ -236,7 +233,9 @@ fn raw_scope(
             Some(previous)
                 if previous.value == record.value
                     && previous.mod_revision == record.mod_revision
-                    && previous.lease == record.lease => {}
+                    && previous.lease == record.lease
+                    && previous.create_revision == record.create_revision
+                    && previous.version == record.version => {}
             _ => changed.push(String::from_utf8_lossy(key).into_owned()),
         }
     }
@@ -401,8 +400,8 @@ async fn d03_r01_atomic_bootstrap_and_leader_election() {
         let mut b = coordinator(&fixture, &fixture.pki.coord_b, 2);
         let control_before_election = fixture.root().snapshot(b"/quervant/v1/control/").await;
         let (ra, rb) = tokio::join!(a.tick(), b.tick());
-        let a_won = matches!(ra, Ok(CoordinatorTick::Acquired { .. }));
-        let b_won = matches!(rb, Ok(CoordinatorTick::Acquired { .. }));
+        let a_won = matches!(ra, Ok(CoordinatorTick::Acquired { term }) if term.get() == 1);
+        let b_won = matches!(rb, Ok(CoordinatorTick::Acquired { term }) if term.get() == 1);
         assert_ne!(
             a_won, b_won,
             "exactly one coordinator acquires: {ra:?} {rb:?}"
@@ -490,7 +489,7 @@ async fn d03_r01_atomic_bootstrap_and_leader_election() {
         );
         let control_before_reacquire = fixture.root().snapshot(b"/quervant/v1/control/").await;
         let acquired = loser.tick().await.unwrap();
-        assert!(matches!(acquired, CoordinatorTick::Acquired { term } if term.get() >= 2));
+        assert!(matches!(acquired, CoordinatorTick::Acquired { term } if term.get() == 2));
         let control_after_reacquire = fixture.root().snapshot(b"/quervant/v1/control/").await;
         let loser_id = if a_won { 2u64 } else { 1u64 };
         let lease = control_after_reacquire
@@ -922,12 +921,7 @@ async fn d03_r03_client_partition_and_automatic_coordinator_failover() {
 
         proxy.partition().await.expect("partition");
         match a.tick().await {
-            Err(
-                ControlError::Unavailable
-                | ControlError::Deadline
-                | ControlError::LeaseLost
-                | ControlError::LeaseUncertain,
-            ) => {}
+            Err(ControlError::Unavailable | ControlError::Deadline | ControlError::LeaseLost) => {}
             other => panic!("unexpected partitioned tick: {other:?}"),
         }
         // Successor acquires a strictly higher term automatically.
@@ -1025,7 +1019,7 @@ async fn d03_r04_real_raft_member_failure_quorum_loss_and_recovery() {
             panic!("coordinator did not reacquire after leader loss");
         }
         match coord.tick().await {
-            Ok(CoordinatorTick::Acquired { term }) if term.get() >= 2 => break,
+            Ok(CoordinatorTick::Acquired { term }) if term.get() == 2 => break,
             Ok(CoordinatorTick::Standby | CoordinatorTick::Stable { .. } | CoordinatorTick::Changed { .. }) => {
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
@@ -1098,7 +1092,7 @@ async fn d03_r04_real_raft_member_failure_quorum_loss_and_recovery() {
             panic!("coordinator did not recover after quorum restoration");
         }
         match coord.tick().await {
-            Ok(CoordinatorTick::Acquired { term }) if term.get() > 2 => break,
+            Ok(CoordinatorTick::Acquired { term }) if term.get() == 3 => break,
             Ok(CoordinatorTick::Standby | CoordinatorTick::Stable { .. } | CoordinatorTick::Changed { .. }) => {
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
@@ -1218,7 +1212,17 @@ async fn d03_r05_node_incarnation_schema_and_tombstone_reconcile() {
         if raw.is_none() {
             break;
         }
-        let _ = coord.tick().await;
+        match coord.tick().await {
+            Ok(CoordinatorTick::Stable { .. }) | Ok(CoordinatorTick::Changed { .. }) => {}
+            Err(
+                ControlError::Unavailable
+                | ControlError::Deadline
+                | ControlError::LeaseUncertain
+                | ControlError::LeaseLost
+                | ControlError::NotLeader,
+            ) => {}
+            other => panic!("unexpected expiry tick: {other:?}"),
+        }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     // The old session loses its proof without being dropped or retried.
@@ -1633,7 +1637,7 @@ async fn d03_r06_scoped_mtls_rbac_and_wrong_cluster() {
         // A valid coordinator reacquires and normal node reporting continues.
         let mut winner = coordinator(&fixture, &fixture.pki.coord_b, 2);
         let acquired = winner.tick().await.unwrap();
-        assert!(matches!(acquired, CoordinatorTick::Acquired { term } if term.get() >= 2));
+        assert!(matches!(acquired, CoordinatorTick::Acquired { term } if term.get() == 2));
         // The node lease may have elapsed during the long denial phase; renew if
         // possible, otherwise re-register a fresh incarnation and report from it.
         let node_a = if node_a.tick().await.is_ok() {
