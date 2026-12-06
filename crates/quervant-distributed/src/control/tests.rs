@@ -9182,6 +9182,20 @@ async fn d03_f3_u09_guard_isolation_and_pinning() {
             }),
         ),
         (
+            "leader mod",
+            changed(pre.clone(), |model| {
+                let at = model.revision + 1;
+                model.revision = at;
+                model
+                    .data
+                    .get_mut(&leader_key())
+                    .unwrap()
+                    .last_mut()
+                    .unwrap()
+                    .mod_revision = at;
+            }),
+        ),
+        (
             "leader lease",
             changed(pre.clone(), |model| {
                 let versions = model.data.get_mut(&leader_key()).unwrap();
@@ -9282,8 +9296,38 @@ async fn d03_f3_u09_guard_isolation_and_pinning() {
             }),
         ),
     ];
+    let expected_indices: std::collections::BTreeMap<&str, &[usize]> = [
+        ("meta value", &[1usize][..]),
+        ("meta mod", &[0][..]),
+        ("term value", &[3][..]),
+        ("term mod", &[2][..]),
+        ("state mod", &[4][..]),
+        ("state value", &[5][..]),
+        ("leader deleted", &[6, 7, 8][..]),
+        ("leader value", &[7][..]),
+        ("leader mod", &[6][..]),
+        ("leader lease", &[8][..]),
+        ("epoch mod", &[9][..]),
+        ("live mod", &[10][..]),
+        ("live lease", &[11][..]),
+        ("epoch2 present", &[12][..]),
+        ("live2 present", &[13][..]),
+    ]
+    .into_iter()
+    .collect();
     for (label, mut candidate) in mutations {
         let before = model_image(&candidate);
+        let failed: Vec<usize> = spec
+            .compares
+            .iter()
+            .enumerate()
+            .filter(|(_, compare)| !candidate.compare_holds(compare))
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(
+            failed, expected_indices[label],
+            "{label} exact discriminator"
+        );
         let reply = candidate.txn(&spec).unwrap();
         assert!(!reply.succeeded, "{label} must fail the prepared guard");
         assert_eq!(model_image(&candidate), before, "{label} writes nothing");

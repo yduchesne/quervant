@@ -528,11 +528,17 @@ async fn d03_r01_atomic_bootstrap_and_leader_election() {
             ],
             &[],
         );
+        let before_repeat = fixture.root().snapshot(b"/quervant/v1/").await;
         assert_eq!(
             bootstrap_control(fixture.endpoints(&fixture.pki.bootstrap))
                 .await
                 .unwrap_err(),
             ControlError::AlreadyInitialized
+        );
+        let after_repeat = fixture.root().snapshot(b"/quervant/v1/").await;
+        assert_eq!(
+            before_repeat, after_repeat,
+            "repeated bootstrap writes nothing"
         );
 
         let term = fixture
@@ -662,6 +668,10 @@ async fn d03_r01_atomic_bootstrap_and_leader_election() {
         let control_before_reacquire = fixture.root().snapshot(b"/quervant/v1/control/").await;
         let acquired = loser.tick().await.unwrap();
         assert!(matches!(acquired, CoordinatorTick::Acquired { term } if term.get() == 2));
+        assert!(matches!(
+            loser.tick().await.unwrap(),
+            CoordinatorTick::Stable { .. }
+        ));
         let control_after_reacquire = fixture.root().snapshot(b"/quervant/v1/control/").await;
         let loser_id = if a_won { 2u64 } else { 1u64 };
         let lease = control_after_reacquire
@@ -669,6 +679,12 @@ async fn d03_r01_atomic_bootstrap_and_leader_election() {
             .get(b"/quervant/v1/control/leader".as_slice())
             .expect("leader record")
             .lease;
+        let old_lease = control_before_resign
+            .records
+            .get(b"/quervant/v1/control/leader".as_slice())
+            .expect("old leader")
+            .lease;
+        assert!(lease != old_lease, "successor uses a new lease");
         assert_raw_delta(
             &control_before_reacquire,
             &control_after_reacquire,
