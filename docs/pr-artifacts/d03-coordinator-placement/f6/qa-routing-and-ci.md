@@ -1,21 +1,105 @@
-# D03-F6 closeout routing and CI
+# D03-F6 QA routing and CI
 
-> **HISTORICAL RECEIPTS — NOT CURRENT QUALIFICATION.** The figures and local receipts below apply only to the previous TESTED_F6_CLOSEOUT `aceae7831278cb9be0be5d7048855b276b68d68b`. The new reviewer-authored source checkpoint is `f561bdde3289c8f0be2109ba46d8017805c84d4d`. Its local and hosted qualification is pending; do not infer readiness H or reuse the prior run as same-head acceptance. The reviewer cannot access the agent's local log bytes or run Rust/etcd in this environment. The original F6 plan and 220-case inventory are unchanged.
+Local qualification executed on immutable TESTED `08df1af0b088a07779ae0808505c746ea47cc070`, tree `8d5b60c723cc6403ecb170d19c6fc1f7e97be4d1`. Prior TESTED `aceae7831278cb9be0be5d7048855b276b68d68b` / prior FINAL `27fb65fe710b329a611be1c41931be8e33fc9fb5` are historical only. Current hosted acceptance is pending the evidence-only FINAL and its exact hosted run. Owned evidence: `/tmp/quervant-d03f6-reviewer2.SH2Adu/evidence`.
 
-Current main `f2c5a244…` and the exact current-guide merge tree are used.
-TESTED synthetic fixture `9654f6a5b3c3cfd54e36093d6f6e48d46f7ab306`
-(tree `1cc97d03…`, parents `[f2c5a244…, aceae783…]`) classifies
-`scope=FULL`, `reason=OTHER_PATHS`.
+Actual local TESTED synthetic ordered-parent merge classifier receipt:
+```text
+{
+  "head": "08df1af0b088a07779ae0808505c746ea47cc070",
+  "tree": "914556e806060f87f8ec93c38a1ed9550713502a",
+  "fixture": "2f63903d2011d89922fd32d5e8564a0b9c3d69f9",
+  "parents": [
+    "f2c5a2440bb37a7f68785379e8641302861a0ee5",
+    "08df1af0b088a07779ae0808505c746ea47cc070"
+  ],
+  "decision": {
+    "base": "f2c5a2440bb37a7f68785379e8641302861a0ee5",
+    "head": "2f63903d2011d89922fd32d5e8564a0b9c3d69f9",
+    "paths": [
+      "README.md",
+      "crates/quervant-distributed/src/catalog/etcd.rs",
+      "crates/quervant-distributed/src/catalog/mod.rs",
+      "crates/quervant-distributed/src/catalog/store.rs",
+      "crates/quervant-distributed/src/control/backend.rs",
+      "crates/quervant-distributed/src/control/codec.rs",
+      "crates/quervant-distributed/src/control/driver.rs",
+      "crates/quervant-distributed/src/control/etcd.rs",
+      "crates/quervant-distributed/src/control/mod.rs",
+      "crates/quervant-distributed/src/control/scheduler.rs",
+      "crates/quervant-distributed/src/control/store.rs",
+      "crates/quervant-distributed/src/control/tests.rs",
+      "crates/quervant-distributed/src/control/types.rs",
+      "crates/quervant-distributed/src/lib.rs",
+      "crates/quervant-distributed/tests/control/fixture.rs",
+      "crates/quervant-distributed/tests/control/mod.rs",
+      "crates/quervant-distributed/tests/control/pki.rs",
+      "crates/quervant-distributed/tests/control/proxy.rs",
+      "crates/quervant-distributed/tests/control_etcd.rs",
+      "docs/QA_EXECUTION_POLICY.md",
+      "docs/TESTING.md",
+      "docs/distributed/D03-COORDINATOR-PLACEMENT.md",
+      "docs/distributed/ROADMAP.md",
+      "docs/pr-artifacts/d03-coordinator-placement/DETAILED_PLAN.md",
+      "docs/pr-artifacts/d03-coordinator-placement/commands-and-coverage.md",
+      "docs/pr-artifacts/d03-coordinator-placement/decisions.md",
+      "docs/pr-artifacts/d03-coordinator-placement/f1/DETAILED_FIXUP_PLAN.md",
+      "docs/pr-artifacts/d03-coordinator-placement/f1/commands-and-coverage.md",
+      "docs/pr-artifacts/d03-coordinator-placement/f1/correctness-and-traceability.md",
+      "docs/pr-artifacts/d03-coordinator-placement/f1/decisions.md",
+      "docs/pr-artifacts/d03-coordinator-placement/f1/preflight.md",
+      "docs/pr-artifacts/d03-coordinator-placement/f1/qa-routing-and-ci.md",
+      "docs/pr-artifacts/d03-coordinator-placement/f1/real-etcd-receipts.md",
+      "docs/pr-artifacts/d03-coordinator-placement/f2/DETAILED_CONTINUATION_PLAN.md",
+      "docs/pr-artifacts/d03-coordinator-placement/f2/commands-and-coverage.md",
+      "docs/pr-artifacts/d03-coordinator-placement/f2/correctness-and-traceability.md",
+      "docs/pr-artifacts/d03-coordinator-placement/f2/decisions.md",
+      "docs/pr-artifacts/d03-coordinator-placement/f2/preflight.md",
+      "docs/pr-artifacts/d03-coordinator-placement/f2/qa-routing-and-ci.md",
+      "docs/pr-artifacts/d03-coordinator-placement/f2/real-etcd-receipts.md",
+      "docs/pr-artifacts/d03-coordinator-placement/f3/DETAILED_QUALIFICATION_PLAN.md",
+      "docs/pr-artifacts/d03-coordinator-placement/f3/commands-and-coverage.md",
+      "docs/pr-artifacts/d03-coordinator-placement/f3/correctness-and-traceability.md",
+      "docs/pr-artifacts/d03-coordinator-placement/f3/decisions.md",
+      "docs/pr-artifacts/d03-coordinator-placement/f3/preflight.md",
+      "docs/pr-artifacts/d03-coordinator-placement/f3/qa-routing-and-ci.md",
+      "docs/pr-artifacts/d03-coordinator-placement/f3/real-etcd-receipts.md",
+      "docs/pr-artifacts/d03-coordinator-placement/f4/DETAILED_ACCEPTANCE_CLOSURE_PLAN.md",
+      "docs/pr-artifacts/d03-coordinator-placement/f4/commands-and-coverage.md",
+      "docs/pr-artifacts/d03-coordinator-placement/f4/correctness-and-traceability.md",
+      "docs/pr-artifacts/d03-coordinator-placement/f4/decisions.md",
+      "docs/pr-artifacts/d03-coordinator-placement/f4/preflight.md",
+      "docs/pr-artifacts/d03-coordinator-placement/f4/qa-routing-and-ci.md",
+      "docs/pr-artifacts/d03-coordinator-placement/f4/real-etcd-receipts.md",
+      "docs/pr-artifacts/d03-coordinator-placement/f5/DETAILED_TARGETED_CLOSEOUT_PLAN.md",
+      "docs/pr-artifacts/d03-coordinator-placement/f5/commands-and-coverage.md",
+      "docs/pr-artifacts/d03-coordinator-placement/f5/correctness-and-traceability.md",
+      "docs/pr-artifacts/d03-coordinator-placement/f5/decisions.md",
+      "docs/pr-artifacts/d03-coordinator-placement/f5/preflight.md",
+      "docs/pr-artifacts/d03-coordinator-placement/f5/qa-routing-and-ci.md",
+      "docs/pr-artifacts/d03-coordinator-placement/f5/real-etcd-receipts.md",
+      "docs/pr-artifacts/d03-coordinator-placement/f6/DETAILED_FINAL_QUALIFICATION_PLAN.md",
+      "docs/pr-artifacts/d03-coordinator-placement/f6/commands-and-coverage.md",
+      "docs/pr-artifacts/d03-coordinator-placement/f6/correctness-and-traceability.md",
+      "docs/pr-artifacts/d03-coordinator-placement/f6/decisions.md",
+      "docs/pr-artifacts/d03-coordinator-placement/f6/preflight.md",
+      "docs/pr-artifacts/d03-coordinator-placement/f6/qa-routing-and-ci.md",
+      "docs/pr-artifacts/d03-coordinator-placement/f6/real-etcd-receipts.md",
+      "docs/pr-artifacts/d03-coordinator-placement/preflight.md",
+      "docs/pr-artifacts/d03-coordinator-placement/qa-routing-and-ci.md",
+      "docs/pr-artifacts/d03-coordinator-placement/real-etcd-receipts.md",
+      "docs/pr-artifacts/d03-coordinator-placement/test-traceability.md",
+      "tests/etcd/run.sh",
+      "tests/etcd/validate-control-log.py",
+      "tests/qa/test_workflow.py"
+    ],
+    "reason": "OTHER_PATHS",
+    "scope": "FULL"
+  },
+  "event_sha256": "4eb78166a396c470748d7f80c7523a642446db1c82d1f63ba45a702b9794a8db",
+  "scope_sha256": "fd63e2814f7f4e227ccdb126c660f2bdbccdc30fcb5d18656e4650e3de172a4e",
+  "log": "/tmp/quervant-d03f6-reviewer2.SH2Adu/evidence/runs/classifier-tested/output.log",
+  "log_sha256": "2483b518dc6bdf1b7edcbba7c08148edb1f6f92d488ea862cac7f10220e2aacb"
+}
+```
 
-The prior hosted run for `1b083ab` used historical base metadata and reported
-`FULL / PR_MERGE_IDENTITY`; that is the documented conservative fallback, not this
-candidate's proof. FINAL synthetic classification is run before push; the current
-hosted run must be for the exact FINAL head with ordered parents `[main, FINAL]`,
-all seven selected jobs and `QA_GATE_PASS scope=FULL`. Actual results go in the PR
-comment.
-
-## Historical hosted result independently verified; new run pending
-
-- Run `47684607573`, head `27fb65fe710b329a611be1c41931be8e33fc9fb5`, checkout `d0cfb8f9da8624c17458d3ecf207e0a670be671d`, tree `782ebfbafd4f5ae6bc14d087eaa600430ae249ac`, ordered parents `[f2c5a2440bb37a7f68785379e8641302861a0ee5, 27fb65fe710b329a611be1c41931be8e33fc9fb5]`. Head-to-merge delta exactly the authoring guide (blob `6b0224e004fb5cede4fce6e6ba6f48a2c466313a`).
-- Actual scope JSON: `{"base":null,"head":"d0cfb8f9da8624c17458d3ecf207e0a670be671d","paths":[],"reason":"PR_MERGE_IDENTITY","scope":"FULL"}`. Workflow metadata exposed historical base `8d8e395581fbaaf11b07a1f5c00bd6339a163665`; conservative FULL accepted under C14B. Scope, etcd-catalog, RustFS, adapter and Python jobs observed successful; workspace was running, rust aggregator pending at review. No claim later completion.
-- Prior local synthetic FINAL receipt is not present in the committed documents. Do not invent it. Obtain both actual current TESTED and FINAL synthetic receipts and post the actual final hosted qualification comment. All seven selected current-head jobs and aggregator remain required; no rerun solely for conservative FULL routing.
+Run the exact final synthetic procedure after the evidence-only commit; record actual FINAL tree/parents, output and final hosted run in the PR comment. Conservative FULL/PR_MERGE_IDENTITY is permitted only under C14B with exact verified merge tree/parents and historical base metadata. All seven jobs and QA_GATE_PASS scope=FULL remain mandatory.
