@@ -224,10 +224,7 @@ pub enum TlsFirstReadError {
     FromChannel(etcd_client::Error),
     Range(etcd_client::Error),
     BadResponse(tonic::Code),
-    Budget {
-        stage: TlsProbeStage,
-        outer: bool,
-    },
+    Budget { stage: TlsProbeStage, outer: bool },
 }
 
 async fn tls_probe_budget<F, T>(
@@ -240,10 +237,7 @@ where
 {
     let now = tokio::time::Instant::now();
     if now >= deadline {
-        return Err(TlsFirstReadError::Budget {
-            stage,
-            outer: true,
-        });
+        return Err(TlsFirstReadError::Budget { stage, outer: true });
     }
     let end = deadline.min(now + RAW_BUDGET);
     let result = tokio::time::timeout_at(end, future).await;
@@ -406,8 +400,8 @@ impl RawClient {
                 outer: true,
             });
         }
-        let endpoint = build_endpoint(ca, identity, dns, port)
-            .map_err(TlsFirstReadError::Config)?;
+        let endpoint =
+            build_endpoint(ca, identity, dns, port).map_err(TlsFirstReadError::Config)?;
         let client = tls_probe_budget(deadline, TlsProbeStage::Connect, async {
             let channel = endpoint
                 .connect()
@@ -428,17 +422,17 @@ impl RawClient {
         let response = tls_probe_budget(deadline, TlsProbeStage::Range, async {
             client
                 .kv_client()
-                .get(
-                    META_KEY.to_vec(),
-                    Some(GetOptions::new().with_limit(1)),
-                )
+                .get(META_KEY.to_vec(), Some(GetOptions::new().with_limit(1)))
                 .await
         })
         .await?
         .map_err(TlsFirstReadError::Range)?;
-        let (native, member, revision) =
-            checked_header(response.header(), Some(expected_native), Some(expected_member))
-                .map_err(TlsFirstReadError::BadResponse)?;
+        let (native, member, revision) = checked_header(
+            response.header(),
+            Some(expected_native),
+            Some(expected_member),
+        )
+        .map_err(TlsFirstReadError::BadResponse)?;
         let kvs = response.kvs();
         if kvs.len() > 1 || response.more() {
             return Err(TlsFirstReadError::BadResponse(tonic::Code::DataLoss));
