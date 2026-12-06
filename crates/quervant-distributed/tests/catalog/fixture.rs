@@ -435,6 +435,7 @@ pub struct EtcdFixture {
     token: String,
     child: Option<Child>,
     child_pid: Option<u32>,
+    last_reaped_pid: Option<u32>,
     stderr_task: Option<JoinHandle<io::Result<(usize, bool)>>>,
     root: Option<RawClient>,
     native_id: u64,
@@ -496,6 +497,7 @@ impl EtcdFixture {
             token,
             child: None,
             child_pid: None,
+            last_reaped_pid: None,
             stderr_task: None,
             root: None,
             native_id: 0,
@@ -514,7 +516,7 @@ impl EtcdFixture {
         fixture.verify_auth().await;
         fixture.root = Some(fixture.connect_root().await);
         fixture.assert_child_alive("before READY");
-        fixture.emit_ready();
+        fixture.assert_ready();
         fixture
     }
 
@@ -575,7 +577,7 @@ impl EtcdFixture {
     }
 
     /// Checked owned-child shutdown: signal, wait/reap under an absolute deadline,
-    /// join the bounded drain, and only then emit the REAP receipt.
+    /// join the bounded drain, and require successful cleanup.
     async fn stop_owned(&mut self) {
         let mut child = match self.child.take() {
             Some(child) => child,
@@ -650,7 +652,7 @@ impl EtcdFixture {
         }
 
         self.child_pid = None;
-        self.emit_reap(pid);
+        self.last_reaped_pid = Some(pid);
     }
 
     fn endpoint(&self) -> String {
@@ -866,24 +868,22 @@ impl EtcdFixture {
         );
     }
 
-    fn emit_ready(&self) {
-        println!(
-            "\nD02_CHILD_READY case={} fixture={} run={} pid={} native={} port={} version={}",
+    fn assert_ready(&self) {
+        let pid = self.child_pid.expect("ready child pid");
+        assert!(
+            pid > 0 && self.native_id > 0 && self.client_port > 0,
+            "{} fixture {} invalid ready identity",
             self.case,
-            self.fixture_ordinal,
-            self.run_ordinal,
-            self.child_pid.unwrap_or(0),
-            self.native_id,
-            self.client_port,
-            ETCD_VERSION
+            self.fixture_ordinal
         );
-    }
-
-    fn emit_reap(&self, pid: u32) {
-        println!(
-            "\nD02_CHILD_REAP case={} fixture={} run={} pid={} native={}",
-            self.case, self.fixture_ordinal, self.run_ordinal, pid, self.native_id
-        );
+        assert_eq!(self.child.as_ref().and_then(|child| child.id()), Some(pid));
+        assert!(self.stderr_task.is_some());
+        if self.run_ordinal > 1 {
+            assert!(self.last_reaped_pid.is_some(), "restart requires prior reap");
+            assert_ne!(Some(pid), self.last_reaped_pid, "restart must use a new pid");
+        } else {
+            assert!(self.last_reaped_pid.is_none());
+        }
     }
 
     /// Root raw oracle accessor.
@@ -947,24 +947,29 @@ impl EtcdFixture {
         self.verify_auth().await;
         self.root = Some(self.connect_root().await);
         self.assert_child_alive("after restart READY");
-        self.emit_ready();
+        self.assert_ready();
     }
 
-    /// Explicitly stop and reap the owned child (checked), then report success.
-    pub async fn finish(mut self) {
+    /// Explicitly stop and reap the owned child (checked), before returning.
+    pub async fn finish(self) {
+        self.finish_after_runs(1).await;
+    }
+
+    pub async fn finish_after_restart(self) {
+        self.finish_after_runs(2).await;
+    }
+
+    async fn finish_after_runs(mut self, expected_runs: u32) {
+        assert_eq!(self.run_ordinal, expected_runs);
         self.stop_owned().await;
         assert!(self.child.is_none(), "finish requires no live child");
         assert!(self.child_pid.is_none(), "finish requires a cleared pid");
+        assert!(self.last_reaped_pid.is_some(), "finish requires checked reaping");
         assert!(
             self.stderr_task.is_none(),
             "finish requires a joined drain task"
         );
     }
-}
-
-/// Emit the per-parent acceptance marker (only after every subfixture reaped).
-pub fn emit_parent_pass(case: &str) {
-    println!("\nD02_REAL_PASS case={case}");
 }
 
 const META_KEY: &[u8] = b"/quervant/v1/catalog/meta";

@@ -2,7 +2,7 @@
 //!
 //! Every case owns a genuine three-member cluster with real peer mTLS and real
 //! client RBAC. Each member child is signalled, waited/reaped and its bounded
-//! drain joined before a REAP receipt is emitted. A separate raw client is the
+//! drain joined before a test can succeed. A separate raw client is the
 //! independent MVCC oracle and is never used by product operations.
 
 use std::collections::BTreeMap;
@@ -781,7 +781,6 @@ pub struct ClusterFixture {
     members: Vec<Member>,
     native: u64,
     token: String,
-    case: &'static str,
     root: Option<RawClient>,
     _dir: TempDir,
 }
@@ -800,7 +799,7 @@ impl Drop for ClusterFixture {
 }
 
 impl ClusterFixture {
-    pub async fn start(case: &'static str) -> Self {
+    pub async fn start() -> Self {
         require_real();
         let _ = etcd_bin();
         let _ = etcdctl_bin();
@@ -845,7 +844,6 @@ impl ClusterFixture {
             members,
             native: 0,
             token,
-            case,
             root: None,
             _dir: dir,
         };
@@ -859,7 +857,7 @@ impl ClusterFixture {
         fixture.verify_members().await;
         fixture.root = Some(fixture.connect_root().await);
         for index in 0..3 {
-            fixture.emit_ready(index);
+            fixture.assert_ready(index);
         }
         fixture
     }
@@ -1425,7 +1423,7 @@ impl ClusterFixture {
         ControlEndpoints::new(vec![self.config_at(leaf, proxy_port)]).expect("proxy endpoints")
     }
 
-    /// Stop and reap one owned member, emitting only a checked REAP receipt.
+    /// Stop and reap one owned member, checking the child and its bounded drain.
     pub async fn stop_member(&mut self, index: usize) {
         let member = &mut self.members[index];
         let mut child = match member.child.take() {
@@ -1488,7 +1486,6 @@ impl ClusterFixture {
         assert!(!drained.1 && drained.0 <= MAX_CAPTURED_BYTES);
         assert!(tokio::time::Instant::now() < deadline);
         member.last_reaped_pid = Some(pid);
-        self.emit_reap(index, pid);
     }
 
     pub async fn restart_member(&mut self, index: usize) {
@@ -1503,10 +1500,15 @@ impl ClusterFixture {
         self.verify_auth_at(index, deadline).await;
         assert!(self.member_alive(index));
         assert!(tokio::time::Instant::now() < deadline);
-        self.emit_ready(index);
+        self.assert_ready(index);
     }
 
-    pub async fn finish(mut self) {
+    pub async fn finish(self) {
+        self.finish_after_restarts(0).await;
+    }
+
+    pub async fn finish_after_restarts(mut self, expected_restarts: u32) {
+        assert_eq!(self.members.iter().map(|member| member.run - 1).sum::<u32>(), expected_restarts);
         for index in 0..3 {
             if self.members[index].child.is_some() {
                 self.stop_member(index).await;
@@ -1514,35 +1516,31 @@ impl ClusterFixture {
             assert!(self.members[index].child.is_none());
             assert!(self.members[index].pid.is_none());
             assert!(self.members[index].stderr_task.is_none());
+            assert!(self.members[index].last_reaped_pid.is_some(), "member was not reaped");
         }
     }
 
-    fn emit_ready(&self, index: usize) {
+    /// Validate the live member directly; restart identity is also checked by the native probe.
+    fn assert_ready(&self, index: usize) {
         let member = &self.members[index];
-        println!(
-            "\nD03_MEMBER_READY case={} member={} run={} pid={} native={} member_id={} port={} version={}",
-            self.case,
-            index + 1,
-            member.run,
-            member.pid.unwrap_or(0),
-            self.native,
-            member.member_id.unwrap_or(0),
-            member.client_port,
-            ETCD_VERSION
-        );
-    }
-
-    fn emit_reap(&self, index: usize, pid: u32) {
-        let member = &self.members[index];
-        println!(
-            "\nD03_MEMBER_REAP case={} member={} run={} pid={} native={} member_id={}",
-            self.case,
-            index + 1,
-            member.run,
-            pid,
-            self.native,
-            member.member_id.unwrap_or(0)
-        );
+        let pid = member.pid.expect("ready member pid");
+        let id = member.member_id.expect("ready native member id");
+        assert!(pid > 0 && id > 0 && self.native > 0 && member.client_port > 0);
+        assert_eq!(member.child.as_ref().and_then(|child| child.id()), Some(pid));
+        assert!(member.stderr_task.is_some());
+        if member.run > 1 {
+            assert_ne!(Some(pid), member.last_reaped_pid, "restart must use a different pid");
+            assert!(member.last_reaped_pid.is_some(), "restart requires prior reap");
+        } else {
+            assert!(member.last_reaped_pid.is_none());
+        }
+        for (other_index, other) in self.members.iter().enumerate() {
+            if other_index != index {
+                assert_ne!(other.member_id, Some(id), "duplicate native member");
+                assert_ne!(other.client_port, member.client_port, "duplicate client port");
+                assert_ne!(other.pid, Some(pid), "duplicate live pid");
+            }
+        }
     }
 
     async fn etcdctl(&self, args: &[&str]) {
@@ -1829,10 +1827,6 @@ impl Drop for OwnedDrain {
     }
 }
 
-pub fn emit_parent_pass(case: &str) {
-    println!("\nD03_REAL_PASS case={case}");
-}
-
 async fn drain_bounded<R>(mut reader: R) -> io::Result<(usize, bool)>
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -1851,5 +1845,84 @@ where
         } else {
             retained += read;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn probe_uses_one_strict_absolute_deadline() {
+        let start = tokio::time::Instant::now();
+        let deadline = start + Duration::from_secs(3);
+        assert_eq!(before_deadline(deadline, async { 7 }).await, Ok(7));
+        assert_eq!(
+            before_deadline(deadline, async {
+                tokio::time::sleep_until(deadline).await;
+                9
+            })
+            .await,
+            Err(tonic::Code::DeadlineExceeded)
+        );
+        let polled = std::cell::Cell::new(false);
+        assert_eq!(
+            before_deadline(deadline, async { polled.set(true) }).await,
+            Err(tonic::Code::DeadlineExceeded)
+        );
+        assert!(!polled.get(), "expired probe must not be polled");
+    }
+
+    #[test]
+    fn probe_connect_distinguishes_retryable_and_structural_failures() {
+        for label in ["connect", "connect timeout", "from_channel"] {
+            assert!(transient_connect(label));
+            assert!(!structural_connect(label));
+        }
+        for label in ["read ca", "read cert", "read key", "endpoint", "tls config", "auth denied", "invalid response"] {
+            assert!(structural_connect(label));
+            assert!(!transient_connect(label));
+        }
+        assert!(!transient_connect("unexpected"));
+        assert!(!structural_connect("unexpected"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn completed_drain_is_joined_and_consumed() {
+        let mut drain = OwnedDrain::new(tokio::spawn(async { Ok((5, false)) }));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        assert_eq!(drain.join_before(deadline).await, Ok((5, false)));
+        assert!(drain.0.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timed_out_drain_remains_owned_until_aborted_and_joined() {
+        let mut drain = OwnedDrain::new(tokio::spawn(
+            std::future::pending::<io::Result<(usize, bool)>>(),
+        ));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        assert_eq!(drain.join_before(deadline).await, Err("drain timeout"));
+        assert!(drain.0.is_some());
+        drain
+            .abort_and_join_before(tokio::time::Instant::now() + Duration::from_secs(1))
+            .await;
+        assert!(drain.0.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_owned_drain_cancels_pending_task() {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (drop_tx, drop_rx) = tokio::sync::oneshot::channel::<()>();
+        let drain = OwnedDrain::new(tokio::spawn(async move {
+            let _witness = drop_tx;
+            started_tx.send(()).expect("test receiver");
+            std::future::pending::<io::Result<(usize, bool)>>().await
+        }));
+        started_rx.await.expect("drain started");
+        drop(drain);
+        let result = tokio::time::timeout(Duration::from_secs(1), drop_rx)
+            .await
+            .expect("aborted drain must terminate");
+        assert!(result.is_err(), "task must drop its owned witness");
     }
 }
