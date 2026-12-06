@@ -1963,6 +1963,32 @@ fn d03_u34_control_txn_bounds_and_key_policy() {
         writes4.validate().unwrap_err(),
         ControlError::CorruptMetadata
     );
+    // Canonical durable keys isolate the write-count bound.
+    let canonical = |keys: &[Vec<u8>]| ControlTxn {
+        compares: ok.compares.clone(),
+        writes: keys
+            .iter()
+            .map(|key| ControlWrite::Put {
+                key: key.clone(),
+                value: vec![1],
+                lease: None,
+            })
+            .collect(),
+    };
+    let t = term_key();
+    let st = state_key();
+    let e1 = epoch_key(NodeId::new(1).unwrap());
+    let e2 = epoch_key(NodeId::new(2).unwrap());
+    assert!(
+        canonical(&[t.clone(), st.clone(), e1.clone()])
+            .validate()
+            .is_ok()
+    );
+    assert_eq!(
+        canonical(&[t, st, e1, e2]).validate().unwrap_err(),
+        ControlError::CorruptMetadata
+    );
+
     // Value boundary and empty key.
     let max_value = ControlTxn {
         compares: ok.compares.clone(),
@@ -9116,6 +9142,7 @@ async fn d03_f3_u09_guard_isolation_and_pinning() {
     let reply = replay.txn(&spec).unwrap();
     assert!(reply.succeeded, "untouched pre-state replay succeeds");
     assert_eq!(replay.revision, pre.revision + 1);
+    println!("\nD03_F6_CASE GUARD-positive PASS");
 
     fn changed(mut model: Model, mutate: impl FnOnce(&mut Model)) -> Model {
         mutate(&mut model);
@@ -9331,6 +9358,25 @@ async fn d03_f3_u09_guard_isolation_and_pinning() {
         let reply = candidate.txn(&spec).unwrap();
         assert!(!reply.succeeded, "{label} must fail the prepared guard");
         assert_eq!(model_image(&candidate), before, "{label} writes nothing");
+        let id = match label {
+            "meta mod" => "GUARD-M-mod",
+            "meta value" => "GUARD-M-value",
+            "term mod" => "GUARD-T-mod",
+            "term value" => "GUARD-T-value",
+            "state mod" => "GUARD-S-mod",
+            "state value" => "GUARD-S-value",
+            "leader mod" => "GUARD-L-mod",
+            "leader value" => "GUARD-L-value",
+            "leader lease" => "GUARD-L-lease",
+            "leader deleted" => "GUARD-L-delete",
+            "epoch mod" => "GUARD-E1-mod",
+            "live mod" => "GUARD-V1-mod",
+            "live lease" => "GUARD-V1-lease",
+            "epoch2 present" => "GUARD-E2-absent",
+            "live2 present" => "GUARD-V2-absent",
+            _ => panic!("unmapped guard label {label}"),
+        };
+        println!("\nD03_F6_CASE {id} PASS");
     }
 
     // Pinned snapshot: M is captured at R, then an external valid state update
@@ -11233,4 +11279,380 @@ async fn d03_f5_ownership_resign_leave_register() {
             .is_some()
     );
     println!("\nD03_F5_CASE CMD-Register-ApplyThenError-own PASS");
+}
+
+// F6 — bootstrap confirmation and pre-send typed failures.
+#[tokio::test(start_paused = true)]
+async fn d03_f6_bootstrap_confirmation_and_presend() {
+    // Pre-send Range failures: no Txn and the exact typed error.
+    for (fault, expected) in [
+        (KvFailure::PermissionDenied, ControlError::PermissionDenied),
+        (KvFailure::Unavailable, ControlError::Unavailable),
+        (KvFailure::Compacted, ControlError::SnapshotExpired),
+    ] {
+        let (model, _seed) = model_with_catalog(1);
+        let connector = FakeConnector::new(model);
+        let txns = txn_invocations(&connector);
+        connector
+            .script()
+            .push(ScriptInvocation::AnyRange, ScriptAction::KvFailure(fault));
+        assert_eq!(
+            super::driver::bootstrap_with(&connector).await.unwrap_err(),
+            expected
+        );
+        assert_eq!(txn_invocations(&connector), txns, "no Txn before submit");
+        connector.script().assert_done();
+    }
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model);
+    let txns = txn_invocations(&connector);
+    connector.script().push(
+        ScriptInvocation::AnyRange,
+        ScriptAction::Delay(
+            tokio::time::Instant::now() + Duration::from_secs(10),
+            Box::new(ScriptAction::Delegate),
+        ),
+    );
+    assert_eq!(
+        super::driver::bootstrap_with(&connector).await.unwrap_err(),
+        ControlError::Deadline
+    );
+    assert_eq!(txn_invocations(&connector), txns);
+    connector.script().assert_done();
+    println!("\nD03_F6_CASE B-presend-permission PASS");
+    println!("D03_F6_CASE B-presend-unavailable PASS");
+    println!("D03_F6_CASE B-presend-compacted PASS");
+    println!("D03_F6_CASE B-presend-deadline PASS");
+
+    // Committed bootstrap, then confirmation Range denied: AmbiguousWrite.
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    connector
+        .script()
+        .push(ScriptInvocation::AnyTxn, ScriptAction::Delegate);
+    connector.script().push(
+        ScriptInvocation::AnyRange,
+        ScriptAction::KvFailure(KvFailure::PermissionDenied),
+    );
+    assert_eq!(
+        super::driver::bootstrap_with(&connector).await.unwrap_err(),
+        ControlError::AmbiguousWrite
+    );
+    assert!(model.lock().unwrap().current(&term_key()).is_some());
+    assert!(model.lock().unwrap().current(&state_key()).is_some());
+    connector.script().assert_done();
+    println!("\nD03_F6_CASE B-confirm-permission PASS");
+
+    // Committed bootstrap, confirmation delayed to the deadline: ambiguous.
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    connector
+        .script()
+        .push(ScriptInvocation::AnyTxn, ScriptAction::Delegate);
+    connector.script().push(
+        ScriptInvocation::AnyRange,
+        ScriptAction::Delay(
+            tokio::time::Instant::now() + Duration::from_secs(10),
+            Box::new(ScriptAction::Delegate),
+        ),
+    );
+    assert_eq!(
+        super::driver::bootstrap_with(&connector).await.unwrap_err(),
+        ControlError::AmbiguousWrite
+    );
+    assert!(model.lock().unwrap().current(&term_key()).is_some());
+    connector.script().assert_done();
+    println!("\nD03_F6_CASE B-confirm-late PASS");
+}
+
+// F6 — prefix range admission and pinned header relations.
+#[tokio::test]
+async fn d03_f6_range_prefix_and_headers() {
+    let (connector, _coord) = acquired(model_with_catalog(1).0).await;
+    let backend = connector.connect(0, deadline()).await.unwrap();
+    let mut store = Store::new(backend, cid(), NATIVE);
+    let revision = connector.model.lock().unwrap().revision;
+    let prefix = b"/quervant/v1/control/".to_vec();
+    let spec = RangeSpec::prefix(&prefix, Some(revision), 2);
+    let pair = |key: &[u8]| KvPair {
+        key: key.to_vec(),
+        value: vec![1],
+        create_revision: 1,
+        mod_revision: revision,
+        version: 1,
+        lease: 0,
+    };
+    // Sorted pair and empty result are admitted.
+    for reply in [
+        RangeReply {
+            native_cluster_id: NATIVE,
+            revision,
+            pairs: vec![
+                pair(b"/quervant/v1/control/state"),
+                pair(b"/quervant/v1/control/term"),
+            ],
+            more: false,
+        },
+        RangeReply {
+            native_cluster_id: NATIVE,
+            revision,
+            pairs: Vec::new(),
+            more: false,
+        },
+    ] {
+        connector.script().push(
+            ScriptInvocation::Range(spec.clone()),
+            ScriptAction::RangeReply(reply),
+        );
+        assert!(store.range(deadline(), spec.clone()).await.is_ok());
+        connector.script().assert_done();
+    }
+    let invalid = [
+        RangeReply {
+            native_cluster_id: NATIVE,
+            revision,
+            pairs: vec![
+                pair(b"/quervant/v1/control/term"),
+                pair(b"/quervant/v1/control/state"),
+            ],
+            more: false,
+        },
+        RangeReply {
+            native_cluster_id: NATIVE,
+            revision,
+            pairs: vec![
+                pair(b"/quervant/v1/control/state"),
+                pair(b"/quervant/v1/control/state"),
+            ],
+            more: false,
+        },
+        RangeReply {
+            native_cluster_id: NATIVE,
+            revision,
+            pairs: vec![pair(b"/quervant/v1/catalog/meta")],
+            more: false,
+        },
+        RangeReply {
+            native_cluster_id: NATIVE,
+            revision,
+            pairs: vec![pair(b"/quervant/v1/control/state")],
+            more: true,
+        },
+        RangeReply {
+            native_cluster_id: NATIVE,
+            revision,
+            pairs: vec![
+                pair(b"/quervant/v1/control/a"),
+                pair(b"/quervant/v1/control/b"),
+                pair(b"/quervant/v1/control/c"),
+            ],
+            more: false,
+        },
+    ];
+    for reply in invalid {
+        connector.script().push(
+            ScriptInvocation::Range(spec.clone()),
+            ScriptAction::RangeReply(reply),
+        );
+        assert_eq!(
+            store.range(deadline(), spec.clone()).await.unwrap_err(),
+            ControlError::CorruptMetadata
+        );
+        connector.script().assert_done();
+    }
+    // Header/relation negatives on an exact read.
+    let exact = RangeSpec::exact(b"/quervant/v1/control/term".to_vec(), Some(revision));
+    for (reply, expected) in [
+        (
+            RangeReply {
+                native_cluster_id: NATIVE,
+                revision: -1,
+                pairs: Vec::new(),
+                more: false,
+            },
+            ControlError::Unavailable,
+        ),
+        (
+            RangeReply {
+                native_cluster_id: NATIVE,
+                revision: revision - 1,
+                pairs: vec![pair(b"/quervant/v1/control/term")],
+                more: false,
+            },
+            ControlError::CorruptMetadata,
+        ),
+    ] {
+        connector.script().push(
+            ScriptInvocation::Range(exact.clone()),
+            ScriptAction::RangeReply(reply),
+        );
+        assert_eq!(
+            store.range(deadline(), exact.clone()).await.unwrap_err(),
+            expected
+        );
+        connector.script().assert_done();
+    }
+    println!("\nD03_F6_CASE E-range-prefix-positive PASS");
+    println!("D03_F6_CASE E-range-prefix-invalid PASS");
+    println!("D03_F6_CASE E-range-headers PASS");
+}
+
+// F6 — constructor, profile, policy and status-map boundaries.
+#[test]
+fn d03_f6_constructors_and_error_map() {
+    // IDs.
+    for id in [0u64, u64::MAX] {
+        if id == 0 {
+            assert_eq!(NodeId::new(id).unwrap_err(), ControlError::InvalidInput);
+            assert_eq!(
+                CoordinatorId::new(id).unwrap_err(),
+                ControlError::InvalidInput
+            );
+        } else {
+            assert_eq!(NodeId::new(id).unwrap().get(), id);
+            assert_eq!(CoordinatorId::new(id).unwrap().get(), id);
+        }
+    }
+    assert_eq!(NodeId::parse("0000000000000001").unwrap().get(), 1);
+    assert_eq!(NodeId::parse("ffffffffffffffff").unwrap().get(), u64::MAX);
+    for text in [
+        "0000000000000000",
+        "000000000000001",
+        "00000000000000001",
+        "000000000000000A",
+        "000000000000000g",
+    ] {
+        assert!(NodeId::parse(text).is_err(), "{text}");
+        assert!(CoordinatorId::parse(text).is_err(), "{text}");
+    }
+    assert_eq!(
+        LeadershipTerm::new(0).unwrap_err(),
+        ControlError::InvalidInput
+    );
+    assert_eq!(
+        LeadershipTerm::new(VERSION_CAP + 1).unwrap_err(),
+        ControlError::InvalidInput
+    );
+    assert_eq!(LeadershipTerm::new(1).unwrap().get(), 1);
+    assert_eq!(LeadershipTerm::new(VERSION_CAP).unwrap().get(), VERSION_CAP);
+    assert_eq!(
+        LeadershipTerm::new(VERSION_CAP - 1)
+            .unwrap()
+            .checked_next()
+            .unwrap()
+            .get(),
+        VERSION_CAP
+    );
+    assert_eq!(
+        LeadershipTerm::new(VERSION_CAP)
+            .unwrap()
+            .checked_next()
+            .unwrap_err(),
+        ControlError::LimitExceeded
+    );
+    assert_eq!(Incarnation::new(0).unwrap_err(), ControlError::InvalidInput);
+    assert_eq!(Incarnation::new(1).unwrap().get(), 1);
+    assert_eq!(
+        AssignmentRevision::new(0).unwrap_err(),
+        ControlError::InvalidInput
+    );
+    assert_eq!(AssignmentRevision::new(1).unwrap().get(), 1);
+    println!("\nD03_F6_CASE E-identities PASS");
+
+    // Capacity/profile.
+    let capacity = NodeCapacity::new(2, 2, 1, 12, 16).unwrap();
+    assert_eq!(
+        (
+            capacity.reader_slots(),
+            capacity.writer_slots(),
+            capacity.bootstrap_slots(),
+            capacity.memory_units(),
+            capacity.disk_units()
+        ),
+        (2, 2, 1, 12, 16)
+    );
+    for (r, w, b, m, d) in [
+        (33, 2, 1, 12, 16),
+        (2, 33, 1, 12, 16),
+        (2, 2, 33, 12, 16),
+        (2, 2, 1, 0, 16),
+        (2, 2, 1, 12, 0),
+        (2, 2, 1, 4097, 16),
+        (2, 2, 1, 12, 4097),
+    ] {
+        assert_eq!(
+            NodeCapacity::new(r, w, b, m, d).unwrap_err(),
+            ControlError::InvalidInput
+        );
+    }
+    assert_eq!(
+        FailureDomain::new(0).unwrap_err(),
+        ControlError::InvalidInput
+    );
+    let both = profile(1, 1, RoleMask::BOTH, 2, 2, 1);
+    assert_eq!(both.node_id().get(), 1);
+    assert_eq!(both.roles(), RoleMask::BOTH);
+    assert_eq!(both.capacity().reader_slots(), 2);
+    println!("\nD03_F6_CASE E-profile PASS");
+
+    // Policy.
+    let policy = PlacementPolicy::new(2, 2, 3, 3, 4).unwrap();
+    assert_eq!(
+        (
+            policy.readers(),
+            policy.reader_mem(),
+            policy.reader_disk(),
+            policy.writer_mem(),
+            policy.writer_disk()
+        ),
+        (2, 2, 3, 3, 4)
+    );
+    for (t, rm, rd, wm, wd) in [
+        (0, 2, 3, 3, 4),
+        (3, 2, 3, 3, 4),
+        (2, 0, 3, 3, 4),
+        (2, 4097, 3, 3, 4),
+        (2, 2, 0, 3, 4),
+        (2, 2, 4097, 3, 4),
+        (2, 2, 3, 0, 4),
+        (2, 2, 3, 4097, 4),
+        (2, 2, 3, 3, 0),
+        (2, 2, 3, 3, 4097),
+    ] {
+        assert_eq!(
+            PlacementPolicy::new(t, rm, rd, wm, wd).unwrap_err(),
+            ControlError::InvalidInput
+        );
+    }
+    println!("\nD03_F6_CASE E-policy PASS");
+
+    // Status map.
+    use crate::catalog::kv::KvFailure;
+    assert_eq!(
+        crate::catalog::etcd::map_status(&tonic::Status::deadline_exceeded("x")),
+        KvFailure::Deadline
+    );
+    assert_eq!(
+        crate::catalog::etcd::map_status(&tonic::Status::permission_denied("x")),
+        KvFailure::PermissionDenied
+    );
+    assert_eq!(
+        crate::catalog::etcd::map_status(&tonic::Status::unauthenticated("x")),
+        KvFailure::PermissionDenied
+    );
+    assert_eq!(
+        crate::catalog::etcd::map_status(&tonic::Status::unavailable("x")),
+        KvFailure::Unavailable
+    );
+    assert_eq!(
+        crate::catalog::etcd::map_status(&tonic::Status::out_of_range(
+            "etcdserver: mvcc: required revision has been compacted"
+        )),
+        KvFailure::Compacted
+    );
+    assert_eq!(
+        crate::catalog::etcd::map_status(&tonic::Status::out_of_range("other")),
+        KvFailure::InvalidResponse
+    );
+    println!("\nD03_F6_CASE E-error-map PASS");
 }
