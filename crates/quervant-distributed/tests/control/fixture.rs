@@ -239,7 +239,11 @@ impl RawClient {
                     tonic::Code::DataLoss | tonic::Code::InvalidArgument => {
                         "invalid response".to_owned()
                     }
-                    _ => "from_channel".to_owned(),
+                    tonic::Code::Unavailable
+                    | tonic::Code::DeadlineExceeded
+                    | tonic::Code::Cancelled
+                    | tonic::Code::Unknown => "from_channel".to_owned(),
+                    _ => "invalid response".to_owned(),
                 },
                 etcd_client::Error::TransportError(_) | etcd_client::Error::IoError(_) => {
                     "from_channel".to_owned()
@@ -919,11 +923,13 @@ impl ClusterFixture {
                 let mut members: Vec<u64> = results.iter().map(|(_, r)| r.1).collect();
                 members.sort_unstable();
                 members.dedup();
-                if results.iter().all(|(_, r)| r.0 == native && r.2 == leader)
+                if native != 0
+                    && results.iter().all(|(_, r)| r.0 == native && r.2 == leader)
                     && members.len() == 3
                     && leader != 0
                     && members.contains(&leader)
                     && (0..3).all(|index| self.member_alive(index))
+                    && tokio::time::Instant::now() < deadline
                 {
                     for (index, (_, member, _, _)) in &results {
                         if let Some(expected) = self.members[*index].member_id {
@@ -945,8 +951,12 @@ impl ClusterFixture {
                 panic!("member {} did not become ready", index + 1);
             }
             if self.member_alive(index)
-                && let Some((native, member, _, _)) = self.probe_member(index, deadline).await
+                && let Some((native, member, leader, _)) = self.probe_member(index, deadline).await
                 && (self.native == 0 || native == self.native)
+                && native != 0
+                && leader != 0
+                && self.member_alive(index)
+                && tokio::time::Instant::now() < deadline
             {
                 if let Some(expected) = self.members[index].member_id {
                     assert_eq!(expected, member, "restart member identity changed");
@@ -971,6 +981,7 @@ impl ClusterFixture {
             self.verify_auth_at(index, deadline).await;
             assert!(self.member_alive(index));
         }
+        assert!(tokio::time::Instant::now() < deadline);
     }
 
     async fn connect_root(&self) -> RawClient {
@@ -1193,7 +1204,7 @@ impl ClusterFixture {
                     panic!("fatal no-quorum connect: {label}");
                 }
                 Ok(Err(label)) => panic!("unknown no-quorum connect: {label}"),
-                _ => {
+                Err(_) => {
                     if tokio::time::Instant::now() >= deadline {
                         panic!("linearizable range did not fail without quorum");
                     }
@@ -1309,6 +1320,7 @@ impl ClusterFixture {
             Some(child) => child,
             None => panic!("member {} has no live child", index + 1),
         };
+        let mut drain = OwnedDrain::new(member.stderr_task.take().expect("drain task"));
         let saved_pid = member.pid.expect("member pid");
         let pid = child.id().expect("child id");
         assert_eq!(pid, saved_pid);
@@ -1317,19 +1329,32 @@ impl ClusterFixture {
             _ => panic!("member {} exited before shutdown", index + 1),
         }
         member.pid = None;
-        let mut drain = OwnedDrain::new(member.stderr_task.take().expect("drain task"));
         let deadline = tokio::time::Instant::now() + SHUTDOWN_BUDGET;
         if child.start_kill().is_err() {
-            let cleanup = tokio::time::Instant::now() + Duration::from_secs(1);
             let _ = child.start_kill();
-            let _ = tokio::time::timeout_at(cleanup, child.wait()).await;
+            if !matches!(child.try_wait(), Ok(Some(_))) {
+                let _ = tokio::time::timeout_at(deadline, child.wait()).await;
+            }
+            let cleanup = if tokio::time::Instant::now() < deadline {
+                deadline
+            } else {
+                tokio::time::Instant::now() + Duration::from_secs(1)
+            };
+            if !matches!(child.try_wait(), Ok(Some(_))) {
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout_at(cleanup, child.wait()).await;
+            }
             drain.abort_and_join_before(cleanup).await;
             panic!("member {} start_kill failed", index + 1);
         }
         let status = match tokio::time::timeout_at(deadline, child.wait()).await {
             Ok(Ok(status)) => status,
             _ => {
-                let cleanup = tokio::time::Instant::now() + Duration::from_secs(1);
+                let cleanup = if tokio::time::Instant::now() < deadline {
+                    deadline
+                } else {
+                    tokio::time::Instant::now() + Duration::from_secs(1)
+                };
                 if !matches!(child.try_wait(), Ok(Some(_))) {
                     let _ = child.start_kill();
                     let _ = tokio::time::timeout_at(cleanup, child.wait()).await;
