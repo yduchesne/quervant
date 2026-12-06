@@ -11393,7 +11393,10 @@ async fn d03_f6_range_prefix_and_headers() {
             ScriptInvocation::Range(latest.clone()),
             ScriptAction::RangeReply(reply.clone()),
         );
-        assert_eq!(store.range(deadline(), latest.clone()).await.unwrap(), reply);
+        assert_eq!(
+            store.range(deadline(), latest.clone()).await.unwrap(),
+            reply
+        );
         connector.script().assert_done();
         assert_eq!(model_image(&connector.model.lock().unwrap()), before);
         assert_eq!(txn_invocations(&connector), txns);
@@ -11452,7 +11455,10 @@ fn d03_f6_constructors_and_error_map() {
     assert_eq!(NodeId::parse("0000000000000001").unwrap().get(), 1);
     assert_eq!(NodeId::parse("ffffffffffffffff").unwrap().get(), u64::MAX);
     assert_eq!(CoordinatorId::parse("0000000000000001").unwrap().get(), 1);
-    assert_eq!(CoordinatorId::parse("ffffffffffffffff").unwrap().get(), u64::MAX);
+    assert_eq!(
+        CoordinatorId::parse("ffffffffffffffff").unwrap().get(),
+        u64::MAX
+    );
     for text in [
         "0000000000000000",
         "000000000000001",
@@ -11460,8 +11466,16 @@ fn d03_f6_constructors_and_error_map() {
         "000000000000000A",
         "000000000000000g",
     ] {
-        assert_eq!(NodeId::parse(text).unwrap_err(), ControlError::InvalidInput, "{text}");
-        assert_eq!(CoordinatorId::parse(text).unwrap_err(), ControlError::InvalidInput, "{text}");
+        assert_eq!(
+            NodeId::parse(text).unwrap_err(),
+            ControlError::InvalidInput,
+            "{text}"
+        );
+        assert_eq!(
+            CoordinatorId::parse(text).unwrap_err(),
+            ControlError::InvalidInput,
+            "{text}"
+        );
     }
     macro_rules! bounded_identity {
         ($kind:ident) => {
@@ -11472,7 +11486,11 @@ fn d03_f6_constructors_and_error_map() {
                 assert_eq!($kind::new(valid).unwrap().get(), valid);
             }
             assert_eq!(
-                $kind::new(VERSION_CAP - 1).unwrap().checked_next().unwrap().get(),
+                $kind::new(VERSION_CAP - 1)
+                    .unwrap()
+                    .checked_next()
+                    .unwrap()
+                    .get(),
                 VERSION_CAP
             );
             assert_eq!(
@@ -11533,7 +11551,8 @@ fn d03_f6_constructors_and_error_map() {
                 FailureDomain::new(1).unwrap(),
                 roles,
                 NodeCapacity::new(r, w, b, 12, 16).unwrap(),
-            ).unwrap_err(),
+            )
+            .unwrap_err(),
             ControlError::InvalidInput
         );
     }
@@ -11607,7 +11626,11 @@ fn d03_f6_constructors_and_error_map() {
     ));
     assert_eq!(denied, KvFailure::PermissionDenied);
     assert!(!format!("{denied:?}").contains("F6-private-upstream-sentinel"));
-    assert!(!ControlError::PermissionDenied.to_string().contains("F6-private-upstream-sentinel"));
+    assert!(
+        !ControlError::PermissionDenied
+            .to_string()
+            .contains("F6-private-upstream-sentinel")
+    );
     println!("\nD03_F6_CASE E-error-map PASS");
 }
 
@@ -12000,10 +12023,19 @@ async fn d03_f6_context_mutations() {
     let grants = grant_invocations(&connector);
     let txns = txn_invocations(&connector);
     assert_eq!(
-        fresh.report(ReportRequest::new(
-            id1(), 0, AssignmentRevision::new(3).unwrap(),
-            Incarnation::new(1).unwrap(), ReaderReport::Bootstrapping,
-        ).unwrap()).await.unwrap_err(),
+        fresh
+            .report(
+                ReportRequest::new(
+                    id1(),
+                    0,
+                    AssignmentRevision::new(3).unwrap(),
+                    Incarnation::new(1).unwrap(),
+                    ReaderReport::Bootstrapping,
+                )
+                .unwrap()
+            )
+            .await
+            .unwrap_err(),
         ControlError::StaleAssignment
     );
     assert_eq!(grant_invocations(&connector), grants);
@@ -13520,7 +13552,8 @@ fn d03_f6_endpoints_structural() {
         ControlEndpoints::new(vec![
             mk(12379, cid, 1),
             mk_url("https://127.0.0.1:12379/".to_owned(), cid, 1),
-        ]).unwrap_err(),
+        ])
+        .unwrap_err(),
         ControlError::InvalidInput
     );
     assert_eq!(
@@ -13540,8 +13573,11 @@ fn d03_f6_endpoints_structural() {
         ControlError::WrongCluster
     );
     for count in [1, 3] {
-        let configs = [12379, 22379, 32379].into_iter().take(count)
-            .map(|port| mk(port, cid, 1)).collect();
+        let configs = [12379, 22379, 32379]
+            .into_iter()
+            .take(count)
+            .map(|port| mk(port, cid, 1))
+            .collect();
         let endpoints = ControlEndpoints::new(configs).unwrap();
         assert_eq!(endpoints.len(), count);
         assert_eq!(endpoints.cluster_id(), cid);
