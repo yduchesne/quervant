@@ -1473,6 +1473,7 @@ async fn d03_u05_stale_leader_fence_and_term_exhaustion() {
         ControlError::NotLeader | ControlError::LeaseLost
     ));
     assert_eq!(connector.txn_calls(), before);
+    println!("\nD03_F6_CASE E-cap-term PASS");
 }
 
 // ===========================================================================
@@ -1680,6 +1681,7 @@ async fn d03_u24_priority_and_stickiness() {
     let stable = coord.tick().await.unwrap();
     assert!(matches!(stable, CoordinatorTick::Stable { .. }));
     assert_eq!(connector.txn_calls(), before);
+    println!("\nD03_F6_CASE E-priority PASS");
 }
 
 async fn read_view(connector: &FakeConnector) -> super::types::ControlView {
@@ -1800,6 +1802,7 @@ async fn d03_u25_activate_before_drain() {
             .iter()
             .all(|reader| reader.desired_mode() == ReaderMode::Assign)
     );
+    println!("\nD03_F6_CASE E-drain PASS");
 }
 
 // ===========================================================================
@@ -3433,6 +3436,7 @@ async fn d03_u21_bootstrap_pending_budget() {
         placed, 1,
         "per-node bootstrap slots bound the pending readers"
     );
+    println!("\nD03_F6_CASE E-pending PASS");
 }
 
 async fn drive_ready(coord: &mut CoordinatorDriver<FakeConnector>, max: usize) {
@@ -5345,6 +5349,7 @@ async fn d03_f1_u08_state_revision_and_term_caps() {
     let grants = grant_invocations(&connector);
     assert_eq!(fresh.tick().await.unwrap_err(), ControlError::LimitExceeded);
     assert_eq!(grant_invocations(&connector), grants);
+    println!("\nD03_F6_CASE E-cap-inc PASS");
 }
 
 // F-U12 — response and lease admission.
@@ -10155,6 +10160,10 @@ async fn d03_f3_u10_remaining_caps() {
         )
         .await;
     assert_eq!(result.unwrap_err(), ControlError::LimitExceeded);
+    println!("\nD03_F6_CASE E-cap-config PASS");
+    println!("D03_F6_CASE E-cap-mode PASS");
+    println!("D03_F6_CASE E-cap-manage PASS");
+    println!("D03_F6_CASE E-cap-report PASS");
 }
 
 // F4 — Elect and Report representative reply matrices (SetMode retained above).
@@ -12424,4 +12433,288 @@ async fn d03_f6_endpoint_node_and_coordinator() {
     ));
     assert_eq!(&connector.connects()[base..], &[0, 1, 1, 2, 2, 0, 0, 0, 0]);
     println!("\nD03_F6_CASE ENDPOINT-coord PASS");
+}
+
+// F6 item 3 — literal Delegate specs for the eight admin/node command families.
+#[tokio::test(start_paused = true)]
+async fn d03_f6_cmd_literal_outcomes() {
+    #[derive(Clone, Copy, Debug)]
+    enum Cmd {
+        Configure,
+        Manage,
+        Scheduler,
+        SetMode,
+        Resign,
+        Register,
+        Report,
+        Leave,
+    }
+    #[derive(Clone, Copy, Debug)]
+    enum Outcome {
+        Delegate,
+        FalseAtR,
+        ErrorAfterInvoke,
+        ApplyThenError,
+        ApplyThenAtDeadline,
+    }
+    let commands = [
+        Cmd::Configure,
+        Cmd::Manage,
+        Cmd::Scheduler,
+        Cmd::SetMode,
+        Cmd::Resign,
+        Cmd::Register,
+        Cmd::Report,
+        Cmd::Leave,
+    ];
+    let outcomes = [
+        Outcome::Delegate,
+        Outcome::FalseAtR,
+        Outcome::ErrorAfterInvoke,
+        Outcome::ApplyThenError,
+        Outcome::ApplyThenAtDeadline,
+    ];
+    let mkey = b"/quervant/v1/catalog/meta".to_vec();
+    let tkey = term_key();
+    let skey = state_key();
+    let lkey = leader_key();
+    let ekey = epoch_key(NodeId::new(1).unwrap());
+    let vkey = live_key(NodeId::new(1).unwrap());
+    for cmd in commands {
+        for outcome in outcomes {
+            let (model, _seed) = model_with_catalog(1);
+            let connector = FakeConnector::new(model.clone());
+            bootstrap(&connector).await;
+            let mut coord =
+                CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+            coord.tick().await.unwrap();
+            let mut node = NodeDriver::new(
+                connector.clone(),
+                NodeId::new(1).unwrap(),
+                advert(RoleMask::BOTH),
+            );
+            let mut request = None;
+            match cmd {
+                Cmd::Configure | Cmd::Resign => {}
+                Cmd::Manage | Cmd::SetMode | Cmd::Register | Cmd::Leave => {
+                    coord
+                        .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+                        .await
+                        .unwrap();
+                }
+                Cmd::Scheduler => {
+                    coord
+                        .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+                        .await
+                        .unwrap();
+                    coord.manage_index(id1(), policy_one()).await.unwrap();
+                    node.tick().await.unwrap();
+                }
+                Cmd::Report => {
+                    coord
+                        .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+                        .await
+                        .unwrap();
+                    coord.manage_index(id1(), policy_one()).await.unwrap();
+                    node.tick().await.unwrap();
+                    coord.tick().await.unwrap();
+                    coord.tick().await.unwrap();
+                    let view = read_view(&connector).await;
+                    let reader = view.managed()[0].shards()[0].readers()[0].assignment();
+                    request = Some(
+                        ReportRequest::new(
+                            id1(),
+                            0,
+                            reader.assignment_revision(),
+                            reader.incarnation(),
+                            ReaderReport::Bootstrapping,
+                        )
+                        .unwrap(),
+                    );
+                }
+            }
+            if matches!(cmd, Cmd::Register) {
+                // registration is the target, not a predecessor
+            } else if matches!(cmd, Cmd::Leave) {
+                node.tick().await.unwrap();
+            }
+            let before = model_image(&model.lock().unwrap());
+            let g = |key: &[u8]| f4_guard_mv(&before, key);
+            let gl = |key: &[u8]| f4_guard_mv_lease(&before, key);
+            let gm = |key: &[u8]| f4_guard_mod(&before, key);
+            let gv = |key: &[u8]| f4_guard_live(&before, key);
+            let gvf = |key: &[u8]| f4_guard_live_full(&before, key);
+            let expected = match cmd {
+                Cmd::Configure => f4_expected(
+                    [
+                        g(&mkey),
+                        g(&tkey),
+                        g(&skey),
+                        gl(&lkey),
+                        gm(&ekey),
+                        gv(&vkey),
+                    ]
+                    .concat(),
+                    &[(
+                        skey.clone(),
+                        qctl(2, NATIVE, &f4_state_tail(1, 1, 1, None)),
+                        0,
+                    )],
+                    &[],
+                ),
+                Cmd::Manage => f4_expected(
+                    [
+                        g(&mkey),
+                        g(&tkey),
+                        g(&skey),
+                        gl(&lkey),
+                        gm(&ekey),
+                        gv(&vkey),
+                    ]
+                    .concat(),
+                    &[(
+                        skey.clone(),
+                        qctl(
+                            2,
+                            NATIVE,
+                            &f4_state_tail(2, 1, 1, Some(f4_managed_tail(None, &[]))),
+                        ),
+                        0,
+                    )],
+                    &[],
+                ),
+                Cmd::Scheduler => f4_expected(
+                    [
+                        g(&mkey),
+                        g(&tkey),
+                        g(&skey),
+                        gl(&lkey),
+                        gm(&ekey),
+                        gv(&vkey),
+                    ]
+                    .concat(),
+                    &[(
+                        skey.clone(),
+                        qctl(
+                            2,
+                            NATIVE,
+                            &f4_state_tail(3, 1, 1, Some(f4_managed_tail(Some((1, 1, 3)), &[]))),
+                        ),
+                        0,
+                    )],
+                    &[],
+                ),
+                Cmd::SetMode => f4_expected(
+                    [
+                        g(&mkey),
+                        g(&tkey),
+                        g(&skey),
+                        gl(&lkey),
+                        gm(&ekey),
+                        gv(&vkey),
+                    ]
+                    .concat(),
+                    &[(
+                        skey.clone(),
+                        qctl(2, NATIVE, &f4_state_tail(2, 1, 2, None)),
+                        0,
+                    )],
+                    &[],
+                ),
+                Cmd::Resign => f4_expected(
+                    [g(&mkey), g(&tkey), g(&skey), gl(&lkey)].concat(),
+                    &[],
+                    std::slice::from_ref(&lkey),
+                ),
+                Cmd::Register => f4_expected(
+                    [g(&mkey), g(&skey), gm(&ekey), gv(&vkey)].concat(),
+                    &[
+                        (
+                            ekey.clone(),
+                            qctl(
+                                4,
+                                NATIVE,
+                                &[1u64.to_be_bytes(), 1u64.to_be_bytes()].concat(),
+                            ),
+                            0,
+                        ),
+                        (
+                            vkey.clone(),
+                            qctl(5, NATIVE, &f4_live_tail(101, 0, &[])),
+                            101,
+                        ),
+                    ],
+                    &[],
+                ),
+                Cmd::Report => f4_expected(
+                    [g(&mkey), g(&skey), gm(&ekey), gvf(&vkey)].concat(),
+                    &[(
+                        vkey.clone(),
+                        qctl(5, NATIVE, &f4_live_tail(101, 1, &[(0, 4, 1, 0, [0u8; 32])])),
+                        101,
+                    )],
+                    &[],
+                ),
+                Cmd::Leave => f4_expected(
+                    [g(&mkey), g(&skey), gm(&ekey), gvf(&vkey)].concat(),
+                    &[],
+                    std::slice::from_ref(&vkey),
+                ),
+            };
+            match outcome {
+                Outcome::Delegate => {}
+                Outcome::FalseAtR => connector.script().push(
+                    ScriptInvocation::Txn(expected.clone()),
+                    ScriptAction::TxnReply(TxnReply {
+                        native_cluster_id: NATIVE,
+                        revision: before.0,
+                        succeeded: false,
+                    }),
+                ),
+                Outcome::ErrorAfterInvoke => connector.script().push(
+                    ScriptInvocation::Txn(expected.clone()),
+                    ScriptAction::KvFailure(KvFailure::Unavailable),
+                ),
+                Outcome::ApplyThenError => connector.script().push(
+                    ScriptInvocation::Txn(expected.clone()),
+                    ScriptAction::TxnApplyThenError,
+                ),
+                Outcome::ApplyThenAtDeadline => connector.script().push(
+                    ScriptInvocation::Txn(expected.clone()),
+                    ScriptAction::TxnApplyThenDelay(
+                        tokio::time::Instant::now() + Duration::from_secs(10),
+                    ),
+                ),
+            }
+            let txns = txn_invocations(&connector);
+            let result: ControlResult<()> = match cmd {
+                Cmd::Configure => coord
+                    .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+                    .await
+                    .map(|_| ()),
+                Cmd::Manage => coord.manage_index(id1(), policy_one()).await.map(|_| ()),
+                Cmd::Scheduler => coord.tick().await.map(|_| ()),
+                Cmd::SetMode => coord
+                    .set_node_mode(NodeId::new(1).unwrap(), NodeMode::Draining)
+                    .await
+                    .map(|_| ()),
+                Cmd::Resign => coord.resign().await.map(|_| ()),
+                Cmd::Register => node.tick().await.map(|_| ()),
+                Cmd::Report => node.report(request.unwrap()).await.map(|_| ()),
+                Cmd::Leave => node.leave().await.map(|_| ()),
+            };
+            match outcome {
+                Outcome::Delegate => assert!(result.is_ok(), "{cmd:?}: {result:?}"),
+                Outcome::FalseAtR => assert_eq!(result.unwrap_err(), ControlError::Conflict),
+                Outcome::ErrorAfterInvoke
+                | Outcome::ApplyThenError
+                | Outcome::ApplyThenAtDeadline => {
+                    assert_eq!(result.unwrap_err(), ControlError::AmbiguousWrite)
+                }
+            }
+            assert_eq!(txn_invocations(&connector), txns + 1);
+            connector.script().assert_done();
+            println!("\nD03_F6_CASE CMD-{cmd:?}-{outcome:?} PASS");
+        }
+    }
 }
