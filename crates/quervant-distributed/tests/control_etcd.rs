@@ -2729,9 +2729,9 @@ async fn d03_r06_scoped_mtls_rbac_and_wrong_cluster() {
             )
         }
 
-        fn tls_exposed_source(
-            error: &(dyn std::error::Error + 'static),
-        ) -> Option<&(dyn std::error::Error + 'static)> {
+        fn tls_exposed_source<'a>(
+            error: &'a (dyn std::error::Error + 'static),
+        ) -> Option<&'a (dyn std::error::Error + 'static)> {
             // Preserve typed inner errors even if a wrapper's Error::source
             // implementation does not expose its immediate contained error.
             if let Some(error) = error.downcast_ref::<etcd_client::Error>() {
