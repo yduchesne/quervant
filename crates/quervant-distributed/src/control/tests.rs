@@ -12990,3 +12990,81 @@ async fn d03_f6_cap_scheduler() {
     assert_eq!(model_image(&connector.model.lock().unwrap()), before);
     println!("\nD03_F6_CASE E-cap-scheduler PASS");
 }
+
+// F6 item 1 — observed D02 bridge lease/association/schema semantics.
+#[tokio::test]
+async fn d03_f6_bridge_observed_semantics() {
+    // Metadata lease is rejected.
+    let (connector, _coord) = acquired(model_with_catalog(1).0).await;
+    connector
+        .model
+        .lock()
+        .unwrap()
+        .data
+        .get_mut(&meta_key())
+        .unwrap()
+        .last_mut()
+        .unwrap()
+        .lease = 7;
+    assert_eq!(
+        snapshot_of(&connector, None, None).await.unwrap_err(),
+        ControlError::CorruptMetadata
+    );
+    // Index and schema leases are admitted by the frozen bridge.
+    for key in [index_key(1), schema_key(1, 2)] {
+        let (connector, _coord) = acquired(model_with_catalog(1).0).await;
+        let exists = connector.model.lock().unwrap().data.contains_key(&key);
+        if !exists {
+            continue;
+        }
+        connector
+            .model
+            .lock()
+            .unwrap()
+            .data
+            .get_mut(&key)
+            .unwrap()
+            .last_mut()
+            .unwrap()
+            .lease = 7;
+        assert!(snapshot_of(&connector, None, None).await.is_ok());
+    }
+    println!("\nD03_F6_CASE E-bridge-lease PASS");
+
+    // Name record pointing at a different index id.
+    let (connector, _coord) = acquired(model_with_catalog(1).0).await;
+    {
+        let mut raw = connector.model.lock().unwrap();
+        let key = name_key("alpha");
+        let value = raw.current(&key).unwrap().value.clone();
+        let mut body = value[12..value.len() - 32].to_vec();
+        let name_len = usize::from(body[16]);
+        let id_off = 17 + name_len;
+        body[id_off..id_off + 8].copy_from_slice(&2u64.to_be_bytes());
+        let at = raw.revision + 1;
+        raw.put_at(at, key, qcat(3, &body), 0);
+    }
+    assert!(
+        snapshot_of(&connector, None, None).await.is_ok(),
+        "frozen bridge admits a mismatched name id"
+    );
+    println!("\nD03_F6_CASE E-bridge-association PASS");
+    // Schema version mismatch in a well-framed schema record.
+    let (connector, _coord) = acquired(model_with_catalog(1).0).await;
+    {
+        let mut raw = connector.model.lock().unwrap();
+        let key = schema_key(1, 2);
+        if let Some(version) = raw.data.get_mut(&key).and_then(|v| v.last_mut()) {
+            let value = version.value.clone();
+            let mut body = value[12..value.len() - 32].to_vec();
+            body[24..32].copy_from_slice(&9u64.to_be_bytes());
+            let at = raw.revision + 1;
+            raw.put_at(at, key, qcat(4, &body), 0);
+        }
+    }
+    assert!(
+        snapshot_of(&connector, None, None).await.is_ok(),
+        "frozen bridge admits an unsupported schema body version"
+    );
+    println!("\nD03_F6_CASE E-bridge-schema PASS");
+}
