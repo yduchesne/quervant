@@ -1,33 +1,32 @@
-# D03-F6 real etcd receipts
+# D03-F6 closeout real etcd receipts
 
-Pinned official etcd 3.6.17; authenticated three-member loopback.
-D03 20 READY/20 REAP/6 PASS; D02 10 PASS/25 children; validators exact.
+Official etcd 3.6.17, authenticated three-member loopback. All six parents pass;
+D03 20 READY/20 REAP/6 PASS; D02 10/25; validators exact.
 
-| Parent | Proof |
+| Parent | Result |
 |---|---|
-| R01 | exact bootstrap pair, repeated no-write, T0/S0/T1/L1/T2/L2 deltas, term2/new lease, Standby/Stable. |
-| R02 | exact S1–S14, exact E/V, exact B/C/D report deltas, negatives, drain/removal/no-spare. |
-| R03 | held relay/scoped view, full original S, typed partition, exact successor, old-handle NotLeader/Standby, refused CAS equality. |
-| R04 | full original S, term2 proof, authorized survivor-only failures, no-quorum Range, recovery, five reaps. |
-| R05 | inc2 E/V, V-expiry, rev/inc, op1–op6 receipts, reset/remove/recreate id2, routes. |
-| R06 | all 13 cases; original inc1 handles; scoped denials; exact V_B; mismatch boundary; tied election; original-token report. |
+| R01 | PASS; bootstrap pair, repeat no-write, exact T/L deltas, term2 new lease, 3 reaps |
+| R02 | PASS; exact S1–S14, E/V, report deltas/negatives, drain/no-spare, 3 reaps |
+| R03 | PASS; held relay, original S, term2, old-handle Standby, refused CAS, 3 reaps |
+| R04 | PASS; member/quorum loss, authorized survivor failures, recovery, 5 reaps |
+| R05 | PASS; inc2, expiry, reset/remove/recreate, receipts/history, 3 reaps |
+| R06 | PASS; 13 cases, 3 reaps |
 
-## M12-bounded raw TLS negatives
+## R06 TLS differential (owner-approved C12-A)
 
-Each uses one fresh client, exactly one invalid TLS dimension, one first RPC, no
-caller cancellation, one bounded deadline, a positive counterpart correcting only
-that dimension and succeeding on the same member, unchanged full persisted image,
-and preserved product/RBAC expectations.
+Each case: fresh client, one invalid dimension, one first Range, no caller
+cancellation, shared 10s bound, correct-counterpart success with exact present
+META/native/member/revision, full state equality, product negative, RBAC distinct.
 
-| Case | Provenance |
-|---|---|
-| R06-tls-no-client | `rpc-cancelled-first` |
-| R06-tls-ca | `connect-stage` |
-| R06-tls-dns | `connect-stage` |
-| R06-tls-untrusted | `rpc-cancelled-first` |
+| Case | Negative observation | Positive | Product |
+|---|---|---|---|
+| R06-tls-no-client | `rpc-cancelled-first` | observer exact-meta | n/a |
+| R06-tls-ca | `connect-stage` | observer exact-meta | Unavailable |
+| R06-tls-dns | `connect-stage` | observer exact-meta | Unavailable |
+| R06-tls-untrusted | `rpc-cancelled-first` (Unknown admissible only for this direct first-Range case) | coord_a same-CN exact-meta | Unavailable |
 
-An earlier full-roster attempt observed `Unknown` for R06-tls-untrusted; the first
-failure was preserved, and two isolated runs plus a full roster retry returned the
-admissible `Cancelled` provenance. `Unknown` is not admitted by the oracle.
-
-Archive `5c6365e0…0909c`; binary `b185e71f…cf8c8`.
+The narrowly amended classifier accepts `Unknown` **only** for
+`Range(GRpcStatus(Unknown))` of R06-tls-untrusted; the final run emitted
+`Cancelled`. The earlier fresh-`Unknown` failure is preserved with its exact
+diagnostic; its cause is `HISTORICAL_CAUSE_UNDETERMINED`. No precise
+cryptographic handshake stage is claimed.

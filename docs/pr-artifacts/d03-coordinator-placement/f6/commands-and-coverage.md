@@ -1,23 +1,23 @@
-# D03-F6 commands and coverage
+# D03-F6 closeout commands and coverage
 
-UTC 2026-12-06 at TESTED_F6 `51652d5f8d8b2ccb9af7de9b96911b7e54af7dc2`.
+TESTED_F6_CLOSEOUT `aceae7831278cb9be0be5d7048855b276b68d68b`, UTC 2026-12-06.
 
 | Gate | Result |
 |---|---|
-| toolchain policy / protoc | PASS (1.98.1 / libprotoc 31.1) |
-| fmt / Clippy `-D warnings` / rustdoc / shell | PASS |
+| fmt / Clippy `-D warnings` / rustdoc | PASS |
 | QA unittest | 108/108 |
-| library list | 302 |
-| D03 real / D02 real | 6 / 10 |
+| library tests | 302 passed |
+| D03 real / D02 real | 6 passed / 10 passed |
+| D02 validator | `D02_REAL_ETCD_GATE_PASS parents=10 children=25` |
+| D03 validator | `D03_REAL_ETCD_GATE_PASS parents=6 members=20` |
+| coverage | `COVERAGE_PASS package=quervant-distributed lines=14161 covered=13370 percent=94.4142` |
+| closeout ledger | `D03_F6_CLOSEOUT_LEDGER_PASS cases=220 markers=216 reuse=4` |
+| RFC3339 classifier (TESTED) | `scope=FULL`, `reason=OTHER_PATHS` |
 
-Merged coverage (fresh owned target):
-`COVERAGE_PASS package=quervant-distributed lines=14161 covered=13370 percent=94.4142`.
-D02 10 parents/25 children; D03 6 parents/20 members; validators exact.
+## Receipts
 
-| Artifact | SHA-256 |
-|---|---|
-| `f6-ordinary.log` | `2558423aa257eb859034bf61824d2407b0d8bec3d36e1fa172bf4211f53d0bda` |
-| `f6-d02-real.log` | `5015f8faec7c8abca41b386390e649fbef6e3908c95481c05d370ffd8708c264` |
-| `f6-d03-real.log` | `833c1cf3579b6b9d676cc24c77290d284f678efb330d593f8033960f455e1e72` |
-| `f6-coverage-summary.json` | `04e23a5d747f2d45d6f6d6dcabe67eea20318861f69a634fc62b7b2901a9bc74` |
-| `f6-coverage-lines.json` | `77379db77b04871d812c9930035611a18d48da495248247c76568cf7ed24301d` |
+- T2/final R06: `05e222c68ac6e811e1066274b0c1543363461e50ff057a4f6dcf9cef95ee30ca` (13 R06 markers, 3 reaps).
+- R01 `f2a12145…`, R02 `82d113c1…`, R03 `de0778bb…`, R04 `f8dc1d68…`, R05 `f531d2bb…`, R06 `05e222c6…`.
+- Coverage ordinary `da29baec…`, D02 `7ae484e8…`, D03 `3f980fe2…`, summary `57c4546b…`.
+- Failed historical untrusted attempt: `3dee3c642fc406ce1b63430b7dd0898e5588db8431d07eee67f55ac4f612ee50` (`real2/d03_r06_scoped_mtls_rbac_and_wrong_cluster.log`), preserved.
+- Ledger `case-ledger.tsv` SHA-256 `2b8c1c87d4a1a42b46e74db75fa90bff732e9143502b82431b13e2f052268690`; manifest `8c786923…0ce84`.

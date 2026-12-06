@@ -1,18 +1,18 @@
-# D03-F6 applied decisions
+# D03-F6 closeout decisions
 
 | Rule | Trigger | Action | Result |
 |---|---|---|---|
-| M02 | Foreign untracked artifact | Left untouched | Never staged |
-| M10 | R06-tls-untrusted returned `Unknown` once in a full roster | Preserved first failure; two isolated runs and full roster retry returned admissible `Cancelled` | R06 passes |
-| M12 | Tonic surfaces initial mTLS handshake rejection as `Cancelled` | Reviewer-authorized bounded amendment: admit `Cancelled` only for fresh-client first RPC, one invalid dimension, no caller cancellation, bounded deadline, positive counterpart, state equality, RBAC distinct | 4 TLS negatives pass with provenance |
-| M12 | Underlying provenance | Recorded `rpc-cancelled-first` or `connect-stage`, not asserted as a cryptographic stage | Documented |
-| M18 | 220/220 ledger PASS, local gates PASS | Froze TESTED_F6 | FINAL_F6 |
+| C12 | Fresh `Unknown` for R06-tls-untrusted under the stage-preserving probe | Stopped R06; preserved log; no retry | Reviewer amended the oracle |
+| C12-A | Direct `Range(GRpcStatus(Unknown))`, case R06-tls-untrusted, fresh first RPC | Admit only label `rpc-unknown-first-untrusted`; all other Unknown rejected | Amended classifier; final run emitted Cancelled |
+| C12-B | Same case returns Cancelled | Keep original `rpc-cancelled-first` | Passed |
+| C08-A | Historical cause of the first Unknown not recoverable from the discarded provenance | Record `HISTORICAL_CAUSE_UNDETERMINED`; no retroactive PASS or cryptographic attribution | Preserved failed log |
+| C13-A | Pre-format ledger/logs stale | Rebuilt ledger and receipts on TESTED source | 220/220 checker PASS |
+| C14B | Prior hosted FULL/PR_MERGE_IDENTITY on old head | Conservative fallback accepted only for that old run; new FINAL must be classified on current base | Documented |
+| C18 | H true | Froze TESTED, ran local gates, evidence-only FINAL | FINAL committed |
 
-## Residual limits
+Amendment SHA-256: `042938dec439192e9731db6016ede059f40fcda014aad6d49302fd914b3cf00c`.
 
-The amended oracle establishes credential-specific connection/RPC rejection at the
-transport boundary; it does not claim the precise cryptographic handshake stage was
-observed. `Unknown`, arbitrary errors, authenticated permission denials and malformed
-responses remain inadmissible. Production error mapping, TLS/RBAC configuration,
-deadlines and retry policy are unchanged. Metadata-only control plane; no physical
-publication/readiness, DR/GC, exhaustive schedules, SLO or performance claim.
+Residual limits: the oracle establishes credential-specific rejection at the
+connection/first-RPC boundary, not a specific TLS alert or cryptographic stage;
+`Unknown` is not generically admissible. Metadata-only control plane; no physical
+readiness/publication, DR/GC, exhaustive schedules, SLO or performance claim.

@@ -1,8 +1,13 @@
-# D03-F6 QA routing and CI
+# D03-F6 closeout routing and CI
 
-Canonical classification uses current main `f2c5a244…` and
-`git merge-tree --write-tree "$PR_BASE" HEAD`; the merged tree differs only in
-`docs/DETAILED_PR_PLAN_AUTHORING_GUIDE.md` (blob `6b0224e0…`). Synthetic parents
-`[PR_BASE, HEAD_TO_CLASSIFY]`; expected/required `scope=FULL`, `reason=OTHER_PATHS`.
-Hosted requires the seven selected jobs, FULL scope, workspace and Distributed ≥85%,
-D02 10/25, D03 6/20, `QA_GATE_PASS scope=FULL`.
+Current main `f2c5a244…` and the exact current-guide merge tree are used.
+TESTED synthetic fixture `9654f6a5b3c3cfd54e36093d6f6e48d46f7ab306`
+(tree `1cc97d03…`, parents `[f2c5a244…, aceae783…]`) classifies
+`scope=FULL`, `reason=OTHER_PATHS`.
+
+The prior hosted run for `1b083ab` used historical base metadata and reported
+`FULL / PR_MERGE_IDENTITY`; that is the documented conservative fallback, not this
+candidate's proof. FINAL synthetic classification is run before push; the current
+hosted run must be for the exact FINAL head with ordered parents `[main, FINAL]`,
+all seven selected jobs and `QA_GATE_PASS scope=FULL`. Actual results go in the PR
+comment.
