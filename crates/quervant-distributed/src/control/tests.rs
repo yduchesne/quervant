@@ -8315,207 +8315,8 @@ async fn d03_f3_u07_lower_id_and_two_live_guards() {
 // F3 Batch B (first slice) — Bootstrap/Elect outcome matrix.
 #[tokio::test(start_paused = true)]
 async fn d03_f3_u08_bootstrap_elect_outcomes() {
-    use ScriptAction as A;
-    use ScriptInvocation as I;
-    enum Outcome {
-        Delegate,
-        FalseAtR,
-        ErrorAfterInvoke,
-        ApplyThenError,
-        ApplyThenAtDeadline,
-    }
-    let mut delegate_spec: Option<ControlTxn> = None;
-    let mut delegate_after: Option<Image> = None;
-    for outcome in [
-        Outcome::Delegate,
-        Outcome::FalseAtR,
-        Outcome::ErrorAfterInvoke,
-        Outcome::ApplyThenError,
-        Outcome::ApplyThenAtDeadline,
-    ] {
-        // Bootstrap.
-        let (model, _seed) = model_with_catalog(1);
-        let connector = FakeConnector::new(model.clone());
-        let before = model_image(&model.lock().unwrap());
-        let revision = before.0;
-        match outcome {
-            Outcome::Delegate => {}
-            Outcome::FalseAtR => connector.script().push(
-                I::AnyTxn,
-                A::TxnReply(TxnReply {
-                    native_cluster_id: NATIVE,
-                    revision,
-                    succeeded: false,
-                }),
-            ),
-            Outcome::ErrorAfterInvoke => connector
-                .script()
-                .push(I::AnyTxn, A::KvFailure(KvFailure::Unavailable)),
-            Outcome::ApplyThenError => connector.script().push(I::AnyTxn, A::TxnApplyThenError),
-            Outcome::ApplyThenAtDeadline => connector.script().push(
-                I::AnyTxn,
-                A::TxnApplyThenDelay(tokio::time::Instant::now() + Duration::from_secs(10)),
-            ),
-        }
-        let txns = txn_invocations(&connector);
-        let result = super::driver::bootstrap_with(&connector).await;
-        let after = model_image(&model.lock().unwrap());
-        let spec = connector
-            .calls()
-            .into_iter()
-            .rev()
-            .find_map(|call| match call {
-                Call::Txn(spec) => Some(spec),
-                _ => None,
-            })
-            .expect("submitted txn");
-        match outcome {
-            Outcome::Delegate => {
-                assert!(delegate_spec.is_none(), "one delegate row");
-                delegate_spec = Some(spec);
-                delegate_after = Some(after.clone());
-            }
-            _ => {
-                assert_eq!(
-                    spec,
-                    delegate_spec.clone().expect("delegate spec"),
-                    "identical submitted operation"
-                );
-                match outcome {
-                    Outcome::FalseAtR | Outcome::ErrorAfterInvoke => {
-                        assert_eq!(after, before, "no mutation");
-                    }
-                    _ => {
-                        assert_eq!(
-                            after,
-                            delegate_after.clone().expect("delegate image"),
-                            "exact applied image"
-                        );
-                    }
-                }
-            }
-        }
-        match outcome {
-            Outcome::Delegate => {
-                assert!(result.is_ok(), "bootstrap delegate");
-                assert_eq!(after.0, before.0 + 1);
-            }
-            Outcome::FalseAtR => {
-                assert_eq!(result.unwrap_err(), ControlError::Conflict);
-                assert_eq!(after, before);
-            }
-            Outcome::ErrorAfterInvoke => {
-                assert_eq!(result.unwrap_err(), ControlError::AmbiguousWrite);
-                assert_eq!(after, before);
-            }
-            Outcome::ApplyThenError | Outcome::ApplyThenAtDeadline => {
-                assert_eq!(result.unwrap_err(), ControlError::AmbiguousWrite);
-                assert_eq!(after.0, before.0 + 1);
-            }
-        }
-        assert_eq!(txn_invocations(&connector), txns + 1, "one bootstrap Txn");
-        connector.script().assert_done();
-    }
-
-    // Elect.
-    let mut delegate_spec: Option<ControlTxn> = None;
-    let mut delegate_after: Option<Image> = None;
-    for outcome in [
-        Outcome::Delegate,
-        Outcome::FalseAtR,
-        Outcome::ErrorAfterInvoke,
-        Outcome::ApplyThenError,
-        Outcome::ApplyThenAtDeadline,
-    ] {
-        let (model, _seed) = model_with_catalog(1);
-        let connector = FakeConnector::new(model.clone());
-        bootstrap(&connector).await;
-        let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
-        let before = model_image(&model.lock().unwrap());
-        let revision = before.0;
-        match outcome {
-            Outcome::Delegate => {}
-            Outcome::FalseAtR => connector.script().push(
-                I::AnyTxn,
-                A::TxnReply(TxnReply {
-                    native_cluster_id: NATIVE,
-                    revision,
-                    succeeded: false,
-                }),
-            ),
-            Outcome::ErrorAfterInvoke => connector
-                .script()
-                .push(I::AnyTxn, A::KvFailure(KvFailure::Unavailable)),
-            Outcome::ApplyThenError => connector.script().push(I::AnyTxn, A::TxnApplyThenError),
-            Outcome::ApplyThenAtDeadline => connector.script().push(
-                I::AnyTxn,
-                A::TxnApplyThenDelay(tokio::time::Instant::now() + Duration::from_secs(10)),
-            ),
-        }
-        let txns = txn_invocations(&connector);
-        let result = coord.tick().await;
-        let after = model_image(&model.lock().unwrap());
-        let spec = connector
-            .calls()
-            .into_iter()
-            .rev()
-            .find_map(|call| match call {
-                Call::Txn(spec) => Some(spec),
-                _ => None,
-            })
-            .expect("submitted txn");
-        match outcome {
-            Outcome::Delegate => {
-                assert!(delegate_spec.is_none(), "one delegate row");
-                delegate_spec = Some(spec);
-                delegate_after = Some(after.clone());
-            }
-            _ => {
-                assert_eq!(
-                    spec,
-                    delegate_spec.clone().expect("delegate spec"),
-                    "identical submitted operation"
-                );
-                match outcome {
-                    Outcome::FalseAtR | Outcome::ErrorAfterInvoke => {
-                        assert_eq!(after, before, "no mutation");
-                    }
-                    _ => {
-                        assert_eq!(
-                            after,
-                            delegate_after.clone().expect("delegate image"),
-                            "exact applied image"
-                        );
-                    }
-                }
-            }
-        }
-        match outcome {
-            Outcome::Delegate => {
-                assert!(
-                    matches!(result.unwrap(), CoordinatorTick::Acquired { term } if term.get() == 1)
-                );
-                assert_eq!(after.0, before.0 + 1);
-            }
-            Outcome::FalseAtR => {
-                assert_eq!(result.unwrap_err(), ControlError::Conflict);
-                assert_eq!(after, before);
-            }
-            Outcome::ErrorAfterInvoke => {
-                assert_eq!(result.unwrap_err(), ControlError::AmbiguousWrite);
-                assert_eq!(after, before);
-            }
-            Outcome::ApplyThenError | Outcome::ApplyThenAtDeadline => {
-                assert_eq!(result.unwrap_err(), ControlError::AmbiguousWrite);
-                assert_eq!(after.0, before.0 + 1);
-                assert!(model.lock().unwrap().current(&leader_key()).is_some());
-            }
-        }
-        assert_eq!(txn_invocations(&connector), txns + 1, "one election Txn");
-        connector.script().assert_done();
-    }
+    f6_literal_outcomes(0).await;
 }
-
 // F3 seam — connector deadline, TTL override and applied-pending actions.
 #[tokio::test(start_paused = true)]
 async fn d03_f3_seam_actions_and_connector_deadline() {
@@ -8568,773 +8369,13 @@ async fn d03_f3_seam_actions_and_connector_deadline() {
 // F3 Batch B — remaining eight command families x five outcomes.
 #[tokio::test(start_paused = true)]
 async fn d03_f3_u08_remaining_command_outcomes() {
-    #[derive(Clone, Copy)]
-    enum Outcome {
-        Delegate,
-        FalseAtR,
-        ErrorAfterInvoke,
-        ApplyThenError,
-        ApplyThenAtDeadline,
-    }
-    fn outcomes() -> [Outcome; 5] {
-        [
-            Outcome::Delegate,
-            Outcome::FalseAtR,
-            Outcome::ErrorAfterInvoke,
-            Outcome::ApplyThenError,
-            Outcome::ApplyThenAtDeadline,
-        ]
-    }
-    fn arm(connector: &FakeConnector, outcome: Outcome, revision: i64) {
-        match outcome {
-            Outcome::Delegate => {}
-            Outcome::FalseAtR => connector.script().push(
-                ScriptInvocation::AnyTxn,
-                ScriptAction::TxnReply(TxnReply {
-                    native_cluster_id: NATIVE,
-                    revision,
-                    succeeded: false,
-                }),
-            ),
-            Outcome::ErrorAfterInvoke => connector.script().push(
-                ScriptInvocation::AnyTxn,
-                ScriptAction::KvFailure(KvFailure::Unavailable),
-            ),
-            Outcome::ApplyThenError => connector
-                .script()
-                .push(ScriptInvocation::AnyTxn, ScriptAction::TxnApplyThenError),
-            Outcome::ApplyThenAtDeadline => connector.script().push(
-                ScriptInvocation::AnyTxn,
-                ScriptAction::TxnApplyThenDelay(
-                    tokio::time::Instant::now() + Duration::from_secs(10),
-                ),
-            ),
-        }
-    }
-    fn check_image(outcome: Outcome, before: &Image, after: &Image) {
-        match outcome {
-            Outcome::Delegate | Outcome::ApplyThenError | Outcome::ApplyThenAtDeadline => {
-                assert_eq!(after.0, before.0 + 1, "one committed revision");
-            }
-            Outcome::FalseAtR | Outcome::ErrorAfterInvoke => {
-                assert_eq!(after, before, "no write")
-            }
-        }
-    }
-    fn check_err(outcome: Outcome, error: ControlError) {
-        match outcome {
-            Outcome::Delegate => panic!("unexpected error {error:?}"),
-            Outcome::FalseAtR => assert_eq!(error, ControlError::Conflict),
-            Outcome::ErrorAfterInvoke | Outcome::ApplyThenError | Outcome::ApplyThenAtDeadline => {
-                assert_eq!(error, ControlError::AmbiguousWrite)
-            }
-        }
-    }
-
-    // Configure.
-    let mut delegate_spec: Option<ControlTxn> = None;
-    let mut delegate_after: Option<Image> = None;
-    for outcome in outcomes() {
-        let (model, _seed) = model_with_catalog(1);
-        let connector = FakeConnector::new(model.clone());
-        bootstrap(&connector).await;
-        let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
-        coord.tick().await.unwrap();
-        let before = model_image(&model.lock().unwrap());
-        arm(&connector, outcome, before.0);
-        let txns = txn_invocations(&connector);
-        let result = coord
-            .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
-            .await;
-        let after = model_image(&model.lock().unwrap());
-        let spec = connector
-            .calls()
-            .into_iter()
-            .rev()
-            .find_map(|call| match call {
-                Call::Txn(spec) => Some(spec),
-                _ => None,
-            })
-            .expect("submitted txn");
-        match outcome {
-            Outcome::Delegate => {
-                assert!(delegate_spec.is_none(), "one delegate row");
-                delegate_spec = Some(spec);
-                delegate_after = Some(after.clone());
-            }
-            _ => {
-                assert_eq!(
-                    spec,
-                    delegate_spec.clone().expect("delegate spec"),
-                    "identical submitted operation"
-                );
-                match outcome {
-                    Outcome::FalseAtR | Outcome::ErrorAfterInvoke => {
-                        assert_eq!(after, before, "no mutation");
-                    }
-                    _ => {
-                        assert_eq!(
-                            after,
-                            delegate_after.clone().expect("delegate image"),
-                            "exact applied image"
-                        );
-                    }
-                }
-            }
-        }
-        match outcome {
-            Outcome::Delegate => assert_eq!(result.unwrap(), ChangeOutcome::Changed),
-            _ => check_err(outcome, result.unwrap_err()),
-        }
-        check_image(outcome, &before, &after);
-        assert_eq!(txn_invocations(&connector), txns + 1);
-        connector.script().assert_done();
-    }
-
-    // Manage.
-    let mut delegate_spec: Option<ControlTxn> = None;
-    let mut delegate_after: Option<Image> = None;
-    for outcome in outcomes() {
-        let (model, _seed) = model_with_catalog(1);
-        let connector = FakeConnector::new(model.clone());
-        bootstrap(&connector).await;
-        let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
-        coord.tick().await.unwrap();
-        coord
-            .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
-            .await
-            .unwrap();
-        let before = model_image(&model.lock().unwrap());
-        arm(&connector, outcome, before.0);
-        let txns = txn_invocations(&connector);
-        let result = coord.manage_index(id1(), policy_one()).await;
-        let after = model_image(&model.lock().unwrap());
-        let spec = connector
-            .calls()
-            .into_iter()
-            .rev()
-            .find_map(|call| match call {
-                Call::Txn(spec) => Some(spec),
-                _ => None,
-            })
-            .expect("submitted txn");
-        match outcome {
-            Outcome::Delegate => {
-                assert!(delegate_spec.is_none(), "one delegate row");
-                delegate_spec = Some(spec);
-                delegate_after = Some(after.clone());
-            }
-            _ => {
-                assert_eq!(
-                    spec,
-                    delegate_spec.clone().expect("delegate spec"),
-                    "identical submitted operation"
-                );
-                match outcome {
-                    Outcome::FalseAtR | Outcome::ErrorAfterInvoke => {
-                        assert_eq!(after, before, "no mutation");
-                    }
-                    _ => {
-                        assert_eq!(
-                            after,
-                            delegate_after.clone().expect("delegate image"),
-                            "exact applied image"
-                        );
-                    }
-                }
-            }
-        }
-        match outcome {
-            Outcome::Delegate => assert_eq!(result.unwrap(), ChangeOutcome::Changed),
-            _ => check_err(outcome, result.unwrap_err()),
-        }
-        check_image(outcome, &before, &after);
-        assert_eq!(txn_invocations(&connector), txns + 1);
-        connector.script().assert_done();
-    }
-
-    // Scheduler (first writer).
-    let mut delegate_spec: Option<ControlTxn> = None;
-    let mut delegate_after: Option<Image> = None;
-    for outcome in outcomes() {
-        let (model, _seed) = model_with_catalog(1);
-        let connector = FakeConnector::new(model.clone());
-        bootstrap(&connector).await;
-        let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
-        coord.tick().await.unwrap();
-        coord
-            .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
-            .await
-            .unwrap();
-        coord.manage_index(id1(), policy_one()).await.unwrap();
-        let mut node = NodeDriver::new(
-            connector.clone(),
-            NodeId::new(1).unwrap(),
-            advert(RoleMask::BOTH),
-        );
-        node.tick().await.unwrap();
-        let before = model_image(&model.lock().unwrap());
-        arm(&connector, outcome, before.0);
-        let txns = txn_invocations(&connector);
-        let result = coord.tick().await;
-        let after = model_image(&model.lock().unwrap());
-        let spec = connector
-            .calls()
-            .into_iter()
-            .rev()
-            .find_map(|call| match call {
-                Call::Txn(spec) => Some(spec),
-                _ => None,
-            })
-            .expect("submitted txn");
-        match outcome {
-            Outcome::Delegate => {
-                assert!(delegate_spec.is_none(), "one delegate row");
-                delegate_spec = Some(spec);
-                delegate_after = Some(after.clone());
-            }
-            _ => {
-                assert_eq!(
-                    spec,
-                    delegate_spec.clone().expect("delegate spec"),
-                    "identical submitted operation"
-                );
-                match outcome {
-                    Outcome::FalseAtR | Outcome::ErrorAfterInvoke => {
-                        assert_eq!(after, before, "no mutation");
-                    }
-                    _ => {
-                        assert_eq!(
-                            after,
-                            delegate_after.clone().expect("delegate image"),
-                            "exact applied image"
-                        );
-                    }
-                }
-            }
-        }
-        match outcome {
-            Outcome::Delegate => {
-                assert!(matches!(result.unwrap(), CoordinatorTick::Changed { .. }))
-            }
-            _ => check_err(outcome, result.unwrap_err()),
-        }
-        check_image(outcome, &before, &after);
-        assert_eq!(txn_invocations(&connector), txns + 1);
-        connector.script().assert_done();
-    }
-
-    // Register.
-    let mut delegate_spec: Option<ControlTxn> = None;
-    let mut delegate_after: Option<Image> = None;
-    for outcome in outcomes() {
-        let (model, _seed) = model_with_catalog(1);
-        let connector = FakeConnector::new(model.clone());
-        bootstrap(&connector).await;
-        let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
-        coord.tick().await.unwrap();
-        coord
-            .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
-            .await
-            .unwrap();
-        let mut node = NodeDriver::new(
-            connector.clone(),
-            NodeId::new(1).unwrap(),
-            advert(RoleMask::BOTH),
-        );
-        let before = model_image(&model.lock().unwrap());
-        arm(&connector, outcome, before.0);
-        let txns = txn_invocations(&connector);
-        let result = node.tick().await;
-        let after = model_image(&model.lock().unwrap());
-        let spec = connector
-            .calls()
-            .into_iter()
-            .rev()
-            .find_map(|call| match call {
-                Call::Txn(spec) => Some(spec),
-                _ => None,
-            })
-            .expect("submitted txn");
-        match outcome {
-            Outcome::Delegate => {
-                assert!(delegate_spec.is_none(), "one delegate row");
-                delegate_spec = Some(spec);
-                delegate_after = Some(after.clone());
-            }
-            _ => {
-                assert_eq!(
-                    spec,
-                    delegate_spec.clone().expect("delegate spec"),
-                    "identical submitted operation"
-                );
-                match outcome {
-                    Outcome::FalseAtR | Outcome::ErrorAfterInvoke => {
-                        assert_eq!(after, before, "no mutation");
-                    }
-                    _ => {
-                        assert_eq!(
-                            after,
-                            delegate_after.clone().expect("delegate image"),
-                            "exact applied image"
-                        );
-                    }
-                }
-            }
-        }
-        match outcome {
-            Outcome::Delegate => {
-                assert!(
-                    matches!(result.unwrap(), NodeTick::Registered { incarnation } if incarnation.get() == 1)
-                )
-            }
-            _ => check_err(outcome, result.unwrap_err()),
-        }
-        check_image(outcome, &before, &after);
-        assert_eq!(txn_invocations(&connector), txns + 1);
-        connector.script().assert_done();
-    }
-
-    // Report (first Bootstrapping).
-    let mut delegate_spec: Option<ControlTxn> = None;
-    let mut delegate_after: Option<Image> = None;
-    for outcome in outcomes() {
-        let (model, _seed) = model_with_catalog(1);
-        let connector = FakeConnector::new(model.clone());
-        bootstrap(&connector).await;
-        let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
-        coord.tick().await.unwrap();
-        coord
-            .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
-            .await
-            .unwrap();
-        coord.manage_index(id1(), policy_one()).await.unwrap();
-        let mut node = NodeDriver::new(
-            connector.clone(),
-            NodeId::new(1).unwrap(),
-            advert(RoleMask::BOTH),
-        );
-        node.tick().await.unwrap();
-        coord.tick().await.unwrap();
-        coord.tick().await.unwrap();
-        let view = read_view(&connector).await;
-        let reader = view.managed()[0].shards()[0].readers()[0].assignment();
-        let before = model_image(&model.lock().unwrap());
-        arm(&connector, outcome, before.0);
-        let txns = txn_invocations(&connector);
-        let result = node
-            .report(
-                ReportRequest::new(
-                    id1(),
-                    0,
-                    reader.assignment_revision(),
-                    reader.incarnation(),
-                    ReaderReport::Bootstrapping,
-                )
-                .unwrap(),
-            )
-            .await;
-        let after = model_image(&model.lock().unwrap());
-        let spec = connector
-            .calls()
-            .into_iter()
-            .rev()
-            .find_map(|call| match call {
-                Call::Txn(spec) => Some(spec),
-                _ => None,
-            })
-            .expect("submitted txn");
-        match outcome {
-            Outcome::Delegate => {
-                assert!(delegate_spec.is_none(), "one delegate row");
-                delegate_spec = Some(spec);
-                delegate_after = Some(after.clone());
-            }
-            _ => {
-                assert_eq!(
-                    spec,
-                    delegate_spec.clone().expect("delegate spec"),
-                    "identical submitted operation"
-                );
-                match outcome {
-                    Outcome::FalseAtR | Outcome::ErrorAfterInvoke => {
-                        assert_eq!(after, before, "no mutation");
-                    }
-                    _ => {
-                        assert_eq!(
-                            after,
-                            delegate_after.clone().expect("delegate image"),
-                            "exact applied image"
-                        );
-                    }
-                }
-            }
-        }
-        match outcome {
-            Outcome::Delegate => assert_eq!(result.unwrap(), ChangeOutcome::Changed),
-            _ => check_err(outcome, result.unwrap_err()),
-        }
-        check_image(outcome, &before, &after);
-        assert_eq!(txn_invocations(&connector), txns + 1);
-        connector.script().assert_done();
-    }
-
-    // SetMode.
-    let mut delegate_spec: Option<ControlTxn> = None;
-    let mut delegate_after: Option<Image> = None;
-    for outcome in outcomes() {
-        let (model, _seed) = model_with_catalog(1);
-        let connector = FakeConnector::new(model.clone());
-        bootstrap(&connector).await;
-        let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
-        coord.tick().await.unwrap();
-        coord
-            .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
-            .await
-            .unwrap();
-        let before = model_image(&model.lock().unwrap());
-        arm(&connector, outcome, before.0);
-        let txns = txn_invocations(&connector);
-        let result = coord
-            .set_node_mode(NodeId::new(1).unwrap(), NodeMode::Draining)
-            .await;
-        let after = model_image(&model.lock().unwrap());
-        let spec = connector
-            .calls()
-            .into_iter()
-            .rev()
-            .find_map(|call| match call {
-                Call::Txn(spec) => Some(spec),
-                _ => None,
-            })
-            .expect("submitted txn");
-        match outcome {
-            Outcome::Delegate => {
-                assert!(delegate_spec.is_none(), "one delegate row");
-                delegate_spec = Some(spec);
-                delegate_after = Some(after.clone());
-            }
-            _ => {
-                assert_eq!(
-                    spec,
-                    delegate_spec.clone().expect("delegate spec"),
-                    "identical submitted operation"
-                );
-                match outcome {
-                    Outcome::FalseAtR | Outcome::ErrorAfterInvoke => {
-                        assert_eq!(after, before, "no mutation");
-                    }
-                    _ => {
-                        assert_eq!(
-                            after,
-                            delegate_after.clone().expect("delegate image"),
-                            "exact applied image"
-                        );
-                    }
-                }
-            }
-        }
-        match outcome {
-            Outcome::Delegate => assert_eq!(result.unwrap(), ChangeOutcome::Changed),
-            _ => check_err(outcome, result.unwrap_err()),
-        }
-        check_image(outcome, &before, &after);
-        assert_eq!(txn_invocations(&connector), txns + 1);
-        connector.script().assert_done();
-    }
-
-    // Resign.
-    let mut delegate_spec: Option<ControlTxn> = None;
-    let mut delegate_after: Option<Image> = None;
-    for outcome in outcomes() {
-        let (model, _seed) = model_with_catalog(1);
-        let connector = FakeConnector::new(model.clone());
-        bootstrap(&connector).await;
-        let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
-        coord.tick().await.unwrap();
-        let before = model_image(&model.lock().unwrap());
-        arm(&connector, outcome, before.0);
-        let txns = txn_invocations(&connector);
-        let result = coord.resign().await;
-        let after = model_image(&model.lock().unwrap());
-        let spec = connector
-            .calls()
-            .into_iter()
-            .rev()
-            .find_map(|call| match call {
-                Call::Txn(spec) => Some(spec),
-                _ => None,
-            })
-            .expect("submitted txn");
-        match outcome {
-            Outcome::Delegate => {
-                assert!(delegate_spec.is_none(), "one delegate row");
-                delegate_spec = Some(spec);
-                delegate_after = Some(after.clone());
-            }
-            _ => {
-                assert_eq!(
-                    spec,
-                    delegate_spec.clone().expect("delegate spec"),
-                    "identical submitted operation"
-                );
-                match outcome {
-                    Outcome::FalseAtR | Outcome::ErrorAfterInvoke => {
-                        assert_eq!(after, before, "no mutation");
-                    }
-                    _ => {
-                        assert_eq!(
-                            after,
-                            delegate_after.clone().expect("delegate image"),
-                            "exact applied image"
-                        );
-                    }
-                }
-            }
-        }
-        match outcome {
-            Outcome::Delegate => assert_eq!(result.unwrap(), ChangeOutcome::Changed),
-            _ => check_err(outcome, result.unwrap_err()),
-        }
-        check_image(outcome, &before, &after);
-        assert_eq!(txn_invocations(&connector), txns + 1);
-        connector.script().assert_done();
-    }
-
-    // Leave.
-    let mut delegate_spec: Option<ControlTxn> = None;
-    let mut delegate_after: Option<Image> = None;
-    for outcome in outcomes() {
-        let (model, _seed) = model_with_catalog(1);
-        let connector = FakeConnector::new(model.clone());
-        bootstrap(&connector).await;
-        let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
-        coord.tick().await.unwrap();
-        coord
-            .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
-            .await
-            .unwrap();
-        let mut node = NodeDriver::new(
-            connector.clone(),
-            NodeId::new(1).unwrap(),
-            advert(RoleMask::BOTH),
-        );
-        node.tick().await.unwrap();
-        let before = model_image(&model.lock().unwrap());
-        arm(&connector, outcome, before.0);
-        let txns = txn_invocations(&connector);
-        let result = node.leave().await;
-        let after = model_image(&model.lock().unwrap());
-        let spec = connector
-            .calls()
-            .into_iter()
-            .rev()
-            .find_map(|call| match call {
-                Call::Txn(spec) => Some(spec),
-                _ => None,
-            })
-            .expect("submitted txn");
-        match outcome {
-            Outcome::Delegate => {
-                assert!(delegate_spec.is_none(), "one delegate row");
-                delegate_spec = Some(spec);
-                delegate_after = Some(after.clone());
-            }
-            _ => {
-                assert_eq!(
-                    spec,
-                    delegate_spec.clone().expect("delegate spec"),
-                    "identical submitted operation"
-                );
-                match outcome {
-                    Outcome::FalseAtR | Outcome::ErrorAfterInvoke => {
-                        assert_eq!(after, before, "no mutation");
-                    }
-                    _ => {
-                        assert_eq!(
-                            after,
-                            delegate_after.clone().expect("delegate image"),
-                            "exact applied image"
-                        );
-                    }
-                }
-            }
-        }
-        match outcome {
-            Outcome::Delegate => assert_eq!(result.unwrap(), ChangeOutcome::Changed),
-            _ => check_err(outcome, result.unwrap_err()),
-        }
-        check_image(outcome, &before, &after);
-        assert_eq!(txn_invocations(&connector), txns + 1);
-        connector.script().assert_done();
-    }
+    f6_literal_outcomes(1).await;
 }
-
 // F3 Batch B — representative extended reply matrix (SetMode).
 #[tokio::test(start_paused = true)]
 async fn d03_f3_u08_extended_reply_matrix() {
-    #[derive(Clone, Copy, Debug)]
-    enum Reply {
-        FalseAtRPlus1,
-        FalseAtRMinus1,
-        TrueAtR,
-        TrueAtRMinus1,
-        ForeignNative,
-        ZeroNative,
-        ZeroRevision,
-        InvalidResponse,
-        PermissionDenied,
-        DeadlineAfterInvoke,
-        LateFalseAtDeadline,
-    }
-    for reply in [
-        Reply::FalseAtRPlus1,
-        Reply::FalseAtRMinus1,
-        Reply::TrueAtR,
-        Reply::TrueAtRMinus1,
-        Reply::ForeignNative,
-        Reply::ZeroNative,
-        Reply::ZeroRevision,
-        Reply::InvalidResponse,
-        Reply::PermissionDenied,
-        Reply::DeadlineAfterInvoke,
-        Reply::LateFalseAtDeadline,
-    ] {
-        let (model, _seed) = model_with_catalog(1);
-        let connector = FakeConnector::new(model.clone());
-        bootstrap(&connector).await;
-        let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
-        coord.tick().await.unwrap();
-        coord
-            .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
-            .await
-            .unwrap();
-        let before = model_image(&model.lock().unwrap());
-        let r = before.0;
-        let script = connector.script();
-        match reply {
-            Reply::FalseAtRPlus1 => script.push(
-                ScriptInvocation::AnyTxn,
-                ScriptAction::TxnReply(TxnReply {
-                    native_cluster_id: NATIVE,
-                    revision: r + 1,
-                    succeeded: false,
-                }),
-            ),
-            Reply::FalseAtRMinus1 => script.push(
-                ScriptInvocation::AnyTxn,
-                ScriptAction::TxnReply(TxnReply {
-                    native_cluster_id: NATIVE,
-                    revision: r - 1,
-                    succeeded: false,
-                }),
-            ),
-            Reply::TrueAtR => script.push(
-                ScriptInvocation::AnyTxn,
-                ScriptAction::TxnReply(TxnReply {
-                    native_cluster_id: NATIVE,
-                    revision: r,
-                    succeeded: true,
-                }),
-            ),
-            Reply::TrueAtRMinus1 => script.push(
-                ScriptInvocation::AnyTxn,
-                ScriptAction::TxnReply(TxnReply {
-                    native_cluster_id: NATIVE,
-                    revision: r - 1,
-                    succeeded: true,
-                }),
-            ),
-            Reply::ForeignNative => script.push(
-                ScriptInvocation::AnyTxn,
-                ScriptAction::TxnReply(TxnReply {
-                    native_cluster_id: NATIVE ^ 1,
-                    revision: r + 1,
-                    succeeded: true,
-                }),
-            ),
-            Reply::ZeroNative => script.push(
-                ScriptInvocation::AnyTxn,
-                ScriptAction::TxnReply(TxnReply {
-                    native_cluster_id: 0,
-                    revision: r + 1,
-                    succeeded: true,
-                }),
-            ),
-            Reply::ZeroRevision => script.push(
-                ScriptInvocation::AnyTxn,
-                ScriptAction::TxnReply(TxnReply {
-                    native_cluster_id: NATIVE,
-                    revision: 0,
-                    succeeded: true,
-                }),
-            ),
-            Reply::InvalidResponse => script.push(
-                ScriptInvocation::AnyTxn,
-                ScriptAction::KvFailure(KvFailure::InvalidResponse),
-            ),
-            Reply::PermissionDenied => script.push(
-                ScriptInvocation::AnyTxn,
-                ScriptAction::KvFailure(KvFailure::PermissionDenied),
-            ),
-            Reply::DeadlineAfterInvoke => script.push(
-                ScriptInvocation::AnyTxn,
-                ScriptAction::KvFailure(KvFailure::Deadline),
-            ),
-            Reply::LateFalseAtDeadline => script.push(
-                ScriptInvocation::AnyTxn,
-                ScriptAction::Delay(
-                    tokio::time::Instant::now() + Duration::from_secs(10),
-                    Box::new(ScriptAction::TxnReply(TxnReply {
-                        native_cluster_id: NATIVE,
-                        revision: r,
-                        succeeded: false,
-                    })),
-                ),
-            ),
-        }
-        let txns = txn_invocations(&connector);
-        let result = coord
-            .set_node_mode(NodeId::new(1).unwrap(), NodeMode::Draining)
-            .await;
-        let after = model_image(&model.lock().unwrap());
-        match reply {
-            Reply::FalseAtRPlus1 => assert_eq!(result.unwrap_err(), ControlError::Conflict),
-            _ => assert_eq!(result.unwrap_err(), ControlError::AmbiguousWrite),
-        }
-        assert_eq!(after, before, "synthetic replies never apply");
-        assert_eq!(txn_invocations(&connector), txns + 1);
-        connector.script().assert_done();
-        println!("\nD03_F6_CASE REPLY-SetMode-{reply:?} PASS");
-    }
-
-    // A delegate reply just before the deadline commits.
-    let (model, _seed) = model_with_catalog(1);
-    let connector = FakeConnector::new(model.clone());
-    bootstrap(&connector).await;
-    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
-    coord.tick().await.unwrap();
-    coord
-        .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
-        .await
-        .unwrap();
-    connector.script().push(
-        ScriptInvocation::AnyTxn,
-        ScriptAction::Delay(
-            tokio::time::Instant::now() + Duration::from_millis(9_999),
-            Box::new(ScriptAction::Delegate),
-        ),
-    );
-    assert_eq!(
-        coord
-            .set_node_mode(NodeId::new(1).unwrap(), NodeMode::Draining)
-            .await
-            .unwrap(),
-        ChangeOutcome::Changed
-    );
-    println!("\nD03_F6_CASE REPLY-SetMode-DelegateAtDMinus1 PASS");
+    f6_literal_outcomes(2).await;
 }
-
 // F3 Batch C — pre-state replay, per-guard isolation and pinned/compaction reads.
 #[tokio::test]
 async fn d03_f3_u09_guard_isolation_and_pinning() {
@@ -10515,201 +9556,8 @@ async fn d03_f3_u10_remaining_caps() {
 // F4 — Elect and Report representative reply matrices (SetMode retained above).
 #[tokio::test(start_paused = true)]
 async fn d03_f4_reply_matrix_elect_and_report() {
-    #[derive(Clone, Copy, Debug)]
-    enum Family {
-        Elect,
-        Report,
-    }
-    #[derive(Clone, Copy, Debug)]
-    enum Reply {
-        FalseAtRPlus1,
-        FalseAtRMinus1,
-        TrueAtR,
-        TrueAtRMinus1,
-        ForeignNative,
-        ZeroNative,
-        ZeroRevision,
-        InvalidResponse,
-        PermissionDenied,
-        DeadlineAfterInvoke,
-        LateFalseAtDeadline,
-    }
-    fn arm(connector: &FakeConnector, reply: Reply, r: i64) {
-        let script = connector.script();
-        let tx = |native: u64, revision: i64, succeeded: bool| {
-            ScriptAction::TxnReply(TxnReply {
-                native_cluster_id: native,
-                revision,
-                succeeded,
-            })
-        };
-        match reply {
-            Reply::FalseAtRPlus1 => script.push(ScriptInvocation::AnyTxn, tx(NATIVE, r + 1, false)),
-            Reply::FalseAtRMinus1 => {
-                script.push(ScriptInvocation::AnyTxn, tx(NATIVE, r - 1, false))
-            }
-            Reply::TrueAtR => script.push(ScriptInvocation::AnyTxn, tx(NATIVE, r, true)),
-            Reply::TrueAtRMinus1 => script.push(ScriptInvocation::AnyTxn, tx(NATIVE, r - 1, true)),
-            Reply::ForeignNative => {
-                script.push(ScriptInvocation::AnyTxn, tx(NATIVE ^ 1, r + 1, true))
-            }
-            Reply::ZeroNative => script.push(ScriptInvocation::AnyTxn, tx(0, r + 1, true)),
-            Reply::ZeroRevision => script.push(ScriptInvocation::AnyTxn, tx(NATIVE, 0, true)),
-            Reply::InvalidResponse => script.push(
-                ScriptInvocation::AnyTxn,
-                ScriptAction::KvFailure(KvFailure::InvalidResponse),
-            ),
-            Reply::PermissionDenied => script.push(
-                ScriptInvocation::AnyTxn,
-                ScriptAction::KvFailure(KvFailure::PermissionDenied),
-            ),
-            Reply::DeadlineAfterInvoke => script.push(
-                ScriptInvocation::AnyTxn,
-                ScriptAction::KvFailure(KvFailure::Deadline),
-            ),
-            Reply::LateFalseAtDeadline => script.push(
-                ScriptInvocation::AnyTxn,
-                ScriptAction::Delay(
-                    tokio::time::Instant::now() + Duration::from_secs(10),
-                    Box::new(tx(NATIVE, r, false)),
-                ),
-            ),
-        }
-    }
-    for family in [Family::Elect, Family::Report] {
-        for reply in [
-            Reply::FalseAtRPlus1,
-            Reply::FalseAtRMinus1,
-            Reply::TrueAtR,
-            Reply::TrueAtRMinus1,
-            Reply::ForeignNative,
-            Reply::ZeroNative,
-            Reply::ZeroRevision,
-            Reply::InvalidResponse,
-            Reply::PermissionDenied,
-            Reply::DeadlineAfterInvoke,
-            Reply::LateFalseAtDeadline,
-        ] {
-            let (model, _seed) = model_with_catalog(1);
-            let connector = FakeConnector::new(model.clone());
-            bootstrap(&connector).await;
-            let mut coord =
-                CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
-            match family {
-                Family::Elect => {}
-                Family::Report => {
-                    coord.tick().await.unwrap();
-                    coord
-                        .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
-                        .await
-                        .unwrap();
-                    coord.manage_index(id1(), policy_one()).await.unwrap();
-                }
-            }
-            let mut node = NodeDriver::new(
-                connector.clone(),
-                NodeId::new(1).unwrap(),
-                advert(RoleMask::BOTH),
-            );
-            let request = match family {
-                Family::Elect => None,
-                Family::Report => {
-                    node.tick().await.unwrap();
-                    coord.tick().await.unwrap();
-                    coord.tick().await.unwrap();
-                    let view = read_view(&connector).await;
-                    let reader = view.managed()[0].shards()[0].readers()[0].assignment();
-                    Some(
-                        ReportRequest::new(
-                            id1(),
-                            0,
-                            reader.assignment_revision(),
-                            reader.incarnation(),
-                            ReaderReport::Bootstrapping,
-                        )
-                        .unwrap(),
-                    )
-                }
-            };
-            let before = model_image(&model.lock().unwrap());
-            let r = before.0;
-            arm(&connector, reply, r);
-            let txns = txn_invocations(&connector);
-            let result = match family {
-                Family::Elect => coord.tick().await.map(|tick| {
-                    assert!(matches!(tick, CoordinatorTick::Acquired { term } if term.get() == 1));
-                }),
-                Family::Report => node.report(request.unwrap()).await.map(|outcome| {
-                    assert_eq!(outcome, ChangeOutcome::Changed);
-                }),
-            };
-            let after = model_image(&model.lock().unwrap());
-            match reply {
-                Reply::FalseAtRPlus1 => assert_eq!(result.unwrap_err(), ControlError::Conflict),
-                _ => assert_eq!(result.unwrap_err(), ControlError::AmbiguousWrite),
-            }
-            assert_eq!(after, before, "synthetic replies never apply");
-            assert_eq!(txn_invocations(&connector), txns + 1);
-            connector.script().assert_done();
-            println!("\nD03_F6_CASE REPLY-{family:?}-{reply:?} PASS");
-        }
-        // A delegate reply just before the deadline commits.
-        let (model, _seed) = model_with_catalog(1);
-        let connector = FakeConnector::new(model.clone());
-        bootstrap(&connector).await;
-        let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
-        let mut node = NodeDriver::new(
-            connector.clone(),
-            NodeId::new(1).unwrap(),
-            advert(RoleMask::BOTH),
-        );
-        let request = match family {
-            Family::Elect => None,
-            Family::Report => {
-                coord.tick().await.unwrap();
-                coord
-                    .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
-                    .await
-                    .unwrap();
-                coord.manage_index(id1(), policy_one()).await.unwrap();
-                node.tick().await.unwrap();
-                coord.tick().await.unwrap();
-                coord.tick().await.unwrap();
-                let view = read_view(&connector).await;
-                let reader = view.managed()[0].shards()[0].readers()[0].assignment();
-                Some(
-                    ReportRequest::new(
-                        id1(),
-                        0,
-                        reader.assignment_revision(),
-                        reader.incarnation(),
-                        ReaderReport::Bootstrapping,
-                    )
-                    .unwrap(),
-                )
-            }
-        };
-        connector.script().push(
-            ScriptInvocation::AnyTxn,
-            ScriptAction::Delay(
-                tokio::time::Instant::now() + Duration::from_millis(9_999),
-                Box::new(ScriptAction::Delegate),
-            ),
-        );
-        match family {
-            Family::Elect => assert!(matches!(
-                coord.tick().await.unwrap(),
-                CoordinatorTick::Acquired { term } if term.get() == 1
-            )),
-            Family::Report => assert_eq!(
-                node.report(request.unwrap()).await.unwrap(),
-                ChangeOutcome::Changed
-            ),
-        }
-        println!("\nD03_F6_CASE REPLY-{family:?}-DelegateAtDMinus1 PASS");
-    }
+    f6_literal_outcomes(3).await;
 }
-
 // F4 — actual run fatal variants stop once with the exact typed error.
 #[tokio::test(start_paused = true)]
 async fn d03_f4_run_fatal_variants() {
@@ -12850,9 +11698,10 @@ async fn d03_f6_endpoint_node_and_coordinator() {
     println!("\nD03_F6_CASE ENDPOINT-coord PASS");
 }
 
-// F6 item 3 — literal Delegate specs for the eight admin/node command families.
-#[tokio::test(start_paused = true)]
-async fn d03_f6_cmd_literal_outcomes() {
+// F6 items 3–4: exact independent specs, images and session outcomes for the
+// existing command and reply parents. Groups 0/1 are the 50 command rows;
+// groups 2/3 are the 36 reply rows. Each row has a fresh admitted fixture.
+async fn f6_literal_outcomes(group: u8) {
     #[derive(Clone, Copy, Debug)]
     enum Cmd {
         Bootstrap,
@@ -12873,6 +11722,18 @@ async fn d03_f6_cmd_literal_outcomes() {
         ErrorAfterInvoke,
         ApplyThenError,
         ApplyThenAtDeadline,
+        FalseAtRPlus1,
+        FalseAtRMinus1,
+        TrueAtR,
+        TrueAtRMinus1,
+        ForeignNative,
+        ZeroNative,
+        ZeroRevision,
+        InvalidResponse,
+        PermissionDenied,
+        DeadlineAfterInvoke,
+        LateFalseAtDeadline,
+        DelegateAtDMinus1,
     }
     let commands = [
         Cmd::Bootstrap,
@@ -12886,13 +11747,20 @@ async fn d03_f6_cmd_literal_outcomes() {
         Cmd::Report,
         Cmd::Leave,
     ];
-    let outcomes = [
+    let command_outcomes = [
         Outcome::Delegate,
         Outcome::FalseAtR,
         Outcome::ErrorAfterInvoke,
         Outcome::ApplyThenError,
         Outcome::ApplyThenAtDeadline,
     ];
+    let reply_outcomes = [
+        Outcome::FalseAtRPlus1, Outcome::FalseAtRMinus1, Outcome::TrueAtR,
+        Outcome::TrueAtRMinus1, Outcome::ForeignNative, Outcome::ZeroNative,
+        Outcome::ZeroRevision, Outcome::InvalidResponse, Outcome::PermissionDenied,
+        Outcome::DeadlineAfterInvoke, Outcome::LateFalseAtDeadline, Outcome::DelegateAtDMinus1,
+    ];
+    let outcomes: &[Outcome] = if group < 2 { &command_outcomes } else { &reply_outcomes };
     let mkey = b"/quervant/v1/catalog/meta".to_vec();
     let tkey = term_key();
     let skey = state_key();
@@ -12900,7 +11768,17 @@ async fn d03_f6_cmd_literal_outcomes() {
     let ekey = epoch_key(NodeId::new(1).unwrap());
     let vkey = live_key(NodeId::new(1).unwrap());
     for cmd in commands {
-        for outcome in outcomes {
+        let selected = match group {
+            0 => matches!(cmd, Cmd::Bootstrap | Cmd::Elect),
+            1 => !matches!(cmd, Cmd::Bootstrap | Cmd::Elect),
+            2 => matches!(cmd, Cmd::SetMode),
+            3 => matches!(cmd, Cmd::Elect | Cmd::Report),
+            _ => unreachable!("unknown test group"),
+        };
+        if !selected {
+            continue;
+        }
+        for &outcome in outcomes {
             let (model, _seed) = model_with_catalog(1);
             let connector = FakeConnector::new(model.clone());
             let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
@@ -13097,31 +11975,31 @@ async fn d03_f6_cmd_literal_outcomes() {
                     std::slice::from_ref(&vkey),
                 ),
             };
-            match outcome {
-                Outcome::Delegate => connector.script().push(ScriptInvocation::Txn(expected.clone()), ScriptAction::Delegate),
-                Outcome::FalseAtR => connector.script().push(
-                    ScriptInvocation::Txn(expected.clone()),
-                    ScriptAction::TxnReply(TxnReply {
-                        native_cluster_id: NATIVE,
-                        revision: before.0,
-                        succeeded: false,
-                    }),
-                ),
-                Outcome::ErrorAfterInvoke => connector.script().push(
-                    ScriptInvocation::Txn(expected.clone()),
-                    ScriptAction::KvFailure(KvFailure::Unavailable),
-                ),
-                Outcome::ApplyThenError => connector.script().push(
-                    ScriptInvocation::Txn(expected.clone()),
-                    ScriptAction::TxnApplyThenError,
-                ),
-                Outcome::ApplyThenAtDeadline => connector.script().push(
-                    ScriptInvocation::Txn(expected.clone()),
-                    ScriptAction::TxnApplyThenDelay(
-                        tokio::time::Instant::now() + Duration::from_secs(10),
-                    ),
-                ),
-            }
+            let start = tokio::time::Instant::now();
+            let r = before.0;
+            let tx = |native_cluster_id, revision, succeeded| ScriptAction::TxnReply(TxnReply {
+                native_cluster_id, revision, succeeded,
+            });
+            let action = match outcome {
+                Outcome::Delegate => ScriptAction::Delegate,
+                Outcome::FalseAtR => tx(NATIVE, r, false),
+                Outcome::ErrorAfterInvoke => ScriptAction::KvFailure(KvFailure::Unavailable),
+                Outcome::ApplyThenError => ScriptAction::TxnApplyThenError,
+                Outcome::ApplyThenAtDeadline => ScriptAction::TxnApplyThenDelay(start + Duration::from_secs(10)),
+                Outcome::FalseAtRPlus1 => tx(NATIVE, r + 1, false),
+                Outcome::FalseAtRMinus1 => tx(NATIVE, r - 1, false),
+                Outcome::TrueAtR => tx(NATIVE, r, true),
+                Outcome::TrueAtRMinus1 => tx(NATIVE, r - 1, true),
+                Outcome::ForeignNative => tx(NATIVE ^ 1, r + 1, true),
+                Outcome::ZeroNative => tx(0, r + 1, true),
+                Outcome::ZeroRevision => tx(NATIVE, 0, true),
+                Outcome::InvalidResponse => ScriptAction::KvFailure(KvFailure::InvalidResponse),
+                Outcome::PermissionDenied => ScriptAction::KvFailure(KvFailure::PermissionDenied),
+                Outcome::DeadlineAfterInvoke => ScriptAction::KvFailure(KvFailure::Deadline),
+                Outcome::LateFalseAtDeadline => ScriptAction::Delay(start + Duration::from_secs(10), Box::new(tx(NATIVE, r, false))),
+                Outcome::DelegateAtDMinus1 => ScriptAction::Delay(start + Duration::from_millis(9_999), Box::new(ScriptAction::Delegate)),
+            };
+            connector.script().push(ScriptInvocation::Txn(expected.clone()), action);
             let inv_start = connector.invocations().len();
             let poll_start = connector.calls().len();
             let txns = txn_invocations(&connector);
@@ -13138,14 +12016,22 @@ async fn d03_f6_cmd_literal_outcomes() {
                 Cmd::Report => node.report(request()).await.map(changed),
                 Cmd::Leave => node.leave().await.map(changed),
             };
-            match outcome {
-                Outcome::Delegate => assert!(result.is_ok(), "{cmd:?}: {result:?}"),
-                Outcome::FalseAtR => assert_eq!(result.unwrap_err(), ControlError::Conflict),
-                Outcome::ErrorAfterInvoke
-                | Outcome::ApplyThenError
-                | Outcome::ApplyThenAtDeadline => {
-                    assert_eq!(result.unwrap_err(), ControlError::AmbiguousWrite)
-                }
+            let success = matches!(outcome, Outcome::Delegate | Outcome::DelegateAtDMinus1);
+            let conflict = matches!(outcome, Outcome::FalseAtR | Outcome::FalseAtRPlus1);
+            let ambiguous = !success && !conflict;
+            let applied = success || matches!(outcome, Outcome::ApplyThenError | Outcome::ApplyThenAtDeadline);
+            if success {
+                assert_eq!(result, Ok(()), "{cmd:?} {outcome:?}");
+            } else if conflict {
+                assert_eq!(result.unwrap_err(), ControlError::Conflict);
+            } else {
+                assert_eq!(result.unwrap_err(), ControlError::AmbiguousWrite);
+            }
+            if matches!(outcome, Outcome::DelegateAtDMinus1) {
+                assert_eq!(tokio::time::Instant::now(), start + Duration::from_millis(9_999));
+            }
+            if matches!(outcome, Outcome::ApplyThenAtDeadline | Outcome::LateFalseAtDeadline) {
+                assert_eq!(tokio::time::Instant::now(), start + Duration::from_secs(10));
             }
             assert_eq!(txn_invocations(&connector), txns + 1);
             assert_eq!(f4_last_spec(&connector), expected);
@@ -13168,8 +12054,7 @@ async fn d03_f6_cmd_literal_outcomes() {
             }
             assert_eq!(lease_image(), expected_after_leases);
             let after = model_image(&model.lock().unwrap());
-            match outcome {
-                Outcome::Delegate | Outcome::ApplyThenError | Outcome::ApplyThenAtDeadline => {
+            if applied {
                     let mut writes = Vec::new();
                     let mut deletes = Vec::new();
                     for write in &expected.writes {
@@ -13181,15 +12066,13 @@ async fn d03_f6_cmd_literal_outcomes() {
                         }
                     }
                     assert_delta_image(&before, &after, &writes, &deletes);
-                }
-                Outcome::FalseAtR | Outcome::ErrorAfterInvoke => assert_eq!(after, before),
+            } else {
+                assert_eq!(after, before);
             }
             connector.script().assert_done();
             // The next deliberate operation proves local ownership disposition;
             // it is separate from the exactly-one-transaction target.
             let n = connector.invocations().len();
-            let applied = matches!(outcome, Outcome::Delegate | Outcome::ApplyThenError | Outcome::ApplyThenAtDeadline);
-            let ambiguous = matches!(outcome, Outcome::ErrorAfterInvoke | Outcome::ApplyThenError | Outcome::ApplyThenAtDeadline);
             match cmd {
                 Cmd::Bootstrap => {
                     let snapshot = snapshot_of(&connector, None, None).await;
@@ -13201,7 +12084,7 @@ async fn d03_f6_cmd_literal_outcomes() {
                     assert_eq!(image(), after);
                 }
                 Cmd::Elect => {
-                    if matches!(outcome, Outcome::Delegate) {
+                    if success {
                         assert!(matches!(coord.tick().await.unwrap(), CoordinatorTick::Stable {term} if term.get()==1));
                     } else if applied {
                         assert_eq!(coord.tick().await.unwrap(), CoordinatorTick::Standby);
@@ -13213,7 +12096,7 @@ async fn d03_f6_cmd_literal_outcomes() {
                     assert_eq!(lease_image(), expected_after_leases);
                 }
                 Cmd::Register => {
-                    if matches!(outcome, Outcome::Delegate) {
+                    if success {
                         assert!(matches!(node.tick().await.unwrap(), NodeTick::Renewed {incarnation} if incarnation.get()==1));
                     } else if applied {
                         assert_eq!(node.tick().await.unwrap(), NodeTick::Busy);
@@ -13239,7 +12122,7 @@ async fn d03_f6_cmd_literal_outcomes() {
                         assert_eq!(node.leave().await.unwrap_err(), ControlError::LeaseLost);
                         assert_eq!(connector.invocations().len(), n);
                         assert_eq!(image(), after);
-                    } else if matches!(outcome, Outcome::Delegate) {
+                    } else if success {
                         assert_eq!(node.report(request()).await.unwrap(), ChangeOutcome::Unchanged);
                         assert_eq!(image(), after);
                     } else {
@@ -13253,7 +12136,7 @@ async fn d03_f6_cmd_literal_outcomes() {
                         assert_eq!(coord.configure_node(profile(1,1,RoleMask::BOTH,2,2,1)).await.unwrap_err(), ControlError::NotLeader);
                         assert_eq!(connector.invocations().len(), n);
                         assert_eq!(image(), after);
-                    } else if matches!(outcome, Outcome::FalseAtR) {
+                    } else if conflict {
                         match cmd {
                             Cmd::Configure => assert_eq!(coord.configure_node(profile(1,1,RoleMask::BOTH,2,2,1)).await.unwrap(), ChangeOutcome::Changed),
                             Cmd::Manage => assert_eq!(coord.manage_index(id1(),policy_one()).await.unwrap(), ChangeOutcome::Changed),
@@ -13270,7 +12153,8 @@ async fn d03_f6_cmd_literal_outcomes() {
                 }
             }
             assert_eq!(grant_invocations(&connector), invocations.iter().filter(|i| matches!(i, ScriptInvocation::Grant(_))).count());
-            println!("\nD03_F6_CASE CMD-{cmd:?}-{outcome:?} PASS");
+            let family = if group < 2 { "CMD" } else { "REPLY" };
+            println!("\nD03_F6_CASE {family}-{cmd:?}-{outcome:?} PASS");
         }
     }
 }
