@@ -10816,3 +10816,114 @@ fn d03_f4_record_context_negatives() {
         ControlError::CorruptMetadata
     );
 }
+
+// F5 — same-handle proof ownership after Conflict and ambiguous outcomes.
+#[tokio::test(start_paused = true)]
+async fn d03_f5_command_ownership() {
+    // Verified false admin compare retains the session; the same command
+    // succeeds without a new grant.
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    bootstrap(&connector).await;
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    coord.tick().await.unwrap();
+    coord
+        .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+        .await
+        .unwrap();
+    let grants = grant_invocations(&connector);
+    let r = model.lock().unwrap().revision;
+    connector.script().push(
+        ScriptInvocation::AnyTxn,
+        ScriptAction::TxnReply(TxnReply {
+            native_cluster_id: NATIVE,
+            revision: r,
+            succeeded: false,
+        }),
+    );
+    assert_eq!(
+        coord
+            .set_node_mode(NodeId::new(1).unwrap(), NodeMode::Draining)
+            .await
+            .unwrap_err(),
+        ControlError::Conflict
+    );
+    assert_eq!(
+        coord
+            .set_node_mode(NodeId::new(1).unwrap(), NodeMode::Draining)
+            .await
+            .unwrap(),
+        ChangeOutcome::Changed,
+        "retained proof and fresh recheck allow the repeat"
+    );
+    assert_eq!(grant_invocations(&connector), grants, "no new grant");
+    assert_eq!(
+        read_view(&connector).await.leader().unwrap().term().get(),
+        1
+    );
+
+    // Applied-then-error Manage drops the local session: the same handle is
+    // NotLeader and issues no further transaction.
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    bootstrap(&connector).await;
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    coord.tick().await.unwrap();
+    coord
+        .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+        .await
+        .unwrap();
+    connector
+        .script()
+        .push(ScriptInvocation::AnyTxn, ScriptAction::TxnApplyThenError);
+    assert_eq!(
+        coord.manage_index(id1(), policy_one()).await.unwrap_err(),
+        ControlError::AmbiguousWrite
+    );
+    let txns = txn_invocations(&connector);
+    assert_eq!(
+        coord.manage_index(id1(), policy_one()).await.unwrap_err(),
+        ControlError::NotLeader
+    );
+    assert_eq!(
+        txn_invocations(&connector),
+        txns,
+        "no retry after ambiguity"
+    );
+    assert_eq!(
+        read_view(&connector).await.managed().len(),
+        1,
+        "ambiguous commit is durable"
+    );
+
+    // Error-after-invoke Configure is ambiguous and the same handle is dead.
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    bootstrap(&connector).await;
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    coord.tick().await.unwrap();
+    connector.script().push(
+        ScriptInvocation::AnyTxn,
+        ScriptAction::KvFailure(KvFailure::Unavailable),
+    );
+    assert_eq!(
+        coord
+            .configure_node(profile(1, 1, RoleMask::READER, 2, 0, 1))
+            .await
+            .unwrap_err(),
+        ControlError::AmbiguousWrite
+    );
+    let txns = txn_invocations(&connector);
+    assert_eq!(
+        coord
+            .configure_node(profile(1, 1, RoleMask::READER, 2, 0, 1))
+            .await
+            .unwrap_err(),
+        ControlError::NotLeader
+    );
+    assert_eq!(
+        txn_invocations(&connector),
+        txns,
+        "no retry after ambiguity"
+    );
+}
