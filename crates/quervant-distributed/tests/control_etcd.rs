@@ -267,18 +267,18 @@ async fn renew_r06(
     node_b: &mut NodeAgent,
     term: u64,
 ) {
-    let before = fixture.root().snapshot(b"/quervant/v1/control/").await;
-    match coord.tick().await {
-        Ok(CoordinatorTick::Stable { term: actual }) => assert_eq!(actual.get(), term),
-        other => panic!("expected Stable term {term}: {other:?}"),
-    }
+    let before = fixture.root().snapshot(b"/quervant/v1/").await;
     for node in [node_a, node_b] {
         match node.tick().await {
             Ok(NodeTick::Renewed { incarnation }) => assert_eq!(incarnation.get(), 1),
             other => panic!("node renewal failed: {other:?}"),
         }
     }
-    let after = fixture.root().snapshot(b"/quervant/v1/control/").await;
+    match coord.tick().await {
+        Ok(CoordinatorTick::Stable { term: actual }) => assert_eq!(actual.get(), term),
+        other => panic!("expected Stable term {term}: {other:?}"),
+    }
+    let after = fixture.root().snapshot(b"/quervant/v1/").await;
     assert_eq!(before, after, "renewal changes no durable record");
 }
 
@@ -2468,42 +2468,52 @@ async fn d03_r06_scoped_mtls_rbac_and_wrong_cluster() {
         coord.manage_index(index, policy()).await.unwrap();
         let mut node_a = node_agent(&fixture, 0, RoleMask::READER);
         let mut node_b = node_agent(&fixture, 1, RoleMask::READER);
-        node_a.tick().await.unwrap();
-        node_b.tick().await.unwrap();
+        for node in [&mut node_a, &mut node_b] {
+            assert!(matches!(node.tick().await.unwrap(), NodeTick::Registered { incarnation } if incarnation.get() == 1));
+        }
         drive_until_stable(&mut coord, 8).await;
         let (rev_a, inc_a) = reader_assignment(&fixture, 0, 1).await;
-        node_a
-            .report(
-                ReportRequest::new(index, 0, rev_a, inc_a, ReaderReport::Bootstrapping).unwrap(),
-            )
-            .await
-            .unwrap();
-        node_a
-            .report(
-                ReportRequest::new(
-                    index,
-                    0,
-                    rev_a,
-                    inc_a,
-                    ReaderReport::ReportedReady {
-                        generation: 7,
-                        manifest_digest: [0x71; 32],
-                    },
-                )
-                .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        let a_lease = fixture
-            .root()
-            .exact(b"/quervant/v1/control/nodes/0000000000000001/live")
-            .await
-            .expect("A live")
-            .lease;
-        assert!(a_lease > 0);
+        let (rev_b, inc_b) = reader_assignment(&fixture, 0, 2).await;
+        assert_eq!((inc_a.get(), inc_b.get()), (1, 1));
+        let a_key = b"/quervant/v1/control/nodes/0000000000000001/live".to_vec();
+        let b_key = b"/quervant/v1/control/nodes/0000000000000002/live".to_vec();
+        let a_lease = fixture.root().exact(&a_key).await.expect("A live").lease;
+        let b_lease = fixture.root().exact(&b_key).await.expect("B live").lease;
+        assert!(a_lease > 0 && b_lease > 0 && a_lease != b_lease);
+        for (seq, phase, generation, digest, report) in [
+            (1, 1, 0, [0; 32], ReaderReport::Bootstrapping),
+            (2, 2, 7, [0x71; 32], ReaderReport::ReportedReady { generation: 7, manifest_digest: [0x71; 32] }),
+        ] {
+            let before = fixture.root().snapshot(b"/quervant/v1/").await;
+            assert_eq!(node_a.report(ReportRequest::new(index, 0, rev_a, inc_a, report).unwrap()).await.unwrap(), ChangeOutcome::Changed);
+            let after = fixture.root().snapshot(b"/quervant/v1/").await;
+            assert_raw_delta(&before, &after, &[(a_key.clone(), qctl_record(5, fixture.native(),
+                &live_report_body((1, 1, u64::try_from(a_lease).unwrap(), seq, 1),
+                    (index.get(), 0, rev_a.get(), phase, generation, digest))), a_lease)], &[]);
+        }
         renew_r06(&mut fixture, &mut coord, &mut node_a, &mut node_b, 1).await;
         let before = fixture.root().snapshot(b"/quervant/v1/").await;
+
+        async fn valid_observer_at(fixture: &ClusterFixture) {
+            let mut reader = ControlReader::new(fixture.endpoint_for_proxy(&fixture.pki.observer, fixture.client_port_at(0)));
+            assert!(reader.view().await.is_ok(), "same-endpoint authenticated observer");
+        }
+
+        valid_observer_at(&fixture).await;
+        let mut observer_raw = fixture.raw_client(&fixture.pki.observer).await;
+        for key in [TERM_KEY, STATE_KEY, LEADER_KEY] {
+            assert_eq!(observer_raw.try_put(key, b"x").await, Err(tonic::Code::PermissionDenied));
+        }
+        let observer_grant = observer_raw.try_grant_empty_lease().await;
+        match observer_grant {
+            Ok((id, ttl)) => assert!(id > 0 && (15..=30).contains(&ttl)),
+            Err(tonic::Code::PermissionDenied) => {}
+            other => panic!("unexpected observer grant outcome: {other:?}"),
+        }
+        valid_observer_at(&fixture).await;
+        renew_r06(&mut fixture, &mut coord, &mut node_a, &mut node_b, 1).await;
+        assert_eq!(before, fixture.root().snapshot(b"/quervant/v1/").await);
+        println!("\nD03_F6_CASE R06-observer PASS");
 
         // Coordinator cannot write catalog meta or a node epoch.
         let mut coord_raw = fixture.raw_client(&fixture.pki.coord_a).await;
@@ -2523,6 +2533,9 @@ async fn d03_r06_scoped_mtls_rbac_and_wrong_cluster() {
                 .await,
             Err(tonic::Code::PermissionDenied)
         );
+        renew_r06(&mut fixture, &mut coord, &mut node_a, &mut node_b, 1).await;
+        assert_eq!(before, fixture.root().snapshot(b"/quervant/v1/").await);
+        println!("\nD03_F6_CASE R06-coord PASS");
         // Node A cannot write leader/term/state, another node's live/epoch or meta.
         let mut node_raw = fixture.raw_client_at(&fixture.pki.nodes[0], 0).await;
         let b_live = fixture
@@ -2569,14 +2582,11 @@ async fn d03_r06_scoped_mtls_rbac_and_wrong_cluster() {
             node_raw.try_renew_lease(b_live.lease).await,
             Err(tonic::Code::PermissionDenied)
         );
-        // Observer lease-grant permission is recorded explicitly for the election
-        // phase; either an empty grant (no key attach) or a verified denial is valid.
-        let mut observer_raw = fixture.raw_client(&fixture.pki.observer).await;
-        let observer_grant = observer_raw.try_grant_empty_lease().await;
-        assert!(
-            observer_grant.is_ok() || observer_grant == Err(tonic::Code::PermissionDenied),
-            "unexpected observer grant outcome: {observer_grant:?}"
-        );
+        assert_eq!(b_live.lease, b_lease);
+        renew_r06(&mut fixture, &mut coord, &mut node_a, &mut node_b, 1).await;
+        assert_eq!(before, fixture.root().snapshot(b"/quervant/v1/").await);
+        println!("\nD03_F6_CASE R06-node PASS");
+        valid_observer_at(&fixture).await;
         // Outsider authenticates but is denied; wrong native fails closed.
         let mut outsider = ControlReader::new(fixture.endpoints(&fixture.pki.outsider));
         assert_eq!(
@@ -2611,6 +2621,11 @@ async fn d03_r06_scoped_mtls_rbac_and_wrong_cluster() {
             wrong_logical_reader.view().await.unwrap_err(),
             ControlError::WrongCluster
         );
+        valid_observer_at(&fixture).await;
+        renew_r06(&mut fixture, &mut coord, &mut node_a, &mut node_b, 1).await;
+        assert_eq!(before, fixture.root().snapshot(b"/quervant/v1/").await);
+        println!("\nD03_F6_CASE R06-cluster PASS");
+
         // Product-level TLS negatives use the same structurally valid PEMs.
         fn material(
             cert: &std::path::Path,
@@ -2626,54 +2641,65 @@ async fn d03_r06_scoped_mtls_rbac_and_wrong_cluster() {
             )
             .unwrap()
         }
+        let port = fixture.client_port_at(0);
+        let native = fixture.native();
         let product_negative = |mat: ClientTlsMaterial| {
             let config = EtcdCatalogConfig::new(
-                format!("https://127.0.0.1:{}", fixture.client_port_at(0)),
-                mat,
-                ClusterId::from_bytes([0x21; 16]).unwrap(),
-                fixture.native(),
-            )
-            .unwrap();
-            let endpoints = ControlEndpoints::new(vec![config]).unwrap();
-            let mut reader = ControlReader::new(endpoints);
+                format!("https://127.0.0.1:{port}"), mat,
+                ClusterId::from_bytes([0x21; 16]).unwrap(), native,
+            ).unwrap();
+            let mut reader = ControlReader::new(ControlEndpoints::new(vec![config]).unwrap());
             async move { reader.view().await }
         };
-        match product_negative(material(
-            &fixture.pki.observer.cert,
-            &fixture.pki.observer.key,
-            &fixture.pki.untrusted_ca,
-            "localhost",
-        ))
-        .await
-        {
-            Err(ControlError::Unavailable | ControlError::Deadline) => {}
-            other => panic!("wrong CA must fail closed: {other:?}"),
+
+        async fn tls_transport_negative(
+            ca: &std::path::Path,
+            identity: Option<(&std::path::Path, &std::path::Path)>,
+            dns: &str,
+            port: u16,
+        ) {
+            match control::fixture::RawClient::connect(ca, identity, dns, port).await {
+                Err(label) if matches!(label.as_str(), "connect" | "connect timeout" | "from_channel") => {}
+                Err(label) => panic!("unexpected TLS stage: {label}"),
+                Ok(mut client) => match client.try_exact(META_KEY).await {
+                    Err(tonic::Code::Unavailable | tonic::Code::DeadlineExceeded) => {}
+                    other => panic!("expected TLS transport failure, got {other:?}"),
+                },
+            }
         }
-        match product_negative(material(
-            &fixture.pki.observer.cert,
-            &fixture.pki.observer.key,
-            &fixture.pki.ca,
-            "wrong.example",
-        ))
-        .await
-        {
-            Err(ControlError::Unavailable | ControlError::Deadline) => {}
-            other => panic!("wrong DNS must fail closed: {other:?}"),
-        }
-        match product_negative(material(
-            &fixture.pki.untrusted_dup.cert,
-            &fixture.pki.untrusted_dup.key,
-            &fixture.pki.ca,
-            "localhost",
-        ))
-        .await
-        {
-            Err(ControlError::Unavailable | ControlError::Deadline) => {}
-            other => panic!("untrusted duplicate CN must fail closed: {other:?}"),
+
+        valid_observer_at(&fixture).await;
+        tls_transport_negative(&fixture.pki.ca, None, "localhost", port).await;
+        valid_observer_at(&fixture).await;
+        renew_r06(&mut fixture, &mut coord, &mut node_a, &mut node_b, 1).await;
+        assert_eq!(before, fixture.root().snapshot(b"/quervant/v1/").await);
+        println!("\nD03_F6_CASE R06-tls-no-client PASS");
+
+        let cases = [
+            ("R06-tls-ca", fixture.pki.untrusted_ca.clone(), fixture.pki.observer.cert.clone(), fixture.pki.observer.key.clone(), "localhost"),
+            ("R06-tls-dns", fixture.pki.ca.clone(), fixture.pki.observer.cert.clone(), fixture.pki.observer.key.clone(), "wrong.example"),
+            ("R06-tls-untrusted", fixture.pki.ca.clone(), fixture.pki.untrusted_dup.cert.clone(), fixture.pki.untrusted_dup.key.clone(), "localhost"),
+        ];
+        for (case, ca, cert, key, dns) in cases {
+            valid_observer_at(&fixture).await;
+            tls_transport_negative(&ca, Some((&cert, &key)), dns, port).await;
+            valid_observer_at(&fixture).await;
+            renew_r06(&mut fixture, &mut coord, &mut node_a, &mut node_b, 1).await;
+            assert_eq!(before, fixture.root().snapshot(b"/quervant/v1/").await);
+            valid_observer_at(&fixture).await;
+            match product_negative(material(&cert, &key, &ca, dns)).await {
+                Err(ControlError::Unavailable | ControlError::Deadline) => {}
+                other => panic!("{case}: unexpected product TLS result: {other:?}"),
+            }
+            valid_observer_at(&fixture).await;
+            renew_r06(&mut fixture, &mut coord, &mut node_a, &mut node_b, 1).await;
+            assert_eq!(before, fixture.root().snapshot(b"/quervant/v1/").await);
+            println!("\nD03_F6_CASE {case} PASS");
         }
         // Mismatched cert/key is a local TLS-configuration negative: the raw
         // constructor fails exactly at tls config, and the product maps that
         // accepted CatalogError::InvalidInput to ControlError::CorruptMetadata.
+        valid_observer_at(&fixture).await;
         let before_mismatch = fixture.root().snapshot(b"/quervant/v1/").await;
         match control::fixture::RawClient::connect(
             &fixture.pki.ca,
@@ -2687,6 +2713,10 @@ async fn d03_r06_scoped_mtls_rbac_and_wrong_cluster() {
             Err(label) => panic!("mismatch raw stage wrong: {label}"),
             Ok(_) => panic!("mismatch raw connect unexpectedly succeeded"),
         }
+        valid_observer_at(&fixture).await;
+        renew_r06(&mut fixture, &mut coord, &mut node_a, &mut node_b, 1).await;
+        assert_eq!(before_mismatch, fixture.root().snapshot(b"/quervant/v1/").await);
+        valid_observer_at(&fixture).await;
         let mismatch_config = EtcdCatalogConfig::new(
             format!("https://127.0.0.1:{}", fixture.client_port_at(0)),
             material(
@@ -2716,68 +2746,13 @@ async fn d03_r06_scoped_mtls_rbac_and_wrong_cluster() {
         let after_denials = fixture.root().snapshot(b"/quervant/v1/").await;
         assert_raw_scope(&before, &after_denials, &[], &[]);
 
-        // TLS negatives: a connection that never completes an authenticated Range.
-        async fn tls_transport_negative(
-            ca: &std::path::Path,
-            identity: Option<(&std::path::Path, &std::path::Path)>,
-            dns: &str,
-            port: u16,
-        ) {
-            match control::fixture::RawClient::connect(ca, identity, dns, port).await {
-                Err(label)
-                    if matches!(
-                        label.as_str(),
-                        "connect" | "connect timeout" | "from_channel"
-                    ) => {}
-                Err(label) => panic!("unexpected TLS stage: {label}"),
-                Ok(mut client) => match client.try_exact(META_KEY).await {
-                    Err(
-                        tonic::Code::Unavailable
-                        | tonic::Code::DeadlineExceeded
-                        | tonic::Code::Cancelled
-                        | tonic::Code::Unknown,
-                    ) => {}
-                    other => panic!("expected TLS transport failure, got {other:?}"),
-                },
-            }
-        }
-        renew_r06(&mut fixture, &mut coord, &mut node_a, &mut node_b, 1).await;
-        let port = fixture.client_port_at(0);
-        tls_transport_negative(&fixture.pki.ca, None, "localhost", port).await;
-        tls_transport_negative(
-            &fixture.pki.untrusted_ca,
-            Some((&fixture.pki.observer.cert, &fixture.pki.observer.key)),
-            "localhost",
-            port,
-        )
-        .await;
-        tls_transport_negative(
-            &fixture.pki.ca,
-            Some((&fixture.pki.observer.cert, &fixture.pki.observer.key)),
-            "wrong.example",
-            port,
-        )
-        .await;
-        tls_transport_negative(
-            &fixture.pki.ca,
-            Some((
-                &fixture.pki.untrusted_dup.cert,
-                &fixture.pki.untrusted_dup.key,
-            )),
-            "localhost",
-            port,
-        )
-        .await;
-        // Mismatched cert/key is asserted exactly under R06-tls-key below.
-
-        renew_r06(&mut fixture, &mut coord, &mut node_a, &mut node_b, 1).await;
-        let after_denials = fixture.root().snapshot(b"/quervant/v1/").await;
         assert_eq!(before, after_denials, "denied attempts changed nothing");
+        println!("\nD03_F6_CASE R06-tls-key PASS");
 
         // Observer cannot acquire after an explicit resign.
-        let before_resign = fixture.root().snapshot(b"/quervant/v1/control/").await;
+        let before_resign = fixture.root().snapshot(b"/quervant/v1/").await;
         assert_eq!(coord.resign().await.unwrap(), ChangeOutcome::Changed);
-        let after_resign = fixture.root().snapshot(b"/quervant/v1/control/").await;
+        let after_resign = fixture.root().snapshot(b"/quervant/v1/").await;
         assert_raw_delta(
             &before_resign,
             &after_resign,
@@ -2785,6 +2760,7 @@ async fn d03_r06_scoped_mtls_rbac_and_wrong_cluster() {
             &[b"/quervant/v1/control/leader".to_vec()],
         );
         println!("\nD03_F6_CASE R06-resign PASS");
+        let old_leader_lease = before_resign.records.get(LEADER_KEY).expect("old leader").lease;
         let before_resign = after_resign;
         let mut observer = Coordinator::new(
             fixture.endpoints(&fixture.pki.observer),
@@ -2796,17 +2772,23 @@ async fn d03_r06_scoped_mtls_rbac_and_wrong_cluster() {
         } else {
             assert_eq!(observer_election, ControlError::PermissionDenied);
         }
-        let after_resign = fixture.root().snapshot(b"/quervant/v1/control/").await;
+        let after_resign = fixture.root().snapshot(b"/quervant/v1/").await;
         assert_eq!(before_resign, after_resign, "denied election wrote nothing");
+        assert!(!after_resign.records.contains_key(LEADER_KEY));
+        println!("\nD03_F6_CASE R06-denied-election PASS");
 
         // A valid coordinator reacquires and normal node reporting continues.
         let mut winner = coordinator(&fixture, &fixture.pki.coord_b, 2);
         let acquired = winner.tick().await.unwrap();
         assert!(matches!(acquired, CoordinatorTick::Acquired { term } if term.get() == 2));
-        println!("\nD03_F6_CASE R06-successor PASS");
-        drive_until_stable(&mut winner, 6).await;
+        let successor = fixture.root().snapshot(b"/quervant/v1/").await;
+        assert_election_delta(&after_resign, &successor, 2, 2, old_leader_lease);
         renew_r06(&mut fixture, &mut winner, &mut node_a, &mut node_b, 2).await;
-        let before_report = fixture.root().snapshot(b"/quervant/v1/control/").await;
+        assert_eq!((rev_a, inc_a), reader_assignment(&fixture, 0, 1).await);
+        assert_eq!((rev_b, inc_b), reader_assignment(&fixture, 0, 2).await);
+        assert_eq!(successor, fixture.root().snapshot(b"/quervant/v1/").await);
+        println!("\nD03_F6_CASE R06-successor PASS");
+        let before_report = fixture.root().snapshot(b"/quervant/v1/").await;
         let outcome = node_a
             .report(
                 ReportRequest::new(
@@ -2824,7 +2806,7 @@ async fn d03_r06_scoped_mtls_rbac_and_wrong_cluster() {
             .await
             .expect("original token report");
         assert_eq!(outcome, ChangeOutcome::Changed);
-        let after_report = fixture.root().snapshot(b"/quervant/v1/control/").await;
+        let after_report = fixture.root().snapshot(b"/quervant/v1/").await;
         assert_raw_delta(
             &before_report,
             &after_report,
@@ -2842,6 +2824,8 @@ async fn d03_r06_scoped_mtls_rbac_and_wrong_cluster() {
             )],
             &[],
         );
+        renew_r06(&mut fixture, &mut winner, &mut node_a, &mut node_b, 2).await;
+        assert_eq!(after_report, fixture.root().snapshot(b"/quervant/v1/").await);
         println!("\nD03_F6_CASE R06-original-report PASS");
 
         fixture.finish().await;
