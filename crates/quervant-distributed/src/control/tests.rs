@@ -9686,6 +9686,46 @@ async fn d03_f3_u09_guard_isolation_and_pinning() {
     connector.script().assert_done();
 }
 
+// Poll only the owned future; the paused test clock, not a detached task,
+// controls the operation and idle deadlines.
+async fn f6_poll_pending<F: std::future::Future>(mut future: std::pin::Pin<&mut F>) {
+    tokio::task::yield_now().await;
+    std::future::poll_fn(|cx| match future.as_mut().poll(cx) {
+        std::task::Poll::Pending => std::task::Poll::Ready(()),
+        std::task::Poll::Ready(_) => panic!("unexpected completion"),
+    })
+    .await;
+}
+
+fn f6_election_writes(term: u64, coordinator: u64, lease: i64) -> Vec<(Vec<u8>, Vec<u8>, i64)> {
+    vec![
+        (term_key(), qctl(1, NATIVE, &f4_u64b(term)), 0),
+        (
+            leader_key(),
+            qctl(
+                3,
+                NATIVE,
+                &[f4_u64b(term), f4_u64b(coordinator), lease.to_be_bytes().to_vec()].concat(),
+            ),
+            lease,
+        ),
+    ]
+}
+
+fn f6_election_spec(before: &Image, term: u64, coordinator: u64, lease: i64) -> ControlTxn {
+    f4_expected(
+        [
+            f4_guard_mv(before, &meta_key()),
+            f4_guard_mv(before, &term_key()),
+            f4_guard_mv(before, &state_key()),
+            vec![ControlCompare::VersionEq(leader_key(), 0)],
+        ]
+        .concat(),
+        &f6_election_writes(term, coordinator, lease),
+        &[],
+    )
+}
+
 // F3 Batch D — actual run continuation for transient errors and one fatal stop.
 #[tokio::test(start_paused = true)]
 async fn d03_f3_u01_run_actual_transient_paths() {
@@ -9700,116 +9740,176 @@ async fn d03_f3_u01_run_actual_transient_paths() {
         LeaseLost,
         NotLeader,
     }
-    for case in [
-        Case::Conflict,
-        Case::SnapshotExpired,
-        Case::Ambiguous,
-        Case::Unavailable,
-        Case::Deadline,
-        Case::LeaseUncertain,
-        Case::LeaseLost,
-        Case::NotLeader,
+    for (case, run_id) in [
+        (Case::Conflict, "RUN-Conflict"),
+        (Case::SnapshotExpired, "RUN-SnapshotExpired"),
+        (Case::Ambiguous, "RUN-AmbiguousWrite"),
+        (Case::Unavailable, "RUN-Unavailable"),
+        (Case::Deadline, "RUN-Deadline"),
+        (Case::LeaseUncertain, "RUN-LeaseUncertain"),
+        (Case::LeaseLost, "RUN-LeaseLost"),
+        (Case::NotLeader, "RUN-NotLeader"),
     ] {
         let (model, _seed) = model_with_catalog(1);
         let connector = FakeConnector::new(model.clone());
         bootstrap(&connector).await;
-        let acquired_case = matches!(
-            case,
-            Case::LeaseUncertain | Case::LeaseLost | Case::NotLeader
-        );
+        let active = matches!(case, Case::LeaseUncertain | Case::LeaseLost | Case::NotLeader);
         let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
-        if acquired_case {
-            coord.tick().await.unwrap();
+        if active {
+            assert!(matches!(coord.tick().await.unwrap(), CoordinatorTick::Acquired { term } if term.get() == 1));
         }
+        if matches!(case, Case::LeaseLost) {
+            tokio::time::advance(Duration::from_secs(13)).await;
+        }
+        if matches!(case, Case::NotLeader) {
+            model.lock().unwrap().expire(100);
+        }
+        let before = model_image(&model.lock().unwrap());
+        let mut compacted = model.lock().unwrap().clone();
+        if matches!(case, Case::SnapshotExpired) {
+            replace_schema_in_place(&mut compacted, 1, "alpha", 1, &simple_schema_u64());
+            compacted.compact(before.0 + 1);
+        }
+        let start = tokio::time::Instant::now();
+        let meta_range = RangeSpec::exact(meta_key(), None);
+        let original_elect = f6_election_spec(&before, 1, 1, 100);
         match case {
-            Case::Conflict => {
-                let r = model.lock().unwrap().revision;
-                connector.script().push(
-                    ScriptInvocation::AnyTxn,
-                    ScriptAction::TxnReply(TxnReply {
-                        native_cluster_id: NATIVE,
-                        revision: r,
-                        succeeded: false,
-                    }),
-                );
-            }
-            Case::SnapshotExpired => connector.script().push(
-                ScriptInvocation::AnyRange,
-                ScriptAction::KvFailure(KvFailure::Compacted),
+            Case::Conflict => connector.script().push(
+                ScriptInvocation::Txn(original_elect.clone()),
+                ScriptAction::BeforeTxn(Box::new(|model| {
+                    let pre = model_image(model);
+                    let lease = model.grant(15);
+                    assert_eq!((lease.id, lease.ttl), (101, 15));
+                    let spec = f6_election_spec(&pre, 1, 2, 101);
+                    let reply = model.txn(&spec).unwrap();
+                    assert!(reply.succeeded);
+                    assert_delta_image(&pre, &model_image(model), &f6_election_writes(1, 2, 101), &[]);
+                })),
             ),
-            Case::Ambiguous => connector
-                .script()
-                .push(ScriptInvocation::AnyTxn, ScriptAction::TxnApplyThenError),
+            Case::SnapshotExpired => connector.script().push(
+                ScriptInvocation::Range(meta_range.clone()),
+                ScriptAction::CaptureRangeThen(Box::new(|model| {
+                    replace_schema_in_place(model, 1, "alpha", 1, &simple_schema_u64());
+                    model.compact(model.revision);
+                })),
+            ),
+            Case::Ambiguous => connector.script().push(
+                ScriptInvocation::Txn(original_elect.clone()),
+                ScriptAction::TxnApplyThenError,
+            ),
             Case::Unavailable => connector.script().push(
-                ScriptInvocation::AnyConnect,
+                ScriptInvocation::Connect(0),
                 ScriptAction::ControlError(ControlError::Unavailable),
             ),
             Case::Deadline => connector.script().push(
-                ScriptInvocation::AnyRange,
+                ScriptInvocation::Range(meta_range),
                 ScriptAction::Delay(
-                    tokio::time::Instant::now() + Duration::from_secs(10),
+                    start + Duration::from_secs(10),
                     Box::new(ScriptAction::Delegate),
                 ),
             ),
             Case::LeaseUncertain => connector.script().push(
-                ScriptInvocation::AnyRenew,
+                ScriptInvocation::Renew(100),
                 ScriptAction::ControlError(ControlError::LeaseUncertain),
             ),
-            Case::LeaseLost => {
-                tokio::time::advance(Duration::from_secs(13)).await;
-            }
-            Case::NotLeader => {
-                let lease = model.lock().unwrap().current(&leader_key()).unwrap().lease;
-                model.lock().unwrap().expire(lease);
-            }
+            Case::LeaseLost | Case::NotLeader => {}
         }
-        let calls = connector.invocations().len();
-        let connects_before = connect_invocations(&connector);
+        let invocations = connector.invocations().len();
+        let connects = connect_invocations(&connector);
+        let txns = txn_invocations(&connector);
+        let grants = grant_invocations(&connector);
+        let renews = count_invocations(&connector, |i| matches!(i, ScriptInvocation::Renew(_)));
         let cancel = tokio_util::sync::CancellationToken::new();
-        let task = tokio::spawn({
-            let cancel = cancel.clone();
-            async move { coord.run(cancel).await }
-        });
-        let advance = if matches!(case, Case::Deadline) {
-            Duration::from_secs(11)
-        } else {
-            Duration::from_secs(3)
-        };
-        tokio::time::advance(advance).await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(!task.is_finished(), "run must continue on {case:?}");
-        let run_id = if matches!(case, Case::Ambiguous) {
-            "RUN-AmbiguousWrite"
-        } else {
-            match case {
-                Case::Conflict => "RUN-Conflict",
-                Case::SnapshotExpired => "RUN-SnapshotExpired",
-                Case::Unavailable => "RUN-Unavailable",
-                Case::Deadline => "RUN-Deadline",
-                Case::LeaseUncertain => "RUN-LeaseUncertain",
-                Case::LeaseLost => "RUN-LeaseLost",
-                Case::NotLeader => "RUN-NotLeader",
-                Case::Ambiguous => unreachable!(),
-            }
-        };
-        println!("\nD03_F6_CASE {run_id} PASS");
-        if matches!(case, Case::Deadline) {
-            connector.script().assert_done();
-            assert!(
-                connect_invocations(&connector) > connects_before,
-                "deadline run must start a fresh operation after the failed tick"
-            );
-            assert!(
-                connector.invocations().len() > calls + 1,
-                "deadline run must perform a subsequent operation"
-            );
+        let mut run = Box::pin(coord.run(cancel.clone()));
+        f6_poll_pending(run.as_mut()).await;
+        let expected_first_connects = connects + usize::from(!matches!(case, Case::LeaseLost));
+        let expected_first_txns = txns + usize::from(matches!(case, Case::Conflict | Case::Ambiguous));
+        let expected_first_grants = grants + usize::from(matches!(case, Case::Conflict | Case::Ambiguous));
+        assert_eq!(connect_invocations(&connector), expected_first_connects);
+        assert_eq!(txn_invocations(&connector), expected_first_txns);
+        assert_eq!(grant_invocations(&connector), expected_first_grants);
+        assert_eq!(
+            count_invocations(&connector, |i| matches!(i, ScriptInvocation::Renew(_))),
+            renews + usize::from(matches!(case, Case::LeaseUncertain))
+        );
+        if matches!(case, Case::LeaseLost) {
+            assert_eq!(connector.invocations().len(), invocations);
         }
+        if matches!(case, Case::Deadline) {
+            assert_eq!(model_image(&model.lock().unwrap()), before);
+            assert_eq!(connector.drops(), 0);
+            tokio::time::advance(Duration::from_secs(9)).await;
+            f6_poll_pending(run.as_mut()).await;
+            assert_eq!(connect_invocations(&connector), connects + 1);
+            assert_eq!(txn_invocations(&connector), txns);
+            assert_eq!(grant_invocations(&connector), grants);
+            assert_eq!(connector.drops(), 0);
+            tokio::time::advance(Duration::from_secs(1)).await;
+            f6_poll_pending(run.as_mut()).await;
+            assert_eq!(tokio::time::Instant::now(), start + Duration::from_secs(10));
+            assert_eq!(connector.drops(), 1);
+        } else {
+            assert_eq!(tokio::time::Instant::now(), start);
+        }
+        connector.script().assert_done();
+        assert_eq!(connect_invocations(&connector), expected_first_connects);
+        assert_eq!(txn_invocations(&connector), expected_first_txns);
+        assert_eq!(grant_invocations(&connector), expected_first_grants);
+        let first = model_image(&model.lock().unwrap());
+        match case {
+            Case::Conflict => {
+                let (spec, pre, external, reply) = connector.race_witness().expect("competing election");
+                assert_eq!(spec, original_elect);
+                assert_eq!(pre, before);
+                assert_eq!(external, first);
+                assert!(!reply.succeeded);
+                assert_delta_image(&before, &first, &f6_election_writes(1, 2, 101), &[]);
+            }
+            Case::SnapshotExpired => {
+                assert_eq!(first, model_image(&compacted));
+                assert_eq!(model.lock().unwrap().compact_floor, before.0 + 1);
+            }
+            Case::Ambiguous => {
+                assert_delta_image(&before, &first, &f6_election_writes(1, 1, 100), &[]);
+            }
+            _ => assert_eq!(first, before),
+        }
+        let first_invocations = connector.invocations().len();
+        tokio::time::advance(Duration::from_millis(999)).await;
+        f6_poll_pending(run.as_mut()).await;
+        assert_eq!(connector.invocations().len(), first_invocations);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        f6_poll_pending(run.as_mut()).await;
+        assert_eq!(connect_invocations(&connector), expected_first_connects + 1);
+        let next = model_image(&model.lock().unwrap());
+        let acquire = match case {
+            Case::SnapshotExpired | Case::Unavailable | Case::Deadline => Some((1, 100)),
+            Case::NotLeader => Some((2, 101)),
+            _ => None,
+        };
+        if let Some((term, lease)) = acquire {
+            assert_eq!(txn_invocations(&connector), expected_first_txns + 1);
+            assert_eq!(grant_invocations(&connector), expected_first_grants + 1);
+            assert_eq!(f4_last_spec(&connector), f6_election_spec(&first, term, 1, lease));
+            assert_delta_image(&first, &next, &f6_election_writes(term, 1, lease), &[]);
+        } else {
+            assert_eq!(txn_invocations(&connector), expected_first_txns);
+            assert_eq!(grant_invocations(&connector), expected_first_grants);
+            assert_eq!(next, first);
+        }
+        let after_next = connector.invocations().len();
         cancel.cancel();
-        let joined = tokio::time::timeout(Duration::from_secs(5), task)
-            .await
-            .expect("run join")
-            .expect("task");
-        assert!(joined.is_ok(), "transient {case:?} returns Ok on cancel");
+        assert_eq!(run.as_mut().await, Ok(()));
+        drop(run);
+        tokio::time::advance(Duration::from_secs(20)).await;
+        assert_eq!(connector.invocations().len(), after_next);
+        assert_eq!(
+            coord.configure_node(profile(1, 1, RoleMask::READER, 1, 0, 1)).await.unwrap_err(),
+            ControlError::NotLeader
+        );
+        assert_eq!(connector.invocations().len(), after_next);
+        assert_eq!(model_image(&model.lock().unwrap()), next);
+        println!("\nD03_F6_CASE {run_id} PASS");
     }
 
     // Fatal identity failure stops the loop once.
@@ -11549,83 +11649,87 @@ async fn d03_f5_ownership_resign_leave_register() {
 // F6 — bootstrap confirmation and pre-send typed failures.
 #[tokio::test(start_paused = true)]
 async fn d03_f6_bootstrap_confirmation_and_presend() {
-    // Pre-send Range failures: no Txn and the exact typed error.
     for (fault, expected, case) in [
         (KvFailure::PermissionDenied, ControlError::PermissionDenied, "B-presend-permission"),
         (KvFailure::Unavailable, ControlError::Unavailable, "B-presend-unavailable"),
         (KvFailure::Compacted, ControlError::SnapshotExpired, "B-presend-compacted"),
     ] {
         let (model, _seed) = model_with_catalog(1);
-        let connector = FakeConnector::new(model);
-        let txns = txn_invocations(&connector);
-        connector
-            .script()
-            .push(ScriptInvocation::AnyRange, ScriptAction::KvFailure(fault));
-        assert_eq!(
-            super::driver::bootstrap_with(&connector).await.unwrap_err(),
-            expected
+        let connector = FakeConnector::new(model.clone());
+        let before = model_image(&model.lock().unwrap());
+        connector.script().push(
+            ScriptInvocation::Range(RangeSpec::exact(meta_key(), None)),
+            ScriptAction::KvFailure(fault),
         );
-        assert_eq!(txn_invocations(&connector), txns, "no Txn before submit");
+        assert_eq!(super::driver::bootstrap_with(&connector).await.unwrap_err(), expected);
+        assert_eq!(txn_invocations(&connector), 0);
+        assert_eq!(connector.txn_calls(), 0);
+        assert_eq!(grant_invocations(&connector), 0);
+        assert_eq!(model_image(&model.lock().unwrap()), before);
         connector.script().assert_done();
         println!("\nD03_F6_CASE {case} PASS");
     }
     let (model, _seed) = model_with_catalog(1);
-    let connector = FakeConnector::new(model);
-    let txns = txn_invocations(&connector);
+    let connector = FakeConnector::new(model.clone());
+    let before = model_image(&model.lock().unwrap());
+    let d = deadline();
     connector.script().push(
-        ScriptInvocation::AnyRange,
-        ScriptAction::Delay(
-            tokio::time::Instant::now() + Duration::from_secs(10),
-            Box::new(ScriptAction::Delegate),
-        ),
+        ScriptInvocation::Range(RangeSpec::exact(meta_key(), None)),
+        ScriptAction::Delay(d, Box::new(ScriptAction::Delegate)),
     );
-    assert_eq!(
-        super::driver::bootstrap_with(&connector).await.unwrap_err(),
-        ControlError::Deadline
-    );
-    assert_eq!(txn_invocations(&connector), txns);
+    assert_eq!(super::driver::bootstrap_with(&connector).await.unwrap_err(), ControlError::Deadline);
+    assert_eq!(tokio::time::Instant::now(), d);
+    assert_eq!(txn_invocations(&connector), 0);
+    assert_eq!(connector.txn_calls(), 0);
+    assert_eq!(grant_invocations(&connector), 0);
+    assert_eq!(model_image(&model.lock().unwrap()), before);
     connector.script().assert_done();
     println!("\nD03_F6_CASE B-presend-deadline PASS");
 
-    // Committed bootstrap, then confirmation Range denied: AmbiguousWrite.
-    let (model, _seed) = model_with_catalog(1);
-    let connector = FakeConnector::new(model.clone());
-    connector
-        .script()
-        .push(ScriptInvocation::AnyTxn, ScriptAction::Delegate);
-    connector.script().push(
-        ScriptInvocation::AnyRange,
-        ScriptAction::KvFailure(KvFailure::PermissionDenied),
-    );
-    assert_eq!(
-        super::driver::bootstrap_with(&connector).await.unwrap_err(),
-        ControlError::AmbiguousWrite
-    );
-    assert!(model.lock().unwrap().current(&term_key()).is_some());
-    assert!(model.lock().unwrap().current(&state_key()).is_some());
-    connector.script().assert_done();
-    println!("\nD03_F6_CASE B-confirm-permission PASS");
-
-    // Committed bootstrap, confirmation delayed to the deadline: ambiguous.
-    let (model, _seed) = model_with_catalog(1);
-    let connector = FakeConnector::new(model.clone());
-    connector
-        .script()
-        .push(ScriptInvocation::AnyTxn, ScriptAction::Delegate);
-    connector.script().push(
-        ScriptInvocation::AnyRange,
-        ScriptAction::Delay(
-            tokio::time::Instant::now() + Duration::from_secs(10),
-            Box::new(ScriptAction::Delegate),
-        ),
-    );
-    assert_eq!(
-        super::driver::bootstrap_with(&connector).await.unwrap_err(),
-        ControlError::AmbiguousWrite
-    );
-    assert!(model.lock().unwrap().current(&term_key()).is_some());
-    connector.script().assert_done();
-    println!("\nD03_F6_CASE B-confirm-late PASS");
+    // Actual commit followed by failed confirmation, not a synthetic true reply.
+    for late in [false, true] {
+        let (model, _seed) = model_with_catalog(1);
+        let connector = FakeConnector::new(model.clone());
+        let before = model_image(&model.lock().unwrap());
+        let writes = [
+            (term_key(), qctl(1, NATIVE, &f4_u64b(0)), 0),
+            (state_key(), qctl(2, NATIVE, &[0; 18]), 0),
+        ];
+        let expected = f4_expected(
+            [
+                f4_guard_mv(&before, &meta_key()),
+                vec![ControlCompare::PrefixVersionZero(b"/quervant/v1/control/".to_vec())],
+            ].concat(),
+            &writes,
+            &[],
+        );
+        let d = deadline();
+        connector.script().push(ScriptInvocation::Txn(expected.clone()), ScriptAction::Delegate);
+        connector.script().push(
+            ScriptInvocation::Range(RangeSpec::exact(meta_key(), None)),
+            if late {
+                ScriptAction::Delay(d, Box::new(ScriptAction::Delegate))
+            } else {
+                ScriptAction::KvFailure(KvFailure::PermissionDenied)
+            },
+        );
+        assert_eq!(super::driver::bootstrap_with(&connector).await.unwrap_err(), ControlError::AmbiguousWrite);
+        if late {
+            assert_eq!(tokio::time::Instant::now(), d);
+        }
+        assert_eq!(txn_invocations(&connector), 1);
+        assert_eq!(connector.txn_calls(), 1);
+        assert_eq!(grant_invocations(&connector), 0);
+        assert_eq!(f4_last_spec(&connector), expected);
+        let after = model_image(&model.lock().unwrap());
+        assert_delta_image(&before, &after, &writes, &[]);
+        connector.script().assert_done();
+        assert!(snapshot_of(&connector, None, None).await.is_ok());
+        assert_eq!(model_image(&model.lock().unwrap()), after);
+        assert_eq!(txn_invocations(&connector), 1);
+        let case = if late { "B-confirm-late" } else { "B-confirm-permission" };
+        println!("\nD03_F6_CASE {case} PASS");
+    }
 }
 
 // F6 — prefix range admission and pinned header relations.
