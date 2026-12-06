@@ -8956,6 +8956,65 @@ async fn d03_f3_u09_guard_isolation_and_pinning() {
             }),
         ),
         (
+            "meta mod",
+            changed(pre.clone(), |model| {
+                let at = model.revision + 1;
+                model.revision = at;
+                model
+                    .data
+                    .get_mut(b"/quervant/v1/catalog/meta".as_slice())
+                    .unwrap()
+                    .last_mut()
+                    .unwrap()
+                    .mod_revision = at;
+            }),
+        ),
+        (
+            "term mod",
+            changed(pre.clone(), |model| {
+                let at = model.revision + 1;
+                model.revision = at;
+                model
+                    .data
+                    .get_mut(&term_key())
+                    .unwrap()
+                    .last_mut()
+                    .unwrap()
+                    .mod_revision = at;
+            }),
+        ),
+        (
+            "state value",
+            changed(pre.clone(), |model| {
+                let versions = model.data.get_mut(&state_key()).unwrap();
+                versions.last_mut().unwrap().value[12] ^= 0xff;
+            }),
+        ),
+        (
+            "leader value",
+            changed(pre.clone(), |model| {
+                let versions = model.data.get_mut(&leader_key()).unwrap();
+                versions.last_mut().unwrap().value[12] ^= 0xff;
+            }),
+        ),
+        (
+            "leader lease",
+            changed(pre.clone(), |model| {
+                let versions = model.data.get_mut(&leader_key()).unwrap();
+                versions.last_mut().unwrap().lease = 102;
+            }),
+        ),
+        (
+            "live lease",
+            changed(pre.clone(), |model| {
+                let versions = model
+                    .data
+                    .get_mut(&live_key(NodeId::new(1).unwrap()))
+                    .unwrap();
+                versions.last_mut().unwrap().lease = 102;
+            }),
+        ),
+        (
             "state mod",
             changed(pre.clone(), |model| {
                 let at = model.revision + 1;
@@ -9193,6 +9252,7 @@ async fn d03_f3_u01_run_actual_transient_paths() {
             }
         }
         let calls = connector.invocations().len();
+        let connects_before = connect_invocations(&connector);
         let cancel = tokio_util::sync::CancellationToken::new();
         let task = tokio::spawn({
             let cancel = cancel.clone();
@@ -9207,6 +9267,11 @@ async fn d03_f3_u01_run_actual_transient_paths() {
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!task.is_finished(), "run must continue on {case:?}");
         if matches!(case, Case::Deadline) {
+            connector.script().assert_done();
+            assert!(
+                connect_invocations(&connector) > connects_before,
+                "deadline run must start a fresh operation after the failed tick"
+            );
             assert!(
                 connector.invocations().len() > calls + 1,
                 "deadline run must perform a subsequent operation"
@@ -10065,6 +10130,23 @@ async fn d03_f4_run_fatal_variants() {
         raw.put_at(at, term_key(), term, 0);
     }
     expect_fatal(connector, ControlError::UnsupportedFormat).await;
+
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    bootstrap(&connector).await;
+    {
+        let mut raw = model.lock().unwrap();
+        let at = raw.revision + 1;
+        let term = codec::encode_term(&CID_BYTES, NATIVE, TermRecord { term: VERSION_CAP });
+        raw.put_at(at, term_key(), term, 0);
+        raw.data
+            .get_mut(&term_key())
+            .unwrap()
+            .last_mut()
+            .unwrap()
+            .version = (VERSION_CAP + 1) as i64;
+    }
+    expect_fatal(connector, ControlError::LimitExceeded).await;
 
     let (model, _seed) = model_with_catalog(1);
     let connector = FakeConnector::new(model.clone());

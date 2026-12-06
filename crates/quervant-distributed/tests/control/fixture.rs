@@ -1618,7 +1618,10 @@ impl OwnedDrain {
     async fn abort_and_join_before(&mut self, deadline: tokio::time::Instant) {
         if let Some(handle) = self.0.as_mut() {
             handle.abort();
-            if tokio::time::timeout_at(deadline, &mut *handle).await.is_ok() {
+            if tokio::time::timeout_at(deadline, &mut *handle)
+                .await
+                .is_ok()
+            {
                 let _completed = self.0.take();
             }
         }

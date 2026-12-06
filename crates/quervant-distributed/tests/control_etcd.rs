@@ -280,10 +280,7 @@ async fn renew_r06(
 
 type ReportTuple = (u64, u32, u64, u8, u64, [u8; 32]);
 
-fn live_report_body(
-    node: (u64, u64, u64, u64, u8),
-    report: ReportTuple,
-) -> Vec<u8> {
+fn live_report_body(node: (u64, u64, u64, u64, u8), report: ReportTuple) -> Vec<u8> {
     let (node, inc, lease, seq, roles) = node;
     let (index, shard, rev, phase, generation, digest) = report;
     let mut out = Vec::new();
@@ -1733,11 +1730,25 @@ async fn d03_r05_node_incarnation_schema_and_tombstone_reconcile() {
         if tokio::time::Instant::now() >= deadline {
             panic!("node live lease did not expire");
         }
+        let before_check = fixture
+            .root()
+            .snapshot(b"/quervant/v1/control/")
+            .await;
         let raw = fixture
             .root()
             .exact(b"/quervant/v1/control/nodes/0000000000000001/live")
             .await;
         if raw.is_none() {
+            let after_check = fixture
+                .root()
+                .snapshot(b"/quervant/v1/control/")
+                .await;
+            let live = b"/quervant/v1/control/nodes/0000000000000001/live".to_vec();
+            if before_check.records.contains_key(&live) {
+                assert_raw_delta(&before_check, &after_check, &[], &[live]);
+            } else {
+                assert_eq!(before_check, after_check, "expiry already observed");
+            }
             break;
         }
         match coord.tick().await {
@@ -2226,6 +2237,47 @@ async fn d03_r06_scoped_mtls_rbac_and_wrong_cluster() {
             Err(ControlError::Unavailable | ControlError::Deadline) => {}
             other => panic!("untrusted duplicate CN must fail closed: {other:?}"),
         }
+        // Mismatched cert/key is a local TLS-configuration negative: the raw
+        // constructor fails exactly at tls config, and the product maps that
+        // accepted CatalogError::InvalidInput to ControlError::CorruptMetadata.
+        let before_mismatch = fixture.root().snapshot(b"/quervant/v1/").await;
+        match control::fixture::RawClient::connect(
+            &fixture.pki.ca,
+            Some((&fixture.pki.coord_a.cert, &fixture.pki.coord_b.key)),
+            "localhost",
+            fixture.client_port_at(0),
+        )
+        .await
+        {
+            Err(label) if label == "tls config" => {}
+            Err(label) => panic!("mismatch raw stage wrong: {label}"),
+            Ok(_) => panic!("mismatch raw connect unexpectedly succeeded"),
+        }
+        let mismatch_config = EtcdCatalogConfig::new(
+            format!("https://127.0.0.1:{}", fixture.client_port_at(0)),
+            material(
+                &fixture.pki.coord_a.cert,
+                &fixture.pki.coord_b.key,
+                &fixture.pki.ca,
+                "localhost",
+            ),
+            ClusterId::from_bytes([0x21; 16]).unwrap(),
+            fixture.native(),
+        )
+        .unwrap();
+        let mut mismatch_reader =
+            ControlReader::new(ControlEndpoints::new(vec![mismatch_config]).unwrap());
+        match mismatch_reader.view().await {
+            Err(ControlError::CorruptMetadata) => {}
+            other => panic!("mismatch product stage wrong: {other:?}"),
+        }
+        let mut valid_observer = ControlReader::new(
+            fixture.endpoint_for_proxy(&fixture.pki.observer, fixture.client_port_at(0)),
+        );
+        assert!(valid_observer.view().await.is_ok());
+        let after_mismatch = fixture.root().snapshot(b"/quervant/v1/").await;
+        assert_eq!(before_mismatch, after_mismatch, "mismatch wrote nothing");
+
         renew_r06(&mut fixture, &mut coord, &mut node_a, &mut node_b, 1).await;
         let after_denials = fixture.root().snapshot(b"/quervant/v1/").await;
         assert_raw_scope(&before, &after_denials, &[], &[]);
