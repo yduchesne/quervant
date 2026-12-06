@@ -137,9 +137,13 @@ fn managed_alpha_body() -> Vec<u8> {
 }
 
 fn state_body(seq: u64, profiles: &[Vec<u8>], managed: Option<Vec<u8>>) -> Vec<u8> {
+    state_body_term(seq, 1, profiles, managed)
+}
+
+fn state_body_term(seq: u64, term: u64, profiles: &[Vec<u8>], managed: Option<Vec<u8>>) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&seq.to_be_bytes());
-    out.extend_from_slice(&1u64.to_be_bytes());
+    out.extend_from_slice(&term.to_be_bytes());
     out.push(u8::try_from(profiles.len()).unwrap());
     for profile in profiles {
         out.extend_from_slice(profile);
@@ -393,6 +397,52 @@ fn assert_raw_delta(
             panic!("raw delta mismatch at {}", String::from_utf8_lossy(key));
         }
     }
+}
+
+const TERM_KEY: &[u8] = b"/quervant/v1/control/term";
+const STATE_KEY: &[u8] = b"/quervant/v1/control/state";
+const LEADER_KEY: &[u8] = b"/quervant/v1/control/leader";
+
+fn assert_election_delta(
+    before: &control::fixture::RawSnapshot,
+    after: &control::fixture::RawSnapshot,
+    term: u64,
+    coord: u64,
+    old_lease: i64,
+) {
+    assert!(!before.records.contains_key(LEADER_KEY));
+    let lease = after.records.get(LEADER_KEY).expect("elected leader").lease;
+    assert!(lease > 0 && lease != old_lease);
+    assert_raw_delta(
+        before, after,
+        &[
+            (TERM_KEY.to_vec(), qctl_record(1, before.native_id, &term.to_be_bytes()), 0),
+            (LEADER_KEY.to_vec(), qctl_record(3, before.native_id, &[
+                term.to_be_bytes(), coord.to_be_bytes(), u64::try_from(lease).unwrap().to_be_bytes(),
+            ].concat()), lease),
+        ],
+        &[],
+    );
+}
+
+fn assert_expire_then_elect(
+    before: &control::fixture::RawSnapshot,
+    after: &control::fixture::RawSnapshot,
+    term: u64,
+    coord: u64,
+) {
+    let mut expired = before.clone();
+    let old = expired.records.remove(LEADER_KEY).expect("old leader");
+    assert!(old.lease > 0);
+    expired.revision += 1;
+    assert_election_delta(&expired, after, term, coord, old.lease);
+}
+
+fn durable_records(image: &control::fixture::RawSnapshot) -> std::collections::BTreeMap<Vec<u8>, control::fixture::RawRecord> {
+    image.records.iter().filter(|(key, _)| {
+        key.as_slice() != LEADER_KEY
+            && !(key.starts_with(b"/quervant/v1/control/nodes/") && key.ends_with(b"/live"))
+    }).map(|(key, record)| (key.clone(), record.clone())).collect()
 }
 
 fn raw_scope(
@@ -1598,16 +1648,26 @@ async fn d03_r03_client_partition_and_automatic_coordinator_failover() {
             .exact(b"/quervant/v1/control/leader")
             .await
             .unwrap();
-        let changed_state = control::fixture::qctl_state_with_mode(&state.value, 2);
+        assert_eq!(state.value, qctl_record(2, fixture.native(), &state_body(2,
+            &[profile_body(1, 1, 3, 2, 2, 1)], Some(managed_alpha_body()))));
+        let changed_state = qctl_record(2, fixture.native(), &state_body(3,
+            &[profile_body_mode(1, 1, 3, 2, 2, 1, 2)], Some(managed_alpha_body())));
+        assert_eq!(changed_state, control::fixture::qctl_state_with_mode(&state.value, 2));
         assert_ne!(
             changed_state, state.value,
             "stale CAS must change desired state"
         );
         let stale = stale_desired_cas(&meta, &term, &state, &leader, changed_state);
         let initial = fixture.root().snapshot(b"/quervant/v1/").await;
+        assert_eq!(initial.records.get(STATE_KEY), Some(&state));
+        assert_eq!(initial.records.get(TERM_KEY), Some(&term));
+        assert_eq!(initial.records.get(LEADER_KEY), Some(&leader));
+        assert_eq!(initial.records.get(META_KEY), Some(&meta));
+        assert!(!initial.records.keys().any(|key| key.starts_with(b"/quervant/v1/control/nodes/")));
 
         let mut b = coordinator(&fixture, &fixture.pki.coord_b, 2);
         assert!(matches!(b.tick().await.unwrap(), CoordinatorTick::Standby));
+        assert_eq!(initial, fixture.root().snapshot(b"/quervant/v1/").await);
         let cancel = tokio_util::sync::CancellationToken::new();
         let task = tokio::spawn({
             let cancel = cancel.clone();
@@ -1624,22 +1684,28 @@ async fn d03_r03_client_partition_and_automatic_coordinator_failover() {
         assert!(matches!(
             a.configure_node(profile(2, 2, RoleMask::READER, 1, 0, 1))
                 .await,
-            Err(ControlError::NotLeader | ControlError::LeaseLost)
+            Err(ControlError::NotLeader)
         ));
+        assert_eq!(fixture.root().exact(STATE_KEY).await, Some(state.clone()));
+        assert!(!owned.is_finished());
+        println!("\nD03_F6_CASE R03-old PASS");
         // Successor acquires exactly term 2.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         loop {
             if tokio::time::Instant::now() >= deadline {
                 panic!("successor did not acquire after partition");
             }
-            let view = view(&fixture, &fixture.pki.observer).await;
-            if let Some(leader) = view.leader()
-                && leader.term().get() == 2
-                && leader.coordinator_id().get() == 2
-            {
-                break;
+            let view = tokio::time::timeout_at(deadline, view(&fixture, &fixture.pki.observer))
+                .await.expect("successor view deadline");
+            assert!(tokio::time::Instant::now() < deadline);
+            if let Some(leader) = view.leader() {
+                assert!(leader.term().get() <= 2, "unexpected later term");
+                if leader.term().get() == 2 {
+                    assert_eq!(leader.coordinator_id().get(), 2);
+                    break;
+                }
             }
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::time::sleep(Duration::from_millis(200).min(deadline.saturating_duration_since(tokio::time::Instant::now()))).await;
         }
         let state_under_b = fixture
             .root()
@@ -1691,8 +1757,17 @@ async fn d03_r03_client_partition_and_automatic_coordinator_failover() {
             "catalog metadata unchanged"
         );
 
+        let elected = fixture.root().snapshot(b"/quervant/v1/").await;
+        assert_expire_then_elect(&initial, &elected, 2, 2);
+        println!("\nD03_F6_CASE R03-successor PASS");
+
         proxy.restore().await.expect("restore");
         assert!(matches!(a.tick().await.unwrap(), CoordinatorTick::Standby));
+        let restored = scoped.view().await.expect("restored scoped relay view");
+        let observed = restored.leader().expect("successor leader");
+        assert_eq!((observed.term().get(), observed.coordinator_id().get()), (2, 2));
+        assert_eq!(elected, fixture.root().snapshot(b"/quervant/v1/").await);
+        println!("\nD03_F6_CASE R03-restore PASS");
         let mut stale_client = fixture.raw_client(&fixture.pki.coord_a).await;
         let before_stale = fixture.root().snapshot(b"/quervant/v1/").await;
         let (succeeded, _) = stale_client.try_txn(stale).await.expect("stale txn");
@@ -1708,11 +1783,16 @@ async fn d03_r03_client_partition_and_automatic_coordinator_failover() {
             Err(ControlError::NotLeader | ControlError::LeaseLost)
         ));
 
+        assert_eq!(after_stale.records.get(STATE_KEY), Some(&state));
+        assert_eq!(after_stale, fixture.root().snapshot(b"/quervant/v1/").await);
+        println!("\nD03_F6_CASE R03-stale PASS");
+
         assert!(!owned.is_finished(), "run still active before cancellation");
         owned.stop().await.expect("R03 run join");
         proxy.stop().await.expect("proxy stop");
 
         fixture.finish().await;
+        println!("\nD03_F6_CASE R03-join PASS");
     })
     .await;
 }
@@ -1729,6 +1809,8 @@ async fn d03_r04_real_raft_member_failure_quorum_loss_and_recovery() {
     let index = bootstrap_d02(&fixture, 1).await;
     bootstrap_control_or_panic(&fixture).await;
 
+    let native = fixture.native();
+    let identities: Vec<_> = (0..3).map(|i| (fixture.member_id(i), fixture.member_pid(i), fixture.client_port_at(i))).collect();
     let leader_member = fixture.raft_leader().await;
     let leader_ordinal = fixture.ordinal_of(leader_member);
     let mut order = [0usize; 3];
@@ -1756,21 +1838,44 @@ async fn d03_r04_real_raft_member_failure_quorum_loss_and_recovery() {
         .await
         .unwrap();
 
+    assert_eq!(original_state.value, qctl_record(2, native, &state_body(2,
+        &[profile_body(1, 1, 3, 2, 2, 1)], Some(managed_alpha_body()))));
+    let original = fixture.root().snapshot(b"/quervant/v1/").await;
+    assert_eq!(original.records.get(STATE_KEY), Some(&original_state));
+    assert!(!original.records.keys().any(|key| key.starts_with(b"/quervant/v1/control/nodes/")));
+
     // Abruptly stop the actual Raft leader.
     fixture.stop_member(leader_ordinal).await;
     let new_leader = fixture.wait_agreed_leader(Duration::from_secs(30)).await;
     assert_ne!(new_leader, leader_member);
 
-    // The same handle loses its pinned failed endpoint and reacquires.
+    // The first failed-endpoint operation must precede any reacquisition.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    match tokio::time::timeout_at(deadline, coord.tick()).await.expect("first failed endpoint tick") {
+        Err(ControlError::Unavailable | ControlError::Deadline) => {}
+        Err(ControlError::LeaseLost) => {
+            let config = fixture.config_at(&fixture.pki.observer, fixture.client_port_at(leader_ordinal));
+            let mut failed_reader = ControlReader::new(ControlEndpoints::new(vec![config]).unwrap());
+            assert!(matches!(tokio::time::timeout_at(deadline, failed_reader.view()).await.expect("failed endpoint read"),
+                Err(ControlError::Unavailable | ControlError::Deadline)));
+        }
+        other => panic!("unexpected first failed endpoint result: {other:?}"),
+    }
+    assert!(tokio::time::Instant::now() < deadline);
+    assert_eq!(fixture.exact_retry(STATE_KEY, deadline.saturating_duration_since(tokio::time::Instant::now())).await, original_state);
+    println!("\nD03_F6_CASE R04-first PASS");
+
+    // The same handle loses its pinned failed endpoint and reacquires.
     loop {
         if tokio::time::Instant::now() >= deadline {
             panic!("coordinator did not reacquire after leader loss");
         }
-        match coord.tick().await {
+        let tick = tokio::time::timeout_at(deadline, coord.tick()).await.expect("recovery tick deadline");
+        assert!(tokio::time::Instant::now() < deadline);
+        match tick {
             Ok(CoordinatorTick::Acquired { term }) if term.get() == 2 => break,
             Ok(CoordinatorTick::Standby) => {
-                tokio::time::sleep(Duration::from_millis(250)).await;
+                tokio::time::sleep(Duration::from_millis(250).min(deadline.saturating_duration_since(tokio::time::Instant::now()))).await;
             }
             Err(
                 ControlError::Unavailable
@@ -1778,7 +1883,7 @@ async fn d03_r04_real_raft_member_failure_quorum_loss_and_recovery() {
                 | ControlError::LeaseUncertain
                 | ControlError::LeaseLost
                 | ControlError::NotLeader,
-            ) => tokio::time::sleep(Duration::from_millis(250)).await,
+            ) => tokio::time::sleep(Duration::from_millis(250).min(deadline.saturating_duration_since(tokio::time::Instant::now()))).await,
             other => panic!("unexpected leader-loss tick: {other:?}"),
         }
     }
@@ -1797,13 +1902,19 @@ async fn d03_r04_real_raft_member_failure_quorum_loss_and_recovery() {
             .try_into()
             .expect("term body width"),
     );
-    assert!(actual_term >= 2, "successor term advanced");
+    assert_eq!(actual_term, 2, "exact successor term");
     let term2_leader = fixture
         .exact_retry(b"/quervant/v1/control/leader", Duration::from_secs(30))
         .await;
-    assert!(actual_term >= 2, "successor term advanced");
+    assert_eq!(actual_term, 2, "exact successor term");
     assert!(term2_leader.lease > 0);
     assert_eq!(term2_leader.version, 1);
+
+    let term2_image = fixture.snapshot_retry(b"/quervant/v1/", Duration::from_secs(30)).await;
+    assert_expire_then_elect(&original, &term2_image, 2, 1);
+    assert!(matches!(coord.tick().await.unwrap(), CoordinatorTick::Stable { term } if term.get() == 2));
+    assert_eq!(term2_image, fixture.root().snapshot(b"/quervant/v1/").await);
+    println!("\nD03_F6_CASE R04-term2 PASS");
 
     // Stop one survivor, leaving exactly one member: no quorum.
     let survivors = fixture.live_ordinals();
@@ -1848,8 +1959,9 @@ async fn d03_r04_real_raft_member_failure_quorum_loss_and_recovery() {
         coord
             .configure_node(profile(2, 2, RoleMask::READER, 1, 0, 1))
             .await,
-        Err(ControlError::NotLeader | ControlError::LeaseLost)
+        Err(ControlError::NotLeader)
     ));
+    println!("\nD03_F6_CASE R04-survivor PASS");
 
     // Restore both stopped members and recover.
     fixture.restart_member(leader_ordinal).await;
@@ -1877,15 +1989,32 @@ async fn d03_r04_real_raft_member_failure_quorum_loss_and_recovery() {
         "durable term preserved across quorum loss"
     );
 
+    assert_eq!(fixture.native(), native);
+    for (i, (id, pid, port)) in identities.iter().copied().enumerate() {
+        assert_eq!(fixture.member_id(i), id);
+        assert_eq!(fixture.client_port_at(i), port);
+        if i == leader_ordinal || i == victim {
+            assert_ne!(fixture.member_pid(i), pid);
+        } else {
+            assert_eq!(fixture.member_pid(i), pid);
+        }
+    }
+    let restored = fixture.snapshot_retry(b"/quervant/v1/", Duration::from_secs(30)).await;
+    assert_eq!(durable_records(&restored), durable_records(&term2_image));
+    assert!(!restored.records.keys().any(|key| key.starts_with(b"/quervant/v1/control/nodes/")));
+    println!("\nD03_F6_CASE R04-restart PASS");
+
     let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
     loop {
         if tokio::time::Instant::now() >= deadline {
             panic!("coordinator did not recover after quorum restoration");
         }
-        match coord.tick().await {
+        let tick = tokio::time::timeout_at(deadline, coord.tick()).await.expect("recovery tick deadline");
+        assert!(tokio::time::Instant::now() < deadline);
+        match tick {
             Ok(CoordinatorTick::Acquired { term }) if term.get() == 3 => break,
             Ok(CoordinatorTick::Standby) => {
-                tokio::time::sleep(Duration::from_millis(250)).await;
+                tokio::time::sleep(Duration::from_millis(250).min(deadline.saturating_duration_since(tokio::time::Instant::now()))).await;
             }
             Err(
                 ControlError::Unavailable
@@ -1893,10 +2022,19 @@ async fn d03_r04_real_raft_member_failure_quorum_loss_and_recovery() {
                 | ControlError::LeaseUncertain
                 | ControlError::LeaseLost
                 | ControlError::NotLeader,
-            ) => tokio::time::sleep(Duration::from_millis(250)).await,
+            ) => tokio::time::sleep(Duration::from_millis(250).min(deadline.saturating_duration_since(tokio::time::Instant::now()))).await,
             other => panic!("unexpected recovery tick: {other:?}"),
         }
     }
+    let term3_image = fixture.root().snapshot(b"/quervant/v1/").await;
+    if restored.records.contains_key(LEADER_KEY) {
+        assert_expire_then_elect(&restored, &term3_image, 3, 1);
+    } else {
+        assert_election_delta(&restored, &term3_image, 3, 1, term2_leader.lease);
+    }
+    assert!(matches!(coord.tick().await.unwrap(), CoordinatorTick::Stable { term } if term.get() == 3));
+    assert_eq!(term3_image, fixture.root().snapshot(b"/quervant/v1/").await);
+    println!("\nD03_F6_CASE R04-term3 PASS");
     assert_eq!(
         coord
             .configure_node(profile(2, 2, RoleMask::READER, 1, 0, 1))
@@ -1910,6 +2048,11 @@ async fn d03_r04_real_raft_member_failure_quorum_loss_and_recovery() {
         .await
         .unwrap();
     assert!(recovered_state.mod_revision > term2_state.mod_revision);
+    let recovered = fixture.root().snapshot(b"/quervant/v1/").await;
+    assert_raw_delta(&term3_image, &recovered, &[(STATE_KEY.to_vec(),
+        qctl_record(2, native, &state_body_term(3, 3, &[profile_body(1, 1, 3, 2, 2, 1),
+            profile_body(2, 2, 1, 1, 0, 1)], Some(managed_alpha_body()))), 0)], &[]);
+    println!("\nD03_F6_CASE R04-write PASS");
 
     fixture.finish().await;
     }).await;
