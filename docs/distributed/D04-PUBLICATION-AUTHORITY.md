@@ -14,7 +14,7 @@ D03 and PRE-D04-TEST are merged. D04 adds no Search Node lifecycle (D05), distri
 
 | Component | Existing source and contract | Implication for D04 |
 |---|---|---|
-| ObjectStore | [contract.rs](../../crates/quervant-objectstore/src/contract.rs), [transfer.rs](../../crates/quervant-objectstore/src/transfer.rs), [capability.rs](../../crates/quervant-objectstore/src/capability.rs) | Preserve immutable object semantics, bounded transfers, capability checks and explicit caller-owned retries. Determine whether a separate revision-bearing pointer primitive is necessary. |
+| ObjectStore | [contract.rs](../../crates/quervant-objectstore/src/contract.rs), [transfer.rs](../../crates/quervant-objectstore/src/transfer.rs), [capability.rs](../../crates/quervant-objectstore/src/capability.rs) | Preserve immutable object semantics, bounded transfers, capability checks and explicit caller-owned retries. Add the approved revision-bearing conditional-update extension without changing the existing contract. |
 | S3 adapter | [s3.rs](../../crates/quervant-objectstore/src/s3.rs), [real RustFS tests](../../crates/quervant-objectstore/tests/pr13_s3_rustfs.rs) | Existing digest-based IfMatch captures an ETag with HEAD, validates the bytes through GET and performs conditional PUT. Existing concurrent replacement tests are a starting point, not proof of the stronger FP-002 contract. |
 | Standalone core publication | [publication.rs](../../crates/quervant-core/src/remote/publication.rs), [remote module](../../crates/quervant-core/src/remote/mod.rs), [CURRENT codec](../../crates/quervant-core/src/index/current.rs) | Stages immutable segments, mutation state and manifest, verifies dependencies and advances CURRENT last. Preserve standalone semantics while establishing a single distributed publication authority. |
 | Coordinator and catalog | [D02 catalog contract](D02-CATALOG-TOPOLOGY.md), [D03 control-plane contract](D03-COORDINATOR-PLACEMENT.md), [driver.rs](../../crates/quervant-distributed/src/control/driver.rs) | Reuse stable shard identity, incarnation, term/lease leadership and fenced desired-state transactions. D03 does not allocate writer grants or install ObjectStore ownership. |
@@ -61,9 +61,44 @@ These are design topics, not a test inventory or an execution checklist. Resolve
 
 ### Storage conditional-update semantics (D04-A)
 
-- Determine the exact observed revision/token representation, how bytes and token are obtained consistently, and whether the existing digest/ETag conditional replacement contract can be reused or needs a distinct pointer interface.
-- Define initial creation, conflict, transport uncertainty, read-after-write reconciliation, monotonic logical revision and ABA prevention, including delete/recreate and restore assumptions.
-- Identify the provider behaviors and supported configurations that must be tested against actual RustFS before dependent operations can be enabled. An ETag is not a content digest or automatically a monotonic version.
+**Architecture direction: approved.** Exact Rust method signatures, token construction and error representations remain subject to detailed design approval. Actual provider support must be established by D04-A; no stronger capability is presumed from the existing standalone conditional-replacement tests.
+
+#### Separate three identities
+
+| Identity | Meaning |
+|---|---|
+| Content digest | Byte-level content identity and integrity; retain the existing ContentDigest abstraction. |
+| ObjectVersion | Opaque, provider-neutral storage conditional-update token associated with the appropriate namespace and object key. For S3-compatible storage it encapsulates the ETag from the same GET response as the bytes. For the in-memory adapter it may use an internally allocated version. |
+| Logical pointer revision | Durable application-level u64 counter in the FP-002 pointer record; not a provider token, digest, ownership epoch, recovery generation or committed generation. |
+
+Retain ObjectStore as the authoritative storage system. Preserve the existing ObjectStore trait and standalone core behavior. Introduce a narrow provider-neutral ConditionalObjectStore extension trait for mutable conditional-update objects, with coherent versioned reads, atomic absent-object creation and exact-token compare-and-swap. The versioned observation contains bytes and their associated ObjectVersion. Implement the extension for the existing in-memory and S3 adapters in D04-A. No cluster dependency is introduced into ObjectStore or core.
+
+#### Conditional-update protocol
+
+1. Read the pointer bytes and the corresponding storage version in one coherent observation. For S3, take the ETag from the same GET response, not a separately observed HEAD.
+2. Publication Authority validates the requested transition against those bytes and constructs the next legal pointer image.
+3. Submit a provider-enforced atomic conditional write using exactly that observed version. Do not implicitly refresh the expected token within compare-and-swap. The successful conditional write is the linearization point.
+4. A definitive conflict requires a fresh observation and semantic revalidation; never blindly retry a stale replacement image using a refreshed token.
+
+The existing digest-based PutPrecondition::IfMatch remains unchanged for its current users. It is not, by itself, the new FP-002 exact-observation contract. An unqualified endpoint must not advertise or use the required stronger capability.
+
+#### ABA and pointer lifetime
+
+D04-C shall encode a durable logical pointer revision as a u64. Every successful state-changing transition advances it by exactly one using checked arithmetic; exhaustion fails closed. No-op operations do not rewrite the pointer. Ownership installation and recovery-generation advancement do not reset the revision. The authority pointer cannot be deleted and recreated during normal operation, and recovery cannot restore an older pointer image over the current authoritative pointer.
+
+Consequently legal pointer transitions cannot recreate an earlier byte representation merely by returning other logical fields to prior values. This is an application-level invariant combined with qualified provider conditional-update semantics, not a claim that arbitrary storage objects or content-dependent ETags are intrinsically ABA-free. A provider that cannot reliably reject obsolete tokens for distinct legal pointer images is not admissible. Out-of-band pointer rollback, deletion/recreation and compromised authority credentials are not supported normal-operation transitions.
+
+#### Write outcomes and uncertainty
+
+The conditional write contract must distinguish confirmed application, definitive conditional conflict, definitive rejection without application, and unknown outcome after possible submission. The storage adapter performs no implicit retries; reconciliation and bounded retry policy belong to Publication Authority.
+
+A lost response is not a confirmed abort. Re-read the authoritative pointer: an exact intended transition can establish success, while an unchanged base may remain uncertain if the original request can still complete. A different subsequent transition or unreadable pointer requires further reconciliation; a higher generation alone is not evidence that the requested operation succeeded. The precise operation identity and reconciliation rules belong to D04-E/G. Preserve dependencies and never acknowledge DURABLE without authoritative confirmation.
+
+#### Implementation prerequisites and boundaries
+
+D04-A owns the extension trait, storage version representation and versioned-object contract, in-memory/S3 adapter implementation, ordinary Rust conformance tests and actual RustFS tests for coherent observations, atomic absent creation, competing replacements, stale-token rejection, read-after-write visibility and uncertain response behavior. Exercise conditional updates with distinct monotonic revision-bearing values representative of legal pointer transitions. D04-C owns the actual pointer codec, revision progression, exhaustion, no-op and recovery invariants. D04-B owns provider-side access restrictions that prevent bypass, rollback or deletion by node credentials.
+
+Do not claim provider qualification based on an ETag assumption or the prior standalone tests. If the required behavior is not established on the supported provider configuration, stop dependent work and return the architectural decision to the maintainer. D04-A does not change core or Distributed runtime behavior.
 
 ### Credential and service isolation (D04-B)
 

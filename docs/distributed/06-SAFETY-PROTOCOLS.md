@@ -4,7 +4,7 @@
 
 ## Common assumptions
 
-- The authoritative per-shard publication pointer supports linearizable atomic conditional updates against an exact revision, with read-after-write reconciliation and no undetected ABA.
+- The authoritative per-shard publication pointer supports linearizable atomic conditional updates against an exact revision, with read-after-write reconciliation and no undetected ABA. The approved D04 storage design in [Publication Authority architecture](D04-PUBLICATION-AUTHORITY.md#storage-conditional-update-semantics-d04-a) distinguishes content digests, opaque provider storage tokens and a checked monotonic logical pointer revision. Required provider behavior remains unverified until D04-A passes its executable real-service tests.
 - ObjectStore immutable dependency writes are durable/visible before pointer publication.
 - etcd provides linearizable transactions, revisioned durable metadata, leases and leader-fenced control-plane writes; etcd and ObjectStore do **not** share a transaction.
 - All authoritative pointer writes pass through a trusted Publication Authority boundary with enforced storage credentials; Search Nodes cannot directly overwrite the pointer.
