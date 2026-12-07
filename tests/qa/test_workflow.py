@@ -338,11 +338,25 @@ class StandardWorkflowContractTests(unittest.TestCase):
         self.assertIn("QUERVANT_RUSTFS_ACCESS_KEY", runner)
         self.assertIn("QUERVANT_RUSTFS_SECRET_KEY", runner)
         self.assertIn("compose -p \"$project\"", runner)
+        # The no-argument command remains the complete D04 runner and executes
+        # both the D04-A conditional and D04-B credential suites serially.
+        self.assertIn('readonly CONDITIONAL_TARGET="d04_conditional_rustfs"', runner)
+        self.assertIn('readonly CREDENTIAL_TARGET="d04_credentials_rustfs"', runner)
+        self.assertIn('run_target "$CONDITIONAL_TARGET"', runner)
+        self.assertIn('run_target "$CREDENTIAL_TARGET"', runner)
         self.assertIn(
             "cargo test --locked -p quervant-objectstore --features s3 "
-            "--test \"$TEST_TARGET\" -- --ignored --test-threads=1",
+            '--test "$target" -- \\\n    --ignored --test-threads=1 "$@"',
             runner,
         )
+        # A focused development mode selects only R1 from the credential suite.
+        self.assertIn("--credential-smoke)", runner)
+        self.assertIn(
+            'readonly SMOKE_FILTER="r01_authority_pointer_and_absence"', runner
+        )
+        self.assertIn('run_target "$CREDENTIAL_TARGET" "$SMOKE_FILTER"', runner)
+        # Readiness must require an authenticated request, not only /health.
+        self.assertIn('curl --config "$readiness_config"', runner)
         checked = subprocess.run(
             ["bash", "-n", str(ROOT / "tests" / "rustfs" / "run-d04.sh")],
             capture_output=True,

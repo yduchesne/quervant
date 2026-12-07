@@ -45,6 +45,11 @@ tokio = { version = "1.47", optional = true, default-features = false, features 
 ] }
 
 [dev-dependencies]
+# Test-only Content-MD5 for the S3 multi-object delete request. This is an
+# audited RustCrypto hash implementation, not a custom primitive (AGENTS.md).
+md-5 = "0.10"
+# Test-only structural comparison of IAM policy documents.
+serde_json = "1"
 tokio = { version = "1.47", features = [
     "io-util",
     "macros",

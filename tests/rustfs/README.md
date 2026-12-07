@@ -44,6 +44,45 @@ No architecture, Codegrinder roadmap or workflow-state change is implied.
 Previously recorded benchmark and acceptance results retain their original
 provider identities. New acceptance is against the 1.0.7 image above.
 
+## D04 fail-closed acceptance runner
+
+`run-d04.sh` is the mandatory real-provider D04 entry point. It is not a
+startup-only scaffold and it never treats missing infrastructure as SKIP:
+
+```sh
+# Complete D04 acceptance: D04-A conditional updates plus D04-B credentials.
+bash tests/rustfs/run-d04.sh
+
+# Focused D04-B development run (R1 only) with the same service setup.
+bash tests/rustfs/run-d04.sh --credential-smoke
+```
+
+It preserves the five-variable all-or-none `QUERVANT_RUSTFS_*` external-service
+contract, starts the digest-pinned compose fixture in a unique owned project
+when no external service is supplied, requires both `/health` and an
+authenticated S3 request before running tests (RustFS can report liveness
+before storage/IAM quorum is ready), runs each Cargo target serially, propagates
+either exit status and removes only its own project/volume.
+
+D04-B's `d04_credentials_rustfs` target provisions one disposable bucket, a
+second owned probe bucket, three unique IAM users and three uniquely named
+identity policies (Publication Authority, Writer, Reader) through the
+`/rustfs/admin/v3` API. Policies are explicit `Allow` only and grant exactly
+the canonical fixture authority/data prefixes: Authority conditionally
+creates/CASes `authority/CURRENT` and create-only writes intent/history; Writer
+create-only writes manifests/segments/state; Reader reads CURRENT and data. No
+policy grants `ListBucket`, deletion, copy, version, tagging, ACL, bucket
+policy, IAM, STS or admin actions. Every permitted write requires an absent
+`x-amz-copy-source` and the create-only `If-None-Match` condition (Authority may
+also use exact-token `If-Match` on CURRENT). The suite removes only the owned
+users, policies and buckets. Root credentials are fixture-only.
+
+Negative probes use signed raw S3 requests (`curl --aws-sigv4`) so a cooperative
+adapter cannot hide a provider-policy defect; allowed operations use the
+production adapters. Each denial is followed by an independent root re-read of
+the exact bytes/ETag, and attempted creations are proven absent. See
+[`docs/TESTING.md`](../../docs/TESTING.md) for R1–R7 and the invariant mapping.
+
 ## Running
 
 ```sh

@@ -159,6 +159,22 @@ The runner uses a complete supplied `QUERVANT_RUSTFS_*` service without deleting
 
 The objectstore all-feature line-coverage gate is the ordinary roadmap command `cargo llvm-cov --locked -p quervant-objectstore --all-targets --all-features --no-cfg-coverage --fail-under-lines 85`. It is met by the service-free suites: the fake/contract tests plus `crates/quervant-objectstore/tests/d04_s3_wire.rs`, which drives the real SDK against a bounded scripted loopback endpoint and therefore exercises the production adapter without a provider. `bash tests/rustfs/run-d04.sh` separately qualifies the pinned real RustFS service. `--include-ignored` is not a substitute for the roadmap coverage check and is not used to satisfy it; the wire fixture is a deterministic adapter boundary, not provider qualification. This does not weaken the 85% floor or the separate real-service runner.
 
+## D04-B storage credential isolation evidence
+
+D04-B qualifies provider-enforced principal separation on the pinned single-instance RustFS 1.0.7 image. It adds test fixtures and executable provider tests only; it does not add a production credential, grant, key-constructor or GC path.
+
+| Evidence | Command |
+|---|---|
+| Fixture policy shape (ordinary, non-ignored) | `cargo test --locked -p quervant-objectstore --features s3 --test d04_credentials_rustfs u0` |
+| Explicit real-RustFS credential isolation R1–R7 | `bash tests/rustfs/run-d04.sh` (runs D04-A and D04-B serially) |
+| Focused D04-B R1 development run | `bash tests/rustfs/run-d04.sh --credential-smoke` |
+
+The real suite provisions one disposable bucket plus a second owned probe bucket, three unique IAM users and three uniquely named identity policies through the provider administration API, then removes only those resources. Root credentials are fixture-only and are used for provisioning, independent verification and cleanup; they never enter an application store, grant, pointer or log. Positive controls use the production `S3ObjectStore`/`ConditionalObjectStore`; negative authorization probes use signed raw S3 REST calls (`curl --aws-sigv4`) so the adapter cannot mask a provider-policy defect. Every denial is followed by an independent root re-read of exact bytes and ETag/version; attempted creations are proven absent.
+
+A provider that cannot enforce the approved create-only/pointer/isolation policy is a STOP, not permission to relax the policy, use root at runtime, add a trusted promotion fallback or substitute client-side checks. The suite's only deliberate provider-behavior note is that a preconditioned multipart upload is an alternate create path whose completion re-evaluates `If-None-Match`; the tests prove it cannot replace an occupied protected object.
+
+The new target is `#[ignore]`d in ordinary Cargo runs and is selected exactly once by the `rustfs` CI job through `bash tests/rustfs/run-d04.sh`. It does not satisfy or replace the objectstore all-feature line-coverage gate, which remains the ordinary service-free `cargo llvm-cov --locked -p quervant-objectstore --all-targets --all-features --no-cfg-coverage --fail-under-lines 85`. Local success of R1–R7 is fixture evidence for the pinned provider; it does not establish production readiness, credential rotation, multi-node RustFS behavior, destructive GC, or completion of FP-002/GC-002.
+
 ## Milestones and preservation
 
 PRE-D04-TEST replaces the D02/D03 log-validation gates with direct Rust assertions. The existing CI job `etcd-catalog` invokes `bash tests/etcd/run.sh` for both real suites and propagates Cargo exit status. Use `bash tests/distributed/run.sh` locally when a complete ordinary-plus-real run without coverage is needed. For coverage, run the applicable ordinary package under `cargo llvm-cov` and run the real-etcd script separately; do not repeat an equivalent ordinary suite.

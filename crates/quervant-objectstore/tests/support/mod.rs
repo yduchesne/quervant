@@ -12,6 +12,9 @@
 
 #![allow(dead_code)]
 
+pub mod credentials;
+pub mod rustfs_fixture;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

@@ -1,23 +1,43 @@
 #!/usr/bin/env bash
 #
-# D04-A fail-closed real-RustFS runner.
+# D04 fail-closed real-RustFS runner.
 #
-# Uses a complete externally supplied QUERVANT_RUSTFS_* configuration without
-# owning or deleting that service. Otherwise starts the existing digest-pinned
-# RustFS 1.0.7 compose fixture under a unique project, exports disposable
-# credentials and removes only its own project/volume. Missing infrastructure or
-# a failed test is a non-zero failure, never a SKIP-success.
+# Runs the D04-A conditional-update suite and the D04-B provider-enforced
+# credential-isolation suite against a complete externally supplied
+# QUERVANT_RUSTFS_* configuration without owning or deleting that service.
+# Otherwise starts the existing digest-pinned RustFS 1.0.7 compose fixture
+# under a unique project, exports disposable root credentials and removes only
+# its own project/volume. Missing infrastructure or a failed test is a non-zero
+# failure, never a SKIP-success.
+#
+# Usage:
+#   tests/rustfs/run-d04.sh                    complete D04 acceptance
+#   tests/rustfs/run-d04.sh --credential-smoke D04-B r01 only (development)
 set -euo pipefail
 
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly COMPOSE_FILE="${SCRIPT_DIR}/compose.yaml"
-readonly TEST_TARGET="d04_conditional_rustfs"
+readonly CONDITIONAL_TARGET="d04_conditional_rustfs"
+readonly CREDENTIAL_TARGET="d04_credentials_rustfs"
+readonly SMOKE_FILTER="r01_authority_pointer_and_absence"
 
 log() { printf '[rustfs-d04] %s\n' "$*"; }
 fail() {
   printf '[rustfs-d04] ERROR: %s\n' "$*" >&2
   exit 1
 }
+
+case "${1:-}" in
+  "")
+    mode="full"
+    ;;
+  --credential-smoke)
+    mode="credential-smoke"
+    ;;
+  *)
+    fail "usage: $0 [--credential-smoke]"
+    ;;
+esac
 
 required_env=(
   QUERVANT_RUSTFS_ENDPOINT
@@ -40,8 +60,12 @@ done
 owned_project=0
 runtime=""
 project=""
+readiness_config=""
 
 cleanup() {
+  if [[ -n "$readiness_config" ]]; then
+    rm -f "$readiness_config"
+  fi
   if [[ "$owned_project" == "1" && -n "$runtime" && -n "$project" ]]; then
     log "stopping and removing only the owned RustFS project ${project}"
     "$runtime" compose -p "$project" -f "$COMPOSE_FILE" down -v --remove-orphans >/dev/null 2>&1 || true
@@ -78,29 +102,64 @@ if [[ "$present" -eq 0 ]]; then
 
   log "starting digest-pinned RustFS fixture in project ${project} on port ${port}"
   "$runtime" compose -p "$project" -f "$COMPOSE_FILE" up -d
-
-  log "waiting for the S3 API health endpoint"
-  healthy=0
-  for _ in $(seq 1 90); do
-    if curl -fsS "${QUERVANT_RUSTFS_ENDPOINT}/health" >/dev/null 2>&1; then
-      healthy=1
-      break
-    fi
-    sleep 1
-  done
-  if [[ "$healthy" != "1" ]]; then
-    fail "owned RustFS fixture did not become healthy at ${QUERVANT_RUSTFS_ENDPOINT}/health"
-  fi
 else
   log "using the supplied external RustFS service without owning or deleting it"
+fi
+
+# Credentials must never appear on a command line, so the signed readiness
+# probe reads them from a mode-0600 temporary curl config.
+readiness_config="$(umask 077 && mktemp)"
+curl_escape() {
+  local value="$1"
+  value="${value//\\/\\\\}"
+  value="${value//\"/\\\"}"
+  printf '%s' "$value"
+}
+printf 'silent\nshow-error\nmax-time = 5\nretry = 0\nuser = "%s"\naws-sigv4 = "%s"\nurl = "%s/"\n' \
+  "$(curl_escape "${QUERVANT_RUSTFS_ACCESS_KEY}:${QUERVANT_RUSTFS_SECRET_KEY}")" \
+  "$(curl_escape "aws:amz:${QUERVANT_RUSTFS_REGION}:s3")" \
+  "$(curl_escape "${QUERVANT_RUSTFS_ENDPOINT}")" > "$readiness_config"
+
+log "waiting for the S3 API health and authenticated readiness"
+ready=0
+for _ in $(seq 1 90); do
+  # `/health` can report liveness before storage/IAM quorum is available, so an
+  # authenticated request must also succeed before tests may interpret denials.
+  if curl -fsS "${QUERVANT_RUSTFS_ENDPOINT}/health" >/dev/null 2>&1 \
+    && curl --config "$readiness_config" >/dev/null 2>&1; then
+    ready=1
+    break
+  fi
+  sleep 1
+done
+if [[ "$ready" != "1" ]]; then
+  fail "RustFS did not reach authenticated readiness at ${QUERVANT_RUSTFS_ENDPOINT}"
 fi
 
 if [[ ! -d "${SCRIPT_DIR}/../../crates/quervant-objectstore" ]]; then
   fail "objectstore test sources are unavailable"
 fi
 
-log "running ${TEST_TARGET} serially against ${QUERVANT_RUSTFS_ENDPOINT}"
-if ! cargo test --locked -p quervant-objectstore --features s3 --test "$TEST_TARGET" -- --ignored --test-threads=1; then
-  fail "${TEST_TARGET} failed"
+run_target() {
+  local target="$1"
+  shift
+  log "running ${target} serially against ${QUERVANT_RUSTFS_ENDPOINT}"
+  cargo test --locked -p quervant-objectstore --features s3 --test "$target" -- \
+    --ignored --test-threads=1 "$@"
+}
+
+if [[ "$mode" == "credential-smoke" ]]; then
+  if ! run_target "$CREDENTIAL_TARGET" "$SMOKE_FILTER"; then
+    fail "${CREDENTIAL_TARGET} ${SMOKE_FILTER} failed"
+  fi
+  log "D04-B credential smoke passed"
+  exit 0
 fi
-log "D04 conditional-update real-RustFS acceptance passed"
+
+if ! run_target "$CONDITIONAL_TARGET"; then
+  fail "${CONDITIONAL_TARGET} failed"
+fi
+if ! run_target "$CREDENTIAL_TARGET"; then
+  fail "${CREDENTIAL_TARGET} failed"
+fi
+log "D04 conditional-update and credential-isolation real-RustFS acceptance passed"

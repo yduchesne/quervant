@@ -664,3 +664,67 @@ With a complete `QUERVANT_RUSTFS_ENDPOINT`, `QUERVANT_RUSTFS_REGION`, `QUERVANT_
 The real-provider suite asserts provider behavior rather than adapter bookkeeping. Token-binding cases obtain and use one token through a single proxy endpoint so only the key, or the logical prefix, differs, and require a typed rejection with zero preflight conditional PUTs. Competing strict creates and competing exact-token replacements require exactly one confirmed winner and one definitive conflict in every unfaulted iteration, read the winner's literal revision bytes back authoritatively before any later write, and then require the stale original token to conflict. The separately fault-injected case remains the only place where an unresolved outcome is expected.
 
 The S3/RustFS acceptance tests remain ignored in ordinary Cargo runs. The objectstore all-feature line-coverage gate is the ordinary roadmap command `cargo llvm-cov --locked -p quervant-objectstore --all-targets --all-features --no-cfg-coverage --fail-under-lines 85`, which executes the service-free contract and wire suites and therefore exercises the production adapter without a provider. `--include-ignored` is not a substitute for that check, and the wire fixture does not substitute for `bash tests/rustfs/run-d04.sh`, which separately qualifies the pinned real RustFS service.
+
+## D04-B storage credential isolation
+
+D04-B qualifies **provider-enforced** authority/data separation on the pinned RustFS 1.0.7 image. It adds test-fixture IAM policies and executable provider tests only; it introduces no production storage API, key constructor, credential broker, rotation mechanism, dynamic grant management or remote GC. Production key constructors remain D04-C/F/G1 work, grant/installation/publication admission remains D04-D/E/G2, and destructive retention remains D14.
+
+### Fixture principals and canonical addressing
+
+One disposable bucket holds two shards in one cluster and one shard in a second cluster, plus a second owned bucket for cross-bucket probes. Keys use the fixture-only canonical shape:
+
+```text
+quervant/v1/clusters/<32 hex cluster>/indexes/<16 hex index>/shards/<8 hex ordinal>/
+  authority/CURRENT
+  authority/intents/g-<16 hex generation>-<32 hex publication-id>.intent
+  authority/history/g-<16 hex generation>.commit
+  data/index/manifests/<immutable name>
+  data/index/segments/<immutable name>
+  data/index/state/<immutable name>
+```
+
+Three independently attached identity policies (`Version: 2012-10-17`, explicit `Allow` only, default deny) are installed for three non-root users:
+
+| Principal | Reads | Writes |
+|---|---|---|
+| Publication Authority | CURRENT, intent/history, manifests/segments/state | CURRENT create-only or exact-token `If-Match`; intent/history create-only |
+| Writer | CURRENT, manifests/segments/state | manifests/segments/state create-only |
+| Reader | CURRENT, manifests/segments/state | none |
+
+Every permitted `PutObject` requires an absent `x-amz-copy-source` and either `StringEquals(s3:if-none-match, "*")` with absent `s3:if-match`, or (CURRENT only) present `s3:if-match` with absent `s3:if-none-match`. No policy grants `ListBucket`, deletion, version mutation, tagging, ACL, bucket versioning/lifecycle/policy, IAM/STS or admin actions. Because GET on an absent permitted key returns `NoSuchKey` without `ListBucket`, no listing privilege is granted at all; every list attempt, including one scoped to a permitted prefix, is denied.
+
+The test-only policy builder and canonical addressing live in `crates/quervant-objectstore/tests/support/credentials.rs`. The disposable fixture (bucket, users, policies, signed raw requests, owned cleanup) lives in `tests/support/rustfs_fixture.rs`. `curl --aws-sigv4` signs every raw request; credentials are read from a mode-0600 temporary config, requests are bounded to ten seconds, and retries are disabled. No request-signing or other cryptographic primitive is implemented by the tests.
+
+### Oracle and scope
+
+Positive controls use the production `S3ObjectStore` and `ConditionalObjectStore` with the scoped credentials. Negative authorization probes use signed raw S3 REST calls, so a cooperative adapter cannot mask a provider-policy defect. Each denial is classified from the provider's direct response (`403 AccessDenied`) and followed by an independent root re-read of the exact bytes and ETag/version; an attempted creation is proven absent with root. A `412 PreconditionFailed` on a permitted conditional request is reported as a provider precondition conflict, not an IAM denial. Root credentials are used only for provisioning, independent verification and cleanup; they never enter an application store, grant, pointer or log.
+
+The ordinary (non-ignored) `u01`/`u02` tests parse every generated policy and compare it with an independent literal permission table, and reject broad (`s3:*`, `admin:*`), delete, list, metadata, copy-source or unconstrained-condition grants. They validate fixture intent only; they are not provider acceptance.
+
+The `#[ignore]`d real-provider tests are in `crates/quervant-objectstore/tests/d04_credentials_rustfs.rs`:
+
+| ID | Invariant | Coverage |
+|---|---|---|
+| R1 | I1 | Authority strict create/coherent read/exact-token CAS of CURRENT; node create/`If-Match`/unconditional PUT, Authority unconditional and conflicting-conditional PUT, and all-principal DELETE are denied with unchanged bytes/version; repeated strict create is a 412 |
+| R2 | I2 | Authority-only intent/history read and create-only write; node read/write/delete denied; Authority overwrite, copy, multipart and delete attempts denied; repeated and competing strict creates have one winner and one conflict |
+| R3 | I3 | Writer-only create-only manifest/segment/state uploads; Authority/Reader writes denied; unconditional, `If-Match` and delete attempts denied; repeated/competing creates have one winner |
+| R4 | I4 | Each role reaches its permitted keys; sibling shard, second cluster, second bucket and every list prefix (including permitted and empty prefixes) are denied with sentinels unchanged |
+| R5 | I5 | Present bytes/token are coherent and the token is shown to be the provider ETag; absent permitted keys are `NotFound`/`NoSuchKey`; forbidden absent keys, proxied denials, malformed replies and timeouts are typed failures, never absence |
+| R6 | I6 | Root creates/reads policies and users; every application principal is denied signed user/policy/attachment/bucket-policy mutations and root confirms IAM and bucket-policy state unchanged |
+| R7 | I7 | CopyObject (absent/present pointer or data), multipart initiation/completion (including precondition races), batch/version delete, tagging, ACL, bucket versioning/lifecycle, conflicting conditional headers, unconditional writes and encoded/relative path variants cannot change or remove protected bytes |
+
+R7 and R2 record one deliberate provider behavior: a multipart upload initiated with the create-only precondition is an alternate create path, but the provider enforces `If-None-Match` against the destination. An already-occupied name is rejected at initiation (412); a name occupied after initiation is rejected at completion (412). Completion without the precondition is denied. The suite therefore demonstrates that multipart cannot replace an existing protected object, not merely that an incomplete upload was left uncompleted.
+
+### Runner
+
+```sh
+# Complete D04 acceptance: D04-A conditional + D04-B credentials, serially.
+bash tests/rustfs/run-d04.sh
+
+# Focused development: D04-B R1 only, with the same owned/external service setup.
+bash tests/rustfs/run-d04.sh --credential-smoke
+```
+
+The five-variable all-or-none `QUERVANT_RUSTFS_*` contract, unique digest-pinned compose project, authenticated readiness wait and owned-project cleanup are unchanged. After `/health` succeeds, the runner also requires a signed request to succeed because RustFS can report liveness before storage/IAM quorum is ready. Missing infrastructure, an unhealthy fixture or either failing Cargo target is a non-zero failure, never a SKIP-success. The hosted `rustfs` job invokes `bash tests/rustfs/run-d04.sh` once, so the extended runner also extends hosted coverage without a duplicate job or trigger.
+
+The credential suite is `#[ignore]`d in ordinary Cargo runs and does not affect the objectstore all-feature line-coverage gate, which remains the ordinary service-free `cargo llvm-cov` command. Local success of R1–R7 against the pinned image qualifies this fixture configuration only: it does not assert production readiness, multi-node RustFS behavior, credential rotation, malicious valid-content uploads, destructive GC, or completion of FP-002/GC-002.

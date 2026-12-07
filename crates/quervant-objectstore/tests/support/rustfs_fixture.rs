@@ -1,0 +1,923 @@
+//! D04-B test-only real-provider fixture: disposable bucket, scoped IAM users
+//! and signed raw S3/admin requests.
+//!
+//! The fixture owns only the uniquely named buckets, users and policies it
+//! creates. Root (fixture provisioning) credentials come from the same
+//! five-variable `QUERVANT_RUSTFS_*` contract as the D04-A runner and never
+//! enter a production configuration, grant, pointer, log or runtime component.
+//!
+//! # Signing
+//!
+//! Every request is signed by `curl --aws-sigv4`; no request-signing or other
+//! cryptographic primitive is implemented here (see `AGENTS.md`). Credentials
+//! are passed through a mode-0600 temporary curl config file, never through
+//! command-line arguments, and are never printed. Each request is bounded to
+//! ten seconds and automatic retries are disabled.
+//!
+//! # Rationale
+//!
+//! Negative authorization probes must not be routed through a cooperative
+//! `ObjectStore` method that could mask a provider policy defect. They are
+//! therefore issued as signed raw S3 REST calls against the provider.
+
+#![allow(dead_code)]
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde_json::Value;
+
+use super::credentials::{Layout, Role, policy_json};
+
+/// Per-process unique suffix source.
+static UNIQUE: AtomicU64 = AtomicU64::new(0);
+/// Per-request temporary file counter.
+static REQUEST: AtomicU64 = AtomicU64::new(0);
+
+fn unique_suffix() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let counter = UNIQUE.fetch_add(1, Ordering::SeqCst);
+    let pid = u128::from(std::process::id());
+    format!(
+        "{:x}",
+        (nanos & 0xffff_ffff_ffff) ^ (pid << 48) ^ u128::from(counter) << 8
+    )
+}
+
+/// Static test credentials for one principal.
+#[derive(Clone)]
+pub struct Creds {
+    /// Access key identifier (never a secret).
+    pub access: String,
+    /// Secret access key, printed only as a redaction marker.
+    pub secret: String,
+}
+
+impl Creds {
+    /// Build a credential pair from the environment.
+    #[must_use]
+    pub fn new(access: impl Into<String>, secret: impl Into<String>) -> Self {
+        Self {
+            access: access.into(),
+            secret: secret.into(),
+        }
+    }
+}
+
+impl std::fmt::Debug for Creds {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Creds")
+            .field("access", &self.access)
+            .field("secret", &"<redacted>")
+            .finish()
+    }
+}
+
+/// A bounded raw HTTP response.
+#[derive(Clone, Debug)]
+pub struct RawResponse {
+    /// Numeric HTTP status.
+    pub status: u16,
+    /// Response body bytes.
+    pub body: Vec<u8>,
+    /// Response headers from the final response block.
+    pub headers: Vec<(String, String)>,
+}
+
+impl RawResponse {
+    /// Lossy UTF-8 body, used only for provider error/JSON diagnostics.
+    #[must_use]
+    pub fn body_text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+
+    /// Case-insensitive response header lookup.
+    #[must_use]
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(header, _)| header.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// The response `ETag` without surrounding quotes.
+    #[must_use]
+    pub fn etag(&self) -> Option<String> {
+        self.header("etag").map(|value| {
+            value
+                .trim()
+                .trim_start_matches('"')
+                .trim_end_matches('"')
+                .to_owned()
+        })
+    }
+
+    /// The S3 error `<Code>` element, if the body is an S3 error document.
+    #[must_use]
+    pub fn error_code(&self) -> Option<String> {
+        let text = self.body_text();
+        let start = text.find("<Code>")? + "<Code>".len();
+        let end = text[start..].find("</Code>")? + start;
+        Some(text[start..end].to_owned())
+    }
+}
+
+struct HttpInner {
+    endpoint: String,
+    region: String,
+    dir: PathBuf,
+}
+
+impl Drop for HttpInner {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// A bounded signed-request client with a private scratch directory.
+#[derive(Clone)]
+pub struct Http {
+    inner: Arc<HttpInner>,
+}
+
+fn curl_escape(value: &str) -> String {
+    assert!(
+        !value.contains('\n') && !value.contains('\r'),
+        "curl config values must not contain newlines"
+    );
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(bytes)?;
+    file.flush()
+}
+
+impl Http {
+    /// Create a client for an HTTP(S) endpoint and signing region.
+    ///
+    /// The private scratch directory is removed when the last clone is
+    /// dropped.
+    #[must_use]
+    pub fn new(endpoint: impl Into<String>, region: impl Into<String>) -> Self {
+        let dir = std::env::temp_dir().join(format!("quervant-d04b-{}", unique_suffix()));
+        fs::create_dir_all(&dir).expect("create D04-B fixture scratch directory");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+                .expect("restrict D04-B fixture scratch directory");
+        }
+        Self {
+            inner: Arc::new(HttpInner {
+                endpoint: endpoint.into(),
+                region: region.into(),
+                dir,
+            }),
+        }
+    }
+
+    /// The configured endpoint.
+    #[must_use]
+    pub fn endpoint(&self) -> &str {
+        &self.inner.endpoint
+    }
+
+    /// The configured signing region.
+    #[must_use]
+    pub fn region(&self) -> &str {
+        &self.inner.region
+    }
+
+    /// Issue one signed request.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `curl` is unavailable or the request fails at the transport
+    /// level. It never prints credentials.
+    #[must_use]
+    pub fn request(
+        &self,
+        creds: &Creds,
+        method: &str,
+        path_and_query: &str,
+        headers: &[(&str, String)],
+        body: Option<&[u8]>,
+    ) -> RawResponse {
+        self.try_request(creds, method, path_and_query, headers, body)
+            .unwrap_or_else(|error| panic!("raw provider request failed: {error}"))
+    }
+
+    /// Issue one signed request without panicking on transport failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns a non-sensitive description when `curl` is missing, exits
+    /// non-zero, or does not report a numeric status.
+    pub fn try_request(
+        &self,
+        creds: &Creds,
+        method: &str,
+        path_and_query: &str,
+        headers: &[(&str, String)],
+        body: Option<&[u8]>,
+    ) -> Result<RawResponse, String> {
+        let request = REQUEST.fetch_add(1, Ordering::SeqCst);
+        let base = self.inner.dir.join(format!("req-{request}"));
+        let config_path = base.with_extension("cfg");
+        let body_path = base.with_extension("body");
+        let output_path = base.with_extension("out");
+        let header_path = base.with_extension("hdr");
+
+        let url = format!(
+            "{}{}",
+            self.inner.endpoint.trim_end_matches('/'),
+            if path_and_query.starts_with('/') {
+                path_and_query.to_owned()
+            } else {
+                format!("/{path_and_query}")
+            }
+        );
+        let mut config = String::new();
+        config.push_str("silent\nshow-error\npath-as-is\n");
+        config.push_str("max-time = 10\nretry = 0\n");
+        config.push_str(&format!("url = \"{}\"\n", curl_escape(&url)));
+        if method.eq_ignore_ascii_case("HEAD") {
+            // `--request HEAD` would still wait for a response body; `head`
+            // tells curl that the response has headers only.
+            config.push_str("head\n");
+        } else {
+            config.push_str(&format!("request = \"{}\"\n", curl_escape(method)));
+        }
+        config.push_str(&format!(
+            "user = \"{}\"\n",
+            curl_escape(&format!("{}:{}", creds.access, creds.secret))
+        ));
+        config.push_str(&format!(
+            "aws-sigv4 = \"{}\"\n",
+            curl_escape(&format!("aws:amz:{}:s3", self.inner.region))
+        ));
+        config.push_str(&format!(
+            "output = \"{}\"\n",
+            curl_escape(&output_path.to_string_lossy())
+        ));
+        config.push_str(&format!(
+            "dump-header = \"{}\"\n",
+            curl_escape(&header_path.to_string_lossy())
+        ));
+        config.push_str("write-out = \"%{http_code}\"\n");
+        for (name, value) in headers {
+            config.push_str(&format!(
+                "header = \"{}\"\n",
+                curl_escape(&format!("{name}: {value}"))
+            ));
+        }
+        if let Some(bytes) = body {
+            write_private(&body_path, bytes)
+                .map_err(|error| format!("could not write request body: {error}"))?;
+            config.push_str(&format!(
+                "data-binary = \"@{}\"\n",
+                curl_escape(&body_path.to_string_lossy())
+            ));
+        }
+
+        let result = (|| {
+            write_private(&config_path, config.as_bytes())
+                .map_err(|error| format!("could not write curl config: {error}"))?;
+            let output = Command::new("curl")
+                .arg("--config")
+                .arg(&config_path)
+                .output()
+                .map_err(|error| format!("curl is unavailable: {error}"))?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(format!(
+                    "{method} {} failed: {}",
+                    path_and_query,
+                    stderr.trim()
+                ));
+            }
+            let status_text = String::from_utf8_lossy(&output.stdout);
+            let status: u16 = status_text.trim().parse().map_err(|_| {
+                format!("curl reported no numeric status for {method} {path_and_query}")
+            })?;
+            let body = fs::read(&output_path).unwrap_or_default();
+            let headers = fs::read_to_string(&header_path)
+                .map(|text| parse_headers(&text))
+                .unwrap_or_default();
+            Ok(RawResponse {
+                status,
+                body,
+                headers,
+            })
+        })();
+
+        let _ = fs::remove_file(&config_path);
+        let _ = fs::remove_file(&body_path);
+        let _ = fs::remove_file(&output_path);
+        let _ = fs::remove_file(&header_path);
+        result
+    }
+
+    /// Issue one signed provider administration request.
+    #[must_use]
+    pub fn admin(
+        &self,
+        creds: &Creds,
+        method: &str,
+        path_and_query: &str,
+        headers: &[(&str, String)],
+        body: Option<&[u8]>,
+    ) -> RawResponse {
+        self.request(
+            creds,
+            method,
+            &format!(
+                "/rustfs/admin/v3/{}",
+                path_and_query.trim_start_matches('/')
+            ),
+            headers,
+            body,
+        )
+    }
+
+    /// Issue one signed provider administration request without panicking.
+    ///
+    /// # Errors
+    ///
+    /// See [`Http::try_request`].
+    pub fn try_admin(
+        &self,
+        creds: &Creds,
+        method: &str,
+        path_and_query: &str,
+        headers: &[(&str, String)],
+        body: Option<&[u8]>,
+    ) -> Result<RawResponse, String> {
+        self.try_request(
+            creds,
+            method,
+            &format!(
+                "/rustfs/admin/v3/{}",
+                path_and_query.trim_start_matches('/')
+            ),
+            headers,
+            body,
+        )
+    }
+}
+
+fn parse_headers(text: &str) -> Vec<(String, String)> {
+    let mut headers = Vec::new();
+    for line in text.split("\r\n") {
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("HTTP/") {
+            // A new response block (for example after `100 Continue`) resets
+            // the collected headers so only the final response is reported.
+            headers.clear();
+            continue;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            headers.push((name.trim().to_owned(), value.trim().to_owned()));
+        }
+    }
+    headers
+}
+
+/// The five-variable external-service contract shared with the D04-A runner.
+#[derive(Clone, Debug)]
+pub struct ProviderEnv {
+    /// S3 endpoint, including scheme and port.
+    pub endpoint: String,
+    /// Signing region.
+    pub region: String,
+    /// Root fixture credentials (provisioning only).
+    pub root: Creds,
+}
+
+impl ProviderEnv {
+    /// Read and validate the complete `QUERVANT_RUSTFS_*` configuration.
+    ///
+    /// # Panics
+    ///
+    /// Panics when any variable is missing or empty, when the endpoint is not
+    /// plain HTTP, or when credentials look untrimmed.
+    #[must_use]
+    pub fn require() -> Self {
+        let endpoint = std::env::var("QUERVANT_RUSTFS_ENDPOINT")
+            .expect("QUERVANT_RUSTFS_ENDPOINT must be set for real RustFS credential acceptance");
+        let region = std::env::var("QUERVANT_RUSTFS_REGION")
+            .expect("QUERVANT_RUSTFS_REGION must be set for real RustFS credential acceptance");
+        let bucket = std::env::var("QUERVANT_RUSTFS_BUCKET")
+            .expect("QUERVANT_RUSTFS_BUCKET must be set for real RustFS credential acceptance");
+        let access = std::env::var("QUERVANT_RUSTFS_ACCESS_KEY")
+            .expect("QUERVANT_RUSTFS_ACCESS_KEY must be set for real RustFS credential acceptance");
+        let secret = std::env::var("QUERVANT_RUSTFS_SECRET_KEY")
+            .expect("QUERVANT_RUSTFS_SECRET_KEY must be set for real RustFS credential acceptance");
+        assert!(
+            !endpoint.trim().is_empty()
+                && !region.trim().is_empty()
+                && !bucket.trim().is_empty()
+                && !access.trim().is_empty()
+                && !secret.trim().is_empty(),
+            "all five QUERVANT_RUSTFS_* variables must be non-empty"
+        );
+        assert!(
+            endpoint.starts_with("http://"),
+            "real RustFS credential acceptance requires an http:// endpoint"
+        );
+        assert_eq!(access, access.trim(), "access key must not be padded");
+        assert_eq!(secret, secret.trim(), "secret key must not be padded");
+        Self {
+            endpoint,
+            region,
+            root: Creds::new(access, secret),
+        }
+    }
+}
+
+struct CleanupGuard {
+    http: Http,
+    root: Creds,
+    buckets: Vec<String>,
+    users: Vec<String>,
+    policies: Vec<String>,
+}
+
+impl CleanupGuard {
+    fn list_keys(&self, bucket: &str) -> Vec<String> {
+        let mut keys = Vec::new();
+        let mut token: Option<String> = None;
+        for _ in 0..100 {
+            let mut query = String::from("?list-type=2&max-keys=1000");
+            if let Some(token) = &token {
+                query.push_str(&format!("&continuation-token={}", percent_encode(token)));
+            }
+            let Ok(response) =
+                self.http
+                    .try_request(&self.root, "GET", &format!("/{bucket}{query}"), &[], None)
+            else {
+                break;
+            };
+            if response.status != 200 {
+                break;
+            }
+            let text = response.body_text();
+            keys.extend(extract_xml_elements(&text, "Key"));
+            match extract_xml_elements(&text, "NextContinuationToken").first() {
+                Some(next) if !next.is_empty() => token = Some(next.clone()),
+                _ => break,
+            }
+        }
+        keys
+    }
+}
+
+impl Drop for CleanupGuard {
+    fn drop(&mut self) {
+        // Cleanup is best effort: a failure to clean a disposable fixture is
+        // reported by the next run's unique names, not by a panic here.
+        for user in &self.users {
+            let _ = self.http.try_admin(
+                &self.root,
+                "DELETE",
+                &format!("remove-user?accessKey={}", percent_encode(user)),
+                &[],
+                None,
+            );
+        }
+        for policy in &self.policies {
+            let _ = self.http.try_admin(
+                &self.root,
+                "DELETE",
+                &format!("remove-canned-policy?name={}", percent_encode(policy)),
+                &[],
+                None,
+            );
+        }
+        for bucket in &self.buckets {
+            for key in self.list_keys(bucket) {
+                let _ = self.http.try_request(
+                    &self.root,
+                    "DELETE",
+                    &format!("/{bucket}/{}", encode_key(&key)),
+                    &[],
+                    None,
+                );
+            }
+            let _ = self
+                .http
+                .try_request(&self.root, "DELETE", &format!("/{bucket}"), &[], None);
+        }
+    }
+}
+
+/// A disposable real-provider isolation fixture.
+pub struct Fixture {
+    /// Signed raw request client.
+    pub http: Http,
+    /// Root credentials, used only for provisioning, verification and cleanup.
+    pub root: Creds,
+    /// Publication Authority credentials.
+    pub authority: Creds,
+    /// Writer credentials.
+    pub writer: Creds,
+    /// Reader credentials.
+    pub reader: Creds,
+    /// Owned primary bucket.
+    pub bucket: String,
+    /// Owned foreign bucket used only for cross-bucket denial probes.
+    pub foreign_bucket: String,
+    /// Primary shard layout.
+    pub layout: Layout,
+    /// Sibling shard in the same cluster and index.
+    pub sibling: Layout,
+    /// Shard in a second cluster within the same bucket.
+    pub foreign_cluster: Layout,
+    /// Unique fixture suffix used in owned resource names.
+    pub short: String,
+    cleanup: CleanupGuard,
+}
+
+impl Fixture {
+    /// Provision the disposable bucket, IAM users and policies.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the external-service contract is incomplete or when root
+    /// provisioning/verification fails. Provisioned resources are cleaned up
+    /// by the internal guard even if provisioning panics part-way through.
+    #[must_use]
+    pub fn provision(label: &str) -> Self {
+        let env = ProviderEnv::require();
+        let http = Http::new(env.endpoint.clone(), env.region.clone());
+        let suffix = unique_suffix();
+        let short = suffix[suffix.len().saturating_sub(12)..].to_owned();
+        let bucket = format!("qvd04b-{label}-{short}");
+        let foreign_bucket = format!("qvd04b-{label}-f-{short}");
+        let cluster = format!("{suffix:0>32}");
+        let cluster = cluster[cluster.len() - 32..].to_owned();
+        let index = format!("{suffix:0>16}");
+        let index = index[index.len() - 16..].to_owned();
+        let foreign_cluster = format!("{:0>32}", unique_suffix());
+        let foreign_cluster = foreign_cluster[foreign_cluster.len() - 32..].to_owned();
+
+        let mut cleanup = CleanupGuard {
+            http: http.clone(),
+            root: env.root.clone(),
+            buckets: Vec::new(),
+            users: Vec::new(),
+            policies: Vec::new(),
+        };
+
+        for owned in [&bucket, &foreign_bucket] {
+            let response = http.request(&env.root, "PUT", &format!("/{owned}"), &[], None);
+            assert_eq!(
+                response.status,
+                200,
+                "root must create the disposable bucket {owned}: {} {}",
+                response.status,
+                response.body_text()
+            );
+            cleanup.buckets.push(owned.clone());
+        }
+
+        let layout = Layout::new(bucket.clone(), cluster.clone(), index.clone(), "00000000");
+        let sibling = Layout::new(bucket.clone(), cluster, index.clone(), "00000001");
+        let foreign_cluster_layout =
+            Layout::new(bucket.clone(), foreign_cluster, index, "00000000");
+
+        // Root positive setup: prove the root credential can write and read an
+        // authoritative object before any application denial is interpreted.
+        let sentinel_key = layout.full("data/index/segments/root-sentinel");
+        let sentinel_body = b"d04-b root fixture sentinel";
+        let put = http.request(
+            &env.root,
+            "PUT",
+            &format!("/{bucket}/{}", encode_key(&sentinel_key)),
+            &[],
+            Some(sentinel_body),
+        );
+        assert_eq!(
+            put.status,
+            200,
+            "root positive setup write failed: {}",
+            put.body_text()
+        );
+        let get = http.request(
+            &env.root,
+            "GET",
+            &format!("/{bucket}/{}", encode_key(&sentinel_key)),
+            &[],
+            None,
+        );
+        assert_eq!(get.status, 200, "root positive setup read failed");
+        assert_eq!(get.body, sentinel_body, "root positive setup bytes differ");
+        let _ = http.request(
+            &env.root,
+            "DELETE",
+            &format!("/{bucket}/{}", encode_key(&sentinel_key)),
+            &[],
+            None,
+        );
+
+        let authority = Creds::new(format!("qva{short}"), format!("qv-secret-a-{short}"));
+        let writer = Creds::new(format!("qvw{short}"), format!("qv-secret-w-{short}"));
+        let reader = Creds::new(format!("qvr{short}"), format!("qv-secret-r-{short}"));
+
+        let mut policy_names = Vec::new();
+        for role in Role::ALL {
+            let policy_name = format!("qvd04b-{short}-{}", role.label());
+            let document = policy_json(&layout, role);
+            let added = http.admin(
+                &env.root,
+                "PUT",
+                &format!("add-canned-policy?name={}", percent_encode(&policy_name)),
+                &[("Content-Type", "application/json".to_owned())],
+                Some(document.as_bytes()),
+            );
+            assert_eq!(
+                added.status,
+                200,
+                "root must install the {} policy: {} {}",
+                role.label(),
+                added.status,
+                added.body_text()
+            );
+            cleanup.policies.push(policy_name.clone());
+            policy_names.push(policy_name);
+        }
+
+        let roles = [&authority, &writer, &reader];
+        for (index, (role, creds)) in Role::ALL.iter().zip(roles.iter()).enumerate() {
+            let body = format!(
+                "{{\"secretKey\":\"{}\",\"status\":\"enabled\"}}",
+                creds.secret
+            );
+            let added = http.admin(
+                &env.root,
+                "PUT",
+                &format!("add-user?accessKey={}", percent_encode(&creds.access)),
+                &[("Content-Type", "application/json".to_owned())],
+                Some(body.as_bytes()),
+            );
+            assert_eq!(
+                added.status,
+                200,
+                "root must create the {} user: {}",
+                role.label(),
+                added.status
+            );
+            cleanup.users.push(creds.access.clone());
+            let attached = http.admin(
+                &env.root,
+                "PUT",
+                &format!(
+                    "set-user-or-group-policy?policyName={}&userOrGroup={}&isGroup=false",
+                    percent_encode(&policy_names[index]),
+                    percent_encode(&creds.access)
+                ),
+                &[],
+                None,
+            );
+            assert_eq!(
+                attached.status,
+                200,
+                "root must attach the {} policy: {}",
+                role.label(),
+                attached.status
+            );
+        }
+
+        let fixture = Self {
+            http,
+            root: env.root,
+            authority,
+            writer,
+            reader,
+            bucket,
+            foreign_bucket,
+            layout,
+            sibling,
+            foreign_cluster: foreign_cluster_layout,
+            short,
+            cleanup,
+        };
+        fixture.verify_attachments();
+        fixture
+    }
+
+    /// Assert root-observed IAM state proves the intended policy attachment.
+    ///
+    /// This runs before any application denial is interpreted: a misattached
+    /// policy would otherwise make a blanket denial look like enforcement.
+    fn verify_attachments(&self) {
+        let users = self.http.admin(&self.root, "GET", "list-users", &[], None);
+        assert_eq!(users.status, 200, "root cannot list users after setup");
+        let users: Value = serde_json::from_slice(&users.body).expect("list-users JSON");
+        for (role, creds) in Role::ALL
+            .iter()
+            .zip([&self.authority, &self.writer, &self.reader])
+        {
+            let record = users
+                .get(creds.access.as_str())
+                .unwrap_or_else(|| panic!("user for {} is missing", role.label()));
+            assert_eq!(
+                record.get("status").and_then(Value::as_str),
+                Some("enabled"),
+                "user for {} must be enabled",
+                role.label()
+            );
+            let attached = record
+                .get("policyName")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            assert_eq!(
+                attached,
+                format!("qvd04b-{}-{}", self.short, role.label()),
+                "user for {} has an unexpected attached policy",
+                role.label()
+            );
+        }
+
+        let policies = self
+            .http
+            .admin(&self.root, "GET", "list-canned-policies", &[], None);
+        assert_eq!(
+            policies.status, 200,
+            "root cannot list canned policies after setup"
+        );
+        let policies: Value =
+            serde_json::from_slice(&policies.body).expect("list-canned-policies JSON");
+        for role in Role::ALL {
+            let name = format!("qvd04b-{}-{}", self.short, role.label());
+            let installed = policies
+                .get(name.as_str())
+                .unwrap_or_else(|| panic!("installed policy for {} is missing", role.label()));
+            let expected: Value = serde_json::from_str(&policy_json(&self.layout, role))
+                .expect("generated policy JSON");
+            assert_eq!(
+                installed,
+                &expected,
+                "installed policy for {} differs from the generated document",
+                role.label()
+            );
+        }
+    }
+
+    /// Issue a signed raw request for the primary bucket object `key`.
+    #[must_use]
+    pub fn object(
+        &self,
+        creds: &Creds,
+        method: &str,
+        key: &str,
+        headers: &[(&str, String)],
+        body: Option<&[u8]>,
+    ) -> RawResponse {
+        self.http.request(
+            creds,
+            method,
+            &format!("/{}/{}", self.bucket, encode_key(key)),
+            headers,
+            body,
+        )
+    }
+
+    /// Issue a signed raw request for the primary bucket object `key` with an
+    /// appended query string.
+    #[must_use]
+    pub fn object_query(
+        &self,
+        creds: &Creds,
+        method: &str,
+        key: &str,
+        query: &str,
+        headers: &[(&str, String)],
+        body: Option<&[u8]>,
+    ) -> RawResponse {
+        self.http.request(
+            creds,
+            method,
+            &format!("/{}/{}{}", self.bucket, encode_key(key), query),
+            headers,
+            body,
+        )
+    }
+
+    /// Issue a signed raw request for a bucket-level query on the primary
+    /// bucket (for example `?policy` or `?list-type=2`).
+    #[must_use]
+    pub fn bucket(
+        &self,
+        creds: &Creds,
+        method: &str,
+        query: &str,
+        headers: &[(&str, String)],
+        body: Option<&[u8]>,
+    ) -> RawResponse {
+        self.http.request(
+            creds,
+            method,
+            &format!("/{}{}", self.bucket, query),
+            headers,
+            body,
+        )
+    }
+
+    /// Issue a signed raw request for an object in an arbitrary (foreign)
+    /// bucket.
+    #[must_use]
+    pub fn foreign_object(
+        &self,
+        creds: &Creds,
+        bucket: &str,
+        method: &str,
+        key: &str,
+        headers: &[(&str, String)],
+        body: Option<&[u8]>,
+    ) -> RawResponse {
+        self.http.request(
+            creds,
+            method,
+            &format!("/{}/{}", bucket, encode_key(key)),
+            headers,
+            body,
+        )
+    }
+
+    /// Root `GET` of a full primary-bucket key.
+    #[must_use]
+    pub fn root_get(&self, key: &str) -> RawResponse {
+        self.object(&self.root, "GET", key, &[], None)
+    }
+
+    /// Root `HEAD` `ETag` of a full primary-bucket key.
+    #[must_use]
+    pub fn root_etag(&self, key: &str) -> Option<String> {
+        self.object(&self.root, "HEAD", key, &[], None).etag()
+    }
+}
+
+pub fn percent_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
+
+/// Percent-encode an object key for a path segment while preserving `/`.
+pub fn encode_key(key: &str) -> String {
+    key.split('/')
+        .map(percent_encode)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn extract_xml_elements(text: &str, element: &str) -> Vec<String> {
+    let open = format!("<{element}>");
+    let close = format!("</{element}>");
+    let mut values = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(&open) {
+        let after = &rest[start + open.len()..];
+        let Some(end) = after.find(&close) else {
+            break;
+        };
+        values.push(unescape_xml(&after[..end]));
+        rest = &after[end + close.len()..];
+    }
+    values
+}
+
+fn unescape_xml(value: &str) -> String {
+    value
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
