@@ -282,7 +282,7 @@ class StandardWorkflowContractTests(unittest.TestCase):
         rustfs = job_block(text(), "rustfs")
         self.assertIn(
             "rustfs/rustfs@sha256:"
-            "1803faef57627e2d9c2e7d89d655d712ddded5389040054987163043fecb6a3c",
+            "69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c",
             rustfs,
         )
         self.assertIn("--health-cmd \"curl -fsS http://localhost:9000/health || exit 1\"", rustfs)
@@ -358,7 +358,11 @@ class StandardWorkflowContractTests(unittest.TestCase):
             encoding="utf-8"
         )
         self.assertNotIn("container_name", compose)
-        self.assertIn("rustfs/rustfs:1.0.1@sha256:", compose)
+        self.assertIn(
+            "rustfs/rustfs:1.0.7@sha256:"
+            "69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c",
+            compose,
+        )
         self.assertIn("volumes:\n  rustfs-data:", compose)
 
     def test_python_job_runs_once_under_coverage(self) -> None:

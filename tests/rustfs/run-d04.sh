@@ -4,7 +4,7 @@
 #
 # Uses a complete externally supplied QUERVANT_RUSTFS_* configuration without
 # owning or deleting that service. Otherwise starts the existing digest-pinned
-# RustFS 1.0.1 compose fixture under a unique project, exports disposable
+# RustFS 1.0.7 compose fixture under a unique project, exports disposable
 # credentials and removes only its own project/volume. Missing infrastructure or
 # a failed test is a non-zero failure, never a SKIP-success.
 set -euo pipefail

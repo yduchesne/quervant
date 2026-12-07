@@ -790,10 +790,10 @@ RSS, with a fixed corpus and digest. Measured results are summarised in
 `TransferConfig::{range_threshold, chunk_size}` deterministically select whole
 versus ranged transfer for the same corpus.
 
-Required configurations against the pinned RustFS image
-(`docker.io/rustfs/rustfs@sha256:1803faef57627e2d9c2e7d89d655d712ddded5389040054987163043fecb6a3c`),
+Required configurations for new runs against the pinned RustFS image
+(`docker.io/rustfs/rustfs@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c`),
 each with a fixed seeded corpus and recorded digest and an identical committed
-generation:
+generation (preserve the original image identity in historical reports):
 
 1. local `FsDirectory` baseline,
 2. cold whole-GET remote bootstrap where the object fits the response ceiling,
