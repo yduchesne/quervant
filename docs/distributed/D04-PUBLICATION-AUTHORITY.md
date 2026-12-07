@@ -61,7 +61,7 @@ These are design topics, not a test inventory or an execution checklist. Resolve
 
 ### Storage conditional-update semantics (D04-A)
 
-**Architecture direction: approved.** Exact Rust method signatures, token construction and error representations remain subject to detailed design approval. Actual provider support must be established by D04-A; no stronger capability is presumed from the existing standalone conditional-replacement tests.
+**Architecture and API contract: approved.** Actual provider support must be established by D04-A; no stronger capability is presumed from the existing standalone conditional-replacement tests.
 
 #### Separate three identities
 
@@ -72,6 +72,60 @@ These are design topics, not a test inventory or an execution checklist. Resolve
 | Logical pointer revision | Durable application-level u64 counter in the FP-002 pointer record; not a provider token, digest, ownership epoch, recovery generation or committed generation. |
 
 Retain ObjectStore as the authoritative storage system. Preserve the existing ObjectStore trait and standalone core behavior. Introduce a narrow provider-neutral ConditionalObjectStore extension trait for mutable conditional-update objects, with coherent versioned reads, atomic absent-object creation and exact-token compare-and-swap. The versioned observation contains bytes and their associated ObjectVersion. Implement the extension for the existing in-memory and S3 adapters in D04-A. No cluster dependency is introduced into ObjectStore or core.
+
+#### Approved Rust API contract
+
+The extension reuses the existing provider-neutral ObjectKey, ContentDescriptor, TransferLimits and ObjectStoreError types and the existing RPITIT future convention, without introducing another async abstraction or requiring dynamic dispatch.
+
+```rust
+pub trait ConditionalObjectStore: ObjectStore {
+    fn read_versioned(
+        &self,
+        key: &ObjectKey,
+        limits: &TransferLimits,
+    ) -> impl Future<
+        Output = Result<VersionedObject, ObjectStoreError>
+    > + Send;
+
+    fn create_if_absent(
+        &self,
+        key: &ObjectKey,
+        content: &ContentDescriptor,
+        body: &[u8],
+        limits: &TransferLimits,
+    ) -> impl Future<
+        Output = Result<(), ConditionalWriteError>
+    > + Send;
+
+    fn compare_and_swap(
+        &self,
+        key: &ObjectKey,
+        expected_version: &ObjectVersion,
+        content: &ContentDescriptor,
+        body: &[u8],
+        limits: &TransferLimits,
+    ) -> impl Future<
+        Output = Result<(), ConditionalWriteError>
+    > + Send;
+}
+
+pub struct VersionedObject {
+    pub bytes: Vec<u8>,
+    pub version: ObjectVersion,
+}
+
+pub enum ConditionalWriteError {
+    Conflict,
+    Rejected(ObjectStoreError),
+    OutcomeUnknown(ObjectStoreError),
+}
+```
+
+ObjectVersion is opaque and equality-comparable, not ordered; application callers cannot manufacture arbitrary provider tokens. Tokens are obtained through read_versioned, bound to the observed storage namespace and object key, and must not be accepted for a different object. Storage-specific token representation remains inside the adapter. An absent read uses ObjectStoreError::NotFound. A successful read returns the exact bytes and corresponding token within the transfer bound.
+
+create_if_absent is strict conditional creation: any existing object, including byte-identical content, is Conflict. Do not reuse the existing immutable put's AlreadyPresent result as confirmation that this conditional creation succeeded. Higher-level idempotency belongs to Publication Authority. Both write operations return Ok(()) only on confirmed application; Conflict means a definitive conditional rejection; Rejected means definitively not applied; OutcomeUnknown means possible application requiring reconciliation. Preserve content descriptor and transfer-limit checks. Never classify a potentially submitted request as definitively rejected merely because its response timed out or was cancelled. Dropping/cancelling a potentially submitted future leaves an unknown outcome for its caller even when no error value can be returned.
+
+Add the distinct ObjectStoreCapabilities field `conditional_versioned_update: bool`, default false. Enable it only for appropriately qualified configurations; implementing the extension or advertising the older conditional_replace capability is insufficient. Unsupported configurations fail closed. Existing ObjectStore operations and their semantics remain intact; the extension adds no unconditional replacement, deletion, public arbitrary-token construction, hidden retry or automatic conflict-resolution operations.
 
 #### Conditional-update protocol
 
