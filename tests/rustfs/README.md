@@ -89,15 +89,40 @@ adapter cannot hide a provider-policy defect; allowed operations use the
 production adapters. The probes include Authority CopyObject to absent CURRENT
 and intent/history, Writer/Reader strict creation of absent metadata, full-key
 batch deletion, multipart stale/unconditional completion for metadata and
-CURRENT, and encoded/traversal paths built from the full canonical segment
-filename. Each denial is followed by an independent root re-read of the exact
-bytes/ETag, and attempted creations are proven absent. Response bodies and
+CURRENT, raw Authority `If-Match: *` replacement plus quoted-wildcard, empty,
+weak, unquoted, comma-separated and internally quoted condition variants, and
+encoded/traversal paths built from the full canonical segment filename. The Writer batch delete must be
+answered with HTTP 200 and exactly one parsed per-key `AccessDenied` naming the
+exact full key with no `Deleted` entry; a root-only one-key control on a separate
+disposable key returns HTTP 200 with that key in `Deleted` and root `NoSuchKey`.
+Every successfully initiated multipart upload is registered in a test-only
+root-abort guard immediately after initiation; normal paths require a checked
+200/204 abort, and unwinding makes one bounded best-effort attempt without
+claiming success. Each denial is followed by an independent root re-read of the
+exact bytes/ETag, and attempted creations are proven absent. Response bodies and
 headers are capped at 1 MiB by curl and by the reading helper; a missing or
 over-limit response is a transport error, never a provider denial. See
 [`docs/TESTING.md`](../../docs/TESTING.md) for R1–R7 and the invariant mapping.
 This is fixture evidence for the pinned single-instance provider only; D04-C/F/G/I
 and D14 retain production key, grant/publication, credential and destructive-GC
 ownership.
+
+Pinned-provider qualification: RustFS 1.0.7 still implements standard HTTP
+`If-Match: *` semantics (the wildcard matches an existing representation). The
+maintainer approved a narrow test-only correction, so the Authority CURRENT
+replacement statement also constrains `s3:if-match` with IAM string operators:
+only one quoted, nonempty, exact observed ETag is admitted, while the wildcard,
+quoted lone star, empty quoted tag, weak, unquoted, comma-separated and
+internally quoted forms are excluded. Against the pinned provider, R1 observed
+HTTP 403 `AccessDenied` for every excluded form, wildcard multipart initiation,
+wildcard completion from a valid-token upload and comma-list completion, while
+exact quoted tokens still create/CAS CURRENT and initiate/upload multipart
+parts; R1–R7 and the full runner pass. Duplicate `If-Match` fields were rejected
+with HTTP 403 `SignatureDoesNotMatch` before IAM evaluation, so that duplicate
+probe is fail-closed evidence only and is not counted as IAM proof. HTTP wildcard
+semantics remain in the provider but are excluded by the scoped policy for the
+single-instance fixture; this is not multi-node, production-credential or remote
+GC qualification.
 
 ## Running
 

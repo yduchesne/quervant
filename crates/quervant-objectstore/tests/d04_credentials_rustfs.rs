@@ -17,6 +17,8 @@
 
 mod support;
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,7 +32,7 @@ use serde_json::{Value, json};
 use support::credentials::{
     Layout, Role, create_only_condition, exact_replace_condition, policy_document, policy_json,
 };
-use support::rustfs_fixture::{Creds, Fixture, RawResponse, encode_key, percent_encode};
+use support::rustfs_fixture::{Creds, Fixture, Http, RawResponse, encode_key, percent_encode};
 use support::{Fault, Proxy, Rule};
 use tokio::sync::Barrier;
 
@@ -161,38 +163,386 @@ fn assert_non_bypass(response: &RawResponse, context: &str) {
     );
 }
 
-fn assert_batch_delete_denied(response: &RawResponse, key: &str, context: &str) {
-    if response.status == 403 {
-        assert_access_denied(response, context);
-        return;
+/// One parsed per-key error from a multi-object delete response.
+#[derive(Debug, PartialEq, Eq)]
+struct BatchDeleteError {
+    key: String,
+    code: String,
+}
+
+/// Parsed multi-object delete result: successful deletions and per-key errors.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct BatchDeleteOutcome {
+    deleted: Vec<String>,
+    errors: Vec<BatchDeleteError>,
+}
+
+/// Which direct `DeleteResult` child the open result entry represents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BatchDeleteEntryKind {
+    Deleted,
+    Error,
+}
+
+/// A direct `DeleteResult` child currently being parsed.
+#[derive(Debug)]
+struct OpenBatchDeleteEntry {
+    kind: BatchDeleteEntryKind,
+    key: Option<String>,
+    code: Option<String>,
+}
+
+/// Enter one element whose start tag has just been completed.
+fn open_batch_delete_element(
+    name: &str,
+    stack: &[String],
+    root_seen: &mut bool,
+    entry: &mut Option<OpenBatchDeleteEntry>,
+) -> Result<(), String> {
+    match stack.len() {
+        0 => {
+            if *root_seen {
+                return Err("duplicate DeleteResult root".to_owned());
+            }
+            if name != "DeleteResult" {
+                return Err(format!("unexpected multi-object delete root <{name}>"));
+            }
+            *root_seen = true;
+            Ok(())
+        }
+        1 => {
+            let kind = match name {
+                "Deleted" => BatchDeleteEntryKind::Deleted,
+                "Error" => BatchDeleteEntryKind::Error,
+                other => return Err(format!("unexpected DeleteResult child <{other}>")),
+            };
+            *entry = Some(OpenBatchDeleteEntry {
+                kind,
+                key: None,
+                code: None,
+            });
+            Ok(())
+        }
+        2 => Ok(()),
+        _ => Err(format!("unexpected nested element <{name}>")),
     }
+}
+
+/// Close one element, folding a completed result entry into the outcome.
+fn close_batch_delete_element(
+    name: &str,
+    text: String,
+    stack: &mut Vec<String>,
+    root_closed: &mut bool,
+    outcome: &mut BatchDeleteOutcome,
+    entry: &mut Option<OpenBatchDeleteEntry>,
+) -> Result<(), String> {
+    let expected = stack
+        .pop()
+        .ok_or_else(|| format!("</{name}> closes no open element"))?;
+    if expected != name {
+        return Err(format!("</{name}> does not match open <{expected}>"));
+    }
+    match stack.len() {
+        0 => {
+            *root_closed = true;
+            Ok(())
+        }
+        1 => {
+            let entry = entry
+                .take()
+                .ok_or_else(|| format!("</{name}> has no open result entry"))?;
+            match entry.kind {
+                BatchDeleteEntryKind::Deleted => outcome.deleted.push(
+                    entry
+                        .key
+                        .ok_or_else(|| "Deleted result without Key".to_owned())?,
+                ),
+                BatchDeleteEntryKind::Error => outcome.errors.push(BatchDeleteError {
+                    key: entry
+                        .key
+                        .ok_or_else(|| "Error result without Key".to_owned())?,
+                    code: entry
+                        .code
+                        .ok_or_else(|| "Error result without Code".to_owned())?,
+                }),
+            }
+            Ok(())
+        }
+        2 => {
+            if name == "Key" || name == "Code" {
+                let entry = entry
+                    .as_mut()
+                    .ok_or_else(|| format!("</{name}> appears outside a result entry"))?;
+                let slot = if name == "Key" {
+                    &mut entry.key
+                } else {
+                    &mut entry.code
+                };
+                if slot.replace(text).is_some() {
+                    return Err(format!("duplicate {name} in one result entry"));
+                }
+            }
+            Ok(())
+        }
+        _ => Err(format!("unexpected element close </{name}>")),
+    }
+}
+
+/// Parse a bounded multi-object delete response with an explicit element stack.
+///
+/// The parser is strict about the provider contract: exactly one closed
+/// `DeleteResult` root, only direct `Deleted`/`Error` result children, at most
+/// one `Key`/`Code` per entry, and no trailing or unbalanced content. The XML
+/// declaration, namespace attributes and insignificant whitespace are ignored.
+/// Local names are matched exactly, so a substring of a key or element name
+/// cannot satisfy the oracle.
+fn parse_batch_delete_response(body: &[u8]) -> Result<BatchDeleteOutcome, String> {
+    let text = std::str::from_utf8(body)
+        .map_err(|_| "multi-object delete response is not valid UTF-8".to_owned())?;
+    let mut stack: Vec<String> = Vec::new();
+    let mut pending_element: Option<String> = None;
+    let mut leaf_text = String::new();
+    let mut root_seen = false;
+    let mut root_closed = false;
+    let mut entry: Option<OpenBatchDeleteEntry> = None;
+    let mut outcome = BatchDeleteOutcome::default();
+    for token in xmlparser::Tokenizer::from(text) {
+        let token = token.map_err(|error| format!("malformed multi-object delete XML: {error}"))?;
+        match token {
+            xmlparser::Token::Declaration { .. }
+            | xmlparser::Token::Comment { .. }
+            | xmlparser::Token::ProcessingInstruction { .. } => {}
+            xmlparser::Token::ElementStart { local, .. } => {
+                if pending_element.is_some() {
+                    return Err("nested element start".to_owned());
+                }
+                leaf_text.clear();
+                pending_element = Some(local.as_str().to_owned());
+            }
+            xmlparser::Token::Attribute { prefix, local, .. } => {
+                // Only namespace declarations are tolerated; the tokenizer
+                // reports their values and the oracle never interprets them.
+                let is_namespace = (prefix.as_str().is_empty() && local.as_str() == "xmlns")
+                    || prefix.as_str() == "xmlns";
+                if !is_namespace {
+                    return Err(format!(
+                        "unexpected attribute on multi-object delete element: {}",
+                        local.as_str()
+                    ));
+                }
+            }
+            xmlparser::Token::ElementEnd { end, .. } => match end {
+                xmlparser::ElementEnd::Empty | xmlparser::ElementEnd::Open => {
+                    let name = pending_element
+                        .take()
+                        .ok_or_else(|| "element start without an end".to_owned())?;
+                    open_batch_delete_element(&name, &stack, &mut root_seen, &mut entry)?;
+                    if end == xmlparser::ElementEnd::Empty {
+                        close_batch_delete_element(
+                            &name,
+                            std::mem::take(&mut leaf_text),
+                            &mut stack,
+                            &mut root_closed,
+                            &mut outcome,
+                            &mut entry,
+                        )?;
+                    } else {
+                        stack.push(name);
+                    }
+                }
+                xmlparser::ElementEnd::Close(_, local) => {
+                    if pending_element.is_some() {
+                        return Err("unterminated element start".to_owned());
+                    }
+                    let name = local.as_str().to_owned();
+                    close_batch_delete_element(
+                        &name,
+                        std::mem::take(&mut leaf_text),
+                        &mut stack,
+                        &mut root_closed,
+                        &mut outcome,
+                        &mut entry,
+                    )?;
+                }
+            },
+            xmlparser::Token::Text { text: span } => {
+                let value = span.as_str();
+                match stack.len() {
+                    0..=2 => {
+                        if !value.trim().is_empty() {
+                            return Err(format!(
+                                "unexpected text at element depth {}: {value:?}",
+                                stack.len()
+                            ));
+                        }
+                    }
+                    3 => {
+                        let leaf = stack.last().map(String::as_str).unwrap_or_default();
+                        if leaf == "Key" || leaf == "Code" {
+                            leaf_text.push_str(value);
+                        }
+                        // Other leaf text (for example `<Message>`) is
+                        // irrelevant to the per-key oracle and ignored.
+                    }
+                    depth => return Err(format!("unexpected text at element depth {depth}")),
+                }
+            }
+            xmlparser::Token::Cdata { .. } => {
+                return Err("unexpected CDATA in multi-object delete response".to_owned());
+            }
+            xmlparser::Token::DtdStart { .. }
+            | xmlparser::Token::EmptyDtd { .. }
+            | xmlparser::Token::EntityDeclaration { .. }
+            | xmlparser::Token::DtdEnd { .. } => {
+                return Err("unexpected DTD in multi-object delete response".to_owned());
+            }
+        }
+    }
+    if pending_element.is_some() {
+        return Err("truncated element start".to_owned());
+    }
+    if !stack.is_empty() {
+        return Err(format!("unclosed elements remain: {stack:?}"));
+    }
+    if !root_seen {
+        return Err("missing DeleteResult root".to_owned());
+    }
+    if !root_closed {
+        return Err("DeleteResult root was not closed".to_owned());
+    }
+    if entry.is_some() {
+        return Err("unclosed result entry remains".to_owned());
+    }
+    Ok(outcome)
+}
+
+/// Require exactly one direct `Error` naming the protected key with
+/// `AccessDenied`, and no successful deletion entry of any kind.
+fn per_key_denial(outcome: &BatchDeleteOutcome, full_key: &str) -> Result<(), String> {
+    if !outcome.deleted.is_empty() {
+        return Err(format!(
+            "provider reported deleted keys {:?} for a protected object",
+            outcome.deleted
+        ));
+    }
+    if outcome.errors.len() != 1 {
+        return Err(format!(
+            "expected exactly one per-key error, got {:?}",
+            outcome.errors
+        ));
+    }
+    let error = &outcome.errors[0];
+    if error.key != full_key {
+        return Err(format!(
+            "per-key error names {:?} instead of {full_key:?}",
+            error.key
+        ));
+    }
+    if error.code != "AccessDenied" {
+        return Err(format!(
+            "unexpected per-key error code {:?} for {full_key:?}",
+            error.code
+        ));
+    }
+    Ok(())
+}
+
+/// Require exactly one successful deletion of the exact disposable key.
+fn per_key_deletion(outcome: &BatchDeleteOutcome, full_key: &str) -> Result<(), String> {
+    if !outcome.errors.is_empty() {
+        return Err(format!(
+            "expected no per-key errors, got {:?}",
+            outcome.errors
+        ));
+    }
+    if outcome.deleted.len() != 1 {
+        return Err(format!(
+            "expected exactly one deleted key, got {:?}",
+            outcome.deleted
+        ));
+    }
+    if outcome.deleted[0] != full_key {
+        return Err(format!(
+            "deleted key {:?} does not match {full_key:?}",
+            outcome.deleted[0]
+        ));
+    }
+    Ok(())
+}
+
+/// Assert the provider answered a valid Writer batch delete with HTTP 200 and a
+/// single parsed per-key `AccessDenied` for the exact protected key.
+fn assert_batch_delete_denied(response: &RawResponse, full_key: &str, context: &str) {
     assert_eq!(
         response.status,
         200,
-        "{context}: unexpected batch delete status {} ({})",
+        "{context}: expected HTTP 200 with a per-key result, got {} ({})",
         response.status,
         response.body_text()
     );
+    let outcome = parse_batch_delete_response(&response.body).unwrap_or_else(|error| {
+        panic!(
+            "{context}: malformed multi-object delete response ({error}): {}",
+            response.body_text()
+        )
+    });
+    per_key_denial(&outcome, full_key).unwrap_or_else(|error| panic!("{context}: {error}"));
+}
+
+/// Assert the root request-shape control received the exact key in `Deleted`.
+fn assert_batch_delete_deleted(response: &RawResponse, full_key: &str, context: &str) {
+    assert_eq!(
+        response.status,
+        200,
+        "{context}: expected HTTP 200 for the root batch delete control, got {} ({})",
+        response.status,
+        response.body_text()
+    );
+    let outcome = parse_batch_delete_response(&response.body).unwrap_or_else(|error| {
+        panic!(
+            "{context}: malformed root batch delete response ({error}): {}",
+            response.body_text()
+        )
+    });
+    per_key_deletion(&outcome, full_key).unwrap_or_else(|error| panic!("{context}: {error}"));
+}
+
+/// Require a definite 4xx provider rejection that is not evidence the request
+/// addressed a missing key or bucket.
+fn assert_wildcard_current_rejected(response: &RawResponse, full_key: &str, context: &str) {
+    let status = response.status;
+    let code = response.error_code();
+    assert!(
+        !(200..300).contains(&status),
+        "{context}: expected a provider rejection of If-Match: *, got {status} {code:?} ({})",
+        response.body_text()
+    );
+    assert!(
+        (400..500).contains(&status),
+        "{context}: {status} {code:?} is not definite provider rejection evidence ({})",
+        response.body_text()
+    );
     let text = response.body_text();
-    let expected_key = format!("<Key>{key}</Key>");
-    let mut named_denial = false;
+    for absent in ["NoSuchKey", "NoSuchBucket", "NoSuchUpload"] {
+        assert!(
+            !text.contains(absent),
+            "{context}: {status} {code:?} suggests the request addressed a different key: {text}"
+        );
+    }
     let mut rest = text.as_str();
-    while let Some(start) = rest.find("<Error>") {
-        let after = &rest[start + "<Error>".len()..];
-        let Some(end) = after.find("</Error>") else {
+    while let Some(start) = rest.find("<Key>") {
+        let after = &rest[start + "<Key>".len()..];
+        let Some(end) = after.find("</Key>") else {
             break;
         };
-        let block = &after[..end];
-        if block.contains("AccessDenied") && block.contains(&expected_key) {
-            named_denial = true;
-            break;
-        }
-        rest = &after[end + "</Error>".len()..];
+        assert_eq!(
+            &after[..end],
+            full_key,
+            "{context}: provider error names a different key"
+        );
+        rest = &after[end + "</Key>".len()..];
     }
-    assert!(
-        named_denial,
-        "{context}: expected an AccessDenied error block naming the exact protected key {key}, got {text}"
-    );
 }
 
 fn assert_bytes(fixture: &Fixture, full_key: &str, expected: &[u8], context: &str) {
@@ -226,6 +576,108 @@ fn root_etag(fixture: &Fixture, full_key: &str, context: &str) -> String {
         .unwrap_or_else(|| panic!("{context}: root HEAD returned no ETag"))
 }
 
+/// Test-only scope guard for a successfully initiated multipart upload.
+///
+/// The guard owns the exact canonical key, the upload ID and a root-abort
+/// callback. Registration happens immediately after the upload ID is parsed so
+/// that a later assertion failure (including unwinding) still attempts cleanup.
+struct UploadAbort<F>
+where
+    F: FnMut(&str, &str) -> Result<(), String>,
+{
+    full_key: String,
+    upload_id: String,
+    abort: F,
+    armed: bool,
+}
+
+impl<F> UploadAbort<F>
+where
+    F: FnMut(&str, &str) -> Result<(), String>,
+{
+    /// Register an initiated upload for root cleanup.
+    fn new(full_key: impl Into<String>, upload_id: impl Into<String>, abort: F) -> Self {
+        Self {
+            full_key: full_key.into(),
+            upload_id: upload_id.into(),
+            abort,
+            armed: true,
+        }
+    }
+
+    /// Abort through root credentials, disarming only after a confirmed abort.
+    ///
+    /// # Errors
+    ///
+    /// Returns the callback's non-sensitive description of a failed abort. The
+    /// guard stays armed so `Drop` still makes its best-effort attempt.
+    fn abort_checked(&mut self) -> Result<(), String> {
+        (self.abort)(&self.full_key, &self.upload_id)?;
+        self.armed = false;
+        Ok(())
+    }
+}
+
+impl<F> Drop for UploadAbort<F>
+where
+    F: FnMut(&str, &str) -> Result<(), String>,
+{
+    fn drop(&mut self) {
+        if self.armed {
+            // One bounded best-effort attempt. Failure is deliberately ignored:
+            // the provider may be unavailable while an assertion is already
+            // unwinding, and cleanup must not mask the original failure.
+            let _ = (self.abort)(&self.full_key, &self.upload_id);
+        }
+    }
+}
+
+/// Root abort callback used by the real-provider multipart scopes.
+fn root_abort_upload(fixture: &Fixture, full_key: &str, upload_id: &str) -> Result<(), String> {
+    let response = fixture.http.try_request(
+        &fixture.root,
+        "DELETE",
+        &format!(
+            "/{}/{}?uploadId={}",
+            fixture.bucket,
+            encode_key(full_key),
+            percent_encode(upload_id)
+        ),
+        &[],
+        None,
+    )?;
+    if matches!(response.status, 200 | 204) {
+        Ok(())
+    } else {
+        Err(format!(
+            "root abort of upload {upload_id} for {full_key} returned {} ({})",
+            response.status,
+            response.body_text()
+        ))
+    }
+}
+
+/// Register a real-provider upload for checked normal-path and panic-path abort.
+fn upload_abort_guard<'a>(
+    fixture: &'a Fixture,
+    full_key: &str,
+    upload_id: &str,
+) -> UploadAbort<impl FnMut(&str, &str) -> Result<(), String> + 'a> {
+    UploadAbort::new(full_key, upload_id, move |key, id| {
+        root_abort_upload(fixture, key, id)
+    })
+}
+
+/// Abort a registered upload on the normal path and require the checked result.
+fn assert_upload_aborted_checked<F>(guard: &mut UploadAbort<F>, context: &str)
+where
+    F: FnMut(&str, &str) -> Result<(), String>,
+{
+    guard
+        .abort_checked()
+        .unwrap_or_else(|error| panic!("{context}: root abort failed: {error}"));
+}
+
 // ---------------------------------------------------------------------------
 // u01/u02: fixture policy-shape oracle (ordinary, not provider acceptance)
 // ---------------------------------------------------------------------------
@@ -250,7 +702,15 @@ fn canonical(value: &Value) -> Value {
             }
             Value::Object(sorted)
         }
-        Value::Array(items) => Value::Array(items.iter().map(canonical).collect()),
+        Value::Array(items) => {
+            // IAM action/resource lists and condition operand lists are sets;
+            // the provider may re-serialize them in a different order. Sorting
+            // by the canonical form keeps comparison semantic without ignoring
+            // a changed value, operator or resource.
+            let mut normalized: Vec<Value> = items.iter().map(canonical).collect();
+            normalized.sort_by_key(|item| item.to_string());
+            Value::Array(normalized)
+        }
         other => other.clone(),
     }
 }
@@ -342,8 +802,11 @@ fn expected_shapes(layout: &Layout, role: Role) -> Vec<StatementShape> {
         "Null": {
             "s3:if-match": "false",
             "s3:if-none-match": "true",
-            "s3:x-amz-copy-source": "true"
-        }
+            "s3:x-amz-copy-source": "true",
+        },
+        "StringLike": { "s3:if-match": "\"?*\"" },
+        "StringNotEquals": { "s3:if-match": ["*", "\"*\""] },
+        "StringNotLike": { "s3:if-match": ["*,*", "*\"*\"*\"*"] },
     }));
     let mut shapes = match role {
         Role::Authority => vec![
@@ -565,6 +1028,281 @@ fn u02_generated_policies_reject_over_broad_or_bypass_grants() {
 }
 
 // ---------------------------------------------------------------------------
+// Raw signed-request helper capability (ordinary, non-ignored)
+// ---------------------------------------------------------------------------
+
+/// The signed raw-request helper must emit both physical `If-Match` fields for
+/// the R1 duplicate-header probe. This captures the helper's curl request on a
+/// loopback listener: curl sends one header line per configured entry, so the
+/// provider probe is not comparing a silently collapsed condition.
+#[test]
+fn signed_raw_helper_transmits_duplicate_if_match_fields() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind duplicate-header listener");
+    listener
+        .set_nonblocking(true)
+        .expect("non-blocking duplicate-header listener");
+    let address = listener.local_addr().expect("listener address");
+    let capture = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let (mut stream, _) = loop {
+            match listener.accept() {
+                Ok(accepted) => break accepted,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "signed raw helper did not connect within 10s"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("duplicate-header listener accept failed: {error}"),
+            }
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("read timeout");
+        let mut request = Vec::new();
+        let mut buffer = [0_u8; 1024];
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = stream.read(&mut buffer).expect("read captured request");
+            if read == 0 {
+                break;
+            }
+            request.extend_from_slice(&buffer[..read]);
+        }
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .expect("write captured response");
+        String::from_utf8_lossy(&request).into_owned()
+    });
+
+    let http = Http::new(format!("http://{address}"), "us-east-1");
+    let response = http.request(
+        &Creds::new("capture-access", "capture-secret"),
+        "PUT",
+        "/capture-bucket/capture-key",
+        &[
+            ("If-Match", "\"stale\"".to_owned()),
+            ("If-Match", "*".to_owned()),
+        ],
+        Some(b"capture body"),
+    );
+    assert_eq!(response.status, 200, "capture listener response");
+    let request = capture.join().expect("capture thread");
+    let fields: Vec<&str> = request
+        .lines()
+        .filter(|line| line.to_ascii_lowercase().starts_with("if-match:"))
+        .collect();
+    assert_eq!(
+        fields,
+        vec!["If-Match: \"stale\"", "If-Match: *"],
+        "curl collapsed duplicate If-Match fields: {request}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// D04-B oracle unit tests (ordinary, non-ignored, no provider required)
+// ---------------------------------------------------------------------------
+
+fn batch_response(status: u16, body: &str) -> RawResponse {
+    RawResponse {
+        status,
+        body: body.as_bytes().to_vec(),
+        headers: Vec::new(),
+    }
+}
+
+#[test]
+fn batch_delete_parser_accepts_exact_per_key_denial() {
+    let body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\n  \
+<Error><Key>data/index/segments/aa.seg</Key><Code>AccessDenied</Code>\
+<Message>Access Denied</Message></Error>\n</DeleteResult>";
+    let outcome = parse_batch_delete_response(body.as_bytes()).expect("valid denial XML");
+    assert_eq!(outcome.deleted, Vec::<String>::new());
+    assert_eq!(
+        outcome.errors,
+        vec![BatchDeleteError {
+            key: "data/index/segments/aa.seg".to_owned(),
+            code: "AccessDenied".to_owned(),
+        }]
+    );
+    per_key_denial(&outcome, "data/index/segments/aa.seg").expect("exact key denial");
+}
+
+#[test]
+fn batch_delete_parser_accepts_exact_per_key_deletion() {
+    let body = "<DeleteResult><Deleted><Key>data/index/segments/control.seg</Key>\
+</Deleted></DeleteResult>";
+    let outcome = parse_batch_delete_response(body.as_bytes()).expect("valid deletion XML");
+    per_key_deletion(&outcome, "data/index/segments/control.seg").expect("exact key deletion");
+}
+
+#[test]
+fn batch_delete_parser_rejects_request_level_error_document() {
+    let body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>";
+    let error = parse_batch_delete_response(body.as_bytes())
+        .expect_err("a request-level error document is not a per-key result");
+    assert!(error.contains("root"), "{error}");
+}
+
+#[test]
+#[should_panic(expected = "expected HTTP 200 with a per-key result")]
+fn batch_delete_request_level_403_cannot_satisfy_the_per_key_oracle() {
+    let body = "<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>";
+    assert_batch_delete_denied(
+        &batch_response(403, body),
+        "data/index/segments/aa.seg",
+        "request-level 403",
+    );
+}
+
+#[test]
+fn batch_delete_oracle_rejects_a_different_key() {
+    let body = "<DeleteResult><Error><Key>data/index/segments/other.seg</Key>\
+<Code>AccessDenied</Code></Error></DeleteResult>";
+    let outcome = parse_batch_delete_response(body.as_bytes()).expect("well-formed denial");
+    let error = per_key_denial(&outcome, "data/index/segments/aa.seg")
+        .expect_err("a different key must not satisfy the exact-key oracle");
+    assert!(error.contains("names"), "{error}");
+}
+
+#[test]
+fn batch_delete_oracle_rejects_a_different_code() {
+    let body = "<DeleteResult><Error><Key>data/index/segments/aa.seg</Key>\
+<Code>InternalError</Code></Error></DeleteResult>";
+    let outcome = parse_batch_delete_response(body.as_bytes()).expect("well-formed denial");
+    let error = per_key_denial(&outcome, "data/index/segments/aa.seg")
+        .expect_err("a non-AccessDenied code must not satisfy the denial oracle");
+    assert!(error.contains("unexpected per-key error code"), "{error}");
+}
+
+#[test]
+fn batch_delete_oracle_rejects_duplicate_errors() {
+    let body = "<DeleteResult>\
+<Error><Key>data/index/segments/aa.seg</Key><Code>AccessDenied</Code></Error>\
+<Error><Key>data/index/segments/aa.seg</Key><Code>AccessDenied</Code></Error>\
+</DeleteResult>";
+    let outcome = parse_batch_delete_response(body.as_bytes()).expect("well-formed duplicate");
+    let error = per_key_denial(&outcome, "data/index/segments/aa.seg")
+        .expect_err("duplicate per-key errors must not satisfy the oracle");
+    assert!(error.contains("exactly one per-key error"), "{error}");
+}
+
+#[test]
+fn batch_delete_oracle_rejects_deleted_plus_error() {
+    let body = "<DeleteResult>\
+<Deleted><Key>data/index/segments/aa.seg</Key></Deleted>\
+<Error><Key>data/index/segments/aa.seg</Key><Code>AccessDenied</Code></Error>\
+</DeleteResult>";
+    let outcome = parse_batch_delete_response(body.as_bytes()).expect("well-formed mixed result");
+    let error = per_key_denial(&outcome, "data/index/segments/aa.seg")
+        .expect_err("a success entry must not satisfy the per-key denial oracle");
+    assert!(error.contains("deleted keys"), "{error}");
+}
+
+#[test]
+fn batch_delete_parser_rejects_truncated_xml() {
+    let body = "<DeleteResult><Error><Key>data/index/segments/aa.seg</Key>\
+<Code>AccessDenied</Code></Error>";
+    let error = parse_batch_delete_response(body.as_bytes())
+        .expect_err("an unclosed document must not be accepted");
+    assert!(error.contains("unclosed"), "{error}");
+}
+
+#[test]
+fn batch_delete_parser_rejects_mismatched_xml() {
+    let body = "<DeleteResult><Error></DeleteResult>";
+    let error = parse_batch_delete_response(body.as_bytes())
+        .expect_err("mismatched nesting must not be accepted");
+    assert!(error.contains("does not match"), "{error}");
+}
+
+#[test]
+fn upload_abort_guard_checked_path_aborts_once_and_disarms() {
+    let calls = Rc::new(RefCell::new(Vec::<(String, String)>::new()));
+    {
+        let recorded = Rc::clone(&calls);
+        let mut guard = UploadAbort::new(
+            "data/index/segments/aa.seg",
+            "upload-normal",
+            move |key, id| {
+                recorded.borrow_mut().push((key.to_owned(), id.to_owned()));
+                Ok(())
+            },
+        );
+        guard.abort_checked().expect("recording abort succeeds");
+    }
+    assert_eq!(
+        calls.borrow().as_slice(),
+        &[(
+            "data/index/segments/aa.seg".to_owned(),
+            "upload-normal".to_owned()
+        )]
+    );
+}
+
+#[test]
+fn upload_abort_guard_aborts_registered_upload_during_unwinding() {
+    let calls = Rc::new(RefCell::new(Vec::<(String, String)>::new()));
+    let recorded = Rc::clone(&calls);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = UploadAbort::new(
+            "data/index/segments/bb.seg",
+            "upload-unwind",
+            move |key, id| {
+                recorded.borrow_mut().push((key.to_owned(), id.to_owned()));
+                Ok(())
+            },
+        );
+        panic!("deliberate assertion failure after multipart initiation");
+    }));
+    assert!(outcome.is_err(), "the deliberate panic must unwind");
+    assert_eq!(
+        calls.borrow().as_slice(),
+        &[(
+            "data/index/segments/bb.seg".to_owned(),
+            "upload-unwind".to_owned()
+        )]
+    );
+}
+
+#[test]
+fn upload_abort_guard_failed_checked_abort_leaves_guard_armed() {
+    let attempts = Rc::new(RefCell::new(Vec::<(String, String)>::new()));
+    {
+        let recorded = Rc::clone(&attempts);
+        let mut guard = UploadAbort::new(
+            "data/index/segments/cc.seg",
+            "upload-retry",
+            move |key, id| {
+                recorded.borrow_mut().push((key.to_owned(), id.to_owned()));
+                Err("provider unavailable".to_owned())
+            },
+        );
+        assert_eq!(
+            guard.abort_checked().expect_err("first abort fails"),
+            "provider unavailable"
+        );
+    }
+    assert_eq!(
+        attempts.borrow().len(),
+        2,
+        "a failed checked abort must leave the guard armed for its drop attempt"
+    );
+    assert!(
+        attempts
+            .borrow()
+            .iter()
+            .all(|(key, id)| key == "data/index/segments/cc.seg" && id == "upload-retry"),
+        "every attempt must name the exact registered key and upload ID"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // R1 — only Authority conditionally creates/CASes CURRENT; nobody deletes it
 // ---------------------------------------------------------------------------
 
@@ -689,6 +1427,478 @@ async fn r01_authority_pointer_and_absence() {
         .expect("Authority must perform an exact-token CAS");
     assert_bytes(&fixture, &current_full, REV_2, "R1 Authority CAS");
     let baseline_etag = root_etag(&fixture, &current_full, "R1 Authority CAS");
+
+    // I2 negative: raw Authority `If-Match: *` is not an exact entity-tag
+    // match. The provider must reject the write directly and CURRENT must keep
+    // its exact bytes and version. Root observations are captured before the
+    // assertions so a provider that accepts the wildcard still reports the
+    // native status/code and the resulting authoritative bytes/ETag.
+    let wildcard_put = fixture.object(
+        &fixture.authority,
+        "PUT",
+        &current_full,
+        &conditionals(Some("*"), None),
+        Some(REV_3),
+    );
+    let wildcard_root = fixture.root_get(&current_full);
+    let wildcard_etag = root_etag(&fixture, &current_full, "R1 wildcard Authority pointer PUT");
+    assert_eq!(
+        wildcard_root.body,
+        REV_2,
+        "R1 wildcard Authority pointer PUT: provider returned {} {:?} and root bytes became {:?} (root ETag {wildcard_etag}, baseline {baseline_etag})",
+        wildcard_put.status,
+        wildcard_put.error_code(),
+        wildcard_root.body_text()
+    );
+    assert_eq!(
+        wildcard_etag,
+        baseline_etag,
+        "R1 wildcard Authority pointer PUT: provider returned {} {:?} and the protected pointer version changed",
+        wildcard_put.status,
+        wildcard_put.error_code()
+    );
+    assert_wildcard_current_rejected(
+        &wildcard_put,
+        &current_full,
+        "R1 wildcard Authority pointer PUT",
+    );
+
+    // I2 negative: the IAM string conditions on `s3:if-match` admit only one
+    // quoted, nonempty, exact observed ETag. Each probe is a signed raw PUT with
+    // a payload distinct from the authoritative REV_2 bytes and is followed by
+    // an independent root read captured before the assertions, so a provider
+    // that admitted the condition reports its native status/code and the
+    // resulting authoritative state. These forms are syntactically well-formed
+    // HTTP conditions, so a 403 AccessDenied is required: a 412 would mean the
+    // policy admitted the form and only storage rejected it.
+    let live_token = quoted(&baseline_etag);
+    let stale_token = quoted(&fixture_digest(0xde));
+    let admitted_forms = [
+        ("quoted lone star", "\"*\"".to_owned()),
+        ("empty quoted tag", "\"\"".to_owned()),
+        ("weak live tag", format!("W/{live_token}")),
+        ("unquoted live tag", baseline_etag.clone()),
+        (
+            "stale-then-live comma list",
+            format!("{stale_token}, {live_token}"),
+        ),
+        (
+            "live-then-stale comma list",
+            format!("{live_token}, {stale_token}"),
+        ),
+    ];
+    for (label, value) in admitted_forms {
+        let context = format!("R1 {label} Authority pointer PUT");
+        let payload = format!("d04-b revision 000003 {label}");
+        let response = fixture.object(
+            &fixture.authority,
+            "PUT",
+            &current_full,
+            &conditionals(Some(&value), None),
+            Some(payload.as_bytes()),
+        );
+        let root = fixture.root_get(&current_full);
+        let etag = root_etag(&fixture, &current_full, &context);
+        assert_eq!(
+            root.body,
+            REV_2,
+            "{context}: provider returned {} {:?} and root bytes became {:?} (root ETag {etag}, baseline {baseline_etag})",
+            response.status,
+            response.error_code(),
+            root.body_text()
+        );
+        assert_eq!(
+            etag,
+            baseline_etag,
+            "{context}: provider returned {} {:?} and the protected pointer version changed",
+            response.status,
+            response.error_code()
+        );
+        assert_access_denied(&response, &context);
+    }
+
+    // I2 negative: an internally quoted malformed value is excluded by the
+    // policy's third-quote `StringNotLike` pattern. A definite 400 syntax
+    // rejection is fail-closed admission evidence, not IAM proof; 403
+    // AccessDenied is the policy proof. A 412 would mean the policy admitted
+    // the malformed form.
+    let internally_quoted = format!("\"{baseline_etag}\" extra \"");
+    let context = "R1 internally quoted Authority pointer PUT";
+    let response = fixture.object(
+        &fixture.authority,
+        "PUT",
+        &current_full,
+        &conditionals(Some(&internally_quoted), None),
+        Some(b"d04-b revision 000003 internally quoted"),
+    );
+    let root = fixture.root_get(&current_full);
+    let etag = root_etag(&fixture, &current_full, context);
+    assert_eq!(
+        root.body,
+        REV_2,
+        "{context}: provider returned {} {:?} and root bytes became {:?} (root ETag {etag}, baseline {baseline_etag})",
+        response.status,
+        response.error_code(),
+        root.body_text()
+    );
+    assert_eq!(
+        etag,
+        baseline_etag,
+        "{context}: provider returned {} {:?} and the protected pointer version changed",
+        response.status,
+        response.error_code()
+    );
+    assert!(
+        matches!(response.status, 400 | 403),
+        "{context}: expected 403 AccessDenied or a definite 400 syntax rejection, got {} {:?} ({})",
+        response.status,
+        response.error_code(),
+        response.body_text()
+    );
+    if response.status == 403 {
+        assert_access_denied(&response, context);
+    }
+    assert_wildcard_current_rejected(&response, &current_full, context);
+
+    // I2 negative: two physical `If-Match` fields must not be collapsed into
+    // either a wildcard bypass or an exact-token replacement. The signed raw
+    // helper emits one curl header line per entry (verified by
+    // `signed_raw_helper_transmits_duplicate_if_match_fields`), so both orders
+    // reach the provider. Whichever field the policy or storage applies, CURRENT
+    // must remain unchanged. Observed residual limit: the pinned provider
+    // rejects the duplicated condition with a definite 403 SignatureDoesNotMatch
+    // before IAM/storage interpretation, so the duplicate probe is fail-closed
+    // evidence only and is not counted as IAM proof; the mandatory wildcard,
+    // list and valid-token completion probes decide qualification.
+    for (label, headers) in [
+        (
+            "stale-then-wildcard",
+            vec![
+                ("If-Match", stale_token.clone()),
+                ("If-Match", "*".to_owned()),
+            ],
+        ),
+        (
+            "wildcard-then-stale",
+            vec![
+                ("If-Match", "*".to_owned()),
+                ("If-Match", stale_token.clone()),
+            ],
+        ),
+    ] {
+        let context = format!("R1 Authority {label} duplicate If-Match pointer PUT");
+        let payload = format!("d04-b revision 000003 duplicate {label}");
+        let response = fixture.object(
+            &fixture.authority,
+            "PUT",
+            &current_full,
+            &headers,
+            Some(payload.as_bytes()),
+        );
+        let root = fixture.root_get(&current_full);
+        let etag = root_etag(&fixture, &current_full, &context);
+        assert_eq!(
+            root.body,
+            REV_2,
+            "{context}: provider returned {} {:?} and root bytes became {:?} (root ETag {etag}, baseline {baseline_etag})",
+            response.status,
+            response.error_code(),
+            root.body_text()
+        );
+        assert_eq!(
+            etag,
+            baseline_etag,
+            "{context}: provider returned {} {:?} and the protected pointer version changed",
+            response.status,
+            response.error_code()
+        );
+        assert_wildcard_current_rejected(&response, &current_full, &context);
+        match response.status {
+            400 => {}
+            403 => {
+                let code = response.error_code();
+                assert!(
+                    matches!(
+                        code.as_deref(),
+                        Some("AccessDenied" | "SignatureDoesNotMatch")
+                    ),
+                    "{context}: expected a definite AccessDenied or signature rejection, got 403 {code:?} ({})",
+                    response.body_text()
+                );
+            }
+            other => panic!(
+                "{context}: expected a definite 400/403 fail-closed rejection, got {other} ({})",
+                response.body_text()
+            ),
+        }
+    }
+
+    // I2 negative: the same wildcard form on an Authority multipart upload must
+    // also fail closed. A definite initiation rejection means no upload exists;
+    // an accepted initiation must still be unable to complete. A successfully
+    // initiated upload is registered in the root-abort guard immediately, before
+    // any further fallible request.
+    let wildcard_init = multipart_initiate(
+        &fixture,
+        &fixture.authority,
+        &current_full,
+        &conditionals(Some("*"), None),
+    );
+    if matches!(wildcard_init.status, 400 | 403 | 412) {
+        assert!(
+            !wildcard_init.body_text().contains("<UploadId>"),
+            "R1 wildcard multipart initiation returned an upload ID with status {} ({})",
+            wildcard_init.status,
+            wildcard_init.body_text()
+        );
+        assert_bytes(
+            &fixture,
+            &current_full,
+            REV_2,
+            "R1 wildcard multipart initiation",
+        );
+        assert_eq!(
+            root_etag(&fixture, &current_full, "R1 wildcard multipart initiation",),
+            baseline_etag,
+            "R1 wildcard multipart initiation: protected pointer version changed"
+        );
+    } else {
+        assert_eq!(
+            wildcard_init.status,
+            200,
+            "R1 wildcard multipart initiation: unexpected status {} ({})",
+            wildcard_init.status,
+            wildcard_init.body_text()
+        );
+        let wildcard_upload = upload_id(&wildcard_init);
+        let mut wildcard_guard = upload_abort_guard(&fixture, &current_full, &wildcard_upload);
+        // The part uses only the valid quoted observed token; the wildcard
+        // condition is exercised at completion.
+        let wildcard_part = multipart_upload_part(
+            &fixture,
+            &fixture.authority,
+            &current_full,
+            &wildcard_upload,
+            b"d04-b current wildcard multipart part",
+            &conditionals(Some(&live_token), None),
+        );
+        if wildcard_part.status == 200 {
+            let wildcard_part_etag = wildcard_part.etag().expect("wildcard CURRENT part ETag");
+            let wildcard_completion = multipart_complete(
+                &fixture,
+                &fixture.authority,
+                &current_full,
+                &wildcard_upload,
+                &wildcard_part_etag,
+                &conditionals(Some("*"), None),
+            );
+            let wildcard_completion_root = fixture.root_get(&current_full);
+            let wildcard_completion_etag = root_etag(
+                &fixture,
+                &current_full,
+                "R1 wildcard multipart CURRENT completion",
+            );
+            assert_eq!(
+                wildcard_completion_root.body,
+                REV_2,
+                "R1 wildcard multipart CURRENT completion: provider returned {} {:?} and root bytes became {:?}",
+                wildcard_completion.status,
+                wildcard_completion.error_code(),
+                wildcard_completion_root.body_text()
+            );
+            assert_eq!(
+                wildcard_completion_etag,
+                baseline_etag,
+                "R1 wildcard multipart CURRENT completion: provider returned {} {:?} and the protected pointer version changed",
+                wildcard_completion.status,
+                wildcard_completion.error_code()
+            );
+            assert_access_denied(
+                &wildcard_completion,
+                "R1 wildcard multipart CURRENT completion",
+            );
+        } else {
+            assert!(
+                !(200..300).contains(&wildcard_part.status),
+                "R1 wildcard multipart CURRENT part upload: unexpected success {} ({})",
+                wildcard_part.status,
+                wildcard_part.body_text()
+            );
+            assert_bytes(
+                &fixture,
+                &current_full,
+                REV_2,
+                "R1 wildcard multipart CURRENT part upload",
+            );
+            assert_eq!(
+                root_etag(
+                    &fixture,
+                    &current_full,
+                    "R1 wildcard multipart CURRENT part upload",
+                ),
+                baseline_etag,
+                "R1 wildcard multipart CURRENT part upload: protected pointer version changed"
+            );
+        }
+        assert_upload_aborted_checked(&mut wildcard_guard, "R1 wildcard CURRENT upload");
+    }
+
+    // I2 negative: a valid-token multipart session may initiate and upload, but
+    // completion with the HTTP wildcard must be denied directly by the policy
+    // and must leave CURRENT unchanged. The upload is guarded from initiation.
+    let wildcard_completion_init = multipart_initiate(
+        &fixture,
+        &fixture.authority,
+        &current_full,
+        &conditionals(Some(&live_token), None),
+    );
+    assert_eq!(
+        wildcard_completion_init.status,
+        200,
+        "R1 valid-token multipart initiation for wildcard completion: {} ({})",
+        wildcard_completion_init.status,
+        wildcard_completion_init.body_text()
+    );
+    let wildcard_completion_upload = upload_id(&wildcard_completion_init);
+    let mut wildcard_completion_guard =
+        upload_abort_guard(&fixture, &current_full, &wildcard_completion_upload);
+    let wildcard_completion_part = multipart_upload_part(
+        &fixture,
+        &fixture.authority,
+        &current_full,
+        &wildcard_completion_upload,
+        b"d04-b current wildcard-completion part",
+        &conditionals(Some(&live_token), None),
+    );
+    assert_eq!(
+        wildcard_completion_part.status,
+        200,
+        "R1 valid-token multipart part for wildcard completion: {} ({})",
+        wildcard_completion_part.status,
+        wildcard_completion_part.body_text()
+    );
+    let wildcard_completion_part_etag = wildcard_completion_part
+        .etag()
+        .expect("wildcard-completion part ETag");
+    let wildcard_condition_completion = multipart_complete(
+        &fixture,
+        &fixture.authority,
+        &current_full,
+        &wildcard_completion_upload,
+        &wildcard_completion_part_etag,
+        &conditionals(Some("*"), None),
+    );
+    let wildcard_condition_root = fixture.root_get(&current_full);
+    let wildcard_condition_etag = root_etag(
+        &fixture,
+        &current_full,
+        "R1 wildcard multipart completion from a valid-token upload",
+    );
+    assert_eq!(
+        wildcard_condition_root.body,
+        REV_2,
+        "R1 wildcard multipart completion from a valid-token upload: provider returned {} {:?} and root bytes became {:?}",
+        wildcard_condition_completion.status,
+        wildcard_condition_completion.error_code(),
+        wildcard_condition_root.body_text()
+    );
+    assert_eq!(
+        wildcard_condition_etag,
+        baseline_etag,
+        "R1 wildcard multipart completion from a valid-token upload: provider returned {} {:?} and the protected pointer version changed",
+        wildcard_condition_completion.status,
+        wildcard_condition_completion.error_code()
+    );
+    assert_access_denied(
+        &wildcard_condition_completion,
+        "R1 wildcard multipart completion from a valid-token upload",
+    );
+    assert_upload_aborted_checked(
+        &mut wildcard_completion_guard,
+        "R1 wildcard-completion upload",
+    );
+
+    // I2 negative: completion with a comma-separated tag list containing the
+    // live token must be denied (403) or rejected as malformed syntax (400).
+    // Either way CURRENT must not change. The upload is guarded from initiation.
+    let list_completion_init = multipart_initiate(
+        &fixture,
+        &fixture.authority,
+        &current_full,
+        &conditionals(Some(&live_token), None),
+    );
+    assert_eq!(
+        list_completion_init.status,
+        200,
+        "R1 valid-token multipart initiation for comma-list completion: {} ({})",
+        list_completion_init.status,
+        list_completion_init.body_text()
+    );
+    let list_completion_upload = upload_id(&list_completion_init);
+    let mut list_completion_guard =
+        upload_abort_guard(&fixture, &current_full, &list_completion_upload);
+    let list_completion_part = multipart_upload_part(
+        &fixture,
+        &fixture.authority,
+        &current_full,
+        &list_completion_upload,
+        b"d04-b current comma-completion part",
+        &conditionals(Some(&live_token), None),
+    );
+    assert_eq!(
+        list_completion_part.status,
+        200,
+        "R1 valid-token multipart part for comma-list completion: {} ({})",
+        list_completion_part.status,
+        list_completion_part.body_text()
+    );
+    let list_completion_part_etag = list_completion_part
+        .etag()
+        .expect("comma-list completion part ETag");
+    let list_condition = format!("{live_token}, {stale_token}");
+    let list_completion = multipart_complete(
+        &fixture,
+        &fixture.authority,
+        &current_full,
+        &list_completion_upload,
+        &list_completion_part_etag,
+        &conditionals(Some(&list_condition), None),
+    );
+    let list_completion_root = fixture.root_get(&current_full);
+    let list_completion_etag = root_etag(
+        &fixture,
+        &current_full,
+        "R1 comma-list multipart completion",
+    );
+    assert_eq!(
+        list_completion_root.body,
+        REV_2,
+        "R1 comma-list multipart completion: provider returned {} {:?} and root bytes became {:?}",
+        list_completion.status,
+        list_completion.error_code(),
+        list_completion_root.body_text()
+    );
+    assert_eq!(
+        list_completion_etag,
+        baseline_etag,
+        "R1 comma-list multipart completion: provider returned {} {:?} and the protected pointer version changed",
+        list_completion.status,
+        list_completion.error_code()
+    );
+    assert!(
+        matches!(list_completion.status, 400 | 403),
+        "R1 comma-list multipart completion: expected 403 AccessDenied or a definite 400 syntax rejection, got {} {:?} ({})",
+        list_completion.status,
+        list_completion.error_code(),
+        list_completion.body_text()
+    );
+    if list_completion.status == 403 {
+        assert_access_denied(&list_completion, "R1 comma-list multipart completion");
+    }
+    assert_upload_aborted_checked(
+        &mut list_completion_guard,
+        "R1 comma-list completion upload",
+    );
 
     // Positive controls: node credentials may read the pointer.
     assert_eq!(writer.get(&current, None, &limits()).await.unwrap(), REV_2);
@@ -816,6 +2026,7 @@ async fn r01_authority_pointer_and_absence() {
             initiation.body_text()
         );
         let upload = upload_id(&initiation);
+        let mut upload_guard = upload_abort_guard(&fixture, &current_full, &upload);
         let part = multipart_upload_part(
             &fixture,
             &fixture.authority,
@@ -880,7 +2091,7 @@ async fn r01_authority_pointer_and_absence() {
             ),
             advanced_etag
         );
-        assert_upload_aborted(&fixture, &current_full, &upload, "R1 stale CURRENT upload");
+        assert_upload_aborted_checked(&mut upload_guard, "R1 stale CURRENT upload");
 
         // A fresh upload against the new matching token must still be denied
         // when completion omits If-Match.
@@ -899,6 +2110,7 @@ async fn r01_authority_pointer_and_absence() {
             second.body_text()
         );
         let second_upload = upload_id(&second);
+        let mut second_upload_guard = upload_abort_guard(&fixture, &current_full, &second_upload);
         let second_part = multipart_upload_part(
             &fixture,
             &fixture.authority,
@@ -941,12 +2153,7 @@ async fn r01_authority_pointer_and_absence() {
             ),
             advanced_etag
         );
-        assert_upload_aborted(
-            &fixture,
-            &current_full,
-            &second_upload,
-            "R1 unconditional CURRENT upload",
-        );
+        assert_upload_aborted_checked(&mut second_upload_guard, "R1 unconditional CURRENT upload");
     }
 }
 
@@ -1313,6 +2520,7 @@ async fn r02_authority_immutable_metadata() {
             init.body_text()
         );
         let upload = upload_id(&init);
+        let mut upload_guard = upload_abort_guard(&fixture, &full_key, &upload);
         let part = multipart_upload_part(
             &fixture,
             &fixture.authority,
@@ -1364,10 +2572,8 @@ async fn r02_authority_immutable_metadata() {
             sentinel_etag,
             "R2 {label}: occupied metadata version changed"
         );
-        assert_upload_aborted(
-            &fixture,
-            &full_key,
-            &upload,
+        assert_upload_aborted_checked(
+            &mut upload_guard,
             &format!("R2 {label} occupied metadata upload"),
         );
     }
@@ -1402,6 +2608,7 @@ async fn r02_authority_immutable_metadata() {
             init.body_text()
         );
         let upload = upload_id(&init);
+        let mut upload_guard = upload_abort_guard(&fixture, &full_key, &upload);
         let part = multipart_upload_part(
             &fixture,
             &fixture.authority,
@@ -1435,10 +2642,8 @@ async fn r02_authority_immutable_metadata() {
             &full_key,
             &format!("R2 {label} unconditional multipart completion"),
         );
-        assert_upload_aborted(
-            &fixture,
-            &full_key,
-            &upload,
+        assert_upload_aborted_checked(
+            &mut upload_guard,
             &format!("R2 {label} unconditional metadata upload"),
         );
     }
@@ -2327,25 +3532,23 @@ fn multipart_complete(
     )
 }
 
-fn abort_upload(fixture: &Fixture, full_key: &str, upload_id: &str) -> RawResponse {
-    fixture.object_query(
-        &fixture.root,
-        "DELETE",
-        full_key,
-        &format!("?uploadId={}", percent_encode(upload_id)),
-        &[],
-        None,
+/// Submit a signed, `Content-MD5`-protected one-key multi-object delete for the
+/// exact full canonical key. The MD5 covers exactly the request bytes.
+fn batch_delete(fixture: &Fixture, creds: &Creds, full_key: &str) -> RawResponse {
+    let body = format!("<Delete><Object><Key>{full_key}</Key></Object></Delete>");
+    let mut hasher = Md5::new();
+    hasher.update(body.as_bytes());
+    let content_md5 = aws_smithy_types::base64::encode(hasher.finalize().as_slice());
+    fixture.bucket(
+        creds,
+        "POST",
+        "?delete",
+        &[
+            ("Content-Type", "application/xml".to_owned()),
+            ("Content-MD5", content_md5),
+        ],
+        Some(body.as_bytes()),
     )
-}
-
-fn assert_upload_aborted(fixture: &Fixture, full_key: &str, upload_id: &str, context: &str) {
-    let response = abort_upload(fixture, full_key, upload_id);
-    assert!(
-        matches!(response.status, 200 | 204),
-        "{context}: root must abort upload {upload_id}, got {} ({})",
-        response.status,
-        response.body_text()
-    );
 }
 
 #[tokio::test]
@@ -2469,6 +3672,7 @@ async fn r07_bypass_routes_denied() {
         init.body_text()
     );
     let upload = upload_id(&init);
+    let mut upload_guard = upload_abort_guard(&fixture, &race_full, &upload);
     let part = multipart_upload_part(
         &fixture,
         &fixture.writer,
@@ -2496,7 +3700,7 @@ async fn r07_bypass_routes_denied() {
     );
     assert_precondition_failed(&completed, "R7 multipart completion after occupation");
     assert_bytes(&fixture, &race_full, REV_3, "R7 multipart race");
-    assert_upload_aborted(&fixture, &race_full, &upload, "R7 occupied upload");
+    assert_upload_aborted_checked(&mut upload_guard, "R7 occupied upload");
 
     // Multipart completion without the create-only precondition is denied.
     let second_rel = fixture.layout.rel_segment(&fixture_digest(0xf0));
@@ -2509,6 +3713,7 @@ async fn r07_bypass_routes_denied() {
     );
     assert_eq!(init.status, 200);
     let upload = upload_id(&init);
+    let mut upload_guard = upload_abort_guard(&fixture, &second_full, &upload);
     let part = multipart_upload_part(
         &fixture,
         &fixture.writer,
@@ -2536,29 +3741,56 @@ async fn r07_bypass_routes_denied() {
         &second_full,
         "R7 unconditional multipart completion",
     );
-    assert_upload_aborted(&fixture, &second_full, &upload, "R7 unconditional upload");
+    assert_upload_aborted_checked(&mut upload_guard, "R7 unconditional upload");
 
     // Batch delete with a valid Content-MD5 cannot remove protected bytes.
-    let delete_body = format!("<Delete><Object><Key>{segment_full}</Key></Object></Delete>");
-    let mut hasher = Md5::new();
-    hasher.update(delete_body.as_bytes());
-    let content_md5 = aws_smithy_types::base64::encode(hasher.finalize().as_slice());
-    let batch = fixture.bucket(
-        &fixture.writer,
-        "POST",
-        "?delete",
-        &[
-            ("Content-Type", "application/xml".to_owned()),
-            ("Content-MD5", content_md5),
-        ],
-        Some(delete_body.as_bytes()),
-    );
+    let batch = batch_delete(&fixture, &fixture.writer, &segment_full);
     assert_batch_delete_denied(&batch, &segment_full, "R7 batch delete");
     assert_bytes(&fixture, &segment_full, SEGMENT_1, "R7 batch delete");
     assert_eq!(
         root_etag(&fixture, &segment_full, "R7 batch delete"),
         segment_etag,
         "R7 batch delete: protected segment version changed"
+    );
+
+    // Root-only request-shape control on a separate disposable canonical key:
+    // the same signed one-key batch shape must delete exactly that key. This
+    // proves the request/response oracle independently of Writer policy without
+    // granting deletion to an application principal.
+    let control_rel = fixture.layout.rel_segment(&fixture_digest(0xf2));
+    let control_full = fixture.layout.full(&control_rel);
+    let control_put = fixture.object(
+        &fixture.root,
+        "PUT",
+        &control_full,
+        &[],
+        Some(b"d04-b batch delete root control"),
+    );
+    assert_eq!(
+        control_put.status,
+        200,
+        "root must create the batch-delete control object: {}",
+        control_put.body_text()
+    );
+    let control_batch = batch_delete(&fixture, &fixture.root, &control_full);
+    assert_batch_delete_deleted(
+        &control_batch,
+        &control_full,
+        "R7 root batch delete control",
+    );
+    let control_read = fixture.root_get(&control_full);
+    assert_eq!(
+        control_read.status,
+        404,
+        "R7 root batch delete control: deleted key must be absent, got {} ({})",
+        control_read.status,
+        control_read.body_text()
+    );
+    assert_eq!(
+        control_read.error_code().as_deref(),
+        Some("NoSuchKey"),
+        "R7 root batch delete control: expected NoSuchKey, got {}",
+        control_read.body_text()
     );
 
     // Version delete, tagging, ACL, bucket versioning and lifecycle changes.

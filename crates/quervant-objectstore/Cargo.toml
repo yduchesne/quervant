@@ -53,6 +53,9 @@ getrandom = "0.3.4"
 md-5 = "0.10"
 # Test-only structural comparison of IAM policy documents.
 serde_json = "1"
+# Test-only XML tokenizer used by the D04-B multi-object delete oracle. It is
+# already a transitive dependency of the AWS SDK; no custom XML parsing.
+xmlparser = "0.13.6"
 # Test-only private scratch directories created with mode 0700 at creation.
 tempfile = "3.27.0"
 tokio = { version = "1.47", features = [

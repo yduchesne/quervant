@@ -26,11 +26,25 @@
 //! Null(s3:if-match, false)
 //! Null(s3:if-none-match, true)
 //! Null(s3:x-amz-copy-source, true)
+//! StringLike(s3:if-match, "?*")
+//! StringNotEquals(s3:if-match, ["*", "\"*\""])
+//! StringNotLike(s3:if-match, ["*,*", "*\"*\"*\"*"])
 //! ```
 //!
 //! The replacement branch permits an `If-Match` conditional PUT but forbids an
 //! `If-None-Match` creation and any copy source. Combining both conditional
 //! headers matches neither branch and is therefore denied.
+//!
+//! The string conditions are ordinary IAM string operators (an IAM glob, not a
+//! hand-written parser). `StringLike` requires the header value to open and
+//! close with a quote around at least one character, which also excludes weak
+//! (`W/"..."`) and unquoted values because they do not begin with a quote.
+//! `StringNotEquals` excludes the HTTP wildcard and a quoted lone star, and
+//! `StringNotLike` excludes any comma-separated tag list and any value with a
+//! third quote (an internally quoted malformed value). One quoted, nonempty,
+//! exact observed ETag satisfies every condition. The provider applies the same
+//! replacement rule to plain PUT and multipart completion, so neither route can
+//! turn a wildcard or multi-tag condition into a pointer replacement.
 
 #![allow(dead_code)]
 
@@ -203,6 +217,11 @@ pub fn create_only_condition() -> Value {
 }
 
 /// The provider-enforced exact-token replacement condition.
+///
+/// The value must be one quoted, nonempty, exact ETag: the HTTP wildcard, a
+/// quoted lone star, the empty tag, weak and unquoted forms, comma-separated
+/// tag lists and internally quoted malformed values all fail at least one
+/// condition operator.
 #[must_use]
 pub fn exact_replace_condition() -> Value {
     json!({
@@ -210,7 +229,10 @@ pub fn exact_replace_condition() -> Value {
             "s3:if-match": "false",
             "s3:if-none-match": "true",
             "s3:x-amz-copy-source": "true",
-        }
+        },
+        "StringLike": { "s3:if-match": "\"?*\"" },
+        "StringNotEquals": { "s3:if-match": ["*", "\"*\""] },
+        "StringNotLike": { "s3:if-match": ["*,*", "*\"*\"*\"*"] },
     })
 }
 

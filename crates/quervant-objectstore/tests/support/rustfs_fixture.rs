@@ -250,6 +250,29 @@ fn read_headers(path: &Path) -> Result<Vec<(String, String)>, String> {
     Ok(parse_headers(&text))
 }
 
+/// Normalize a policy document for semantic comparison.
+///
+/// IAM policy arrays (`Action`, `Resource` and condition operand lists) are
+/// sets: their order carries no meaning. The pinned provider may re-serialize
+/// an accepted document with a different array order, so installed-vs-generated
+/// equality is compared after sorting every array by its normalized form. This
+/// does not ignore a changed value, operator, resource or action.
+fn normalized_policy(value: &Value) -> Value {
+    match value {
+        Value::Array(items) => {
+            let mut normalized: Vec<Value> = items.iter().map(normalized_policy).collect();
+            normalized.sort_by_key(|item| item.to_string());
+            Value::Array(normalized)
+        }
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, value)| (key.clone(), normalized_policy(value)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
 impl Http {
     /// Create a client for an HTTP(S) endpoint and signing region.
     ///
@@ -890,8 +913,8 @@ impl Fixture {
             let expected: Value = serde_json::from_str(&policy_json(&self.layout, role))
                 .expect("generated policy JSON");
             assert_eq!(
-                installed,
-                &expected,
+                normalized_policy(installed),
+                normalized_policy(&expected),
                 "installed policy for {} differs from the generated document",
                 role.label()
             );
@@ -1077,6 +1100,44 @@ mod tests {
         write_private(&path, &[0xff, 0xfe, b'\r', b'\n']).expect("write malformed header file");
         let error = read_headers(&path).expect_err("malformed UTF-8 headers must fail");
         assert!(error.contains("UTF-8"), "{error}");
+    }
+
+    #[test]
+    fn policy_normalization_ignores_array_order_but_not_values() {
+        let submitted = serde_json::json!({
+            "Statement": [{
+                "Action": ["s3:GetObject", "s3:PutObject"],
+                "Condition": {
+                    "StringNotLike": { "s3:if-match": ["*,*", "*\"*\"*\"*"] }
+                }
+            }]
+        });
+        let provider_serialized = serde_json::json!({
+            "Statement": [{
+                "Action": ["s3:PutObject", "s3:GetObject"],
+                "Condition": {
+                    "StringNotLike": { "s3:if-match": ["*\"*\"*\"*", "*,*"] }
+                }
+            }]
+        });
+        assert_eq!(
+            normalized_policy(&submitted),
+            normalized_policy(&provider_serialized),
+            "semantically equal policies must compare equal regardless of array order"
+        );
+        let changed_operand = serde_json::json!({
+            "Statement": [{
+                "Action": ["s3:PutObject", "s3:GetObject"],
+                "Condition": {
+                    "StringNotLike": { "s3:if-match": ["*\"*\"*\"*"] }
+                }
+            }]
+        });
+        assert_ne!(
+            normalized_policy(&submitted),
+            normalized_policy(&changed_operand),
+            "a changed condition operand must not compare equal"
+        );
     }
 
     #[cfg(unix)]
