@@ -317,13 +317,58 @@ Core may prepare a locally committed candidate but cannot advance authoritative 
 
 #### Initialization
 
-Distinguish an absent authority pointer (uninitialized or unexpectedly missing), an explicitly initialized pointer with no committed generation, and a pointer selecting committed data. Initial owner and committed generation may be absent; do not invent a generation-zero manifest. Actual committed generations start at one. Pointer creation is explicit, authorized and strict create-if-absent. Unexpected loss of a previously initialized pointer is not permission to recreate it. The durable bootstrap admission and missing-pointer recovery protocol remain open decisions to settle before operational initialization.
+Distinguish an absent authority pointer (uninitialized or unexpectedly missing), an explicitly initialized pointer with no committed generation, and a pointer selecting committed data. Initial owner and committed generation may be absent; do not invent a generation-zero manifest. Actual committed generations start at one. Pointer creation is explicit, authorized and strict create-if-absent. Unexpected loss of a previously initialized pointer is not permission to recreate it. The approved durable provisioning protocol below governs bootstrap admission and missing-pointer handling.
 
-D04-C owns the new type, key grammar, canonical codec, structural invariants and pure transition logic. D04-E/G/H own the corresponding authorized operational CAS paths; D04-F owns core preparation and manifest addressing. No Search Node activation or destructive GC is enabled by this structural decision.
+D04-C owns the new type, key grammar, canonical codec, structural invariants and pure transition logic. D04-P1/P2 own catalog provisioning admission and actual pointer initialization. D04-E/G/H own the corresponding authorized operational CAS paths; D04-F owns core preparation and manifest addressing. No Search Node activation or destructive GC is enabled by this structural decision.
+
+### Durable catalog provisioning and authority initialization (D04-P1 / D04-P2)
+
+**Architecture and subdivision: approved.** Introduce two bounded prerequisite implementation PRs between D04-C and D04-D. D04-P1 establishes the catalog lifecycle and metadata transaction contract; D04-P2 implements resumable authority initialization. Finalize their exact catalog command/record encoding, transaction guards, credentials and error contracts before implementation.
+
+#### Index lifecycle and admission
+
+Extend the existing D02 metadata-only lifecycle with Provisioning and Provisioned, preserving existing Creating, DeletingUnprovisioned and Deleted meanings.
+
+```text
+Creating -> Provisioning -> Provisioned
+    |
+    +-> DeletingUnprovisioned -> Deleted
+```
+
+Creating means physical provisioning has not been authorized. Provisioning is an irreversible durable admission boundary: one or more shard pointers may already exist. Provisioned means every expected shard authority pointer has been initialized and confirmed, not that the index is active or searchable. No transition from Provisioning or Provisioned back to Creating is permitted; physical deletion is outside D04.
+
+| Operation | Creating | Provisioning | Provisioned |
+|---|---|---|---|
+| Rename | Allow | Allow | Allow |
+| Replace schema | Allow | Deny | Deny |
+| Begin unprovisioned deletion | Allow | Deny | Deny |
+| Initialize authority pointers | Deny | Allow, only under bound provisioning authorization | Deny |
+| Allocate ordinary writer grants | Deny | Deny | Allow, subject to grant admission |
+| Publish generations | Deny | Deny | Allow, subject to fencing |
+
+Freeze the schema version/digest and routing definition at BeginProvisioning. Rename does not change immutable index identity or shard keys. Schema evolution after provisioning and physical deletion require separately approved later mechanisms. D03 must preserve desired placement for valid Creating, Provisioning and Provisioned bindings and remove it for deleting/deleted indexes; lifecycle advancement alone must not churn otherwise valid assignments. This is desired placement only, not a grant or readiness. D05 retains actual shard lifecycle and activation.
+
+#### Durable progress and operations
+
+Use one bounded durable per-index ProvisioningRecord containing index identity, validated ProvisioningOperationId, frozen schema version/digest, routing definition including shard count, and initialized-shard bitmap. Bind the record to the logical cluster/index and its authorized operation. The existing 1..=1024 shard-count bound permits at most 128 bitmap bytes; reject out-of-range/noncanonical bits. Record and progress survive Coordinator failover. Do not use an in-memory progress cache as authority.
+
+BeginProvisioning atomically transitions Creating to Provisioning and establishes the bound durable record using the catalog's concurrency/idempotency mechanisms, fenced by current Coordinator authority. Compare exact current catalog/schema/routing state; a concurrent schema replacement or unprovisioned deletion cannot cross this boundary. Confirm the durable authorization before any ObjectStore creation.
+
+InitializeShard, under current leader-fenced provisioning admission, reads the exact canonical authority/CURRENT and validates the shard identity and expected initial QPUB state. If its initialized bit is not set and the pointer is absent, use strict atomic create-if-absent for the initial empty pointer. On a conflict or uncertain creation response, re-read and reconcile the exact expected pointer; do not accept an arbitrary existing record, overwrite it or treat a failed read as absence. If the bit is already set and the pointer is unexpectedly absent, malformed or inconsistent, fail closed; never recreate it. After confirming the exact initial pointer, durably set the corresponding progress bit through a guarded etcd transaction. Progress is monotonic. If the pointer creation committed but the progress write did not, a successor can reconcile the present initial pointer and set the bit.
+
+FinishProvisioning requires all expected initialized bits and verification of the complete set of expected pointers. Atomically finalize the catalog lifecycle to Provisioned, guarded by the exact bound operation, frozen catalog binding, complete durable record and current leader proof. Do not require a transaction with one compare per shard. A repeated already-confirmed completion must not start a new provisioning operation or rewrite storage. Only a confirmed Provisioned index admits ordinary grant allocation and publication.
+
+During Provisioning, no grant installation, recovery transition or generation publication may alter the initial pointers. This invariant, provider-enforced pointer lifetime/no normal deletion and durable progress make crash reconciliation safe without cross-store transactions. An absent unconfirmed pointer can be created only inside the authorized never-published bootstrap window. Once confirmed, missing authority is a failure, not a bootstrap opportunity; all missing pointers of a Provisioned index fail closed. Out-of-band metadata rollback, storage deletion and restore are not ordinary bootstrap failures; block normal operations until recovery reconciliation. A lost or ambiguous etcd acknowledgment must be reconciled by fresh pinned authoritative reads, not blind replay.
+
+#### Ownership and implementation boundaries
+
+Keep typed catalog mutations inside the existing catalog abstraction; the Coordinator orchestrates them without gaining an unrestricted raw catalog-write API. Extend exact key/transaction admission and scoped etcd RBAC only for the new approved operations. Use the approved Authority credentials and strict conditional-create interface. No ordinary application deletion, schema migration, activation or full disaster recovery is introduced.
+
+D04-P1 implements the explicit lifecycle, bounded durable progress, fenced begin/progress/finish metadata operations and D03 placement compatibility, with deterministic and real-etcd tests including schema/delete races, monotonic progress, replay and stale leaders. D04-P2 composes those operations with actual ObjectStore initialization, including partial progress, concurrent initializers, lost response, crash between stores, missing confirmed pointer and failover tests using real etcd and RustFS. A complete metadata record without the required authoritative pointers is not successful provisioning. The exact implementation APIs and codec remain subject to detailed plan approval.
 
 ### Durable grant allocation and installation (D04-D / D04-E)
 
-**D04-D allocation architecture: approved.** Operational ownership installation, provisioning/bootstrap admission, authenticated caller binding and the exact record/transaction API and codec remain to be settled. Allocation does not install authority or activate a writer.
+**D04-D allocation architecture: approved.** Operational ownership installation, authenticated caller binding and the exact record/transaction API and codec remain to be settled. D04-P1/P2 supply the approved provisioning prerequisite. Allocation does not install authority or activate a writer.
 
 #### Grant and allocation identities
 
@@ -337,7 +382,7 @@ GrantId is a deterministic, shard-scoped, 16-byte identifier: big-endian recover
 
 #### Allocation and replay
 
-Reconcile current desired writer placement, not an arbitrary caller-selected recipient. Require a valid catalog binding, an eligible enabled live writer node with exact current incarnation, and the exact desired assignment revision. If the latest grant matches the eligible assignment, schema/routing binding and reconciled recovery generation, return that existing valid grant without advancing the epoch or writing a new record. Changed writer, incarnation, assignment revision or other bound identity requires a higher epoch. Missing/ineligible placement rejects allocation. Coordinator failover alone does not invalidate an otherwise valid grant or consume an epoch.
+Reconcile current desired writer placement, not an arbitrary caller-selected recipient. Require a Provisioned index with confirmed initialized shard authority, a valid frozen catalog binding, an eligible enabled live writer node with exact current incarnation, and the exact desired assignment revision. If the latest grant matches the eligible assignment, schema/routing binding and reconciled recovery generation, return that existing valid grant without advancing the epoch or writing a new record. Changed writer, incarnation, assignment revision or other bound identity requires a higher epoch. Missing/ineligible placement rejects allocation. Coordinator failover alone does not invalidate an otherwise valid grant or consume an epoch.
 
 Read the validated ObjectStore authority pointer and its recovery generation, then obtain a fresh linearizable catalog anchor and read the dependent etcd state at that exact pinned revision. Reuse D03 leader/lease proof, deadline and response admission semantics. A grant mutation is one bounded etcd transaction guarding at least exact catalog meta, term, leader identity/lease, desired state, target node epoch/live observations and the prior allocation record (or its guarded absence). Compare the actual observed state, not a reconstructed subset that could hide a concurrent change. Reuse the existing exact comparison policy and extend the key classifier only as needed for the reviewed publication keys. A verified compare-false is Conflict; a potentially applied but unconfirmed mutation is AmbiguousWrite. Do not retry a submitted transaction blindly. Reconcile by fresh authoritative reads and validation in a later operation.
 
@@ -358,10 +403,6 @@ Use the canonical fixed-width identity encodings already approved. The record bi
 An allocation may supersede a previous grant without changing the installed owner. A subsequently validated superseded grant is rejected. A previously admitted installation can race with supersession because etcd and ObjectStore have no shared transaction; do not promise instantaneous cross-store revocation. Once a higher epoch is installed, a lower one cannot install over it. After a recovery barrier, all previous-generation grants are stale regardless of epoch.
 
 D04-E must specify exact caller authorization, latest-grant validation and token-bound conditional installation, handling of competing installs, lost acknowledgments, stale leadership and admission/installation interleavings. No node is active merely because it received a grant.
-
-#### Provisioning prerequisite (open architecture decision)
-
-D02 has only the metadata-only Creating, DeletingUnprovisioned and Deleted lifecycle. D03 uses Creating as its managed catalog binding and resets on schema change. Durable shard authority initialization cannot be introduced while treating provisioned data as unprovisioned. Before allocation/installation, settle an explicit catalog provisioning boundary, the schema/placement constraints and a durable initialization protocol distinguishing never-initialized from unexpectedly missing authority. Reconcile D02/D03 semantics without authorizing physical deletion or the full D05 lifecycle. Review whether to introduce a separate small prerequisite implementation PR rather than enlarge D04-D.
 
 ### Publication, uncertainty and immutable protection (D04-G)
 
