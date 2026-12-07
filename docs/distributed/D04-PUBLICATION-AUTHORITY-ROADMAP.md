@@ -9,7 +9,7 @@ required-checks:
 - rust
 
 <!--
-D04-ARCH is an external documentation prerequisite; merge it before running this roadmap. The binding design and shared planning rules are in D04-PUBLICATION-AUTHORITY.md. The ordered items below are the twelve approved implementation PRs. Do not treat status as merge evidence. The operator maintains status annotations after verified merge. Each PR's Checks are mandatory executable local gates; runners introduced by that PR must exist, execute real Rust tests and propagate failures before these commands run. See AGENTS.md and docs/QA_EXECUTION_POLICY.md for applicable checks and environment setup.
+D04-ARCH is an external documentation prerequisite; merge it before running this roadmap. The binding design and shared planning rules are in D04-PUBLICATION-AUTHORITY.md. The ordered items below are the twelve approved implementation PRs. Do not treat status as merge evidence. The operator maintains status annotations after verified merge. The roadmap, approved design and grind.toml are operator-owned and outside implementation-agent Allowed Paths. CR-1 through CR-3 in the architecture document must be approved and incorporated into this roadmap before D04-ARCH merges. Each PR's Checks are mandatory executable local gates; runners introduced by that PR must exist, execute real Rust tests and propagate failures before these commands run. See AGENTS.md and docs/QA_EXECUTION_POLICY.md for applicable checks and environment setup.
 -->
 
 ## D04-A: ObjectStore conditional-update contract
@@ -20,6 +20,8 @@ PENDING
 ### Goal
 Implement the approved provider-neutral ConditionalObjectStore extension and exact-token API in quervant-objectstore, preserving the existing immutable ObjectStore and standalone behavior. D04-ARCH must already be approved and merged; inspect the current architecture and provider baseline. Own the first fail-closed D04 real-RustFS runner and hosted test selection.
 
+Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative design and QA documents before planning. D04-ARCH must have merged with CR-1 through CR-3 resolved; do not assume proposed decisions are approved. The operator owns roadmap/status and architecture decisions; Codegrinder owns the listed terminal Checks, commit/push, review and merge coordination. The coding plan must assign focused tests and any distinct nonduplicative additional required gates without replaying the entire orchestrator matrix.
+
 ### Dependencies
 - none
 
@@ -27,7 +29,7 @@ Implement the approved provider-neutral ConditionalObjectStore extension and exa
 - Versioned reads return coherent bytes and an opaque namespace/key-bound token; strict create-if-absent and exact-token CAS distinguish Conflict, Rejected and OutcomeUnknown, without hidden retries.
 - Default-off conditional_versioned_update capability; unsupported configurations fail closed. In-memory and S3 adapters implement the approved API and transfer/integrity checks.
 - Native Rust and actual pinned RustFS tests execute competing writes, stale tokens, coherent reads, read-after-write, distinct revision-bearing images and ambiguous responses; STOP if required semantics are unproven.
-- Deliver tests/rustfs/run-d04.sh as a real test runner (not startup-only or SKIP-success), preserve existing CI gates and existing standalone regressions.
+- Deliver tests/rustfs/run-d04.sh as a real test runner (not startup-only or SKIP-success), preserve existing CI gates and existing standalone regressions; support local owned fixture and hosted service configuration.
 
 ### Allowed Paths
 - crates/quervant-objectstore/src/**
@@ -39,9 +41,6 @@ Implement the approved provider-neutral ConditionalObjectStore extension and exa
 - tests/qa/test_workflow.py
 - tests/qa/test_classifier.py
 - tests/qa/classify.py
-- docs/distributed/D04-PUBLICATION-AUTHORITY.md
-- docs/distributed/D04-PUBLICATION-AUTHORITY-ROADMAP.md
-- docs/distributed/ROADMAP.md
 - docs/TESTING.md
 - docs/QA_EXECUTION_POLICY.md
 - docs/distributed/06-SAFETY-PROTOCOLS.md
@@ -65,12 +64,14 @@ PENDING
 ### Goal
 Qualify actual provider-enforced Administrator, Authority, Writer and Reader boundaries. Use the approved canonical authority/data namespaces, including Authority-only immutable intent and history metadata. Direct writer upload is create-only; no trusted promotion fallback without a new architectural decision.
 
+Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative design and QA documents before planning. D04-ARCH must have merged with CR-1 through CR-3 resolved; do not assume proposed decisions are approved. The operator owns roadmap/status and architecture decisions; Codegrinder owns the listed terminal Checks, commit/push, review and merge coordination. The coding plan must assign focused tests and any distinct nonduplicative additional required gates without replaying the entire orchestrator matrix.
+
 ### Dependencies
 - D04-A
 
 ### Acceptance
 - Real RustFS scoped principals demonstrate allowed operations and raw-API denial of pointer writes by nodes, overwrite/delete of immutable data and metadata, unconditional creation, copy/multipart and other available bypasses, and unauthorized IAM administration.
-- Negative tests demonstrate unchanged bytes and positive controls; provider policies, not cooperative Rust interfaces, enforce the boundary.
+- Negative tests demonstrate unchanged bytes and positive controls; provider policies, not cooperative Rust interfaces, enforce the boundary. Qualify definitive absent-key reads under the actual scoped credentials, without treating access denial as absence.
 - Extend the real D04 RustFS runner and hosted suite. STOP on inadequate provider support; no runtime root credentials, credential broker or remote GC.
 
 ### Allowed Paths
@@ -82,9 +83,6 @@ Qualify actual provider-enforced Administrator, Authority, Writer and Reader bou
 - tests/qa/test_workflow.py
 - tests/qa/test_classifier.py
 - tests/qa/classify.py
-- docs/distributed/D04-PUBLICATION-AUTHORITY.md
-- docs/distributed/D04-PUBLICATION-AUTHORITY-ROADMAP.md
-- docs/distributed/ROADMAP.md
 - docs/TESTING.md
 - docs/QA_EXECUTION_POLICY.md
 - docs/distributed/05-STORAGE-GC.md
@@ -109,6 +107,8 @@ PENDING
 ### Goal
 Implement the approved pure Rust publication module, typed identities, canonical shard keys and bounded QPUB v1 pointer codec. Include committed publication and intent descriptors and the approved recovery semantics. Settle exact codec/API details in the plan; no operational I/O or activation.
 
+Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative design and QA documents before planning. D04-ARCH must have merged with CR-1 through CR-3 resolved; do not assume proposed decisions are approved. The operator owns roadmap/status and architecture decisions; Codegrinder owns the listed terminal Checks, commit/push, review and merge coordination. The coding plan must assign focused tests and any distinct nonduplicative additional required gates without replaying the entire orchestrator matrix.
+
 ### Dependencies
 - D04-B
 
@@ -123,9 +123,6 @@ Implement the approved pure Rust publication module, typed identities, canonical
 - crates/quervant-distributed/Cargo.toml
 - crates/quervant-distributed/tests/**
 - Cargo.lock
-- docs/distributed/D04-PUBLICATION-AUTHORITY.md
-- docs/distributed/D04-PUBLICATION-AUTHORITY-ROADMAP.md
-- docs/distributed/ROADMAP.md
 - docs/TESTING.md
 - docs/QA_EXECUTION_POLICY.md
 - docs/distributed/06-SAFETY-PROTOCOLS.md
@@ -133,9 +130,9 @@ Implement the approved pure Rust publication module, typed identities, canonical
 
 ### Checks
 - cargo fmt --all -- --check
-- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && cargo clippy --locked -p quervant-distributed --all-targets --all-features -- -D warnings
-- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85
-- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && RUSTDOCFLAGS="-D warnings" cargo doc --locked -p quervant-distributed --all-features --no-deps
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && cargo clippy --locked -p quervant-distributed --all-targets --all-features -- -D warnings
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && RUSTDOCFLAGS="-D warnings" cargo doc --locked -p quervant-distributed --all-features --no-deps
 - git diff --check
 
 ## D04-P1: Catalog provisioning lifecycle
@@ -145,6 +142,8 @@ PENDING
 
 ### Goal
 Extend D02 catalog and D03 managed-placement admission with irreversible Provisioning/Provisioned states and bounded durable per-index provisioning progress. Typed leader-fenced begin/progress/finish metadata operations only; no ObjectStore writes or activation.
+
+Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative design and QA documents before planning. D04-ARCH must have merged with CR-1 through CR-3 resolved; do not assume proposed decisions are approved. The operator owns roadmap/status and architecture decisions; Codegrinder owns the listed terminal Checks, commit/push, review and merge coordination. The coding plan must assign focused tests and any distinct nonduplicative additional required gates without replaying the entire orchestrator matrix.
 
 ### Dependencies
 - D04-C
@@ -168,9 +167,6 @@ Extend D02 catalog and D03 managed-placement admission with irreversible Provisi
 - tests/qa/test_workflow.py
 - tests/qa/test_classifier.py
 - tests/qa/classify.py
-- docs/distributed/D04-PUBLICATION-AUTHORITY.md
-- docs/distributed/D04-PUBLICATION-AUTHORITY-ROADMAP.md
-- docs/distributed/ROADMAP.md
 - docs/TESTING.md
 - docs/QA_EXECUTION_POLICY.md
 - docs/distributed/D02-CATALOG-TOPOLOGY.md
@@ -179,9 +175,9 @@ Extend D02 catalog and D03 managed-placement admission with irreversible Provisi
 
 ### Checks
 - cargo fmt --all -- --check
-- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && cargo clippy --locked -p quervant-distributed --all-targets --all-features -- -D warnings
-- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85
-- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && RUSTDOCFLAGS="-D warnings" cargo doc --locked -p quervant-distributed --all-features --no-deps
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && cargo clippy --locked -p quervant-distributed --all-targets --all-features -- -D warnings
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && RUSTDOCFLAGS="-D warnings" cargo doc --locked -p quervant-distributed --all-features --no-deps
 - git diff --check
 - bash tests/etcd/run.sh
 - python3 -m unittest discover -s tests/qa -p 'test_*.py'
@@ -193,6 +189,8 @@ PENDING
 
 ### Goal
 Compose D04-P1 admission and progress with D04-A/B/C strict conditional creation of initial shard authority pointers. Deliver a reusable fail-closed combined etcd/RustFS test runner at tests/distributed/run-publication.sh and applicable hosted real-service integration. No grants or data publication.
+
+Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative design and QA documents before planning. D04-ARCH must have merged with CR-1 through CR-3 resolved; do not assume proposed decisions are approved. The operator owns roadmap/status and architecture decisions; Codegrinder owns the listed terminal Checks, commit/push, review and merge coordination. The coding plan must assign focused tests and any distinct nonduplicative additional required gates without replaying the entire orchestrator matrix.
 
 ### Dependencies
 - D04-P1
@@ -217,9 +215,6 @@ Compose D04-P1 admission and progress with D04-A/B/C strict conditional creation
 - tests/qa/classify.py
 - tests/etcd/run.sh
 - tests/distributed/**
-- docs/distributed/D04-PUBLICATION-AUTHORITY.md
-- docs/distributed/D04-PUBLICATION-AUTHORITY-ROADMAP.md
-- docs/distributed/ROADMAP.md
 - docs/TESTING.md
 - docs/QA_EXECUTION_POLICY.md
 - docs/distributed/D02-CATALOG-TOPOLOGY.md
@@ -227,9 +222,9 @@ Compose D04-P1 admission and progress with D04-A/B/C strict conditional creation
 
 ### Checks
 - cargo fmt --all -- --check
-- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && cargo clippy --locked -p quervant-distributed --all-targets --all-features -- -D warnings
-- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85
-- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && RUSTDOCFLAGS="-D warnings" cargo doc --locked -p quervant-distributed --all-features --no-deps
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && cargo clippy --locked -p quervant-distributed --all-targets --all-features -- -D warnings
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && RUSTDOCFLAGS="-D warnings" cargo doc --locked -p quervant-distributed --all-features --no-deps
 - git diff --check
 - bash tests/etcd/run.sh
 - bash tests/distributed/run-publication.sh
@@ -242,6 +237,8 @@ PENDING
 
 ### Goal
 Extend the Coordinator with the approved per-shard durable allocation record, deterministic shard-scoped grant identity, exact desired assignment and schema/routing binding. Reuse D03 pinned reads and fenced transactions. Prepare the explicit empty allocation-domain representation required by D04-H. No pointer writes.
+
+Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative design and QA documents before planning. D04-ARCH must have merged with CR-1 through CR-3 resolved; do not assume proposed decisions are approved. The operator owns roadmap/status and architecture decisions; Codegrinder owns the listed terminal Checks, commit/push, review and merge coordination. The coding plan must assign focused tests and any distinct nonduplicative additional required gates without replaying the entire orchestrator matrix.
 
 ### Dependencies
 - D04-P2
@@ -265,9 +262,6 @@ Extend the Coordinator with the approved per-shard durable allocation record, de
 - tests/qa/classify.py
 - tests/etcd/run.sh
 - tests/distributed/**
-- docs/distributed/D04-PUBLICATION-AUTHORITY.md
-- docs/distributed/D04-PUBLICATION-AUTHORITY-ROADMAP.md
-- docs/distributed/ROADMAP.md
 - docs/TESTING.md
 - docs/QA_EXECUTION_POLICY.md
 - docs/distributed/D03-COORDINATOR-PLACEMENT.md
@@ -275,9 +269,9 @@ Extend the Coordinator with the approved per-shard durable allocation record, de
 
 ### Checks
 - cargo fmt --all -- --check
-- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && cargo clippy --locked -p quervant-distributed --all-targets --all-features -- -D warnings
-- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85
-- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && RUSTDOCFLAGS="-D warnings" cargo doc --locked -p quervant-distributed --all-features --no-deps
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && cargo clippy --locked -p quervant-distributed --all-targets --all-features -- -D warnings
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && RUSTDOCFLAGS="-D warnings" cargo doc --locked -p quervant-distributed --all-features --no-deps
 - git diff --check
 - bash tests/etcd/run.sh
 - bash tests/distributed/run-publication.sh
@@ -290,6 +284,8 @@ PENDING
 
 ### Goal
 Implement the trusted Coordinator-only install_owner operation through Publication Authority. Validate exact latest grant and current leadership/placement from a fresh pinned snapshot; one exact-token CAS per invocation; bounded read-only reconciliation. No generation publication or writer activation.
+
+Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative design and QA documents before planning. D04-ARCH must have merged with CR-1 through CR-3 resolved; do not assume proposed decisions are approved. The operator owns roadmap/status and architecture decisions; Codegrinder owns the listed terminal Checks, commit/push, review and merge coordination. The coding plan must assign focused tests and any distinct nonduplicative additional required gates without replaying the entire orchestrator matrix.
 
 ### Dependencies
 - D04-D
@@ -313,9 +309,6 @@ Implement the trusted Coordinator-only install_owner operation through Publicati
 - tests/qa/classify.py
 - tests/etcd/run.sh
 - tests/distributed/**
-- docs/distributed/D04-PUBLICATION-AUTHORITY.md
-- docs/distributed/D04-PUBLICATION-AUTHORITY-ROADMAP.md
-- docs/distributed/ROADMAP.md
 - docs/TESTING.md
 - docs/QA_EXECUTION_POLICY.md
 - docs/distributed/06-SAFETY-PROTOCOLS.md
@@ -323,9 +316,9 @@ Implement the trusted Coordinator-only install_owner operation through Publicati
 
 ### Checks
 - cargo fmt --all -- --check
-- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && cargo clippy --locked -p quervant-distributed --all-targets --all-features -- -D warnings
-- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85
-- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && RUSTDOCFLAGS="-D warnings" cargo doc --locked -p quervant-distributed --all-features --no-deps
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && cargo clippy --locked -p quervant-distributed --all-targets --all-features -- -D warnings
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && RUSTDOCFLAGS="-D warnings" cargo doc --locked -p quervant-distributed --all-features --no-deps
 - git diff --check
 - bash tests/distributed/run-publication.sh
 - python3 -m unittest discover -s tests/qa -p 'test_*.py'
@@ -338,12 +331,14 @@ PENDING
 ### Goal
 Implement the distinct cluster-neutral ExternalPublicationWriter, exact base/candidate descriptors, shared immutable preparation/verification/materialization and generation-plus-digest remote manifest addressing. Preserve standalone writer and existing local/binary formats. No cluster dependencies in core; no external-mode remote pointer mutation.
 
+Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative design and QA documents before planning. D04-ARCH must have merged with CR-1 through CR-3 resolved; do not assume proposed decisions are approved. The operator owns roadmap/status and architecture decisions; Codegrinder owns the listed terminal Checks, commit/push, review and merge coordination. The coding plan must assign focused tests and any distinct nonduplicative additional required gates without replaying the entire orchestrator matrix.
+
 ### Dependencies
 - D04-E
 
 ### Acceptance
 - Explicit empty/exact committed base; at most one pending candidate, blocked mutation admission, synchronous cancellation-safe poisoning and exact local confirmation; rejected/unresolved candidate requires authoritative reopen.
-- Independent bounded verification and explicit-generation hydration reuse actual core helpers, preserve local CURRENT v1 and cache/schema checks, and never choose another generation or upload local CURRENT.
+- Independent bounded verification and explicit-generation hydration reuse actual core helpers, preserve local CURRENT v1 and cache/schema/feature/sidecar checks, enforce canonical digest-addressed dependency keys and caller-controlled transfer/aggregate bounds, and never choose another generation or upload local CURRENT.
 - Native tests and real RustFS execute competing candidates, exact data materialization, standalone regressions, no-op, pending state, cancellation, and absence of remote pointer mutation.
 
 ### Allowed Paths
@@ -358,9 +353,6 @@ Implement the distinct cluster-neutral ExternalPublicationWriter, exact base/can
 - tests/qa/test_workflow.py
 - tests/qa/test_classifier.py
 - tests/qa/classify.py
-- docs/distributed/D04-PUBLICATION-AUTHORITY.md
-- docs/distributed/D04-PUBLICATION-AUTHORITY-ROADMAP.md
-- docs/distributed/ROADMAP.md
 - docs/TESTING.md
 - docs/QA_EXECUTION_POLICY.md
 - docs/distributed/05-STORAGE-GC.md
@@ -385,6 +377,8 @@ PENDING
 ### Goal
 Implement immutable Authority-only intent/history records, canonical codecs and keys, exact create/confirm and read-only historical reconciliation. Preserve-before-advance helpers must accept only validated authoritative committed observations. No CURRENT advancement.
 
+Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative design and QA documents before planning. D04-ARCH must have merged with CR-1 through CR-3 resolved; do not assume proposed decisions are approved. The operator owns roadmap/status and architecture decisions; Codegrinder owns the listed terminal Checks, commit/push, review and merge coordination. The coding plan must assign focused tests and any distinct nonduplicative additional required gates without replaying the entire orchestrator matrix.
+
 ### Dependencies
 - D04-F
 
@@ -404,9 +398,6 @@ Implement immutable Authority-only intent/history records, canonical codecs and 
 - tests/qa/test_workflow.py
 - tests/qa/test_classifier.py
 - tests/qa/classify.py
-- docs/distributed/D04-PUBLICATION-AUTHORITY.md
-- docs/distributed/D04-PUBLICATION-AUTHORITY-ROADMAP.md
-- docs/distributed/ROADMAP.md
 - docs/TESTING.md
 - docs/QA_EXECUTION_POLICY.md
 - docs/distributed/06-SAFETY-PROTOCOLS.md
@@ -414,9 +405,9 @@ Implement immutable Authority-only intent/history records, canonical codecs and 
 
 ### Checks
 - cargo fmt --all -- --check
-- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && cargo clippy --locked -p quervant-distributed --all-targets --all-features -- -D warnings
-- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85
-- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && RUSTDOCFLAGS="-D warnings" cargo doc --locked -p quervant-distributed --all-features --no-deps
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && cargo clippy --locked -p quervant-distributed --all-targets --all-features -- -D warnings
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && RUSTDOCFLAGS="-D warnings" cargo doc --locked -p quervant-distributed --all-features --no-deps
 - git diff --check
 - bash tests/rustfs/run-d04.sh
 - python3 -m unittest discover -s tests/qa -p 'test_*.py'
@@ -428,6 +419,8 @@ PENDING
 
 ### Goal
 Compose approved publication request and transport-independent trusted node/incarnation context, exact grant/owner/recovery/revision/base admission, independent verification, history preservation, durable intent and retain-all protection with one exact-token CAS per invocation. No public writer traffic before D04-H/I and D05.
+
+Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative design and QA documents before planning. D04-ARCH must have merged with CR-1 through CR-3 resolved; do not assume proposed decisions are approved. The operator owns roadmap/status and architecture decisions; Codegrinder owns the listed terminal Checks, commit/push, review and merge coordination. The coding plan must assign focused tests and any distinct nonduplicative additional required gates without replaying the entire orchestrator matrix.
 
 ### Dependencies
 - D04-G1
@@ -452,9 +445,6 @@ Compose approved publication request and transport-independent trusted node/inca
 - tests/qa/classify.py
 - tests/etcd/run.sh
 - tests/distributed/**
-- docs/distributed/D04-PUBLICATION-AUTHORITY.md
-- docs/distributed/D04-PUBLICATION-AUTHORITY-ROADMAP.md
-- docs/distributed/ROADMAP.md
 - docs/TESTING.md
 - docs/QA_EXECUTION_POLICY.md
 - docs/distributed/06-SAFETY-PROTOCOLS.md
@@ -464,9 +454,9 @@ Compose approved publication request and transport-independent trusted node/inca
 
 ### Checks
 - cargo fmt --all -- --check
-- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && cargo clippy --locked -p quervant-distributed --all-targets --all-features -- -D warnings
-- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85
-- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && RUSTDOCFLAGS="-D warnings" cargo doc --locked -p quervant-distributed --all-features --no-deps
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && cargo clippy --locked -p quervant-distributed --all-targets --all-features -- -D warnings
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && RUSTDOCFLAGS="-D warnings" cargo doc --locked -p quervant-distributed --all-features --no-deps
 - git diff --check
 - bash tests/distributed/run-publication.sh
 - python3 -m unittest discover -s tests/qa -p 'test_*.py'
@@ -478,6 +468,8 @@ PENDING
 
 ### Goal
 Implement privileged durable per-shard recovery admission and exact source/target operation binding; integrate the recovery gate into all ordinary grant/installation/publication paths. Implement BeginRecovery, post-barrier verification, authorized allocation-domain reset, FinishRecovery and fenced admission reopening. No full disaster recovery or node activation.
+
+Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative design and QA documents before planning. D04-ARCH must have merged with CR-1 through CR-3 resolved; do not assume proposed decisions are approved. The operator owns roadmap/status and architecture decisions; Codegrinder owns the listed terminal Checks, commit/push, review and merge coordination. The coding plan must assign focused tests and any distinct nonduplicative additional required gates without replaying the entire orchestrator matrix.
 
 ### Dependencies
 - D04-G2
@@ -501,9 +493,6 @@ Implement privileged durable per-shard recovery admission and exact source/targe
 - tests/qa/classify.py
 - tests/etcd/run.sh
 - tests/distributed/**
-- docs/distributed/D04-PUBLICATION-AUTHORITY.md
-- docs/distributed/D04-PUBLICATION-AUTHORITY-ROADMAP.md
-- docs/distributed/ROADMAP.md
 - docs/TESTING.md
 - docs/QA_EXECUTION_POLICY.md
 - docs/distributed/06-SAFETY-PROTOCOLS.md
@@ -511,9 +500,9 @@ Implement privileged durable per-shard recovery admission and exact source/targe
 
 ### Checks
 - cargo fmt --all -- --check
-- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && cargo clippy --locked -p quervant-distributed --all-targets --all-features -- -D warnings
-- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85
-- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && RUSTDOCFLAGS="-D warnings" cargo doc --locked -p quervant-distributed --all-features --no-deps
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && cargo clippy --locked -p quervant-distributed --all-targets --all-features -- -D warnings
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && RUSTDOCFLAGS="-D warnings" cargo doc --locked -p quervant-distributed --all-features --no-deps
 - git diff --check
 - bash tests/etcd/run.sh
 - bash tests/distributed/run-publication.sh
@@ -527,17 +516,20 @@ PENDING
 ### Goal
 Exercise completed D04 components with a reusable integrated Rust fixture, real authenticated three-member etcd and pinned scoped RustFS, actual core writers, and bounded deterministic Rust state exploration. This is an integration PR, not unfinished component implementation or full Search Node deployment.
 
+Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative design and QA documents before planning. D04-ARCH must have merged with CR-1 through CR-3 resolved; do not assume proposed decisions are approved. The operator owns roadmap/status and architecture decisions; Codegrinder owns the listed terminal Checks, commit/push, review and merge coordination. The coding plan must assign focused tests and any distinct nonduplicative additional required gates without replaying the entire orchestrator matrix.
+
 ### Dependencies
 - D04-H
 
 ### Acceptance
 - Executable scenario families cover provisioning, actual-document writer handoff, concurrent candidates, historical reconciliation, Coordinator failover and recovery barriers; verify authoritative bytes and document-level results.
 - Bounded exploration asserts pointer/owner/generation monotonicity, committed-data preservation, stale recovery rejection, no false confirmation and no normal publication during recovery using actual transition functions.
-- Integrate real suite execution into the standard runners and CI, preserve all existing gates, and require all component PRs already merged. STOP for architectural counterexample or substantial redesign; only narrow integration defect corrections within approved plan.
+- Integrate real suite execution into the standard runners and CI, preserve all existing gates, and require all component PRs already merged. STOP for architectural counterexample or production-component redesign; narrow test/fixture/runner corrections only within this roadmap scope. Production fixes outside Allowed Paths require a separately reviewed change.
 
 ### Allowed Paths
 - crates/quervant-distributed/tests/**
 - crates/quervant-distributed/src/publication/tests/**
+- crates/quervant-distributed/src/publication/mod.rs
 - tests/rustfs/**
 - .github/workflows/ci.yml
 - tests/qa/test_workflow.py
@@ -545,18 +537,15 @@ Exercise completed D04 components with a reusable integrated Rust fixture, real 
 - tests/qa/classify.py
 - tests/etcd/run.sh
 - tests/distributed/**
-- docs/distributed/D04-PUBLICATION-AUTHORITY.md
-- docs/distributed/D04-PUBLICATION-AUTHORITY-ROADMAP.md
-- docs/distributed/ROADMAP.md
 - docs/TESTING.md
 - docs/QA_EXECUTION_POLICY.md
 - docs/distributed/06-SAFETY-PROTOCOLS.md
 
 ### Checks
 - cargo fmt --all -- --check
-- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && cargo clippy --locked -p quervant-distributed --all-targets --all-features -- -D warnings
-- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85
-- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && RUSTDOCFLAGS="-D warnings" cargo doc --locked -p quervant-distributed --all-features --no-deps
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && cargo clippy --locked -p quervant-distributed --all-targets --all-features -- -D warnings
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && RUSTDOCFLAGS="-D warnings" cargo doc --locked -p quervant-distributed --all-features --no-deps
 - git diff --check
 - bash tests/distributed/run-publication.sh
 - python3 -m unittest discover -s tests/qa -p 'test_*.py'

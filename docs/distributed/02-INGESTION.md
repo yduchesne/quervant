@@ -36,7 +36,7 @@ Each shard-local batch uses stable core-compatible whole-batch identity and cano
 | `DURABLE` | Authoritative generation publication confirmed | Must survive recovery, including ambiguous client acknowledgment |
 | `SEARCHABLE` | Eligible reader confirmed required generation | Readiness may later regress due to node failure; durability does not regress |
 
-Return explicit per-shard statuses and retry guidance. A multi-shard request may partially succeed; no implicit all-or-nothing promise. If a publication CAS response is ambiguous, reconcile the exact publication through CURRENT or its preserved immutable generation history and bound intent, as specified by the [D04-G1/G2 protocol](D04-PUBLICATION-AUTHORITY.md#fenced-publication-durable-reconciliation-and-immutable-protection-d04-g1--d04-g2), before returning success or retrying. Historical commit confirmation is distinct from continued writer admission; D06 retains the core batch replay contract.
+Return explicit per-shard statuses and retry guidance. A multi-shard request may partially succeed; no implicit all-or-nothing promise. If a publication CAS response is ambiguous, reconcile the exact publication through CURRENT or its preserved immutable generation history and bound intent, as specified by the [D04-G1/G2 protocol](D04-PUBLICATION-AUTHORITY.md#fenced-publication-durable-reconciliation-and-immutable-protection-d04-g1--d04-g2), before returning success or retrying. Historical commit confirmation is distinct from continued writer admission; D06 retains the core batch replay contract. The remaining read-only historical-confirmation authorization decision is CR-3 in the D04-ARCH consistency review.
 
 ## Writer failover
 
