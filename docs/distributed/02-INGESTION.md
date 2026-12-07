@@ -4,7 +4,9 @@
 
 ## Path and ownership
 
-Client → stateless Indexing Coordinator → authoritative shard writer on Search Node → shard-local `quervant-core` mutation/commit → Publication Authority → ObjectStore pointer. Readers independently refresh from authoritative committed generations.
+Client → stateless Indexing Coordinator → authoritative shard writer on Search Node → shard-local `quervant-core` mutation/commit → Publication Authority → ObjectStore pointer.
+
+The [approved D04-F core preparation contract](D04-PUBLICATION-AUTHORITY.md#core-preparation-verification-and-local-materialization-d04-f-approved) uses a distinct externally authorized core writer with an explicit committed base and at most one pending candidate. Local commit and immutable upload do not establish DURABLE; only confirmed external authority publication does. Further mutation admission is blocked while awaiting confirmation, and unresolved/rejected candidates require authoritative recovery. Readers independently refresh from authoritative committed generations.
 
 Indexing Coordinator validates routing topology version, maps canonical stable routing key to a logical shard, groups bounded batches, applies backpressure and forwards to current writer incarnation. It never builds segments or mutates the publication pointer. Node churn must not reroute a document to a different logical shard.
 
@@ -34,7 +36,7 @@ Each shard-local batch uses stable core-compatible whole-batch identity and cano
 | `DURABLE` | Authoritative generation publication confirmed | Must survive recovery, including ambiguous client acknowledgment |
 | `SEARCHABLE` | Eligible reader confirmed required generation | Readiness may later regress due to node failure; durability does not regress |
 
-Return explicit per-shard statuses and retry guidance. A multi-shard request may partially succeed; no implicit all-or-nothing promise. If a publication CAS response is ambiguous, reconcile pointer and durable operation records before returning success or retrying.
+Return explicit per-shard statuses and retry guidance. A multi-shard request may partially succeed; no implicit all-or-nothing promise. If a publication CAS response is ambiguous, reconcile the exact publication through CURRENT or its preserved immutable generation history and bound intent, as specified by the [D04-G1/G2 protocol](D04-PUBLICATION-AUTHORITY.md#fenced-publication-durable-reconciliation-and-immutable-protection-d04-g1--d04-g2), before returning success or retrying. Historical commit confirmation is distinct from continued writer admission; D06 retains the core batch replay contract. The approved CR-3 contract separates read-only reconcile_publication from new publication admission: the original authenticated node/incarnation may confirm its own intent and trusted Authority may reconcile on behalf of recovery. A new rejection does not by itself resolve a prior uncertain submission.
 
 ## Writer failover
 

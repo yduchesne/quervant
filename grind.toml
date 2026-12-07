@@ -3,8 +3,8 @@
 # Both CLI flags and these TOML entries resolve relative paths against CWD.
 # Absolute paths are used directly regardless of the config file location.
 # Optional [plan.guide] is exclusive; -g/--guide overrides it. Otherwise use prompt-root lookup.
-# [plan.roadmap]
-# path = "docs/ROADMAP.v2.md"
+[plan.roadmap]
+path = "docs/distributed/D04-PUBLICATION-AUTHORITY-ROADMAP.md"
 
 [plan.guide]
 path = "docs/DETAILED_PR_PLAN_AUTHORING_GUIDE.md"

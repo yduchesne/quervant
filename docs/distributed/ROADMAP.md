@@ -1,6 +1,6 @@
 # Quervant Distributed v0.2 — dependency-oriented implementation roadmap
 
-**Status:** proposed documentation/implementation plan. D01 (internal service/RPC foundation) is implemented and locally accepted; no other work package is verified. D01–D15 are **planning work-package IDs, not GitHub PR numbers**. Scope is the distributed lexical/typed engine **plus multi-index query foundation**, **not distributed joins/shuffle**, graph traversal, or ontology inference. This roadmap is subordinate to [distributed architecture register](README.md) and cross-release [ROADMAP.md](../ROADMAP.md).
+**Status:** distributed implementation roadmap. D03 and PRE-D04-TEST are merged; D04 architecture reconciliation precedes further implementation. D01–D15 are **planning work-package IDs, not GitHub PR numbers**. Scope is the distributed lexical/typed engine **plus multi-index query foundation**, **not distributed joins/shuffle**, graph traversal, or ontology inference. This roadmap is subordinate to [distributed architecture register](README.md) and cross-release [ROADMAP.md](../ROADMAP.md).
 
 The [cross-subsystem integration roadmap](../INTEGRATION_ROADMAP.md) coordinates D01–D15 with standalone graph G0–G9 and future ontology work. It does **not** add graph, distributed joins or ontology to v0.2; shared manifest/IR changes require explicit ownership and requalification before overlapping PRs.
 
@@ -15,7 +15,7 @@ The [W0 contract review](W0-CONTRACT-REVIEW.md) identifies which v0.1 APIs D01 c
 - [XJ-001 cross-index foundation](10-CROSS-INDEX-FOUNDATION.md) is the v0.2 multi-index design proposal. [QGS-005](../graph/QGS-005.md) sets higher-level relational/graph/ontology query semantics; [QGS-006](../graph/QGS-006.md) governs later graph distribution. Neither authorizes a join engine in v0.2.
 - Existing standalone [core streaming](../STREAMING_SEARCH.md), mutation contracts and core query operators remain authoritative locally.
 - [Pre-D01 Rust toolchain policy](../RUST_TOOLCHAIN.md): every component uses exactly Rust 1.98.1 with no separate minimum-release policy. Prepare and merge this policy change before D01 implementation; it changes no D01–D15 dependency, W0 gate, feature scope or status.
-- Use [detailed PR plan authoring guide](../DETAILED_PR_PLAN_AUTHORING_GUIDE.md) for every coding-agent implementation PR. Acceptance must be executed, independently reproduced and recorded; documentation status does not mean delivered.
+- Use [detailed PR plan authoring guide](../DETAILED_PR_PLAN_AUTHORING_GUIDE.md) for every coding-agent implementation PR. Executable tests and applicable standard CI must pass; documentation approval does not mean runtime functionality is delivered.
 
 ## Release boundary
 
@@ -29,7 +29,7 @@ The [W0 contract review](W0-CONTRACT-REVIEW.md) identifies which v0.1 APIs D01 c
 
 ```text
 D01 Service/RPC
- └─ D02 Catalog, identities, index topology ─┬─ D03 HA/placement ─ PRE-D04-TEST ─ D04 publication/fencing ─ D05 nodes ─ D06 ingestion
+ └─ D02 Catalog, identities, index topology ─┬─ D03 HA/placement ─ PRE-D04-TEST ─ D04-ARCH ─ D04 publication/fencing ─ D05 nodes ─ D06 ingestion
                                             │                                           └─ D07 distributed queries
                                             └───────────────────────────────────────────────┬─ D08 cross-index contracts
                                                                                            ├─ D09 BM25
@@ -39,7 +39,7 @@ D03–D07 ─ D13 recovery/operations; D04–D07 ─ D14 retention/GC/DR
 D01–D14 ─ D15 end-to-end release qualification
 ```
 
-The graph denotes **functional prerequisites**, not a mandate for a purely sequential coding schedule. D04 publication/safety, D13 recovery and D14 retention protection need design/qualification work **from the earliest cluster stages**; never defer safety design to the last two PRs. D08 and D09 can develop concurrently after D07 contracts stabilize.
+The [D04 sub-PR roadmap](D04-PUBLICATION-AUTHORITY-ROADMAP.md) defines the twelve sequential implementation PRs in Codegrinder format v2; the repository's grind.toml selects it by default. D04-ARCH must merge before execution. The graph denotes **functional prerequisites**, not a mandate for a purely sequential coding schedule. D04 publication/safety, D13 recovery and D14 retention protection need design/qualification work **from the earliest cluster stages**; never defer safety design to the last two PRs. D08 and D09 can develop concurrently after D07 contracts stabilize.
 
 ## Implementation work packages and acceptance gates
 
@@ -49,7 +49,8 @@ The graph denotes **functional prerequisites**, not a mandate for a purely seque
 | **D02** | Distributed index catalog and topology | Stable cluster/index IDs distinct from names; schema/version/catalog updates, shard count/hash/routing version, creation/tombstone lifecycle and index authority in etcd; metadata consistency/restart tests. Reserve index-set resolution interface. | D01 |
 | **D03** | Coordinator HA and placement | Leadership-term fencing, desired vs observed placement, node incarnation/readiness, anti-affinity/resource budgets, reconcile after election and partition; actual etcd failover tests. | D02 |
 | **PRE-D04-TEST** | Distributed testing infrastructure refactoring | Rust test definitions, reusable fixtures, native test runner results; preserve every D03 acceptance behavior and existing regression tests. Eliminate qualification ledgers, receipts and output validators. | D03 |
-| **D04** | Publication Authority and fenced writer grants | FP-002 sole authoritative ObjectStore CAS pointer, ownership epoch/incarnation/recovery generation, exclusive pointer credentials, ambiguous-CAS reconciliation, stale-writer rejection; real RustFS qualification **STOP if provider semantics unproven**. | D02–03, PRE-D04-TEST |
+| **D04-ARCH** | Publication Authority architecture and implementation decomposition | Documentation-only design reconciliation, FP-002 contracts, provider prerequisites and bounded sub-PR roadmap. See [D04 architecture](D04-PUBLICATION-AUTHORITY.md) and [D04 sub-PRs](D04-PUBLICATION-AUTHORITY-ROADMAP.md). | D03, PRE-D04-TEST |
+| **D04** | Publication Authority and fenced writer grants | Durable catalog provisioning and shard authority initialization, FP-002 sole authoritative ObjectStore CAS pointer, ownership epoch/incarnation/recovery generation, exclusive pointer credentials, ambiguous-CAS reconciliation, stale-writer rejection; real RustFS qualification **STOP if provider semantics unproven**. Deliver in the [twelve D04 implementation PRs](D04-PUBLICATION-AUTHORITY-ROADMAP.md). | D04-ARCH, D02–03, PRE-D04-TEST |
 | **D05** | Search Node shard lifecycle | Recovery from authoritative manifest, independently activated readers, single writer/shard, cold-cache bootstrap, readiness by generation, safe activation/drain and node incarnation checks. | D03–04 |
 | **D06** | Distributed ingestion | Indexing Coordinator routes deterministic explicit-key/`Keys` atomic shard batches; stable whole-batch replay and B2 scope; ack `ACCEPTED`/`DURABLE`/`SEARCHABLE`; typed per-shard partial outcomes; failover/replay tests. | D04–05 |
 | **D07** | Distributed query foundation | Versioned plan dispatch, shard pruning, READY replica selection, pinned generation vectors, strict vs opt-in partial completeness, global C5 work reservations and snapshot-bound retries. | D05 |
@@ -113,8 +114,9 @@ Native graph QGS-001–008 and ontology QOS-001–004 remain distinct standalone
 | D01 | IMPLEMENTED — local/hosted acceptance PASS; review/merge pending | [D01-RPC-FOUNDATION.md](D01-RPC-FOUNDATION.md); [test traceability](../pr-artifacts/d01-service-rpc/test-traceability.md); [verification](../pr-artifacts/d01-service-rpc/implementation-and-verification.md). Internal `Negotiate`/`ProbeTransport` only; no query or shard-ready capability is advertised. W0 IG-01–04 remain OPEN. |
 | D02 | IMPLEMENTED — local qualification complete; review/merge pending | Metadata-only etcd-backed catalog, identity/routing, schema descriptors, atomic receipts, pinned views and the real etcd acceptance job. No query, placement, writer fencing, shard publication, readiness or physical deletion is claimed. See [D02-CATALOG-TOPOLOGY.md](D02-CATALOG-TOPOLOGY.md). |
 | D03 | DONE — merged, required CI passed | Trusted embedded Coordinator control plane in `quervant-distributed::control`: durable term + lease election, fenced desired-state CAS, per-node incarnation/live records, observational readiness, deterministic sticky placement, and a real authenticated three-member etcd suite. No publication, writer grant, query readiness, physical shard lifecycle, GC or DR. See [D03-COORDINATOR-PLACEMENT.md](D03-COORDINATOR-PLACEMENT.md). |
-| PRE-D04-TEST | IMPLEMENTED ON BRANCH — local verification and review pending | Behavior-oriented Rust suites and direct fixture assertions; no qualification ledger or receipts. |
-| D04 | PLANNED | No runtime implementation or acceptance evidence claimed by this documentation PR |
+| PRE-D04-TEST | DONE — merged, required CI passed | Behavior-oriented Rust suites and direct fixture assertions; no qualification ledger or receipts. |
+| D04-ARCH | IN REVIEW — documentation only | [Architecture](D04-PUBLICATION-AUTHORITY.md) and [Codegrinder format-v2 roadmap](D04-PUBLICATION-AUTHORITY-ROADMAP.md); architecture and twelve-PR decomposition approved, including CR-1 through CR-3; final CI/merge pending. |
+| D04 | PLANNED | D04-A through D04-I, with D04-P1/P2 between C and D and G split into D04-G1/G2, follow approved and merged D04-ARCH. No runtime implementation claimed. |
 | D05 | PLANNED | No runtime implementation or acceptance evidence claimed by this documentation PR |
 | D06 | PLANNED | No runtime implementation or acceptance evidence claimed by this documentation PR |
 | D07 | PLANNED | No runtime implementation or acceptance evidence claimed by this documentation PR |

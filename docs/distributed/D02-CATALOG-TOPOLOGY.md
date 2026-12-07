@@ -131,6 +131,8 @@ readiness state, and no generic finalizer. Later work must extend the lifecycle
 explicitly; `finish_delete_unprovisioned` must never be used to skip physical
 safety for a provisioned index.
 
+**Approved D04 extension (not implemented by D02).** [D04-P1/P2 provisioning architecture](D04-PUBLICATION-AUTHORITY.md#durable-catalog-provisioning-and-authority-initialization-d04-p1--d04-p2) adds `Provisioning` and `Provisioned`. BeginProvisioning is an irreversible durable boundary before pointer creation; freeze schema/routing, permit rename, prohibit metadata-only deletion and rollback to Creating, and admit grants/publication only after all expected shard pointers and explicit initial allocation/recovery domains are confirmed. D04-P1 defines the bounded atomic initial-domain/progress transaction and canonical initial metadata; D04-P2 composes it with strict pointer initialization. Missing confirmed metadata fails closed, even if no grant was ever installed. The bounded durable provisioning record and typed fenced catalog operations are D04-P1; actual storage initialization and cross-store crash reconciliation are D04-P2. Provisioned does not imply readiness.
+
 ## 7. Trusted operator model
 
 - One logical cluster per fixed namespace in one configured etcd cluster.

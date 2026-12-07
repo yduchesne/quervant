@@ -26,13 +26,13 @@ Eligibility/hard resource constraints precede scoring. Deterministic tie-breaks,
 
 ## Index and cluster lifecycle
 
-Version **metadata format**, **routing topology** and **placement revision** independently. Index lifecycle: `CREATING → PROVISIONING → ACTIVE → DELETING → DELETED`, with explicit FAILED/recoverable operation state. ACTIVE is lifecycle, not perpetual full availability.
+Version **metadata format**, **routing topology** and **placement revision** independently. Index lifecycle target: `CREATING → PROVISIONING → PROVISIONED → ACTIVE → DELETING → DELETED`, with explicit FAILED/recoverable operation state. The approved D04-P1/P2 scope ends at PROVISIONED (all initial shard pointers confirmed); ACTIVE, physical deletion and broader operational transitions require later work. ACTIVE is lifecycle, not perpetual full availability. Preserve the metadata-only unprovisioned deletion branch before provisioning admission.
 
 Creation: validate schema/shard count/placement; allocate immutable index ID; persist topology; initialize authoritative shard publication state; provision writer/readers; transition ACTIVE after required readiness. Every step idempotent across Coordinator failover.
 
 Deletion: mark DELETING, reject new admission, fence writers, drain queries and pins under explicit policy, safely GC objects, preserve deletion tombstone and never reuse index ID. Deletion tombstones must survive metadata restoration or ambiguous restored state must be quarantined.
 
-Cluster bootstrap is explicit and cluster-ID-bound, validates etcd metadata and ObjectStore conditional-write capabilities. Never auto-create a fresh cluster because etcd data disappeared. Durable metadata backups required; restore follows [DR-002](06-SAFETY-PROTOCOLS.md#dr-002--catastrophic-metadata-restoration), never blindly trusts stale allocation counters or readiness.
+Cluster bootstrap is explicit and cluster-ID-bound, validates etcd metadata and ObjectStore conditional-write capabilities. Never auto-create a fresh cluster because etcd data disappeared. The approved [D04-H recovery-generation protocol](D04-PUBLICATION-AUTHORITY.md#recovery-generation-barriers-d04-h) provides per-shard durable admission gates initialized at provisioning and authoritative barriers bound to deterministic source/target recovery-operation identities; ordinary Coordinator/node failover does not advance recovery generation. Explicit controlled disaster recovery is required after metadata restore, including cases where rollback is not detectable from the installed epoch. D14 owns the cluster-wide restore workflow. Durable metadata backups required; restore follows [DR-002](06-SAFETY-PROTOCOLS.md#dr-002--catastrophic-metadata-restoration), never blindly trusts stale allocation counters or readiness.
 
 ## Upgrade compatibility and APIs
 

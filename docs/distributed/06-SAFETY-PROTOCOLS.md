@@ -4,7 +4,7 @@
 
 ## Common assumptions
 
-- The authoritative per-shard publication pointer supports linearizable atomic conditional updates against an exact revision, with read-after-write reconciliation and no undetected ABA.
+- The authoritative per-shard publication pointer supports linearizable atomic conditional updates against an exact revision, with read-after-write reconciliation and no undetected ABA. The approved D04 storage design in [Publication Authority architecture](D04-PUBLICATION-AUTHORITY.md#storage-conditional-update-semantics-d04-a) distinguishes content digests, opaque provider storage tokens and a checked monotonic logical pointer revision. Required provider behavior remains unverified until D04-A passes its executable real-service tests.
 - ObjectStore immutable dependency writes are durable/visible before pointer publication.
 - etcd provides linearizable transactions, revisioned durable metadata, leases and leader-fenced control-plane writes; etcd and ObjectStore do **not** share a transaction.
 - All authoritative pointer writes pass through a trusted Publication Authority boundary with enforced storage credentials; Search Nodes cannot directly overwrite the pointer.
@@ -13,22 +13,28 @@
 
 ## FP-002 — Writer publication fencing
 
-Authority record (conceptual):
+Authority record (logical; see the approved [D04 pointer representation](D04-PUBLICATION-AUTHORITY.md#sole-pointer-and-generation-representation-d04-c--d04-f)):
 ```text
-(cluster_id, recovery_generation, recovery_operation_id?,
- pointer_state, owner_epoch, owner_incarnation,
- committed_generation, manifest_digest, revision)
+(logical_shard_id, revision, recovery_generation, recovery_operation_id?,
+ pointer_state, installed_owner?(node_id, incarnation, epoch, grant_id),
+ committed?(generation, manifest_descriptor, publication_id, intent_descriptor))
 ```
-Normal state transitions:
-- `InstallOwner`: exact recovery generation, validated outstanding grant and revision; new epoch strictly greater than installed epoch; preserve committed generation.
-- `PublishGeneration`: exact recovery generation, owner epoch, incarnation and revision; immutable dependencies and retention protection verified; advance committed generation.
-- `BeginRecovery`: authorized recovery operation, exact revision; advance recovery generation, enter RECOVERING and preserve committed generation.
-- `FinishRecovery`: same recovery operation, validated reconciliation, enter NORMAL.
-- A normal grant or publication **cannot** advance or reduce recovery generation.
+Initial revision and recovery generation are 1, state NORMAL, owner and committed generation absent. Every successful state-changing transition increments the checked pointer revision exactly once; no-op operations do not rewrite the pointer. Provider storage tokens are separate observations.
+- `InstallOwner`: NORMAL; exact shard/recovery generation and revision, validated outstanding grant; new epoch strictly greater than installed epoch, if present; preserve committed descriptor.
+- `PublishGeneration`: NORMAL; exact recovery generation, full installed owner identity, base generation and revision; immutable dependencies and retention protection verified; advance committed generation by exactly one (first generation 1), preserve the prior confirmed committed descriptor in immutable history before CAS, and bind publication and immutable intent identity.
+- `BeginRecovery`: NORMAL; authorized recovery operation and exact revision; increment recovery generation, enter RECOVERING, bind operation, clear installed owner and preserve committed descriptor.
+- `FinishRecovery`: RECOVERING; same recovery operation, validated reconciliation; enter NORMAL, retain operation identity, preserve committed descriptor and recovery generation, leave owner absent.
+- A normal grant or publication **cannot** advance or reduce recovery generation. InstallOwner and PublishGeneration are prohibited while RECOVERING. Pointer revision and committed generation never reset; owner epoch is scoped to recovery generation.
 
-etcd serializes allocation of grants to specific shard, node incarnation and transition ID. Publication Authority serializes installed ownership through the pointer. A delayed lower-epoch grant cannot overwrite an installed higher epoch. After a recovery barrier, old-recovery-generation grants cannot install or publish, even if their numeric owner epoch is higher.
+[D04-P1/P2](D04-PUBLICATION-AUTHORITY.md#durable-catalog-provisioning-and-authority-initialization-d04-p1--d04-p2) establishes durable catalog provisioning admission before strict pointer creation; all expected initial pointers and explicit generation-1 allocation and NORMAL recovery records must be confirmed before ordinary grants/publication. Establish the two metadata domains with the progress bit in a bounded guarded transaction. Missing confirmed authority or metadata fails closed, even when ownerless; no implicit recreation/reset.
+
+etcd serializes allocation of grants to specific shard, node incarnation and assignment revision, using one durable allocation high-water mark and latest grant per shard and recovery generation. See [approved D04-D allocation architecture](D04-PUBLICATION-AUTHORITY.md#durable-grant-allocation-and-installation-d04-d--d04-e). Ordinary allocation, installation and publication require the existing explicit NORMAL recovery gate matching the pointer and allocation generation. A grant is not a bearer credential or installed authority; supersession blocks new admission but does not atomically revoke a previously submitted ObjectStore operation. Publication Authority serializes installed ownership through the pointer. A delayed lower-epoch grant cannot overwrite an installed higher epoch. After a recovery barrier, old-recovery-generation grants cannot install or publish, even if their numeric owner epoch is higher.
+
+The approved [D04-E operational installation contract](D04-PUBLICATION-AUTHORITY.md#operational-ownership-installation-d04-e-approved) admits installation only through the Coordinator/Authority boundary, with fresh pinned etcd validation of the exact latest grant and one exact-token CAS per invocation. Conflicts and uncertain outcomes require read-only reconciliation and fresh admission before another CAS. A previously admitted installation may serialize during grant supersession or leader failover until a higher installed epoch or recovery barrier fences it. Successful or idempotent installation is not node activation.
 
 **Crucial temporal guarantee:** etcd lease expiry alone does not atomically revoke already installed ObjectStore authority. Before successor installation an old writer might still publish; after successor installation it cannot. Writers are required to fail closed on lease uncertainty. Do not advertise instantaneous lease-based revocation.
+
+The approved [D04-G1/G2 publication protocol](D04-PUBLICATION-AUTHORITY.md#fenced-publication-durable-reconciliation-and-immutable-protection-d04-g1--d04-g2) requires independently verified dependencies, trusted node/incarnation binding, exact base/revision and current grant admission, immutable Authority-created intents, preserve-before-advance history, and at most one exact-token CAS per invocation. CURRENT or a preserved confirmed history record plus the exact bound intent establishes a particular commit; a higher generation or intent existence alone does not. A separate authorized read-only reconciliation operation binds the original request/intent, permits the original authenticated node/incarnation to inspect its own result or trusted Authority recovery, and does not require current write admission. A stale admission or new conflict cannot by itself resolve a prior unknown outcome. Historical confirmation does not reactivate a writer.
 
 **Recovery-controller race:** recovery operation ID is durably bound to barrier; etcd-fenced leadership controls recovery actions; successors may resume same operation. Only privileged authority may invoke BeginRecovery. After installing barrier, re-read pointer to recover any publication serialized before it.
 
@@ -38,15 +44,17 @@ etcd serializes allocation of grants to specific shard, node incarnation and tra
 
 Generation states: `PROTECTED → RETIRING → GC_CLAIMED → COLLECTED`. Pins are individually lease-identified, not an unsafe in-memory count. `AcquirePin` and `ClaimForGC` serialize against the same etcd revision: pin wins and claim fails, or claim wins and pin fails.
 
-Publication attempt states: `PREPARING → PROTECTED → PUBLISHING → COMMITTED | ABORTED`; an unresolved/ambiguous attempt remains protected. A protected intent references an immutable dependency manifest (not necessarily every object in etcd). Staged objects use attempt-scoped namespaces and separate cleanup rules.
+Publication attempt states: `PREPARING → PROTECTED → PUBLISHING → COMMITTED | ABORTED`; an unresolved/ambiguous attempt remains protected. A protected intent references an immutable dependency manifest (not necessarily every object in etcd). D04 uses generation/digest-addressed immutable manifests and shard-scoped content-addressed dependencies, with all remote objects, intents and history retained and all ordinary deletion/claims disabled. D14 must specify safe staged-object protection/cleanup for this layout, including fencing old retain-all-only publishers before enabling reclamation.
 
-`RegisterIntent` must prove no dependency is already claimed and atomically establish protection before publication is allowed. `ClaimForGC` must prevent new intents from referencing claimed objects. The publication authority checks intent validity and reference protection before CAS. GC claims are durable, collector-epoch fenced and idempotently resumed. Marking walks all authoritative committed manifests, retained snapshots and protected intents; ObjectStore listing cannot establish authoritative reachability.
+In D04, the explicit no-deletion/no-claim retain-all protection mode and durable intent precede publication; this is not the full GC-002 protocol. Before D14 enables destructive reclamation, `RegisterIntent` must prove no dependency is already claimed and atomically establish protection before publication is allowed. `ClaimForGC` must prevent new intents from referencing claimed objects. The publication authority checks intent validity and reference protection before CAS. GC claims are durable, collector-epoch fenced and idempotently resumed. Marking walks all authoritative committed manifests, retained snapshots and protected intents; ObjectStore listing cannot establish authoritative reachability.
 
 **Safety property:** at deletion time an object is neither reachable from any protected generation nor publishably referenceable by any active intent. An object selected for deletion cannot acquire a new authorized reference. A grace period or repeated listing alone is not a proof.
 
 **Open proof/implementation gates:** define the exact atomic conflict key for intent registration vs object/group claim; prove no TOCTOU gap between manifest dependency validation and protected registration; handle merges reusing old segments; prevent in-flight uploads into a GC-claimed namespace; prove expired intents cannot still publish; make stale collector deletion-set isolation enforceable. Until closed, remote destructive GC stays disabled.
 
 ## DR-002 — Catastrophic metadata restoration
+
+The approved [D04-H recovery primitives](D04-PUBLICATION-AUTHORITY.md#recovery-generation-barriers-d04-h) establish a durable privileged per-shard recovery record with exact source/checked-successor-target generation and deterministic shard-scoped operation identity (big-endian generation pair). Close ordinary admission before BeginRecovery, confirm the exact barrier, verify post-barrier committed state, reconcile the allocation domain to the new generation with no allocated owner epoch/grant, confirm FinishRecovery and only then reopen admission through a fenced etcd transaction. Successor Coordinators resume the same operation. Ordinary failover does not advance recovery generation. These primitives do not detect all out-of-band etcd rollback: D14 must establish controlled restore quiescence/admission and full metadata reconciliation before resuming ordinary operations.
 
 Cluster recovery states: `NORMAL → RECOVERY_REQUIRED → FENCING → RECONCILING → VALIDATING → NORMAL`; failures enter `QUARANTINED`. Restore does not silently create a new cluster or trust stale node readiness.
 
@@ -82,6 +90,8 @@ An old grant from a prior recovery generation cannot install after the barrier, 
 | Snapshot retry on missing generation | Typed failure, no generation substitution |
 
 ## Completion gates
+
+The [D04-ARCH final consistency review](D04-PUBLICATION-AUTHORITY.md#final-consistency-review--approved-decisions) resolves CR-1 through CR-3: explicit initial fencing domains, deterministic recovery identity replay and authorized read-only historical confirmation. The approved [D04-I integration strategy](D04-PUBLICATION-AUTHORITY.md#cross-component-correctness-d04-i) composes the preceding independently tested components on real etcd and RustFS with actual core writers, plus bounded deterministic Rust state exploration. Component tests remain owned by the PR introducing the behavior; no separate qualification ledger or custom execution validator.
 
 Before distributed writer publication: demonstrate qualified real ObjectStore CAS, privilege enforcement, deterministic stale-leader/writer races, monotonic recovery generation and unambiguous durable acknowledgments.
 

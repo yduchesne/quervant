@@ -4,6 +4,17 @@
 
 See [TESTING.md](TESTING.md) for required mocking/faking, coverage and real-boundary testing. [QA_EXECUTION_POLICY.md](QA_EXECUTION_POLICY.md) governs new-work gate assignment after PRE-D01-QA merges; do not copy historical broad local matrices into new plans.
 
+## Codegrinder execution contract
+
+When a PR is planned or implemented under Codegrinder, its structured planning/review response, read-only planning/review boundaries, approved roadmap scope, allowed paths and orchestrator ownership are binding. The target project's architectural and QA requirements remain authoritative; the orchestrator does not waive a test, safety requirement or review.
+
+- Return the required structured plan using the exact top-level sections Scope, Steps, Tests, Decision Matrix and Stop Conditions; organize this guide's additional required material within those sections. Do not write a plan file directly or modify the checkout in a planning/review step.
+- Inspect the approved roadmap and referenced architecture on the actual base. Resolve design choices before authorizing the coding agent; block on a genuine unresolved architecture decision or scope conflict. The roadmap/status, approved architectural decisions and workflow configuration are maintainer-owned unless explicitly authorized; do not alter them to expand an agent's scope or pass a check.
+- Codegrinder owns workflow state, commits, pushes, PR creation, the listed roadmap Checks, independent review and merge coordination. Do not instruct the agent to perform or wait for an orchestrator-owned operation. Specify focused agent-owned verification and any required additional nonduplicative gates; assign the final roadmap Checks to the orchestrator. Do not require an equivalent full local matrix to run twice on the same unchanged candidate. A completed coding invocation hands back control normally when all agent-owned work is complete, even though orchestrator gates are pending.
+- Use ordinary executable test results, standard CI and substantive code review under the executable-testing rule below. Do not create qualification manifests, ledgers, test hashes, separate receipts, evidence-only commits or custom log validators. Ordinary product integrity metadata and Codegrinder's workflow persistence are distinct.
+
+This section governs the interpretation of later generic checkpoint, commit, handoff and completion instructions in Codegrinder mode; retain those instructions for separately authorized manual workflows.
+
 ## Purpose
 
 This document defines the recommended structure, level of specificity, and authoring process for a **Detailed PR Execution Plan**.

@@ -18,7 +18,7 @@ Logical roles (may be colocated as processes without conflating authority):
 | ObjectStore | Installed ownership state, committed generation and immutable objects | Node placement |
 | etcd | Durable desired state, election/leases, allocation records, retention coordination | Committed shard data |
 
-Publication Authority is a **logical validation boundary**, initially deployable with the Coordinator control plane, not an independently required new network hop for every mutation. It must be leader-fenced, recoverable, and the only authorized path for pointer transitions. Search Nodes may upload immutable data but cannot bypass validated pointer publication.
+Publication Authority is a **logical validation boundary**, initially deployable with the Coordinator control plane, not an independently required new network hop for every mutation. It must be leader-fenced, recoverable, and the only authorized path for pointer transitions. Search Nodes may upload immutable data but cannot bypass validated pointer publication. The approved [D04 security architecture](D04-PUBLICATION-AUTHORITY.md#credential-and-service-isolation-d04-b) keeps pointer-update credentials in the trusted Coordinator/Authority boundary, independently of node credentials; direct immutable uploads require provider-enforced create-only access. Provider authorization must be established by D04-B.
 
 ## Logical shard identity and routing
 
