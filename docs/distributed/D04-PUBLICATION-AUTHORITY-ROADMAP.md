@@ -9,7 +9,7 @@ required-checks:
 - rust
 
 <!--
-D04-ARCH is an external documentation prerequisite; merge it before running this roadmap. The binding design and shared planning rules are in D04-PUBLICATION-AUTHORITY.md. The ordered items below are the twelve approved implementation PRs. Do not treat status as merge evidence. The operator maintains status annotations after verified merge. The roadmap, approved design and grind.toml are operator-owned and outside implementation-agent Allowed Paths. CR-1 through CR-3 in the architecture document must be approved and incorporated into this roadmap before D04-ARCH merges. Each PR's Checks are mandatory executable local gates; runners introduced by that PR must exist, execute real Rust tests and propagate failures before these commands run. See AGENTS.md and docs/QA_EXECUTION_POLICY.md for applicable checks and environment setup.
+D04-ARCH is an external documentation prerequisite; merge it before running this roadmap. The binding design and shared planning rules are in D04-PUBLICATION-AUTHORITY.md. The ordered items below are the twelve approved implementation PRs. Do not treat status as merge evidence. The operator maintains status annotations after verified merge. The roadmap, approved design and grind.toml are operator-owned and outside implementation-agent Allowed Paths. CR-1 through CR-3 are approved and incorporated into the architecture and this roadmap. Each PR's Checks are mandatory executable local gates; runners introduced by that PR must exist, execute real Rust tests and propagate failures before these commands run. See AGENTS.md and docs/QA_EXECUTION_POLICY.md for applicable checks and environment setup.
 -->
 
 ## D04-A: ObjectStore conditional-update contract
@@ -20,7 +20,7 @@ PENDING
 ### Goal
 Implement the approved provider-neutral ConditionalObjectStore extension and exact-token API in quervant-objectstore, preserving the existing immutable ObjectStore and standalone behavior. D04-ARCH must already be approved and merged; inspect the current architecture and provider baseline. Own the first fail-closed D04 real-RustFS runner and hosted test selection.
 
-Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative design and QA documents before planning. D04-ARCH must have merged with CR-1 through CR-3 resolved; do not assume proposed decisions are approved. The operator owns roadmap/status and architecture decisions; Codegrinder owns the listed terminal Checks, commit/push, review and merge coordination. The coding plan must assign focused tests and any distinct nonduplicative additional required gates without replaying the entire orchestrator matrix.
+Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative design and QA documents before planning. D04-ARCH must have merged; follow its approved CR-1 through CR-3 resolutions. The operator owns roadmap/status and architecture decisions; Codegrinder owns the listed terminal Checks, commit/push, review and merge coordination. The coding plan must assign focused tests and any distinct nonduplicative additional required gates without replaying the entire orchestrator matrix.
 
 ### Dependencies
 - none
@@ -64,7 +64,7 @@ PENDING
 ### Goal
 Qualify actual provider-enforced Administrator, Authority, Writer and Reader boundaries. Use the approved canonical authority/data namespaces, including Authority-only immutable intent and history metadata. Direct writer upload is create-only; no trusted promotion fallback without a new architectural decision.
 
-Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative design and QA documents before planning. D04-ARCH must have merged with CR-1 through CR-3 resolved; do not assume proposed decisions are approved. The operator owns roadmap/status and architecture decisions; Codegrinder owns the listed terminal Checks, commit/push, review and merge coordination. The coding plan must assign focused tests and any distinct nonduplicative additional required gates without replaying the entire orchestrator matrix.
+Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative design and QA documents before planning. D04-ARCH must have merged; follow its approved CR-1 through CR-3 resolutions. The operator owns roadmap/status and architecture decisions; Codegrinder owns the listed terminal Checks, commit/push, review and merge coordination. The coding plan must assign focused tests and any distinct nonduplicative additional required gates without replaying the entire orchestrator matrix.
 
 ### Dependencies
 - D04-A
@@ -105,9 +105,9 @@ Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative 
 PENDING
 
 ### Goal
-Implement the approved pure Rust publication module, typed identities, canonical shard keys and bounded QPUB v1 pointer codec. Include committed publication and intent descriptors and the approved recovery semantics. Settle exact codec/API details in the plan; no operational I/O or activation.
+Implement the approved pure Rust publication module, typed identities, canonical shard keys and bounded QPUB v1 pointer codec. Include committed publication and intent descriptors, deterministic shard-scoped RecoveryOperationId and GrantId, and the approved recovery semantics. Settle exact codec/API details in the plan; no operational I/O or activation.
 
-Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative design and QA documents before planning. D04-ARCH must have merged with CR-1 through CR-3 resolved; do not assume proposed decisions are approved. The operator owns roadmap/status and architecture decisions; Codegrinder owns the listed terminal Checks, commit/push, review and merge coordination. The coding plan must assign focused tests and any distinct nonduplicative additional required gates without replaying the entire orchestrator matrix.
+Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative design and QA documents before planning. D04-ARCH must have merged; follow its approved CR-1 through CR-3 resolutions. The operator owns roadmap/status and architecture decisions; Codegrinder owns the listed terminal Checks, commit/push, review and merge coordination. The coding plan must assign focused tests and any distinct nonduplicative additional required gates without replaying the entire orchestrator matrix.
 
 ### Dependencies
 - D04-B
@@ -115,7 +115,7 @@ Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative 
 ### Acceptance
 - Canonical encoding, checked counters, state/identity consistency and fail-closed malformed/corrupt/versioned record rejection.
 - Pure InstallOwner, PublishGeneration, BeginRecovery and FinishRecovery transitions preserve or advance exactly the approved fields; verify owner/epoch/recovery/revision/base conditions and no-op behavior.
-- Native tests cover canonical keys, independent candidate manifest addressing, legal/illegal transitions, stale identities and overflow. Standalone data formats unchanged.
+- Native tests cover canonical keys, independent candidate manifest addressing, legal/illegal transitions, stale identities, deterministic recovery source/target identity binding and overflow. Standalone data formats unchanged.
 
 ### Allowed Paths
 - crates/quervant-distributed/src/publication/**
@@ -141,9 +141,9 @@ Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative 
 PENDING
 
 ### Goal
-Extend D02 catalog and D03 managed-placement admission with irreversible Provisioning/Provisioned states and bounded durable per-index provisioning progress. Typed leader-fenced begin/progress/finish metadata operations only; no ObjectStore writes or activation.
+Extend D02 catalog and D03 managed-placement admission with irreversible Provisioning/Provisioned states and bounded durable per-index provisioning progress. Define the canonical initial allocation and recovery-control records and keys; typed leader-fenced begin/progress/finish metadata operations, including their atomic initial-domain/progress update. No ObjectStore writes, grant issuance, operational recovery or activation.
 
-Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative design and QA documents before planning. D04-ARCH must have merged with CR-1 through CR-3 resolved; do not assume proposed decisions are approved. The operator owns roadmap/status and architecture decisions; Codegrinder owns the listed terminal Checks, commit/push, review and merge coordination. The coding plan must assign focused tests and any distinct nonduplicative additional required gates without replaying the entire orchestrator matrix.
+Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative design and QA documents before planning. D04-ARCH must have merged; follow its approved CR-1 through CR-3 resolutions. The operator owns roadmap/status and architecture decisions; Codegrinder owns the listed terminal Checks, commit/push, review and merge coordination. The coding plan must assign focused tests and any distinct nonduplicative additional required gates without replaying the entire orchestrator matrix.
 
 ### Dependencies
 - D04-C
@@ -151,6 +151,7 @@ Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative 
 ### Acceptance
 - Freeze schema/routing on begin; allow rename, disallow unprovisioned deletion and rollback once admitted.
 - Durable bounded canonical bitmap, exact operation binding, monotonic progress and guarded finalization; deterministic and real etcd tests cover delete/schema races, stale leaders, replay and ambiguity.
+- Establish or confirm both exact generation-1 initial metadata domains alongside each shard progress bit in a single bounded guarded transaction. Test partial/ambiguous initialization, wrong generation, lost confirmed metadata and replay; no reset of a confirmed domain.
 - Preserve valid desired assignments through lifecycle changes; no grants/publication before confirmed Provisioned and no readiness claim.
 
 ### Allowed Paths
@@ -188,17 +189,17 @@ Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative 
 PENDING
 
 ### Goal
-Compose D04-P1 admission and progress with D04-A/B/C strict conditional creation of initial shard authority pointers. Deliver a reusable fail-closed combined etcd/RustFS test runner at tests/distributed/run-publication.sh and applicable hosted real-service integration. No grants or data publication.
+Compose D04-P1 admission, initial allocation/recovery records and progress with D04-A/B/C strict conditional creation of initial shard authority pointers. Deliver a reusable fail-closed combined etcd/RustFS test runner at tests/distributed/run-publication.sh and applicable hosted real-service integration. No grants or data publication.
 
-Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative design and QA documents before planning. D04-ARCH must have merged with CR-1 through CR-3 resolved; do not assume proposed decisions are approved. The operator owns roadmap/status and architecture decisions; Codegrinder owns the listed terminal Checks, commit/push, review and merge coordination. The coding plan must assign focused tests and any distinct nonduplicative additional required gates without replaying the entire orchestrator matrix.
+Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative design and QA documents before planning. D04-ARCH must have merged; follow its approved CR-1 through CR-3 resolutions. The operator owns roadmap/status and architecture decisions; Codegrinder owns the listed terminal Checks, commit/push, review and merge coordination. The coding plan must assign focused tests and any distinct nonduplicative additional required gates without replaying the entire orchestrator matrix.
 
 ### Dependencies
 - D04-P1
 
 ### Acceptance
-- No pointer creation before confirmed durable admission; validate exact initial state, reconcile ambiguous creates and monotonic progress, and confirm every expected pointer before Provisioned.
+- No pointer creation before confirmed durable admission; reconcile ambiguous creates, confirm exact initial pointer and both explicit initial metadata domains, and set the progress bit through the guarded D04-P1 operation. Confirm every expected shard before Provisioned.
 - Concurrent initializers, partial completion, crash between stores, Coordinator failover, missing confirmed pointer and inconsistent state tested on actual etcd and RustFS.
-- Missing confirmed authority fails closed; no pointer overwrite, implicit recreation, rollback or remote deletion.
+- Missing or inconsistent confirmed pointer, allocation or recovery record fails closed; no pointer overwrite, implicit recreation, rollback or remote deletion.
 
 ### Allowed Paths
 - crates/quervant-distributed/src/publication/**
@@ -236,16 +237,16 @@ Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative 
 PENDING
 
 ### Goal
-Extend the Coordinator with the approved per-shard durable allocation record, deterministic shard-scoped grant identity, exact desired assignment and schema/routing binding. Reuse D03 pinned reads and fenced transactions. Prepare the explicit empty allocation-domain representation required by D04-H. No pointer writes.
+Extend the Coordinator with the approved per-shard durable allocation record, deterministic shard-scoped grant identity, exact desired assignment and schema/routing binding. Reuse D03 pinned reads and fenced transactions. Extend the explicit durable allocation record established in D04-P1/P2; reuse the initial NORMAL recovery gate. No pointer writes.
 
-Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative design and QA documents before planning. D04-ARCH must have merged with CR-1 through CR-3 resolved; do not assume proposed decisions are approved. The operator owns roadmap/status and architecture decisions; Codegrinder owns the listed terminal Checks, commit/push, review and merge coordination. The coding plan must assign focused tests and any distinct nonduplicative additional required gates without replaying the entire orchestrator matrix.
+Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative design and QA documents before planning. D04-ARCH must have merged; follow its approved CR-1 through CR-3 resolutions. The operator owns roadmap/status and architecture decisions; Codegrinder owns the listed terminal Checks, commit/push, review and merge coordination. The coding plan must assign focused tests and any distinct nonduplicative additional required gates without replaying the entire orchestrator matrix.
 
 ### Dependencies
 - D04-P2
 
 ### Acceptance
-- Grant allocation requires confirmed Provisioned catalog state, current eligible incarnation/assignment and reconciled NORMAL recovery domain; valid unchanged grant reused across leader failover.
-- Durable high-water mark, checked non-reused epochs, exact transaction guards, ambiguity handling and fail-closed inconsistent state; no implicit repair/reset.
+- Grant allocation requires confirmed Provisioned catalog state, current eligible incarnation/assignment, existing allocation record and explicit NORMAL recovery gate matching the pointer/allocation generation; valid unchanged grant reused across leader failover.
+- Durable high-water mark, checked non-reused epochs, exact allocation/gate transaction guards, ambiguity handling and fail-closed missing/inconsistent state even if no grant was installed; no implicit creation, repair or reset.
 - Deterministic and real etcd tests cover allocation concurrency, replay, stale leadership, assignment/node change, recovery-domain consistency and failover; actual cross-store reads tested where required.
 
 ### Allowed Paths
@@ -283,9 +284,9 @@ Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative 
 PENDING
 
 ### Goal
-Implement the trusted Coordinator-only install_owner operation through Publication Authority. Validate exact latest grant and current leadership/placement from a fresh pinned snapshot; one exact-token CAS per invocation; bounded read-only reconciliation. No generation publication or writer activation.
+Implement the trusted Coordinator-only install_owner operation through Publication Authority. Validate exact latest grant, matching explicit NORMAL recovery gate and current leadership/placement from a fresh pinned snapshot; one exact-token CAS per invocation; bounded read-only reconciliation. No generation publication or writer activation.
 
-Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative design and QA documents before planning. D04-ARCH must have merged with CR-1 through CR-3 resolved; do not assume proposed decisions are approved. The operator owns roadmap/status and architecture decisions; Codegrinder owns the listed terminal Checks, commit/push, review and merge coordination. The coding plan must assign focused tests and any distinct nonduplicative additional required gates without replaying the entire orchestrator matrix.
+Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative design and QA documents before planning. D04-ARCH must have merged; follow its approved CR-1 through CR-3 resolutions. The operator owns roadmap/status and architecture decisions; Codegrinder owns the listed terminal Checks, commit/push, review and merge coordination. The coding plan must assign focused tests and any distinct nonduplicative additional required gates without replaying the entire orchestrator matrix.
 
 ### Dependencies
 - D04-D
@@ -331,7 +332,7 @@ PENDING
 ### Goal
 Implement the distinct cluster-neutral ExternalPublicationWriter, exact base/candidate descriptors, shared immutable preparation/verification/materialization and generation-plus-digest remote manifest addressing. Preserve standalone writer and existing local/binary formats. No cluster dependencies in core; no external-mode remote pointer mutation.
 
-Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative design and QA documents before planning. D04-ARCH must have merged with CR-1 through CR-3 resolved; do not assume proposed decisions are approved. The operator owns roadmap/status and architecture decisions; Codegrinder owns the listed terminal Checks, commit/push, review and merge coordination. The coding plan must assign focused tests and any distinct nonduplicative additional required gates without replaying the entire orchestrator matrix.
+Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative design and QA documents before planning. D04-ARCH must have merged; follow its approved CR-1 through CR-3 resolutions. The operator owns roadmap/status and architecture decisions; Codegrinder owns the listed terminal Checks, commit/push, review and merge coordination. The coding plan must assign focused tests and any distinct nonduplicative additional required gates without replaying the entire orchestrator matrix.
 
 ### Dependencies
 - D04-E
@@ -377,7 +378,7 @@ PENDING
 ### Goal
 Implement immutable Authority-only intent/history records, canonical codecs and keys, exact create/confirm and read-only historical reconciliation. Preserve-before-advance helpers must accept only validated authoritative committed observations. No CURRENT advancement.
 
-Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative design and QA documents before planning. D04-ARCH must have merged with CR-1 through CR-3 resolved; do not assume proposed decisions are approved. The operator owns roadmap/status and architecture decisions; Codegrinder owns the listed terminal Checks, commit/push, review and merge coordination. The coding plan must assign focused tests and any distinct nonduplicative additional required gates without replaying the entire orchestrator matrix.
+Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative design and QA documents before planning. D04-ARCH must have merged; follow its approved CR-1 through CR-3 resolutions. The operator owns roadmap/status and architecture decisions; Codegrinder owns the listed terminal Checks, commit/push, review and merge coordination. The coding plan must assign focused tests and any distinct nonduplicative additional required gates without replaying the entire orchestrator matrix.
 
 ### Dependencies
 - D04-F
@@ -385,7 +386,7 @@ Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative 
 ### Acceptance
 - Exact scoped operation identity and admitted request/owner/descriptor binding; same identity with differing content rejected.
 - Native and actual RustFS tests cover strict immutable creation, identical confirmation, conflict, ambiguous creation and complete current/historical operation matching.
-- No intent existence, candidate upload or higher generation alone can establish a commit; required missing/corrupt history fails closed.
+- Read-only reconciliation logic confirms the exact original request/intent through CURRENT or required history and distinguishes prior application, proven nonapplication and unknown outcomes. No intent existence, candidate upload or higher generation alone establishes a commit; missing/corrupt required metadata fails closed. A stale admission or later CAS conflict alone cannot resolve an earlier uncertain attempt.
 
 ### Allowed Paths
 - crates/quervant-distributed/src/publication/**
@@ -418,17 +419,18 @@ Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative 
 PENDING
 
 ### Goal
-Compose approved publication request and transport-independent trusted node/incarnation context, exact grant/owner/recovery/revision/base admission, independent verification, history preservation, durable intent and retain-all protection with one exact-token CAS per invocation. No public writer traffic before D04-H/I and D05.
+Compose approved publication request and transport-independent trusted node/incarnation context, exact grant/owner/recovery/revision/base admission, independent verification, history preservation, durable intent and retain-all protection with one exact-token CAS per invocation. Expose separate authorized read-only reconcile_publication using D04-G1 outcome logic. No public writer traffic before D04-H/I and D05.
 
-Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative design and QA documents before planning. D04-ARCH must have merged with CR-1 through CR-3 resolved; do not assume proposed decisions are approved. The operator owns roadmap/status and architecture decisions; Codegrinder owns the listed terminal Checks, commit/push, review and merge coordination. The coding plan must assign focused tests and any distinct nonduplicative additional required gates without replaying the entire orchestrator matrix.
+Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative design and QA documents before planning. D04-ARCH must have merged; follow its approved CR-1 through CR-3 resolutions. The operator owns roadmap/status and architecture decisions; Codegrinder owns the listed terminal Checks, commit/push, review and merge coordination. The coding plan must assign focused tests and any distinct nonduplicative additional required gates without replaying the entire orchestrator matrix.
 
 ### Dependencies
 - D04-G1
 
 ### Acceptance
-- Current leadership and exact eligible grant/owner, frozen catalog, NORMAL recovery state, exact base/revision and next generation; no implicit rebase or arbitrary pointer.
+- Current leadership and exact eligible grant/owner, frozen catalog, explicit NORMAL recovery gate matching the pointer/allocation generation, NORMAL pointer state, exact base/revision and next generation; no implicit rebase or arbitrary pointer.
 - Confirm prior history and exact intent before CAS; independent verified immutable dependencies, no remote deletion/claims; reconcile exact operation using CURRENT/history/intent, distinguish historical success from continued admission.
-- Deterministic and actual etcd/RustFS tests cover races, stale requests, conflict, incomplete/corrupt dependencies, lost acknowledgments, subsequent generations, cancellation and no false durable acknowledgment.
+- Historical confirmation is authorized for the original authenticated node/incarnation's own intent or trusted Coordinator/Authority recovery, independent of current writer admission; no arbitrary history access, CAS, admission or reactivation.
+- Deterministic and actual etcd/RustFS tests cover races, stale/replayed requests, conflict after prior uncertainty, incomplete/corrupt dependencies, lost acknowledgments, subsequent generations, unauthorized/inaccessible history, cancellation and no false durable acknowledgment.
 
 ### Allowed Paths
 - crates/quervant-distributed/src/publication/**
@@ -467,16 +469,16 @@ Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative 
 PENDING
 
 ### Goal
-Implement privileged durable per-shard recovery admission and exact source/target operation binding; integrate the recovery gate into all ordinary grant/installation/publication paths. Implement BeginRecovery, post-barrier verification, authorized allocation-domain reset, FinishRecovery and fenced admission reopening. No full disaster recovery or node activation.
+Extend the provisioned durable per-shard recovery gate with privileged closed operational phases and exact deterministic source/target operation binding; verify all ordinary grant/installation/publication paths enforce the gate and matching generation. Implement BeginRecovery, post-barrier verification, authorized allocation-domain reset, FinishRecovery and fenced admission reopening. No full disaster recovery or node activation.
 
-Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative design and QA documents before planning. D04-ARCH must have merged with CR-1 through CR-3 resolved; do not assume proposed decisions are approved. The operator owns roadmap/status and architecture decisions; Codegrinder owns the listed terminal Checks, commit/push, review and merge coordination. The coding plan must assign focused tests and any distinct nonduplicative additional required gates without replaying the entire orchestrator matrix.
+Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative design and QA documents before planning. D04-ARCH must have merged; follow its approved CR-1 through CR-3 resolutions. The operator owns roadmap/status and architecture decisions; Codegrinder owns the listed terminal Checks, commit/push, review and merge coordination. The coding plan must assign focused tests and any distinct nonduplicative additional required gates without replaying the entire orchestrator matrix.
 
 ### Dependencies
 - D04-G2
 
 ### Acceptance
 - Ordinary failover never advances recovery generation; close admission before CAS, preserve committed descriptor, clear owner, verify post-barrier state and reset allocation only under matching confirmed barrier.
-- Confirm NORMAL pointer and reconciled allocation domain before reopening; successor resumes same operation; reject stale recovery and previous-generation grants even with higher epochs.
+- Confirm NORMAL pointer and reconciled allocation domain before reopening; successor resumes same operation; reject stale/reused recovery identities and previous-generation grants even with higher epochs.
 - Deterministic and actual etcd/RustFS tests cover interruptions, stale controllers/grants, publication/barrier races, ambiguous acknowledgments, counter exhaustion, gate and reset authorization. Restore quiescence and cluster-wide reconciliation remain D14.
 
 ### Allowed Paths
@@ -516,7 +518,7 @@ PENDING
 ### Goal
 Exercise completed D04 components with a reusable integrated Rust fixture, real authenticated three-member etcd and pinned scoped RustFS, actual core writers, and bounded deterministic Rust state exploration. This is an integration PR, not unfinished component implementation or full Search Node deployment.
 
-Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative design and QA documents before planning. D04-ARCH must have merged with CR-1 through CR-3 resolved; do not assume proposed decisions are approved. The operator owns roadmap/status and architecture decisions; Codegrinder owns the listed terminal Checks, commit/push, review and merge coordination. The coding plan must assign focused tests and any distinct nonduplicative additional required gates without replaying the entire orchestrator matrix.
+Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative design and QA documents before planning. D04-ARCH must have merged; follow its approved CR-1 through CR-3 resolutions. The operator owns roadmap/status and architecture decisions; Codegrinder owns the listed terminal Checks, commit/push, review and merge coordination. The coding plan must assign focused tests and any distinct nonduplicative additional required gates without replaying the entire orchestrator matrix.
 
 ### Dependencies
 - D04-H
