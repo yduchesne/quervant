@@ -156,9 +156,55 @@ Do not claim provider qualification based on an ETag assumption or the prior sta
 
 ### Credential and service isolation (D04-B)
 
-- Specify authority, node, reader and administrative principals and actual storage policy boundaries. Determine the key/prefix organization needed to enforce the separation.
-- Account for direct PUT, conditional PUT, delete, copy, multipart and other available mutation paths, as applicable to the chosen provider and interfaces. Ensure node access cannot mutate already committed immutable dependencies.
-- Decide credential distribution, rotation and trust assumptions, and how the authority API is bound to authenticated callers and fenced control-plane ownership. Test real provider authorization; a Rust type restriction alone is insufficient.
+**Architecture: approved.** Storage-provider IAM must enforce the privilege boundary. Direct Search Node-to-ObjectStore immutable uploads are the approved design. The required authorization behavior of the pinned RustFS configuration remains to be established by executable tests in D04-B.
+
+#### Principals and namespaces
+
+Use independently scoped storage principals. These are security roles, not necessarily separate services.
+
+| Principal | Responsibility |
+|---|---|
+| Storage Administrator | Infrastructure provisioning, IAM policies and credential management; outside application runtime. |
+| Publication Authority | Read and conditionally create/update the authoritative pointer; read and verify immutable dependencies. |
+| Writer | Read authoritative pointers and immutable data; create new immutable objects only. |
+| Reader | Read authoritative pointers and immutable data only. |
+
+Separate authority and immutable-data key prefixes, preferably in the same bucket, provided the provider enforces the separation. Scope credentials to the applicable cluster namespace and narrower index/shard scopes where configured. The exact key grammar is owned by the D04-C/F design; there is only one authoritative pointer per logical shard.
+
+| Normal application operation | Authority | Writer | Reader |
+|---|---|---|---|
+| Read pointer | Allow | Allow | Allow |
+| Strict conditional pointer creation | Allow | Deny | Deny |
+| Exact-token pointer replacement | Allow | Deny | Deny |
+| Delete pointer | Deny | Deny | Deny |
+| Read immutable dependencies | Allow | Allow | Allow |
+| Atomic create-if-absent immutable objects | Deny | Allow | Deny |
+| Overwrite or delete immutable objects | Deny | Deny | Deny |
+| Modify IAM policies / credentials | Deny | Deny | Deny |
+
+The trusted Authority uses the approved conditional-update API for pointer mutations; IAM credential separation alone cannot validate application-level transitions. Application principals never receive administrative credentials. Ordinary remote deletion remains disabled pending the D14 safety and authorization design; the authoritative pointer is not subject to normal GC. Administrative mutation, rollback or deletion of authority state is not a supported normal-operation transition.
+
+#### Enforced immutable uploads
+
+Writer credentials must permit atomic create-if-absent uploads only, enforced by the provider, not merely by the cooperative ObjectStore adapter. For S3-compatible storage this means enforcing the required If-None-Match: * precondition on the permitted immutable upload path. Ordinary unrestricted PutObject privileges do not establish immutability.
+
+Deny unconditional creation, unconditional overwrite, conditional replacement, deletion and any copy, multipart or other available mutation route that bypasses the create-only contract. Committed immutable dependencies must remain unmodifiable even when a Writer credential holder invokes the provider API directly. A create-only credential can still attempt to occupy unused names or submit bad content: collision-resistant manifest naming, independent dependency verification and typed conflicts remain necessary in D04-F/G. This boundary protects installed authority and previously committed immutable bytes against unauthorized data-plane mutation; it is not a Byzantine execution or availability guarantee for compromised writers.
+
+If the pinned provider cannot enforce this policy, stop dependent work and return the issue to the maintainer. A trusted staging-and-promotion service is an alternative requiring a separate architectural decision, not a preauthorized fallback. Do not substitute client-side checks for provider-side enforcement.
+
+#### Deployment and credentials
+
+Publication Authority is initially colocated with the trusted Coordinator control plane. Its pointer-update storage principal is distinct from Coordinator etcd credentials and from the data-plane storage principals. It uses restricted etcd access appropriate to the approved control-plane contract. Search Node processes remain outside the trusted control-plane boundary; a node hosting both reader and writer roles may hold their corresponding data-plane credentials but never Authority credentials. Rust module encapsulation is not process-level security isolation.
+
+Credentials are externally provisioned and supplied through configuration or a suitable secret mechanism. Keep root credentials out of application components and credentials out of catalog records, grants, pointers and logs. Allow independently scoped credentials and rotation independent of writer handoff. No credential broker, STS issuance service or dynamic per-grant IAM policy management is introduced by D04.
+
+Credential expiry or revocation is not the primary fencing mechanism. Authority credentials shared across trusted control-plane replicas do not by themselves fence stale leaders. The authenticated caller binding, leader/lease checks, grant admission and exact pointer transition protocol must be specified in D04-D/E/G. Do not assume atomic revocation across etcd and ObjectStore.
+
+#### D04-B executable acceptance
+
+Use the actual supported pinned RustFS configuration, isolated fixtures and separate least-privilege principals. Provision policies using administrative fixture credentials, not application runtime credentials. Exercise allowed pointer creation and CAS, pointer/data reads and immutable create-only uploads, and rejected pointer writes/deletes, unconditional or replacement data writes, copy/multipart or other available bypass routes, reader writes and unauthorized IAM operations.
+
+Use the underlying S3 API directly for negative authorization tests so that cooperative Rust adapters cannot mask a provider-policy defect. Assert that denied operations leave authoritative and existing immutable bytes unchanged, and demonstrate positive authorized operations under the corresponding principals so that a blanket-denial or connectivity failure cannot masquerade as security enforcement. The exact policy syntax, supported API surface and principal setup belong to the D04-B execution plan and provider tests. Failure to establish the necessary semantics is a STOP for dependent operations. No security ledger or bespoke certification process.
 
 ### Sole pointer and generation representation (D04-C / D04-F)
 

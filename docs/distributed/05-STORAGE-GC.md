@@ -12,6 +12,8 @@ ObjectStore is authoritative for each logical shard's immutable committed genera
 
 Only a leader-fenced Publication Authority may validate and perform ownership installation, generation publication, and recovery-barrier transitions. Writers upload immutable dependencies and submit protected publication intents; they cannot bypass validation with direct pointer overwrite. Every transition is an exact-revision conditional update against a qualified linearizable ObjectStore pointer. Re-read and reconcile ambiguous CAS results; no blind retry or premature `DURABLE`.
 
+The approved [D04 storage security architecture](D04-PUBLICATION-AUTHORITY.md#credential-and-service-isolation-d04-b) separates authority and immutable-data prefixes and independently scoped Administrator, Publication Authority, Writer and Reader principals. Direct Writer uploads require provider-enforced atomic create-if-absent privileges; neither Writer nor Reader credentials can modify the pointer or overwrite/delete immutable dependencies. Normal application deletion is disabled pending D14. Actual provider enforcement is a D04-B prerequisite, not an assumed feature of S3 compatibility.
+
 Pointer fields include cluster ID, recovery generation, owner epoch and incarnation, lifecycle, committed generation, manifest digest, and pointer revision/version token. Owner change increases epoch within a recovery generation; ordinary generation commit preserves owner and recovery generation; recovery barrier advances recovery generation and invalidates old-incarnation grants. These are **protocol checks**, not semantics automatically supplied by a generic S3 conditional PUT. See [FP-002](06-SAFETY-PROTOCOLS.md#fp-002--writer-publication-fencing).
 
 ## Object lifecycle and retention
