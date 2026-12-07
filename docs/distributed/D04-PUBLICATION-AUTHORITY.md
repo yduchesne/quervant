@@ -323,10 +323,45 @@ D04-C owns the new type, key grammar, canonical codec, structural invariants and
 
 ### Durable grant allocation and installation (D04-D / D04-E)
 
-- Specify grant identity, node/incarnation, shard, epoch, recovery generation, transition identity and persistent allocation records. Define monotonic allocation floors and exhaustion behavior, replay and cancellation semantics.
-- Define exact etcd admission conditions and transactions, including desired writer placement, leader term/lease, current node incarnation, relevant catalog state and prior allocation. Specify authorization of publication authority operations and how stale leaders or grants are rejected.
-- Define the cross-store ordering without assuming atomicity between validation in etcd and CAS in ObjectStore. Explicitly address grant allocation followed by leadership loss, grant revocation or supersession, delayed installation, concurrent installation, and ambiguous acknowledgments. State what can and cannot be guaranteed in each interleaving.
-- Define recovery of outstanding grants after Coordinator failover and the relationship between allocated versus installed ownership. No node becomes active solely because a grant was allocated.
+**D04-D allocation architecture: approved.** Operational ownership installation, provisioning/bootstrap admission, authenticated caller binding and the exact record/transaction API and codec remain to be settled. Allocation does not install authority or activate a writer.
+
+#### Grant and allocation identities
+
+Extend the existing D03 Coordinator; do not create a separate allocator service. A WriterGrant binds the qualified LogicalShardId, RecoveryGeneration, OwnerEpoch, GrantId, NodeId, Incarnation and AssignmentRevision. Persist the relevant catalog schema and routing identities with the allocation so admission is bound to the actual catalog/placement decision. A grant is not a bearer credential.
+
+Use one durable per-shard allocation record, logically containing the recovery generation, highest allocated epoch and latest grant. Preserve the high-water mark across Coordinator restart, node departure, desired-placement removal and index-management changes. Do not lease or delete the allocation record as part of ordinary reconciliation. Historical grant records are not required for normal allocation; the current record is the source of truth for the latest allocation, not proof of installed ownership or a receipt for every historical request.
+
+For a new eligible assignment in an initialized, reconciled recovery generation, allocate the checked successor epoch, starting at 1 for an allocation generation without a previous allocation. OwnerEpoch admits the full nonzero u64 range; exhaustion is LimitExceeded. Never reuse an allocated epoch within its recovery generation, even if installation never occurred. Epochs can restart only after authorized recovery reconciliation, not normal allocation.
+
+GrantId is a deterministic, shard-scoped, 16-byte identifier: big-endian recovery-generation u64 followed by big-endian owner-epoch u64. Its complete identity is (LogicalShardId, GrantId); it is not secret or globally unique without the shard. Reject inconsistent encodings. No RNG or separate grant ID allocator is needed.
+
+#### Allocation and replay
+
+Reconcile current desired writer placement, not an arbitrary caller-selected recipient. Require a valid catalog binding, an eligible enabled live writer node with exact current incarnation, and the exact desired assignment revision. If the latest grant matches the eligible assignment, schema/routing binding and reconciled recovery generation, return that existing valid grant without advancing the epoch or writing a new record. Changed writer, incarnation, assignment revision or other bound identity requires a higher epoch. Missing/ineligible placement rejects allocation. Coordinator failover alone does not invalidate an otherwise valid grant or consume an epoch.
+
+Read the validated ObjectStore authority pointer and its recovery generation, then obtain a fresh linearizable catalog anchor and read the dependent etcd state at that exact pinned revision. Reuse D03 leader/lease proof, deadline and response admission semantics. A grant mutation is one bounded etcd transaction guarding at least exact catalog meta, term, leader identity/lease, desired state, target node epoch/live observations and the prior allocation record (or its guarded absence). Compare the actual observed state, not a reconstructed subset that could hide a concurrent change. Reuse the existing exact comparison policy and extend the key classifier only as needed for the reviewed publication keys. A verified compare-false is Conflict; a potentially applied but unconfirmed mutation is AmbiguousWrite. Do not retry a submitted transaction blindly. Reconcile by fresh authoritative reads and validation in a later operation.
+
+The ObjectStore observation cannot be compared atomically in etcd. The grant remains explicitly scoped to its observed recovery generation; D04-E must independently validate it against the current pointer at installation. Preserve allocated vs installed distinctions. A highest allocated epoch above the installed epoch is normal; a lower allocated epoch than installed in the same recovery generation, an unexpectedly missing allocation with installed ownership, or mismatched/unreconciled recovery generations fails closed. Do not automatically repair allocation state by taking a maximum or silently reset it. D04-H owns authorized recovery reconciliation of allocation state/floors.
+
+#### Namespace and ownership
+
+Allocate under a dedicated etcd publication prefix, separate from D03's desired-state record:
+
+```text
+/quervant/v1/publication/grants/<index-id>/<shard-ordinal>
+```
+
+Use the canonical fixed-width identity encodings already approved. The record binds the full logical cluster and shard identity. Only the trusted fenced Coordinator/Publication Authority boundary may modify allocation records. Search Nodes have no allocation-write privilege. Exact key admission, persisted record encoding, read permissions and operational interfaces must be fixed in the implementation contract before handoff. No ObjectStore writes in D04-D.
+
+#### Supersession and installation (open D04-E operational contract)
+
+An allocation may supersede a previous grant without changing the installed owner. A subsequently validated superseded grant is rejected. A previously admitted installation can race with supersession because etcd and ObjectStore have no shared transaction; do not promise instantaneous cross-store revocation. Once a higher epoch is installed, a lower one cannot install over it. After a recovery barrier, all previous-generation grants are stale regardless of epoch.
+
+D04-E must specify exact caller authorization, latest-grant validation and token-bound conditional installation, handling of competing installs, lost acknowledgments, stale leadership and admission/installation interleavings. No node is active merely because it received a grant.
+
+#### Provisioning prerequisite (open architecture decision)
+
+D02 has only the metadata-only Creating, DeletingUnprovisioned and Deleted lifecycle. D03 uses Creating as its managed catalog binding and resets on schema change. Durable shard authority initialization cannot be introduced while treating provisioned data as unprovisioned. Before allocation/installation, settle an explicit catalog provisioning boundary, the schema/placement constraints and a durable initialization protocol distinguishing never-initialized from unexpectedly missing authority. Reconcile D02/D03 semantics without authorizing physical deletion or the full D05 lifecycle. Review whether to introduce a separate small prerequisite implementation PR rather than enlarge D04-D.
 
 ### Publication, uncertainty and immutable protection (D04-G)
 

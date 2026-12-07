@@ -127,6 +127,8 @@ sorted; decode re-encodes and compares exact bytes. Unknown format is
 
 ## Snapshot and transactions
 
+The approved [D04-D grant allocation design](D04-PUBLICATION-AUTHORITY.md#durable-grant-allocation-and-installation-d04-d--d04-e) will extend this pinned-read and leader-fenced transaction approach with a separate durable per-shard publication allocation record. D03 writer intent remains desired placement, not installed authority; grant allocation is not yet implemented. Catalog provisioning admission is an explicit prerequisite.
+
 Every operation takes one fresh linearizable D02 catalog anchor and pins all
 dependent reads to that exact revision. There are **no watches and no cache**;
 each tick reloads actual persisted state, so compaction returns a typed
