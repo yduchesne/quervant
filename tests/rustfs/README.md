@@ -62,26 +62,42 @@ contract, starts the digest-pinned compose fixture in a unique owned project
 when no external service is supplied, requires both `/health` and an
 authenticated S3 request before running tests (RustFS can report liveness
 before storage/IAM quorum is ready), runs each Cargo target serially, propagates
-either exit status and removes only its own project/volume.
+either exit status and removes only its own project/volume. The owned fixture's
+root secret is a fresh 256-bit value from Python's `secrets` module, passed only
+through the environment; both Compose startup streams are discarded so a failed
+startup reports only a fixed credential-free error. Missing infrastructure or a
+failed test is still a non-zero failure.
 
 D04-B's `d04_credentials_rustfs` target provisions one disposable bucket, a
 second owned probe bucket, three unique IAM users and three uniquely named
 identity policies (Publication Authority, Writer, Reader) through the
-`/rustfs/admin/v3` API. Policies are explicit `Allow` only and grant exactly
-the canonical fixture authority/data prefixes: Authority conditionally
-creates/CASes `authority/CURRENT` and create-only writes intent/history; Writer
-create-only writes manifests/segments/state; Reader reads CURRENT and data. No
-policy grants `ListBucket`, deletion, copy, version, tagging, ACL, bucket
-policy, IAM, STS or admin actions. Every permitted write requires an absent
-`x-amz-copy-source` and the create-only `If-None-Match` condition (Authority may
-also use exact-token `If-Match` on CURRENT). The suite removes only the owned
-users, policies and buckets. Root credentials are fixture-only.
+`/rustfs/admin/v3` API. Fixture names and identities and the three IAM secrets
+are fresh OS-random 128-bit draws; the scratch directory is created owner-only
+at creation and request files use `create_new` mode `0600`. Policies are
+explicit `Allow` only and grant exactly the canonical fixture authority/data
+prefixes: Authority conditionally creates/CASes `authority/CURRENT` and
+create-only writes intent/history; Writer create-only writes
+manifests/segments/state; Reader reads CURRENT and data. No policy grants
+`ListBucket`, deletion, copy, version, tagging, ACL, bucket policy, IAM, STS or
+admin actions. Every permitted write requires an absent `x-amz-copy-source` and
+the create-only `If-None-Match` condition (Authority may also use exact-token
+`If-Match` on CURRENT). The suite removes only the owned users, policies and
+buckets. Root credentials are fixture-only.
 
 Negative probes use signed raw S3 requests (`curl --aws-sigv4`) so a cooperative
 adapter cannot hide a provider-policy defect; allowed operations use the
-production adapters. Each denial is followed by an independent root re-read of
-the exact bytes/ETag, and attempted creations are proven absent. See
+production adapters. The probes include Authority CopyObject to absent CURRENT
+and intent/history, Writer/Reader strict creation of absent metadata, full-key
+batch deletion, multipart stale/unconditional completion for metadata and
+CURRENT, and encoded/traversal paths built from the full canonical segment
+filename. Each denial is followed by an independent root re-read of the exact
+bytes/ETag, and attempted creations are proven absent. Response bodies and
+headers are capped at 1 MiB by curl and by the reading helper; a missing or
+over-limit response is a transport error, never a provider denial. See
 [`docs/TESTING.md`](../../docs/TESTING.md) for R1–R7 and the invariant mapping.
+This is fixture evidence for the pinned single-instance provider only; D04-C/F/G/I
+and D14 retain production key, grant/publication, credential and destructive-GC
+ownership.
 
 ## Running
 

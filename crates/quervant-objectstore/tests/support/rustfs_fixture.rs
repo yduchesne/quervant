@@ -23,32 +23,40 @@
 #![allow(dead_code)]
 
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
+use tempfile::TempDir;
 
 use super::credentials::{Layout, Role, policy_json};
 
-/// Per-process unique suffix source.
-static UNIQUE: AtomicU64 = AtomicU64::new(0);
 /// Per-request temporary file counter.
 static REQUEST: AtomicU64 = AtomicU64::new(0);
 
-fn unique_suffix() -> String {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    let counter = UNIQUE.fetch_add(1, Ordering::SeqCst);
-    let pid = u128::from(std::process::id());
-    format!(
-        "{:x}",
-        (nanos & 0xffff_ffff_ffff) ^ (pid << 48) ^ u128::from(counter) << 8
-    )
+/// Hard cap on any response body or response-header file read from curl.
+const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+/// Draw fresh randomness from the operating system and render lowercase hex.
+///
+/// There is deliberately no timestamp, PID or hand-written RNG fallback: a
+/// failed draw panics instead of producing predictable fixture names/secrets.
+fn random_hex<const N: usize>(context: &str) -> String {
+    let mut bytes = [0_u8; N];
+    getrandom::fill(&mut bytes)
+        .unwrap_or_else(|error| panic!("could not draw {context} random bytes: {error}"));
+    hex_encode(&bytes)
 }
 
 /// Static test credentials for one principal.
@@ -132,13 +140,7 @@ impl RawResponse {
 struct HttpInner {
     endpoint: String,
     region: String,
-    dir: PathBuf,
-}
-
-impl Drop for HttpInner {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
-    }
+    dir: TempDir,
 }
 
 /// A bounded signed-request client with a private scratch directory.
@@ -157,7 +159,9 @@ fn curl_escape(value: &str) -> String {
 
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    // `create_new` refuses to reuse a pre-existing path, so a stale or
+    // attacker-controlled file can never receive request bodies or creds.
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -168,6 +172,84 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     file.flush()
 }
 
+/// Create the fixture scratch directory with owner-only permissions *at
+/// creation*, never via a later chmod that leaves a world-readable window.
+#[cfg(unix)]
+fn private_scratch_dir() -> TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new()
+        .prefix("quervant-d04b-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .expect("create private D04-B fixture scratch directory")
+}
+
+#[cfg(not(unix))]
+fn private_scratch_dir() -> TempDir {
+    panic!("D04-B fixture requires a platform that can create private directories")
+}
+
+/// Removes every per-request scratch file, including on early error paths.
+struct RequestFiles {
+    config: PathBuf,
+    body: PathBuf,
+    output: PathBuf,
+    header: PathBuf,
+}
+
+impl RequestFiles {
+    fn new(dir: &Path, request: u64) -> Self {
+        let base = dir.join(format!("req-{request}"));
+        Self {
+            config: base.with_extension("cfg"),
+            body: base.with_extension("body"),
+            output: base.with_extension("out"),
+            header: base.with_extension("hdr"),
+        }
+    }
+}
+
+impl Drop for RequestFiles {
+    fn drop(&mut self) {
+        for path in [&self.config, &self.body, &self.output, &self.header] {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Read a response artifact through the fixed 1 MiB bound.
+fn read_bounded(path: &Path, description: &str) -> Result<Vec<u8>, String> {
+    let metadata = fs::metadata(path)
+        .map_err(|error| format!("{description} file is missing or unreadable: {error}"))?;
+    if !metadata.is_file() {
+        return Err(format!("{description} path is not a regular file"));
+    }
+    if metadata.len() > MAX_RESPONSE_BYTES {
+        return Err(format!(
+            "{description} file exceeds the {MAX_RESPONSE_BYTES}-byte response bound"
+        ));
+    }
+    let file = fs::File::open(path)
+        .map_err(|error| format!("{description} file is unreadable: {error}"))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_RESPONSE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("{description} file could not be read: {error}"))?;
+    if bytes.len() as u64 > MAX_RESPONSE_BYTES {
+        return Err(format!(
+            "{description} file exceeds the {MAX_RESPONSE_BYTES}-byte response bound"
+        ));
+    }
+    Ok(bytes)
+}
+
+fn read_headers(path: &Path) -> Result<Vec<(String, String)>, String> {
+    let bytes = read_bounded(path, "response header")?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| "response header file is not valid UTF-8".to_owned())?;
+    Ok(parse_headers(&text))
+}
+
 impl Http {
     /// Create a client for an HTTP(S) endpoint and signing region.
     ///
@@ -175,14 +257,7 @@ impl Http {
     /// dropped.
     #[must_use]
     pub fn new(endpoint: impl Into<String>, region: impl Into<String>) -> Self {
-        let dir = std::env::temp_dir().join(format!("quervant-d04b-{}", unique_suffix()));
-        fs::create_dir_all(&dir).expect("create D04-B fixture scratch directory");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
-                .expect("restrict D04-B fixture scratch directory");
-        }
+        let dir = private_scratch_dir();
         Self {
             inner: Arc::new(HttpInner {
                 endpoint: endpoint.into(),
@@ -238,11 +313,11 @@ impl Http {
         body: Option<&[u8]>,
     ) -> Result<RawResponse, String> {
         let request = REQUEST.fetch_add(1, Ordering::SeqCst);
-        let base = self.inner.dir.join(format!("req-{request}"));
-        let config_path = base.with_extension("cfg");
-        let body_path = base.with_extension("body");
-        let output_path = base.with_extension("out");
-        let header_path = base.with_extension("hdr");
+        let files = RequestFiles::new(self.inner.dir.path(), request);
+        let config_path = &files.config;
+        let body_path = &files.body;
+        let output_path = &files.output;
+        let header_path = &files.header;
 
         let url = format!(
             "{}{}",
@@ -256,6 +331,7 @@ impl Http {
         let mut config = String::new();
         config.push_str("silent\nshow-error\npath-as-is\n");
         config.push_str("max-time = 10\nretry = 0\n");
+        config.push_str(&format!("max-filesize = {MAX_RESPONSE_BYTES}\n"));
         config.push_str(&format!("url = \"{}\"\n", curl_escape(&url)));
         if method.eq_ignore_ascii_case("HEAD") {
             // `--request HEAD` would still wait for a response body; `head`
@@ -288,7 +364,7 @@ impl Http {
             ));
         }
         if let Some(bytes) = body {
-            write_private(&body_path, bytes)
+            write_private(body_path, bytes)
                 .map_err(|error| format!("could not write request body: {error}"))?;
             config.push_str(&format!(
                 "data-binary = \"@{}\"\n",
@@ -296,12 +372,12 @@ impl Http {
             ));
         }
 
-        let result = (|| {
-            write_private(&config_path, config.as_bytes())
+        (|| {
+            write_private(config_path, config.as_bytes())
                 .map_err(|error| format!("could not write curl config: {error}"))?;
             let output = Command::new("curl")
                 .arg("--config")
-                .arg(&config_path)
+                .arg(config_path)
                 .output()
                 .map_err(|error| format!("curl is unavailable: {error}"))?;
             if !output.status.success() {
@@ -316,22 +392,14 @@ impl Http {
             let status: u16 = status_text.trim().parse().map_err(|_| {
                 format!("curl reported no numeric status for {method} {path_and_query}")
             })?;
-            let body = fs::read(&output_path).unwrap_or_default();
-            let headers = fs::read_to_string(&header_path)
-                .map(|text| parse_headers(&text))
-                .unwrap_or_default();
+            let body = read_bounded(output_path, "response body")?;
+            let headers = read_headers(header_path)?;
             Ok(RawResponse {
                 status,
                 body,
                 headers,
             })
-        })();
-
-        let _ = fs::remove_file(&config_path);
-        let _ = fs::remove_file(&body_path);
-        let _ = fs::remove_file(&output_path);
-        let _ = fs::remove_file(&header_path);
-        result
+        })()
     }
 
     /// Issue one signed provider administration request.
@@ -568,16 +636,15 @@ impl Fixture {
     pub fn provision(label: &str) -> Self {
         let env = ProviderEnv::require();
         let http = Http::new(env.endpoint.clone(), env.region.clone());
-        let suffix = unique_suffix();
-        let short = suffix[suffix.len().saturating_sub(12)..].to_owned();
+        let fixture_id = random_hex::<16>("fixture identifier");
+        let short = fixture_id[..12].to_owned();
         let bucket = format!("qvd04b-{label}-{short}");
         let foreign_bucket = format!("qvd04b-{label}-f-{short}");
-        let cluster = format!("{suffix:0>32}");
-        let cluster = cluster[cluster.len() - 32..].to_owned();
-        let index = format!("{suffix:0>16}");
-        let index = index[index.len() - 16..].to_owned();
-        let foreign_cluster = format!("{:0>32}", unique_suffix());
-        let foreign_cluster = foreign_cluster[foreign_cluster.len() - 32..].to_owned();
+        // Fixed-width lowercase-hex identities are drawn independently so the
+        // primary/foreign cluster and index never share derived bytes.
+        let cluster = random_hex::<16>("cluster identity");
+        let index = random_hex::<8>("index identity");
+        let foreign_cluster = random_hex::<16>("foreign cluster identity");
 
         let mut cleanup = CleanupGuard {
             http: http.clone(),
@@ -586,6 +653,21 @@ impl Fixture {
             users: Vec::new(),
             policies: Vec::new(),
         };
+
+        let buckets = http.request(&env.root, "GET", "/", &[], None);
+        assert_eq!(
+            buckets.status,
+            200,
+            "root must list buckets before fixture creation: {}",
+            buckets.body_text()
+        );
+        let existing_buckets = extract_xml_elements(&buckets.body_text(), "Name");
+        for owned in [&bucket, &foreign_bucket] {
+            assert!(
+                !existing_buckets.iter().any(|name| name == owned),
+                "fixture bucket {owned} already exists"
+            );
+        }
 
         for owned in [&bucket, &foreign_bucket] {
             let response = http.request(&env.root, "PUT", &format!("/{owned}"), &[], None);
@@ -638,18 +720,53 @@ impl Fixture {
             None,
         );
 
-        let authority = Creds::new(format!("qva{short}"), format!("qv-secret-a-{short}"));
-        let writer = Creds::new(format!("qvw{short}"), format!("qv-secret-w-{short}"));
-        let reader = Creds::new(format!("qvr{short}"), format!("qv-secret-r-{short}"));
+        // Independent 128-bit secret draws; never derived from a name, time,
+        // PID or counter.
+        let authority = Creds::new(
+            format!("qva{short}"),
+            random_hex::<16>("authority IAM secret"),
+        );
+        let writer = Creds::new(format!("qvw{short}"), random_hex::<16>("writer IAM secret"));
+        let reader = Creds::new(format!("qvr{short}"), random_hex::<16>("reader IAM secret"));
 
-        let mut policy_names = Vec::new();
-        for role in Role::ALL {
-            let policy_name = format!("qvd04b-{short}-{}", role.label());
-            let document = policy_json(&layout, role);
+        let policy_names: Vec<String> = Role::ALL
+            .iter()
+            .map(|role| format!("qvd04b-{short}-{}", role.label()))
+            .collect();
+
+        let users = http.admin(&env.root, "GET", "list-users", &[], None);
+        assert_eq!(
+            users.status, 200,
+            "root must list users before fixture creation"
+        );
+        let users: Value = serde_json::from_slice(&users.body).expect("list-users JSON");
+        for creds in [&authority, &writer, &reader] {
+            assert!(
+                users.get(creds.access.as_str()).is_none(),
+                "fixture IAM user {} already exists",
+                creds.access
+            );
+        }
+        let policies = http.admin(&env.root, "GET", "list-canned-policies", &[], None);
+        assert_eq!(
+            policies.status, 200,
+            "root must list canned policies before fixture creation"
+        );
+        let policies: Value =
+            serde_json::from_slice(&policies.body).expect("list-canned-policies JSON");
+        for policy_name in &policy_names {
+            assert!(
+                policies.get(policy_name.as_str()).is_none(),
+                "fixture policy {policy_name} already exists"
+            );
+        }
+
+        for (role, policy_name) in Role::ALL.iter().zip(policy_names.iter()) {
+            let document = policy_json(&layout, *role);
             let added = http.admin(
                 &env.root,
                 "PUT",
-                &format!("add-canned-policy?name={}", percent_encode(&policy_name)),
+                &format!("add-canned-policy?name={}", percent_encode(policy_name)),
                 &[("Content-Type", "application/json".to_owned())],
                 Some(document.as_bytes()),
             );
@@ -662,7 +779,6 @@ impl Fixture {
                 added.body_text()
             );
             cleanup.policies.push(policy_name.clone());
-            policy_names.push(policy_name);
         }
 
         let roles = [&authority, &writer, &reader];
@@ -920,4 +1036,78 @@ fn unescape_xml(value: &str) -> String {
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
         .replace("&amp;", "&")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn response_read_accepts_exactly_the_limit() {
+        let dir = private_scratch_dir();
+        let path = dir.path().join("exact.out");
+        let bytes = vec![b'x'; MAX_RESPONSE_BYTES as usize];
+        write_private(&path, &bytes).expect("write exact-limit response file");
+        let read = read_bounded(&path, "response body").expect("exact limit must be accepted");
+        assert_eq!(read, bytes);
+    }
+
+    #[test]
+    fn response_read_rejects_one_byte_over_the_limit() {
+        let dir = private_scratch_dir();
+        let path = dir.path().join("over.out");
+        let bytes = vec![b'x'; MAX_RESPONSE_BYTES as usize + 1];
+        write_private(&path, &bytes).expect("write over-limit response file");
+        let error = read_bounded(&path, "response body").expect_err("over limit must fail");
+        assert!(error.contains("response bound"), "{error}");
+    }
+
+    #[test]
+    fn response_read_rejects_missing_files() {
+        let dir = private_scratch_dir();
+        let path = dir.path().join("missing.out");
+        let error = read_bounded(&path, "response body").expect_err("missing file must fail");
+        assert!(error.contains("missing or unreadable"), "{error}");
+    }
+
+    #[test]
+    fn response_headers_reject_malformed_utf8() {
+        let dir = private_scratch_dir();
+        let path = dir.path().join("headers.hdr");
+        write_private(&path, &[0xff, 0xfe, b'\r', b'\n']).expect("write malformed header file");
+        let error = read_headers(&path).expect_err("malformed UTF-8 headers must fail");
+        assert!(error.contains("UTF-8"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scratch_directory_and_request_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = private_scratch_dir();
+        assert_eq!(
+            fs::metadata(dir.path())
+                .expect("scratch metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700,
+            "scratch directory must be private from creation"
+        );
+        let path = dir.path().join("request.cfg");
+        write_private(&path, b"secret-bearing config").expect("write private request config");
+        assert_eq!(
+            fs::metadata(&path)
+                .expect("request metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "request files must be owner-only"
+        );
+        assert!(
+            write_private(&path, b"replacement").is_err(),
+            "create_new must refuse to reuse an existing request file"
+        );
+    }
 }

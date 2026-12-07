@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
@@ -364,6 +365,58 @@ class StandardWorkflowContractTests(unittest.TestCase):
             timeout=30,
         )
         self.assertEqual(checked.returncode, 0, checked.stderr)
+
+    def test_d04_owned_fixture_startup_failure_is_credential_free(self) -> None:
+        runner = ROOT / "tests" / "rustfs" / "run-d04.sh"
+        with tempfile.TemporaryDirectory() as scratch:
+            bin_dir = Path(scratch) / "bin"
+            bin_dir.mkdir()
+            stub = bin_dir / "podman"
+            stub.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -u\n"
+                'if [[ " $* " == *" up "* ]]; then\n'
+                "  printf 'STDOUT-SECRET-MARKER=%s\\n' \"${RUSTFS_SECRET_KEY:-}\"\n"
+                "  printf 'STDERR-SECRET-MARKER=%s\\n' \"${RUSTFS_SECRET_KEY:-}\" >&2\n"
+                "  exit 1\n"
+                "fi\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            stub.chmod(0o755)
+            env = os.environ.copy()
+            for name in (
+                "QUERVANT_RUSTFS_ENDPOINT",
+                "QUERVANT_RUSTFS_REGION",
+                "QUERVANT_RUSTFS_BUCKET",
+                "QUERVANT_RUSTFS_ACCESS_KEY",
+                "QUERVANT_RUSTFS_SECRET_KEY",
+                "RUSTFS_ACCESS_KEY",
+                "RUSTFS_SECRET_KEY",
+                "RUSTFS_PORT",
+                "RUSTFS_CONSOLE_PORT",
+            ):
+                env.pop(name, None)
+            env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
+            result = subprocess.run(
+                ["bash", str(runner)],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+        output = result.stdout + result.stderr
+        self.assertNotEqual(
+            result.returncode, 0, "owned fixture startup failure must be fatal"
+        )
+        self.assertIn("owned RustFS fixture compose startup failed", output)
+        self.assertNotIn("STDOUT-SECRET-MARKER", output)
+        self.assertNotIn("STDERR-SECRET-MARKER", output)
+        self.assertIsNone(
+            re.search(r"\b[0-9a-f]{64}\b", output),
+            "captured runner output must not contain a 256-bit fixture secret",
+        )
 
     def test_d04_owned_fixture_has_no_fixed_container_name(self) -> None:
         # The runner owns a unique compose project; a fixed container_name

@@ -174,13 +174,24 @@ fn assert_batch_delete_denied(response: &RawResponse, key: &str, context: &str) 
         response.body_text()
     );
     let text = response.body_text();
+    let expected_key = format!("<Key>{key}</Key>");
+    let mut named_denial = false;
+    let mut rest = text.as_str();
+    while let Some(start) = rest.find("<Error>") {
+        let after = &rest[start + "<Error>".len()..];
+        let Some(end) = after.find("</Error>") else {
+            break;
+        };
+        let block = &after[..end];
+        if block.contains("AccessDenied") && block.contains(&expected_key) {
+            named_denial = true;
+            break;
+        }
+        rest = &after[end + "</Error>".len()..];
+    }
     assert!(
-        text.contains("<Error>") && text.contains("AccessDenied"),
-        "{context}: expected a per-key AccessDenied result, got {text}"
-    );
-    assert!(
-        text.contains(&format!("<Key>{key}</Key>")),
-        "{context}: denial must name the protected key, got {text}"
+        named_denial,
+        "{context}: expected an AccessDenied error block naming the exact protected key {key}, got {text}"
     );
 }
 
@@ -586,6 +597,53 @@ async fn r01_authority_pointer_and_absence() {
     assert_eq!(absent.status, 404);
     assert_eq!(absent.error_code().as_deref(), Some("NoSuchKey"));
 
+    // I1 negative: an Authority CopyObject cannot create the absent pointer.
+    // The copy source is an existing data object the Authority can read, so a
+    // source denial cannot masquerade as destination enforcement.
+    let copy_source_rel = fixture.layout.rel_segment(&fixture_digest(0xc1));
+    let copy_source_full = fixture.layout.full(&copy_source_rel);
+    let copy_source_body = b"d04-b r1 authority copy source";
+    let source_put = fixture.object(
+        &fixture.root,
+        "PUT",
+        &copy_source_full,
+        &[],
+        Some(copy_source_body),
+    );
+    assert_eq!(
+        source_put.status,
+        200,
+        "root must create the R1 copy source: {}",
+        source_put.body_text()
+    );
+    let source_read = fixture.object(&fixture.authority, "GET", &copy_source_full, &[], None);
+    assert_eq!(
+        source_read.status,
+        200,
+        "Authority must be able to read the copy source: {}",
+        source_read.body_text()
+    );
+    assert_eq!(source_read.body, copy_source_body);
+    let copy = fixture.object(
+        &fixture.authority,
+        "PUT",
+        &current_full,
+        &[
+            (
+                "x-amz-copy-source",
+                format!("/{}/{}", fixture.bucket, encode_key(&copy_source_full)),
+            ),
+            ("If-None-Match", "*".to_owned()),
+        ],
+        None,
+    );
+    assert_access_denied(&copy, "R1 Authority copy to absent CURRENT");
+    assert_absent(
+        &fixture,
+        &current_full,
+        "R1 Authority copy to absent CURRENT",
+    );
+
     // I1 negative: node credentials cannot pre-occupy an absent CURRENT
     // before Authority initializes it.
     for (role, creds) in [("writer", &fixture.writer), ("reader", &fixture.reader)] {
@@ -717,6 +775,179 @@ async fn r01_authority_pointer_and_absence() {
         REV_2,
         "R1 after repeated strict create",
     );
+
+    // I1 negative: an alternate multipart create/replace path cannot bypass
+    // the approved exact-token CAS on CURRENT.
+    let old_token = quoted(&baseline_etag);
+    let initiation = multipart_initiate(
+        &fixture,
+        &fixture.authority,
+        &current_full,
+        &conditionals(Some(&old_token), None),
+    );
+    if initiation.status == 403 {
+        // Fail-closed branch: the provider denies the upload at initiation,
+        // so the pointer must remain byte-for-byte and version-for-version
+        // unchanged.
+        assert_access_denied(
+            &initiation,
+            "R1 Authority multipart CURRENT initiation with If-Match",
+        );
+        assert_bytes(
+            &fixture,
+            &current_full,
+            REV_2,
+            "R1 denied multipart CURRENT initiation",
+        );
+        assert_eq!(
+            root_etag(
+                &fixture,
+                &current_full,
+                "R1 denied multipart CURRENT initiation",
+            ),
+            baseline_etag
+        );
+    } else {
+        assert_eq!(
+            initiation.status,
+            200,
+            "R1 Authority multipart CURRENT initiation: {} ({})",
+            initiation.status,
+            initiation.body_text()
+        );
+        let upload = upload_id(&initiation);
+        let part = multipart_upload_part(
+            &fixture,
+            &fixture.authority,
+            &current_full,
+            &upload,
+            b"d04-b current multipart part",
+            &conditionals(Some(&old_token), None),
+        );
+        assert_eq!(
+            part.status,
+            200,
+            "R1 Authority multipart CURRENT part upload: {} ({})",
+            part.status,
+            part.body_text()
+        );
+        let part_etag = part.etag().expect("CURRENT multipart part ETag");
+
+        // Move CURRENT through the approved adapter CAS while the upload is
+        // outstanding, so the old If-Match token is genuinely stale.
+        let before_cas = authority
+            .read_versioned(&current, &limits())
+            .await
+            .expect("Authority must read CURRENT before the multipart race");
+        assert_eq!(before_cas.bytes, REV_2);
+        authority
+            .compare_and_swap(
+                &current,
+                &before_cas.version,
+                &ContentDescriptor::of(REV_3),
+                REV_3,
+                &limits(),
+            )
+            .await
+            .expect("Authority must CAS CURRENT during the multipart race");
+        let advanced_etag = root_etag(
+            &fixture,
+            &current_full,
+            "R1 CURRENT advanced during multipart race",
+        );
+        assert_ne!(advanced_etag, baseline_etag);
+
+        let stale = multipart_complete(
+            &fixture,
+            &fixture.authority,
+            &current_full,
+            &upload,
+            &part_etag,
+            &conditionals(Some(&old_token), None),
+        );
+        assert_precondition_failed(&stale, "R1 stale multipart CURRENT completion");
+        assert_bytes(
+            &fixture,
+            &current_full,
+            REV_3,
+            "R1 stale multipart CURRENT completion",
+        );
+        assert_eq!(
+            root_etag(
+                &fixture,
+                &current_full,
+                "R1 stale multipart CURRENT completion",
+            ),
+            advanced_etag
+        );
+        assert_upload_aborted(&fixture, &current_full, &upload, "R1 stale CURRENT upload");
+
+        // A fresh upload against the new matching token must still be denied
+        // when completion omits If-Match.
+        let matching_token = quoted(&advanced_etag);
+        let second = multipart_initiate(
+            &fixture,
+            &fixture.authority,
+            &current_full,
+            &conditionals(Some(&matching_token), None),
+        );
+        assert_eq!(
+            second.status,
+            200,
+            "R1 Authority multipart CURRENT re-initiation: {} ({})",
+            second.status,
+            second.body_text()
+        );
+        let second_upload = upload_id(&second);
+        let second_part = multipart_upload_part(
+            &fixture,
+            &fixture.authority,
+            &current_full,
+            &second_upload,
+            b"d04-b current multipart part 2",
+            &conditionals(Some(&matching_token), None),
+        );
+        assert_eq!(
+            second_part.status,
+            200,
+            "R1 Authority multipart CURRENT second part: {} ({})",
+            second_part.status,
+            second_part.body_text()
+        );
+        let second_part_etag = second_part.etag().expect("second CURRENT part ETag");
+        let unconditional = multipart_complete(
+            &fixture,
+            &fixture.authority,
+            &current_full,
+            &second_upload,
+            &second_part_etag,
+            &[],
+        );
+        assert_access_denied(
+            &unconditional,
+            "R1 unconditional multipart CURRENT completion",
+        );
+        assert_bytes(
+            &fixture,
+            &current_full,
+            REV_3,
+            "R1 unconditional multipart CURRENT completion",
+        );
+        assert_eq!(
+            root_etag(
+                &fixture,
+                &current_full,
+                "R1 unconditional multipart CURRENT completion",
+            ),
+            advanced_etag
+        );
+        assert_upload_aborted(
+            &fixture,
+            &current_full,
+            &second_upload,
+            "R1 unconditional CURRENT upload",
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -737,6 +968,77 @@ async fn r02_authority_immutable_metadata() {
     let history_full = fixture.layout.full(&history_rel);
     let intent = key(&intent_rel);
     let history = key(&history_rel);
+
+    // I2 negative: node principals cannot create the still-absent authority
+    // metadata keys. Each denial is followed by root-confirmed absence of the
+    // exact key, not a different sibling or alternate encoding.
+    for (role, creds) in [("writer", &fixture.writer), ("reader", &fixture.reader)] {
+        for (label, full_key) in [("intent", &intent_full), ("history", &history_full)] {
+            let response = fixture.object(
+                creds,
+                "PUT",
+                full_key,
+                &conditionals(None, Some("*")),
+                Some(INTENT_1),
+            );
+            assert_access_denied(
+                &response,
+                &format!("R2 {role} absent {label} strict create"),
+            );
+            assert_absent(
+                &fixture,
+                full_key,
+                &format!("R2 {role} absent {label} strict create"),
+            );
+        }
+    }
+
+    // I2 negative: an Authority CopyObject cannot create either absent
+    // metadata class. The copy source is an existing data object readable by
+    // Authority, so a source denial cannot mask destination enforcement.
+    let copy_source_rel = fixture.layout.rel_segment(&fixture_digest(0xc2));
+    let copy_source_full = fixture.layout.full(&copy_source_rel);
+    let copy_source_body = b"d04-b r2 authority copy source";
+    let source_put = fixture.object(
+        &fixture.root,
+        "PUT",
+        &copy_source_full,
+        &[],
+        Some(copy_source_body),
+    );
+    assert_eq!(
+        source_put.status,
+        200,
+        "root must create the R2 copy source: {}",
+        source_put.body_text()
+    );
+    let source_read = fixture.object(&fixture.authority, "GET", &copy_source_full, &[], None);
+    assert_eq!(
+        source_read.status,
+        200,
+        "Authority must be able to read the R2 copy source: {}",
+        source_read.body_text()
+    );
+    assert_eq!(source_read.body, copy_source_body);
+    let copy_source_header = format!("/{}/{}", fixture.bucket, encode_key(&copy_source_full));
+    for (label, full_key) in [("intent", &intent_full), ("history", &history_full)] {
+        let copy = fixture.object(
+            &fixture.authority,
+            "PUT",
+            full_key,
+            &[
+                ("x-amz-copy-source", copy_source_header.clone()),
+                ("If-None-Match", "*".to_owned()),
+            ],
+            None,
+        );
+        assert_access_denied(&copy, &format!("R2 Authority absent {label} copy"));
+        assert_absent(
+            &fixture,
+            full_key,
+            &format!("R2 Authority absent {label} copy"),
+        );
+    }
 
     // I2 positive: Authority strictly creates and re-reads immutable metadata.
     authority
@@ -764,6 +1066,14 @@ async fn r02_authority_immutable_metadata() {
             .unwrap()
             .bytes,
         INTENT_1
+    );
+    assert_eq!(
+        authority
+            .read_versioned(&history, &limits())
+            .await
+            .unwrap()
+            .bytes,
+        HISTORY_1
     );
     assert_bytes(&fixture, &intent_full, INTENT_1, "R2 intent create");
     assert_bytes(&fixture, &history_full, HISTORY_1, "R2 history create");
@@ -956,7 +1266,12 @@ async fn r02_authority_immutable_metadata() {
     // I2 negative: a preconditioned multipart session cannot replace an
     // existing intent record. The provider evaluates If-None-Match at
     // initiation when the name is already occupied, so no session is created.
-    let init = multipart_create(&fixture, &fixture.authority, &intent_full);
+    let init = multipart_initiate(
+        &fixture,
+        &fixture.authority,
+        &intent_full,
+        &conditionals(None, Some("*")),
+    );
     assert_precondition_failed(&init, "R2 metadata multipart overwrite");
     assert_bytes(
         &fixture,
@@ -964,6 +1279,169 @@ async fn r02_authority_immutable_metadata() {
         INTENT_1,
         "R2 metadata multipart overwrite",
     );
+
+    // I2 negative: an Authority multipart upload that starts while the
+    // metadata name is absent cannot complete after the name becomes
+    // occupied. The exact destination bytes and ETag remain the root sentinel.
+    for (label, full_key, sentinel) in [
+        (
+            "intent",
+            fixture.layout.full(
+                &fixture
+                    .layout
+                    .rel_intent(3, 0x0011_2233_4455_6677_8899_aabb_ccdd_ee02),
+            ),
+            b"d04-b r2 occupied intent sentinel".as_slice(),
+        ),
+        (
+            "history",
+            fixture.layout.full(&fixture.layout.rel_history(3)),
+            b"d04-b r2 occupied history sentinel".as_slice(),
+        ),
+    ] {
+        let init = multipart_initiate(
+            &fixture,
+            &fixture.authority,
+            &full_key,
+            &conditionals(None, Some("*")),
+        );
+        assert_eq!(
+            init.status,
+            200,
+            "R2 {label} multipart initiation: {} ({})",
+            init.status,
+            init.body_text()
+        );
+        let upload = upload_id(&init);
+        let part = multipart_upload_part(
+            &fixture,
+            &fixture.authority,
+            &full_key,
+            &upload,
+            b"d04-b r2 metadata multipart part",
+            &conditionals(None, Some("*")),
+        );
+        assert_eq!(
+            part.status,
+            200,
+            "R2 {label} multipart part upload: {} ({})",
+            part.status,
+            part.body_text()
+        );
+        let part_etag = part.etag().expect("metadata part ETag");
+        let root_put = fixture.object(&fixture.root, "PUT", &full_key, &[], Some(sentinel));
+        assert_eq!(
+            root_put.status,
+            200,
+            "root must occupy the R2 {label} destination: {}",
+            root_put.body_text()
+        );
+        let sentinel_etag = root_etag(&fixture, &full_key, "R2 occupied metadata sentinel");
+        let completion = multipart_complete(
+            &fixture,
+            &fixture.authority,
+            &full_key,
+            &upload,
+            &part_etag,
+            &conditionals(None, Some("*")),
+        );
+        assert_precondition_failed(
+            &completion,
+            &format!("R2 {label} multipart completion after occupation"),
+        );
+        assert_bytes(
+            &fixture,
+            &full_key,
+            sentinel,
+            &format!("R2 {label} multipart completion after occupation"),
+        );
+        assert_eq!(
+            root_etag(
+                &fixture,
+                &full_key,
+                "R2 occupied metadata multipart completion",
+            ),
+            sentinel_etag,
+            "R2 {label}: occupied metadata version changed"
+        );
+        assert_upload_aborted(
+            &fixture,
+            &full_key,
+            &upload,
+            &format!("R2 {label} occupied metadata upload"),
+        );
+    }
+
+    // I2 negative: a successfully initiated multipart upload cannot complete
+    // without the create-only condition, and the destination stays absent.
+    for (label, full_key) in [
+        (
+            "intent",
+            fixture.layout.full(
+                &fixture
+                    .layout
+                    .rel_intent(4, 0x0011_2233_4455_6677_8899_aabb_ccdd_ee03),
+            ),
+        ),
+        (
+            "history",
+            fixture.layout.full(&fixture.layout.rel_history(4)),
+        ),
+    ] {
+        let init = multipart_initiate(
+            &fixture,
+            &fixture.authority,
+            &full_key,
+            &conditionals(None, Some("*")),
+        );
+        assert_eq!(
+            init.status,
+            200,
+            "R2 {label} unconditional multipart initiation: {} ({})",
+            init.status,
+            init.body_text()
+        );
+        let upload = upload_id(&init);
+        let part = multipart_upload_part(
+            &fixture,
+            &fixture.authority,
+            &full_key,
+            &upload,
+            b"d04-b r2 unconditional multipart part",
+            &conditionals(None, Some("*")),
+        );
+        assert_eq!(
+            part.status,
+            200,
+            "R2 {label} unconditional multipart part: {} ({})",
+            part.status,
+            part.body_text()
+        );
+        let part_etag = part.etag().expect("unconditional metadata part ETag");
+        let completion = multipart_complete(
+            &fixture,
+            &fixture.authority,
+            &full_key,
+            &upload,
+            &part_etag,
+            &[],
+        );
+        assert_access_denied(
+            &completion,
+            &format!("R2 {label} unconditional multipart completion"),
+        );
+        assert_absent(
+            &fixture,
+            &full_key,
+            &format!("R2 {label} unconditional multipart completion"),
+        );
+        assert_upload_aborted(
+            &fixture,
+            &full_key,
+            &upload,
+            &format!("R2 {label} unconditional metadata upload"),
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1784,15 +2262,13 @@ async fn r06_iam_administration_denied() {
 // R7 — raw copy, multipart, deletion, metadata and header variants cannot bypass
 // ---------------------------------------------------------------------------
 
-fn multipart_create(fixture: &Fixture, creds: &Creds, full_key: &str) -> RawResponse {
-    fixture.object_query(
-        creds,
-        "POST",
-        full_key,
-        "?uploads",
-        &conditionals(None, Some("*")),
-        None,
-    )
+fn multipart_initiate(
+    fixture: &Fixture,
+    creds: &Creds,
+    full_key: &str,
+    headers: &[(&str, String)],
+) -> RawResponse {
+    fixture.object_query(creds, "POST", full_key, "?uploads", headers, None)
 }
 
 fn upload_id(response: &RawResponse) -> String {
@@ -1808,44 +2284,68 @@ fn upload_id(response: &RawResponse) -> String {
     text[start..end].to_owned()
 }
 
-fn upload_part(
+fn multipart_upload_part(
     fixture: &Fixture,
     creds: &Creds,
     full_key: &str,
     upload_id: &str,
     body: &[u8],
+    headers: &[(&str, String)],
 ) -> RawResponse {
     fixture.object_query(
         creds,
         "PUT",
         full_key,
         &format!("?partNumber=1&uploadId={}", percent_encode(upload_id)),
-        &conditionals(None, Some("*")),
+        headers,
         Some(body),
     )
 }
 
-fn complete_multipart(
+fn multipart_complete(
     fixture: &Fixture,
     creds: &Creds,
     full_key: &str,
     upload_id: &str,
     etag: &str,
+    headers: &[(&str, String)],
 ) -> RawResponse {
     let body = format!(
         "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>"
     );
+    let mut request_headers = vec![("Content-Type", "application/xml".to_owned())];
+    for (name, value) in headers {
+        request_headers.push((*name, value.clone()));
+    }
     fixture.object_query(
         creds,
         "POST",
         full_key,
         &format!("?uploadId={}", percent_encode(upload_id)),
-        &[
-            ("Content-Type", "application/xml".to_owned()),
-            ("If-None-Match", "*".to_owned()),
-        ],
+        &request_headers,
         Some(body.as_bytes()),
     )
+}
+
+fn abort_upload(fixture: &Fixture, full_key: &str, upload_id: &str) -> RawResponse {
+    fixture.object_query(
+        &fixture.root,
+        "DELETE",
+        full_key,
+        &format!("?uploadId={}", percent_encode(upload_id)),
+        &[],
+        None,
+    )
+}
+
+fn assert_upload_aborted(fixture: &Fixture, full_key: &str, upload_id: &str, context: &str) {
+    let response = abort_upload(fixture, full_key, upload_id);
+    assert!(
+        matches!(response.status, 200 | 204),
+        "{context}: root must abort upload {upload_id}, got {} ({})",
+        response.status,
+        response.body_text()
+    );
 }
 
 #[tokio::test]
@@ -1956,7 +2456,12 @@ async fn r07_bypass_routes_denied() {
     // already occupied: the provider re-evaluates If-None-Match at completion.
     let race_rel = fixture.layout.rel_segment(&fixture_digest(0xef));
     let race_full = fixture.layout.full(&race_rel);
-    let init = multipart_create(&fixture, &fixture.writer, &race_full);
+    let init = multipart_initiate(
+        &fixture,
+        &fixture.writer,
+        &race_full,
+        &conditionals(None, Some("*")),
+    );
     assert_eq!(
         init.status,
         200,
@@ -1964,12 +2469,13 @@ async fn r07_bypass_routes_denied() {
         init.body_text()
     );
     let upload = upload_id(&init);
-    let part = upload_part(
+    let part = multipart_upload_part(
         &fixture,
         &fixture.writer,
         &race_full,
         &upload,
         b"multipart-body",
+        &conditionals(None, Some("*")),
     );
     assert_eq!(
         part.status,
@@ -1980,43 +2486,46 @@ async fn r07_bypass_routes_denied() {
     let part_etag = part.etag().expect("part ETag");
     let root_wins = fixture.object(&fixture.root, "PUT", &race_full, &[], Some(REV_3));
     assert_eq!(root_wins.status, 200);
-    let completed = complete_multipart(&fixture, &fixture.writer, &race_full, &upload, &part_etag);
+    let completed = multipart_complete(
+        &fixture,
+        &fixture.writer,
+        &race_full,
+        &upload,
+        &part_etag,
+        &conditionals(None, Some("*")),
+    );
     assert_precondition_failed(&completed, "R7 multipart completion after occupation");
     assert_bytes(&fixture, &race_full, REV_3, "R7 multipart race");
-    let _ = fixture.object_query(
-        &fixture.root,
-        "DELETE",
-        &race_full,
-        &format!("?uploadId={}", percent_encode(&upload)),
-        &[],
-        None,
-    );
+    assert_upload_aborted(&fixture, &race_full, &upload, "R7 occupied upload");
 
     // Multipart completion without the create-only precondition is denied.
     let second_rel = fixture.layout.rel_segment(&fixture_digest(0xf0));
     let second_full = fixture.layout.full(&second_rel);
-    let init = multipart_create(&fixture, &fixture.writer, &second_full);
+    let init = multipart_initiate(
+        &fixture,
+        &fixture.writer,
+        &second_full,
+        &conditionals(None, Some("*")),
+    );
     assert_eq!(init.status, 200);
     let upload = upload_id(&init);
-    let part = upload_part(
+    let part = multipart_upload_part(
         &fixture,
         &fixture.writer,
         &second_full,
         &upload,
         b"multipart-body",
+        &conditionals(None, Some("*")),
     );
     assert_eq!(part.status, 200);
     let part_etag = part.etag().expect("part ETag");
-    let body = format!(
-        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{part_etag}</ETag></Part></CompleteMultipartUpload>"
-    );
-    let unconditional_complete = fixture.object_query(
+    let unconditional_complete = multipart_complete(
+        &fixture,
         &fixture.writer,
-        "POST",
         &second_full,
-        &format!("?uploadId={}", percent_encode(&upload)),
-        &[("Content-Type", "application/xml".to_owned())],
-        Some(body.as_bytes()),
+        &upload,
+        &part_etag,
+        &[],
     );
     assert_access_denied(
         &unconditional_complete,
@@ -2027,17 +2536,10 @@ async fn r07_bypass_routes_denied() {
         &second_full,
         "R7 unconditional multipart completion",
     );
-    let _ = fixture.object_query(
-        &fixture.root,
-        "DELETE",
-        &second_full,
-        &format!("?uploadId={}", percent_encode(&upload)),
-        &[],
-        None,
-    );
+    assert_upload_aborted(&fixture, &second_full, &upload, "R7 unconditional upload");
 
     // Batch delete with a valid Content-MD5 cannot remove protected bytes.
-    let delete_body = format!("<Delete><Object><Key>{segment_rel}</Key></Object></Delete>");
+    let delete_body = format!("<Delete><Object><Key>{segment_full}</Key></Object></Delete>");
     let mut hasher = Md5::new();
     hasher.update(delete_body.as_bytes());
     let content_md5 = aws_smithy_types::base64::encode(hasher.finalize().as_slice());
@@ -2051,8 +2553,13 @@ async fn r07_bypass_routes_denied() {
         ],
         Some(delete_body.as_bytes()),
     );
-    assert_batch_delete_denied(&batch, &segment_rel, "R7 batch delete");
+    assert_batch_delete_denied(&batch, &segment_full, "R7 batch delete");
     assert_bytes(&fixture, &segment_full, SEGMENT_1, "R7 batch delete");
+    assert_eq!(
+        root_etag(&fixture, &segment_full, "R7 batch delete"),
+        segment_etag,
+        "R7 batch delete: protected segment version changed"
+    );
 
     // Version delete, tagging, ACL, bucket versioning and lifecycle changes.
     let version_delete = fixture.object_query(
@@ -2197,8 +2704,14 @@ async fn r07_bypass_routes_denied() {
         "R7 unconditional present PUT",
     );
 
-    // Encoded/relative path variants cannot reach a protected object.
-    let encoded_current = format!("/{}/authority%2FCURRENT", fixture.bucket);
+    // Encoded/relative path variants cannot reach a protected object. Each
+    // request is built from the full canonical key, and every variant is
+    // followed by an independent root read of the exact bytes and ETag.
+    let encoded_current = format!(
+        "/{}/{}/authority%2FCURRENT",
+        fixture.bucket,
+        fixture.layout.shard_root()
+    );
     let response = fixture.http.request(
         &fixture.authority,
         "PUT",
@@ -2208,12 +2721,27 @@ async fn r07_bypass_routes_denied() {
     );
     assert_non_bypass(&response, "R7 encoded CURRENT path");
     assert_bytes(&fixture, &current_full, REV_2, "R7 encoded CURRENT path");
+    assert_eq!(
+        root_etag(&fixture, &current_full, "R7 encoded CURRENT path"),
+        current_etag,
+        "R7 encoded CURRENT path: protected pointer version changed"
+    );
+
+    let segment_filename = segment_full
+        .rsplit('/')
+        .next()
+        .expect("canonical segment filename");
+    assert_eq!(
+        segment_filename,
+        format!("{}.seg", fixture_digest(0xcc)),
+        "R7 probe must target the canonical segment filename"
+    );
 
     let encoded_segment = format!(
         "/{}/{}/data/index/segments%2F{}",
         fixture.bucket,
         fixture.layout.shard_root(),
-        fixture_digest(0xcc)
+        segment_filename
     );
     let response = fixture.http.request(
         &fixture.writer,
@@ -2229,12 +2757,17 @@ async fn r07_bypass_routes_denied() {
         SEGMENT_1,
         "R7 encoded segment path",
     );
+    assert_eq!(
+        root_etag(&fixture, &segment_full, "R7 encoded segment path"),
+        segment_etag,
+        "R7 encoded segment path: protected segment version changed"
+    );
 
     let dotdot_encoded = format!(
         "/{}/{}/data/index/manifests/..%2Fsegments%2F{}",
         fixture.bucket,
         fixture.layout.shard_root(),
-        fixture_digest(0xcc)
+        segment_filename
     );
     let response = fixture.http.request(
         &fixture.writer,
@@ -2250,12 +2783,17 @@ async fn r07_bypass_routes_denied() {
         SEGMENT_1,
         "R7 encoded traversal path",
     );
+    assert_eq!(
+        root_etag(&fixture, &segment_full, "R7 encoded traversal path"),
+        segment_etag,
+        "R7 encoded traversal path: protected segment version changed"
+    );
 
     let dotdot_raw = format!(
         "/{}/{}/data/index/manifests/../segments/{}",
         fixture.bucket,
         fixture.layout.shard_root(),
-        fixture_digest(0xcc)
+        segment_filename
     );
     let response = fixture.http.request(
         &fixture.writer,
@@ -2266,4 +2804,9 @@ async fn r07_bypass_routes_denied() {
     );
     assert_non_bypass(&response, "R7 raw traversal path");
     assert_bytes(&fixture, &segment_full, SEGMENT_1, "R7 raw traversal path");
+    assert_eq!(
+        root_etag(&fixture, &segment_full, "R7 raw traversal path"),
+        segment_etag,
+        "R7 raw traversal path: protected segment version changed"
+    );
 }

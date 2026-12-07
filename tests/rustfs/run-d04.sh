@@ -92,16 +92,29 @@ if [[ "$present" -eq 0 ]]; then
   export RUSTFS_PORT="$port"
   export RUSTFS_CONSOLE_PORT="$console_port"
   export RUSTFS_ACCESS_KEY="quervant-d04-access-$$"
-  export RUSTFS_SECRET_KEY="quervant-d04-secret-$$"
+  # A fresh 256-bit secret from Python's standard library; never derived from
+  # a timestamp/PID/counter and never placed on a command line or in a log.
+  if ! fixture_secret="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"; then
+    fail "could not generate a private owned-fixture secret"
+  fi
+  if [[ ! "$fixture_secret" =~ ^[0-9a-f]{64}$ ]]; then
+    fail "could not generate a private owned-fixture secret"
+  fi
+  export RUSTFS_SECRET_KEY="$fixture_secret"
   export QUERVANT_RUSTFS_ENDPOINT="http://127.0.0.1:${port}"
   export QUERVANT_RUSTFS_REGION="us-east-1"
   export QUERVANT_RUSTFS_BUCKET="quervant-d04-$$"
   export QUERVANT_RUSTFS_ACCESS_KEY="$RUSTFS_ACCESS_KEY"
-  export QUERVANT_RUSTFS_SECRET_KEY="$RUSTFS_SECRET_KEY"
+  export QUERVANT_RUSTFS_SECRET_KEY="$fixture_secret"
   owned_project=1
 
   log "starting digest-pinned RustFS fixture in project ${project} on port ${port}"
-  "$runtime" compose -p "$project" -f "$COMPOSE_FILE" up -d
+  # Compose can echo its environment (including RUSTFS_SECRET_KEY) on either
+  # stream, so a failed startup is reported only as a fixed credential-free
+  # error and the owned-project cleanup trap still runs.
+  if ! "$runtime" compose -p "$project" -f "$COMPOSE_FILE" up -d >/dev/null 2>&1; then
+    fail "owned RustFS fixture compose startup failed"
+  fi
 else
   log "using the supplied external RustFS service without owning or deleting it"
 fi
