@@ -39,7 +39,7 @@ D03–D07 ─ D13 recovery/operations; D04–D07 ─ D14 retention/GC/DR
 D01–D14 ─ D15 end-to-end release qualification
 ```
 
-The [D04 sub-PR roadmap](D04-PUBLICATION-AUTHORITY-ROADMAP.md) defines the sequential implementation and review order for D04. The graph denotes **functional prerequisites**, not a mandate for a purely sequential coding schedule. D04 publication/safety, D13 recovery and D14 retention protection need design/qualification work **from the earliest cluster stages**; never defer safety design to the last two PRs. D08 and D09 can develop concurrently after D07 contracts stabilize.
+The [D04 sub-PR roadmap](D04-PUBLICATION-AUTHORITY-ROADMAP.md) defines the twelve sequential implementation PRs in Codegrinder format v2; the repository's grind.toml selects it by default. D04-ARCH must merge before execution. The graph denotes **functional prerequisites**, not a mandate for a purely sequential coding schedule. D04 publication/safety, D13 recovery and D14 retention protection need design/qualification work **from the earliest cluster stages**; never defer safety design to the last two PRs. D08 and D09 can develop concurrently after D07 contracts stabilize.
 
 ## Implementation work packages and acceptance gates
 
@@ -115,7 +115,7 @@ Native graph QGS-001–008 and ontology QOS-001–004 remain distinct standalone
 | D02 | IMPLEMENTED — local qualification complete; review/merge pending | Metadata-only etcd-backed catalog, identity/routing, schema descriptors, atomic receipts, pinned views and the real etcd acceptance job. No query, placement, writer fencing, shard publication, readiness or physical deletion is claimed. See [D02-CATALOG-TOPOLOGY.md](D02-CATALOG-TOPOLOGY.md). |
 | D03 | DONE — merged, required CI passed | Trusted embedded Coordinator control plane in `quervant-distributed::control`: durable term + lease election, fenced desired-state CAS, per-node incarnation/live records, observational readiness, deterministic sticky placement, and a real authenticated three-member etcd suite. No publication, writer grant, query readiness, physical shard lifecycle, GC or DR. See [D03-COORDINATOR-PLACEMENT.md](D03-COORDINATOR-PLACEMENT.md). |
 | PRE-D04-TEST | DONE — merged, required CI passed | Behavior-oriented Rust suites and direct fixture assertions; no qualification ledger or receipts. |
-| D04-ARCH | IN REVIEW — documentation only | [Working architecture](D04-PUBLICATION-AUTHORITY.md) and [sub-PR roadmap](D04-PUBLICATION-AUTHORITY-ROADMAP.md); design decisions not yet settled. |
+| D04-ARCH | IN REVIEW — documentation only | [Architecture](D04-PUBLICATION-AUTHORITY.md) and [Codegrinder format-v2 roadmap](D04-PUBLICATION-AUTHORITY-ROADMAP.md); principal architecture approved, final consistency review and merge pending. |
 | D04 | PLANNED | D04-A through D04-I, with D04-P1/P2 between C and D and G split into D04-G1/G2, follow approved and merged D04-ARCH. No runtime implementation claimed. |
 | D05 | PLANNED | No runtime implementation or acceptance evidence claimed by this documentation PR |
 | D06 | PLANNED | No runtime implementation or acceptance evidence claimed by this documentation PR |

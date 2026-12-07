@@ -1,52 +1,562 @@
 # D04 — Publication Authority implementation roadmap
 
-**Status:** twelve-PR decomposition agreed (including D04-P1/P2 and D04-G1/G2); detailed architecture being settled in D04-ARCH. All implementation sub-PRs are PLANNED. This is a work-package roadmap, not an executable coding-agent plan or a claim of runtime readiness.
+version: 2
+roadmap-revision: d04-v1
+base-branch: main
+command-timeout-seconds: 7200
+merge-mode: manual
+required-checks:
+- rust
 
-## Objective
+<!--
+D04-ARCH is an external documentation prerequisite; merge it before running this roadmap. The binding design and shared planning rules are in D04-PUBLICATION-AUTHORITY.md. The ordered items below are the twelve approved implementation PRs. Do not treat status as merge evidence. The operator maintains status annotations after verified merge. Each PR's Checks are mandatory executable local gates; runners introduced by that PR must exist, execute real Rust tests and propagate failures before these commands run. See AGENTS.md and docs/QA_EXECUTION_POLICY.md for applicable checks and environment setup.
+-->
 
-Deliver D04's FP-002 fenced publication and writer grants through small, independently reviewable changes. The [D04 architecture working document](D04-PUBLICATION-AUTHORITY.md) owns detailed decisions and their reconciliation with the approved [safety protocols](06-SAFETY-PROTOCOLS.md). The [Distributed roadmap](ROADMAP.md) owns overall release scope.
+## D04-A: ObjectStore conditional-update contract
 
-D03 and PRE-D04-TEST are merged. D04-ARCH is the prerequisite documentation-only PR. Each implementation PR is planned from fresh main, receives a self-contained detailed plan and is reviewed and merged before proceeding to its dependent PR. The sequence below is the approved decomposition, including provisioning and publication-metadata subdivisions; further subdivision is preferable to overloading a coding-agent session.
+### Status
+PENDING
 
-```text
-D04-ARCH
-  -> D04-A -> D04-B -> D04-C -> D04-P1 -> D04-P2
-  -> D04-D -> D04-E -> D04-F -> D04-G1 -> D04-G2 -> D04-H -> D04-I
-  -> D05
-```
+### Goal
+Implement the approved provider-neutral ConditionalObjectStore extension and exact-token API in quervant-objectstore, preserving the existing immutable ObjectStore and standalone behavior. D04-ARCH must already be approved and merged; inspect the current architecture and provider baseline. Own the first fail-closed D04 real-RustFS runner and hosted test selection.
 
-The sequence is an operational delivery order, even when some components have fewer functional dependencies. No incomplete intermediate implementation may advertise or enable unsafe distributed writes.
+### Dependencies
+- none
 
-## Implementation PRs
+### Acceptance
+- Versioned reads return coherent bytes and an opaque namespace/key-bound token; strict create-if-absent and exact-token CAS distinguish Conflict, Rejected and OutcomeUnknown, without hidden retries.
+- Default-off conditional_versioned_update capability; unsupported configurations fail closed. In-memory and S3 adapters implement the approved API and transfer/integrity checks.
+- Native Rust and actual pinned RustFS tests execute competing writes, stale tokens, coherent reads, read-after-write, distinct revision-bearing images and ambiguous responses; STOP if required semantics are unproven.
+- Deliver tests/rustfs/run-d04.sh as a real test runner (not startup-only or SKIP-success), preserve existing CI gates and existing standalone regressions.
 
-| ID | Dominant responsibility | Principal dependencies | Acceptance boundary |
-|---|---|---|---|
-| D04-A | ObjectStore conditional-update contract | D04-ARCH, existing ObjectStore | Implement the approved ConditionalObjectStore API (read_versioned, strict create_if_absent, compare_and_swap), distinct default-off conditional_versioned_update capability, opaque tokens and explicit Conflict/Rejected/OutcomeUnknown errors. Rust conformance and real RustFS demonstrate stale-token rejection, concurrency, read-after-write, revision-bearing distinct-value updates and ambiguity. STOP if required provider semantics cannot be established. Preserve the existing ObjectStore contract and core behavior. |
-| D04-B | Storage credential isolation | D04-A | Enforce distinct Administrator, Authority, Writer and Reader principals and separated storage prefixes, including Authority-only immutable intent/history metadata; direct node uploads require provider-enforced atomic create-only access. Actual RustFS positive and raw-API negative tests verify pointer exclusivity, immutable-data protection and absence of mutation bypasses. STOP if the pinned provider cannot enforce the policy; no unapproved staging service or client-only substitute. |
-| D04-C | Publication pointer and state machine | D04-A/B; approved pointer design | Implement the approved QPUB v1 PublicationPointer at authority/CURRENT, canonical logical shard keys, distinct typed identities, bounded codec and pure InstallOwner/PublishGeneration/BeginRecovery/FinishRecovery transitions; Rust tests cover legal/illegal transitions, identity, checked monotonic u64 pointer revision (no reset, wrap or rewrite for no-ops), corruption and preservation of committed generation. No live grant allocation or operational publication. |
-| D04-P1 | Catalog provisioning lifecycle | D02/03, D04-C | Introduce Provisioning/Provisioned, irreversible schema/delete safety boundary, durable bounded progress, typed leader-fenced metadata operations and D03 placement compatibility. Deterministic and real etcd tests. No ObjectStore writes. |
-| D04-P2 | Durable shard authority initialization | D04-A–C, D04-P1 | Strict authorized pointer creation, monotonic per-index shard progress, all-pointer confirmation before Provisioned, crash/ambiguity/failover reconciliation; real etcd and RustFS. Missing confirmed authority fails closed; no grants or data publication. |
-| D04-D | Durable writer grant allocation | D03, D04-C, D04-P1/P2 | Extend Coordinator with one durable per-shard allocation record, assignment/schema/routing binding, deterministic shard-scoped GrantId and non-reused checked owner epochs. Reuse D03 pinned reads and fenced transactions; deterministic and real etcd tests cover concurrency, replay, stale leaders, replacement, ambiguity, failover and inconsistent allocation state. No pointer mutation. |
-| D04-E | Ownership installation | D04-A–D, D04-P1/P2 | Coordinator-only typed installation; fresh pinned admission of exact latest grant, legal owner transition, one CAS per invocation and read-only reconciliation. Deterministic and real etcd/RustFS tests cover competing installs, supersession, leadership loss, fresh-token stale grants, idempotency and ambiguity; preserve complete committed descriptor. No writer activation. |
-| D04-F | Core publication preparation | D04-C/E contracts; existing core remote path | Distinct core-neutral ExternalPublicationWriter, explicit base/candidate descriptors, one pending candidate and cancellation-safe preparation/confirmation; shared immutable upload, independent verification and explicit-generation materialization. Use generation-plus-digest external manifest addressing, preserve standalone behavior/local layout, no cluster dependencies or external remote CURRENT writes. |
-| D04-G1 | Durable publication metadata | D04-A–C, D04-F | Canonical immutable intent/history records and Authority-only create/confirm helpers; preserve-before-advance primitive and exact read-only historical reconciliation. No CURRENT advancement. |
-| D04-G2 | Fenced generation publication | D04-E/F, D04-G1 | Authenticated node/incarnation contract, exact grant/owner/recovery/revision/base admission, independent dependency verification, retain-all intent protection, prior history preservation and one exact-token CAS per invocation. Real etcd/RustFS and deterministic races, ambiguity and historical confirmation. No public writer enablement before D04-H/I and D05. |
-| D04-H | Recovery-generation barriers | D04-G2 | Privileged durable per-shard recovery admission, exact source/target and operation binding, BeginRecovery CAS, post-barrier verification, authorized empty allocation-domain reset, FinishRecovery CAS and fenced admission reopening. Deterministic and real etcd/RustFS interruption, stale-grant and controller-failover tests. Ordinary admission checks the recovery gate. Full DR workflow stays in D14. |
-| D04-I | Integrated FP-002 scenarios | D04-A–H | Real etcd + RustFS composition of grant allocation, ownership installation, immutable preparation, publication, Coordinator failover, stale-writer rejection and recovery barriers. Confirm no bypass or false durable acknowledgment. All required component suites already pass; not a catch-all implementation PR. |
+### Allowed Paths
+- crates/quervant-objectstore/src/**
+- crates/quervant-objectstore/tests/**
+- crates/quervant-objectstore/Cargo.toml
+- Cargo.lock
+- tests/rustfs/**
+- .github/workflows/ci.yml
+- tests/qa/test_workflow.py
+- tests/qa/test_classifier.py
+- tests/qa/classify.py
+- docs/distributed/D04-PUBLICATION-AUTHORITY.md
+- docs/distributed/D04-PUBLICATION-AUTHORITY-ROADMAP.md
+- docs/distributed/ROADMAP.md
+- docs/TESTING.md
+- docs/QA_EXECUTION_POLICY.md
+- docs/distributed/06-SAFETY-PROTOCOLS.md
 
-No D04 sub-PR is an authorization to invent the design decisions identified in D04-ARCH. Precise API, format, scope and test-suite names will be set in its own approved plan after inspecting current main. Provider qualification is executable testing performed by the owning implementation PR, not a document-based assertion.
+### Checks
+- cargo fmt --all -- --check
+- cargo clippy --locked -p quervant-objectstore --all-targets -- -D warnings
+- cargo test --locked -p quervant-objectstore --all-targets
+- cargo clippy --locked -p quervant-objectstore --all-targets --all-features -- -D warnings
+- cargo llvm-cov --locked -p quervant-objectstore --all-targets --all-features --no-cfg-coverage --fail-under-lines 85
+- RUSTDOCFLAGS="-D warnings" cargo doc --locked -p quervant-objectstore --all-features --no-deps
+- git diff --check
+- bash tests/rustfs/run-d04.sh
+- python3 -m unittest discover -s tests/qa -p 'test_*.py'
 
-## Workload and planning rules
+## D04-B: Storage credential isolation
 
-1. Keep one dominant responsibility per PR. Aim for about three to five coherent implementation stages and one principal coding-agent session. These are sizing heuristics, not acceptance limits.
-2. Author architecture decisions and exact contracts before handoff. If the plan still combines independently reviewable changes or is too large to retain in context, split the PR before implementation rather than accumulate fixup phases.
-3. Each PR introduces its own substantive tests alongside its code, including adverse cases and real-service tests for the boundary it owns. Use the PRE-D04-TEST Rust suites, reusable fixtures and thin Bash runners. Do not defer component correctness to D04-I.
-4. Use [the detailed authoring guide](../DETAILED_PR_PLAN_AUTHORING_GUIDE.md): explicit scope, dependencies, design constraints, actionable exceptions, commands and continuation authorization. Do not carry historical fixup documents forward as agent instructions.
-5. Review source and ordinary test/CI results; retain standard coverage and static-analysis gates. No acceptance manifest, qualification ledger, custom PASS markers, evidence-only commits, receipt collectors or qualification hashes. Fix a narrowly scoped defect and rerun affected tests; do not repeatedly rerun broad suites while implementation is unfinished.
-6. Complete the current PR, review and merge it, then plan the next against the resulting main. Stop on an unresolved safety invariant or actual provider limitation, not a routine checkpoint. Decisions outside an approved implementation plan return to the maintainer.
+### Status
+PENDING
 
-## Boundaries and completion
+### Goal
+Qualify actual provider-enforced Administrator, Authority, Writer and Reader boundaries. Use the approved canonical authority/data namespaces, including Authority-only immutable intent and history metadata. Direct writer upload is create-only; no trusted promotion fallback without a new architectural decision.
 
-D04 owns the durable catalog provisioning boundary, shard authority initialization, installed writer authority, safe publication and the recovery-generation primitives required for FP-002. D05 owns actual shard lifecycle, cold bootstrap, verified reader readiness and writer activation; D06 owns distributed ingestion; D13 owns operational service orchestration; D14 owns full recovery, retention pins/claims and destructive-GC safety. Do not introduce a second publication mechanism for later graph/ontology work; coordinate shared core/manifest changes through the [integration roadmap](../INTEGRATION_ROADMAP.md).
+### Dependencies
+- D04-A
 
-D04 is complete only after all twelve implementation PRs (D04-A–F, D04-P1/P2, D04-G1/G2, D04-H/I) have been individually accepted and merged, the integrated authority boundary is safe under the approved contracts and supported provider behavior, and applicable tests and CI pass. A passing standalone CAS test, a documentation approval or a successful unit suite alone does not establish distributed writer safety. If a required provider property remains unproven, keep the dependent operation disabled and obtain an architectural decision.
+### Acceptance
+- Real RustFS scoped principals demonstrate allowed operations and raw-API denial of pointer writes by nodes, overwrite/delete of immutable data and metadata, unconditional creation, copy/multipart and other available bypasses, and unauthorized IAM administration.
+- Negative tests demonstrate unchanged bytes and positive controls; provider policies, not cooperative Rust interfaces, enforce the boundary.
+- Extend the real D04 RustFS runner and hosted suite. STOP on inadequate provider support; no runtime root credentials, credential broker or remote GC.
+
+### Allowed Paths
+- crates/quervant-objectstore/tests/**
+- crates/quervant-objectstore/Cargo.toml
+- Cargo.lock
+- tests/rustfs/**
+- .github/workflows/ci.yml
+- tests/qa/test_workflow.py
+- tests/qa/test_classifier.py
+- tests/qa/classify.py
+- docs/distributed/D04-PUBLICATION-AUTHORITY.md
+- docs/distributed/D04-PUBLICATION-AUTHORITY-ROADMAP.md
+- docs/distributed/ROADMAP.md
+- docs/TESTING.md
+- docs/QA_EXECUTION_POLICY.md
+- docs/distributed/05-STORAGE-GC.md
+- docs/distributed/01-TOPOLOGY-PLACEMENT.md
+
+### Checks
+- cargo fmt --all -- --check
+- cargo clippy --locked -p quervant-objectstore --all-targets -- -D warnings
+- cargo test --locked -p quervant-objectstore --all-targets
+- cargo clippy --locked -p quervant-objectstore --all-targets --all-features -- -D warnings
+- cargo llvm-cov --locked -p quervant-objectstore --all-targets --all-features --no-cfg-coverage --fail-under-lines 85
+- RUSTDOCFLAGS="-D warnings" cargo doc --locked -p quervant-objectstore --all-features --no-deps
+- git diff --check
+- bash tests/rustfs/run-d04.sh
+- python3 -m unittest discover -s tests/qa -p 'test_*.py'
+
+## D04-C: Publication pointer and state machine
+
+### Status
+PENDING
+
+### Goal
+Implement the approved pure Rust publication module, typed identities, canonical shard keys and bounded QPUB v1 pointer codec. Include committed publication and intent descriptors and the approved recovery semantics. Settle exact codec/API details in the plan; no operational I/O or activation.
+
+### Dependencies
+- D04-B
+
+### Acceptance
+- Canonical encoding, checked counters, state/identity consistency and fail-closed malformed/corrupt/versioned record rejection.
+- Pure InstallOwner, PublishGeneration, BeginRecovery and FinishRecovery transitions preserve or advance exactly the approved fields; verify owner/epoch/recovery/revision/base conditions and no-op behavior.
+- Native tests cover canonical keys, independent candidate manifest addressing, legal/illegal transitions, stale identities and overflow. Standalone data formats unchanged.
+
+### Allowed Paths
+- crates/quervant-distributed/src/publication/**
+- crates/quervant-distributed/src/lib.rs
+- crates/quervant-distributed/Cargo.toml
+- crates/quervant-distributed/tests/**
+- Cargo.lock
+- docs/distributed/D04-PUBLICATION-AUTHORITY.md
+- docs/distributed/D04-PUBLICATION-AUTHORITY-ROADMAP.md
+- docs/distributed/ROADMAP.md
+- docs/TESTING.md
+- docs/QA_EXECUTION_POLICY.md
+- docs/distributed/06-SAFETY-PROTOCOLS.md
+- docs/distributed/05-STORAGE-GC.md
+
+### Checks
+- cargo fmt --all -- --check
+- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && cargo clippy --locked -p quervant-distributed --all-targets --all-features -- -D warnings
+- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85
+- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && RUSTDOCFLAGS="-D warnings" cargo doc --locked -p quervant-distributed --all-features --no-deps
+- git diff --check
+
+## D04-P1: Catalog provisioning lifecycle
+
+### Status
+PENDING
+
+### Goal
+Extend D02 catalog and D03 managed-placement admission with irreversible Provisioning/Provisioned states and bounded durable per-index provisioning progress. Typed leader-fenced begin/progress/finish metadata operations only; no ObjectStore writes or activation.
+
+### Dependencies
+- D04-C
+
+### Acceptance
+- Freeze schema/routing on begin; allow rename, disallow unprovisioned deletion and rollback once admitted.
+- Durable bounded canonical bitmap, exact operation binding, monotonic progress and guarded finalization; deterministic and real etcd tests cover delete/schema races, stale leaders, replay and ambiguity.
+- Preserve valid desired assignments through lifecycle changes; no grants/publication before confirmed Provisioned and no readiness claim.
+
+### Allowed Paths
+- crates/quervant-distributed/src/publication/**
+- crates/quervant-distributed/src/lib.rs
+- crates/quervant-distributed/Cargo.toml
+- crates/quervant-distributed/tests/**
+- Cargo.lock
+- crates/quervant-distributed/src/catalog/**
+- crates/quervant-distributed/src/control/**
+- tests/etcd/run.sh
+- tests/distributed/**
+- .github/workflows/ci.yml
+- tests/qa/test_workflow.py
+- tests/qa/test_classifier.py
+- tests/qa/classify.py
+- docs/distributed/D04-PUBLICATION-AUTHORITY.md
+- docs/distributed/D04-PUBLICATION-AUTHORITY-ROADMAP.md
+- docs/distributed/ROADMAP.md
+- docs/TESTING.md
+- docs/QA_EXECUTION_POLICY.md
+- docs/distributed/D02-CATALOG-TOPOLOGY.md
+- docs/distributed/D03-COORDINATOR-PLACEMENT.md
+- docs/distributed/04-AVAILABILITY-OPERATIONS.md
+
+### Checks
+- cargo fmt --all -- --check
+- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && cargo clippy --locked -p quervant-distributed --all-targets --all-features -- -D warnings
+- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85
+- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && RUSTDOCFLAGS="-D warnings" cargo doc --locked -p quervant-distributed --all-features --no-deps
+- git diff --check
+- bash tests/etcd/run.sh
+- python3 -m unittest discover -s tests/qa -p 'test_*.py'
+
+## D04-P2: Durable shard authority initialization
+
+### Status
+PENDING
+
+### Goal
+Compose D04-P1 admission and progress with D04-A/B/C strict conditional creation of initial shard authority pointers. Deliver a reusable fail-closed combined etcd/RustFS test runner at tests/distributed/run-publication.sh and applicable hosted real-service integration. No grants or data publication.
+
+### Dependencies
+- D04-P1
+
+### Acceptance
+- No pointer creation before confirmed durable admission; validate exact initial state, reconcile ambiguous creates and monotonic progress, and confirm every expected pointer before Provisioned.
+- Concurrent initializers, partial completion, crash between stores, Coordinator failover, missing confirmed pointer and inconsistent state tested on actual etcd and RustFS.
+- Missing confirmed authority fails closed; no pointer overwrite, implicit recreation, rollback or remote deletion.
+
+### Allowed Paths
+- crates/quervant-distributed/src/publication/**
+- crates/quervant-distributed/src/lib.rs
+- crates/quervant-distributed/Cargo.toml
+- crates/quervant-distributed/tests/**
+- Cargo.lock
+- crates/quervant-distributed/src/control/**
+- crates/quervant-distributed/src/catalog/**
+- tests/rustfs/**
+- .github/workflows/ci.yml
+- tests/qa/test_workflow.py
+- tests/qa/test_classifier.py
+- tests/qa/classify.py
+- tests/etcd/run.sh
+- tests/distributed/**
+- docs/distributed/D04-PUBLICATION-AUTHORITY.md
+- docs/distributed/D04-PUBLICATION-AUTHORITY-ROADMAP.md
+- docs/distributed/ROADMAP.md
+- docs/TESTING.md
+- docs/QA_EXECUTION_POLICY.md
+- docs/distributed/D02-CATALOG-TOPOLOGY.md
+- docs/distributed/06-SAFETY-PROTOCOLS.md
+
+### Checks
+- cargo fmt --all -- --check
+- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && cargo clippy --locked -p quervant-distributed --all-targets --all-features -- -D warnings
+- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85
+- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && RUSTDOCFLAGS="-D warnings" cargo doc --locked -p quervant-distributed --all-features --no-deps
+- git diff --check
+- bash tests/etcd/run.sh
+- bash tests/distributed/run-publication.sh
+- python3 -m unittest discover -s tests/qa -p 'test_*.py'
+
+## D04-D: Durable writer grant allocation
+
+### Status
+PENDING
+
+### Goal
+Extend the Coordinator with the approved per-shard durable allocation record, deterministic shard-scoped grant identity, exact desired assignment and schema/routing binding. Reuse D03 pinned reads and fenced transactions. Prepare the explicit empty allocation-domain representation required by D04-H. No pointer writes.
+
+### Dependencies
+- D04-P2
+
+### Acceptance
+- Grant allocation requires confirmed Provisioned catalog state, current eligible incarnation/assignment and reconciled NORMAL recovery domain; valid unchanged grant reused across leader failover.
+- Durable high-water mark, checked non-reused epochs, exact transaction guards, ambiguity handling and fail-closed inconsistent state; no implicit repair/reset.
+- Deterministic and real etcd tests cover allocation concurrency, replay, stale leadership, assignment/node change, recovery-domain consistency and failover; actual cross-store reads tested where required.
+
+### Allowed Paths
+- crates/quervant-distributed/src/publication/**
+- crates/quervant-distributed/src/lib.rs
+- crates/quervant-distributed/Cargo.toml
+- crates/quervant-distributed/tests/**
+- Cargo.lock
+- crates/quervant-distributed/src/control/**
+- tests/rustfs/**
+- .github/workflows/ci.yml
+- tests/qa/test_workflow.py
+- tests/qa/test_classifier.py
+- tests/qa/classify.py
+- tests/etcd/run.sh
+- tests/distributed/**
+- docs/distributed/D04-PUBLICATION-AUTHORITY.md
+- docs/distributed/D04-PUBLICATION-AUTHORITY-ROADMAP.md
+- docs/distributed/ROADMAP.md
+- docs/TESTING.md
+- docs/QA_EXECUTION_POLICY.md
+- docs/distributed/D03-COORDINATOR-PLACEMENT.md
+- docs/distributed/06-SAFETY-PROTOCOLS.md
+
+### Checks
+- cargo fmt --all -- --check
+- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && cargo clippy --locked -p quervant-distributed --all-targets --all-features -- -D warnings
+- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85
+- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && RUSTDOCFLAGS="-D warnings" cargo doc --locked -p quervant-distributed --all-features --no-deps
+- git diff --check
+- bash tests/etcd/run.sh
+- bash tests/distributed/run-publication.sh
+- python3 -m unittest discover -s tests/qa -p 'test_*.py'
+
+## D04-E: Writer ownership installation
+
+### Status
+PENDING
+
+### Goal
+Implement the trusted Coordinator-only install_owner operation through Publication Authority. Validate exact latest grant and current leadership/placement from a fresh pinned snapshot; one exact-token CAS per invocation; bounded read-only reconciliation. No generation publication or writer activation.
+
+### Dependencies
+- D04-D
+
+### Acceptance
+- Legal ownership installation preserves complete committed descriptor, including publication/intent identities; exact matching admissible installed grant confirms without rewriting.
+- Deterministic and actual etcd/RustFS tests cover competing serialization orders, stale/superseded grants with fresh tokens, incarnation change, leadership loss, cancellation and lost acknowledgments.
+- Honor the approved cross-store temporal guarantee; no blind retry, arbitrary replacement pointer or instantaneous lease-based revocation claim.
+
+### Allowed Paths
+- crates/quervant-distributed/src/publication/**
+- crates/quervant-distributed/src/lib.rs
+- crates/quervant-distributed/Cargo.toml
+- crates/quervant-distributed/tests/**
+- Cargo.lock
+- crates/quervant-distributed/src/control/**
+- tests/rustfs/**
+- .github/workflows/ci.yml
+- tests/qa/test_workflow.py
+- tests/qa/test_classifier.py
+- tests/qa/classify.py
+- tests/etcd/run.sh
+- tests/distributed/**
+- docs/distributed/D04-PUBLICATION-AUTHORITY.md
+- docs/distributed/D04-PUBLICATION-AUTHORITY-ROADMAP.md
+- docs/distributed/ROADMAP.md
+- docs/TESTING.md
+- docs/QA_EXECUTION_POLICY.md
+- docs/distributed/06-SAFETY-PROTOCOLS.md
+- docs/distributed/01-TOPOLOGY-PLACEMENT.md
+
+### Checks
+- cargo fmt --all -- --check
+- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && cargo clippy --locked -p quervant-distributed --all-targets --all-features -- -D warnings
+- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85
+- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && RUSTDOCFLAGS="-D warnings" cargo doc --locked -p quervant-distributed --all-features --no-deps
+- git diff --check
+- bash tests/distributed/run-publication.sh
+- python3 -m unittest discover -s tests/qa -p 'test_*.py'
+
+## D04-F: Core publication preparation
+
+### Status
+PENDING
+
+### Goal
+Implement the distinct cluster-neutral ExternalPublicationWriter, exact base/candidate descriptors, shared immutable preparation/verification/materialization and generation-plus-digest remote manifest addressing. Preserve standalone writer and existing local/binary formats. No cluster dependencies in core; no external-mode remote pointer mutation.
+
+### Dependencies
+- D04-E
+
+### Acceptance
+- Explicit empty/exact committed base; at most one pending candidate, blocked mutation admission, synchronous cancellation-safe poisoning and exact local confirmation; rejected/unresolved candidate requires authoritative reopen.
+- Independent bounded verification and explicit-generation hydration reuse actual core helpers, preserve local CURRENT v1 and cache/schema checks, and never choose another generation or upload local CURRENT.
+- Native tests and real RustFS execute competing candidates, exact data materialization, standalone regressions, no-op, pending state, cancellation, and absence of remote pointer mutation.
+
+### Allowed Paths
+- crates/quervant-core/src/remote/**
+- crates/quervant-core/src/index/**
+- crates/quervant-core/src/lib.rs
+- crates/quervant-core/tests/**
+- crates/quervant-core/Cargo.toml
+- Cargo.lock
+- tests/rustfs/**
+- .github/workflows/ci.yml
+- tests/qa/test_workflow.py
+- tests/qa/test_classifier.py
+- tests/qa/classify.py
+- docs/distributed/D04-PUBLICATION-AUTHORITY.md
+- docs/distributed/D04-PUBLICATION-AUTHORITY-ROADMAP.md
+- docs/distributed/ROADMAP.md
+- docs/TESTING.md
+- docs/QA_EXECUTION_POLICY.md
+- docs/distributed/05-STORAGE-GC.md
+- docs/distributed/02-INGESTION.md
+
+### Checks
+- cargo fmt --all -- --check
+- cargo clippy --locked -p quervant-core --all-targets -- -D warnings
+- cargo test --locked -p quervant-core --all-targets
+- cargo clippy --locked -p quervant-core --all-targets --all-features -- -D warnings
+- cargo llvm-cov --locked -p quervant-core --all-targets --all-features --no-cfg-coverage --fail-under-lines 85
+- RUSTDOCFLAGS="-D warnings" cargo doc --locked -p quervant-core --all-features --no-deps
+- git diff --check
+- bash tests/rustfs/run-d04.sh
+- python3 -m unittest discover -s tests/qa -p 'test_*.py'
+
+## D04-G1: Durable publication metadata
+
+### Status
+PENDING
+
+### Goal
+Implement immutable Authority-only intent/history records, canonical codecs and keys, exact create/confirm and read-only historical reconciliation. Preserve-before-advance helpers must accept only validated authoritative committed observations. No CURRENT advancement.
+
+### Dependencies
+- D04-F
+
+### Acceptance
+- Exact scoped operation identity and admitted request/owner/descriptor binding; same identity with differing content rejected.
+- Native and actual RustFS tests cover strict immutable creation, identical confirmation, conflict, ambiguous creation and complete current/historical operation matching.
+- No intent existence, candidate upload or higher generation alone can establish a commit; required missing/corrupt history fails closed.
+
+### Allowed Paths
+- crates/quervant-distributed/src/publication/**
+- crates/quervant-distributed/src/lib.rs
+- crates/quervant-distributed/Cargo.toml
+- crates/quervant-distributed/tests/**
+- Cargo.lock
+- tests/rustfs/**
+- .github/workflows/ci.yml
+- tests/qa/test_workflow.py
+- tests/qa/test_classifier.py
+- tests/qa/classify.py
+- docs/distributed/D04-PUBLICATION-AUTHORITY.md
+- docs/distributed/D04-PUBLICATION-AUTHORITY-ROADMAP.md
+- docs/distributed/ROADMAP.md
+- docs/TESTING.md
+- docs/QA_EXECUTION_POLICY.md
+- docs/distributed/06-SAFETY-PROTOCOLS.md
+- docs/distributed/05-STORAGE-GC.md
+
+### Checks
+- cargo fmt --all -- --check
+- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && cargo clippy --locked -p quervant-distributed --all-targets --all-features -- -D warnings
+- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85
+- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && RUSTDOCFLAGS="-D warnings" cargo doc --locked -p quervant-distributed --all-features --no-deps
+- git diff --check
+- bash tests/rustfs/run-d04.sh
+- python3 -m unittest discover -s tests/qa -p 'test_*.py'
+
+## D04-G2: Fenced generation publication
+
+### Status
+PENDING
+
+### Goal
+Compose approved publication request and transport-independent trusted node/incarnation context, exact grant/owner/recovery/revision/base admission, independent verification, history preservation, durable intent and retain-all protection with one exact-token CAS per invocation. No public writer traffic before D04-H/I and D05.
+
+### Dependencies
+- D04-G1
+
+### Acceptance
+- Current leadership and exact eligible grant/owner, frozen catalog, NORMAL recovery state, exact base/revision and next generation; no implicit rebase or arbitrary pointer.
+- Confirm prior history and exact intent before CAS; independent verified immutable dependencies, no remote deletion/claims; reconcile exact operation using CURRENT/history/intent, distinguish historical success from continued admission.
+- Deterministic and actual etcd/RustFS tests cover races, stale requests, conflict, incomplete/corrupt dependencies, lost acknowledgments, subsequent generations, cancellation and no false durable acknowledgment.
+
+### Allowed Paths
+- crates/quervant-distributed/src/publication/**
+- crates/quervant-distributed/src/lib.rs
+- crates/quervant-distributed/Cargo.toml
+- crates/quervant-distributed/tests/**
+- Cargo.lock
+- crates/quervant-distributed/src/control/**
+- crates/quervant-distributed/src/service/**
+- tests/rustfs/**
+- .github/workflows/ci.yml
+- tests/qa/test_workflow.py
+- tests/qa/test_classifier.py
+- tests/qa/classify.py
+- tests/etcd/run.sh
+- tests/distributed/**
+- docs/distributed/D04-PUBLICATION-AUTHORITY.md
+- docs/distributed/D04-PUBLICATION-AUTHORITY-ROADMAP.md
+- docs/distributed/ROADMAP.md
+- docs/TESTING.md
+- docs/QA_EXECUTION_POLICY.md
+- docs/distributed/06-SAFETY-PROTOCOLS.md
+- docs/distributed/05-STORAGE-GC.md
+- docs/distributed/02-INGESTION.md
+- docs/distributed/09-SERVICE-PROTOCOLS.md
+
+### Checks
+- cargo fmt --all -- --check
+- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && cargo clippy --locked -p quervant-distributed --all-targets --all-features -- -D warnings
+- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85
+- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && RUSTDOCFLAGS="-D warnings" cargo doc --locked -p quervant-distributed --all-features --no-deps
+- git diff --check
+- bash tests/distributed/run-publication.sh
+- python3 -m unittest discover -s tests/qa -p 'test_*.py'
+
+## D04-H: Recovery-generation barriers
+
+### Status
+PENDING
+
+### Goal
+Implement privileged durable per-shard recovery admission and exact source/target operation binding; integrate the recovery gate into all ordinary grant/installation/publication paths. Implement BeginRecovery, post-barrier verification, authorized allocation-domain reset, FinishRecovery and fenced admission reopening. No full disaster recovery or node activation.
+
+### Dependencies
+- D04-G2
+
+### Acceptance
+- Ordinary failover never advances recovery generation; close admission before CAS, preserve committed descriptor, clear owner, verify post-barrier state and reset allocation only under matching confirmed barrier.
+- Confirm NORMAL pointer and reconciled allocation domain before reopening; successor resumes same operation; reject stale recovery and previous-generation grants even with higher epochs.
+- Deterministic and actual etcd/RustFS tests cover interruptions, stale controllers/grants, publication/barrier races, ambiguous acknowledgments, counter exhaustion, gate and reset authorization. Restore quiescence and cluster-wide reconciliation remain D14.
+
+### Allowed Paths
+- crates/quervant-distributed/src/publication/**
+- crates/quervant-distributed/src/lib.rs
+- crates/quervant-distributed/Cargo.toml
+- crates/quervant-distributed/tests/**
+- Cargo.lock
+- crates/quervant-distributed/src/control/**
+- tests/rustfs/**
+- .github/workflows/ci.yml
+- tests/qa/test_workflow.py
+- tests/qa/test_classifier.py
+- tests/qa/classify.py
+- tests/etcd/run.sh
+- tests/distributed/**
+- docs/distributed/D04-PUBLICATION-AUTHORITY.md
+- docs/distributed/D04-PUBLICATION-AUTHORITY-ROADMAP.md
+- docs/distributed/ROADMAP.md
+- docs/TESTING.md
+- docs/QA_EXECUTION_POLICY.md
+- docs/distributed/06-SAFETY-PROTOCOLS.md
+- docs/distributed/04-AVAILABILITY-OPERATIONS.md
+
+### Checks
+- cargo fmt --all -- --check
+- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && cargo clippy --locked -p quervant-distributed --all-targets --all-features -- -D warnings
+- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85
+- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && RUSTDOCFLAGS="-D warnings" cargo doc --locked -p quervant-distributed --all-features --no-deps
+- git diff --check
+- bash tests/etcd/run.sh
+- bash tests/distributed/run-publication.sh
+- python3 -m unittest discover -s tests/qa -p 'test_*.py'
+
+## D04-I: Cross-component correctness
+
+### Status
+PENDING
+
+### Goal
+Exercise completed D04 components with a reusable integrated Rust fixture, real authenticated three-member etcd and pinned scoped RustFS, actual core writers, and bounded deterministic Rust state exploration. This is an integration PR, not unfinished component implementation or full Search Node deployment.
+
+### Dependencies
+- D04-H
+
+### Acceptance
+- Executable scenario families cover provisioning, actual-document writer handoff, concurrent candidates, historical reconciliation, Coordinator failover and recovery barriers; verify authoritative bytes and document-level results.
+- Bounded exploration asserts pointer/owner/generation monotonicity, committed-data preservation, stale recovery rejection, no false confirmation and no normal publication during recovery using actual transition functions.
+- Integrate real suite execution into the standard runners and CI, preserve all existing gates, and require all component PRs already merged. STOP for architectural counterexample or substantial redesign; only narrow integration defect corrections within approved plan.
+
+### Allowed Paths
+- crates/quervant-distributed/tests/**
+- crates/quervant-distributed/src/publication/tests/**
+- tests/rustfs/**
+- .github/workflows/ci.yml
+- tests/qa/test_workflow.py
+- tests/qa/test_classifier.py
+- tests/qa/classify.py
+- tests/etcd/run.sh
+- tests/distributed/**
+- docs/distributed/D04-PUBLICATION-AUTHORITY.md
+- docs/distributed/D04-PUBLICATION-AUTHORITY-ROADMAP.md
+- docs/distributed/ROADMAP.md
+- docs/TESTING.md
+- docs/QA_EXECUTION_POLICY.md
+- docs/distributed/06-SAFETY-PROTOCOLS.md
+
+### Checks
+- cargo fmt --all -- --check
+- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && cargo clippy --locked -p quervant-distributed --all-targets --all-features -- -D warnings
+- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85
+- cargo fetch --locked && export PROTOC="$(python3 tests/etcd/protoc-path.py)" && RUSTDOCFLAGS="-D warnings" cargo doc --locked -p quervant-distributed --all-features --no-deps
+- git diff --check
+- bash tests/distributed/run-publication.sh
+- python3 -m unittest discover -s tests/qa -p 'test_*.py'

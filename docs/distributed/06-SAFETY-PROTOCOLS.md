@@ -91,6 +91,8 @@ An old grant from a prior recovery generation cannot install after the barrier, 
 
 ## Completion gates
 
+The approved [D04-I integration strategy](D04-PUBLICATION-AUTHORITY.md#cross-component-correctness-d04-i) composes the preceding independently tested components on real etcd and RustFS with actual core writers, plus bounded deterministic Rust state exploration. Component tests remain owned by the PR introducing the behavior; no separate qualification ledger or custom execution validator.
+
 Before distributed writer publication: demonstrate qualified real ObjectStore CAS, privilege enforcement, deterministic stale-leader/writer races, monotonic recovery generation and unambiguous durable acknowledgments.
 
 Before destructive remote GC: demonstrate a precise cross-store deletion-barrier proof and adversarial tests of all publishing paths; otherwise retain garbage.
