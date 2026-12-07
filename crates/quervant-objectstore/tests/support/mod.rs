@@ -30,6 +30,10 @@ pub enum Fault {
     ReplaceStatus200,
     /// Replace the `Content-Range` header value (or add it if absent).
     SetContentRange(String),
+    /// Remove a response header before delivering the response.
+    RemoveHeader(String),
+    /// Replace a response header value (or add it if absent).
+    SetHeader(String, String),
     /// Block before forwarding until the notifier is released.
     DelayUntil(Arc<Notify>),
     /// Answer `503 Service Unavailable` without forwarding.
@@ -289,6 +293,18 @@ async fn handle_connection(
             Some(Fault::SetContentRange(value)) => {
                 let head =
                     response.rebuild_head(None, &["Content-Range"], &[("Content-Range", value)]);
+                send_all(&mut client, &head).await?;
+                send_all(&mut client, &response.body).await?;
+                continue;
+            }
+            Some(Fault::RemoveHeader(name)) => {
+                let head = response.rebuild_head(None, &[&name], &[]);
+                send_all(&mut client, &head).await?;
+                send_all(&mut client, &response.body).await?;
+                continue;
+            }
+            Some(Fault::SetHeader(name, value)) => {
+                let head = response.rebuild_head(None, &[&name], &[(&name, value)]);
                 send_all(&mut client, &head).await?;
                 send_all(&mut client, &response.body).await?;
                 continue;

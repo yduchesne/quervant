@@ -24,7 +24,9 @@ mod test_support;
 mod transfer;
 
 pub use capability::ObjectStoreCapabilities;
-pub use contract::ObjectStore;
+pub use contract::{
+    ConditionalObjectStore, ConditionalWriteError, ObjectStore, ObjectVersion, VersionedObject,
+};
 pub use digest::{ContentDescriptor, ContentDigest, DigestAlgorithm};
 pub use error::ObjectStoreError;
 pub use fake::{FakeObjectStore, FaultKind};

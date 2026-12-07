@@ -48,7 +48,9 @@ use aws_smithy_types::timeout::TimeoutConfig;
 use tokio::io::AsyncReadExt;
 
 use crate::capability::ObjectStoreCapabilities;
-use crate::contract::ObjectStore;
+use crate::contract::{
+    ConditionalObjectStore, ConditionalWriteError, ObjectStore, ObjectVersion, VersionedObject,
+};
 use crate::digest::{ContentDescriptor, ContentDigest};
 use crate::error::ObjectStoreError;
 use crate::key::{ObjectKey, validate_key};
@@ -64,6 +66,7 @@ pub const fn rustfs_reference_capabilities() -> ObjectStoreCapabilities {
     ObjectStoreCapabilities {
         atomic_create_if_absent: true,
         conditional_replace: true,
+        conditional_versioned_update: false,
         read_after_write: true,
         range_read: true,
         list: false,
@@ -222,6 +225,8 @@ impl S3Config {
 /// A production S3-compatible [`ObjectStore`].
 pub struct S3ObjectStore {
     client: aws_sdk_s3::Client,
+    endpoint: String,
+    region: String,
     bucket: String,
     prefix: String,
     capabilities: ObjectStoreCapabilities,
@@ -283,6 +288,8 @@ impl S3ObjectStore {
         let client = aws_sdk_s3::Client::from_conf(sdk_config);
         Ok(Self {
             client,
+            endpoint: config.endpoint,
+            region: config.region,
             bucket: config.bucket,
             prefix: config.prefix,
             capabilities: config.capabilities,
@@ -415,6 +422,34 @@ impl S3ObjectStore {
         }
         Ok(buffer)
     }
+    fn full_key_for_conditional(&self, key: &ObjectKey) -> Result<String, ConditionalWriteError> {
+        self.full_key(key).map_err(ConditionalWriteError::Rejected)
+    }
+
+    async fn conditional_put(
+        &self,
+        full_key: &str,
+        body: &[u8],
+        if_match: Option<&str>,
+        if_none_match: Option<&str>,
+    ) -> Result<(), ConditionalWriteError> {
+        let mut request = self
+            .client
+            .put_object()
+            .bucket(&self.bucket)
+            .key(full_key)
+            .body(ByteStream::from(body.to_vec()));
+        if let Some(etag) = if_match {
+            request = request.if_match(etag);
+        }
+        if let Some(tag) = if_none_match {
+            request = request.if_none_match(tag);
+        }
+        match request.send().await {
+            Ok(_) => Ok(()),
+            Err(error) => Err(map_conditional_put_error(error)),
+        }
+    }
 }
 
 /// Parse and validate an S3 `Content-Range` header against the request.
@@ -491,6 +526,86 @@ where
 
 fn is_status<E: fmt::Debug>(error: &SdkError<E, HttpResponse>, status: u16) -> bool {
     status_of(error) == Some(status)
+}
+
+fn validate_conditional_content(
+    expected: &ContentDescriptor,
+    body: &[u8],
+    limits: &TransferLimits,
+) -> Result<(), ObjectStoreError> {
+    let actual_length = body.len() as u64;
+    if actual_length != expected.length {
+        return Err(ObjectStoreError::LengthMismatch {
+            expected: expected.length,
+            actual: actual_length,
+        });
+    }
+    if actual_length > limits.max_bytes {
+        return Err(ObjectStoreError::LimitExceeded {
+            limit: limits.max_bytes,
+            requested: actual_length,
+        });
+    }
+    let actual = ContentDigest::sha256_v1(body);
+    if actual != expected.digest {
+        return Err(ObjectStoreError::IntegrityMismatch {
+            expected: expected.digest,
+            actual,
+        });
+    }
+    Ok(())
+}
+
+fn map_conditional_put_error<E>(error: SdkError<E, HttpResponse>) -> ConditionalWriteError
+where
+    E: fmt::Debug + fmt::Display,
+{
+    match &error {
+        SdkError::TimeoutError(_) => {
+            ConditionalWriteError::OutcomeUnknown(ObjectStoreError::Timeout)
+        }
+        SdkError::DispatchFailure(_) => {
+            ConditionalWriteError::OutcomeUnknown(ObjectStoreError::Transient {
+                detail: "conditional request dispatch failed".to_owned(),
+            })
+        }
+        SdkError::ResponseError(_) => {
+            ConditionalWriteError::OutcomeUnknown(ObjectStoreError::Transient {
+                detail: "conditional request response failed".to_owned(),
+            })
+        }
+        SdkError::ConstructionFailure(_) => {
+            ConditionalWriteError::Rejected(ObjectStoreError::Backend {
+                detail: "conditional request construction failed".to_owned(),
+            })
+        }
+        SdkError::ServiceError(_) => match status_of(&error) {
+            Some(412) => ConditionalWriteError::Conflict,
+            Some(400 | 403 | 404) => ConditionalWriteError::Rejected(map_sdk_error(error)),
+            Some(408 | 409 | 429) => {
+                ConditionalWriteError::OutcomeUnknown(ObjectStoreError::Transient {
+                    detail: format!(
+                        "conditional request status {}",
+                        status_of(&error).unwrap_or_default()
+                    ),
+                })
+            }
+            Some(status) if (500..600).contains(&status) => {
+                ConditionalWriteError::OutcomeUnknown(ObjectStoreError::Transient {
+                    detail: format!("conditional request service status {status}"),
+                })
+            }
+            Some(status) => ConditionalWriteError::OutcomeUnknown(ObjectStoreError::Backend {
+                detail: format!("unclassified conditional response status {status}"),
+            }),
+            None => ConditionalWriteError::OutcomeUnknown(ObjectStoreError::Backend {
+                detail: "unclassified conditional service error".to_owned(),
+            }),
+        },
+        _ => ConditionalWriteError::OutcomeUnknown(ObjectStoreError::Backend {
+            detail: "unrecognized conditional SDK failure".to_owned(),
+        }),
+    }
 }
 
 impl ObjectStore for S3ObjectStore {
@@ -707,6 +822,147 @@ impl ObjectStore for S3ObjectStore {
     }
 }
 
+impl ConditionalObjectStore for S3ObjectStore {
+    async fn read_versioned(
+        &self,
+        key: &ObjectKey,
+        limits: &TransferLimits,
+    ) -> Result<VersionedObject, ObjectStoreError> {
+        if !self.capabilities.conditional_versioned_update {
+            return Err(ObjectStoreError::UnsupportedCapability {
+                capability: "conditional_versioned_update",
+            });
+        }
+        let full = self.full_key(key)?;
+        let output = self
+            .client
+            .get_object()
+            .bucket(&self.bucket)
+            .key(&full)
+            .send()
+            .await
+            .map_err(|error| {
+                if is_status(&error, 404) {
+                    ObjectStoreError::NotFound { key: key.clone() }
+                } else {
+                    map_sdk_error(error)
+                }
+            })?;
+        let etag = output
+            .e_tag()
+            .filter(|etag| !etag.trim().is_empty())
+            .ok_or_else(|| ObjectStoreError::Backend {
+                detail: "GET returned no usable ETag".to_owned(),
+            })?
+            .to_owned();
+        let declared_length = match output.content_length() {
+            Some(length) if length >= 0 => length as u64,
+            Some(_) => {
+                return Err(ObjectStoreError::Backend {
+                    detail: "GET returned a negative content length".to_owned(),
+                });
+            }
+            None => {
+                return Err(ObjectStoreError::Backend {
+                    detail: "GET returned no usable content length".to_owned(),
+                });
+            }
+        };
+        if declared_length > limits.max_bytes {
+            return Err(ObjectStoreError::LimitExceeded {
+                limit: limits.max_bytes,
+                requested: declared_length,
+            });
+        }
+        let mut reader = output.body.into_async_read();
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 64 * 1024];
+        loop {
+            let read =
+                reader
+                    .read(&mut chunk)
+                    .await
+                    .map_err(|error| ObjectStoreError::Backend {
+                        detail: format!("versioned response body read failed: {error}"),
+                    })?;
+            if read == 0 {
+                break;
+            }
+            let received = (buffer.len() as u64).checked_add(read as u64).ok_or(
+                ObjectStoreError::LimitExceeded {
+                    limit: limits.max_bytes,
+                    requested: u64::MAX,
+                },
+            )?;
+            if received > limits.max_bytes {
+                return Err(ObjectStoreError::LimitExceeded {
+                    limit: limits.max_bytes,
+                    requested: received,
+                });
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+        }
+        if buffer.len() as u64 != declared_length {
+            return Err(ObjectStoreError::LengthMismatch {
+                expected: declared_length,
+                actual: buffer.len() as u64,
+            });
+        }
+        Ok(VersionedObject {
+            bytes: buffer,
+            version: ObjectVersion::s3(&self.endpoint, &self.region, &self.bucket, &full, &etag),
+        })
+    }
+
+    async fn create_if_absent(
+        &self,
+        key: &ObjectKey,
+        content: &ContentDescriptor,
+        body: &[u8],
+        limits: &TransferLimits,
+    ) -> Result<(), ConditionalWriteError> {
+        if !self.capabilities.conditional_versioned_update {
+            return Err(ConditionalWriteError::Rejected(
+                ObjectStoreError::UnsupportedCapability {
+                    capability: "conditional_versioned_update",
+                },
+            ));
+        }
+        validate_conditional_content(content, body, limits)
+            .map_err(ConditionalWriteError::Rejected)?;
+        let full = self.full_key_for_conditional(key)?;
+        self.conditional_put(&full, body, None, Some("*")).await
+    }
+
+    async fn compare_and_swap(
+        &self,
+        key: &ObjectKey,
+        expected_version: &ObjectVersion,
+        content: &ContentDescriptor,
+        body: &[u8],
+        limits: &TransferLimits,
+    ) -> Result<(), ConditionalWriteError> {
+        if !self.capabilities.conditional_versioned_update {
+            return Err(ConditionalWriteError::Rejected(
+                ObjectStoreError::UnsupportedCapability {
+                    capability: "conditional_versioned_update",
+                },
+            ));
+        }
+        validate_conditional_content(content, body, limits)
+            .map_err(ConditionalWriteError::Rejected)?;
+        let full = self.full_key_for_conditional(key)?;
+        let Some(etag) =
+            expected_version.s3_etag(&self.endpoint, &self.region, &self.bucket, &full)
+        else {
+            return Err(ConditionalWriteError::Rejected(
+                ObjectStoreError::InvalidVersion { key: key.clone() },
+            ));
+        };
+        self.conditional_put(&full, body, Some(etag), None).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -733,7 +989,82 @@ mod tests {
             .with_capabilities(rustfs_reference_capabilities());
         assert!(qualified.capabilities.atomic_create_if_absent);
         assert!(qualified.capabilities.conditional_replace);
+        assert!(!qualified.capabilities.conditional_versioned_update);
         assert!(qualified.capabilities.range_read);
+        assert!(
+            qualified
+                .with_capabilities(
+                    rustfs_reference_capabilities().with_conditional_versioned_update(true)
+                )
+                .capabilities
+                .conditional_versioned_update
+        );
+    }
+
+    #[tokio::test]
+    async fn conditional_methods_fail_closed_before_network() {
+        let store = S3ObjectStore::new(S3Config::new(
+            "http://127.0.0.1:1",
+            "us-east-1",
+            "bucket",
+            "key",
+            "secret",
+        ))
+        .expect("valid config");
+        let key = ObjectKey::parse("authority/CURRENT").unwrap();
+        let descriptor = ContentDescriptor::of(b"rev-1");
+        assert!(matches!(
+            store
+                .read_versioned(&key, &TransferLimits::new(8))
+                .await
+                .unwrap_err(),
+            ObjectStoreError::UnsupportedCapability {
+                capability: "conditional_versioned_update"
+            }
+        ));
+        assert!(matches!(
+            store
+                .create_if_absent(&key, &descriptor, b"rev-1", &TransferLimits::new(8))
+                .await
+                .unwrap_err(),
+            ConditionalWriteError::Rejected(ObjectStoreError::UnsupportedCapability {
+                capability: "conditional_versioned_update"
+            })
+        ));
+    }
+
+    #[test]
+    fn conditional_content_validation_is_fail_closed() {
+        let body = b"1234";
+        let limits = TransferLimits::new(4);
+        assert!(validate_conditional_content(&ContentDescriptor::of(body), body, &limits).is_ok());
+        assert!(matches!(
+            validate_conditional_content(
+                &ContentDescriptor::new(5, ContentDigest::sha256_v1(body)),
+                body,
+                &limits
+            )
+            .unwrap_err(),
+            ObjectStoreError::LengthMismatch { .. }
+        ));
+        assert!(matches!(
+            validate_conditional_content(
+                &ContentDescriptor::of(body),
+                body,
+                &TransferLimits::new(3)
+            )
+            .unwrap_err(),
+            ObjectStoreError::LimitExceeded { .. }
+        ));
+        assert!(matches!(
+            validate_conditional_content(
+                &ContentDescriptor::new(4, ContentDigest::sha256_v1(b"other")),
+                body,
+                &limits
+            )
+            .unwrap_err(),
+            ObjectStoreError::IntegrityMismatch { .. }
+        ));
     }
 
     #[test]

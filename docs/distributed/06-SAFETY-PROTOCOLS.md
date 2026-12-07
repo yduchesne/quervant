@@ -100,3 +100,9 @@ Before destructive remote GC: demonstrate a precise cross-store deletion-barrier
 Before disaster-recovery enablement: demonstrate stale-grant fencing, tombstone reconciliation, interrupted barrier recovery and quarantine behavior.
 
 Do not delegate design of missing serialization or proof details to a low-reasoning coding agent. An unresolved proof obligation is a STOP condition, not an invitation to weaken the invariant.
+
+## D04-A conditional-update implementation boundary
+
+D04-A implements the provider-neutral `ConditionalObjectStore` extension in `quervant-objectstore`: coherent versioned reads, strict create-if-absent and exact-token compare-and-swap with confirmed, conflict, rejected and unknown write outcomes. The `conditional_versioned_update` capability is distinct from the older digest-based `conditional_replace` capability, defaults to false and must be enabled only by an explicitly qualified configuration. Existing immutable `ObjectStore` behavior and standalone core publication remain unchanged.
+
+The provider-neutral contract and fake tests are executable, `crates/quervant-objectstore/tests/d04_s3_wire.rs` exercises the production S3 adapter against a bounded scripted loopback endpoint, and `tests/rustfs/run-d04.sh` selects the real pinned-RustFS suite fail-closed. The wire fixture is an adapter-boundary regression check, not provider qualification, and the ordinary roadmap coverage gate is met without it being ignored. Passing the real pinned-RustFS suite is required before any D04 runtime relies on the stronger capability. D04-A does not establish provider IAM isolation (D04-B), the logical pointer codec or revision progression (D04-C), out-of-band rollback resistance, or publication reconciliation (D04-G), and it does not mark FP-002, GC-002 or DR-002 complete.
