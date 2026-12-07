@@ -6,7 +6,7 @@
 
 ObjectStore is authoritative for each logical shard's immutable committed generations and installed ownership. Search Node materialization and caches are disposable. Shard namespaces are isolated by cluster/index/shard identity; content sharing is shard-scoped for v0.2. Core's existing segment/manifest formats and cold bootstrap should be reused, not reimplemented by distributed services.
 
-**Exactly one authoritative committed-generation pointer per shard.** The existing standalone `index/CURRENT` contract and distributed fencing-aware authority must be adapted into one logical source of truth; never allow two independently writable pointers. Specify the exact adapter before coding.
+**Exactly one authoritative committed-generation pointer per shard.** The approved [D04 pointer architecture](D04-PUBLICATION-AUTHORITY.md#sole-pointer-and-generation-representation-d04-c--d04-f) replaces standalone remote CURRENT with one distributed authority/CURRENT in each logical shard namespace. Standalone core CURRENT v1 remains unchanged. A disposable local CURRENT may materialize a verified snapshot but is not a remote authority. The exact codec and core adapter contract must be settled before coding.
 
 ## Publication authority boundary
 
@@ -14,7 +14,7 @@ Only a leader-fenced Publication Authority may validate and perform ownership in
 
 The approved [D04 storage security architecture](D04-PUBLICATION-AUTHORITY.md#credential-and-service-isolation-d04-b) separates authority and immutable-data prefixes and independently scoped Administrator, Publication Authority, Writer and Reader principals. Direct Writer uploads require provider-enforced atomic create-if-absent privileges; neither Writer nor Reader credentials can modify the pointer or overwrite/delete immutable dependencies. Normal application deletion is disabled pending D14. Actual provider enforcement is a D04-B prerequisite, not an assumed feature of S3 compatibility.
 
-Pointer fields include cluster ID, recovery generation, owner epoch and incarnation, lifecycle, committed generation, manifest digest, and pointer revision/version token. Owner change increases epoch within a recovery generation; ordinary generation commit preserves owner and recovery generation; recovery barrier advances recovery generation and invalidates old-incarnation grants. These are **protocol checks**, not semantics automatically supplied by a generic S3 conditional PUT. See [FP-002](06-SAFETY-PROTOCOLS.md#fp-002--writer-publication-fencing).
+Pointer fields include qualified logical shard identity, recovery generation and operation, lifecycle, optional installed owner (node, incarnation, epoch, grant), optional committed generation and manifest descriptor, and logical pointer revision. The provider storage version token is a separate observation, not an encoded pointer field. Owner change increases epoch within a recovery generation; ordinary generation commit preserves owner and recovery generation; recovery barrier advances recovery generation and invalidates old-incarnation grants. These are **protocol checks**, not semantics automatically supplied by a generic S3 conditional PUT. See [FP-002](06-SAFETY-PROTOCOLS.md#fp-002--writer-publication-fencing).
 
 ## Object lifecycle and retention
 
@@ -22,7 +22,7 @@ Logical classifications: STAGED → COMMITTED/RETAINED → GC_ELIGIBLE → DELET
 
 Snapshot retention uses durable generation records and lease-bound pins with an atomic pin-vs-GC-claim barrier. Retention must survive Search Node failure and Coordinator restart; local reader pins alone are insufficient. Expired cursor use fails explicitly. Enforce snapshot count/lifetime/bytes limits with admission errors rather than silent revocation.
 
-Publication intents must declare/protect dependency manifests **before** authoritative publication. Attempt-scoped staging namespaces isolate uncommitted objects. A collector cannot treat an object as orphaned merely because the current committed manifest does not reference it. Failed/ambiguous publications require reconciliation; cleanup needs a proof that no authorized publisher can reference the staged objects.
+Publication intents must declare/protect dependency manifests **before** authoritative publication. The approved D04 immutable manifest namespace distinguishes legitimate competing candidates by generation and content digest without promotion or renaming; segments and sidecars remain shard-scoped and content-addressed. No destructive remote GC is enabled by D04. D14 must settle attempt protection and safe reclamation for this layout before enabling GC; the current naming decision is not a waiver of GC-002. A collector cannot treat an object as orphaned merely because the current committed manifest does not reference it. Failed/ambiguous publications require reconciliation; cleanup needs a proof that no authorized publisher can reference the staged objects.
 
 ## GC-002 policy
 

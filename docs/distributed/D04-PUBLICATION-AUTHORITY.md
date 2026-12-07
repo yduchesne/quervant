@@ -208,11 +208,41 @@ Use the underlying S3 API directly for negative authorization tests so that coop
 
 ### Sole pointer and generation representation (D04-C / D04-F)
 
-- Decide how the existing standalone CURRENT and distributed fencing-aware pointer become one logical source of truth. Specify exact namespace, record/codec version, identity, logical revision, owner and recovery fields, committed generation and manifest reference, and initialization/empty-shard semantics.
-- Define valid InstallOwner, PublishGeneration, BeginRecovery and FinishRecovery transitions and typed rejection boundaries, overflow/corruption handling and compatibility behavior.
-- Specify how readers recover the authoritative generation, and how standalone readers/writers retain existing behavior. No unapproved core-format migration or second authority.
-- Resolve W0's competing-manifest problem: independent attempts at the same next generation must stage without immutable name collision poisoning the winner or successor. Decide attempt-scoped versus content-addressed naming, manifest addressing and compatibility. The loser must not become authoritative.
-- Decide the core preparation API and separation of immutable uploads/reference validation from authority-controlled publication. Inventory direct CURRENT mutation paths, including recovery and retries, and ensure distributed mode cannot use a bypass.
+**Structural architecture: approved.** The precise canonical key encoding, pointer codec, identifier representations, deterministic transition rules, durable bootstrap admission and core preparation/hydration APIs still require design review.
+
+#### One remote authority; preserve standalone core
+
+Keep standalone core's existing CURRENT v1 codec, generation-only standalone manifest names, remote publication behavior, segment format, binary manifest format and mutation-state sidecar format unchanged. Distributed shards use a distinct versioned PublicationPointer owned by quervant-distributed, replacing the standalone remote CURRENT for that shard. Do not maintain a second independently writable generation selector or upload the local core CURRENT to distributed remote storage.
+
+The conceptual pointer contains the qualified LogicalShardId, checked monotonic pointer revision, recovery generation, normal/recovering state, bound recovery operation identity, optional installed owner and optional committed generation. InstalledOwner contains NodeId, Incarnation, OwnerEpoch and GrantId. CommittedGeneration contains the positive generation number and the existing ContentDescriptor for the manifest. The pointer's identity must match the expected shard; exact codec and operation identity semantics are to be decided before D04-C implementation. Provider storage version tokens are observations used for CAS, not persisted application pointer fields.
+
+#### Shard namespace and immutable addressing
+
+Use the following logical namespace shape, with canonical encodings of immutable catalog identities to be specified in the codec/key contract:
+
+```text
+quervant/v1/clusters/<cluster-id>/indexes/<index-id>/shards/<shard-ordinal>/
+  authority/CURRENT
+  data/index/manifests/g-<generation>-<manifest-digest>.manifest
+  data/index/segments/<content-digest>.seg
+  data/index/state/<content-digest>.state
+```
+
+The authority and data prefixes implement the D04-B storage authorization separation. Never derive shard roots from index names, node identities, physical etcd identity, coordinator terms, owner epochs or recovery generations. Renaming and owner transfer do not relocate immutable data.
+
+In distributed mode, derive each remote manifest key from both the committed/candidate generation and the manifest content digest. Do not accept an arbitrary manifest key supplied by a caller. This resolves W0's competing-manifest problem: different legitimate candidates for the same next generation stage under different immutable names, while byte-identical manifests may share the same name. The authoritative pointer alone selects a winner; no rename or promotion is required. Preserve existing shard-scoped content-addressed segment and mutation-state addressing. Retain losing candidates; destructive GC is disabled. A malicious create-only credential holder can preoccupy a name with invalid bytes; verify content identity and fail closed on conflicts. This design prevents ordinary competing-attempt name collisions, not deliberate availability sabotage.
+
+#### Local materialization and preparation boundary
+
+Keep the existing local core layout in disposable Search Node workspaces, including generation-only local manifest names and local CURRENT v1. Read/validate the distributed pointer, fetch its exact generation/digest-addressed manifest, verify and materialize its dependencies, write the manifest under the canonical local generation key, and construct local CURRENT last. Never treat local CURRENT as distributed authority. Preserve bounded core hydration, schema/format verification and cache/materialization semantics. D04-F owns the reusable preparation/materialization boundary, D05 owns actual shard bootstrap and writer/reader activation.
+
+Core may prepare a locally committed candidate but cannot advance authoritative remote state in distributed mode. Rejected or uncertain publication cannot be reused as a confirmed base for subsequent writes; preserve the existing terminal/recovery principle. D04-F must identify and eliminate distributed bypasses through existing remote writer, recovery or retry paths, without adding cluster dependencies to core.
+
+#### Initialization
+
+Distinguish an absent authority pointer (uninitialized or unexpectedly missing), an explicitly initialized pointer with no committed generation, and a pointer selecting committed data. Initial owner and committed generation may be absent; do not invent a generation-zero manifest. Actual committed generations start at one. Pointer creation is explicit, authorized and strict create-if-absent. Unexpected loss of a previously initialized pointer is not permission to recreate it. The durable bootstrap admission and missing-pointer recovery protocol remain open decisions to settle before operational initialization.
+
+D04-C owns the new type, key grammar, canonical codec, structural invariants and pure transition logic. D04-E/G/H own the corresponding authorized operational CAS paths; D04-F owns core preparation and manifest addressing. No Search Node activation or destructive GC is enabled by this structural decision.
 
 ### Durable grant allocation and installation (D04-D / D04-E)
 
