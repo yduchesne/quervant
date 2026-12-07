@@ -646,3 +646,19 @@ Run only the real-etcd suites with `bash tests/etcd/run.sh`. This script provisi
 - Existing catalog contract and RPC contract/process tests remain part of ordinary package testing.
 
 Real-etcd scenarios are ignored only in the ordinary service-free Cargo regime and are explicitly selected by the real runner. Do not run an ignored suite as though it had passed. These loopback tests establish metadata/control-plane behavior, not production HA SLOs, a peer-link partition matrix, data-plane readiness, DR or performance.
+
+## D04-A conditional-update contract and real-RustFS runner
+
+D04-A adds a separate `ConditionalObjectStore` extension to `quervant-objectstore`; it does not change the immutable `ObjectStore` API or standalone publication. The extension provides one coherent versioned read (bytes plus opaque token), strict create-if-absent, and exact-token compare-and-swap. Its `conditional_versioned_update` capability defaults to false and is enabled only by an explicitly qualified configuration. `S3Config::rustfs` does not enable it.
+
+The provider-neutral contract tests are in `crates/quervant-objectstore/tests/d04_conditional_contract.rs`. They cover coherent observations, namespace/key token binding, strict create, stale and competing tokens, distinct confirmed/conflict/rejected/unknown outcomes, transfer limits, descriptor failures, no hidden retry, `Arc` forwarding and fake fault/version transitions. The service-free adapter wire tests are in `crates/quervant-objectstore/tests/d04_s3_wire.rs`: they are ordinary (non-ignored) tests that drive the real `aws-sdk-s3` client against a bounded loopback HTTP/1.1 endpoint and assert the exact request order, conditional headers, literal bodies, bounded reads and typed error mapping. They never validate or implement request signing, and they are not provider qualification. The real-provider tests are in `crates/quervant-objectstore/tests/d04_conditional_rustfs.rs` and are `#[ignore]`d by default.
+
+Run the real provider suite with:
+
+```sh
+bash tests/rustfs/run-d04.sh
+```
+
+With a complete `QUERVANT_RUSTFS_ENDPOINT`, `QUERVANT_RUSTFS_REGION`, `QUERVANT_RUSTFS_BUCKET`, `QUERVANT_RUSTFS_ACCESS_KEY` and `QUERVANT_RUSTFS_SECRET_KEY` set, the runner uses that service without owning or deleting it. A partial set is an error. Otherwise it starts the existing digest-pinned RustFS compose fixture in a unique project and removes only its own project and volume. The fixture declares no fixed `container_name`, so compose names the container within the unique project and concurrent runs cannot collide. Missing infrastructure, an unhealthy fixture or a failing Cargo test is a failure, never a passing SKIP. A fake-object-store test is not real-provider qualification.
+
+The S3/RustFS acceptance tests remain ignored in ordinary Cargo runs. The objectstore all-feature line-coverage gate is the ordinary roadmap command `cargo llvm-cov --locked -p quervant-objectstore --all-targets --all-features --no-cfg-coverage --fail-under-lines 85`, which executes the service-free contract and wire suites and therefore exercises the production adapter without a provider. `--include-ignored` is not a substitute for that check, and the wire fixture does not substitute for `bash tests/rustfs/run-d04.sh`, which separately qualifies the pinned real RustFS service.

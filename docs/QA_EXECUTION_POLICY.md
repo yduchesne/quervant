@@ -144,6 +144,21 @@ Dispatch has no inputs and always selects FULL. It is not a substitute for sched
 
 Local: policy/version check; formatting; `cargo clippy -p quervant-distributed --all-targets --all-features -- -D warnings`; `cargo llvm-cov -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85`; `cargo doc -p quervant-distributed --all-features --no-deps`. Also execute the distinct default regime if different, record the feature graph and test admission. Include deterministic protocol/authentication/role/capability/error/size/concurrency/deadline/cancellation cases and real two-OS-process TCP RPC, bounded cleanup and core dependency isolation. Prove child profiles/actual RPC execution under coverage or run the specific real RPC test separately, not an entire redundant suite. Hosted workspace and Distributed coverage are required. Pure RPC changes admitted by the router select no RustFS/comparative/timing jobs; shared dependency changes that fail the lock proof select FULL.
 
+
+## D04-A conditional-update evidence
+
+The objectstore conditional-update extension has three distinct regimes:
+
+| Evidence | Command |
+|---|---|
+| Provider-neutral contract and existing conformance | `cargo test --locked -p quervant-objectstore --test d04_conditional_contract` plus the existing objectstore conformance suite |
+| Service-free S3 adapter wire behavior | `cargo test --locked -p quervant-objectstore --features s3 --test d04_s3_wire` (ordinary, non-ignored loopback HTTP/1.1 scripted endpoint) |
+| Explicit real-RustFS conditional-update suite | `bash tests/rustfs/run-d04.sh` |
+
+The runner uses a complete supplied `QUERVANT_RUSTFS_*` service without deleting it, or owns a unique digest-pinned local compose project and cleans up only that project. The fixture declares no fixed `container_name`, so compose names the container inside its unique project and concurrent runs cannot collide. Partial configuration, missing container runtime, failed health, missing test binary and failed Cargo execution are non-zero failures. The real-RustFS suite is `#[ignore]`d in ordinary Cargo runs and is selected exactly once by the `rustfs` CI job. `conditional_versioned_update` is a distinct default-off capability; the older `conditional_replace` capability does not enable it. This evidence does not establish provider IAM isolation, out-of-band rollback resistance, pointer codec correctness or publication reconciliation.
+
+The objectstore all-feature line-coverage gate is the ordinary roadmap command `cargo llvm-cov --locked -p quervant-objectstore --all-targets --all-features --no-cfg-coverage --fail-under-lines 85`. It is met by the service-free suites: the fake/contract tests plus `crates/quervant-objectstore/tests/d04_s3_wire.rs`, which drives the real SDK against a bounded scripted loopback endpoint and therefore exercises the production adapter without a provider. `bash tests/rustfs/run-d04.sh` separately qualifies the pinned real RustFS service. `--include-ignored` is not a substitute for the roadmap coverage check and is not used to satisfy it; the wire fixture is a deterministic adapter boundary, not provider qualification. This does not weaken the 85% floor or the separate real-service runner.
+
 ## Milestones and preservation
 
 PRE-D04-TEST replaces the D02/D03 log-validation gates with direct Rust assertions. The existing CI job `etcd-catalog` invokes `bash tests/etcd/run.sh` for both real suites and propagates Cargo exit status. Use `bash tests/distributed/run.sh` locally when a complete ordinary-plus-real run without coverage is needed. For coverage, run the applicable ordinary package under `cargo llvm-cov` and run the real-etcd script separately; do not repeat an equivalent ordinary suite.

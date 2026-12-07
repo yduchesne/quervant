@@ -326,6 +326,61 @@ class D02AdmissionTests(unittest.TestCase):
         )
 
 
+D04_CONDITIONAL_PATHS = (
+    "crates/quervant-objectstore/src/contract.rs",
+    "crates/quervant-objectstore/src/capability.rs",
+    "crates/quervant-objectstore/src/error.rs",
+    "crates/quervant-objectstore/src/fake.rs",
+    "crates/quervant-objectstore/src/s3.rs",
+    "crates/quervant-objectstore/src/lib.rs",
+    "crates/quervant-objectstore/tests/d04_conditional_contract.rs",
+    "crates/quervant-objectstore/tests/d04_conditional_rustfs.rs",
+    "crates/quervant-objectstore/tests/d04_s3_wire.rs",
+    "crates/quervant-objectstore/tests/support/mod.rs",
+    "tests/rustfs/run-d04.sh",
+    ".github/workflows/ci.yml",
+    "tests/qa/test_workflow.py",
+    "tests/qa/test_classifier.py",
+    "docs/TESTING.md",
+    "docs/QA_EXECUTION_POLICY.md",
+    "docs/distributed/06-SAFETY-PROTOCOLS.md",
+)
+
+
+class D04ConditionalContractAdmissionTests(unittest.TestCase):
+    """D04-A changes are executable inputs and must select FULL."""
+
+    def test_d04_conditional_delta_is_full(self) -> None:
+        docs = {
+            "docs/TESTING.md",
+            "docs/QA_EXECUTION_POLICY.md",
+            "docs/distributed/06-SAFETY-PROTOCOLS.md",
+        }
+        for path in D04_CONDITIONAL_PATHS:
+            with self.subTest(path=path):
+                expected = classify.KIND_DOCS if path in docs else classify.KIND_OTHER
+                self.assertEqual(classify.path_kind(path), expected)
+        for status in ("A", "M", "D"):
+            with self.subTest(status=status):
+                changes = [change(path, status) for path in D04_CONDITIONAL_PATHS]
+                self.assertEqual(
+                    classify.reduce_scope(changes),
+                    (classify.SCOPE_FULL, "OTHER_PATHS"),
+                )
+
+        # A provider/test-only subset is still FULL, never the RPC route.
+        subset = [
+            change("crates/quervant-objectstore/src/contract.rs"),
+            change("crates/quervant-objectstore/src/s3.rs"),
+            change("crates/quervant-objectstore/tests/d04_conditional_rustfs.rs"),
+            change("tests/rustfs/run-d04.sh"),
+            change("docs/TESTING.md"),
+        ]
+        self.assertEqual(
+            classify.reduce_scope(subset), (classify.SCOPE_FULL, "OTHER_PATHS")
+        )
+
+
 class DeltaParsingTests(unittest.TestCase):
     @staticmethod
     def record(

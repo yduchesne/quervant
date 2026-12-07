@@ -313,6 +313,54 @@ class StandardWorkflowContractTests(unittest.TestCase):
         self.assertIn("k05", rustfs)
         self.assertGreaterEqual(rustfs.count("--ignored --test-threads=1"), 18)
 
+    def test_d04_conditional_runner_is_required_once(self) -> None:
+        rustfs = job_block(text(), "rustfs")
+        runner_step = "      - name: D04 conditional-update acceptance (real RustFS)\n        run: bash tests/rustfs/run-d04.sh\n"
+        self.assertEqual(rustfs.count(runner_step), 1)
+        self.assertEqual(rustfs.count("run-d04.sh"), 1)
+        # The new step follows the existing S3 adapter step and preserves the
+        # rest of the real-service roster and the required aggregate job.
+        self.assertLess(
+            rustfs.index("--test pr13_proxy_rustfs"),
+            rustfs.index("run-d04.sh"),
+        )
+        self.assertLess(
+            rustfs.index("run-d04.sh"),
+            rustfs.index("--test pr13_remote"),
+        )
+        self.assertIn("run: python3 tests/qa/check_gate.py", job_block(text(), "rust"))
+
+        runner = (ROOT / "tests" / "rustfs" / "run-d04.sh").read_text(encoding="utf-8")
+        self.assertIn("set -euo pipefail", runner)
+        self.assertIn("QUERVANT_RUSTFS_ENDPOINT", runner)
+        self.assertIn("QUERVANT_RUSTFS_REGION", runner)
+        self.assertIn("QUERVANT_RUSTFS_BUCKET", runner)
+        self.assertIn("QUERVANT_RUSTFS_ACCESS_KEY", runner)
+        self.assertIn("QUERVANT_RUSTFS_SECRET_KEY", runner)
+        self.assertIn("compose -p \"$project\"", runner)
+        self.assertIn(
+            "cargo test --locked -p quervant-objectstore --features s3 "
+            "--test \"$TEST_TARGET\" -- --ignored --test-threads=1",
+            runner,
+        )
+        checked = subprocess.run(
+            ["bash", "-n", str(ROOT / "tests" / "rustfs" / "run-d04.sh")],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+
+    def test_d04_owned_fixture_has_no_fixed_container_name(self) -> None:
+        # The runner owns a unique compose project; a fixed container_name
+        # would collide across concurrent runs and break project isolation.
+        compose = (ROOT / "tests" / "rustfs" / "compose.yaml").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn("container_name", compose)
+        self.assertIn("rustfs/rustfs:1.0.1@sha256:", compose)
+        self.assertIn("volumes:\n  rustfs-data:", compose)
+
     def test_python_job_runs_once_under_coverage(self) -> None:
         python = job_block(text(), "python-benchmark-framework")
         self.assertIn("python -m pip install -e ./benchmarks", python)

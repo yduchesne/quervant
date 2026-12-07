@@ -9,7 +9,10 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
 use crate::capability::ObjectStoreCapabilities;
-use crate::contract::ObjectStore;
+use crate::contract::{
+    ConditionalObjectStore, ConditionalWriteError, ObjectStore, ObjectVersion, VersionIdentity,
+    VersionedObject,
+};
 use crate::digest::{ContentDescriptor, ContentDigest};
 use crate::error::ObjectStoreError;
 use crate::key::ObjectKey;
@@ -42,6 +45,7 @@ pub enum FaultKind {
 struct StoredObject {
     bytes: Vec<u8>,
     digest: ContentDigest,
+    version: u64,
 }
 
 #[derive(Debug, Default)]
@@ -52,15 +56,21 @@ struct State {
     get_faults: VecDeque<FaultKind>,
     head_faults: VecDeque<FaultKind>,
     delete_faults: VecDeque<FaultKind>,
+    conditional_read_faults: VecDeque<FaultKind>,
+    conditional_write_faults: VecDeque<FaultKind>,
     put_calls: u64,
     get_calls: u64,
     delete_calls: u64,
+    versioned_read_calls: u64,
+    conditional_write_calls: u64,
+    next_version: u64,
 }
 
 /// A deterministic stateful fake object store.
 #[derive(Debug)]
 pub struct FakeObjectStore {
     capabilities: ObjectStoreCapabilities,
+    identity: VersionIdentity,
     state: Mutex<State>,
 }
 
@@ -70,6 +80,7 @@ impl FakeObjectStore {
     pub fn new(capabilities: ObjectStoreCapabilities) -> Self {
         Self {
             capabilities,
+            identity: VersionIdentity::new(),
             state: Mutex::new(State::default()),
         }
     }
@@ -124,14 +135,36 @@ impl FakeObjectStore {
             .push_back(fault);
     }
 
+    /// Queue a one-shot fault for the next
+    /// [`ConditionalObjectStore::read_versioned`].
+    pub fn set_conditional_read_fault(&self, fault: FaultKind) {
+        self.state
+            .lock()
+            .expect("fake lock")
+            .conditional_read_faults
+            .push_back(fault);
+    }
+
+    /// Queue a one-shot fault for the next conditional create or compare-and-swap.
+    pub fn set_conditional_write_fault(&self, fault: FaultKind) {
+        self.state
+            .lock()
+            .expect("fake lock")
+            .conditional_write_faults
+            .push_back(fault);
+    }
+
     /// Insert bytes directly, bypassing fault injection (test fixture helper).
     pub fn insert_raw(&self, key: &ObjectKey, bytes: &[u8]) -> ContentDescriptor {
         let descriptor = ContentDescriptor::of(bytes);
-        self.state.lock().expect("fake lock").objects.insert(
+        let mut state = self.state.lock().expect("fake lock");
+        let version = allocate_version(&mut state).expect("fake version space exhausted");
+        state.objects.insert(
             key.clone(),
             StoredObject {
                 bytes: bytes.to_vec(),
                 digest: descriptor.digest,
+                version,
             },
         );
         descriptor
@@ -176,13 +209,69 @@ impl FakeObjectStore {
         self.state.lock().expect("fake lock").delete_calls
     }
 
+    /// Number of `read_versioned` calls so far.
+    #[must_use]
+    pub fn versioned_read_calls(&self) -> u64 {
+        self.state.lock().expect("fake lock").versioned_read_calls
+    }
+
+    /// Number of validated conditional-write attempts so far.
+    #[must_use]
+    pub fn conditional_write_calls(&self) -> u64 {
+        self.state
+            .lock()
+            .expect("fake lock")
+            .conditional_write_calls
+    }
+
     /// Reset the operation counters (test helper).
     pub fn reset_counters(&self) {
         let mut state = self.state.lock().expect("fake lock");
         state.put_calls = 0;
         state.get_calls = 0;
         state.delete_calls = 0;
+        state.versioned_read_calls = 0;
+        state.conditional_write_calls = 0;
     }
+}
+
+fn allocate_version(state: &mut State) -> Result<u64, ObjectStoreError> {
+    let version = state
+        .next_version
+        .checked_add(1)
+        .ok_or_else(|| ObjectStoreError::Backend {
+            detail: "fake storage version space exhausted".to_owned(),
+        })?;
+    state.next_version = version;
+    Ok(version)
+}
+
+fn validate_content(
+    expected: &ContentDescriptor,
+    body: &[u8],
+    limits: &TransferLimits,
+) -> Result<(), ObjectStoreError> {
+    let actual_length = body.len() as u64;
+    if actual_length != expected.length {
+        return Err(ObjectStoreError::LengthMismatch {
+            expected: expected.length,
+            actual: actual_length,
+        });
+    }
+    if actual_length > limits.max_bytes {
+        return Err(ObjectStoreError::LimitExceeded {
+            limit: limits.max_bytes,
+            requested: actual_length,
+        });
+    }
+    let actual_digest = ContentDigest::sha256_v1(body);
+    if actual_digest != expected.digest {
+        return Err(ObjectStoreError::IntegrityMismatch {
+            expected: expected.digest,
+            actual: actual_digest,
+        });
+    }
+    Ok(())
 }
 
 fn apply_put(
@@ -218,11 +307,13 @@ fn apply_put(
                     Err(ObjectStoreError::Conflict { key: key.clone() })
                 }
             } else {
+                let version = allocate_version(state)?;
                 state.objects.insert(
                     key.clone(),
                     StoredObject {
                         bytes: body.to_vec(),
                         digest: expected.digest,
+                        version,
                     },
                 );
                 Ok(PutOutcome::Created)
@@ -230,11 +321,13 @@ fn apply_put(
         }
         PutPrecondition::IfMatch(digest) => match state.objects.get(key) {
             Some(existing) if existing.digest == digest => {
+                let version = allocate_version(state)?;
                 state.objects.insert(
                     key.clone(),
                     StoredObject {
                         bytes: body.to_vec(),
                         digest: expected.digest,
+                        version,
                     },
                 );
                 Ok(PutOutcome::Created)
@@ -424,6 +517,211 @@ impl ObjectStore for FakeObjectStore {
             state.objects.remove(key);
             Ok(())
         }
+    }
+}
+
+fn apply_create(
+    state: &mut State,
+    key: &ObjectKey,
+    expected: &ContentDescriptor,
+    body: &[u8],
+) -> Result<(), ConditionalWriteError> {
+    if state.objects.contains_key(key) {
+        return Err(ConditionalWriteError::Conflict);
+    }
+    let version = allocate_version(state).map_err(ConditionalWriteError::Rejected)?;
+    state.objects.insert(
+        key.clone(),
+        StoredObject {
+            bytes: body.to_vec(),
+            digest: expected.digest,
+            version,
+        },
+    );
+    Ok(())
+}
+
+fn apply_compare_and_swap(
+    state: &mut State,
+    key: &ObjectKey,
+    expected_version: u64,
+    expected: &ContentDescriptor,
+    body: &[u8],
+) -> Result<(), ConditionalWriteError> {
+    match state.objects.get(key) {
+        Some(existing) if existing.version == expected_version => {}
+        _ => return Err(ConditionalWriteError::Conflict),
+    }
+    let version = allocate_version(state).map_err(ConditionalWriteError::Rejected)?;
+    state.objects.insert(
+        key.clone(),
+        StoredObject {
+            bytes: body.to_vec(),
+            digest: expected.digest,
+            version,
+        },
+    );
+    Ok(())
+}
+
+impl ConditionalObjectStore for FakeObjectStore {
+    async fn read_versioned(
+        &self,
+        key: &ObjectKey,
+        limits: &TransferLimits,
+    ) -> Result<VersionedObject, ObjectStoreError> {
+        if !self.capabilities.conditional_versioned_update {
+            return Err(ObjectStoreError::UnsupportedCapability {
+                capability: "conditional_versioned_update",
+            });
+        }
+        let limits = *limits;
+        let mut state = self.state.lock().expect("fake lock");
+        state.versioned_read_calls += 1;
+        let fault = state.conditional_read_faults.pop_front();
+        match fault {
+            Some(FaultKind::ReadInterrupt) => {
+                return Err(ObjectStoreError::Backend {
+                    detail: "injected versioned read interrupt".to_owned(),
+                });
+            }
+            Some(FaultKind::Timeout) => return Err(ObjectStoreError::Timeout),
+            Some(FaultKind::UnsupportedConditional) => {
+                return Err(ObjectStoreError::UnsupportedCapability {
+                    capability: "conditional_versioned_update",
+                });
+            }
+            _ => {}
+        }
+        let object = state
+            .objects
+            .get(key)
+            .ok_or_else(|| ObjectStoreError::NotFound { key: key.clone() })?;
+        if object.bytes.len() as u64 > limits.max_bytes {
+            return Err(ObjectStoreError::LimitExceeded {
+                limit: limits.max_bytes,
+                requested: object.bytes.len() as u64,
+            });
+        }
+        if matches!(fault, Some(FaultKind::CorruptRead)) {
+            return Err(ObjectStoreError::IntegrityMismatch {
+                expected: object.digest,
+                actual: ContentDigest::sha256_v1(b"fake-corrupt-versioned-read"),
+            });
+        }
+        Ok(VersionedObject {
+            bytes: object.bytes.clone(),
+            version: ObjectVersion::fake(&self.identity, key, object.version),
+        })
+    }
+
+    async fn create_if_absent(
+        &self,
+        key: &ObjectKey,
+        content: &ContentDescriptor,
+        body: &[u8],
+        limits: &TransferLimits,
+    ) -> Result<(), ConditionalWriteError> {
+        if !self.capabilities.conditional_versioned_update {
+            return Err(ConditionalWriteError::Rejected(
+                ObjectStoreError::UnsupportedCapability {
+                    capability: "conditional_versioned_update",
+                },
+            ));
+        }
+        validate_content(content, body, limits).map_err(ConditionalWriteError::Rejected)?;
+        let mut state = self.state.lock().expect("fake lock");
+        state.conditional_write_calls += 1;
+        let fault = state.conditional_write_faults.pop_front();
+        match fault {
+            Some(FaultKind::BeforeWrite | FaultKind::MidWrite) => {
+                return Err(ConditionalWriteError::Rejected(ObjectStoreError::Backend {
+                    detail: "injected conditional create failure".to_owned(),
+                }));
+            }
+            Some(FaultKind::Timeout) => {
+                return Err(ConditionalWriteError::OutcomeUnknown(
+                    ObjectStoreError::Timeout,
+                ));
+            }
+            Some(FaultKind::UnsupportedConditional) => {
+                return Err(ConditionalWriteError::Rejected(
+                    ObjectStoreError::UnsupportedCapability {
+                        capability: "conditional_versioned_update",
+                    },
+                ));
+            }
+            Some(FaultKind::AfterCommitBeforeAck) => {
+                return match apply_create(&mut state, key, content, body) {
+                    Ok(()) => Err(ConditionalWriteError::OutcomeUnknown(
+                        ObjectStoreError::Timeout,
+                    )),
+                    Err(error) => Err(error),
+                };
+            }
+            _ => {}
+        }
+        apply_create(&mut state, key, content, body)
+    }
+
+    async fn compare_and_swap(
+        &self,
+        key: &ObjectKey,
+        expected_version: &ObjectVersion,
+        content: &ContentDescriptor,
+        body: &[u8],
+        limits: &TransferLimits,
+    ) -> Result<(), ConditionalWriteError> {
+        if !self.capabilities.conditional_versioned_update {
+            return Err(ConditionalWriteError::Rejected(
+                ObjectStoreError::UnsupportedCapability {
+                    capability: "conditional_versioned_update",
+                },
+            ));
+        }
+        validate_content(content, body, limits).map_err(ConditionalWriteError::Rejected)?;
+        let Some((instance, token_key, token_version)) = expected_version.fake_parts() else {
+            return Err(ConditionalWriteError::Rejected(
+                ObjectStoreError::InvalidVersion { key: key.clone() },
+            ));
+        };
+        if instance != &self.identity || token_key != key {
+            return Err(ConditionalWriteError::Rejected(
+                ObjectStoreError::InvalidVersion { key: key.clone() },
+            ));
+        }
+        let mut state = self.state.lock().expect("fake lock");
+        state.conditional_write_calls += 1;
+        let fault = state.conditional_write_faults.pop_front();
+        match fault {
+            Some(FaultKind::BeforeWrite | FaultKind::MidWrite) => {
+                return Err(ConditionalWriteError::Rejected(ObjectStoreError::Backend {
+                    detail: "injected conditional swap failure".to_owned(),
+                }));
+            }
+            Some(FaultKind::Timeout) => {
+                return Err(ConditionalWriteError::OutcomeUnknown(
+                    ObjectStoreError::Timeout,
+                ));
+            }
+            Some(FaultKind::UnsupportedConditional) => {
+                return Err(ConditionalWriteError::Rejected(
+                    ObjectStoreError::UnsupportedCapability {
+                        capability: "conditional_versioned_update",
+                    },
+                ));
+            }
+            Some(FaultKind::AfterCommitBeforeAck) => {
+                return match apply_compare_and_swap(&mut state, key, token_version, content, body) {
+                    Ok(()) => Err(ConditionalWriteError::OutcomeUnknown(
+                        ObjectStoreError::Timeout,
+                    )),
+                    Err(error) => Err(error),
+                };
+            }
+            _ => {}
+        }
+        apply_compare_and_swap(&mut state, key, token_version, content, body)
     }
 }
 
@@ -689,5 +987,246 @@ mod tests {
         assert_eq!(store.get_calls(), 0);
         block_on(store.get(&key, None, &limits())).unwrap();
         assert_eq!(store.get_calls(), 1);
+    }
+
+    fn conditional_store() -> FakeObjectStore {
+        FakeObjectStore::new(
+            ObjectStoreCapabilities::IMMUTABLE_BASELINE
+                .with_conditional_replace(true)
+                .with_conditional_versioned_update(true),
+        )
+    }
+
+    fn read(store: &FakeObjectStore, key: &ObjectKey) -> VersionedObject {
+        block_on(store.read_versioned(key, &limits())).unwrap()
+    }
+
+    fn create(
+        store: &FakeObjectStore,
+        key: &ObjectKey,
+        body: &[u8],
+    ) -> Result<(), ConditionalWriteError> {
+        block_on(store.create_if_absent(key, &ContentDescriptor::of(body), body, &limits()))
+    }
+
+    fn swap(
+        store: &FakeObjectStore,
+        key: &ObjectKey,
+        version: &ObjectVersion,
+        body: &[u8],
+    ) -> Result<(), ConditionalWriteError> {
+        block_on(store.compare_and_swap(
+            key,
+            version,
+            &ContentDescriptor::of(body),
+            body,
+            &limits(),
+        ))
+    }
+
+    #[test]
+    fn conditional_capability_fails_closed() {
+        let store = FakeObjectStore::immutable();
+        let key = key("a/1");
+        let descriptor = ContentDescriptor::of(b"x");
+        assert!(matches!(
+            block_on(store.read_versioned(&key, &limits())).unwrap_err(),
+            ObjectStoreError::UnsupportedCapability {
+                capability: "conditional_versioned_update"
+            }
+        ));
+        assert!(matches!(
+            block_on(store.create_if_absent(&key, &descriptor, b"x", &limits())).unwrap_err(),
+            ConditionalWriteError::Rejected(ObjectStoreError::UnsupportedCapability {
+                capability: "conditional_versioned_update"
+            })
+        ));
+    }
+
+    #[test]
+    fn storage_version_changes_on_every_mutation() {
+        let store = conditional_store();
+        let key = key("a/1");
+        store.insert_raw(&key, b"rev-1");
+        let first = read(&store, &key);
+        assert_eq!(first.bytes, b"rev-1");
+
+        let mut state = store.state.lock().expect("fake lock");
+        state.next_version = state.next_version.max(1);
+        drop(state);
+        assert_eq!(
+            block_on(store.put(
+                &key,
+                &ContentDescriptor::of(b"rev-1"),
+                b"rev-1",
+                PutPrecondition::IfAbsent,
+                &limits()
+            ))
+            .unwrap(),
+            PutOutcome::AlreadyPresent
+        );
+        assert_eq!(read(&store, &key).version, first.version);
+
+        block_on(store.put(
+            &key,
+            &ContentDescriptor::of(b"rev-2"),
+            b"rev-2",
+            PutPrecondition::IfMatch(ContentDigest::sha256_v1(b"rev-1")),
+            &limits(),
+        ))
+        .unwrap();
+        let replaced = read(&store, &key);
+        assert_ne!(replaced.version, first.version);
+
+        block_on(store.delete(&key)).unwrap();
+        store.insert_raw(&key, b"rev-2");
+        let recreated = read(&store, &key);
+        assert_ne!(recreated.version, replaced.version);
+    }
+
+    #[test]
+    fn strict_create_rejects_identical_existing_bytes() {
+        let store = conditional_store();
+        let key = key("a/1");
+        create(&store, &key, b"rev-1").unwrap();
+        let observed = read(&store, &key);
+        assert!(matches!(
+            create(&store, &key, b"rev-1").unwrap_err(),
+            ConditionalWriteError::Conflict
+        ));
+        let after = read(&store, &key);
+        assert_eq!(after.bytes, observed.bytes);
+        assert_eq!(after.version, observed.version);
+    }
+
+    #[test]
+    fn compare_and_swap_requires_exact_instance_key_and_version() {
+        let store = conditional_store();
+        let other = conditional_store();
+        let primary = key("a/1");
+        let other_key = key("a/2");
+        create(&store, &primary, b"rev-1").unwrap();
+        create(&other, &primary, b"rev-1").unwrap();
+        create(&store, &other_key, b"rev-1").unwrap();
+        let token = read(&store, &primary).version;
+        let foreign_instance = read(&other, &primary).version;
+        let foreign_key = read(&store, &other_key).version;
+
+        for token in [&foreign_instance, &foreign_key] {
+            assert!(matches!(
+                swap(&store, &primary, token, b"rev-2").unwrap_err(),
+                ConditionalWriteError::Rejected(ObjectStoreError::InvalidVersion { .. })
+            ));
+        }
+        assert_eq!(read(&store, &primary).bytes, b"rev-1");
+
+        swap(&store, &primary, &token, b"rev-2").unwrap();
+        assert_eq!(read(&store, &primary).bytes, b"rev-2");
+        assert!(matches!(
+            swap(&store, &primary, &token, b"rev-3").unwrap_err(),
+            ConditionalWriteError::Conflict
+        ));
+        assert_eq!(read(&store, &primary).bytes, b"rev-2");
+    }
+
+    #[test]
+    fn compare_and_swap_absent_object_is_conflict() {
+        let store = conditional_store();
+        let key = key("a/1");
+        create(&store, &key, b"rev-1").unwrap();
+        let token = read(&store, &key).version;
+        block_on(store.delete(&key)).unwrap();
+        assert!(matches!(
+            swap(&store, &key, &token, b"rev-2").unwrap_err(),
+            ConditionalWriteError::Conflict
+        ));
+        assert!(!store.contains(&key));
+    }
+
+    #[test]
+    fn conditional_read_faults_return_no_token() {
+        let store = conditional_store();
+        let key = key("a/1");
+        store.insert_raw(&key, b"rev-1");
+        store.set_conditional_read_fault(FaultKind::CorruptRead);
+        assert!(matches!(
+            block_on(store.read_versioned(&key, &limits())).unwrap_err(),
+            ObjectStoreError::IntegrityMismatch { .. }
+        ));
+        store.set_conditional_read_fault(FaultKind::ReadInterrupt);
+        assert!(block_on(store.read_versioned(&key, &limits())).is_err());
+        assert!(matches!(
+            block_on(store.read_versioned(&key, &TransferLimits::new(2))).unwrap_err(),
+            ObjectStoreError::LimitExceeded { .. }
+        ));
+    }
+
+    #[test]
+    fn conditional_write_faults_distinguish_outcomes_without_retry() {
+        let store = conditional_store();
+        let key = key("a/1");
+        store.set_conditional_write_fault(FaultKind::BeforeWrite);
+        assert!(matches!(
+            create(&store, &key, b"rev-1").unwrap_err(),
+            ConditionalWriteError::Rejected(ObjectStoreError::Backend { .. })
+        ));
+        assert_eq!(store.conditional_write_calls(), 1);
+        assert!(!store.contains(&key));
+
+        store.set_conditional_write_fault(FaultKind::MidWrite);
+        assert!(matches!(
+            create(&store, &key, b"rev-1").unwrap_err(),
+            ConditionalWriteError::Rejected(ObjectStoreError::Backend { .. })
+        ));
+        assert!(!store.contains(&key));
+
+        store.set_conditional_write_fault(FaultKind::Timeout);
+        assert!(matches!(
+            create(&store, &key, b"rev-1").unwrap_err(),
+            ConditionalWriteError::OutcomeUnknown(ObjectStoreError::Timeout)
+        ));
+        assert!(!store.contains(&key));
+
+        store.set_conditional_write_fault(FaultKind::AfterCommitBeforeAck);
+        assert!(matches!(
+            create(&store, &key, b"rev-1").unwrap_err(),
+            ConditionalWriteError::OutcomeUnknown(ObjectStoreError::Timeout)
+        ));
+        assert_eq!(store.object(&key).unwrap(), b"rev-1");
+
+        let token = read(&store, &key).version;
+        store.set_conditional_write_fault(FaultKind::AfterCommitBeforeAck);
+        assert!(matches!(
+            swap(&store, &key, &token, b"rev-2").unwrap_err(),
+            ConditionalWriteError::OutcomeUnknown(ObjectStoreError::Timeout)
+        ));
+        assert_eq!(store.object(&key).unwrap(), b"rev-2");
+        assert_eq!(store.conditional_write_calls(), 5);
+    }
+
+    #[test]
+    fn version_exhaustion_rejects_without_mutation() {
+        let store = conditional_store();
+        let absent = key("a/absent");
+        let existing = key("a/existing");
+        store.insert_raw(&existing, b"rev-0");
+        let token = read(&store, &existing).version;
+        {
+            let mut state = store.state.lock().expect("fake lock");
+            state.next_version = u64::MAX;
+        }
+
+        let descriptor = ContentDescriptor::of(b"rev-1");
+        assert!(matches!(
+            block_on(store.create_if_absent(&absent, &descriptor, b"rev-1", &limits()))
+                .unwrap_err(),
+            ConditionalWriteError::Rejected(ObjectStoreError::Backend { .. })
+        ));
+        assert!(!store.contains(&absent));
+        assert!(matches!(
+            swap(&store, &existing, &token, b"rev-1").unwrap_err(),
+            ConditionalWriteError::Rejected(ObjectStoreError::Backend { .. })
+        ));
+        assert_eq!(store.object(&existing).unwrap(), b"rev-0");
     }
 }

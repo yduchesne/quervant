@@ -20,6 +20,12 @@ pub struct ObjectStoreCapabilities {
     /// Reserved for future manifest publication and writer fencing (PR 6/13);
     /// it is not permission to mutate immutable segment objects.
     pub conditional_replace: bool,
+    /// Coherent versioned reads plus strict create-if-absent and exact-token
+    /// compare-and-swap for mutable conditional-update objects.
+    ///
+    /// This is stronger than [`Self::conditional_replace`]; enabling the older
+    /// digest-based replacement path does not imply this capability.
+    pub conditional_versioned_update: bool,
     /// Provider guarantees read-after-write visibility.
     pub read_after_write: bool,
     /// Provider supports exact ranged reads.
@@ -35,6 +41,7 @@ impl ObjectStoreCapabilities {
     pub const NONE: Self = Self {
         atomic_create_if_absent: false,
         conditional_replace: false,
+        conditional_versioned_update: false,
         read_after_write: false,
         range_read: false,
         list: false,
@@ -44,6 +51,7 @@ impl ObjectStoreCapabilities {
     pub const IMMUTABLE_BASELINE: Self = Self {
         atomic_create_if_absent: true,
         conditional_replace: false,
+        conditional_versioned_update: false,
         read_after_write: true,
         range_read: true,
         list: false,
@@ -60,6 +68,13 @@ impl ObjectStoreCapabilities {
     #[must_use]
     pub const fn with_conditional_replace(mut self, value: bool) -> Self {
         self.conditional_replace = value;
+        self
+    }
+
+    /// Return these capabilities with conditional versioned update set.
+    #[must_use]
+    pub const fn with_conditional_versioned_update(mut self, value: bool) -> Self {
+        self.conditional_versioned_update = value;
         self
     }
 
@@ -103,6 +118,7 @@ mod tests {
         let caps = ObjectStoreCapabilities::IMMUTABLE_BASELINE;
         assert!(caps.atomic_create_if_absent);
         assert!(!caps.conditional_replace);
+        assert!(!caps.conditional_versioned_update);
         assert!(caps.read_after_write);
         assert!(caps.range_read);
         assert!(!caps.list);
@@ -113,11 +129,13 @@ mod tests {
         let caps = ObjectStoreCapabilities::NONE
             .with_atomic_create_if_absent(true)
             .with_conditional_replace(true)
+            .with_conditional_versioned_update(true)
             .with_read_after_write(true)
             .with_range_read(true)
             .with_list(true);
         assert!(caps.atomic_create_if_absent);
         assert!(caps.conditional_replace);
+        assert!(caps.conditional_versioned_update);
         assert!(caps.read_after_write);
         assert!(caps.range_read);
         assert!(caps.list);

@@ -32,6 +32,12 @@ pub enum ObjectStoreError {
         /// The key whose precondition failed.
         key: ObjectKey,
     },
+    /// A storage version token was produced by a different adapter namespace
+    /// or object key, or is otherwise unusable for the attempted operation.
+    InvalidVersion {
+        /// The key the token was attempted against.
+        key: ObjectKey,
+    },
     /// The adapter does not provide the required capability.
     UnsupportedCapability {
         /// Capability name, for diagnostics.
@@ -99,6 +105,7 @@ impl fmt::Display for ObjectStoreError {
             Self::NotFound { key } => write!(f, "object not found: {key}"),
             Self::Conflict { key } => write!(f, "object conflict: {key}"),
             Self::PreconditionFailed { key } => write!(f, "precondition failed: {key}"),
+            Self::InvalidVersion { key } => write!(f, "invalid object version for key: {key}"),
             Self::UnsupportedCapability { capability } => {
                 write!(f, "unsupported capability: {capability}")
             }
@@ -173,6 +180,7 @@ mod tests {
             ObjectStoreError::NotFound { key: key() },
             ObjectStoreError::Conflict { key: key() },
             ObjectStoreError::PreconditionFailed { key: key() },
+            ObjectStoreError::InvalidVersion { key: key() },
             ObjectStoreError::UnsupportedCapability {
                 capability: "range_read",
             },
