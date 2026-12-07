@@ -20,9 +20,9 @@ scaffold-only run as a passing RustFS integration test.
 
 | Field | Value |
 |---|---|
-| Image | `rustfs/rustfs:1.0.1` |
-| Digest | `sha256:1803faef57627e2d9c2e7d89d655d712ddded5389040054987163043fecb6a3c` |
-| Verified | Docker Hub tag metadata, 2026-10-12 |
+| Image | `rustfs/rustfs:1.0.7` |
+| Digest | `sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c` |
+| Verified | [Upstream 1.0.7 Docker image publishing job](https://github.com/rustfs/rustfs/actions/runs/45815256538/job/139893350710), 2026-11-26 |
 | S3 API | `http://127.0.0.1:9000` |
 | Console | `http://127.0.0.1:9001` |
 
@@ -30,6 +30,19 @@ Update the tag/digest only as an explicit, reviewed change. Rust's
 provider-neutral `ObjectStore` contract deliberately assumes **no** provider
 guarantee (conditional writes, listing consistency, read-after-write) until the
 production adapter measures it.
+
+`PRE-D04-B-RUSTFS` upgrades the reference provider from 1.0.1 to 1.0.7.
+The [1.0.7 condition-key implementation](https://github.com/rustfs/rustfs/blob/1.0.7/crates/policy/src/policy/function/key_name.rs)
+recognizes `s3:if-none-match` and `s3:if-match`. The earlier 1.0.1
+allowlist lacked these keys. The source change and verified image digest
+are not proof of policy enforcement in Quervant's fixture. Before merging
+this upgrade, rerun D04-A and the existing RustFS regressions and exercise
+real conditional-write authorization with a non-administrative principal.
+D04-B retains responsibility for the complete approved credential boundary.
+No architecture, Codegrinder roadmap or workflow-state change is implied.
+
+Previously recorded benchmark and acceptance results retain their original
+provider identities. New acceptance is against the 1.0.7 image above.
 
 ## Running
 

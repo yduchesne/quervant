@@ -5,11 +5,13 @@
 # topology, image pinning, credentials and cleanup are reproducible when PR 13
 # wires the production adapter in.
 #
-# The image is pinned by tag and digest (verified against Docker Hub on
-# 2026-10-12). Update the digest only as an explicit, reviewed change.
+# The image is pinned by tag and multi-platform manifest-list digest.
+# Verified against the upstream 1.0.7 Docker publishing job (2026-11-26):
+# https://github.com/rustfs/rustfs/actions/runs/45815256538/job/139893350710
+# Update the digest only as an explicit, reviewed change.
 services:
   rustfs:
-    image: rustfs/rustfs:1.0.1@sha256:1803faef57627e2d9c2e7d89d655d712ddded5389040054987163043fecb6a3c
+    image: rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c
     security_opt:
       - "no-new-privileges:true"
     ports:
