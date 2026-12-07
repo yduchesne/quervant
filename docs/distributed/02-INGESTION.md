@@ -4,7 +4,9 @@
 
 ## Path and ownership
 
-Client → stateless Indexing Coordinator → authoritative shard writer on Search Node → shard-local `quervant-core` mutation/commit → Publication Authority → ObjectStore pointer. Readers independently refresh from authoritative committed generations.
+Client → stateless Indexing Coordinator → authoritative shard writer on Search Node → shard-local `quervant-core` mutation/commit → Publication Authority → ObjectStore pointer.
+
+The [approved D04-F core preparation contract](D04-PUBLICATION-AUTHORITY.md#core-preparation-verification-and-local-materialization-d04-f-approved) uses a distinct externally authorized core writer with an explicit committed base and at most one pending candidate. Local commit and immutable upload do not establish DURABLE; only confirmed external authority publication does. Further mutation admission is blocked while awaiting confirmation, and unresolved/rejected candidates require authoritative recovery. Readers independently refresh from authoritative committed generations.
 
 Indexing Coordinator validates routing topology version, maps canonical stable routing key to a logical shard, groups bounded batches, applies backpressure and forwards to current writer incarnation. It never builds segments or mutates the publication pointer. Node churn must not reroute a document to a different logical shard.
 

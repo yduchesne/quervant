@@ -208,7 +208,7 @@ Use the underlying S3 API directly for negative authorization tests so that coop
 
 ### Sole pointer and generation representation (D04-C / D04-F)
 
-**Structural architecture, pointer representation and state-transition direction: approved.** The final byte-level codec specification, typed API/error contract, operational bootstrap admission, historical publication reconciliation and core preparation/hydration APIs remain to be settled.
+**Structural architecture, pointer representation and state-transition direction: approved.** The final byte-level codec specification, typed API/error contract, historical publication reconciliation and final detailed API contracts remain to be settled.
 
 #### One remote authority; preserve standalone core
 
@@ -309,11 +309,57 @@ All operational state-changing replacements require the exact observed revision/
 
 D04-C pure transition functions validate relationships and construct a proposed next pointer; they do not perform authorization or persistence. ValidatedGrant and ValidatedPublication are conceptual authorization inputs, not publicly constructible evidence of operational validation. The operational authority establishes caller/leader/grant/dependency validity, and the exact conditional ObjectStore write supplies serialization. Exact method signatures, error variants and idempotent no-op behavior must be agreed before execution.
 
-#### Local materialization and preparation boundary
+#### Core preparation, verification and local materialization (D04-F, approved)
 
-Keep the existing local core layout in disposable Search Node workspaces, including generation-only local manifest names and local CURRENT v1. Read/validate the distributed pointer, fetch its exact generation/digest-addressed manifest, verify and materialize its dependencies, write the manifest under the canonical local generation key, and construct local CURRENT last. Never treat local CURRENT as distributed authority. Preserve bounded core hydration, schema/format verification and cache/materialization semantics. D04-F owns the reusable preparation/materialization boundary, D05 owns actual shard bootstrap and writer/reader activation.
+Introduce a generic externally authorized publication mode in quervant-core, using a distinct ExternalPublicationWriter rather than a mode flag on RemoteIndexWriter. Neither the new core type nor its implementation depends on cluster identity, etcd, grants, ownership epochs, recovery generations or publication IDs. Standalone RemoteIndexWriter behavior, standalone CURRENT v1 and all existing binary data formats remain unchanged.
 
-Core may prepare a locally committed candidate but cannot advance authoritative remote state in distributed mode. Rejected or uncertain publication cannot be reused as a confirmed base for subsequent writes; preserve the existing terminal/recovery principle. D04-F must identify and eliminate distributed bypasses through existing remote writer, recovery or retry paths, without adding cluster dependencies to core.
+Extract and share private preparation, immutable upload, dependency verification and materialization primitives from the existing remote module. Do not duplicate indexing, mutation, segment construction or manifest encoding logic. The external writer cannot expose an unrestricted mutable underlying IndexWriter, write a remote CURRENT, perform an authority transition or discover an authoritative base by listing storage.
+
+Approved conceptual core-neutral types:
+
+```rust
+pub struct RemoteGeneration {
+    generation: u64,
+    manifest: ContentDescriptor,
+}
+
+pub enum RemoteBaseGeneration {
+    Empty,
+    Committed(RemoteGeneration),
+}
+
+pub enum PreparationOutcome {
+    NoChange,
+    Prepared(PreparedGeneration),
+}
+
+pub struct PreparedGeneration {
+    base: RemoteBaseGeneration,
+    candidate: RemoteGeneration,
+}
+```
+
+RemoteGeneration validates positive generation, nonzero manifest length and supported digest algorithm. Derive the immutable external manifest key from generation plus digest using the approved addressing convention; no arbitrary writer-supplied path. The prepared result identifies the exact base and candidate, not the bulk bytes or a trusted dependency inventory.
+
+ExternalPublicationWriter opens from an explicit caller-supplied Empty or exact Committed base. Distributed validates its authority pointer and ownership before selecting this base; missing remote authority must never be silently interpreted as Empty. Core verifies and materializes the exact selected descriptor. Preserve existing schema/analyzer/format validation, bounded transfers, aggregate resource admission, cache verification and disposable private workspace semantics.
+
+The conceptual writer API comprises open_from_base, prepare_commit, confirm_publication and close, with existing applicable mutation/flush/reader methods guarded by the external lifecycle. Precise signatures, type visibility, feature wiring and helper boundaries require detailed source-level planning.
+
+Writer lifecycle:
+
+- Usable: accepts ordinary core operations subject to existing contracts.
+- Awaiting publication: at most one locally committed candidate; block new mutations, further preparation and other operations that could reuse/advance an unconfirmed base.
+- Recovery required: after rejected, cancelled, unresolved or failed publication/preparation, discard or reopen from an externally validated authoritative base; do not reuse advanced unconfirmed local state.
+
+Once local commit advances, synchronously mark the writer non-usable before any subsequent await, preserving the existing cancellation-safe terminal-state principle. A dropped preparation future must not leave a usable advanced writer. NoChange does not produce a publication request or remote CAS, and must not transform unconfirmed mutations into durable ones. Preserve existing mutation replay semantics.
+
+The confirmation method matches the exact pending candidate generation and manifest descriptor. It is a local lifecycle transition, not independent evidence of remote durability or continued distributed write admission. Distributed must obtain authoritative confirmation and verify continued admission before reuse; no distributed DURABLE acknowledgment follows merely from local confirmation. Rejection, uncertainty or mismatch requires recovery rather than rebasing the local candidate onto a different authoritative generation.
+
+Expose a reusable read-only remote-generation verification operation accepting the explicit descriptor and bounded schema/transfer/format context. Publication Authority independently fetches the content-addressed manifest, validates its identity, schema, supported format and required references, and verifies all immutable dependencies. Do not trust a writer-supplied dependency list or success flag. This establishes integrity/format, not Byzantine correctness of document mutations.
+
+Extract reusable explicit-generation materialization: fetch the exact immutable manifest, verify schema/dependency bounds, materialize verified mutation state and segments through the existing cache/transfer path, write the manifest under the canonical local generation-only key, and construct local CURRENT v1 last. Standalone hydration reuses the same private mechanism after reading its existing remote CURRENT, preserving its behavior and addressing. Never upload the local CURRENT in external mode; no second remote pointer, alternate discovery or fallback to another generation.
+
+D04-F owns shared helper extraction, external writer preparation/confirmation and explicit-generation verification/materialization. D05 owns actual Search Node bootstrap, admission, activation and readiness. D04-F remains one PR initially, with three bounded implementation stages; split before handoff if detailed planning shows preparation and materialization are too large together. Required regression suites preserve standalone core and exercise exact candidate handling, two competing manifests, independent verification, bounded materialization, no-op behavior, cancellation, pending-state restrictions and absence of remote pointer mutation. No operational distributed publication is enabled in D04-F.
 
 #### Initialization
 
