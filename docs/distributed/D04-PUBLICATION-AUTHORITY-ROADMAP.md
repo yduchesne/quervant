@@ -1,0 +1,49 @@
+# D04 — Publication Authority implementation roadmap
+
+**Status:** nine-PR decomposition agreed; detailed architecture being settled in D04-ARCH. All implementation sub-PRs are PLANNED. This is a work-package roadmap, not an executable coding-agent plan or a claim of runtime readiness.
+
+## Objective
+
+Deliver D04's FP-002 fenced publication and writer grants through small, independently reviewable changes. The [D04 architecture working document](D04-PUBLICATION-AUTHORITY.md) owns detailed decisions and their reconciliation with the approved [safety protocols](06-SAFETY-PROTOCOLS.md). The [Distributed roadmap](ROADMAP.md) owns overall release scope.
+
+D03 and PRE-D04-TEST are merged. D04-ARCH is the prerequisite documentation-only PR. Each implementation PR is planned from fresh main, receives a self-contained detailed plan and is reviewed and merged before proceeding to its dependent PR. The sequence below is approved as the initial decomposition; further subdivision is preferable to overloading a coding-agent session.
+
+```text
+D04-ARCH
+  -> D04-A -> D04-B -> D04-C -> D04-D -> D04-E
+  -> D04-F -> D04-G -> D04-H -> D04-I
+  -> D05
+```
+
+The sequence is an operational delivery order, even when some components have fewer functional dependencies. No incomplete intermediate implementation may advertise or enable unsafe distributed writes.
+
+## Implementation PRs
+
+| ID | Dominant responsibility | Principal dependencies | Acceptance boundary |
+|---|---|---|---|
+| D04-A | ObjectStore conditional-update contract | D04-ARCH, existing ObjectStore | Rust conformance and real RustFS demonstrate exact conditional-update semantics, stale revision rejection, concurrency, read-after-write, ABA handling and ambiguity. STOP if required provider semantics cannot be established. |
+| D04-B | Storage credential isolation | D04-A | Actual RustFS authorization tests demonstrate that nodes can perform only authorized immutable operations and cannot update/delete the authoritative pointer or bypass dependency integrity. STOP if storage privilege separation is not enforceable. |
+| D04-C | Publication pointer and state machine | D04-A/B; approved pointer design | Typed authority record, strict codec and deterministic transition validation; Rust tests cover legal/illegal transitions, identity, monotonic counters, corruption and preservation of committed generation. No live grant allocation or operational publication. |
+| D04-D | Durable writer grant allocation | D03, D04-C | Fenced etcd allocation to the correct shard/node/incarnation/epoch/recovery generation; deterministic and real etcd tests cover concurrency, replay, stale leaders, replacement, ambiguous transactions and failover. No pointer mutation. |
+| D04-E | Ownership installation | D04-A–D | Authority validates grants and installs ownership through exact conditional update, preserving committed generation. Deterministic and real-storage tests cover competing installs, delayed grants, fresh-token bypass attempts and unknown outcomes. No writer activation. |
+| D04-F | Core publication preparation | D04-C/E contracts; existing core remote path | Separate preparation and verification of immutable dependencies from publication authorization. Resolve attempt manifest naming and prevent distributed CURRENT bypass. Existing standalone behavior and regressions remain intact; no cluster dependencies in core. |
+| D04-G | Fenced generation publication | D04-E/F | Typed PublishGeneration, exact owner/recovery/revision validation, dependency/protection checks and safe reconciliation. Tests cover takeover races, incomplete dependencies and lost acknowledgments. No destructive GC or public writer enablement before D04-H/I. |
+| D04-H | Recovery-generation barriers | D04-G | Privileged BeginRecovery/FinishRecovery primitives, operation binding, monotonic recovery generation, ambiguous update handling and post-barrier reads. Tests cover stale high-epoch grants and publications, concurrent controllers and resume. Full DR workflow stays in D14. |
+| D04-I | Integrated FP-002 scenarios | D04-A–H | Real etcd + RustFS composition of grant allocation, ownership installation, immutable preparation, publication, Coordinator failover, stale-writer rejection and recovery barriers. Confirm no bypass or false durable acknowledgment. All required component suites already pass; not a catch-all implementation PR. |
+
+No D04 sub-PR is an authorization to invent the design decisions identified in D04-ARCH. Precise API, format, scope and test-suite names will be set in its own approved plan after inspecting current main. Provider qualification is executable testing performed by the owning implementation PR, not a document-based assertion.
+
+## Workload and planning rules
+
+1. Keep one dominant responsibility per PR. Aim for about three to five coherent implementation stages and one principal coding-agent session. These are sizing heuristics, not acceptance limits.
+2. Author architecture decisions and exact contracts before handoff. If the plan still combines independently reviewable changes or is too large to retain in context, split the PR before implementation rather than accumulate fixup phases.
+3. Each PR introduces its own substantive tests alongside its code, including adverse cases and real-service tests for the boundary it owns. Use the PRE-D04-TEST Rust suites, reusable fixtures and thin Bash runners. Do not defer component correctness to D04-I.
+4. Use [the detailed authoring guide](../DETAILED_PR_PLAN_AUTHORING_GUIDE.md): explicit scope, dependencies, design constraints, actionable exceptions, commands and continuation authorization. Do not carry historical fixup documents forward as agent instructions.
+5. Review source and ordinary test/CI results; retain standard coverage and static-analysis gates. No acceptance manifest, qualification ledger, custom PASS markers, evidence-only commits, receipt collectors or qualification hashes. Fix a narrowly scoped defect and rerun affected tests; do not repeatedly rerun broad suites while implementation is unfinished.
+6. Complete the current PR, review and merge it, then plan the next against the resulting main. Stop on an unresolved safety invariant or actual provider limitation, not a routine checkpoint. Decisions outside an approved implementation plan return to the maintainer.
+
+## Boundaries and completion
+
+D04 owns installed writer authority, safe publication and the recovery-generation primitives required for FP-002. D05 owns actual shard lifecycle, cold bootstrap, verified reader readiness and writer activation; D06 owns distributed ingestion; D13 owns operational service orchestration; D14 owns full recovery, retention pins/claims and destructive-GC safety. Do not introduce a second publication mechanism for later graph/ontology work; coordinate shared core/manifest changes through the [integration roadmap](../INTEGRATION_ROADMAP.md).
+
+D04 is complete only after D04-A through D04-I have been individually accepted and merged, the integrated authority boundary is safe under the approved contracts and supported provider behavior, and applicable tests and CI pass. A passing standalone CAS test, a documentation approval or a successful unit suite alone does not establish distributed writer safety. If a required provider property remains unproven, keep the dependent operation disabled and obtain an architectural decision.
