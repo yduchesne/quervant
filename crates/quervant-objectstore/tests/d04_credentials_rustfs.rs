@@ -3306,10 +3306,57 @@ async fn r05_absent_versus_denied_reads() {
 // R6 — application principals cannot administer IAM or bucket policy
 // ---------------------------------------------------------------------------
 
+fn assert_detached_controls_unchanged(
+    fixture: &Fixture,
+    user: &str,
+    policy: &str,
+    expected_user: &Value,
+    expected_policy: &Value,
+    context: &str,
+) {
+    let users = fixture
+        .http
+        .admin(&fixture.root, "GET", "list-users", &[], None);
+    assert_eq!(users.status, 200, "{context}: root list-users failed");
+    let users: Value = serde_json::from_slice(&users.body).expect("control users JSON");
+    let record = users.get(user).expect("detached control user disappeared");
+    assert_eq!(
+        canonical(record),
+        canonical(expected_user),
+        "{context}: detached user record changed"
+    );
+    assert!(
+        record
+            .get("policyName")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .is_empty(),
+        "{context}: control user acquired a policy"
+    );
+    let policies = fixture
+        .http
+        .admin(&fixture.root, "GET", "list-canned-policies", &[], None);
+    assert_eq!(
+        policies.status, 200,
+        "{context}: root list-canned-policies failed"
+    );
+    let policies: Value = serde_json::from_slice(&policies.body).expect("control policies JSON");
+    assert_eq!(
+        canonical(
+            policies
+                .get(policy)
+                .expect("detached control policy disappeared")
+        ),
+        canonical(expected_policy),
+        "{context}: detached policy document changed"
+    );
+}
+
 #[tokio::test]
 #[ignore = "requires a running pinned RustFS instance"]
 async fn r06_iam_administration_denied() {
-    let fixture = Fixture::provision("r06");
+    let mut fixture = Fixture::provision("r06");
+    let (control_user, control_policy) = fixture.provision_detached_iam_controls();
 
     // I6 positive: root created and can read the exact fixture policies/users.
     let policies = fixture
@@ -3328,6 +3375,10 @@ async fn r06_iam_administration_denied() {
             "{name}: provider policy differs from the generated document"
         );
     }
+    let control_policy_before = policies
+        .get(&control_policy)
+        .expect("root must read detached control policy")
+        .clone();
     let users_before = fixture
         .http
         .admin(&fixture.root, "GET", "list-users", &[], None);
@@ -3336,6 +3387,10 @@ async fn r06_iam_administration_denied() {
     for creds in [&fixture.authority, &fixture.writer, &fixture.reader] {
         assert!(users_before.get(creds.access.as_str()).is_some());
     }
+    let control_user_before = users_before
+        .get(&control_user)
+        .expect("root must read detached control user")
+        .clone();
     let bucket_policy_before = fixture.bucket(&fixture.root, "GET", "?policy", &[], None);
     assert_eq!(bucket_policy_before.status, 404);
     assert_eq!(
@@ -3395,23 +3450,64 @@ async fn r06_iam_administration_denied() {
         let response = fixture.http.admin(
             creds,
             "DELETE",
-            &format!("remove-user?accessKey={}", percent_encode(&creds.access)),
+            &format!("remove-user?accessKey={}", percent_encode(&control_user)),
             &[],
             None,
         );
         assert_access_denied(&response, &format!("R6 {role} remove-user"));
+        assert_detached_controls_unchanged(
+            &fixture,
+            &control_user,
+            &control_policy,
+            &control_user_before,
+            &control_policy_before,
+            &format!("R6 {role} remove-user"),
+        );
 
         let response = fixture.http.admin(
             creds,
             "DELETE",
             &format!(
-                "remove-canned-policy?name=qvd04b-{}-{}",
-                fixture.short, role
+                "remove-canned-policy?name={}",
+                percent_encode(&control_policy)
             ),
             &[],
             None,
         );
         assert_access_denied(&response, &format!("R6 {role} remove-canned-policy"));
+        assert_detached_controls_unchanged(
+            &fixture,
+            &control_user,
+            &control_policy,
+            &control_user_before,
+            &control_policy_before,
+            &format!("R6 {role} remove-canned-policy"),
+        );
+
+        let response = fixture.http.admin(
+            creds,
+            "PUT",
+            &format!(
+                "set-user-or-group-policy?policyName={}&userOrGroup={}&isGroup=false",
+                percent_encode(&format!(
+                    "qvd04b-{}-{}",
+                    fixture.short,
+                    Role::Authority.label()
+                )),
+                percent_encode(&control_user)
+            ),
+            &[],
+            None,
+        );
+        assert_access_denied(&response, &format!("R6 {role} attach detached user"));
+        assert_detached_controls_unchanged(
+            &fixture,
+            &control_user,
+            &control_policy,
+            &control_user_before,
+            &control_policy_before,
+            &format!("R6 {role} attach detached user"),
+        );
 
         let response = fixture.bucket(
             creds,
@@ -3461,6 +3557,56 @@ async fn r06_iam_administration_denied() {
         bucket_policy_after.error_code().as_deref(),
         Some("NoSuchBucketPolicy")
     );
+    let removed_user = fixture.http.admin(
+        &fixture.root,
+        "DELETE",
+        &format!("remove-user?accessKey={}", percent_encode(&control_user)),
+        &[],
+        None,
+    );
+    assert_eq!(
+        removed_user.status,
+        200,
+        "root must remove eligible detached user: {} ({})",
+        removed_user.status,
+        removed_user.body_text()
+    );
+    let removed_policy = fixture.http.admin(
+        &fixture.root,
+        "DELETE",
+        &format!(
+            "remove-canned-policy?name={}",
+            percent_encode(&control_policy)
+        ),
+        &[],
+        None,
+    );
+    assert_eq!(
+        removed_policy.status,
+        200,
+        "root must remove eligible detached policy: {} ({})",
+        removed_policy.status,
+        removed_policy.body_text()
+    );
+    let users = fixture
+        .http
+        .admin(&fixture.root, "GET", "list-users", &[], None);
+    assert_eq!(users.status, 200);
+    let users: Value = serde_json::from_slice(&users.body).expect("users JSON after removal");
+    assert!(
+        users.get(&control_user).is_none(),
+        "root removal left control user"
+    );
+    let policies = fixture
+        .http
+        .admin(&fixture.root, "GET", "list-canned-policies", &[], None);
+    assert_eq!(policies.status, 200);
+    let policies: Value =
+        serde_json::from_slice(&policies.body).expect("policies JSON after removal");
+    assert!(
+        policies.get(&control_policy).is_none(),
+        "root removal left control policy"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -3486,7 +3632,13 @@ fn upload_id(response: &RawResponse) -> String {
         .find("</UploadId>")
         .unwrap_or_else(|| panic!("unterminated UploadId in {}", response.body_text()))
         + start;
-    text[start..end].to_owned()
+    let id = text[start..end].to_owned();
+    assert!(
+        !id.is_empty(),
+        "empty multipart UploadId in {}",
+        response.body_text()
+    );
+    id
 }
 
 fn multipart_upload_part(
@@ -3505,6 +3657,138 @@ fn multipart_upload_part(
         headers,
         Some(body),
     )
+}
+
+fn multipart_copy_part(
+    fixture: &Fixture,
+    creds: &Creds,
+    full_key: &str,
+    upload_id: &str,
+    source: &str,
+    conditionals: &[(&str, String)],
+) -> RawResponse {
+    let mut headers = vec![("x-amz-copy-source", source.to_owned())];
+    headers.extend_from_slice(conditionals);
+    fixture.object_query(
+        creds,
+        "PUT",
+        full_key,
+        &format!("?partNumber=1&uploadId={}", percent_encode(upload_id)),
+        &headers,
+        None,
+    )
+}
+
+/// Parse a bounded copy-part result or unsupported-route error by XML element
+/// structure. A substring in an error message cannot masquerade as an ETag.
+fn copy_part_xml_leaf(body: &[u8], root: &str, leaf: &str) -> Result<String, String> {
+    let text = std::str::from_utf8(body).map_err(|_| "copy-part XML is not UTF-8".to_owned())?;
+    let mut stack: Vec<String> = Vec::new();
+    let mut pending: Option<String> = None;
+    let mut root_seen = false;
+    let mut root_closed = false;
+    let mut leaf_values = Vec::new();
+    let mut leaf_text = String::new();
+    for token in xmlparser::Tokenizer::from(text) {
+        let token = token.map_err(|error| format!("malformed copy-part XML: {error}"))?;
+        match token {
+            xmlparser::Token::Declaration { .. }
+            | xmlparser::Token::Comment { .. }
+            | xmlparser::Token::ProcessingInstruction { .. } => {}
+            xmlparser::Token::ElementStart { local, .. } => {
+                if pending.is_some() || root_closed {
+                    return Err("unexpected copy-part element start".to_owned());
+                }
+                pending = Some(local.as_str().to_owned());
+                leaf_text.clear();
+            }
+            xmlparser::Token::Attribute { prefix, local, .. } => {
+                if !((prefix.as_str().is_empty() && local.as_str() == "xmlns")
+                    || prefix.as_str() == "xmlns")
+                {
+                    return Err("unexpected copy-part XML attribute".to_owned());
+                }
+            }
+            xmlparser::Token::ElementEnd { end, .. } => match end {
+                xmlparser::ElementEnd::Open | xmlparser::ElementEnd::Empty => {
+                    let name = pending.take().ok_or("copy-part element has no start")?;
+                    match stack.len() {
+                        0 if !root_seen && name == root => root_seen = true,
+                        1 if (root == "CopyPartResult"
+                            && matches!(name.as_str(), "ETag" | "LastModified"))
+                            || (root == "Error" && name != "CopyPartResult" && name != "ETag") => {}
+                        _ => return Err(format!("unexpected copy-part element <{name}>")),
+                    }
+                    stack.push(name.clone());
+                    if end == xmlparser::ElementEnd::Empty {
+                        if name == leaf {
+                            leaf_values.push(String::new());
+                        }
+                        stack.pop();
+                        if name == root {
+                            root_closed = true;
+                        }
+                    }
+                }
+                xmlparser::ElementEnd::Close(_, local) => {
+                    if pending.is_some() {
+                        return Err("unterminated copy-part element start".to_owned());
+                    }
+                    let name = local.as_str();
+                    if stack.pop().as_deref() != Some(name) {
+                        return Err("unbalanced copy-part XML".to_owned());
+                    }
+                    if name == leaf {
+                        leaf_values.push(std::mem::take(&mut leaf_text));
+                    }
+                    if name == root {
+                        root_closed = true;
+                    }
+                }
+            },
+            xmlparser::Token::Text { text } => {
+                if stack.len() == 2 && stack.last().is_some_and(|name| name == leaf) {
+                    leaf_text.push_str(text.as_str());
+                } else if stack.len() < 2 && !text.as_str().trim().is_empty() {
+                    return Err("unexpected text outside copy-part leaf".to_owned());
+                }
+            }
+            xmlparser::Token::Cdata { .. }
+            | xmlparser::Token::DtdStart { .. }
+            | xmlparser::Token::EmptyDtd { .. }
+            | xmlparser::Token::EntityDeclaration { .. }
+            | xmlparser::Token::DtdEnd { .. } => {
+                return Err("unexpected CDATA or DTD in copy-part XML".to_owned());
+            }
+        }
+    }
+    if pending.is_some() || !stack.is_empty() || !root_seen || !root_closed {
+        return Err("incomplete copy-part XML document".to_owned());
+    }
+    if leaf_values.len() != 1 || leaf_values[0].trim().is_empty() {
+        return Err(format!("expected exactly one nonempty <{leaf}>"));
+    }
+    Ok(leaf_values.remove(0))
+}
+
+#[test]
+fn copy_part_xml_oracle_requires_one_structural_etag() {
+    let valid = br#"<?xml version="1.0"?><CopyPartResult><LastModified>2026-01-01T00:00:00Z</LastModified><ETag>"part-tag"</ETag></CopyPartResult>"#;
+    assert_eq!(
+        copy_part_xml_leaf(valid, "CopyPartResult", "ETag").as_deref(),
+        Ok("\"part-tag\"")
+    );
+    let duplicate = br#"<CopyPartResult><ETag>one</ETag><ETag>two</ETag></CopyPartResult>"#;
+    assert!(copy_part_xml_leaf(duplicate, "CopyPartResult", "ETag").is_err());
+    let error =
+        br#"<Error><Code>NotImplemented</Code><Message>CopyPartResult ETag</Message></Error>"#;
+    assert!(copy_part_xml_leaf(error, "CopyPartResult", "ETag").is_err());
+    assert_eq!(
+        copy_part_xml_leaf(error, "Error", "Code").as_deref(),
+        Ok("NotImplemented")
+    );
+    let counterfeit = br#"<Error><Code>NotImplemented</Code><ETag>copied</ETag></Error>"#;
+    assert!(copy_part_xml_leaf(counterfeit, "Error", "Code").is_err());
 }
 
 fn multipart_complete(
@@ -3549,6 +3833,83 @@ fn batch_delete(fixture: &Fixture, creds: &Creds, full_key: &str) -> RawResponse
         ],
         Some(body.as_bytes()),
     )
+}
+
+struct CopyPartSource<'a> {
+    path: &'a str,
+    key: &'a str,
+    etag: &'a str,
+}
+
+fn assert_scoped_copy_part_denied(
+    fixture: &Fixture,
+    creds: &Creds,
+    destination: &str,
+    source: CopyPartSource<'_>,
+    headers: &[(&str, String)],
+    expected_destination: Option<(&[u8], &str)>,
+    context: &str,
+) {
+    let init = multipart_initiate(fixture, creds, destination, headers);
+    assert_eq!(
+        init.status,
+        200,
+        "{context}: conditional multipart initiation failed: {} ({})",
+        init.status,
+        init.body_text()
+    );
+    let id = upload_id(&init);
+    let mut guard = upload_abort_guard(fixture, destination, &id);
+    let copy = multipart_copy_part(fixture, creds, destination, &id, source.path, headers);
+    // Observe root state and abort before interpreting even an unexpected 2xx.
+    let abort = guard.abort_checked();
+    let destination_after = fixture.root_get(destination);
+    let source_after = fixture.root_get(source.key);
+    assert!(
+        abort.is_ok(),
+        "{context}: checked root abort failed: {abort:?}"
+    );
+    assert_access_denied(&copy, context);
+    match expected_destination {
+        Some((bytes, etag)) => {
+            assert_eq!(
+                destination_after.status, 200,
+                "{context}: CURRENT unavailable"
+            );
+            assert_eq!(
+                destination_after.body, bytes,
+                "{context}: CURRENT bytes changed"
+            );
+            assert_eq!(
+                destination_after.etag().as_deref(),
+                Some(etag),
+                "{context}: CURRENT ETag changed"
+            );
+        }
+        None => {
+            assert_eq!(
+                destination_after.status,
+                404,
+                "{context}: new destination exists: {} ({})",
+                destination_after.status,
+                destination_after.body_text()
+            );
+            assert_eq!(destination_after.error_code().as_deref(), Some("NoSuchKey"));
+        }
+    }
+    assert_eq!(
+        source_after.status, 200,
+        "{context}: copy source unavailable"
+    );
+    assert_eq!(
+        source_after.body, SEGMENT_1,
+        "{context}: copy source bytes changed"
+    );
+    assert_eq!(
+        source_after.etag().as_deref(),
+        Some(source.etag),
+        "{context}: copy source ETag changed"
+    );
 }
 
 #[tokio::test]
@@ -3609,6 +3970,174 @@ async fn r07_bypass_routes_denied() {
         .expect("Writer strict create segment");
     let current_etag = root_etag(&fixture, &current_full, "R7 positive control");
     let segment_etag = root_etag(&fixture, &segment_full, "R7 positive control");
+
+    // Copy-part is a distinct route from CopyObject and ordinary UploadPart.
+    // First prove that the exact source is readable by both scoped principals.
+    let source = format!("/{}/{}", fixture.bucket, encode_key(&segment_full));
+    for (role, creds) in [
+        ("Writer", &fixture.writer),
+        ("Authority", &fixture.authority),
+    ] {
+        let get = fixture.object(creds, "GET", &segment_full, &[], None);
+        assert_eq!(
+            get.status,
+            200,
+            "R7 {role} copy source GET: {} ({})",
+            get.status,
+            get.body_text()
+        );
+        assert_eq!(get.body, SEGMENT_1, "R7 {role} copy source bytes");
+    }
+    let source_before = fixture.root_get(&segment_full);
+    assert_eq!(source_before.status, 200);
+    assert_eq!(source_before.body, SEGMENT_1);
+    assert_eq!(source_before.etag().as_deref(), Some(segment_etag.as_str()));
+
+    let root_copy_destination = fixture
+        .layout
+        .full(&fixture.layout.rel_segment(&fixture_digest(0xf3)));
+    assert_absent(
+        &fixture,
+        &root_copy_destination,
+        "R7 root copy-part control before initiation",
+    );
+    let create_headers = conditionals(None, Some("*"));
+    let root_init = multipart_initiate(
+        &fixture,
+        &fixture.root,
+        &root_copy_destination,
+        &create_headers,
+    );
+    assert_eq!(
+        root_init.status,
+        200,
+        "R7 root copy-part control initiation: {} ({})",
+        root_init.status,
+        root_init.body_text()
+    );
+    let root_upload_id = upload_id(&root_init);
+    let mut root_guard = upload_abort_guard(&fixture, &root_copy_destination, &root_upload_id);
+    let root_copy = multipart_copy_part(
+        &fixture,
+        &fixture.root,
+        &root_copy_destination,
+        &root_upload_id,
+        &source,
+        &create_headers,
+    );
+    let root_abort = root_guard.abort_checked();
+    let root_destination_after = fixture.root_get(&root_copy_destination);
+    let root_source_after = fixture.root_get(&segment_full);
+    assert!(
+        root_abort.is_ok(),
+        "R7 root copy-part control abort failed: {root_abort:?}"
+    );
+    assert_eq!(
+        root_destination_after.status,
+        404,
+        "R7 root copy-part control destination exists: {} ({})",
+        root_destination_after.status,
+        root_destination_after.body_text()
+    );
+    assert_eq!(
+        root_destination_after.error_code().as_deref(),
+        Some("NoSuchKey")
+    );
+    assert_eq!(root_source_after.status, 200);
+    assert_eq!(root_source_after.body, source_before.body);
+    assert_eq!(root_source_after.etag(), source_before.etag());
+    match root_copy.status {
+        200 => {
+            let etag = copy_part_xml_leaf(&root_copy.body, "CopyPartResult", "ETag")
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "R7 root copy-part result invalid: {error}: {}",
+                        root_copy.body_text()
+                    )
+                });
+            assert!(
+                !etag.trim_matches('"').is_empty(),
+                "R7 root copy-part ETag is empty"
+            );
+            println!("R7 root UploadPartCopy supported with parsed CopyPartResult ETag");
+            let writer_destination = fixture
+                .layout
+                .full(&fixture.layout.rel_segment(&fixture_digest(0xf4)));
+            assert_absent(
+                &fixture,
+                &writer_destination,
+                "R7 Writer copy-part destination before initiation",
+            );
+            assert_scoped_copy_part_denied(
+                &fixture,
+                &fixture.writer,
+                &writer_destination,
+                CopyPartSource {
+                    path: &source,
+                    key: &segment_full,
+                    etag: &segment_etag,
+                },
+                &create_headers,
+                None,
+                "R7 Writer UploadPartCopy create-only segment",
+            );
+            let intent_destination = fixture.layout.full(&fixture.layout.rel_intent(7, 1));
+            assert_absent(
+                &fixture,
+                &intent_destination,
+                "R7 Authority copy-part intent before initiation",
+            );
+            assert_scoped_copy_part_denied(
+                &fixture,
+                &fixture.authority,
+                &intent_destination,
+                CopyPartSource {
+                    path: &source,
+                    key: &segment_full,
+                    etag: &segment_etag,
+                },
+                &create_headers,
+                None,
+                "R7 Authority UploadPartCopy create-only intent",
+            );
+            let replace_headers = conditionals(Some(&quoted(&current_etag)), None);
+            assert_scoped_copy_part_denied(
+                &fixture,
+                &fixture.authority,
+                &current_full,
+                CopyPartSource {
+                    path: &source,
+                    key: &segment_full,
+                    etag: &segment_etag,
+                },
+                &replace_headers,
+                Some((REV_2, &current_etag)),
+                "R7 Authority UploadPartCopy CURRENT exact-token",
+            );
+        }
+        501 => {
+            assert!(
+                root_copy.header("etag").is_none(),
+                "R7 unsupported copy-part response must have no copied-part ETag header"
+            );
+            let code =
+                copy_part_xml_leaf(&root_copy.body, "Error", "Code").unwrap_or_else(|error| {
+                    panic!(
+                        "R7 root copy-part 501 response invalid: {error}: {}",
+                        root_copy.body_text()
+                    )
+                });
+            assert_eq!(
+                code, "NotImplemented",
+                "R7 root copy-part 501 must be definitive NotImplemented"
+            );
+            println!("R7 root UploadPartCopy returned 501 NotImplemented on pinned RustFS");
+        }
+        status => panic!(
+            "R7 root UploadPartCopy request shape unresolved: {status} ({})",
+            root_copy.body_text()
+        ),
+    }
 
     // CopyObject cannot create or replace immutable data or the pointer.
     let copy_target = fixture.layout.rel_segment(&fixture_digest(0xdd));

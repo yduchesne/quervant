@@ -13,6 +13,7 @@
 # Usage:
 #   tests/rustfs/run-d04.sh                    complete D04 acceptance
 #   tests/rustfs/run-d04.sh --credential-smoke D04-B r01 only (development)
+#   tests/rustfs/run-d04.sh --credential-boundary-smoke D04-B R6 then R7
 set -euo pipefail
 
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -20,6 +21,8 @@ readonly COMPOSE_FILE="${SCRIPT_DIR}/compose.yaml"
 readonly CONDITIONAL_TARGET="d04_conditional_rustfs"
 readonly CREDENTIAL_TARGET="d04_credentials_rustfs"
 readonly SMOKE_FILTER="r01_authority_pointer_and_absence"
+readonly IAM_FILTER="r06_iam_administration_denied"
+readonly BYPASS_FILTER="r07_bypass_routes_denied"
 
 log() { printf '[rustfs-d04] %s\n' "$*"; }
 fail() {
@@ -27,6 +30,9 @@ fail() {
   exit 1
 }
 
+if [[ "$#" -gt 1 ]]; then
+  fail "usage: $0 [--credential-smoke|--credential-boundary-smoke]"
+fi
 case "${1:-}" in
   "")
     mode="full"
@@ -34,8 +40,11 @@ case "${1:-}" in
   --credential-smoke)
     mode="credential-smoke"
     ;;
+  --credential-boundary-smoke)
+    mode="credential-boundary-smoke"
+    ;;
   *)
-    fail "usage: $0 [--credential-smoke]"
+    fail "usage: $0 [--credential-smoke|--credential-boundary-smoke]"
     ;;
 esac
 
@@ -166,6 +175,17 @@ if [[ "$mode" == "credential-smoke" ]]; then
     fail "${CREDENTIAL_TARGET} ${SMOKE_FILTER} failed"
   fi
   log "D04-B credential smoke passed"
+  exit 0
+fi
+
+if [[ "$mode" == "credential-boundary-smoke" ]]; then
+  if ! run_target "$CREDENTIAL_TARGET" --exact "$IAM_FILTER"; then
+    fail "${CREDENTIAL_TARGET} ${IAM_FILTER} failed"
+  fi
+  if ! run_target "$CREDENTIAL_TARGET" --exact "$BYPASS_FILTER"; then
+    fail "${CREDENTIAL_TARGET} ${BYPASS_FILTER} failed"
+  fi
+  log "D04-B credential boundary smoke passed"
   exit 0
 fi
 

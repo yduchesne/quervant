@@ -366,6 +366,65 @@ class StandardWorkflowContractTests(unittest.TestCase):
         )
         self.assertEqual(checked.returncode, 0, checked.stderr)
 
+    def test_d04_boundary_smoke_routes_exact_tests_and_propagates_failure(self) -> None:
+        runner = ROOT / "tests" / "rustfs" / "run-d04.sh"
+        source = (ROOT / "crates" / "quervant-objectstore" / "tests" / "d04_credentials_rustfs.rs").read_text(encoding="utf-8")
+        filters = ("r06_iam_administration_denied", "r07_bypass_routes_denied")
+        for name in filters:
+            self.assertRegex(
+                source,
+                rf'(?m)^#\[ignore = "requires a running pinned RustFS instance"\]\nasync fn {name}\(\)',
+            )
+        with tempfile.TemporaryDirectory() as scratch:
+            bin_dir = Path(scratch) / "bin"
+            bin_dir.mkdir()
+            curl = bin_dir / "curl"
+            curl.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            curl.chmod(0o755)
+            cargo = bin_dir / "cargo"
+            cargo.write_text(
+                "#!/usr/bin/env bash\n"
+                'printf "%s\\n" "$*" >> "$QA_CARGO_LOG"\n'
+                'if [[ "${QA_FAIL_SECOND:-0}" == 1 && "$*" == *r07_bypass_routes_denied* ]]; then exit 42; fi\n'
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            cargo.chmod(0o755)
+            env = os.environ.copy()
+            env.update({
+                "PATH": f"{bin_dir}{os.pathsep}{env.get('PATH', '')}",
+                "QUERVANT_RUSTFS_ENDPOINT": "http://127.0.0.1:9000",
+                "QUERVANT_RUSTFS_REGION": "us-east-1",
+                "QUERVANT_RUSTFS_BUCKET": "qa-disposable",
+                "QUERVANT_RUSTFS_ACCESS_KEY": "qa-root",
+                "QUERVANT_RUSTFS_SECRET_KEY": "qa-secret",
+            })
+            expected = [
+                f"test --locked -p quervant-objectstore --features s3 --test d04_credentials_rustfs -- --ignored --test-threads=1 --exact {name}"
+                for name in filters
+            ]
+            for fail_second in ("0", "1"):
+                log = Path(scratch) / f"cargo-{fail_second}.log"
+                env["QA_CARGO_LOG"] = str(log)
+                env["QA_FAIL_SECOND"] = fail_second
+                result = subprocess.run(
+                    ["bash", str(runner), "--credential-boundary-smoke"],
+                    cwd=ROOT, env=env, capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(log.read_text(encoding="utf-8").splitlines(), expected)
+                if fail_second == "0":
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertNotIn("credential boundary smoke passed", result.stdout)
+            for invalid in (("--credential-boundary-smoke", "extra"), ("--unknown",)):
+                rejected = subprocess.run(
+                    ["bash", str(runner), *invalid], cwd=ROOT, env=env,
+                    capture_output=True, text=True, timeout=30,
+                )
+                self.assertNotEqual(rejected.returncode, 0)
+                self.assertIn("usage:", rejected.stderr)
+
     def test_d04_owned_fixture_startup_failure_is_credential_free(self) -> None:
         runner = ROOT / "tests" / "rustfs" / "run-d04.sh"
         with tempfile.TemporaryDirectory() as scratch:

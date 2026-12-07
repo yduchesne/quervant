@@ -55,6 +55,9 @@ bash tests/rustfs/run-d04.sh
 
 # Focused D04-B development run (R1 only) with the same service setup.
 bash tests/rustfs/run-d04.sh --credential-smoke
+
+# Focused D04-B IAM and bypass boundaries (R6 then R7, exact tests).
+bash tests/rustfs/run-d04.sh --credential-boundary-smoke
 ```
 
 It preserves the five-variable all-or-none `QUERVANT_RUSTFS_*` external-service
@@ -69,7 +72,7 @@ startup reports only a fixed credential-free error. Missing infrastructure or a
 failed test is still a non-zero failure.
 
 D04-B's `d04_credentials_rustfs` target provisions one disposable bucket, a
-second owned probe bucket, three unique IAM users and three uniquely named
+second owned probe bucket, three unique application IAM users and three uniquely named
 identity policies (Publication Authority, Writer, Reader) through the
 `/rustfs/admin/v3` API. Fixture names and identities and the three IAM secrets
 are fresh OS-random 128-bit draws; the scratch directory is created owner-only
@@ -81,8 +84,10 @@ manifests/segments/state; Reader reads CURRENT and data. No policy grants
 `ListBucket`, deletion, copy, version, tagging, ACL, bucket policy, IAM, STS or
 admin actions. Every permitted write requires an absent `x-amz-copy-source` and
 the create-only `If-None-Match` condition (Authority may also use exact-token
-`If-Match` on CURRENT). The suite removes only the owned users, policies and
-buckets. Root credentials are fixture-only.
+`If-Match` on CURRENT). R6 additionally creates one detached enabled user and
+one single-action control policy as eligible deletion targets; root removes
+both after direct scoped denials and verifies their absence. The suite removes
+only owned users, policies and buckets. Root credentials are fixture-only.
 
 Negative probes use signed raw S3 requests (`curl --aws-sigv4`) so a cooperative
 adapter cannot hide a provider-policy defect; allowed operations use the
@@ -91,7 +96,12 @@ and intent/history, Writer/Reader strict creation of absent metadata, full-key
 batch deletion, multipart stale/unconditional completion for metadata and
 CURRENT, raw Authority `If-Match: *` replacement plus quoted-wildcard, empty,
 weak, unquoted, comma-separated and internally quoted condition variants, and
-encoded/traversal paths built from the full canonical segment filename. The Writer batch delete must be
+encoded/traversal paths built from the full canonical segment filename. R7 also
+checks `UploadPartCopy` with the exact readable source and a checked root
+request-shape control. A root `200` with a parsed `CopyPartResult` ETag requires
+direct `403 AccessDenied` on Writer segment, Authority intent and Authority
+exact-token CURRENT copy-part requests; definitive root `501 NotImplemented`
+records only an unavailable route on the pinned provider. The Writer batch delete must be
 answered with HTTP 200 and exactly one parsed per-key `AccessDenied` naming the
 exact full key with no `Deleted` entry; a root-only one-key control on a separate
 disposable key returns HTTP 200 with that key in `Deleted` and root `NoSuchKey`.
@@ -117,7 +127,8 @@ internally quoted forms are excluded. Against the pinned provider, R1 observed
 HTTP 403 `AccessDenied` for every excluded form, wildcard multipart initiation,
 wildcard completion from a valid-token upload and comma-list completion, while
 exact quoted tokens still create/CAS CURRENT and initiate/upload multipart
-parts; R1–R7 and the full runner pass. Duplicate `If-Match` fields were rejected
+parts; the prior R1–R7 and full runner passed before the detached IAM and
+copy-part oracles were added, which require a fresh real-provider run. Duplicate `If-Match` fields were rejected
 with HTTP 403 `SignatureDoesNotMatch` before IAM evaluation, so that duplicate
 probe is fail-closed evidence only and is not counted as IAM proof. HTTP wildcard
 semantics remain in the provider but are excluded by the scoped policy for the

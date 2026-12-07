@@ -648,6 +648,107 @@ pub struct Fixture {
 }
 
 impl Fixture {
+    /// Create eligible, detached IAM removal targets for the R6 provider oracle.
+    /// The cleanup guard owns them as soon as each root creation succeeds.
+    pub fn provision_detached_iam_controls(&mut self) -> (String, String) {
+        let user = format!("qvt{}", self.short);
+        let policy = format!("qvd04b-{}-control", self.short);
+        let users = self.http.admin(&self.root, "GET", "list-users", &[], None);
+        assert_eq!(
+            users.status, 200,
+            "root must list users before control creation"
+        );
+        let users: Value = serde_json::from_slice(&users.body).expect("control users JSON");
+        assert!(users.get(&user).is_none(), "control user already exists");
+        let policies = self
+            .http
+            .admin(&self.root, "GET", "list-canned-policies", &[], None);
+        assert_eq!(
+            policies.status, 200,
+            "root must list policies before control creation"
+        );
+        let policies: Value =
+            serde_json::from_slice(&policies.body).expect("control policies JSON");
+        assert!(
+            policies.get(&policy).is_none(),
+            "control policy already exists"
+        );
+
+        let document = serde_json::json!({
+            "Version": "2012-10-17",
+            "Statement": [{
+                "Effect": "Allow",
+                "Action": ["s3:GetObject"],
+                "Resource": [self.layout.arn_object(&self.layout.rel_current())]
+            }]
+        });
+        let created = self.http.admin(
+            &self.root,
+            "PUT",
+            &format!("add-canned-policy?name={}", percent_encode(&policy)),
+            &[("Content-Type", "application/json".to_owned())],
+            Some(document.to_string().as_bytes()),
+        );
+        assert_eq!(
+            created.status,
+            200,
+            "root must create detached control policy: {} ({})",
+            created.status,
+            created.body_text()
+        );
+        self.cleanup.policies.push(policy.clone());
+
+        let user_body = serde_json::json!({
+            "secretKey": random_hex::<16>("detached control IAM secret"),
+            "status": "enabled"
+        });
+        let created = self.http.admin(
+            &self.root,
+            "PUT",
+            &format!("add-user?accessKey={}", percent_encode(&user)),
+            &[("Content-Type", "application/json".to_owned())],
+            Some(user_body.to_string().as_bytes()),
+        );
+        assert_eq!(
+            created.status, 200,
+            "root must create detached control user: {}",
+            created.status
+        );
+        self.cleanup.users.push(user.clone());
+
+        let users = self.http.admin(&self.root, "GET", "list-users", &[], None);
+        assert_eq!(users.status, 200, "root must list created control user");
+        let users: Value = serde_json::from_slice(&users.body).expect("created users JSON");
+        let record = users.get(&user).expect("detached control user missing");
+        assert_eq!(
+            record.get("status").and_then(Value::as_str),
+            Some("enabled")
+        );
+        assert!(
+            record
+                .get("policyName")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .is_empty(),
+            "control user must have no attached policy"
+        );
+        let policies = self
+            .http
+            .admin(&self.root, "GET", "list-canned-policies", &[], None);
+        assert_eq!(
+            policies.status, 200,
+            "root must list created control policy"
+        );
+        let policies: Value =
+            serde_json::from_slice(&policies.body).expect("created policies JSON");
+        assert_eq!(
+            normalized_policy(policies.get(&policy).expect("control policy missing")),
+            normalized_policy(&document),
+            "installed control policy differs from exact GetObject document"
+        );
+        (user, policy)
+    }
+
     /// Provision the disposable bucket, IAM users and policies.
     ///
     /// # Panics
