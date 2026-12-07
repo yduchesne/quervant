@@ -17,6 +17,7 @@ use quervant_objectstore::{
     S3Config, S3ObjectStore, TransferLimits, rustfs_reference_capabilities,
 };
 use support::{Fault, Proxy, Rule};
+use tokio::sync::Barrier;
 
 const REV_1: &[u8] = b"d04-a revision 000001";
 const REV_2: &[u8] = b"d04-a revision 000002";
@@ -189,8 +190,10 @@ async fn r01_versioned_read_uses_one_get_and_no_head() {
     proxy.stop().await;
 }
 
-// R2: tokens are bound to the provider namespace and full key; stale tokens
-// cannot replace a newer image.
+// R2: tokens are bound to the provider endpoint, region, bucket, full prefix
+// and key; stale tokens cannot replace a newer image. Every store used for the
+// assertions reaches RustFS through the *same* proxy endpoint, so only the key
+// or the prefix differs in the two negative cases.
 #[tokio::test]
 #[ignore = "requires a running pinned RustFS instance"]
 async fn r02_tokens_are_namespace_and_key_bound_and_stale_tokens_fail() {
@@ -207,41 +210,63 @@ async fn r02_tokens_are_namespace_and_key_bound_and_stale_tokens_fail() {
     create(&direct_a, &primary, REV_1).await.unwrap();
     create(&direct_a, &sibling, REV_1).await.unwrap();
     create(&direct_b, &primary, REV_1).await.unwrap();
-    let token = read(&direct_a, &primary).await.version;
 
-    let wrong_key_store = proxy_store(&env, &proxy.endpoint, &prefix_a);
+    // Both proxy stores share endpoint, region, bucket and credentials; only
+    // the logical prefix differs. The token is obtained through the very same
+    // proxy endpoint that later performs every conditional write.
+    let store_a = proxy_store(&env, &proxy.endpoint, &prefix_a);
+    let store_b = proxy_store(&env, &proxy.endpoint, &prefix_b);
+
+    // Fresh unique keys: no conditional PUT may have reached the provider yet.
+    assert_eq!(proxy.observed("PUT", primary.as_str()), 0);
+    assert_eq!(proxy.observed("PUT", sibling.as_str()), 0);
+
+    let token = read(&store_a, &primary).await.version;
+    assert_eq!(proxy.observed("PUT", primary.as_str()), 0);
+
+    // Wrong key within the same namespace: rejected before any request I/O.
+    // All three objects hold identical `REV_1` bytes, so a token bound only to
+    // an ETag (or to a truncated key) would still be accepted here; the
+    // rejection can only come from full-key binding.
     assert!(matches!(
-        swap(&wrong_key_store, &sibling, &token, REV_2)
-            .await
-            .unwrap_err(),
+        swap(&store_a, &sibling, &token, REV_2).await.unwrap_err(),
         ConditionalWriteError::Rejected(ObjectStoreError::InvalidVersion { .. })
     ));
     assert_eq!(proxy.observed("PUT", sibling.as_str()), 0);
 
-    let wrong_namespace_store = proxy_store(&env, &proxy.endpoint, &prefix_b);
+    // Wrong prefix with the same key and the same proxy endpoint: rejected.
+    // Only the logical prefix differs, so this proves the namespace is part of
+    // the token identity rather than being implied by the endpoint.
     assert!(matches!(
-        swap(&wrong_namespace_store, &primary, &token, REV_2)
-            .await
-            .unwrap_err(),
+        swap(&store_b, &primary, &token, REV_2).await.unwrap_err(),
         ConditionalWriteError::Rejected(ObjectStoreError::InvalidVersion { .. })
     ));
     assert_eq!(proxy.observed("PUT", primary.as_str()), 0);
 
-    swap(&direct_a, &primary, &token, REV_2).await.unwrap();
+    // The untampered token still works through the original prefix-A store.
+    swap(&store_a, &primary, &token, REV_2).await.unwrap();
+    assert_eq!(proxy.observed("PUT", primary.as_str()), 1);
     assert_eq!(read(&direct_a, &primary).await.bytes, REV_2);
+
+    // Replaying the original token is a definitive conflict, not a rewrite.
     assert!(matches!(
-        swap(&direct_a, &primary, &token, REV_3).await.unwrap_err(),
+        swap(&store_a, &primary, &token, REV_3).await.unwrap_err(),
         ConditionalWriteError::Conflict
     ));
+    assert_eq!(proxy.observed("PUT", primary.as_str()), 2);
     assert_eq!(read(&direct_a, &primary).await.bytes, REV_2);
+
+    // The identically named object in the other prefix is untouched.
+    assert_eq!(read(&direct_b, &primary).await.bytes, REV_1);
     proxy.stop().await;
 }
 
-// R3: strict create succeeds once and treats identical existing bytes as a
-// conflict without reading them back.
-#[tokio::test]
+// R3: strict create has exactly one confirmed winner and conflicts on
+// identical existing bytes without reading them back, both for a sequential
+// duplicate and for two independent clients racing on a fresh key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a running pinned RustFS instance"]
-async fn r03_strict_create_conflicts_on_identical_existing_bytes() {
+async fn r03_strict_create_has_one_winner_sequentially_and_under_contention() {
     let env = require_env();
     let (host, port) = parse_host_port(&env.endpoint);
     let proxy = Proxy::start(&host, port).await;
@@ -249,6 +274,7 @@ async fn r03_strict_create_conflicts_on_identical_existing_bytes() {
     let direct = direct_store(&env, &prefix).await;
     let key = object_key("strict");
 
+    // Sequential duplicate: the second create conflicts, with no fallback read.
     let store = proxy_store(&env, &proxy.endpoint, &prefix);
     create(&store, &key, REV_1).await.unwrap();
     assert!(matches!(
@@ -258,27 +284,80 @@ async fn r03_strict_create_conflicts_on_identical_existing_bytes() {
     assert_eq!(proxy.observed("PUT", key.as_str()), 2);
     assert_eq!(proxy.observed("GET", key.as_str()), 0);
     assert_eq!(read(&direct, &key).await.bytes, REV_1);
+
+    // Competing strict creates on a fresh key with two independent clients that
+    // target the same authoritative endpoint and prefix.
+    let race_key = object_key("strict-race");
+    let left_store =
+        S3ObjectStore::new(config(&env, &env.endpoint, &prefix)).expect("valid config");
+    let right_store =
+        S3ObjectStore::new(config(&env, &env.endpoint, &prefix)).expect("valid config");
+    let barrier = Arc::new(Barrier::new(3));
+
+    let left = {
+        let barrier = Arc::clone(&barrier);
+        let key = race_key.clone();
+        tokio::spawn(async move {
+            barrier.wait().await;
+            create(&left_store, &key, REV_2).await
+        })
+    };
+    let right = {
+        let barrier = Arc::clone(&barrier);
+        let key = race_key.clone();
+        tokio::spawn(async move {
+            barrier.wait().await;
+            create(&right_store, &key, REV_3).await
+        })
+    };
+    barrier.wait().await;
+    let (left, right) = tokio::join!(left, right);
+    let left = left.expect("left worker joined");
+    let right = right.expect("right worker joined");
+
+    let winner_body = match (&left, &right) {
+        (Ok(()), Err(ConditionalWriteError::Conflict)) => REV_2,
+        (Err(ConditionalWriteError::Conflict), Ok(())) => REV_3,
+        _ => panic!(
+            "competing strict creates require exactly one winner and one conflict, got {left:?} / {right:?}"
+        ),
+    };
+
+    // The authoritative image is the winner's body and no later write follows.
+    assert_eq!(read(&direct, &race_key).await.bytes, winner_body);
     proxy.stop().await;
 }
 
-// R4: real two-writer contention has at most one confirmed winner, and a stale
-// original token can never install an older image after a newer one commits.
+// R4: competing exact-token replacements have exactly one confirmed winner and
+// one definitive conflict. The winner's revision-bearing body is read back
+// authoritatively before any later write, and a stale original token can never
+// install an older image after a newer one commits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a running pinned RustFS instance"]
-async fn r04_real_contention_and_stale_token_rejection() {
+async fn r04_real_contention_has_one_winner_and_rejects_stale_tokens() {
     let env = require_env();
-    let store = Arc::new(direct_store(&env, &prefix("r04")).await);
+    let prefix = prefix("r04");
+    let store = direct_store(&env, &prefix).await;
+    // Two independent clients over the same authoritative endpoint, bucket and
+    // prefix so the race exercises provider serialization, not client reuse.
+    let left_store =
+        Arc::new(S3ObjectStore::new(config(&env, &env.endpoint, &prefix)).expect("valid config"));
+    let right_store =
+        Arc::new(S3ObjectStore::new(config(&env, &env.endpoint, &prefix)).expect("valid config"));
 
     for _ in 0..16 {
         let key = object_key("race");
         create(&store, &key, REV_1).await.unwrap();
         let original = read(&store, &key).await.version;
+        let barrier = Arc::new(Barrier::new(3));
 
         let left = {
-            let store = Arc::clone(&store);
+            let store = Arc::clone(&left_store);
+            let barrier = Arc::clone(&barrier);
             let key = key.clone();
             let token = original.clone();
             tokio::spawn(async move {
+                barrier.wait().await;
                 store
                     .compare_and_swap(
                         &key,
@@ -291,10 +370,12 @@ async fn r04_real_contention_and_stale_token_rejection() {
             })
         };
         let right = {
-            let store = Arc::clone(&store);
+            let store = Arc::clone(&right_store);
+            let barrier = Arc::clone(&barrier);
             let key = key.clone();
             let token = original.clone();
             tokio::spawn(async move {
+                barrier.wait().await;
                 store
                     .compare_and_swap(
                         &key,
@@ -306,28 +387,28 @@ async fn r04_real_contention_and_stale_token_rejection() {
                     .await
             })
         };
+        barrier.wait().await;
         let (left, right) = tokio::join!(left, right);
-        let outcomes = [left.unwrap(), right.unwrap()];
-        let wins = outcomes.iter().filter(|result| result.is_ok()).count();
-        assert!(
-            wins <= 1,
-            "at most one confirmed competing success: {outcomes:?}"
-        );
-        for outcome in &outcomes {
-            assert!(
-                matches!(
-                    outcome,
-                    Ok(())
-                        | Err(ConditionalWriteError::Conflict)
-                        | Err(ConditionalWriteError::OutcomeUnknown(_))
-                ),
-                "unexpected contention outcome: {outcome:?}"
-            );
-        }
+        let left = left.expect("left contender joined");
+        let right = right.expect("right contender joined");
 
-        // Force a newer image to commit, then submit the loser/original token.
-        let current = read(&store, &key).await;
-        swap(&store, &key, &current.version, REV_4).await.unwrap();
+        let winner_body = match (&left, &right) {
+            (Ok(()), Err(ConditionalWriteError::Conflict)) => REV_2,
+            (Err(ConditionalWriteError::Conflict), Ok(())) => REV_3,
+            _ => panic!(
+                "competing replacements require exactly one winner and one conflict, got {left:?} / {right:?}"
+            ),
+        };
+
+        // Authoritative outcome oracle, checked before any later write.
+        let winner = read(&store, &key).await;
+        assert_eq!(
+            winner.bytes, winner_body,
+            "the committed image must be the confirmed winner's body"
+        );
+
+        // Force a newer image to commit, then submit the original token.
+        swap(&store, &key, &winner.version, REV_4).await.unwrap();
         assert!(matches!(
             swap(&store, &key, &original, REV_1).await.unwrap_err(),
             ConditionalWriteError::Conflict
