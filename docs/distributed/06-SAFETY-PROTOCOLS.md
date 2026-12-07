@@ -13,18 +13,18 @@
 
 ## FP-002 — Writer publication fencing
 
-Authority record (conceptual):
+Authority record (logical; see the approved [D04 pointer representation](D04-PUBLICATION-AUTHORITY.md#sole-pointer-and-generation-representation-d04-c--d04-f)):
 ```text
-(cluster_id, recovery_generation, recovery_operation_id?,
- pointer_state, owner_epoch, owner_incarnation,
- committed_generation, manifest_digest, revision)
+(logical_shard_id, revision, recovery_generation, recovery_operation_id?,
+ pointer_state, installed_owner?(node_id, incarnation, epoch, grant_id),
+ committed?(generation, manifest_descriptor, publication_id))
 ```
-Normal state transitions:
-- `InstallOwner`: exact recovery generation, validated outstanding grant and revision; new epoch strictly greater than installed epoch; preserve committed generation.
-- `PublishGeneration`: exact recovery generation, owner epoch, incarnation and revision; immutable dependencies and retention protection verified; advance committed generation.
-- `BeginRecovery`: authorized recovery operation, exact revision; advance recovery generation, enter RECOVERING and preserve committed generation.
-- `FinishRecovery`: same recovery operation, validated reconciliation, enter NORMAL.
-- A normal grant or publication **cannot** advance or reduce recovery generation.
+Initial revision and recovery generation are 1, state NORMAL, owner and committed generation absent. Every successful state-changing transition increments the checked pointer revision exactly once; no-op operations do not rewrite the pointer. Provider storage tokens are separate observations.
+- `InstallOwner`: NORMAL; exact shard/recovery generation and revision, validated outstanding grant; new epoch strictly greater than installed epoch, if present; preserve committed descriptor.
+- `PublishGeneration`: NORMAL; exact recovery generation, full installed owner identity, base generation and revision; immutable dependencies and retention protection verified; advance committed generation by exactly one (first generation 1) and bind publication identity.
+- `BeginRecovery`: NORMAL; authorized recovery operation and exact revision; increment recovery generation, enter RECOVERING, bind operation, clear installed owner and preserve committed descriptor.
+- `FinishRecovery`: RECOVERING; same recovery operation, validated reconciliation; enter NORMAL, retain operation identity, preserve committed descriptor and recovery generation, leave owner absent.
+- A normal grant or publication **cannot** advance or reduce recovery generation. InstallOwner and PublishGeneration are prohibited while RECOVERING. Pointer revision and committed generation never reset; owner epoch is scoped to recovery generation.
 
 etcd serializes allocation of grants to specific shard, node incarnation and transition ID. Publication Authority serializes installed ownership through the pointer. A delayed lower-epoch grant cannot overwrite an installed higher epoch. After a recovery barrier, old-recovery-generation grants cannot install or publish, even if their numeric owner epoch is higher.
 

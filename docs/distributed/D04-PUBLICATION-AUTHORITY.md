@@ -208,17 +208,17 @@ Use the underlying S3 API directly for negative authorization tests so that coop
 
 ### Sole pointer and generation representation (D04-C / D04-F)
 
-**Structural architecture: approved.** The precise canonical key encoding, pointer codec, identifier representations, deterministic transition rules, durable bootstrap admission and core preparation/hydration APIs still require design review.
+**Structural architecture, pointer representation and state-transition direction: approved.** The final byte-level codec specification, typed API/error contract, operational bootstrap admission, historical publication reconciliation and core preparation/hydration APIs remain to be settled.
 
 #### One remote authority; preserve standalone core
 
 Keep standalone core's existing CURRENT v1 codec, generation-only standalone manifest names, remote publication behavior, segment format, binary manifest format and mutation-state sidecar format unchanged. Distributed shards use a distinct versioned PublicationPointer owned by quervant-distributed, replacing the standalone remote CURRENT for that shard. Do not maintain a second independently writable generation selector or upload the local core CURRENT to distributed remote storage.
 
-The conceptual pointer contains the qualified LogicalShardId, checked monotonic pointer revision, recovery generation, normal/recovering state, bound recovery operation identity, optional installed owner and optional committed generation. InstalledOwner contains NodeId, Incarnation, OwnerEpoch and GrantId. CommittedGeneration contains the positive generation number and the existing ContentDescriptor for the manifest. The pointer's identity must match the expected shard; exact codec and operation identity semantics are to be decided before D04-C implementation. Provider storage version tokens are observations used for CAS, not persisted application pointer fields.
+The conceptual pointer contains the qualified LogicalShardId, checked monotonic pointer revision, recovery generation, normal/recovering state, bound recovery operation identity, optional installed owner and optional committed generation. InstalledOwner contains NodeId, Incarnation, OwnerEpoch and GrantId. CommittedGeneration contains the positive generation number, the existing ContentDescriptor for the manifest and the PublicationId of the operation that committed it. The pointer's identity must match the expected shard. Provider storage version tokens are observations used for CAS, not persisted application pointer fields.
 
 #### Shard namespace and immutable addressing
 
-Use the following logical namespace shape, with canonical encodings of immutable catalog identities to be specified in the codec/key contract:
+Use the following logical namespace shape, with canonical encodings of immutable catalog identities:
 
 ```text
 quervant/v1/clusters/<cluster-id>/indexes/<index-id>/shards/<shard-ordinal>/
@@ -231,6 +231,83 @@ quervant/v1/clusters/<cluster-id>/indexes/<index-id>/shards/<shard-ordinal>/
 The authority and data prefixes implement the D04-B storage authorization separation. Never derive shard roots from index names, node identities, physical etcd identity, coordinator terms, owner epochs or recovery generations. Renaming and owner transfer do not relocate immutable data.
 
 In distributed mode, derive each remote manifest key from both the committed/candidate generation and the manifest content digest. Do not accept an arbitrary manifest key supplied by a caller. This resolves W0's competing-manifest problem: different legitimate candidates for the same next generation stage under different immutable names, while byte-identical manifests may share the same name. The authoritative pointer alone selects a winner; no rename or promotion is required. Preserve existing shard-scoped content-addressed segment and mutation-state addressing. Retain losing candidates; destructive GC is disabled. A malicious create-only credential holder can preoccupy a name with invalid bytes; verify content identity and fail closed on conflicts. This design prevents ordinary competing-attempt name collisions, not deliberate availability sabotage.
+
+#### Approved D04-C module and typed identities
+
+Introduce `quervant-distributed::publication` with `types.rs`, `codec.rs`, `keys.rs`, `transition.rs` and behavior-oriented Rust test modules. Reuse existing LogicalShardId, NodeId, Incarnation and ContentDescriptor. D04-C is deterministic: no ObjectStore I/O, etcd transactions or network operations.
+
+Canonical key components are fixed-width lowercase hexadecimal: cluster ID 32 characters, index ID 16, zero-based u32 shard ordinal 8, committed generation 16, SHA-256 content digest 64. Construct keys through typed functions; no arbitrary caller-supplied authority or manifest paths.
+
+Use distinct validated newtypes for PointerRevision, RecoveryGeneration, OwnerEpoch and CommittedGenerationId (nonzero u64), and GrantId, RecoveryOperationId and PublicationId (nonzero 128-bit identities). Reuse existing identity conventions, not interchangeable aliases between operation roles. All counters use checked arithmetic; exhaustion is a typed failure. The exact operational allocation cap, generation/epoch allocation rules and replay semantics must be reconciled with the respective allocator contracts.
+
+The approved logical record has private validated fields:
+
+```rust
+pub struct PublicationPointer {
+    shard: LogicalShardId,
+    revision: PointerRevision,
+    recovery_generation: RecoveryGeneration,
+    state: PointerState,
+    recovery_operation: Option<RecoveryOperationId>,
+    owner: Option<InstalledOwner>,
+    committed: Option<CommittedGeneration>,
+}
+
+pub struct InstalledOwner {
+    node_id: NodeId,
+    incarnation: Incarnation,
+    epoch: OwnerEpoch,
+    grant_id: GrantId,
+}
+
+pub struct CommittedGeneration {
+    generation: CommittedGenerationId,
+    manifest: ContentDescriptor,
+    publication_id: PublicationId,
+}
+```
+
+PublicationId distinguishes a publication operation from its content identity, even when different operations produce identical manifest bytes. Preserve the complete committed descriptor, including publication identity, across owner installation and recovery. This field alone cannot reconcile every historical publication after later generations commit; D04-G must settle that contract.
+
+#### Approved QPUB codec direction
+
+Use a canonical bounded binary QPUB v1 record (maximum 512 encoded bytes), with fixed-width integers in big-endian order and conditional fixed-width optional fields. Field order:
+
+| Field | Encoding |
+|---|---|
+| Magic | 4 bytes, QPUB |
+| Format version | u16, initially 1 |
+| Reserved | 2 bytes, zero |
+| Cluster ID | 16 bytes |
+| Index ID | u64 |
+| Shard ordinal | u32 |
+| Pointer revision | u64 |
+| Recovery generation | u64 |
+| Pointer state | u8 |
+| Recovery-operation presence | u8 |
+| Recovery-operation identity | 16 bytes if present |
+| Installed-owner presence | u8 |
+| Installed owner | Fixed-width node, incarnation, epoch and grant fields if present |
+| Committed-generation presence | u8 |
+| Committed generation | Fixed-width generation, manifest descriptor and publication identity fields if present |
+| Record integrity checksum | 32-byte domain-separated SHA-256 using RustCrypto |
+
+Reject malformed, noncanonical, truncated or trailing data, unsupported formats, unknown tags, invalid identities, inconsistent state and checksum mismatch. Do not store provider version tokens, variable-length paths, collections or unbounded fields. This checksum protects persisted product metadata; it is unrelated to test certification. Finalize exact tag values, field offsets, descriptor encoding, checksum domain and typed errors before D04-C execution; do not delegate these design choices to the coding agent.
+
+#### Approved deterministic state machine
+
+Initial state: pointer revision 1, recovery generation 1, NORMAL, no recovery operation, no installed owner, no committed generation. Actual data generations start at 1; initialization does not publish data.
+
+| Operation | Required state and validation | State-changing result |
+|---|---|---|
+| InstallOwner | NORMAL; validated outstanding grant for exact shard and recovery generation; epoch strictly greater than installed epoch, if present | Install complete owner; increment revision once; preserve committed descriptor and recovery generation |
+| PublishGeneration | NORMAL; exact installed-owner identity and recovery generation; exact expected base generation; next generation = base + 1 (or 1 when absent); validated immutable dependencies and retention protection | Install new committed descriptor and PublicationId; increment revision once; preserve owner and recovery generation |
+| BeginRecovery | NORMAL; authorized recovery operation; exact expected revision; checked recovery-generation successor | Increment recovery generation and revision; bind operation; enter RECOVERING; clear owner; preserve committed descriptor |
+| FinishRecovery | RECOVERING; same bound operation; validated reconciliation | Enter NORMAL; increment revision; preserve recovery generation and committed descriptor; leave owner absent; retain completed recovery operation identity |
+
+All operational state-changing replacements require the exact observed revision/token. A no-op does not rewrite the pointer. During RECOVERING ordinary InstallOwner and PublishGeneration are forbidden. FinishRecovery does not activate a writer; new grants must belong to the new recovery generation. Owner epochs may restart in a new recovery generation, but pointer revision and committed generation never reset. A higher numeric epoch from an older recovery generation is stale.
+
+D04-C pure transition functions validate relationships and construct a proposed next pointer; they do not perform authorization or persistence. ValidatedGrant and ValidatedPublication are conceptual authorization inputs, not publicly constructible evidence of operational validation. The operational authority establishes caller/leader/grant/dependency validity, and the exact conditional ObjectStore write supplies serialization. Exact method signatures, error variants and idempotent no-op behavior must be agreed before execution.
 
 #### Local materialization and preparation boundary
 
