@@ -54,6 +54,8 @@ In D04, the explicit no-deletion/no-claim retain-all protection mode and durable
 
 ## DR-002 — Catastrophic metadata restoration
 
+The approved [D04-H recovery primitives](D04-PUBLICATION-AUTHORITY.md#recovery-generation-barriers-d04-h) establish a durable privileged per-shard recovery record with exact source/target generation and operation identity. Close ordinary admission before BeginRecovery, confirm the exact barrier, verify post-barrier committed state, reconcile the allocation domain to the new generation with no allocated owner epoch/grant, confirm FinishRecovery and only then reopen admission through a fenced etcd transaction. Successor Coordinators resume the same operation. Ordinary failover does not advance recovery generation. These primitives do not detect all out-of-band etcd rollback: D14 must establish controlled restore quiescence/admission and full metadata reconciliation before resuming ordinary operations.
+
 Cluster recovery states: `NORMAL → RECOVERY_REQUIRED → FENCING → RECONCILING → VALIDATING → NORMAL`; failures enter `QUARANTINED`. Restore does not silently create a new cluster or trust stale node readiness.
 
 1. Restore etcd quorum and validate immutable cluster identity; stop ordinary grant issuance and mutation admission.
