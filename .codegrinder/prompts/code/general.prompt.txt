@@ -1,0 +1,9 @@
+<#
+# This prompt fragment is to make sure that the coding agent will not stop execution prematurely (it has been caught doing so in the past).
+#>
+
+Follow these guidelines:
+
+- Assume unlimited budget (time, tokens). Also, do not worry about the context window: automatic compaction is performed behind the scenes.
+- Do not abort execution, unless encountering a legitimate hard-stop. Upon stopping: assert the reason for the stop. If it is not ahard-stop reason, resume execution.
+

@@ -6,7 +6,7 @@
 # [plan.roadmap]
 # path = "docs/ROADMAP.v2.md"
 
-# [plan.guide]
+[plan.guide]
 path = "docs/DETAILED_PR_PLAN_AUTHORING_GUIDE.md"
 
 # Supplemental templates: CWD/configured root, workflow state/prompts, package.
@@ -34,7 +34,7 @@ files = true
 adapter = "codex"
 model = "gpt-6-sol"
 reasoning_effort = "xhigh"
-max_attempts = 3
+max_attempts = 8
 
 # Accepted values depend on the adapter:
 #   Pi: provider required; reasoning_effort = off|minimal|low|medium|high|xhigh|max
@@ -46,7 +46,7 @@ adapter = "pi"
 provider = "deepseek"
 model = "deepseek-flash"
 reasoning_effort = "high"
-max_attempts = 3
+max_attempts = 8
 
 # Optional ONE-BASED attempt routing: use Codex for coding attempts 2 and 3.
 # Uncomment the following 5 lines to enable:
@@ -61,7 +61,7 @@ reasoning_effort = "xhigh"
 adapter = "codex"
 model = "gpt-6-sol"
 reasoning_effort = "high"
-max_attempts = 3
+max_attempts = 8
 
 # Authentication health checks do not invoke models or expose credentials.
 [authentication]
