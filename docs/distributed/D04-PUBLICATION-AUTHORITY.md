@@ -165,11 +165,11 @@ Use independently scoped storage principals. These are security roles, not neces
 | Principal | Responsibility |
 |---|---|
 | Storage Administrator | Infrastructure provisioning, IAM policies and credential management; outside application runtime. |
-| Publication Authority | Read and conditionally create/update the authoritative pointer; read and verify immutable dependencies. |
+| Publication Authority | Read and conditionally create/update the authoritative pointer; create-only publication intent/history metadata; read and verify immutable dependencies. |
 | Writer | Read authoritative pointers and immutable data; create new immutable objects only. |
 | Reader | Read authoritative pointers and immutable data only. |
 
-Separate authority and immutable-data key prefixes, preferably in the same bucket, provided the provider enforces the separation. Scope credentials to the applicable cluster namespace and narrower index/shard scopes where configured. The exact key grammar is owned by the D04-C/F design; there is only one authoritative pointer per logical shard.
+Separate authority and immutable-data key prefixes, preferably in the same bucket, provided the provider enforces the separation. Scope credentials to the applicable cluster namespace and narrower index/shard scopes where configured. The exact key grammar is owned by the D04-C/F/G1 design; there is only one authoritative pointer per logical shard. The approved D04-G amendment adds create-only authority/intents/ and authority/history/ prefixes reserved to Publication Authority; D04-B must qualify their isolation and immutability as well as the pointer/data permissions.
 
 | Normal application operation | Authority | Writer | Reader |
 |---|---|---|---|
@@ -177,6 +177,9 @@ Separate authority and immutable-data key prefixes, preferably in the same bucke
 | Strict conditional pointer creation | Allow | Deny | Deny |
 | Exact-token pointer replacement | Allow | Deny | Deny |
 | Delete pointer | Deny | Deny | Deny |
+| Read publication intent/history metadata | Allow | Deny | Deny |
+| Strict create-if-absent intent/history records | Allow | Deny | Deny |
+| Overwrite or delete intent/history records | Deny | Deny | Deny |
 | Read immutable dependencies | Allow | Allow | Allow |
 | Atomic create-if-absent immutable objects | Deny | Allow | Deny |
 | Overwrite or delete immutable objects | Deny | Deny | Deny |
@@ -188,7 +191,7 @@ The trusted Authority uses the approved conditional-update API for pointer mutat
 
 Writer credentials must permit atomic create-if-absent uploads only, enforced by the provider, not merely by the cooperative ObjectStore adapter. For S3-compatible storage this means enforcing the required If-None-Match: * precondition on the permitted immutable upload path. Ordinary unrestricted PutObject privileges do not establish immutability.
 
-Deny unconditional creation, unconditional overwrite, conditional replacement, deletion and any copy, multipart or other available mutation route that bypasses the create-only contract. Committed immutable dependencies must remain unmodifiable even when a Writer credential holder invokes the provider API directly. A create-only credential can still attempt to occupy unused names or submit bad content: collision-resistant manifest naming, independent dependency verification and typed conflicts remain necessary in D04-F/G. This boundary protects installed authority and previously committed immutable bytes against unauthorized data-plane mutation; it is not a Byzantine execution or availability guarantee for compromised writers.
+Deny unconditional creation, unconditional overwrite, conditional replacement, deletion and any copy, multipart or other available mutation route that bypasses the create-only contract. The same create-only enforcement applies to Authority's intent/history writes; separate these immutable metadata permissions from its mutable CURRENT permission. Committed immutable dependencies must remain unmodifiable even when a Writer credential holder invokes the provider API directly. A create-only credential can still attempt to occupy unused names or submit bad content: collision-resistant manifest naming, independent dependency verification and typed conflicts remain necessary in D04-F/G. This boundary protects installed authority and previously committed immutable bytes against unauthorized data-plane mutation; it is not a Byzantine execution or availability guarantee for compromised writers.
 
 If the pinned provider cannot enforce this policy, stop dependent work and return the issue to the maintainer. A trusted staging-and-promotion service is an alternative requiring a separate architectural decision, not a preauthorized fallback. Do not substitute client-side checks for provider-side enforcement.
 
@@ -208,13 +211,13 @@ Use the underlying S3 API directly for negative authorization tests so that coop
 
 ### Sole pointer and generation representation (D04-C / D04-F)
 
-**Structural architecture, pointer representation and state-transition direction: approved.** The final byte-level codec specification, typed API/error contract, historical publication reconciliation and final detailed API contracts remain to be settled.
+**Structural architecture, pointer representation and state-transition direction: approved.** The final byte-level codec specification and detailed typed API/error contracts remain to be settled. The approved D04-G amendment below adds the intent descriptor to the committed record before D04-C implementation.
 
 #### One remote authority; preserve standalone core
 
 Keep standalone core's existing CURRENT v1 codec, generation-only standalone manifest names, remote publication behavior, segment format, binary manifest format and mutation-state sidecar format unchanged. Distributed shards use a distinct versioned PublicationPointer owned by quervant-distributed, replacing the standalone remote CURRENT for that shard. Do not maintain a second independently writable generation selector or upload the local core CURRENT to distributed remote storage.
 
-The conceptual pointer contains the qualified LogicalShardId, checked monotonic pointer revision, recovery generation, normal/recovering state, bound recovery operation identity, optional installed owner and optional committed generation. InstalledOwner contains NodeId, Incarnation, OwnerEpoch and GrantId. CommittedGeneration contains the positive generation number, the existing ContentDescriptor for the manifest and the PublicationId of the operation that committed it. The pointer's identity must match the expected shard. Provider storage version tokens are observations used for CAS, not persisted application pointer fields.
+The conceptual pointer contains the qualified LogicalShardId, checked monotonic pointer revision, recovery generation, normal/recovering state, bound recovery operation identity, optional installed owner and optional committed generation. InstalledOwner contains NodeId, Incarnation, OwnerEpoch and GrantId. CommittedGeneration contains the positive generation number, the existing ContentDescriptor for the manifest, the PublicationId of the operation that committed it and the ContentDescriptor of its immutable publication intent. The pointer's identity must match the expected shard. Provider storage version tokens are observations used for CAS, not persisted application pointer fields.
 
 #### Shard namespace and immutable addressing
 
@@ -223,6 +226,8 @@ Use the following logical namespace shape, with canonical encodings of immutable
 ```text
 quervant/v1/clusters/<cluster-id>/indexes/<index-id>/shards/<shard-ordinal>/
   authority/CURRENT
+  authority/intents/g-<generation>-<publication-id>.intent
+  authority/history/g-<generation>.commit
   data/index/manifests/g-<generation>-<manifest-digest>.manifest
   data/index/segments/<content-digest>.seg
   data/index/state/<content-digest>.state
@@ -264,10 +269,11 @@ pub struct CommittedGeneration {
     generation: CommittedGenerationId,
     manifest: ContentDescriptor,
     publication_id: PublicationId,
+    intent: ContentDescriptor,
 }
 ```
 
-PublicationId distinguishes a publication operation from its content identity, even when different operations produce identical manifest bytes. Preserve the complete committed descriptor, including publication identity, across owner installation and recovery. This field alone cannot reconcile every historical publication after later generations commit; D04-G must settle that contract.
+PublicationId distinguishes a publication operation from its content identity, even when different operations produce identical manifest bytes. The immutable intent descriptor binds the complete admitted operation. Preserve the complete committed descriptor, including publication identity and intent descriptor, across owner installation and recovery. Historical reconciliation uses the approved preserve-before-advance protocol below.
 
 #### Approved QPUB codec direction
 
@@ -289,7 +295,7 @@ Use a canonical bounded binary QPUB v1 record (maximum 512 encoded bytes), with 
 | Installed-owner presence | u8 |
 | Installed owner | Fixed-width node, incarnation, epoch and grant fields if present |
 | Committed-generation presence | u8 |
-| Committed generation | Fixed-width generation, manifest descriptor and publication identity fields if present |
+| Committed generation | Fixed-width generation, manifest descriptor, publication identity and intent descriptor fields if present |
 | Record integrity checksum | 32-byte domain-separated SHA-256 using RustCrypto |
 
 Reject malformed, noncanonical, truncated or trailing data, unsupported formats, unknown tags, invalid identities, inconsistent state and checksum mismatch. Do not store provider version tokens, variable-length paths, collections or unbounded fields. This checksum protects persisted product metadata; it is unrelated to test certification. Finalize exact tag values, field offsets, descriptor encoding, checksum domain and typed errors before D04-C execution; do not delegate these design choices to the coding agent.
@@ -301,7 +307,7 @@ Initial state: pointer revision 1, recovery generation 1, NORMAL, no recovery op
 | Operation | Required state and validation | State-changing result |
 |---|---|---|
 | InstallOwner | NORMAL; validated outstanding grant for exact shard and recovery generation; epoch strictly greater than installed epoch, if present | Install complete owner; increment revision once; preserve committed descriptor and recovery generation |
-| PublishGeneration | NORMAL; exact installed-owner identity and recovery generation; exact expected base generation; next generation = base + 1 (or 1 when absent); validated immutable dependencies and retention protection | Install new committed descriptor and PublicationId; increment revision once; preserve owner and recovery generation |
+| PublishGeneration | NORMAL; exact installed-owner identity and recovery generation; exact expected base generation; next generation = base + 1 (or 1 when absent); validated immutable dependencies and retention protection | Install new committed descriptor, PublicationId and intent descriptor; increment revision once; preserve owner and recovery generation |
 | BeginRecovery | NORMAL; authorized recovery operation; exact expected revision; checked recovery-generation successor | Increment recovery generation and revision; bind operation; enter RECOVERING; clear owner; preserve committed descriptor |
 | FinishRecovery | RECOVERING; same bound operation; validated reconciliation | Enter NORMAL; increment revision; preserve recovery generation and committed descriptor; leave owner absent; retain completed recovery operation identity |
 
@@ -365,7 +371,7 @@ D04-F owns shared helper extraction, external writer preparation/confirmation an
 
 Distinguish an absent authority pointer (uninitialized or unexpectedly missing), an explicitly initialized pointer with no committed generation, and a pointer selecting committed data. Initial owner and committed generation may be absent; do not invent a generation-zero manifest. Actual committed generations start at one. Pointer creation is explicit, authorized and strict create-if-absent. Unexpected loss of a previously initialized pointer is not permission to recreate it. The approved durable provisioning protocol below governs bootstrap admission and missing-pointer handling.
 
-D04-C owns the new type, key grammar, canonical codec, structural invariants and pure transition logic. D04-P1/P2 own catalog provisioning admission and actual pointer initialization. D04-E/G/H own the corresponding authorized operational CAS paths; D04-F owns core preparation and manifest addressing. No Search Node activation or destructive GC is enabled by this structural decision.
+D04-C owns the new type, key grammar, canonical codec, structural invariants and pure transition logic. D04-P1/P2 own catalog provisioning admission and actual pointer initialization. D04-E/G2/H own the corresponding authorized operational CAS paths; D04-F owns core preparation and manifest addressing. No Search Node activation or destructive GC is enabled by this structural decision.
 
 ### Durable catalog provisioning and authority initialization (D04-P1 / D04-P2)
 
@@ -466,12 +472,65 @@ On ambiguous CAS, cancellation or a late response, use conservative D03-style pr
 
 D04-E owns the operational integration of D04-C transition functions, D04-D durable grants and D04-A conditional storage. Deterministic fault-injection tests cover competing installations in both serialization orders, supersession, stale incarnation/leadership, fresh-token stale-grant attempts, exact idempotent confirmation, committed-data preservation, recovery-generation mismatches, missing/inconsistent state, cancellation and lost acknowledgments. Real etcd and RustFS tests exercise the actual persistence/admission boundary. No generation publication, local recovery or writer activation is introduced.
 
-### Publication, uncertainty and immutable protection (D04-G)
+### Fenced publication, durable reconciliation and immutable protection (D04-G1 / D04-G2)
 
-- Specify the exact request identity and installed-owner checks, expected base generation/revision, dependency verification and retention/intent prerequisites.
-- Define authoritative success, conflict, unavailable, ambiguous/unknown and cancellation outcomes; specify how committed-but-unacknowledged publication is recognized, including when another legal transition has since advanced the pointer.
-- Decide the minimum D04 protection contract consistent with GC-002 and disabled destructive GC. The full pin/claim/deletion protocol belongs to D14, but D04 must not bypass a required protection invariant or permit a future unsafe reclamation path.
-- Define safe intermediate state and the point at which publication can be enabled. D04-G cannot expose usable distributed writer publication before required recovery-generation fencing and full D04 integration are established.
+**Architecture and subdivision: approved.** D04-G1 establishes immutable publication metadata and reconciliation primitives; D04-G2 composes the operational publication protocol. Detailed codecs, Rust signatures, error taxonomy, limits and exact transport binding are reviewed before implementation. Neither PR enables public writer traffic before D04-H/I and D05 activation.
+
+#### Typed request and admission
+
+The conceptual PublishGenerationRequest contains LogicalShardId, RecoveryGeneration, GrantId, expected PointerRevision, exact RemoteBaseGeneration, candidate RemoteGeneration and PublicationId. The writer supplies descriptors, never a pointer image or arbitrary object path. PublicationId is stable across retries/reconciliation of the same attempt and scoped to (logical shard, candidate generation, publication ID); it is not the core mutation-batch idempotency key. Reuse of the same scoped identity with different admitted request contents is a conflict.
+
+Require an authenticated Search Node principal bound by trusted enrollment to the exact node and incarnation. A request field, stable node identity alone or possession of a grant ID is insufficient. Reuse D01's verified mTLS leaf and role/principal authentication boundary; D04-G2 defines the transport-independent non-forgeable authorization context, while D05 establishes the actual incarnation-specific enrollment and activation mechanism before writer traffic. An obsolete process must not be able to impersonate its successor by changing an incarnation field. Do not expose an unauthenticated publication transition.
+
+Require active Coordinator leadership and bounded lease proof, Provisioned catalog state, frozen schema/routing identity, latest grant matching the currently eligible desired assignment and live node incarnation, NORMAL pointer, exact recovery generation, complete installed owner, expected pointer revision, exact committed base (generation and descriptor, or validated empty), checked next candidate generation, independently verified immutable dependencies and established retention protection. The authority constructs the next legal pointer itself. Never refresh a stale request's revision or rebase a prepared candidate implicitly.
+
+#### Immutable publication metadata
+
+Use the following authority-only keys under the canonical logical shard root:
+
+```text
+authority/CURRENT
+authority/intents/g-<16hex-generation>-<32hex-publication-id>.intent
+authority/history/g-<16hex-generation>.commit
+```
+
+D04-B must enforce exclusive Authority writes and strict atomic create-only access for the intent/history prefixes, with no mutation or deletion by any ordinary principal after creation. Neither intent nor history is an alternate writable generation selector. Access to historical confirmation goes through authorized service logic, not unrestricted node access to authority metadata.
+
+The immutable PublicationIntent binds the complete admitted PublishGenerationRequest and actual InstalledOwner, including shard/recovery/grant, expected revision, exact base, proposed generation/manifest descriptor and publication identity. The candidate manifest determines the dependencies; do not accept a writer-supplied dependency list as authoritative. Persist or confirm the exact intent before pointer CAS. A preexisting byte-identical valid record permits idempotent reconciliation, but differing bytes under the same identity are conflict/corruption as appropriate. An uncertain metadata creation requires reading and verifying the exact expected record; existence alone is not evidence of the intended write. An intent proves the attempt identity and protection, not a commit.
+
+The committed pointer descriptor includes generation, manifest ContentDescriptor, PublicationId and intent ContentDescriptor. Verify the corresponding intent and its identity when reconciling a commit; content equality or a higher generation alone cannot prove that a particular publication succeeded.
+
+**Preserve-before-advance:** before a data publication advances G to G+1, durably preserve the exact confirmed committed descriptor for G in the immutable generation-indexed history record. Derive that record only from a valid authoritative pointer observation of the already-committed generation, never from a prepared candidate, unconfirmed intent or predicted CAS outcome. If the record exists, confirm exact identity; conflicting/missing required historical state or unresolved preservation blocks advancement. Because ownership and recovery transitions preserve the complete committed descriptor, their races cannot change the historical record for a given committed generation. Do not use history to select a current owner or generation.
+
+The first publication has no predecessor to preserve. For any later publication, a successful successor CAS implies that the predecessor history record was already confirmed. A commit remains confirmable through CURRENT while it is current and through history after a legal later generation replaces it. No cross-store receipt gap or unbounded history traversal is necessary.
+
+#### Operational sequence
+
+1. Read/validate CURRENT and its coherent storage token; require the exact requested revision and validate owner, recovery generation, base and candidate progression.
+2. Independently verify the candidate manifest, schema/format, bounded references and immutable dependencies using D04-F. Perform the required initial authenticated/control-plane admission before authority metadata creation.
+3. Preserve the currently confirmed committed descriptor in history, if any. Confirm the exact immutable record before proceeding.
+4. Create or confirm the exact durable intent and establish the retain-all protection contract below.
+5. Revalidate fresh pinned etcd admission (including current authenticated incarnation and latest eligible grant), enforce the bounded proof/deadline immediately before submission, and construct the checked next pointer. Use exactly the token associated with the originally validated pointer, never refresh it behind the request.
+6. Submit at most one authoritative pointer CAS per invocation. A conflict, cancellation, uncertain or late response triggers bounded read-only reconciliation, not a blind resubmission. A new invocation must perform full current admission and preserve exact attempt identity; a stale revision cannot be rebased.
+7. Confirm exact publication or return a typed non-success disposition. Distinguish proof of historical durability from current writer admission.
+
+The same cross-store temporal limitation as D04-E applies: an already-admitted/submitted write may serialize before an intervening owner installation or recovery barrier. Once a successor owner or recovery barrier is installed, an old exact-token publication cannot replace it. A freshly obtained token cannot authorize a stale request. Leadership/lease uncertainty blocks new submission; an expired proof cannot be used to assert continuing writer authority. Publication reconciliation may establish historical success even after ownership changed.
+
+#### Reconciliation and outcomes
+
+Use Committed, Conflict, Rejected and OutcomeUnknown as the principal semantic outcomes, with typed detail/error distinctions defined in the detailed plan. An observed matching current descriptor and validated exact intent confirm the particular publication. If the current generation is later, directly read the required immutable history record for the target generation and verify its complete descriptor and intent identity. A verified different winning record establishes conflict; a missing/corrupt required historical record is an invariant violation, not a confirmed abort. If the original base/token is unchanged and a submitted operation might still complete, retain an unknown outcome. A superseding pointer revision fences the original exact-token CAS from applying later; reconcile whether it applied before the revision changed. If authoritative storage cannot be read, do not guess. Absence of a candidate history record alone never proves failure.
+
+Historical confirmation is read-only and does not require the old writer to regain current ownership, but the caller must still be authorized to access that operation's result. The exact reconciliation authorization/context contract must be fixed before implementation. A historically committed generation is not necessarily the current generation; do not permit an old local writer to reuse its workspace merely because its publication committed. D06 maps confirmed publication to mutation DURABLE outcomes using existing core batch replay semantics, never merely a matching manifest or a local commit.
+
+#### Retain-all protection until D14
+
+D04 retains all remote immutable data, published and unpublished candidates, intents and historical commit records. Disable ordinary remote deletion, lifecycle expiration and destructive GC/claims in the supported configuration. Under that explicit no-reclamation invariant, a durably verified immutable dependency cannot become GC-claimed or deleted by a normal application operation before/after CAS. The immutable intent binds the dependency manifest before publication; no independent distributed pin/claim protocol is introduced now.
+
+This is a deliberately conservative D04 protection mode, not implementation or waiver of the full GC-002 proof. D14 must implement an atomic intent/claim protection protocol, settle staged-object and historical acknowledgment retention, and establish an explicit admission/upgrade barrier excluding older retain-all-only publishers before any destructive reclamation is enabled. Unknown attempts stay protected until reconciled; never infer reachability or safe deletion from listing alone.
+
+#### Implementation boundaries
+
+D04-G1 owns deterministic intent/history record types, canonical codecs and keys, Authority-only strict create/confirm and read-only reconciliation helpers, preserve-before-advance primitive and tests of conflicting metadata, uncertain writes, immutable record identity and historical confirmation. It does not advance CURRENT. D04-G2 owns authenticated publication admission, independent D04-F verification, confirmed metadata preparation, exact-token pointer CAS and bounded outcome reconciliation. Native Rust tests cover both serialization orders of publication vs takeover/barrier, stale request with a fresh token, same/different intent retries, missing/corrupt dependencies and metadata, lost acknowledgments, subsequent generations, cancellation and no false durable acknowledgment. Exercise actual etcd/RustFS for the operational boundary. The additional small immutable metadata writes are accepted for correctness; measure cost later without weakening the invariant.
 
 ### Recovery-generation barriers (D04-H)
 

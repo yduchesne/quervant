@@ -17,11 +17,11 @@ Authority record (logical; see the approved [D04 pointer representation](D04-PUB
 ```text
 (logical_shard_id, revision, recovery_generation, recovery_operation_id?,
  pointer_state, installed_owner?(node_id, incarnation, epoch, grant_id),
- committed?(generation, manifest_descriptor, publication_id))
+ committed?(generation, manifest_descriptor, publication_id, intent_descriptor))
 ```
 Initial revision and recovery generation are 1, state NORMAL, owner and committed generation absent. Every successful state-changing transition increments the checked pointer revision exactly once; no-op operations do not rewrite the pointer. Provider storage tokens are separate observations.
 - `InstallOwner`: NORMAL; exact shard/recovery generation and revision, validated outstanding grant; new epoch strictly greater than installed epoch, if present; preserve committed descriptor.
-- `PublishGeneration`: NORMAL; exact recovery generation, full installed owner identity, base generation and revision; immutable dependencies and retention protection verified; advance committed generation by exactly one (first generation 1) and bind publication identity.
+- `PublishGeneration`: NORMAL; exact recovery generation, full installed owner identity, base generation and revision; immutable dependencies and retention protection verified; advance committed generation by exactly one (first generation 1), preserve the prior confirmed committed descriptor in immutable history before CAS, and bind publication and immutable intent identity.
 - `BeginRecovery`: NORMAL; authorized recovery operation and exact revision; increment recovery generation, enter RECOVERING, bind operation, clear installed owner and preserve committed descriptor.
 - `FinishRecovery`: RECOVERING; same recovery operation, validated reconciliation; enter NORMAL, retain operation identity, preserve committed descriptor and recovery generation, leave owner absent.
 - A normal grant or publication **cannot** advance or reduce recovery generation. InstallOwner and PublishGeneration are prohibited while RECOVERING. Pointer revision and committed generation never reset; owner epoch is scoped to recovery generation.
@@ -34,6 +34,8 @@ The approved [D04-E operational installation contract](D04-PUBLICATION-AUTHORITY
 
 **Crucial temporal guarantee:** etcd lease expiry alone does not atomically revoke already installed ObjectStore authority. Before successor installation an old writer might still publish; after successor installation it cannot. Writers are required to fail closed on lease uncertainty. Do not advertise instantaneous lease-based revocation.
 
+The approved [D04-G1/G2 publication protocol](D04-PUBLICATION-AUTHORITY.md#fenced-publication-durable-reconciliation-and-immutable-protection-d04-g1--d04-g2) requires independently verified dependencies, trusted node/incarnation binding, exact base/revision and current grant admission, immutable Authority-created intents, preserve-before-advance history, and at most one exact-token CAS per invocation. CURRENT or a preserved confirmed history record plus the exact bound intent establishes a particular commit; a higher generation or intent existence alone does not. Historical confirmation does not reactivate a writer.
+
 **Recovery-controller race:** recovery operation ID is durably bound to barrier; etcd-fenced leadership controls recovery actions; successors may resume same operation. Only privileged authority may invoke BeginRecovery. After installing barrier, re-read pointer to recover any publication serialized before it.
 
 **Open proof/implementation gates:** exact conditional-update token semantics, exclusive authority credentials, delayed stale client with latest ETag, crash between validation and CAS, and restoration when higher uninstalled grants exist. If any path can submit an arbitrary pointer image using valid storage credentials, this fencing model is unsound.
@@ -42,9 +44,9 @@ The approved [D04-E operational installation contract](D04-PUBLICATION-AUTHORITY
 
 Generation states: `PROTECTED → RETIRING → GC_CLAIMED → COLLECTED`. Pins are individually lease-identified, not an unsafe in-memory count. `AcquirePin` and `ClaimForGC` serialize against the same etcd revision: pin wins and claim fails, or claim wins and pin fails.
 
-Publication attempt states: `PREPARING → PROTECTED → PUBLISHING → COMMITTED | ABORTED`; an unresolved/ambiguous attempt remains protected. A protected intent references an immutable dependency manifest (not necessarily every object in etcd). Staged objects use attempt-scoped namespaces and separate cleanup rules.
+Publication attempt states: `PREPARING → PROTECTED → PUBLISHING → COMMITTED | ABORTED`; an unresolved/ambiguous attempt remains protected. A protected intent references an immutable dependency manifest (not necessarily every object in etcd). D04 uses generation/digest-addressed immutable manifests and shard-scoped content-addressed dependencies, with all remote objects, intents and history retained and all ordinary deletion/claims disabled. D14 must specify safe staged-object protection/cleanup for this layout, including fencing old retain-all-only publishers before enabling reclamation.
 
-`RegisterIntent` must prove no dependency is already claimed and atomically establish protection before publication is allowed. `ClaimForGC` must prevent new intents from referencing claimed objects. The publication authority checks intent validity and reference protection before CAS. GC claims are durable, collector-epoch fenced and idempotently resumed. Marking walks all authoritative committed manifests, retained snapshots and protected intents; ObjectStore listing cannot establish authoritative reachability.
+In D04, the explicit no-deletion/no-claim retain-all protection mode and durable intent precede publication; this is not the full GC-002 protocol. Before D14 enables destructive reclamation, `RegisterIntent` must prove no dependency is already claimed and atomically establish protection before publication is allowed. `ClaimForGC` must prevent new intents from referencing claimed objects. The publication authority checks intent validity and reference protection before CAS. GC claims are durable, collector-epoch fenced and idempotently resumed. Marking walks all authoritative committed manifests, retained snapshots and protected intents; ObjectStore listing cannot establish authoritative reachability.
 
 **Safety property:** at deletion time an object is neither reachable from any protected generation nor publishably referenceable by any active intent. An object selected for deletion cannot acquire a new authorized reference. A grace period or repeated listing alone is not a proof.
 
