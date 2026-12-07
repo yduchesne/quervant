@@ -368,7 +368,7 @@ D04-P1 implements the explicit lifecycle, bounded durable progress, fenced begin
 
 ### Durable grant allocation and installation (D04-D / D04-E)
 
-**D04-D allocation architecture: approved.** Operational ownership installation, authenticated caller binding and the exact record/transaction API and codec remain to be settled. D04-P1/P2 supply the approved provisioning prerequisite. Allocation does not install authority or activate a writer.
+**D04-D allocation and D04-E ownership-installation architecture: approved.** Exact record/transaction APIs, codecs and the authenticated publication-caller binding remain to be finalized. D04-P1/P2 supply the approved provisioning prerequisite. Allocation does not install authority or activate a writer.
 
 #### Grant and allocation identities
 
@@ -398,11 +398,27 @@ Allocate under a dedicated etcd publication prefix, separate from D03's desired-
 
 Use the canonical fixed-width identity encodings already approved. The record binds the full logical cluster and shard identity. Only the trusted fenced Coordinator/Publication Authority boundary may modify allocation records. Search Nodes have no allocation-write privilege. Exact key admission, persisted record encoding, read permissions and operational interfaces must be fixed in the implementation contract before handoff. No ObjectStore writes in D04-D.
 
-#### Supersession and installation (open D04-E operational contract)
+#### Operational ownership installation (D04-E, approved)
 
-An allocation may supersede a previous grant without changing the installed owner. A subsequently validated superseded grant is rejected. A previously admitted installation can race with supersession because etcd and ObjectStore have no shared transaction; do not promise instantaneous cross-store revocation. Once a higher epoch is installed, a lower one cannot install over it. After a recovery barrier, all previous-generation grants are stale regardless of epoch.
+Only the Coordinator initiates installation through the trusted internal Publication Authority; Search Nodes cannot self-install or submit arbitrary pointer images. The conceptual internal operation is install_owner(shard: LogicalShardId, grant_id: GrantId) -> PublicationResult<OwnershipInstallation>. The authority obtains the exact persisted grant and constructs the legal next pointer itself. Exact Rust signatures and error types are detailed-plan decisions to be approved before implementation.
 
-D04-E must specify exact caller authorization, latest-grant validation and token-bound conditional installation, handling of competing installs, lost acknowledgments, stale leadership and admission/installation interleavings. No node is active merely because it received a grant.
+For each invocation:
+
+1. Read and validate the authoritative pointer with its exact observed ObjectVersion. Missing or inconsistent initialized authority fails closed.
+2. Obtain a fresh linearizable catalog anchor and pinned etcd observations; validate active Coordinator leadership term/lease and bounded proof, Provisioned catalog state, frozen schema/routing binding, exact shard, latest durable allocation/grant, desired assignment revision, and enabled/live/eligible target node with exact incarnation.
+3. Validate NORMAL state, matching recovery generation and the complete legal owner transition. A newly installed epoch must strictly exceed any installed epoch. Preserve the entire committed-generation descriptor, including publication identity.
+4. Check the existing bounded leader proof and absolute deadline immediately before submission. Submit at most one exact-token CAS for the constructed next state. Never implicitly refresh the expected token or submit with an expired or invalid proof.
+5. Confirm or reconcile the outcome using bounded read-only observations. Another CAS requires a new invocation with fresh pointer observation and complete current admission validation.
+
+The fresh etcd observation is intentionally late, but it is not atomic with the ObjectStore CAS. A superseded grant fails subsequent admission; an installation already admitted before supersession or leadership loss may still serialize before a higher epoch is installed, provided its exact pointer token is still current. A stale leader must stop new submissions on loss of valid proof. There is no promise of instantaneous cross-store revocation. The pointer serializes installed ownership; once a higher epoch or a new recovery generation is installed, an older grant cannot install over it even with a freshly obtained token. Revalidation includes the semantic grant, not merely the storage token. An obsolete successful installation is not authorization to activate the node. Activation and local recovery belong to D05.
+
+#### Installation idempotency and ambiguity
+
+If the exact requested grant is already installed and passes current admission, confirm the observed ownership without rewriting the pointer or increasing its revision. A same-epoch different owner or inconsistent grant identity is corruption, not an idempotent success. A lower installed epoch permits the legal next transition only after full admission; a higher installed epoch supersedes the request; another recovery generation or RECOVERING blocks ordinary installation.
+
+On ambiguous CAS, cancellation or a late response, use conservative D03-style proof/deadline treatment. Read-only reconciliation of the exact requested installed owner establishes the observed ownership (subject to fresh current admission/proof before returning an admissible confirmation), not the identity of the particular request that installed it. If a higher owner is installed, the requested grant is no longer current; no historical installation receipt is required. An unchanged base does not prove failure while the original request might still complete. Unreadable authority or unresolved outcome remains unavailable/unknown as appropriate. No generic blind retry loop or successful activation claim follows an uncertain result.
+
+D04-E owns the operational integration of D04-C transition functions, D04-D durable grants and D04-A conditional storage. Deterministic fault-injection tests cover competing installations in both serialization orders, supersession, stale incarnation/leadership, fresh-token stale-grant attempts, exact idempotent confirmation, committed-data preservation, recovery-generation mismatches, missing/inconsistent state, cancellation and lost acknowledgments. Real etcd and RustFS tests exercise the actual persistence/admission boundary. No generation publication, local recovery or writer activation is introduced.
 
 ### Publication, uncertainty and immutable protection (D04-G)
 
