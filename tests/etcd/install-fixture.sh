@@ -60,9 +60,14 @@ for bin in "$etcd_bin" "$etcdctl_bin"; do
   [ -x "$bin" ] || fail "not executable: $bin"
 done
 
-"$etcd_bin" --version | grep -q "etcd Version: ${VERSION}$" \
+# Capture complete output and check the producer's exit status before matching.
+# With pipefail, piping a version command to grep -q can report SIGPIPE even
+# when the expected first line matches (etcdctl prints its API version next).
+etcd_version_output="$("$etcd_bin" --version)" || fail "etcd version command failed"
+grep -Fxq "etcd Version: ${VERSION}" <<< "$etcd_version_output" \
   || fail "unexpected etcd version"
-"$etcdctl_bin" version | grep -q "etcdctl version: ${VERSION}$" \
+etcdctl_version_output="$("$etcdctl_bin" version)" || fail "etcdctl version command failed"
+grep -Fxq "etcdctl version: ${VERSION}" <<< "$etcdctl_version_output" \
   || fail "unexpected etcdctl version"
 
 printf 'etcd_bin=%s\n' "$etcd_bin"
