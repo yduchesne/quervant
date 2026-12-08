@@ -1,0 +1,398 @@
+//! Owned real-provider fixture for D04-P2 authority initialization.
+//!
+//! Each fixture creates one fresh bucket, one scoped Authority user and one
+//! Authority policy covering the exact cluster/index and one or two shard
+//! ordinals. Root credentials are used only for provisioning, independent
+//! verification, deliberate corruption and owned cleanup; the production
+//! operation receives only the scoped Authority `S3ObjectStore`.
+//!
+//! The fixture reuses the D04-B test-only policy builder and signed raw
+//! `Http` helper by module path. No S3 signing, cryptography or objectstore
+//! support source is implemented or modified here.
+
+#![allow(dead_code)]
+
+use serde_json::{Value, json};
+
+use quervant_distributed::catalog::{ClusterId, IndexId};
+use quervant_objectstore::{
+    ConditionalObjectStore, ContentDescriptor, ObjectKey, ObjectStore, S3Config, S3ObjectStore,
+    TransferLimits, rustfs_reference_capabilities,
+};
+
+use super::credentials::{Layout, Role, policy_document};
+use super::rustfs_fixture::{Creds, Http, ProviderEnv, RawResponse, encode_key, percent_encode};
+
+fn random_hex<const N: usize>(context: &str) -> String {
+    let mut bytes = [0_u8; N];
+    getrandom::fill(&mut bytes)
+        .unwrap_or_else(|error| panic!("could not draw {context} random bytes: {error}"));
+    let mut out = String::with_capacity(N * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+fn flattened_authority_policy(layouts: &[Layout]) -> Value {
+    let mut statements = Vec::new();
+    for layout in layouts {
+        let document = policy_document(layout, Role::Authority);
+        let entries = document
+            .get("Statement")
+            .and_then(Value::as_array)
+            .unwrap_or_else(|| panic!("authority policy must contain statements"));
+        statements.extend(entries.iter().cloned());
+    }
+    json!({
+        "Version": "2012-10-17",
+        "Statement": statements,
+    })
+}
+
+fn assert_status(response: &RawResponse, expected: u16, operation: &str) {
+    assert_eq!(
+        response.status,
+        expected,
+        "{operation} returned {}: {}",
+        response.status,
+        response.body_text()
+    );
+}
+
+/// One disposable bucket plus one scoped Authority principal.
+pub struct PublicationFixture {
+    /// Signed raw request helper for independent root/provider observations.
+    pub http: Http,
+    /// Root fixture credentials.
+    pub root: Creds,
+    /// Scoped Authority credentials.
+    pub authority: Creds,
+    /// Owned bucket name.
+    pub bucket: String,
+    /// Exact catalog cluster identity.
+    pub cluster: ClusterId,
+    /// Exact catalog index identity.
+    pub index: IndexId,
+    /// Canonical shard layouts covered by the Authority policy.
+    pub layouts: Vec<Layout>,
+    cleanup: CleanupGuard,
+}
+
+struct CleanupGuard {
+    http: Http,
+    root: Creds,
+    bucket: String,
+    user: String,
+    policy: String,
+}
+
+impl Drop for CleanupGuard {
+    fn drop(&mut self) {
+        // Best effort: a failed cleanup is surfaced by the next run's unique
+        // names, never by a panic while unwinding.
+        let _ = self.http.try_admin(
+            &self.root,
+            "DELETE",
+            &format!("remove-user?accessKey={}", percent_encode(&self.user)),
+            &[],
+            None,
+        );
+        let _ = self.http.try_admin(
+            &self.root,
+            "DELETE",
+            &format!("remove-canned-policy?name={}", percent_encode(&self.policy)),
+            &[],
+            None,
+        );
+        for key in list_keys(&self.http, &self.root, &self.bucket) {
+            let _ = self.http.try_request(
+                &self.root,
+                "DELETE",
+                &format!("/{}/{}", self.bucket, encode_key(&key)),
+                &[],
+                None,
+            );
+        }
+        let _ = self.http.try_request(
+            &self.root,
+            "DELETE",
+            &format!("/{}", self.bucket),
+            &[],
+            None,
+        );
+    }
+}
+
+impl PublicationFixture {
+    /// Provision the owned fixture and prove scoped read/create before use.
+    #[must_use]
+    pub async fn provision(
+        label: &str,
+        cluster: ClusterId,
+        index: IndexId,
+        shard_count: u32,
+    ) -> Self {
+        assert!(
+            (1..=2).contains(&shard_count),
+            "the real D04-P2 fixture covers one or two shards"
+        );
+        let env = ProviderEnv::require();
+        let http = Http::new(env.endpoint.clone(), env.region.clone());
+        let short = random_hex::<8>("fixture suffix");
+        let bucket = format!("qvd04p2-{label}-{short}");
+        let user = format!("qvp{short}");
+        let policy = format!("qvd04p2-{short}-authority");
+        let authority = Creds::new(user.clone(), random_hex::<16>("authority IAM secret"));
+
+        let cluster_text = cluster.to_string();
+        let index_text = index.to_string();
+        let layouts: Vec<Layout> = (0..shard_count)
+            .map(|shard| {
+                Layout::new(
+                    bucket.clone(),
+                    cluster_text.clone(),
+                    index_text.clone(),
+                    format!("{shard:08x}"),
+                )
+            })
+            .collect();
+
+        let buckets = http.request(&env.root, "GET", "/", &[], None);
+        assert_status(&buckets, 200, "root bucket listing");
+        assert!(
+            !buckets.body_text().contains(&bucket),
+            "fixture bucket {bucket} already exists"
+        );
+        let users = http.admin(&env.root, "GET", "list-users", &[], None);
+        assert_status(&users, 200, "root user listing");
+        let users: Value = serde_json::from_slice(&users.body).expect("list-users JSON");
+        assert!(users.get(user.as_str()).is_none(), "fixture user exists");
+        let policies = http.admin(&env.root, "GET", "list-canned-policies", &[], None);
+        assert_status(&policies, 200, "root policy listing");
+        let policies: Value =
+            serde_json::from_slice(&policies.body).expect("list-canned-policies JSON");
+        assert!(
+            policies.get(policy.as_str()).is_none(),
+            "fixture policy exists"
+        );
+
+        let created = http.request(&env.root, "PUT", &format!("/{bucket}"), &[], None);
+        assert_status(&created, 200, "root bucket creation");
+
+        let mut cleanup = CleanupGuard {
+            http: http.clone(),
+            root: env.root.clone(),
+            bucket: bucket.clone(),
+            user,
+            policy: policy.clone(),
+        };
+
+        let document = flattened_authority_policy(&layouts);
+        let added = http.admin(
+            &env.root,
+            "PUT",
+            &format!("add-canned-policy?name={}", percent_encode(&policy)),
+            &[("Content-Type", "application/json".to_owned())],
+            Some(document.to_string().as_bytes()),
+        );
+        assert_status(&added, 200, "root authority policy creation");
+        cleanup.policy = policy.clone();
+
+        let body = format!(
+            "{{\"secretKey\":\"{}\",\"status\":\"enabled\"}}",
+            authority.secret
+        );
+        let added = http.admin(
+            &env.root,
+            "PUT",
+            &format!("add-user?accessKey={}", percent_encode(&authority.access)),
+            &[("Content-Type", "application/json".to_owned())],
+            Some(body.as_bytes()),
+        );
+        assert_status(&added, 200, "root authority user creation");
+        cleanup.user = authority.access.clone();
+
+        let attached = http.admin(
+            &env.root,
+            "PUT",
+            &format!(
+                "set-user-or-group-policy?policyName={}&userOrGroup={}&isGroup=false",
+                percent_encode(&policy),
+                percent_encode(&authority.access)
+            ),
+            &[],
+            None,
+        );
+        assert_status(&attached, 200, "root authority policy attachment");
+
+        // Independent attachment verification before any scoped denial is
+        // interpreted.
+        let users = http.admin(&env.root, "GET", "list-users", &[], None);
+        assert_status(&users, 200, "root attachment verification");
+        let users: Value = serde_json::from_slice(&users.body).expect("list-users JSON");
+        let record = users
+            .get(authority.access.as_str())
+            .expect("created authority user missing");
+        assert_eq!(
+            record.get("status").and_then(Value::as_str),
+            Some("enabled")
+        );
+        assert_eq!(
+            record.get("policyName").and_then(Value::as_str),
+            Some(policy.as_str())
+        );
+
+        let fixture = Self {
+            http: http.clone(),
+            root: env.root.clone(),
+            authority,
+            bucket,
+            cluster,
+            index,
+            layouts: layouts.clone(),
+            cleanup,
+        };
+
+        // Positive scoped read/create proves the production adapter can use
+        // the exact attached identity policy.
+        let scoped = fixture.authority_store(0);
+        let probe = ObjectKey::parse(fixture.layouts[0].full("authority/intents/probe.intent"))
+            .expect("probe key");
+        let body = b"d04-p2 scoped authority probe";
+        let descriptor = ContentDescriptor::of(body);
+        let limits = TransferLimits::new(1024);
+        scoped
+            .create_if_absent(&probe, &descriptor, body, &limits)
+            .await
+            .expect("scoped authority create must succeed");
+        let read = scoped
+            .get(&probe, None, &limits)
+            .await
+            .expect("scoped authority read");
+        assert_eq!(read, body);
+        fixture
+    }
+
+    /// A production `S3ObjectStore` scoped to one covered shard and explicitly
+    /// qualified for conditional versioned updates.
+    #[must_use]
+    pub fn authority_store(&self, shard: usize) -> S3ObjectStore {
+        assert!(shard < self.layouts.len(), "covered shard");
+        S3ObjectStore::new(
+            S3Config::new(
+                self.http.endpoint().to_owned(),
+                self.http.region().to_owned(),
+                self.bucket.clone(),
+                self.authority.access.clone(),
+                self.authority.secret.clone(),
+            )
+            .with_capabilities(
+                rustfs_reference_capabilities().with_conditional_versioned_update(true),
+            )
+            .with_timeouts(
+                std::time::Duration::from_secs(3),
+                std::time::Duration::from_secs(20),
+            ),
+        )
+        .expect("valid scoped authority configuration")
+    }
+
+    /// Root observation of one exact full bucket key.
+    #[must_use]
+    pub fn root_get(&self, key: &str) -> RawResponse {
+        self.http.request(
+            &self.root,
+            "GET",
+            &format!("/{}/{}", self.bucket, encode_key(key)),
+            &[],
+            None,
+        )
+    }
+
+    /// Root `ETag` observation of one exact full bucket key.
+    #[must_use]
+    pub fn root_etag(&self, key: &str) -> Option<String> {
+        self.http
+            .request(
+                &self.root,
+                "HEAD",
+                &format!("/{}/{}", self.bucket, encode_key(key)),
+                &[],
+                None,
+            )
+            .etag()
+    }
+
+    /// Root write of an exact full bucket key (deliberate corruption fixtures).
+    #[must_use]
+    pub fn root_put(&self, key: &str, body: &[u8]) -> RawResponse {
+        self.http.request(
+            &self.root,
+            "PUT",
+            &format!("/{}/{}", self.bucket, encode_key(key)),
+            &[],
+            Some(body),
+        )
+    }
+
+    /// Root deletion of an exact full bucket key (deliberate missing state).
+    #[must_use]
+    pub fn root_delete(&self, key: &str) -> RawResponse {
+        self.http.request(
+            &self.root,
+            "DELETE",
+            &format!("/{}/{}", self.bucket, encode_key(key)),
+            &[],
+            None,
+        )
+    }
+}
+
+fn list_keys(http: &Http, root: &Creds, bucket: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut token: Option<String> = None;
+    for _ in 0..100 {
+        let mut query = String::from("?list-type=2&max-keys=1000");
+        if let Some(token) = &token {
+            query.push_str(&format!("&continuation-token={}", percent_encode(token)));
+        }
+        let Ok(response) = http.try_request(root, "GET", &format!("/{bucket}{query}"), &[], None)
+        else {
+            break;
+        };
+        if response.status != 200 {
+            break;
+        }
+        let text = response.body_text();
+        keys.extend(xml_element_values(&text, "Key"));
+        match xml_element_values(&text, "NextContinuationToken")
+            .into_iter()
+            .next()
+        {
+            Some(next) if !next.is_empty() => token = Some(next),
+            _ => break,
+        }
+    }
+    keys
+}
+
+/// Extract one simple element's text from the provider's list response.
+///
+/// Only owned canonical keys are requested from the fixture; a provider error
+/// or unexpected markup yields no key, and cleanup remains best effort.
+fn xml_element_values(text: &str, element: &str) -> Vec<String> {
+    let open = format!("<{element}>");
+    let close = format!("</{element}>");
+    let mut rest = text;
+    let mut values = Vec::new();
+    while let Some(start) = rest.find(&open) {
+        let after = &rest[start + open.len()..];
+        let Some(end) = after.find(&close) else {
+            break;
+        };
+        values.push(after[..end].to_owned());
+        rest = &after[end + close.len()..];
+    }
+    values
+}

@@ -779,9 +779,10 @@ bash tests/etcd/run.sh
 ```
 
 The fake ObjectStore is test setup only; the real provider-backed initialization
-runner remains a D04-P2 gate. A 1024-shard Finish scan may exceed the absolute
-10-second budget on real etcd and must surface as a typed deadline with no
-Finish write (the in-memory model completes the full 1024-shard set).
+runner is delivered by D04-P2 (`bash tests/distributed/run-publication.sh`). A
+1024-shard Finish scan may exceed the absolute 10-second budget on real etcd and
+must surface as a typed deadline with no Finish write (the in-memory model
+completes the full 1024-shard set).
 
 ## D04-C publication pointer types, keys, QPUB codec and pure transitions
 
@@ -806,3 +807,25 @@ RUSTDOCFLAGS="-D warnings" cargo doc --locked -p quervant-distributed --all-feat
 ```
 
 D04-C has no partial I/O, timeout, cancellation, task concurrency, network retry or in-process crash point; those operational cases are N/A for this structural PR and remain owned by D04-E/G2/H/I. The native tests do not establish provider conditional-write behavior, IAM enforcement, historical confirmation, cross-store recovery, writer activation or destructive GC. Hosted FULL regression, including real etcd/RustFS jobs, is regression evidence rather than D04-C feature acceptance. The ordinary all-feature coverage command above is the affected-package coverage run and must remain at least 85% line coverage.
+
+## D04-P2 durable authority initialization on real etcd and RustFS
+
+D04-P2 adds `Coordinator::initialize_provisioning_shard`. It takes the existing non-cloneable Coordinator session and one absolute deadline, re-observes the current leader, catalog binding and per-shard progress, and permits a provider create only when a fresh `Commit` plan confirms the exact bound `Provisioning` operation and an unset bit. The exact canonical `pointer_key(shard)` and byte-for-byte `PublicationPointer::initial(shard)` bytes are derived internally; caller-supplied keys, bytes or provider tokens are not accepted. An unqualified `ConditionalObjectStore` is rejected before any provider mutation.
+
+After one bounded `read_versioned`, an exact existing pointer proceeds without a write and a definitive absence permits exactly one `create_if_absent`. Any subsequent `Ok`, `Conflict` or `OutcomeUnknown` is followed by one fresh bounded versioned read, and only an exact decoded initial pointer permits the existing guarded etcd progress transaction through `confirm_inner`. A conflict with an absent pointer is a failure, never a second create; an unknown outcome with an absent or unreadable pointer stays `AmbiguousWrite`; a present noninitial, foreign, malformed or oversized pointer is `InvalidAuthority` and is never overwritten. A set bit or `Provisioned` lifecycle never authorizes pointer recreation or raw metadata repair. `finish_provisioning` remains the sole finalizer and continues to require the complete bitmap, every exact domain and every initial pointer.
+
+Deterministic coverage is in `crates/quervant-distributed/src/control/tests/provisioning.rs`: `initialize_*` cases exercise the capability gate, absent/exact/invalid pointer images, read/corrupt/timeout/rejected-create faults, unknown and conflict reconciliation, exactly-one-create calls, stale/expired leadership, wrong operation binding, confirmed-bit/domain inconsistency and read-only replay after `Provisioned`. These fake-ObjectStore tests cover branches and call counts; they are not real-provider acceptance.
+
+Real-boundary acceptance is `crates/quervant-distributed/tests/publication_etcd_rustfs.rs`, selected only through:
+
+```sh
+bash tests/distributed/run-publication.sh
+```
+
+The wrapper requires no arguments, Rust/Cargo 1.98.1 and Linux x86_64, installs the pinned official etcd v3.6.17 fixture into an owned temporary directory, exports `QUERVANT_D02_REAL_ETCD=1` and `QUERVANT_D03_REAL_ETCD=1`, resolves the pinned vendored `protoc` after `cargo fetch --locked`, and invokes `bash tests/rustfs/run-d04.sh --publication`. The RustFS runner retains its complete five-variable external-service contract (or its owned digest-pinned compose project), authenticated readiness, owned cleanup and existing modes. `--publication` runs the native target serially and propagates failure; a missing binary, partial environment, zero executable result or failed Cargo run is non-zero, never SKIP-success.
+
+The target reuses the D04-B test-only policy builder and signed `Http` helper by module path. It creates fresh owned bucket/user/policy names and secrets with OS randomness, combines the Authority policy statements for the exact catalog cluster/index and one or two shard ordinals, verifies the attachment, and proves a positive scoped read/create. Root credentials are fixture-only for provisioning, independent QPUB/ETag and raw-etcd observations, deliberate missing/corrupt state and owned cleanup. The production operation receives only a bucket-root `S3ObjectStore` with `conditional_versioned_update` explicitly qualified; the canonical key is absolute and no shard prefix is applied. A forwarding wrapper counts versioned reads, ordinary gets, puts, strict creates, CAS and deletes and can hold, park or alter an acknowledgment only around the real call. Its one-shot pre-create pause signals arrival and waits for a bounded release before forwarding, so a parked call is never counted as a provider submission.
+
+The real cases assert independently assembled initial QPUB bytes and root ETags, raw generation-1 progress/grant/recovery records and MVCC state, negative noninitial/foreign/malformed/oversized images with unchanged ETags, an unqualified adapter rejection before mutation, a confirmed bit with a missing pointer or raw domain, a lost create acknowledgment reconciled from the real object, and a crash window: the first Coordinator is dropped after an actual RustFS create and before etcd progress, its lease is revoked, and a newly elected successor converges from fresh observations without a second create. They additionally establish both pre-admission rejections (`InvalidLifecycle` before `Begin`, `OperationConflict` under a different bound operation) with zero provider reads/mutations; two initializers parked at independent absent-pointer pre-create boundaries after A's lease revocation, where exactly one strict RustFS create wins, B commits the single guarded progress transaction after its leader record and A never reports success; partial-domain completion where one independently seeded canonical domain per shard survives with every raw MVCC field unchanged while only the missing domain and bit are created; noninitial grant and recovery records, a confirmed shard with a root-deleted recovery record, and a restored noninitial recovery record under a new immutable MVCC revision, each rejected as `CorruptMetadata` without production repair; and a complete bitmap Finish that rejects a root-deleted pointer with `MissingAuthority` and a root-deleted recovery domain with `CorruptMetadata`, unchanged progress/domains/pointers/ETags and no receipt or provider mutation before the restored exact state provisions once. The runner sets an explicit bounded `RUST_MIN_STACK` for the combined orchestration future; this is a harness resource bound, not a product requirement or a weaker assertion.
+
+Local success is fixture evidence for the pinned single-instance RustFS configuration and the two-shard initialization path only. It does not establish arbitrary S3 endpoints, production credential provisioning, controlled restore, all 1024 shards under real-service latency, grants/owner installation/generation publication/writer activation, or out-of-band pointer/metadata rollback resistance. Those remain D04-D/E/G/H/I and D14 work.

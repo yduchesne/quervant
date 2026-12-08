@@ -5,7 +5,11 @@
 //! assembled; the production encoders are compared against them, never used to
 //! derive them.
 
-use quervant_objectstore::{FakeObjectStore, ObjectStore};
+use quervant_objectstore::{
+    ConditionalObjectStore, ConditionalWriteError, ContentDescriptor, FakeObjectStore, ObjectKey,
+    ObjectMetadata, ObjectStore, ObjectStoreCapabilities, ObjectStoreError, PutOutcome,
+    PutPrecondition, TransferLimits, VersionedObject,
+};
 
 use crate::catalog::store::{grant_key, op_key, provisioning_key, recovery_key};
 use crate::catalog::{
@@ -79,6 +83,12 @@ struct Fixture {
 
 impl Fixture {
     async fn new(count: u32) -> Self {
+        Self::with_objects(count, FakeObjectStore::immutable()).await
+    }
+
+    /// Build the same fixture over a caller-supplied object store so the D04-P2
+    /// conditional path can be exercised without changing P1's read-only fakes.
+    async fn with_objects(count: u32, objects: FakeObjectStore) -> Self {
         let (model, _seed) = model_with_catalog(count);
         let connector = FakeConnector::new(model.clone());
         bootstrap(&connector).await;
@@ -91,7 +101,7 @@ impl Fixture {
             model,
             connector,
             coord,
-            objects: FakeObjectStore::immutable(),
+            objects,
             count,
         }
     }
@@ -170,6 +180,16 @@ impl Fixture {
     ) -> ControlResult<ConfirmOutcome> {
         self.coord
             .confirm_provisioning_shard(id1(), operation, shard, &self.objects)
+            .await
+    }
+
+    async fn initialize(
+        &mut self,
+        operation: ProvisioningOperationId,
+        shard: u32,
+    ) -> ControlResult<ConfirmOutcome> {
+        self.coord
+            .initialize_provisioning_shard(id1(), operation, shard, &self.objects)
             .await
     }
 
@@ -1933,4 +1953,663 @@ async fn compacted_pinned_provisioning_read_is_a_typed_failure() {
     // fixture advance/compaction is the only revision change).
     assert!(!fixture.provisioning_record().bit(0).unwrap());
     assert!(fixture.absence(&grant_key(logical_shard(1, 0))));
+}
+
+// ---------------------------------------------------------------------------
+// D04-P2 — durable authority initialization (I1–I6).
+// ---------------------------------------------------------------------------
+
+fn qualified_store() -> FakeObjectStore {
+    FakeObjectStore::new(
+        ObjectStoreCapabilities::IMMUTABLE_BASELINE.with_conditional_versioned_update(true),
+    )
+}
+
+fn pointer_object(fixture: &Fixture, shard: u32) -> Vec<u8> {
+    let key = crate::publication::pointer_key(logical_shard(fixture.count, shard)).unwrap();
+    fixture.objects.object(&key).expect("pointer object")
+}
+
+fn pointer_key_of(fixture: &Fixture, shard: u32) -> ObjectKey {
+    crate::publication::pointer_key(logical_shard(fixture.count, shard)).unwrap()
+}
+
+/// A forwarding conditional store whose read/create outcomes can be scripted
+/// once for the exact initialization ordering under test. All unscripted calls
+/// reach the real fake provider boundary.
+struct ScriptedStore {
+    inner: FakeObjectStore,
+    state: Mutex<ScriptState>,
+}
+
+#[derive(Default)]
+struct ScriptState {
+    reads: VecDeque<ReadScript>,
+    creates: VecDeque<CreateScript>,
+    read_calls: u64,
+    create_calls: u64,
+    cas_calls: u64,
+    delete_calls: u64,
+}
+
+#[derive(Clone, Copy)]
+enum ReadScript {
+    Absent,
+}
+
+#[derive(Clone, Copy)]
+enum CreateScript {
+    Conflict,
+    OkWithoutWriting,
+    OutcomeUnknownWithoutWriting,
+}
+
+impl ScriptedStore {
+    fn new(inner: FakeObjectStore) -> Self {
+        Self {
+            inner,
+            state: Mutex::new(ScriptState::default()),
+        }
+    }
+
+    fn script_read(&self, script: ReadScript) {
+        self.state.lock().unwrap().reads.push_back(script);
+    }
+
+    fn script_create(&self, script: CreateScript) {
+        self.state.lock().unwrap().creates.push_back(script);
+    }
+
+    fn counts(&self) -> (u64, u64, u64, u64) {
+        let state = self.state.lock().unwrap();
+        (
+            state.read_calls,
+            state.create_calls,
+            state.cas_calls,
+            state.delete_calls,
+        )
+    }
+}
+
+impl ObjectStore for ScriptedStore {
+    fn capabilities(&self) -> ObjectStoreCapabilities {
+        self.inner.capabilities()
+    }
+
+    async fn put(
+        &self,
+        key: &ObjectKey,
+        expected: &ContentDescriptor,
+        body: &[u8],
+        precondition: PutPrecondition,
+        limits: &TransferLimits,
+    ) -> Result<PutOutcome, ObjectStoreError> {
+        self.inner
+            .put(key, expected, body, precondition, limits)
+            .await
+    }
+
+    async fn get(
+        &self,
+        key: &ObjectKey,
+        range: Option<quervant_objectstore::ByteRange>,
+        limits: &TransferLimits,
+    ) -> Result<Vec<u8>, ObjectStoreError> {
+        self.inner.get(key, range, limits).await
+    }
+
+    async fn head(&self, key: &ObjectKey) -> Result<ObjectMetadata, ObjectStoreError> {
+        self.inner.head(key).await
+    }
+
+    async fn delete(&self, key: &ObjectKey) -> Result<(), ObjectStoreError> {
+        self.state.lock().unwrap().delete_calls += 1;
+        self.inner.delete(key).await
+    }
+}
+
+impl ConditionalObjectStore for ScriptedStore {
+    async fn read_versioned(
+        &self,
+        key: &ObjectKey,
+        limits: &TransferLimits,
+    ) -> Result<VersionedObject, ObjectStoreError> {
+        let script = {
+            let mut state = self.state.lock().unwrap();
+            state.read_calls += 1;
+            state.reads.pop_front()
+        };
+        match script {
+            Some(ReadScript::Absent) => Err(ObjectStoreError::NotFound { key: key.clone() }),
+            None => self.inner.read_versioned(key, limits).await,
+        }
+    }
+
+    async fn create_if_absent(
+        &self,
+        key: &ObjectKey,
+        content: &ContentDescriptor,
+        body: &[u8],
+        limits: &TransferLimits,
+    ) -> Result<(), ConditionalWriteError> {
+        let script = {
+            let mut state = self.state.lock().unwrap();
+            state.create_calls += 1;
+            state.creates.pop_front()
+        };
+        match script {
+            Some(CreateScript::Conflict) => Err(ConditionalWriteError::Conflict),
+            Some(CreateScript::OkWithoutWriting) => Ok(()),
+            Some(CreateScript::OutcomeUnknownWithoutWriting) => Err(
+                ConditionalWriteError::OutcomeUnknown(ObjectStoreError::Timeout),
+            ),
+            None => {
+                self.inner
+                    .create_if_absent(key, content, body, limits)
+                    .await
+            }
+        }
+    }
+
+    async fn compare_and_swap(
+        &self,
+        key: &ObjectKey,
+        expected_version: &quervant_objectstore::ObjectVersion,
+        content: &ContentDescriptor,
+        body: &[u8],
+        limits: &TransferLimits,
+    ) -> Result<(), ConditionalWriteError> {
+        self.state.lock().unwrap().cas_calls += 1;
+        self.inner
+            .compare_and_swap(key, expected_version, content, body, limits)
+            .await
+    }
+}
+
+#[tokio::test]
+async fn initialize_creates_one_canonical_pointer_and_guarded_progress() {
+    let mut fixture = Fixture::with_objects(2, qualified_store()).await;
+    let operation = provisioning_op(0x90);
+    fixture.begin(operation).await.unwrap();
+    assert_eq!(fixture.objects.versioned_read_calls(), 0);
+
+    assert_eq!(
+        fixture.initialize(operation, 0).await.unwrap(),
+        ConfirmOutcome::Confirmed
+    );
+    // Exactly one conditional create, no immutable put, CAS or delete.
+    assert_eq!(fixture.objects.conditional_write_calls(), 1);
+    assert_eq!(fixture.objects.put_calls(), 0);
+    assert_eq!(fixture.objects.delete_calls(), 0);
+    assert_eq!(pointer_object(&fixture, 0), initial_pointer(2, 0));
+    let progress = fixture.provisioning_record();
+    assert!(progress.bit(0).unwrap());
+    assert!(!progress.bit(1).unwrap());
+    for (key, value) in [
+        (
+            grant_key(logical_shard(2, 0)),
+            crate::catalog::codec::GrantAllocation::initial(logical_shard(2, 0))
+                .encode()
+                .unwrap(),
+        ),
+        (
+            recovery_key(logical_shard(2, 0)),
+            crate::catalog::codec::RecoveryControl::initial(logical_shard(2, 0))
+                .encode()
+                .unwrap(),
+        ),
+    ] {
+        assert_eq!(fixture.value(&key).unwrap(), value);
+    }
+
+    // Confirmed replay is read-only and never creates again.
+    let revision = fixture.revision();
+    let writes = fixture.objects.conditional_write_calls();
+    assert_eq!(
+        fixture.initialize(operation, 0).await.unwrap(),
+        ConfirmOutcome::AlreadyConfirmed
+    );
+    assert_eq!(fixture.revision(), revision);
+    assert_eq!(fixture.objects.conditional_write_calls(), writes);
+
+    // An exact pre-existing pointer is accepted without a create.
+    fixture.seed_pointer(1);
+    assert_eq!(
+        fixture.initialize(operation, 1).await.unwrap(),
+        ConfirmOutcome::Confirmed
+    );
+    assert_eq!(fixture.objects.conditional_write_calls(), writes);
+    assert_eq!(pointer_object(&fixture, 1), initial_pointer(2, 1));
+
+    // Finish sees the complete set, then initialization is strictly read-only.
+    assert_eq!(
+        fixture.finish(operation, op(0x91)).await.unwrap(),
+        FinishOutcome::Provisioned
+    );
+    assert_eq!(
+        fixture.initialize(operation, 0).await.unwrap(),
+        ConfirmOutcome::AlreadyConfirmed
+    );
+    assert_eq!(fixture.objects.conditional_write_calls(), writes);
+    assert_eq!(fixture.objects.put_calls(), 0);
+    assert_eq!(fixture.objects.delete_calls(), 0);
+}
+
+#[tokio::test]
+async fn initialize_rejects_foreign_noninitial_malformed_and_oversized_pointers() {
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        ("noninitial", non_initial_pointer(2, 0)),
+        (
+            "foreign shard",
+            PublicationPointer::initial(logical_shard(2, 1))
+                .encode()
+                .unwrap(),
+        ),
+        ("malformed", vec![0u8; 12]),
+        ("oversized", vec![0u8; 513]),
+    ];
+    for (label, bytes) in cases {
+        let mut fixture = Fixture::with_objects(2, qualified_store()).await;
+        let operation = provisioning_op(0x92);
+        fixture.begin(operation).await.unwrap();
+        let key = pointer_key_of(&fixture, 0);
+        fixture.objects.insert_raw(&key, &bytes);
+        let revision = fixture.revision();
+        assert_eq!(
+            fixture.initialize(operation, 0).await.unwrap_err(),
+            ControlError::InvalidAuthority,
+            "{label}"
+        );
+        assert_eq!(fixture.revision(), revision, "{label}");
+        assert_eq!(fixture.objects.conditional_write_calls(), 0, "{label}");
+        assert_eq!(fixture.objects.object(&key).unwrap(), bytes, "{label}");
+        assert!(!fixture.provisioning_record().bit(0).unwrap());
+        assert!(fixture.absence(&grant_key(logical_shard(2, 0))));
+    }
+}
+
+#[tokio::test]
+async fn initialize_rejects_an_unqualified_store_before_provider_mutation() {
+    let mut fixture = Fixture::new(2).await;
+    let operation = provisioning_op(0x93);
+    fixture.begin(operation).await.unwrap();
+    assert_eq!(
+        fixture.initialize(operation, 0).await.unwrap_err(),
+        ControlError::Unavailable
+    );
+    assert_eq!(fixture.objects.versioned_read_calls(), 0);
+    assert_eq!(fixture.objects.conditional_write_calls(), 0);
+    assert_eq!(fixture.objects.put_calls(), 0);
+    assert_eq!(fixture.objects.delete_calls(), 0);
+}
+
+#[tokio::test]
+async fn initialize_maps_read_and_create_faults_without_progress() {
+    use quervant_objectstore::FaultKind;
+    let mut fixture = Fixture::with_objects(1, qualified_store()).await;
+    let operation = provisioning_op(0x94);
+    fixture.begin(operation).await.unwrap();
+
+    // Read transport failures are typed and never create.
+    for (fault, expected) in [
+        (FaultKind::ReadInterrupt, ControlError::Unavailable),
+        (FaultKind::Timeout, ControlError::Deadline),
+        (FaultKind::UnsupportedConditional, ControlError::Unavailable),
+    ] {
+        fixture.objects.set_conditional_read_fault(fault);
+        assert_eq!(
+            fixture.initialize(operation, 0).await.unwrap_err(),
+            expected
+        );
+        assert_eq!(fixture.objects.conditional_write_calls(), 0);
+        assert!(
+            fixture
+                .objects
+                .object(&pointer_key_of(&fixture, 0))
+                .is_none()
+        );
+        fixture.reacquire().await;
+    }
+
+    // A corrupted read image is an invalid authority, not a create invitation.
+    let key = pointer_key_of(&fixture, 0);
+    fixture.objects.insert_raw(&key, &initial_pointer(1, 0));
+    fixture
+        .objects
+        .set_conditional_read_fault(FaultKind::CorruptRead);
+    assert_eq!(
+        fixture.initialize(operation, 0).await.unwrap_err(),
+        ControlError::InvalidAuthority
+    );
+    assert_eq!(fixture.objects.conditional_write_calls(), 0);
+    assert_eq!(
+        pointer_object(&fixture, 0),
+        initial_pointer(1, 0),
+        "the existing image is never overwritten"
+    );
+    fixture.delete_pointer(0).await;
+
+    // A definitively rejected create performs no progress.
+    for fault in [FaultKind::BeforeWrite, FaultKind::MidWrite] {
+        fixture.objects.set_conditional_write_fault(fault);
+        assert_eq!(
+            fixture.initialize(operation, 0).await.unwrap_err(),
+            ControlError::Unavailable
+        );
+        assert!(
+            fixture
+                .objects
+                .object(&pointer_key_of(&fixture, 0))
+                .is_none()
+        );
+        assert!(!fixture.provisioning_record().bit(0).unwrap());
+        fixture.reacquire().await;
+    }
+
+    // Unknown outcome plus an absent fresh read stays ambiguous and never
+    // reports success or retries the create in this invocation.
+    fixture
+        .objects
+        .set_conditional_write_fault(FaultKind::Timeout);
+    let creates = fixture.objects.conditional_write_calls();
+    assert_eq!(
+        fixture.initialize(operation, 0).await.unwrap_err(),
+        ControlError::AmbiguousWrite
+    );
+    assert_eq!(fixture.objects.conditional_write_calls(), creates + 1);
+    assert!(
+        fixture
+            .objects
+            .object(&pointer_key_of(&fixture, 0))
+            .is_none()
+    );
+    assert!(!fixture.provisioning_record().bit(0).unwrap());
+    fixture.reacquire().await;
+
+    // Unknown outcome after an actual create reconciles from a fresh exact read
+    // and then commits exactly one guarded progress transaction.
+    fixture
+        .objects
+        .set_conditional_write_fault(FaultKind::AfterCommitBeforeAck);
+    assert_eq!(
+        fixture.initialize(operation, 0).await.unwrap(),
+        ConfirmOutcome::Confirmed
+    );
+    assert!(fixture.provisioning_record().bit(0).unwrap());
+    assert_eq!(pointer_object(&fixture, 0), initial_pointer(1, 0));
+}
+
+#[tokio::test]
+async fn initialize_reconciles_conflict_ok_and_unknown_outcomes_from_fresh_reads() {
+    let operation = provisioning_op(0x95);
+    let key = crate::publication::pointer_key(logical_shard(1, 0)).unwrap();
+
+    // Conflict with an exact pointer that another initializer won: accept the
+    // existing canonical image and commit progress without a second create.
+    {
+        let mut fixture = Fixture::new(1).await;
+        fixture.begin(operation).await.unwrap();
+        let store = ScriptedStore::new(qualified_store());
+        store.inner.insert_raw(&key, &initial_pointer(1, 0));
+        store.script_read(ReadScript::Absent);
+        store.script_create(CreateScript::Conflict);
+        assert_eq!(
+            fixture
+                .coord
+                .initialize_provisioning_shard(id1(), operation, 0, &store)
+                .await
+                .unwrap(),
+            ConfirmOutcome::Confirmed
+        );
+        assert_eq!(store.counts().1, 1);
+        assert_eq!(store.inner.object(&key), Some(initial_pointer(1, 0)));
+        assert!(fixture.provisioning_record().bit(0).unwrap());
+    }
+
+    // Conflict with no surviving pointer is a definitive conflict, never a
+    // second create.
+    {
+        let mut fixture = Fixture::new(1).await;
+        fixture.begin(operation).await.unwrap();
+        let store = ScriptedStore::new(qualified_store());
+        store.script_read(ReadScript::Absent);
+        store.script_read(ReadScript::Absent);
+        store.script_create(CreateScript::Conflict);
+        assert_eq!(
+            fixture
+                .coord
+                .initialize_provisioning_shard(id1(), operation, 0, &store)
+                .await
+                .unwrap_err(),
+            ControlError::Conflict
+        );
+        assert_eq!(store.counts().1, 1);
+        assert!(store.inner.object(&key).is_none());
+        assert!(!fixture.provisioning_record().bit(0).unwrap());
+    }
+
+    // Conflict with a present noninitial pointer fails closed and preserves it.
+    {
+        let mut fixture = Fixture::new(1).await;
+        fixture.begin(operation).await.unwrap();
+        let existing = non_initial_pointer(1, 0);
+        let store = ScriptedStore::new(qualified_store());
+        store.inner.insert_raw(&key, &existing);
+        store.script_read(ReadScript::Absent);
+        store.script_create(CreateScript::Conflict);
+        assert_eq!(
+            fixture
+                .coord
+                .initialize_provisioning_shard(id1(), operation, 0, &store)
+                .await
+                .unwrap_err(),
+            ControlError::InvalidAuthority
+        );
+        assert_eq!(store.counts().1, 1);
+        assert_eq!(store.inner.object(&key), Some(existing));
+    }
+
+    // A create that reports success without producing an object is ambiguous.
+    {
+        let mut fixture = Fixture::new(1).await;
+        fixture.begin(operation).await.unwrap();
+        let store = ScriptedStore::new(qualified_store());
+        store.script_read(ReadScript::Absent);
+        store.script_read(ReadScript::Absent);
+        store.script_create(CreateScript::OkWithoutWriting);
+        assert_eq!(
+            fixture
+                .coord
+                .initialize_provisioning_shard(id1(), operation, 0, &store)
+                .await
+                .unwrap_err(),
+            ControlError::AmbiguousWrite
+        );
+        assert_eq!(store.counts().1, 1);
+        assert!(store.inner.object(&key).is_none());
+        assert!(!fixture.provisioning_record().bit(0).unwrap());
+    }
+
+    // An unknown create without a resulting object is ambiguous too.
+    {
+        let mut fixture = Fixture::new(1).await;
+        fixture.begin(operation).await.unwrap();
+        let store = ScriptedStore::new(qualified_store());
+        store.script_read(ReadScript::Absent);
+        store.script_read(ReadScript::Absent);
+        store.script_create(CreateScript::OutcomeUnknownWithoutWriting);
+        assert_eq!(
+            fixture
+                .coord
+                .initialize_provisioning_shard(id1(), operation, 0, &store)
+                .await
+                .unwrap_err(),
+            ControlError::AmbiguousWrite
+        );
+        assert_eq!(store.counts().1, 1);
+        assert!(store.inner.object(&key).is_none());
+        assert!(!fixture.provisioning_record().bit(0).unwrap());
+    }
+
+    // A successful create whose fresh read sees another writer's exact initial
+    // pointer is accepted without a second write.
+    {
+        let mut fixture = Fixture::new(1).await;
+        fixture.begin(operation).await.unwrap();
+        let store = ScriptedStore::new(qualified_store());
+        store.inner.insert_raw(&key, &initial_pointer(1, 0));
+        store.script_read(ReadScript::Absent);
+        store.script_create(CreateScript::OkWithoutWriting);
+        assert_eq!(
+            fixture
+                .coord
+                .initialize_provisioning_shard(id1(), operation, 0, &store)
+                .await
+                .unwrap(),
+            ConfirmOutcome::Confirmed
+        );
+        assert_eq!(store.counts().1, 1);
+        assert!(fixture.provisioning_record().bit(0).unwrap());
+    }
+}
+
+#[tokio::test]
+async fn initialize_never_recreates_confirmed_or_provisioned_authority() {
+    let mut fixture = Fixture::with_objects(1, qualified_store()).await;
+    let operation = provisioning_op(0x96);
+    fixture.begin(operation).await.unwrap();
+    assert_eq!(
+        fixture.initialize(operation, 0).await.unwrap(),
+        ConfirmOutcome::Confirmed
+    );
+    let creates = fixture.objects.conditional_write_calls();
+
+    // A confirmed bit with a missing pointer fails closed and never recreates.
+    let revision = fixture.revision();
+    fixture.delete_pointer(0).await;
+    assert_eq!(
+        fixture.initialize(operation, 0).await.unwrap_err(),
+        ControlError::MissingAuthority
+    );
+    assert_eq!(fixture.revision(), revision);
+    assert_eq!(fixture.objects.conditional_write_calls(), creates);
+    assert!(
+        fixture
+            .objects
+            .object(&pointer_key_of(&fixture, 0))
+            .is_none()
+    );
+
+    // A confirmed bit with a missing explicit domain is corruption, not an
+    // invitation to repair it.
+    fixture.seed_pointer(0);
+    let shard = logical_shard(1, 0);
+    let at = fixture.revision() + 1;
+    fixture
+        .model
+        .lock()
+        .unwrap()
+        .delete_at(at, &grant_key(shard));
+    assert_eq!(
+        fixture.initialize(operation, 0).await.unwrap_err(),
+        ControlError::CorruptMetadata
+    );
+    assert_eq!(fixture.objects.conditional_write_calls(), creates);
+    // A non-semantic failure abandons the local proof; re-acquire explicitly
+    // before the next operation.
+    fixture.reacquire().await;
+
+    // Finish cannot provision while the pointer/domain set is incomplete.
+    let finish_operation = op(0x97);
+    let restore_at = fixture.revision() + 1;
+    fixture.model.lock().unwrap().put_at(
+        restore_at,
+        grant_key(shard),
+        crate::catalog::codec::GrantAllocation::initial(shard)
+            .encode()
+            .unwrap(),
+        0,
+    );
+    // A missing pointer blocks Finish even with the complete bitmap/domains.
+    fixture.delete_pointer(0).await;
+    assert_eq!(
+        fixture
+            .finish(operation, finish_operation)
+            .await
+            .unwrap_err(),
+        ControlError::MissingAuthority
+    );
+    assert_eq!(
+        fixture.index_record().lifecycle,
+        IndexLifecycle::Provisioning
+    );
+    fixture.seed_pointer(0);
+    assert_eq!(
+        fixture.finish(operation, finish_operation).await.unwrap(),
+        FinishOutcome::Provisioned
+    );
+    // After `Provisioned`, a missing pointer blocks any false success and no
+    // ObjectStore mutation occurs.
+    fixture.delete_pointer(0).await;
+    assert_eq!(
+        fixture.initialize(operation, 0).await.unwrap_err(),
+        ControlError::MissingAuthority
+    );
+    assert_eq!(fixture.objects.conditional_write_calls(), creates);
+}
+
+#[tokio::test]
+async fn initialize_requires_current_leadership_and_the_bound_operation() {
+    let mut fixture = Fixture::with_objects(1, qualified_store()).await;
+    let operation = provisioning_op(0x98);
+
+    // No local proof: no create.
+    let mut fresh =
+        CoordinatorDriver::new(fixture.connector.clone(), CoordinatorId::new(3).unwrap());
+    assert_eq!(
+        fresh
+            .initialize_provisioning_shard(id1(), operation, 0, &fixture.objects)
+            .await
+            .unwrap_err(),
+        ControlError::NotLeader
+    );
+    assert_eq!(fixture.objects.conditional_write_calls(), 0);
+
+    fixture.begin(operation).await.unwrap();
+    // A different operation is rejected before any provider read/create.
+    assert_eq!(
+        fixture
+            .initialize(provisioning_op(0x99), 0)
+            .await
+            .unwrap_err(),
+        ControlError::OperationConflict
+    );
+    assert_eq!(fixture.objects.versioned_read_calls(), 0);
+    assert_eq!(fixture.objects.conditional_write_calls(), 0);
+
+    // An expired lease fences the operation with no create.
+    let leases: Vec<i64> = fixture
+        .model
+        .lock()
+        .unwrap()
+        .leases
+        .keys()
+        .copied()
+        .collect();
+    for id in leases {
+        fixture.model.lock().unwrap().expire(id);
+    }
+    assert_eq!(
+        fixture.initialize(operation, 0).await.unwrap_err(),
+        ControlError::NotLeader
+    );
+    assert_eq!(fixture.objects.conditional_write_calls(), 0);
+
+    // A fresh explicit invocation re-observes and initializes.
+    fixture.reacquire().await;
+    assert_eq!(
+        fixture.initialize(operation, 0).await.unwrap(),
+        ConfirmOutcome::Confirmed
+    );
+    assert_eq!(fixture.objects.conditional_write_calls(), 1);
 }

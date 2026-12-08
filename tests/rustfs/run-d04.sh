@@ -14,11 +14,24 @@
 #   tests/rustfs/run-d04.sh                    complete D04 acceptance
 #   tests/rustfs/run-d04.sh --credential-smoke D04-B r01 only (development)
 #   tests/rustfs/run-d04.sh --credential-boundary-smoke D04-B R6 then R7
+#   tests/rustfs/run-d04.sh --publication      D04-P2 etcd+RustFS authority initialization
 set -euo pipefail
 
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly COMPOSE_FILE="${SCRIPT_DIR}/compose.yaml"
 readonly CONDITIONAL_TARGET="d04_conditional_rustfs"
+readonly PUBLICATION_TARGET="publication_etcd_rustfs"
+readonly -a PUBLICATION_TESTS=(
+  publication_initialization_creates_exact_authority_on_real_services
+  publication_initialization_never_overwrites_invalid_authority
+  publication_initialization_reconciles_a_lost_create_acknowledgment
+  publication_initialization_resumes_after_crash_between_create_and_progress
+  publication_initialization_rejects_unadmitted_real_services
+  publication_initialization_overlaps_on_real_services
+  publication_initialization_preserves_partial_domains_on_real_services
+  publication_initialization_rejects_bad_domains_on_real_services
+  publication_finish_checks_complete_authority_on_real_services
+)
 readonly CREDENTIAL_TARGET="d04_credentials_rustfs"
 readonly SMOKE_FILTER="r01_authority_pointer_and_absence"
 readonly IAM_FILTER="r06_iam_administration_denied"
@@ -31,7 +44,7 @@ fail() {
 }
 
 if [[ "$#" -gt 1 ]]; then
-  fail "usage: $0 [--credential-smoke|--credential-boundary-smoke]"
+  fail "usage: $0 [--credential-smoke|--credential-boundary-smoke|--publication]"
 fi
 case "${1:-}" in
   "")
@@ -43,8 +56,11 @@ case "${1:-}" in
   --credential-boundary-smoke)
     mode="credential-boundary-smoke"
     ;;
+  --publication)
+    mode="publication"
+    ;;
   *)
-    fail "usage: $0 [--credential-smoke|--credential-boundary-smoke]"
+    fail "usage: $0 [--credential-smoke|--credential-boundary-smoke|--publication]"
     ;;
 esac
 
@@ -169,6 +185,30 @@ run_target() {
   cargo test --locked -p quervant-objectstore --features s3 --test "$target" -- \
     --ignored --test-threads=1 "$@"
 }
+
+if [[ "$mode" == "publication" ]]; then
+  # The combined owned-etcd + real-provider target polls a large orchestration
+  # future; keep a bounded, explicit test-thread stack rather than relying on
+  # the harness default.
+  export RUST_MIN_STACK="${RUST_MIN_STACK:-33554432}"
+  log "verifying ${PUBLICATION_TARGET} has every executable case"
+  if ! publication_list="$(cargo test --locked -p quervant-distributed --all-features \
+    --test "$PUBLICATION_TARGET" -- --list)"; then
+    fail "${PUBLICATION_TARGET} discovery failed"
+  fi
+  for name in "${PUBLICATION_TESTS[@]}"; do
+    if ! grep -Fq "${name}: test" <<< "$publication_list"; then
+      fail "${PUBLICATION_TARGET} is missing executable test ${name}"
+    fi
+  done
+  log "running ${PUBLICATION_TARGET} serially against ${QUERVANT_RUSTFS_ENDPOINT}"
+  if ! cargo test --locked -p quervant-distributed --all-features --test "$PUBLICATION_TARGET" -- \
+    --ignored --test-threads=1; then
+    fail "${PUBLICATION_TARGET} failed"
+  fi
+  log "D04-P2 publication authority initialization acceptance passed"
+  exit 0
+fi
 
 if [[ "$mode" == "credential-smoke" ]]; then
   if ! run_target "$CREDENTIAL_TARGET" "$SMOKE_FILTER"; then

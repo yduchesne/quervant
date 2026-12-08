@@ -169,14 +169,33 @@ physical safety for a provisioned index.
   one bit; Finish requires the complete bitmap, every exact initial domain and
   every exact initial QPUB pointer before writing the incremented meta,
   `Provisioned` entry and Finish receipt.
-- The provider-neutral `ObjectStore` is used read-only: one bounded 512-byte
-  `get` of `pointer_key(shard)`, decoded and required to equal
+- The provider-neutral `ObjectStore` is used read-only by P1: one bounded
+  512-byte `get` of `pointer_key(shard)`, decoded and required to equal
   `PublicationPointer::initial(shard)`. No P1 path creates, replaces or deletes
   an ObjectStore object, allocates a grant, publishes, activates or reports
   readiness.
 
-D04-P2 still owns actual pointer creation, provider-backed initialization and
-cross-store crash resume; D04-D/H own grant allocation and operational recovery.
+**D04-P2 implementation.** `Coordinator::initialize_provisioning_shard` now
+joins the P1 progress plan, the D04-C canonical QPUB pointer and the D04-A
+`ConditionalObjectStore` contract. A fresh leader/catalog observation must
+report a `Commit` progress decision and an unset bit before one strict
+`create_if_absent` of `pointer_key(shard)` with exactly
+`PublicationPointer::initial(shard)` bytes through an externally qualified
+Authority store. Each invocation uses one absolute deadline, performs at most
+one conditional create and, after a fresh exact confirmation, at most one
+guarded P1 progress transaction.
+
+An exact pre-existing pointer proceeds without a write. Any create `Ok`,
+`Conflict` or `OutcomeUnknown` is followed by one fresh bounded versioned read;
+only the exact decoded initial image permits progress. A conflict with an
+absent pointer is a failure, unknown plus absent/unreadable stays
+`AmbiguousWrite`, and a present noninitial, foreign, malformed or oversized
+pointer is `InvalidAuthority` and is never overwritten. A set bit or
+`Provisioned` lifecycle never authorizes pointer or raw-metadata recreation.
+`finish_provisioning` remains the sole finalizer and still requires the complete
+bitmap, every exact generation-1 grant/recovery record and every initial pointer
+before `Provisioned`. D04-D/E/G/H/I own grants, owner installation, generation
+publication and operational recovery; D14 owns out-of-band rollback handling.
 Missing confirmed metadata fails closed even if no grant was ever installed, and
 `Provisioned` does not imply readiness.
 
@@ -306,6 +325,14 @@ bash tests/etcd/run.sh
 ```
 
 The script installs the pinned release in an isolated temporary directory, then runs the standard Cargo real catalog, coordinator and D04-P1 provisioning suites serially. The catalog fixture starts an authenticated single-member loopback HTTPS etcd with runtime PKI and RBAC. The independent raw etcd-client oracle asserts actual MVCC bytes and metadata, deliberate corruption, scoped RBAC denial, negative TLS and restart identity. The fixture directly checks child readiness, actual reaping, joined drains and native identity across restart. Successful execution of the Rust tests is sufficient; there is no separate output validator. This catalog suite is not multi-member quorum, HA, DR, ObjectStore or performance evidence.
+
+D04-P2 adds a separate combined runner:
+
+```bash
+bash tests/distributed/run-publication.sh
+```
+
+It installs the same pinned etcd release into its own temporary directory, exports `QUERVANT_D02_REAL_ETCD=1` and `QUERVANT_D03_REAL_ETCD=1`, resolves the pinned vendored `protoc`, and invokes `bash tests/rustfs/run-d04.sh --publication`. The RustFS runner retains its owned-or-external five-variable service contract, authenticated readiness, digest-pinned compose project and owned cleanup. The native `publication_etcd_rustfs` target starts and removes its own authenticated three-member etcd cluster, provisions an owned RustFS bucket and scoped Authority principal, and asserts exact QPUB bytes/ETags, raw generation-1 grant/recovery records and progress bits, negative authority images, a lost create acknowledgment, and successor convergence after a crash between the real create and etcd progress. This is pinned single-instance RustFS and two-shard evidence, not arbitrary S3, production IAM, all-shard latency or D14 rollback evidence.
 
 ## 13. Owners and non-goals
 
