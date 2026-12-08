@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::catalog::{IndexId, IndexLifecycle, SchemaVersion};
+use crate::catalog::{IndexId, SchemaVersion};
 
 use super::codec::validate_state_structure;
 use super::store::Snapshot;
@@ -321,7 +321,7 @@ pub(crate) fn choose_step(snapshot: &Snapshot) -> ControlResult<Option<Step>> {
         let metadata = snapshot
             .catalog_entry(managed.index_id)
             .ok_or(ControlError::CorruptMetadata)?;
-        if metadata.lifecycle() != IndexLifecycle::Creating {
+        if !metadata.lifecycle().admits_placement() {
             return Ok(Some(Step::RemoveManaged(managed.index_id)));
         }
         if metadata.schema_version().get() != managed.schema_version.get()

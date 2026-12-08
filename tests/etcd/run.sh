@@ -69,6 +69,10 @@ main() {
   echo "== Real etcd coordinator integration tests =="
   cargo test --locked -p quervant-distributed --test control_etcd \
     -- --ignored --test-threads=1
+
+  echo "== Real etcd provisioning integration tests =="
+  cargo test --locked -p quervant-distributed --test provisioning_etcd \
+    -- --ignored --test-threads=1
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

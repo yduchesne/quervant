@@ -22,8 +22,8 @@ use crate::catalog::{
 
 use super::backend::{
     Connector, ControlBackend, ControlCompare, ControlTxn, ControlWrite, LeaseReply,
-    MAX_CONTROL_COMPARES, checked_kv_header, epoch_key, leader_key, live_key, state_key, term_key,
-    validate_lease_reply,
+    MAX_CONTROL_COMPARES, ProvisioningTxn, checked_kv_header, epoch_key, leader_key, live_key,
+    state_key, term_key, validate_lease_reply,
 };
 use super::codec;
 use super::driver::{CoordinatorDriver, NodeDriver};
@@ -382,11 +382,13 @@ enum ScriptInvocation {
     Connect(usize),
     Range(RangeSpec),
     Txn(ControlTxn),
+    Provisioning(ProvisioningTxn),
     Grant(i64),
     Renew(i64),
     AnyConnect,
     AnyRange,
     AnyTxn,
+    AnyProvisioningTxn,
     AnyGrant,
     AnyRenew,
 }
@@ -395,7 +397,12 @@ impl ScriptInvocation {
     fn is_exact(&self) -> bool {
         matches!(
             self,
-            Self::Connect(_) | Self::Range(_) | Self::Txn(_) | Self::Grant(_) | Self::Renew(_)
+            Self::Connect(_)
+                | Self::Range(_)
+                | Self::Txn(_)
+                | Self::Provisioning(_)
+                | Self::Grant(_)
+                | Self::Renew(_)
         )
     }
 
@@ -404,6 +411,7 @@ impl ScriptInvocation {
             (Self::AnyConnect, Self::Connect(_))
             | (Self::AnyRange, Self::Range(_))
             | (Self::AnyTxn, Self::Txn(_))
+            | (Self::AnyProvisioningTxn, Self::Provisioning(_))
             | (Self::AnyGrant, Self::Grant(_))
             | (Self::AnyRenew, Self::Renew(_)) => true,
             (expected, actual) => expected == actual,
@@ -516,6 +524,7 @@ async fn resolve_action(action: ScriptAction, drops: Arc<Mutex<usize>>) -> Scrip
 enum Call {
     Range,
     Txn(ControlTxn),
+    Provisioning(ProvisioningTxn),
     Grant(i64),
     Renew(i64),
 }
@@ -616,19 +625,26 @@ impl Kv for FakeBackend {
     }
 }
 
-impl ControlBackend for FakeBackend {
-    fn control_txn<'a>(
+impl FakeBackend {
+    /// Shared submission path for both admitted transaction routes. The
+    /// `provisioning` marker changes only the recorded route/invocation; the
+    /// independent MVCC model applies the same exact comparisons and writes.
+    fn run_txn<'a>(
         &'a mut self,
         spec: ControlTxn,
+        provisioning: Option<ProvisioningTxn>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<TxnReply, KvFailure>> + Send + 'a>>
     {
-        self.invocations
-            .lock()
-            .unwrap()
-            .push(ScriptInvocation::Txn(spec.clone()));
+        let call = match &provisioning {
+            Some(spec) => Call::Provisioning(spec.clone()),
+            None => Call::Txn(spec.clone()),
+        };
+        let invocation = match &provisioning {
+            Some(spec) => ScriptInvocation::Provisioning(spec.clone()),
+            None => ScriptInvocation::Txn(spec.clone()),
+        };
         Box::pin(async move {
-            self.calls.lock().unwrap().push(Call::Txn(spec.clone()));
-            let invocation = ScriptInvocation::Txn(spec.clone());
+            self.calls.lock().unwrap().push(call);
             if let Some(action) = self.script.take(&invocation) {
                 match resolve_action(action, self.drops.clone()).await {
                     ScriptAction::Delegate => {}
@@ -715,6 +731,39 @@ impl ControlBackend for FakeBackend {
                 None => self.model.lock().unwrap().txn(&spec),
             }
         })
+    }
+}
+
+impl ControlBackend for FakeBackend {
+    fn control_txn<'a>(
+        &'a mut self,
+        spec: ControlTxn,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<TxnReply, KvFailure>> + Send + 'a>>
+    {
+        self.invocations
+            .lock()
+            .unwrap()
+            .push(ScriptInvocation::Txn(spec.clone()));
+        self.run_txn(spec, None)
+    }
+
+    fn provisioning_txn<'a>(
+        &'a mut self,
+        spec: ProvisioningTxn,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<TxnReply, KvFailure>> + Send + 'a>>
+    {
+        if spec.validate().is_err() {
+            return Box::pin(async { Err(KvFailure::InvalidResponse) });
+        }
+        self.invocations
+            .lock()
+            .unwrap()
+            .push(ScriptInvocation::Provisioning(spec.clone()));
+        let wire = ControlTxn {
+            compares: spec.compares.clone(),
+            writes: spec.writes.clone(),
+        };
+        self.run_txn(wire, Some(spec))
     }
 
     fn grant_lease<'a>(
@@ -2542,3 +2591,9 @@ mod placement;
 mod telemetry;
 mod timing_and_sessions;
 mod transactions;
+
+// ===========================================================================
+// D04-P1 — provisioning lifecycle fixtures.
+// ===========================================================================
+
+mod provisioning;

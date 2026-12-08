@@ -62,6 +62,9 @@ One namespace per etcd deployment: `/quervant/v1/`. Catalog prefix
 | `names/<exact-name>` | unique name → index id |
 | `schemas/<16hex-id>/<16hex-version>` | immutable canonical core descriptor |
 | `ops/<32hex-op>` | immutable committed mutation receipt |
+| `provisioning/<16hex-id>` | D04-P1 durable provisioning progress bitmap + frozen binding |
+| `/quervant/v1/publication/grants/<16hex-id>/<8hex-shard>` | D04-P1 initial grant-allocation domain |
+| `/quervant/v1/publication/recovery/<16hex-id>/<8hex-shard>` | D04-P1 initial recovery-control gate |
 
 Every value is a versioned `QCAT` envelope: magic, `u16` BE format version,
 kind, reserved, `u32` BE body length, body, then a SHA-256 trailer over
@@ -70,6 +73,19 @@ big-endian. The core schema descriptor inside a schema record is the existing
 canonical core `CodecSchema` bytes (little-endian, opaque to the catalog).
 Decoding rejects truncation, trailing bytes, corruption, unknown kind/version,
 and non-canonical encodings.
+
+Kinds 1–5 are the D02 records. D04-P1 adds three further QCAT v1 kinds under
+the same envelope and canonical re-encode check: kind 6 `ProvisioningRecord`
+(frozen cluster/index/operation, schema version and fingerprint, routing, and a
+canonical per-shard confirmed bitmap), kind 7 `GrantAllocation` (the explicitly
+established empty generation-1 domain: no highest epoch, no latest grant) and
+kind 8 `RecoveryControl` (generation 1, `NORMAL` phase, no recovery operation).
+Kinds 7/8 are durable, unleased and **immutable** in D04-P1: any reserved
+presence/phase value, a different generation or trailing bytes is
+`CorruptMetadata`. The bitmap length is exactly `ceil(shard_count/8)` (at most
+128), shard `i` is bit `i%8` of byte `i/8` (least significant first), and unused
+high bits of the final byte must be zero. Progress only changes a zero bit to
+one; no operation clears a bit or rewrites an established domain.
 
 `meta` is the serialization guard for all catalog mutations. Mutations increment
 the logical catalog version exactly once and are submitted as **one** etcd
@@ -123,15 +139,46 @@ rewrite is detected as `CorruptMetadata` rather than accepted.
 Absent ──create──▶ Creating ──begin_delete──▶ DeletingUnprovisioned ──finish──▶ Deleted
                       │  ▲                        (name stays reserved)              │
                       │  └── rename / replace_schema only here                      terminal
+                      │
+                      └──begin_provisioning──▶ Provisioning ──finish_provisioning──▶ Provisioned
+                          (rename still allowed)   (rename still allowed)               (rename still allowed)
 ```
 
 `Deleted` is terminal for that id forever. A name may be reclaimed only by a
-**new** id after the final tombstone. There is no `Active`, `Provisioning`, or
-readiness state, and no generic finalizer. Later work must extend the lifecycle
-explicitly; `finish_delete_unprovisioned` must never be used to skip physical
-safety for a provisioned index.
+**new** id after the final tombstone. There is no `Active` state, no generic
+finalizer and no readiness claim. `Provisioning` and `Provisioned` never return
+to `Creating`: `replace_schema`, `begin_delete_unprovisioned` and
+`finish_delete_unprovisioned` are refused there, and only rename (name and entry
+version) remains legal. `finish_delete_unprovisioned` must never be used to skip
+physical safety for a provisioned index.
 
-**Approved D04 extension (not implemented by D02).** [D04-P1/P2 provisioning architecture](D04-PUBLICATION-AUTHORITY.md#durable-catalog-provisioning-and-authority-initialization-d04-p1--d04-p2) adds `Provisioning` and `Provisioned`. BeginProvisioning is an irreversible durable boundary before pointer creation; freeze schema/routing, permit rename, prohibit metadata-only deletion and rollback to Creating, and admit grants/publication only after all expected shard pointers and explicit initial allocation/recovery domains are confirmed. D04-P1 defines the bounded atomic initial-domain/progress transaction and canonical initial metadata; D04-P2 composes it with strict pointer initialization. Missing confirmed metadata fails closed, even if no grant was ever installed. The bounded durable provisioning record and typed fenced catalog operations are D04-P1; actual storage initialization and cross-store crash reconciliation are D04-P2. Provisioned does not imply readiness.
+**D04-P1 implementation.** [D04-P1/P2 provisioning architecture](D04-PUBLICATION-AUTHORITY.md#durable-catalog-provisioning-and-authority-initialization-d04-p1--d04-p2) is now implemented at the metadata layer:
+
+- Lifecycle tags 4 (`Provisioning`) and 5 (`Provisioned`) are appended to the
+  existing 1–3 tags; old records decode unchanged.
+- `ProvisioningOperationId` is a distinct validated nonzero wrapper over the
+  existing 16-byte catalog `OperationId`. `Begin` writes its immutable D02
+  receipt under that underlying id (kind 6) and `Finish` writes a separate
+  receipt under its own caller-supplied `OperationId` (kind 7). Receipt
+  lifecycle pairing admits `Begin -> Provisioning` and `Finish -> Provisioned`
+  and keeps every historical pairing unchanged.
+- The Coordinator owns the leadership proof and executes only the three
+  approved plans through a dedicated fenced provisioning transaction route
+  (see D03). Begin freezes schema/routing and installs the zero-bit progress
+  record; per-shard progress creates only missing exact initial domains and sets
+  one bit; Finish requires the complete bitmap, every exact initial domain and
+  every exact initial QPUB pointer before writing the incremented meta,
+  `Provisioned` entry and Finish receipt.
+- The provider-neutral `ObjectStore` is used read-only: one bounded 512-byte
+  `get` of `pointer_key(shard)`, decoded and required to equal
+  `PublicationPointer::initial(shard)`. No P1 path creates, replaces or deletes
+  an ObjectStore object, allocates a grant, publishes, activates or reports
+  readiness.
+
+D04-P2 still owns actual pointer creation, provider-backed initialization and
+cross-store crash resume; D04-D/H own grant allocation and operational recovery.
+Missing confirmed metadata fails closed even if no grant was ever installed, and
+`Provisioned` does not imply readiness.
 
 ## 7. Trusted operator model
 
@@ -223,6 +270,13 @@ checked before submission and again before any success is published (including
 ≤ 16 comparisons, ≤ 8 writes, ≤ 256 KiB input, 256-byte keys. Record ≤ 65,536
 bytes; descriptor ≤ 32,768 bytes; ≤ 128 fields.
 
+The D04-P1 provisioning transaction route is separate and bounded to ≤ 96
+comparisons, exactly four writes for `Begin`, at most three for
+`Progress`/`Finish`, the same 256-byte keys, 65,536-byte values and 256 KiB
+aggregate input. Its validator admits only the prescribed catalog, provisioning
+and publication-domain keys and writes for each variant; the ordinary control
+transaction keeps its three-write cap and control-only key policy.
+
 Receipts, schema versions and tombstones are retained permanently in D02. On
 quota refusal the catalog fails; nothing is deleted automatically. D13/D14 own
 retention, backup and maintenance sizing.
@@ -251,7 +305,7 @@ SHA-256 verified) is used:
 bash tests/etcd/run.sh
 ```
 
-The script installs the pinned release in an isolated temporary directory, then runs the standard Cargo real catalog and coordinator suites. The catalog fixture starts an authenticated single-member loopback HTTPS etcd with runtime PKI and RBAC. The independent raw etcd-client oracle asserts actual MVCC bytes and metadata, deliberate corruption, scoped RBAC denial, negative TLS and restart identity. The fixture directly checks child readiness, actual reaping, joined drains and native identity across restart. Successful execution of the Rust tests is sufficient; there is no separate output validator. This catalog suite is not multi-member quorum, HA, DR, ObjectStore or performance evidence.
+The script installs the pinned release in an isolated temporary directory, then runs the standard Cargo real catalog, coordinator and D04-P1 provisioning suites serially. The catalog fixture starts an authenticated single-member loopback HTTPS etcd with runtime PKI and RBAC. The independent raw etcd-client oracle asserts actual MVCC bytes and metadata, deliberate corruption, scoped RBAC denial, negative TLS and restart identity. The fixture directly checks child readiness, actual reaping, joined drains and native identity across restart. Successful execution of the Rust tests is sufficient; there is no separate output validator. This catalog suite is not multi-member quorum, HA, DR, ObjectStore or performance evidence.
 
 ## 13. Owners and non-goals
 

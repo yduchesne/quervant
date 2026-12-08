@@ -8,7 +8,10 @@ use std::time::Duration;
 
 use quervant_core::contract::schema::Schema;
 
-use super::codec::{IndexRecord, MetaRecord, NameRecord, ReceiptRecord, SchemaRecord, sha256};
+use super::codec::{
+    GrantAllocation, IndexRecord, MetaRecord, NameRecord, ProvisioningRecord, ReceiptRecord,
+    RecoveryControl, SchemaRecord, sha256,
+};
 use super::kv::{
     CompareSpec, Kv, KvFailure, KvPair, RangeReply, RangeSpec, TxnReply, TxnSpec, WriteSpec,
     prefix_end,
@@ -16,8 +19,9 @@ use super::kv::{
 use super::schema::SchemaDescriptor;
 use super::types::{
     CatalogEntry, CatalogError, CatalogPage, CatalogResult, CatalogVersion, CatalogView, ClusterId,
-    EntryVersion, IndexId, IndexLifecycle, IndexMetadata, IndexName, MutationReceipt, OperationId,
-    RoutingTopology, SchemaVersion, command_tag,
+    EntryVersion, IndexId, IndexLifecycle, IndexMetadata, IndexName, LogicalShardId,
+    MutationReceipt, OperationId, ProvisioningOperationId, RoutingTopology, SchemaVersion,
+    command_tag,
 };
 
 /// Absolute per-public-operation budget.
@@ -74,6 +78,39 @@ pub(crate) fn schema_key(id: IndexId, version: SchemaVersion) -> Vec<u8> {
 pub(crate) fn op_key(op: OperationId) -> Vec<u8> {
     let mut key = ops_prefix().to_vec();
     key.extend_from_slice(format!("{op}").as_bytes());
+    key
+}
+
+fn provisioning_prefix() -> &'static [u8] {
+    b"/quervant/v1/catalog/provisioning/"
+}
+
+fn grants_prefix() -> &'static [u8] {
+    b"/quervant/v1/publication/grants/"
+}
+
+fn recovery_prefix() -> &'static [u8] {
+    b"/quervant/v1/publication/recovery/"
+}
+
+/// The exact per-index provisioning progress key.
+pub(crate) fn provisioning_key(id: IndexId) -> Vec<u8> {
+    let mut key = provisioning_prefix().to_vec();
+    key.extend_from_slice(format!("{id}").as_bytes());
+    key
+}
+
+/// The exact per-shard initial grant-allocation domain key.
+pub(crate) fn grant_key(shard: LogicalShardId) -> Vec<u8> {
+    let mut key = grants_prefix().to_vec();
+    key.extend_from_slice(format!("{}/{:08x}", shard.index(), shard.shard()).as_bytes());
+    key
+}
+
+/// The exact per-shard initial recovery-control domain key.
+pub(crate) fn recovery_key(shard: LogicalShardId) -> Vec<u8> {
+    let mut key = recovery_prefix().to_vec();
+    key.extend_from_slice(format!("{}/{:08x}", shard.index(), shard.shard()).as_bytes());
     key
 }
 
@@ -562,7 +599,10 @@ impl<K: Kv + Send> Catalog<K> {
                     .await?;
                 match (record.lifecycle, pair) {
                     (
-                        IndexLifecycle::Creating | IndexLifecycle::DeletingUnprovisioned,
+                        IndexLifecycle::Creating
+                        | IndexLifecycle::DeletingUnprovisioned
+                        | IndexLifecycle::Provisioning
+                        | IndexLifecycle::Provisioned,
                         Some(pair),
                     ) => {
                         let binding = self.decode_name_at(&pair, &record.name, next_index)?;
@@ -571,7 +611,13 @@ impl<K: Kv + Send> Catalog<K> {
                         }
                         Some(pair)
                     }
-                    (IndexLifecycle::Creating | IndexLifecycle::DeletingUnprovisioned, None) => {
+                    (
+                        IndexLifecycle::Creating
+                        | IndexLifecycle::DeletingUnprovisioned
+                        | IndexLifecycle::Provisioning
+                        | IndexLifecycle::Provisioned,
+                        None,
+                    ) => {
                         return Err(CatalogError::CorruptMetadata);
                     }
                     (IndexLifecycle::Deleted, None) => None,
@@ -1218,7 +1264,9 @@ impl<K: Kv + Send> Catalog<K> {
                 if loaded.record.entry_version != expected {
                     return Err(CatalogError::StaleEntry);
                 }
-                if loaded.record.lifecycle != IndexLifecycle::Creating {
+                // Rename is allowed in every placement-valid lifecycle; the
+                // frozen schema and routing are never touched.
+                if !loaded.record.lifecycle.admits_placement() {
                     return Err(CatalogError::InvalidLifecycle);
                 }
                 if loaded.record.name == new_name {
@@ -1256,7 +1304,7 @@ impl<K: Kv + Send> Catalog<K> {
                     catalog_version: next_version,
                     index_id: id,
                     resulting_name: new_name.clone(),
-                    resulting_lifecycle: IndexLifecycle::Creating,
+                    resulting_lifecycle: loaded.record.lifecycle,
                     resulting_schema_version: loaded.record.schema_version,
                     resulting_schema_sha: loaded.record.schema_sha,
                 };
@@ -1452,7 +1500,9 @@ impl<K: Kv + Send> Catalog<K> {
                 (command_tag::BEGIN_DELETE_UNPROVISIONED, false)
             }
             IndexLifecycle::Deleted => (command_tag::FINISH_DELETE_UNPROVISIONED, true),
-            IndexLifecycle::Creating => return Err(CatalogError::CorruptMetadata),
+            IndexLifecycle::Creating
+            | IndexLifecycle::Provisioning
+            | IndexLifecycle::Provisioned => return Err(CatalogError::CorruptMetadata),
         };
         let old_name = loaded.record.name.clone();
         let old_name_pair = loaded
@@ -1713,4 +1763,635 @@ impl<K: Kv + Send> Catalog<K> {
             loaded.map(|entry| entry.into_entry(self.cluster_id).metadata),
         )
     }
+}
+
+// ---------------------------------------------------------------------------
+// D04-P1 provisioning plans.
+//
+// The catalog owns the record validation, command digests and the typed
+// mutation plans for `Begin`, per-shard `Progress` and `Finish`. The control
+// layer owns leadership proof: it supplies the term/state/leader comparisons,
+// submits the transaction through the dedicated provisioning route and reads
+// the provider-neutral pointer. No function here creates, replaces or deletes
+// an ObjectStore object, issues a grant, publishes or activates anything.
+// ---------------------------------------------------------------------------
+
+/// The frozen binding a provisioning operation is authorized against.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct ProvisioningBinding {
+    pub(crate) index_id: IndexId,
+    pub(crate) operation: ProvisioningOperationId,
+    pub(crate) schema_version: SchemaVersion,
+    pub(crate) schema_sha: [u8; 32],
+    pub(crate) routing: RoutingTopology,
+}
+
+impl ProvisioningBinding {
+    fn from_record(record: &ProvisioningRecord) -> Self {
+        Self {
+            index_id: record.index_id,
+            operation: record.operation,
+            schema_version: record.schema_version,
+            schema_sha: record.schema_sha,
+            routing: record.routing,
+        }
+    }
+
+    /// The qualified logical shard for one in-range ordinal.
+    pub(crate) fn shard(self, cluster: ClusterId, shard: u32) -> CatalogResult<LogicalShardId> {
+        self.routing.shard(cluster, self.index_id, shard)
+    }
+
+    /// Whether the frozen binding still equals the current index entry.
+    fn matches(self, record: &IndexRecord) -> bool {
+        record.schema_version == self.schema_version
+            && record.schema_sha == self.schema_sha
+            && record.routing == self.routing
+    }
+}
+
+/// One catalog-side provisioning mutation: exact catalog comparisons and writes.
+///
+/// The control layer prepends the fencing comparisons and submits this through
+/// the provisioning transaction route. Every write here is durable and unleased.
+pub(crate) struct ProvisioningCommit {
+    pub(crate) compares: Vec<CompareSpec>,
+    pub(crate) writes: Vec<WriteSpec>,
+    pub(crate) binding: ProvisioningBinding,
+}
+
+/// The decision for one `Begin` invocation.
+pub(crate) enum BeginDecision {
+    /// A new exact plan to submit.
+    Commit(ProvisioningCommit),
+    /// Exact replay of the bound, currently `Provisioning` operation.
+    Replay,
+    /// The index already completed valid provisioning.
+    AlreadyProvisioned,
+}
+
+/// The decision for one per-shard confirmation invocation.
+pub(crate) enum ProgressDecision {
+    /// A new exact plan to submit (sets this shard's bit only).
+    Commit(ProvisioningCommit),
+    /// The shard bit and both domains are already exactly confirmed.
+    AlreadyConfirmed(ProvisioningBinding),
+}
+
+/// The decision for one `Finish` invocation.
+pub(crate) enum FinishDecision {
+    /// A new exact plan to submit.
+    Commit(ProvisioningCommit),
+    /// The index already completed valid provisioning.
+    Replay(ProvisioningBinding),
+}
+
+/// A distinct digest domain keeps provisioning commands structurally separate
+/// from the ordinary D02 metadata command digest.
+const PROVISIONING_COMMAND_DOMAIN: &[u8] = b"quervant-catalog-provisioning-command-v1\0";
+
+/// The canonical provisioning command digest.
+///
+/// Begin binds `(cluster, operation id, index, expected entry version)` so the
+/// same operation id with a different command is an explicit conflict. Finish
+/// binds the provisioning operation so a Finish receipt can never be replayed
+/// across provisioning operations.
+pub(crate) fn provisioning_digest(
+    cluster: ClusterId,
+    operation: OperationId,
+    kind: u8,
+    index: IndexId,
+    expected: Option<EntryVersion>,
+    bound: Option<ProvisioningOperationId>,
+) -> [u8; 32] {
+    let mut bytes = Vec::with_capacity(112);
+    bytes.extend_from_slice(PROVISIONING_COMMAND_DOMAIN);
+    bytes.extend_from_slice(cluster.as_bytes());
+    bytes.extend_from_slice(operation.as_bytes());
+    bytes.push(kind);
+    bytes.extend_from_slice(&index.get().to_be_bytes());
+    match expected {
+        Some(expected) => {
+            bytes.push(1);
+            bytes.extend_from_slice(&expected.get().to_be_bytes());
+        }
+        None => bytes.push(0),
+    }
+    match bound {
+        Some(bound) => {
+            bytes.push(1);
+            bytes.extend_from_slice(bound.as_bytes());
+        }
+        None => bytes.push(0),
+    }
+    sha256(&bytes)
+}
+
+impl<K: Kv + Send> Catalog<K> {
+    async fn read_meta_at_guard(
+        &mut self,
+        deadline: tokio::time::Instant,
+        guard: &ControlCatalogGuard,
+    ) -> CatalogResult<MetaRead> {
+        let meta = self.read_meta_at(deadline, &guard.view).await?;
+        if meta.meta_mod_revision != guard.meta_mod_revision || meta.meta_bytes != guard.meta_bytes
+        {
+            return Err(CatalogError::CorruptMetadata);
+        }
+        Ok(meta)
+    }
+
+    async fn read_provisioning_record(
+        &mut self,
+        deadline: tokio::time::Instant,
+        revision: i64,
+        index: IndexId,
+    ) -> CatalogResult<Option<(KvPair, ProvisioningRecord)>> {
+        let Some(pair) = self
+            .read_exact(deadline, provisioning_key(index), Some(revision))
+            .await?
+        else {
+            return Ok(None);
+        };
+        if pair.lease != 0 || pair.version <= 0 {
+            return Err(CatalogError::CorruptMetadata);
+        }
+        let record = ProvisioningRecord::decode(&pair.value)?;
+        if record.cluster_id != self.cluster_id || record.index_id != index {
+            return Err(CatalogError::CorruptMetadata);
+        }
+        Ok(Some((pair, record)))
+    }
+
+    /// Read and validate one exact initial domain record at the pinned revision.
+    async fn read_domain(
+        &mut self,
+        deadline: tokio::time::Instant,
+        key: Vec<u8>,
+        revision: i64,
+        expected: LogicalShardId,
+        kind: DomainKind,
+    ) -> CatalogResult<Option<KvPair>> {
+        let Some(pair) = self.read_exact(deadline, key, Some(revision)).await? else {
+            return Ok(None);
+        };
+        require_immutable_pair(&pair)?;
+        if pair.lease != 0 {
+            return Err(CatalogError::CorruptMetadata);
+        }
+        match kind {
+            DomainKind::Grant => {
+                let record = GrantAllocation::decode(&pair.value)?;
+                if record.cluster_id != expected.cluster()
+                    || record.index_id != expected.index()
+                    || record.shard != expected.shard()
+                {
+                    return Err(CatalogError::CorruptMetadata);
+                }
+            }
+            DomainKind::Recovery => {
+                let record = RecoveryControl::decode(&pair.value)?;
+                if record.cluster_id != expected.cluster()
+                    || record.index_id != expected.index()
+                    || record.shard != expected.shard()
+                {
+                    return Err(CatalogError::CorruptMetadata);
+                }
+            }
+        }
+        Ok(Some(pair))
+    }
+
+    /// Begin provisioning from one fresh admitted anchor.
+    pub(crate) async fn control_begin_provisioning(
+        &mut self,
+        deadline: tokio::time::Instant,
+        guard: &ControlCatalogGuard,
+        index: IndexId,
+        expected: EntryVersion,
+        operation: ProvisioningOperationId,
+    ) -> CatalogResult<BeginDecision> {
+        let meta = self.read_meta_at_guard(deadline, guard).await?;
+        let begin_op = operation.operation_id();
+        let digest = provisioning_digest(
+            self.cluster_id,
+            begin_op,
+            command_tag::BEGIN_PROVISIONING,
+            index,
+            Some(expected),
+            None,
+        );
+
+        // A historical receipt is never fresh authorization on its own: the
+        // current leader, lifecycle and bound record are re-observed below.
+        if let Some(receipt) = self
+            .read_receipt(deadline, &guard.view, meta.next_index, begin_op)
+            .await?
+        {
+            if receipt.command_kind != command_tag::BEGIN_PROVISIONING
+                || receipt.command_sha != digest
+            {
+                return Err(CatalogError::OperationConflict);
+            }
+            let loaded = self
+                .load_entry_inner(deadline, guard.view, meta.next_index, index, None)
+                .await?
+                .ok_or(CatalogError::CorruptMetadata)?;
+            let Some((_, record)) = self
+                .read_provisioning_record(deadline, guard.view.revision(), index)
+                .await?
+            else {
+                return Err(CatalogError::CorruptMetadata);
+            };
+            let binding = ProvisioningBinding::from_record(&record);
+            if record.operation != operation || !binding.matches(&loaded.record) {
+                return Err(CatalogError::CorruptMetadata);
+            }
+            return match loaded.record.lifecycle {
+                IndexLifecycle::Provisioning => finish_read(deadline, BeginDecision::Replay),
+                IndexLifecycle::Provisioned => {
+                    if !record.is_complete() {
+                        return Err(CatalogError::CorruptMetadata);
+                    }
+                    finish_read(deadline, BeginDecision::AlreadyProvisioned)
+                }
+                _ => Err(CatalogError::CorruptMetadata),
+            };
+        }
+
+        let loaded = self
+            .load_entry_inner(deadline, guard.view, meta.next_index, index, None)
+            .await?
+            .ok_or(CatalogError::NotFound)?;
+        if loaded.record.entry_version != expected {
+            return Err(CatalogError::StaleEntry);
+        }
+        if !loaded.record.lifecycle.admits_schema_replacement() {
+            return Err(CatalogError::InvalidLifecycle);
+        }
+        if self
+            .read_provisioning_record(deadline, guard.view.revision(), index)
+            .await?
+            .is_some()
+        {
+            // A `Creating` entry can never carry a provisioning record.
+            return Err(CatalogError::CorruptMetadata);
+        }
+
+        let name_pair = loaded
+            .name_pair
+            .clone()
+            .ok_or(CatalogError::CorruptMetadata)?;
+        let next_version = meta.catalog_version().checked_next()?;
+        let entry_version =
+            EntryVersion::new(next_version.get()).map_err(|_| CatalogError::LimitExceeded)?;
+        let updated = IndexRecord {
+            lifecycle: IndexLifecycle::Provisioning,
+            entry_version,
+            ..loaded.record.clone()
+        };
+        let record = ProvisioningRecord::new(
+            self.cluster_id,
+            index,
+            operation,
+            loaded.record.schema_version,
+            loaded.record.schema_sha,
+            loaded.record.routing,
+        );
+        let receipt = ReceiptRecord {
+            cluster_id: self.cluster_id,
+            operation_id: begin_op,
+            command_kind: command_tag::BEGIN_PROVISIONING,
+            command_sha: digest,
+            catalog_version: next_version,
+            index_id: index,
+            resulting_name: loaded.record.name.clone(),
+            resulting_lifecycle: IndexLifecycle::Provisioning,
+            resulting_schema_version: loaded.record.schema_version,
+            resulting_schema_sha: loaded.record.schema_sha,
+        };
+        let compares = vec![
+            CompareSpec::ModRevisionEq(index_key(index), loaded.index_pair.mod_revision),
+            CompareSpec::ValueEq(index_key(index), loaded.index_pair.value.clone()),
+            CompareSpec::ModRevisionEq(
+                schema_key(index, loaded.record.schema_version),
+                loaded.schema_pair.mod_revision,
+            ),
+            CompareSpec::ValueEq(
+                schema_key(index, loaded.record.schema_version),
+                loaded.schema_pair.value.clone(),
+            ),
+            CompareSpec::ModRevisionEq(name_key(&loaded.record.name), name_pair.mod_revision),
+            CompareSpec::ValueEq(name_key(&loaded.record.name), name_pair.value.clone()),
+            CompareSpec::VersionEq(op_key(begin_op), 0),
+            CompareSpec::VersionEq(provisioning_key(index), 0),
+        ];
+        let writes = vec![
+            WriteSpec::Put(
+                meta_key(),
+                build_meta(
+                    self.cluster_id,
+                    self.native_id,
+                    meta.next_index,
+                    next_version,
+                )
+                .encode()?,
+            ),
+            WriteSpec::Put(index_key(index), updated.encode()?),
+            WriteSpec::Put(provisioning_key(index), record.encode()?),
+            WriteSpec::Put(op_key(begin_op), receipt.encode()?),
+        ];
+        finish_read(
+            deadline,
+            BeginDecision::Commit(ProvisioningCommit {
+                compares,
+                writes,
+                binding: ProvisioningBinding::from_record(&record),
+            }),
+        )
+    }
+
+    /// Confirm one shard: create only missing exact domains and set one bit.
+    pub(crate) async fn control_confirm_provisioning(
+        &mut self,
+        deadline: tokio::time::Instant,
+        guard: &ControlCatalogGuard,
+        index: IndexId,
+        operation: ProvisioningOperationId,
+        shard: u32,
+    ) -> CatalogResult<ProgressDecision> {
+        let meta = self.read_meta_at_guard(deadline, guard).await?;
+        let loaded = self
+            .load_entry_inner(deadline, guard.view, meta.next_index, index, None)
+            .await?
+            .ok_or(CatalogError::NotFound)?;
+        if !matches!(
+            loaded.record.lifecycle,
+            IndexLifecycle::Provisioning | IndexLifecycle::Provisioned
+        ) {
+            return Err(CatalogError::InvalidLifecycle);
+        }
+        let Some((record_pair, record)) = self
+            .read_provisioning_record(deadline, guard.view.revision(), index)
+            .await?
+        else {
+            return Err(CatalogError::CorruptMetadata);
+        };
+        if record.operation != operation {
+            return Err(CatalogError::OperationConflict);
+        }
+        let binding = ProvisioningBinding::from_record(&record);
+        if !binding.matches(&loaded.record) {
+            return Err(CatalogError::CorruptMetadata);
+        }
+        let logical = binding.shard(self.cluster_id, shard)?;
+        let grant_key = grant_key(logical);
+        let recovery_key = recovery_key(logical);
+        let grant = self
+            .read_domain(
+                deadline,
+                grant_key.clone(),
+                guard.view.revision(),
+                logical,
+                DomainKind::Grant,
+            )
+            .await?;
+        let recovery = self
+            .read_domain(
+                deadline,
+                recovery_key.clone(),
+                guard.view.revision(),
+                logical,
+                DomainKind::Recovery,
+            )
+            .await?;
+
+        let confirmed = record.bit(shard)?;
+        if confirmed || loaded.record.lifecycle == IndexLifecycle::Provisioned {
+            // A confirmed bit must always have both exact domains. This is
+            // corruption, never an invitation to repair or recreate.
+            if grant.is_none() || recovery.is_none() {
+                return Err(CatalogError::CorruptMetadata);
+            }
+            if loaded.record.lifecycle == IndexLifecycle::Provisioned && !record.is_complete() {
+                return Err(CatalogError::CorruptMetadata);
+            }
+            return finish_read(deadline, ProgressDecision::AlreadyConfirmed(binding));
+        }
+
+        let mut updated = record.clone();
+        updated.set_bit(shard)?;
+        let mut compares = vec![
+            CompareSpec::ModRevisionEq(index_key(index), loaded.index_pair.mod_revision),
+            CompareSpec::ValueEq(index_key(index), loaded.index_pair.value.clone()),
+            CompareSpec::ModRevisionEq(
+                schema_key(index, loaded.record.schema_version),
+                loaded.schema_pair.mod_revision,
+            ),
+            CompareSpec::ValueEq(
+                schema_key(index, loaded.record.schema_version),
+                loaded.schema_pair.value.clone(),
+            ),
+            CompareSpec::ModRevisionEq(provisioning_key(index), record_pair.mod_revision),
+            CompareSpec::ValueEq(provisioning_key(index), record_pair.value.clone()),
+        ];
+        let mut writes = vec![WriteSpec::Put(provisioning_key(index), updated.encode()?)];
+        match &grant {
+            Some(pair) => {
+                compares.push(CompareSpec::ModRevisionEq(
+                    grant_key.clone(),
+                    pair.mod_revision,
+                ));
+                compares.push(CompareSpec::ValueEq(grant_key.clone(), pair.value.clone()));
+            }
+            None => {
+                compares.push(CompareSpec::VersionEq(grant_key.clone(), 0));
+                writes.push(WriteSpec::Put(
+                    grant_key,
+                    GrantAllocation::initial(logical).encode()?,
+                ));
+            }
+        }
+        match &recovery {
+            Some(pair) => {
+                compares.push(CompareSpec::ModRevisionEq(
+                    recovery_key.clone(),
+                    pair.mod_revision,
+                ));
+                compares.push(CompareSpec::ValueEq(
+                    recovery_key.clone(),
+                    pair.value.clone(),
+                ));
+            }
+            None => {
+                compares.push(CompareSpec::VersionEq(recovery_key.clone(), 0));
+                writes.push(WriteSpec::Put(
+                    recovery_key,
+                    RecoveryControl::initial(logical).encode()?,
+                ));
+            }
+        }
+        finish_read(
+            deadline,
+            ProgressDecision::Commit(ProvisioningCommit {
+                compares,
+                writes,
+                binding,
+            }),
+        )
+    }
+
+    /// Finish provisioning from a fresh admitted anchor.
+    ///
+    /// The complete bitmap plus every exact initial domain record are required;
+    /// every expected initial pointer is checked by the control layer under the
+    /// same absolute budget. The immutable progress record is the transaction
+    /// guard for the completed set.
+    pub(crate) async fn control_finish_provisioning(
+        &mut self,
+        deadline: tokio::time::Instant,
+        guard: &ControlCatalogGuard,
+        index: IndexId,
+        operation: ProvisioningOperationId,
+        finish_op: OperationId,
+    ) -> CatalogResult<FinishDecision> {
+        let meta = self.read_meta_at_guard(deadline, guard).await?;
+        let loaded = self
+            .load_entry_inner(deadline, guard.view, meta.next_index, index, None)
+            .await?
+            .ok_or(CatalogError::NotFound)?;
+        if !matches!(
+            loaded.record.lifecycle,
+            IndexLifecycle::Provisioning | IndexLifecycle::Provisioned
+        ) {
+            return Err(CatalogError::InvalidLifecycle);
+        }
+        let Some((record_pair, record)) = self
+            .read_provisioning_record(deadline, guard.view.revision(), index)
+            .await?
+        else {
+            return Err(CatalogError::CorruptMetadata);
+        };
+        if record.operation != operation {
+            return Err(CatalogError::OperationConflict);
+        }
+        let binding = ProvisioningBinding::from_record(&record);
+        if !binding.matches(&loaded.record) {
+            return Err(CatalogError::CorruptMetadata);
+        }
+        if !record.is_complete() {
+            return Err(CatalogError::InvalidTransition);
+        }
+
+        // Bounded 1..=1024 topology scan; a 1024-shard scan may exceed the
+        // absolute budget, which must surface as `Deadline` with no write.
+        for shard in record.routing.shards() {
+            let logical = binding.shard(self.cluster_id, shard)?;
+            for (key, kind) in [
+                (grant_key(logical), DomainKind::Grant),
+                (recovery_key(logical), DomainKind::Recovery),
+            ] {
+                if self
+                    .read_domain(deadline, key, guard.view.revision(), logical, kind)
+                    .await?
+                    .is_none()
+                {
+                    return Err(CatalogError::CorruptMetadata);
+                }
+            }
+        }
+
+        let digest = provisioning_digest(
+            self.cluster_id,
+            finish_op,
+            command_tag::FINISH_PROVISIONING,
+            index,
+            None,
+            Some(operation),
+        );
+        if let Some(receipt) = self
+            .read_receipt(deadline, &guard.view, meta.next_index, finish_op)
+            .await?
+        {
+            if receipt.command_kind != command_tag::FINISH_PROVISIONING
+                || receipt.command_sha != digest
+                || receipt.index_id != index
+            {
+                return Err(CatalogError::OperationConflict);
+            }
+            if loaded.record.lifecycle != IndexLifecycle::Provisioned {
+                return Err(CatalogError::CorruptMetadata);
+            }
+        }
+
+        if loaded.record.lifecycle == IndexLifecycle::Provisioned {
+            return finish_read(deadline, FinishDecision::Replay(binding));
+        }
+
+        let next_version = meta.catalog_version().checked_next()?;
+        let entry_version =
+            EntryVersion::new(next_version.get()).map_err(|_| CatalogError::LimitExceeded)?;
+        let updated = IndexRecord {
+            lifecycle: IndexLifecycle::Provisioned,
+            entry_version,
+            ..loaded.record.clone()
+        };
+        let receipt = ReceiptRecord {
+            cluster_id: self.cluster_id,
+            operation_id: finish_op,
+            command_kind: command_tag::FINISH_PROVISIONING,
+            command_sha: digest,
+            catalog_version: next_version,
+            index_id: index,
+            resulting_name: loaded.record.name.clone(),
+            resulting_lifecycle: IndexLifecycle::Provisioned,
+            resulting_schema_version: loaded.record.schema_version,
+            resulting_schema_sha: loaded.record.schema_sha,
+        };
+        let compares = vec![
+            CompareSpec::ModRevisionEq(index_key(index), loaded.index_pair.mod_revision),
+            CompareSpec::ValueEq(index_key(index), loaded.index_pair.value.clone()),
+            CompareSpec::ModRevisionEq(
+                schema_key(index, loaded.record.schema_version),
+                loaded.schema_pair.mod_revision,
+            ),
+            CompareSpec::ValueEq(
+                schema_key(index, loaded.record.schema_version),
+                loaded.schema_pair.value.clone(),
+            ),
+            CompareSpec::ModRevisionEq(provisioning_key(index), record_pair.mod_revision),
+            CompareSpec::ValueEq(provisioning_key(index), record_pair.value.clone()),
+            CompareSpec::VersionEq(op_key(finish_op), 0),
+        ];
+        // A rename may race or precede Finish: the receipt records the current
+        // name, and the index compare forces a fresh explicit call on conflict.
+        let writes = vec![
+            WriteSpec::Put(
+                meta_key(),
+                build_meta(
+                    self.cluster_id,
+                    self.native_id,
+                    meta.next_index,
+                    next_version,
+                )
+                .encode()?,
+            ),
+            WriteSpec::Put(index_key(index), updated.encode()?),
+            WriteSpec::Put(op_key(finish_op), receipt.encode()?),
+        ];
+        finish_read(
+            deadline,
+            FinishDecision::Commit(ProvisioningCommit {
+                compares,
+                writes,
+                binding,
+            }),
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DomainKind {
+    Grant,
+    Recovery,
 }

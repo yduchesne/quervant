@@ -7,12 +7,14 @@
 use std::collections::BTreeMap;
 
 use crate::catalog::kv::{KvPair, RangeReply, RangeSpec, TxnReply};
-use crate::catalog::store::{Catalog, ControlCatalogGuard};
-use crate::catalog::{ClusterId, IndexId, IndexLifecycle, IndexMetadata};
+pub(crate) use crate::catalog::store::{BeginDecision, FinishDecision, ProgressDecision};
+use crate::catalog::store::{Catalog, ControlCatalogGuard, ProvisioningCommit};
+use crate::catalog::{ClusterId, EntryVersion, IndexId, IndexMetadata, ProvisioningOperationId};
 
 use super::backend::{
     CATALOG_META_KEY, CONTROL_PREFIX, ControlBackend, ControlCompare, ControlTxn, ControlWrite,
-    epoch_key, leader_key, live_key, map_range_failure, state_key, term_key,
+    ProvisioningKind, ProvisioningTxn, epoch_key, leader_key, live_key, map_range_failure,
+    state_key, term_key,
 };
 use super::codec;
 use super::types::{
@@ -75,12 +77,13 @@ impl Snapshot {
             .and_then(|entry| entry.as_ref())
     }
 
-    /// Whether the stored managed binding still matches a current `Creating`
-    /// D02 entry with the same schema and routing.
+    /// Whether the stored managed binding still matches a placement-valid D02
+    /// entry (`Creating`, `Provisioning` or `Provisioned`) with the same schema
+    /// and routing. A lifecycle change alone never invalidates placement.
     pub(crate) fn catalog_current(&self, managed: &super::types::ManagedRecord) -> bool {
         match self.catalog_entry(managed.index_id) {
             Some(metadata) => {
-                metadata.lifecycle() == IndexLifecycle::Creating
+                metadata.lifecycle().admits_placement()
                     && metadata.schema_version().get() == managed.schema_version.get()
                     && metadata.schema_sha() == &managed.schema_sha
                     && metadata.routing().shard_count() == managed.shard_count
@@ -313,6 +316,47 @@ impl Snapshot {
             flags.push(Diagnostic::DrainPending);
         }
         flags
+    }
+
+    /// The exact fencing comparisons shared by every provisioning transaction:
+    /// catalog meta, durable term, durable state and the leased leader record.
+    /// The catalog plan contributes its own exact index/schema/name/record
+    /// comparisons; the caller appends them.
+    pub(crate) fn provisioning_guards(&self) -> ControlResult<Vec<ControlCompare>> {
+        let mut compares = Vec::with_capacity(9);
+        compares.push(ControlCompare::ModRevisionEq(
+            CATALOG_META_KEY.to_vec(),
+            self.guard.meta_mod_revision,
+        ));
+        compares.push(ControlCompare::ValueEq(
+            CATALOG_META_KEY.to_vec(),
+            self.guard.meta_bytes.clone(),
+        ));
+        for pair in [&self.term_pair, &self.state_pair] {
+            compares.push(ControlCompare::ModRevisionEq(
+                pair.key.clone(),
+                pair.mod_revision,
+            ));
+            compares.push(ControlCompare::ValueEq(
+                pair.key.clone(),
+                pair.value.clone(),
+            ));
+        }
+        match &self.leader_pair {
+            Some(pair) => {
+                compares.push(ControlCompare::ModRevisionEq(
+                    pair.key.clone(),
+                    pair.mod_revision,
+                ));
+                compares.push(ControlCompare::ValueEq(
+                    pair.key.clone(),
+                    pair.value.clone(),
+                ));
+                compares.push(ControlCompare::LeaseEq(pair.key.clone(), pair.lease));
+            }
+            None => compares.push(ControlCompare::VersionEq(leader_key(), 0)),
+        }
+        Ok(compares)
     }
 
     /// The exact ordered desired-write compare vector (plan §5.3).
@@ -940,6 +984,142 @@ impl<B: ControlBackend> Store<B> {
         let reply = super::backend::await_before(deadline, self.backend.renew_lease(id)).await??;
         super::backend::validate_lease_reply(reply, self.native, Some(id))
     }
+}
+
+impl<B: ControlBackend> Store<B> {
+    /// Read the exact catalog plan for `Begin` at the snapshot's pinned anchor.
+    pub(crate) async fn begin_provisioning_plan(
+        &mut self,
+        deadline: tokio::time::Instant,
+        snapshot: &Snapshot,
+        index: IndexId,
+        expected: EntryVersion,
+        operation: ProvisioningOperationId,
+    ) -> ControlResult<BeginDecision> {
+        let cluster = self.cluster_id;
+        let native = self.native;
+        let mut catalog = Catalog::new(&mut self.backend, cluster, native);
+        catalog
+            .control_begin_provisioning(deadline, &snapshot.guard, index, expected, operation)
+            .await
+            .map_err(map_provisioning_catalog)
+    }
+
+    /// Read the exact catalog plan for one shard confirmation.
+    pub(crate) async fn confirm_provisioning_plan(
+        &mut self,
+        deadline: tokio::time::Instant,
+        snapshot: &Snapshot,
+        index: IndexId,
+        operation: ProvisioningOperationId,
+        shard: u32,
+    ) -> ControlResult<ProgressDecision> {
+        let cluster = self.cluster_id;
+        let native = self.native;
+        let mut catalog = Catalog::new(&mut self.backend, cluster, native);
+        catalog
+            .control_confirm_provisioning(deadline, &snapshot.guard, index, operation, shard)
+            .await
+            .map_err(map_provisioning_catalog)
+    }
+
+    /// Read the exact catalog plan for `Finish`.
+    pub(crate) async fn finish_provisioning_plan(
+        &mut self,
+        deadline: tokio::time::Instant,
+        snapshot: &Snapshot,
+        index: IndexId,
+        operation: ProvisioningOperationId,
+        finish_operation: crate::catalog::OperationId,
+    ) -> ControlResult<FinishDecision> {
+        let cluster = self.cluster_id;
+        let native = self.native;
+        let mut catalog = Catalog::new(&mut self.backend, cluster, native);
+        catalog
+            .control_finish_provisioning(
+                deadline,
+                &snapshot.guard,
+                index,
+                operation,
+                finish_operation,
+            )
+            .await
+            .map_err(map_provisioning_catalog)
+    }
+
+    /// Submit one admitted provisioning transaction under the absolute budget.
+    pub(crate) async fn submit_provisioning(
+        &mut self,
+        deadline: tokio::time::Instant,
+        spec: ProvisioningTxn,
+        read_r: i64,
+    ) -> ControlResult<CommitOutcome> {
+        spec.validate()?;
+        crate::control::backend::check_deadline(deadline)?;
+        let future = self.backend.provisioning_txn(spec);
+        let outcome = tokio::time::timeout_at(deadline, future).await;
+        let reply: TxnReply = match outcome {
+            Err(_elapsed) => return Err(ControlError::AmbiguousWrite),
+            Ok(Err(_failure)) => return Err(ControlError::AmbiguousWrite),
+            Ok(Ok(reply)) => reply,
+        };
+        if crate::control::backend::check_deadline(deadline).is_err()
+            || reply.native_cluster_id == 0
+            || reply.native_cluster_id != self.native
+            || reply.revision <= 0
+            || reply.revision < read_r
+        {
+            return Err(ControlError::AmbiguousWrite);
+        }
+        if !reply.succeeded {
+            return Ok(CommitOutcome::Conflict);
+        }
+        if reply.revision == read_r {
+            return Err(ControlError::AmbiguousWrite);
+        }
+        Ok(CommitOutcome::Committed {
+            revision: reply.revision,
+        })
+    }
+}
+
+/// Map one catalog plan failure, preserving caller-input rejections (for
+/// example an out-of-range shard ordinal) as `InvalidInput`.
+fn map_provisioning_catalog(error: crate::catalog::CatalogError) -> ControlError {
+    match error {
+        crate::catalog::CatalogError::InvalidInput => ControlError::InvalidInput,
+        other => super::types::map_catalog(other),
+    }
+}
+
+/// Assemble one admitted provisioning transaction: the shared fencing
+/// comparisons first, then the exact catalog plan comparisons.
+pub(crate) fn build_provisioning_txn(
+    snapshot: &Snapshot,
+    kind: ProvisioningKind,
+    index: IndexId,
+    operation: ProvisioningOperationId,
+    shard: Option<u32>,
+    plan: &ProvisioningCommit,
+) -> ControlResult<ProvisioningTxn> {
+    let mut compares = snapshot.provisioning_guards()?;
+    compares.extend(plan.compares.iter().cloned().map(ControlCompare::from));
+    let writes: Vec<ControlWrite> = plan
+        .writes
+        .iter()
+        .cloned()
+        .map(ControlWrite::from)
+        .collect();
+    let spec = ProvisioningTxn {
+        kind,
+        index,
+        operation,
+        shard,
+        compares,
+        writes,
+    };
+    spec.validate()?;
+    Ok(spec)
 }
 
 fn decode_term(pair: &KvPair, cluster: &[u8; 16], native: u64) -> ControlResult<TermRecord> {

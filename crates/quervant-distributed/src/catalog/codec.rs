@@ -21,7 +21,8 @@ use sha2::{Digest, Sha256};
 
 use super::types::{
     CatalogError, CatalogResult, CatalogVersion, ClusterId, EntryVersion, IndexId, IndexLifecycle,
-    IndexName, OperationId, RoutingTopology, SchemaVersion,
+    IndexName, LogicalShardId, OperationId, ProvisioningOperationId, RoutingTopology,
+    SchemaVersion,
 };
 
 pub(crate) const MAGIC: [u8; 4] = *b"QCAT";
@@ -37,6 +38,20 @@ pub(crate) const KIND_INDEX: u8 = 2;
 pub(crate) const KIND_NAME: u8 = 3;
 pub(crate) const KIND_SCHEMA: u8 = 4;
 pub(crate) const KIND_RECEIPT: u8 = 5;
+pub(crate) const KIND_PROVISIONING: u8 = 6;
+pub(crate) const KIND_GRANT: u8 = 7;
+pub(crate) const KIND_RECOVERY: u8 = 8;
+
+/// The initial recovery generation and both metadata domains' initial value.
+pub(crate) const INITIAL_RECOVERY_GENERATION: u64 = 1;
+/// The `NORMAL` recovery gate phase.
+pub(crate) const PHASE_NORMAL: u8 = 1;
+/// The initial recovery-control operation-presence flag (no recovery running).
+pub(crate) const OPERATION_ABSENT: u8 = 0;
+/// The initial grant-allocation presence flags (no epoch, no grant).
+pub(crate) const ALLOCATION_EMPTY: u8 = 0;
+/// Maximum provisioned shards (matching the catalog routing cap).
+pub(crate) const MAX_PROVISIONING_SHARDS: u32 = 1024;
 
 // ---------------------------------------------------------------------------
 // Bounded writer / reader.
@@ -493,13 +508,16 @@ pub(crate) struct ReceiptRecord {
 fn receipt_pair_valid(command_kind: u8, lifecycle: IndexLifecycle) -> bool {
     use super::types::command_tag;
     match command_kind {
-        command_tag::CREATE | command_tag::RENAME | command_tag::REPLACE_SCHEMA => {
-            lifecycle == IndexLifecycle::Creating
-        }
+        // Rename is allowed in every placement-valid lifecycle (Creating,
+        // Provisioning, Provisioned) and changes only the name/entry version.
+        command_tag::RENAME => lifecycle.admits_placement(),
+        command_tag::CREATE | command_tag::REPLACE_SCHEMA => lifecycle == IndexLifecycle::Creating,
         command_tag::BEGIN_DELETE_UNPROVISIONED => {
             lifecycle == IndexLifecycle::DeletingUnprovisioned
         }
         command_tag::FINISH_DELETE_UNPROVISIONED => lifecycle == IndexLifecycle::Deleted,
+        command_tag::BEGIN_PROVISIONING => lifecycle == IndexLifecycle::Provisioning,
+        command_tag::FINISH_PROVISIONING => lifecycle == IndexLifecycle::Provisioned,
         _ => false,
     }
 }
@@ -565,4 +583,311 @@ pub(crate) fn sha256(bytes: &[u8]) -> [u8; 32] {
     let mut out = [0u8; 32];
     out.copy_from_slice(&digest);
     out
+}
+
+// ---------------------------------------------------------------------------
+// Kind 6 — Provisioning progress.
+// ---------------------------------------------------------------------------
+
+/// Exact canonical bitmap length for a shard count: `ceil(count / 8)`.
+pub(crate) fn provisioning_bitmap_len(shard_count: u32) -> CatalogResult<usize> {
+    if shard_count == 0 || shard_count > MAX_PROVISIONING_SHARDS {
+        return Err(CatalogError::InvalidInput);
+    }
+    let len = usize::try_from(shard_count.div_ceil(8)).map_err(|_| CatalogError::LimitExceeded)?;
+    Ok(len)
+}
+
+/// A durable per-index provisioning progress record.
+///
+/// The record is the replay oracle for confirmed shards: it binds the exact
+/// cluster/index, the provisioning operation, the frozen schema and routing, and
+/// one canonical bitmap. There is no per-shard receipt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProvisioningRecord {
+    pub(crate) cluster_id: ClusterId,
+    pub(crate) index_id: IndexId,
+    pub(crate) operation: ProvisioningOperationId,
+    pub(crate) schema_version: SchemaVersion,
+    pub(crate) schema_sha: [u8; 32],
+    pub(crate) routing: RoutingTopology,
+    pub(crate) bitmap: Vec<u8>,
+}
+
+impl ProvisioningRecord {
+    /// Begin value: every bit clear.
+    pub(crate) fn new(
+        cluster_id: ClusterId,
+        index_id: IndexId,
+        operation: ProvisioningOperationId,
+        schema_version: SchemaVersion,
+        schema_sha: [u8; 32],
+        routing: RoutingTopology,
+    ) -> Self {
+        let len = usize::try_from(routing.shard_count().div_ceil(8)).unwrap_or(0);
+        Self {
+            cluster_id,
+            index_id,
+            operation,
+            schema_version,
+            schema_sha,
+            routing,
+            bitmap: vec![0u8; len],
+        }
+    }
+
+    /// Whether the canonical bitmap marks `shard` confirmed.
+    pub(crate) fn bit(&self, shard: u32) -> CatalogResult<bool> {
+        if shard >= self.routing.shard_count() {
+            return Err(CatalogError::InvalidInput);
+        }
+        let byte = usize::try_from(shard / 8).map_err(|_| CatalogError::InvalidInput)?;
+        let shift = shard % 8;
+        let value = self.bitmap.get(byte).ok_or(CatalogError::CorruptMetadata)?;
+        Ok((value >> shift) & 1 == 1)
+    }
+
+    /// Set one bit. Only a zero bit may change; an already-set bit is a no-op
+    /// and no other bit is ever cleared or reordered.
+    pub(crate) fn set_bit(&mut self, shard: u32) -> CatalogResult<()> {
+        if shard >= self.routing.shard_count() {
+            return Err(CatalogError::InvalidInput);
+        }
+        let byte = usize::try_from(shard / 8).map_err(|_| CatalogError::InvalidInput)?;
+        let shift = shard % 8;
+        let value = self
+            .bitmap
+            .get_mut(byte)
+            .ok_or(CatalogError::CorruptMetadata)?;
+        *value |= 1u8 << shift;
+        Ok(())
+    }
+
+    /// Whether every shard bit is set.
+    pub(crate) fn is_complete(&self) -> bool {
+        let count = self.routing.shard_count();
+        (0..count).all(|shard| self.bit(shard).unwrap_or(false))
+    }
+
+    fn validate_bitmap(&self) -> CatalogResult<()> {
+        let expected = provisioning_bitmap_len(self.routing.shard_count())?;
+        if self.bitmap.len() != expected || self.bitmap.is_empty() {
+            return Err(CatalogError::CorruptMetadata);
+        }
+        let used = self.routing.shard_count() % 8;
+        if used != 0 {
+            let mask = (1u8 << used) - 1;
+            if self.bitmap[expected - 1] & !mask != 0 {
+                return Err(CatalogError::CorruptMetadata);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn encode(&self) -> CatalogResult<Vec<u8>> {
+        self.validate_bitmap()?;
+        let bitmap_len =
+            u16::try_from(self.bitmap.len()).map_err(|_| CatalogError::LimitExceeded)?;
+        let shard_count = self.routing.shard_count();
+        let mut body = Writer::with_capacity(96 + self.bitmap.len());
+        body.raw(self.cluster_id.as_bytes());
+        body.u64(self.index_id.get());
+        body.raw(self.operation.as_bytes());
+        body.u64(self.schema_version.get());
+        body.raw(&self.schema_sha);
+        body.u32(shard_count);
+        body.u16(self.routing.hash_tag());
+        body.u64(self.routing.routing_version());
+        body.u16(bitmap_len);
+        body.raw(&self.bitmap);
+        wrap(KIND_PROVISIONING, &body.out)
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> CatalogResult<Self> {
+        let body = unwrap_record(bytes, KIND_PROVISIONING)?;
+        let mut reader = Reader::new(body);
+        let cluster_id = reader.cid()?;
+        let index_id = reader.index_id()?;
+        let operation = ProvisioningOperationId::from_bytes({
+            let raw = reader.take(16)?;
+            let mut array = [0u8; 16];
+            array.copy_from_slice(raw);
+            array
+        })
+        .map_err(|_| CatalogError::CorruptMetadata)?;
+        let schema_version = reader.schema_version()?;
+        let schema_sha = reader.array32()?;
+        let shard_count = reader.u32()?;
+        let hash_tag = reader.u16()?;
+        let routing_version = reader.u64()?;
+        let routing = RoutingTopology::decode(shard_count, hash_tag, routing_version)?;
+        let bitmap_len = usize::from(reader.u16()?);
+        let expected = provisioning_bitmap_len(shard_count)?;
+        if bitmap_len != expected {
+            return Err(CatalogError::CorruptMetadata);
+        }
+        let bitmap = reader.take(bitmap_len)?.to_vec();
+        reader.expect_end()?;
+        let record = Self {
+            cluster_id,
+            index_id,
+            operation,
+            schema_version,
+            schema_sha,
+            routing,
+            bitmap,
+        };
+        record.validate_bitmap()?;
+        require_canonical(&record.encode()?, bytes)?;
+        Ok(record)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Kind 7 — Initial grant-allocation domain.
+// ---------------------------------------------------------------------------
+
+/// The explicitly established empty grant-allocation domain for one shard.
+///
+/// Both the highest installed owner epoch and the latest grant are absent. The
+/// presence flags are reserved for D04-D's compatible extension; D04-P1 only
+/// accepts the exact empty value and rejects flags `1`, `2`, `3` (and any other
+/// value) plus trailing bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GrantAllocation {
+    pub(crate) cluster_id: ClusterId,
+    pub(crate) index_id: IndexId,
+    pub(crate) shard: u32,
+    pub(crate) recovery_generation: u64,
+    pub(crate) presence_flags: u8,
+}
+
+impl GrantAllocation {
+    pub(crate) fn initial(shard: LogicalShardId) -> Self {
+        Self {
+            cluster_id: shard.cluster(),
+            index_id: shard.index(),
+            shard: shard.shard(),
+            recovery_generation: INITIAL_RECOVERY_GENERATION,
+            presence_flags: ALLOCATION_EMPTY,
+        }
+    }
+
+    fn validate(&self) -> CatalogResult<()> {
+        if self.recovery_generation != INITIAL_RECOVERY_GENERATION
+            || self.presence_flags != ALLOCATION_EMPTY
+        {
+            return Err(CatalogError::CorruptMetadata);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn encode(&self) -> CatalogResult<Vec<u8>> {
+        self.validate()?;
+        let mut body = Writer::with_capacity(37);
+        body.raw(self.cluster_id.as_bytes());
+        body.u64(self.index_id.get());
+        body.u32(self.shard);
+        body.u64(self.recovery_generation);
+        body.u8(self.presence_flags);
+        wrap(KIND_GRANT, &body.out)
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> CatalogResult<Self> {
+        let body = unwrap_record(bytes, KIND_GRANT)?;
+        let mut reader = Reader::new(body);
+        let cluster_id = reader.cid()?;
+        let index_id = reader.index_id()?;
+        let shard = reader.u32()?;
+        let recovery_generation = reader.u64()?;
+        let presence_flags = reader.u8()?;
+        reader.expect_end()?;
+        let record = Self {
+            cluster_id,
+            index_id,
+            shard,
+            recovery_generation,
+            presence_flags,
+        };
+        record.validate()?;
+        require_canonical(&record.encode()?, bytes)?;
+        Ok(record)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Kind 8 — Initial recovery-control domain.
+// ---------------------------------------------------------------------------
+
+/// The initial `NORMAL` recovery gate for one shard with no recovery operation.
+///
+/// D04-H extends this same record; D04-P1 accepts only generation 1, phase
+/// `NORMAL` (1) and an absent operation, rejecting any other phase/presence
+/// value or trailing bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RecoveryControl {
+    pub(crate) cluster_id: ClusterId,
+    pub(crate) index_id: IndexId,
+    pub(crate) shard: u32,
+    pub(crate) effective_generation: u64,
+    pub(crate) phase: u8,
+    pub(crate) operation_present: u8,
+}
+
+impl RecoveryControl {
+    pub(crate) fn initial(shard: LogicalShardId) -> Self {
+        Self {
+            cluster_id: shard.cluster(),
+            index_id: shard.index(),
+            shard: shard.shard(),
+            effective_generation: INITIAL_RECOVERY_GENERATION,
+            phase: PHASE_NORMAL,
+            operation_present: OPERATION_ABSENT,
+        }
+    }
+
+    fn validate(&self) -> CatalogResult<()> {
+        if self.effective_generation != INITIAL_RECOVERY_GENERATION
+            || self.phase != PHASE_NORMAL
+            || self.operation_present != OPERATION_ABSENT
+        {
+            return Err(CatalogError::CorruptMetadata);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn encode(&self) -> CatalogResult<Vec<u8>> {
+        self.validate()?;
+        let mut body = Writer::with_capacity(38);
+        body.raw(self.cluster_id.as_bytes());
+        body.u64(self.index_id.get());
+        body.u32(self.shard);
+        body.u64(self.effective_generation);
+        body.u8(self.phase);
+        body.u8(self.operation_present);
+        wrap(KIND_RECOVERY, &body.out)
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> CatalogResult<Self> {
+        let body = unwrap_record(bytes, KIND_RECOVERY)?;
+        let mut reader = Reader::new(body);
+        let cluster_id = reader.cid()?;
+        let index_id = reader.index_id()?;
+        let shard = reader.u32()?;
+        let effective_generation = reader.u64()?;
+        let phase = reader.u8()?;
+        let operation_present = reader.u8()?;
+        reader.expect_end()?;
+        let record = Self {
+            cluster_id,
+            index_id,
+            shard,
+            effective_generation,
+            phase,
+            operation_present,
+        };
+        record.validate()?;
+        require_canonical(&record.encode()?, bytes)?;
+        Ok(record)
+    }
 }

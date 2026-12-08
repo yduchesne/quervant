@@ -638,11 +638,12 @@ Run the ordinary Distributed Rust suites and the real-etcd integration suites fr
 bash tests/distributed/run.sh
 ```
 
-Run only the real-etcd suites with `bash tests/etcd/run.sh`. This script provisions the pinned official etcd v3.6.17 release, resolves vendored protoc, sets the fixture environment, runs both Cargo integration targets serially, and cleans up the owned temporary directory. Missing infrastructure or a failing Cargo command is a failure; no output parser or separate acceptance certification is involved.
+Run only the real-etcd suites with `bash tests/etcd/run.sh`. This script provisions the pinned official etcd v3.6.17 release, resolves vendored protoc, sets the fixture environment, runs the catalog, coordinator and D04-P1 provisioning Cargo integration targets serially, and cleans up the owned temporary directory. Missing infrastructure or a failing Cargo command is a failure; no output parser or separate acceptance certification is involved.
 
 - `crates/quervant-distributed/src/control/tests/`: shared independent MVCC fixtures and functional test modules for admission, catalog pinning, election, guards, membership, placement, telemetry, timing/sessions, and transactions. Command and reply combinations are individually registered Rust tests in `command_outcomes.rs`.
 - `crates/quervant-distributed/tests/control/scenarios/`: real authenticated three-member etcd scenarios for bootstrap/election, placement/report/drain, client-path partition/failover, actual Raft member/quorum loss and recovery, incarnation/catalog reconciliation, and scoped mTLS/RBAC. Every scenario owns its infrastructure; fixture code checks identity, deadlines, actual shutdown/reaping and restart identity directly. Additional fixture tests exercise strict deadlines and owned drain cleanup.
 - `crates/quervant-distributed/tests/catalog_etcd.rs`: real authenticated single-member etcd catalog integration tests, with independent raw MVCC assertions and checked fixture lifecycle.
+- `crates/quervant-distributed/tests/provisioning_etcd.rs`: real authenticated three-member etcd D04-P1 provisioning cases (begin/progress/finish, replay/conflict/stale/missing-authority, scoped RBAC denial and leader replacement). It seeds only a fake ObjectStore pointer as test setup and asserts raw MVCC records/deltas plus zero provider writes/deletes.
 - Existing catalog contract and RPC contract/process tests remain part of ordinary package testing.
 
 Real-etcd scenarios are ignored only in the ordinary service-free Cargo regime and are explicitly selected by the real runner. Do not run an ignored suite as though it had passed. These loopback tests establish metadata/control-plane behavior, not production HA SLOs, a peer-link partition matrix, data-plane readiness, DR or performance.
@@ -733,6 +734,54 @@ bash tests/rustfs/run-d04.sh --credential-boundary-smoke
 The five-variable all-or-none `QUERVANT_RUSTFS_*` contract, unique digest-pinned compose project, authenticated readiness wait and owned-project cleanup are unchanged. For the owned fixture the runner now draws a fresh 256-bit root secret from Python's standard `secrets` module, passes it only through the environment (never a command line or log), and discards both Compose `up` streams; a startup failure reports only a fixed credential-free error while the owned-project cleanup trap still runs. After `/health` succeeds, the runner also requires a signed request to succeed because RustFS can report liveness before storage/IAM quorum is ready. Missing infrastructure, an unhealthy fixture or either failing Cargo target is a non-zero failure, never a SKIP-success. The hosted `rustfs` job invokes `bash tests/rustfs/run-d04.sh` once, so the extended runner also extends hosted coverage without a duplicate job or trigger.
 
 The credential suite is `#[ignore]`d in ordinary Cargo runs and does not affect the objectstore all-feature line-coverage gate, which remains the ordinary service-free `cargo llvm-cov` command. Local success of R1–R7 against the pinned image qualifies this fixture configuration only: it does not assert production readiness, multi-node RustFS behavior, credential rotation, malicious valid-content uploads, destructive GC, or completion of FP-002/GC-002.
+
+## D04-P1 catalog provisioning metadata
+
+D04-P1 adds the fenced metadata-only provisioning lifecycle. It implements
+lifecycle tags 4/5, QCAT kinds 6–8 (progress bitmap, initial grant allocation,
+initial recovery control), the dedicated provisioning transaction route and the
+Coordinator `begin`/`confirm`/`finish` operations. It does not create or mutate
+ObjectStore objects: the only provider call is one bounded 512-byte read of the
+exact initial QPUB pointer. No grant, publication, activation or readiness
+result exists.
+
+Executable acceptance:
+
+- `crates/quervant-distributed/src/catalog/provisioning_tests.rs` covers
+  lifecycle tags/placement predicates, the distinct provisioning operation id,
+  golden independently assembled QCAT bodies for kinds 6–8, canonical bitmap
+  lengths/tail bits for 1/8/9/1024 shards, foreign/noncanonical/reserved-value
+  rejection and the receipt lifecycle-pair matrix.
+- `crates/quervant-distributed/src/catalog/tests.rs` covers rename in
+  `Provisioning`/`Provisioned`, replacement/deletion rejection after Begin and
+  the exact provisioning key/digest layout.
+- `crates/quervant-distributed/src/control/tests/provisioning.rs` covers I1–I6 on
+  the independent MVCC model and a real `FakeObjectStore`: exact Begin records,
+  one-bit progress with missing-only domain creation, established-domain
+  non-rewrite, missing/invalid/oversized pointer rejection, corrupt-domain
+  fail-closed behaviour, ambiguity/replay reconciliation, complete-set Finish,
+  typed deadline with no write, bounded bitmap sizes up to 1024 shards, placement
+  survival across lifecycle changes/rename and scheduler invalidation, and the
+  provisioning transaction route's exact admission bounds (including the
+  unchanged ordinary three-write policy).
+- `crates/quervant-distributed/tests/provisioning_etcd.rs` is the real etcd
+  integration target described above.
+
+Run with Rust 1.98.1 and the pinned vendored `protoc`:
+
+```sh
+cargo fetch --locked
+PROTOC="$(python3 tests/etcd/protoc-path.py)"; export PROTOC
+cargo test --locked -p quervant-distributed --all-features --lib provisioning
+cargo test --locked -p quervant-distributed --all-features --test catalog_contract
+cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85
+bash tests/etcd/run.sh
+```
+
+The fake ObjectStore is test setup only; the real provider-backed initialization
+runner remains a D04-P2 gate. A 1024-shard Finish scan may exceed the absolute
+10-second budget on real etcd and must surface as a typed deadline with no
+Finish write (the in-memory model completes the full 1024-shard set).
 
 ## D04-C publication pointer types, keys, QPUB codec and pure transitions
 

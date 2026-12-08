@@ -10,9 +10,10 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use crate::catalog::kv::{
-    Kv, KvFailure, MAX_KEY_BYTES, MAX_TXN_BYTES, MAX_VALUE_BYTES, RangeReply, RangeSpec, TxnReply,
-    TxnSpec,
+    CompareSpec, Kv, KvFailure, MAX_KEY_BYTES, MAX_TXN_BYTES, MAX_VALUE_BYTES, RangeReply,
+    RangeSpec, TxnReply, TxnSpec, WriteSpec,
 };
+use crate::catalog::{IndexId, IndexName, OperationId, ProvisioningOperationId};
 
 use super::types::{ControlError, ControlResult};
 
@@ -24,8 +25,12 @@ pub(crate) const LEASE_TTL_SECONDS: i64 = 15;
 pub(crate) const LEASE_SAFETY_MARGIN: Duration = Duration::from_secs(3);
 /// Maximum compares in one control transaction.
 pub(crate) const MAX_CONTROL_COMPARES: usize = 96;
-/// Maximum writes in one control transaction.
+/// Maximum writes in one ordinary control transaction.
 pub(crate) const MAX_CONTROL_WRITES: usize = 3;
+/// Maximum writes in one `Begin` provisioning transaction.
+pub(crate) const MAX_PROVISIONING_BEGIN_WRITES: usize = 4;
+/// Maximum writes in one `Progress`/`Finish` provisioning transaction.
+pub(crate) const MAX_PROVISIONING_WRITES: usize = 3;
 
 /// The fixed control namespace prefix.
 pub(crate) const CONTROL_PREFIX: &[u8] = b"/quervant/v1/control/";
@@ -275,6 +280,381 @@ impl ControlTxn {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Provisioning transaction route (D04-P1).
+// ---------------------------------------------------------------------------
+
+/// The three admitted provisioning transaction shapes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ProvisioningKind {
+    /// Freeze schema/routing, bind the operation and install the zero-bit
+    /// progress record plus the immutable Begin receipt.
+    Begin,
+    /// Create only the missing exact initial domains and set one shard bit.
+    Progress,
+    /// Promote a fully confirmed index to `Provisioned` and record the Finish
+    /// receipt.
+    Finish,
+}
+
+/// The exact allowed key classes for a provisioning transaction.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ProvisioningKey {
+    Meta,
+    Term,
+    State,
+    Leader,
+    Index,
+    Schema,
+    Name,
+    Op,
+    Provisioning,
+    Grant(u32),
+    Recovery(u32),
+}
+
+fn exact_hex_u64(text: &str) -> Option<u64> {
+    if text.len() != 16 || !text.is_ascii() {
+        return None;
+    }
+    let mut value: u64 = 0;
+    for ch in text.chars() {
+        if ch.is_ascii_uppercase() {
+            return None;
+        }
+        value = (value << 4) | u64::from(ch.to_digit(16)?);
+    }
+    Some(value)
+}
+
+fn exact_hex_u32(text: &str) -> Option<u32> {
+    if text.len() != 8 || !text.is_ascii() {
+        return None;
+    }
+    let mut value: u32 = 0;
+    for ch in text.chars() {
+        if ch.is_ascii_uppercase() {
+            return None;
+        }
+        value = (value << 4) | ch.to_digit(16)?;
+    }
+    Some(value)
+}
+
+/// Classify one exact provisioning-admitted key. Anything else is rejected.
+fn classify_provisioning_key(key: &[u8], index: IndexId) -> ControlResult<ProvisioningKey> {
+    if key == CATALOG_META_KEY {
+        return Ok(ProvisioningKey::Meta);
+    }
+    if key == b"/quervant/v1/control/term" {
+        return Ok(ProvisioningKey::Term);
+    }
+    if key == b"/quervant/v1/control/state" {
+        return Ok(ProvisioningKey::State);
+    }
+    if key == b"/quervant/v1/control/leader" {
+        return Ok(ProvisioningKey::Leader);
+    }
+    let index_hex = format!("{index}");
+    if let Some(rest) = key.strip_prefix(b"/quervant/v1/catalog/indexes/") {
+        return if rest == index_hex.as_bytes() {
+            Ok(ProvisioningKey::Index)
+        } else {
+            Err(ControlError::CorruptMetadata)
+        };
+    }
+    if let Some(rest) = key.strip_prefix(b"/quervant/v1/catalog/schemas/") {
+        let text = std::str::from_utf8(rest).map_err(|_| ControlError::CorruptMetadata)?;
+        let (id, version) = text.split_once('/').ok_or(ControlError::CorruptMetadata)?;
+        if id != index_hex || exact_hex_u64(version).is_none_or(|value| value == 0) {
+            return Err(ControlError::CorruptMetadata);
+        }
+        return Ok(ProvisioningKey::Schema);
+    }
+    if let Some(rest) = key.strip_prefix(b"/quervant/v1/catalog/names/") {
+        let text = std::str::from_utf8(rest).map_err(|_| ControlError::CorruptMetadata)?;
+        IndexName::new(text).map_err(|_| ControlError::CorruptMetadata)?;
+        return Ok(ProvisioningKey::Name);
+    }
+    if let Some(rest) = key.strip_prefix(b"/quervant/v1/catalog/ops/") {
+        let text = std::str::from_utf8(rest).map_err(|_| ControlError::CorruptMetadata)?;
+        OperationId::parse(text).map_err(|_| ControlError::CorruptMetadata)?;
+        return Ok(ProvisioningKey::Op);
+    }
+    if let Some(rest) = key.strip_prefix(b"/quervant/v1/catalog/provisioning/") {
+        return if rest == index_hex.as_bytes() {
+            Ok(ProvisioningKey::Provisioning)
+        } else {
+            Err(ControlError::CorruptMetadata)
+        };
+    }
+    for (prefix, grant) in [
+        (b"/quervant/v1/publication/grants/".as_slice(), true),
+        (b"/quervant/v1/publication/recovery/".as_slice(), false),
+    ] {
+        if let Some(rest) = key.strip_prefix(prefix) {
+            let text = std::str::from_utf8(rest).map_err(|_| ControlError::CorruptMetadata)?;
+            let (id, shard) = text.split_once('/').ok_or(ControlError::CorruptMetadata)?;
+            if id != index_hex {
+                return Err(ControlError::CorruptMetadata);
+            }
+            let shard = exact_hex_u32(shard).ok_or(ControlError::CorruptMetadata)?;
+            return Ok(if grant {
+                ProvisioningKey::Grant(shard)
+            } else {
+                ProvisioningKey::Recovery(shard)
+            });
+        }
+    }
+    Err(ControlError::CorruptMetadata)
+}
+
+/// A provisioning transaction admitted only for the three prescribed shapes.
+///
+/// It is deliberately a separate type from [`ControlTxn`]: the ordinary control
+/// transaction keeps its three-write cap and control-only key policy, while this
+/// route may write the exact catalog/provisioning/publication-domain keys its
+/// variant requires.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProvisioningTxn {
+    pub(crate) kind: ProvisioningKind,
+    pub(crate) index: IndexId,
+    pub(crate) operation: ProvisioningOperationId,
+    pub(crate) shard: Option<u32>,
+    pub(crate) compares: Vec<ControlCompare>,
+    pub(crate) writes: Vec<ControlWrite>,
+}
+
+impl ProvisioningTxn {
+    /// Validate the variant-specific compare/write policy and hard bounds.
+    pub(crate) fn validate(&self) -> ControlResult<()> {
+        if self.compares.is_empty() || self.compares.len() > MAX_CONTROL_COMPARES {
+            return Err(ControlError::CorruptMetadata);
+        }
+        match (self.kind, self.shard) {
+            (ProvisioningKind::Progress, Some(shard))
+                if shard < crate::catalog::types::MAX_SHARD_COUNT => {}
+            (ProvisioningKind::Progress, _) => return Err(ControlError::CorruptMetadata),
+            (ProvisioningKind::Begin | ProvisioningKind::Finish, None) => {}
+            (ProvisioningKind::Begin | ProvisioningKind::Finish, Some(_)) => {
+                return Err(ControlError::CorruptMetadata);
+            }
+        }
+        let max_writes = match self.kind {
+            ProvisioningKind::Begin => MAX_PROVISIONING_BEGIN_WRITES,
+            ProvisioningKind::Progress | ProvisioningKind::Finish => MAX_PROVISIONING_WRITES,
+        };
+        if self.writes.is_empty() || self.writes.len() > max_writes {
+            return Err(ControlError::CorruptMetadata);
+        }
+        let mut total = 0usize;
+        let mut seen_compares: Vec<(u8, Vec<u8>)> = Vec::with_capacity(self.compares.len());
+        for compare in &self.compares {
+            let key = compare.key();
+            if key.is_empty() || key.len() > MAX_KEY_BYTES {
+                return Err(ControlError::CorruptMetadata);
+            }
+            total = total
+                .checked_add(key.len())
+                .ok_or(ControlError::CorruptMetadata)?;
+            let kind = classify_provisioning_key(key, self.index)?;
+            let admitted = match self.kind {
+                ProvisioningKind::Begin => matches!(
+                    kind,
+                    ProvisioningKey::Meta
+                        | ProvisioningKey::Term
+                        | ProvisioningKey::State
+                        | ProvisioningKey::Leader
+                        | ProvisioningKey::Index
+                        | ProvisioningKey::Schema
+                        | ProvisioningKey::Name
+                        | ProvisioningKey::Op
+                        | ProvisioningKey::Provisioning
+                ),
+                ProvisioningKind::Progress => match kind {
+                    ProvisioningKey::Grant(shard) | ProvisioningKey::Recovery(shard) => {
+                        Some(shard) == self.shard
+                    }
+                    ProvisioningKey::Meta
+                    | ProvisioningKey::Term
+                    | ProvisioningKey::State
+                    | ProvisioningKey::Leader
+                    | ProvisioningKey::Index
+                    | ProvisioningKey::Schema
+                    | ProvisioningKey::Provisioning => true,
+                    _ => false,
+                },
+                ProvisioningKind::Finish => matches!(
+                    kind,
+                    ProvisioningKey::Meta
+                        | ProvisioningKey::Term
+                        | ProvisioningKey::State
+                        | ProvisioningKey::Leader
+                        | ProvisioningKey::Index
+                        | ProvisioningKey::Schema
+                        | ProvisioningKey::Op
+                        | ProvisioningKey::Provisioning
+                ),
+            };
+            if !admitted {
+                return Err(ControlError::CorruptMetadata);
+            }
+            match compare {
+                ControlCompare::VersionEq(_, expected) => {
+                    if *expected < 0 {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                }
+                ControlCompare::ModRevisionEq(_, expected) => {
+                    if *expected <= 0 {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                }
+                ControlCompare::ValueEq(_, value) => {
+                    if value.is_empty() || value.len() > MAX_VALUE_BYTES {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                    total = total
+                        .checked_add(value.len())
+                        .ok_or(ControlError::CorruptMetadata)?;
+                }
+                ControlCompare::LeaseEq(_, expected) => {
+                    if *expected <= 0 || !matches!(kind, ProvisioningKey::Leader) {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                }
+                ControlCompare::PrefixVersionZero(_) => {
+                    return Err(ControlError::CorruptMetadata);
+                }
+            }
+            let identity = (compare.kind_tag(), key.to_vec());
+            if seen_compares.contains(&identity) {
+                return Err(ControlError::CorruptMetadata);
+            }
+            seen_compares.push(identity);
+        }
+
+        let mut written: Vec<Vec<u8>> = Vec::with_capacity(self.writes.len());
+        let mut classes: Vec<ProvisioningKey> = Vec::with_capacity(self.writes.len());
+        for write in &self.writes {
+            let key = write.key();
+            if key.is_empty() || key.len() > MAX_KEY_BYTES {
+                return Err(ControlError::CorruptMetadata);
+            }
+            let kind = classify_provisioning_key(key, self.index)?;
+            if written.iter().any(|existing| existing == key) {
+                return Err(ControlError::CorruptMetadata);
+            }
+            written.push(key.to_vec());
+            total = total
+                .checked_add(key.len())
+                .ok_or(ControlError::CorruptMetadata)?;
+            match write {
+                ControlWrite::Put { value, lease, .. } => {
+                    // Provisioning, catalog and publication-domain records are
+                    // durable and never lease-bound.
+                    if lease.is_some() || value.is_empty() || value.len() > MAX_VALUE_BYTES {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                    total = total
+                        .checked_add(value.len())
+                        .ok_or(ControlError::CorruptMetadata)?;
+                }
+                ControlWrite::DeleteExact(_) => return Err(ControlError::CorruptMetadata),
+            }
+            let admitted = match self.kind {
+                ProvisioningKind::Begin => matches!(
+                    kind,
+                    ProvisioningKey::Meta
+                        | ProvisioningKey::Index
+                        | ProvisioningKey::Provisioning
+                        | ProvisioningKey::Op
+                ),
+                ProvisioningKind::Progress => match kind {
+                    ProvisioningKey::Grant(shard) | ProvisioningKey::Recovery(shard) => {
+                        Some(shard) == self.shard
+                    }
+                    ProvisioningKey::Provisioning => true,
+                    _ => false,
+                },
+                ProvisioningKind::Finish => matches!(
+                    kind,
+                    ProvisioningKey::Meta | ProvisioningKey::Index | ProvisioningKey::Op
+                ),
+            };
+            if !admitted {
+                return Err(ControlError::CorruptMetadata);
+            }
+            classes.push(kind);
+        }
+
+        // Variant-specific write shape: exactly the records that variant may
+        // create. No attempt to rewrite or delete an established domain exists.
+        let count =
+            |wanted: fn(&ProvisioningKey) -> bool| classes.iter().filter(|k| wanted(k)).count();
+        let is_meta = |k: &ProvisioningKey| matches!(k, ProvisioningKey::Meta);
+        let is_index = |k: &ProvisioningKey| matches!(k, ProvisioningKey::Index);
+        let is_ops = |k: &ProvisioningKey| matches!(k, ProvisioningKey::Op);
+        let is_provisioning = |k: &ProvisioningKey| matches!(k, ProvisioningKey::Provisioning);
+        let is_domain = |k: &ProvisioningKey| {
+            matches!(k, ProvisioningKey::Grant(_) | ProvisioningKey::Recovery(_))
+        };
+        match self.kind {
+            ProvisioningKind::Begin | ProvisioningKind::Finish => {
+                if self.writes.len()
+                    != 3 + usize::from(matches!(self.kind, ProvisioningKind::Begin))
+                    || count(is_meta) != 1
+                    || count(is_index) != 1
+                    || count(is_ops) != 1
+                    || count(is_provisioning)
+                        != usize::from(matches!(self.kind, ProvisioningKind::Begin))
+                    || count(is_domain) != 0
+                {
+                    return Err(ControlError::CorruptMetadata);
+                }
+            }
+            ProvisioningKind::Progress => {
+                if count(is_provisioning) != 1 || count(is_domain) > 2 {
+                    return Err(ControlError::CorruptMetadata);
+                }
+            }
+        }
+        if total > MAX_TXN_BYTES {
+            return Err(ControlError::CorruptMetadata);
+        }
+        Ok(())
+    }
+
+    /// The exact wire comparisons/writes (used by both backends).
+    pub(crate) fn parts(&self) -> (&[ControlCompare], &[ControlWrite]) {
+        (&self.compares, &self.writes)
+    }
+}
+
+impl From<CompareSpec> for ControlCompare {
+    fn from(spec: CompareSpec) -> Self {
+        match spec {
+            CompareSpec::VersionEq(key, expected) => Self::VersionEq(key, expected),
+            CompareSpec::ModRevisionEq(key, expected) => Self::ModRevisionEq(key, expected),
+            CompareSpec::ValueEq(key, value) => Self::ValueEq(key, value),
+            CompareSpec::PrefixVersionZero(prefix) => Self::PrefixVersionZero(prefix),
+        }
+    }
+}
+
+impl From<WriteSpec> for ControlWrite {
+    fn from(spec: WriteSpec) -> Self {
+        match spec {
+            WriteSpec::Put(key, value) => Self::Put {
+                key,
+                value,
+                lease: None,
+            },
+            WriteSpec::DeleteExact(key) => Self::DeleteExact(key),
+        }
+    }
+}
+
 /// Admit an actual etcd KV response header: native, member and revision must be
 /// positive. The native identity itself is checked by the caller so a nonzero
 /// foreign cluster maps to `WrongCluster` and a zero/malformed header to
@@ -334,6 +714,13 @@ pub(crate) trait ControlBackend: Kv + Send {
     fn control_txn<'a>(
         &'a mut self,
         spec: ControlTxn,
+    ) -> Pin<Box<dyn Future<Output = Result<TxnReply, KvFailure>> + Send + 'a>>;
+
+    /// Submit one admitted provisioning transaction. The dedicated route keeps
+    /// the ordinary three-write control policy and key set intact.
+    fn provisioning_txn<'a>(
+        &'a mut self,
+        spec: ProvisioningTxn,
     ) -> Pin<Box<dyn Future<Output = Result<TxnReply, KvFailure>> + Send + 'a>>;
 
     fn grant_lease<'a>(

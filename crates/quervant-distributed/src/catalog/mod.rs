@@ -2,10 +2,16 @@
 //!
 //! Status: **metadata-only**. This module provides an embedded, trusted catalog
 //! API backed by real etcd v3. It owns logical cluster/index/shard identity,
-//! versioned core schema descriptors, a metadata-only
+//! versioned core schema descriptors, the metadata-only
 //! `Creating`/`DeletingUnprovisioned`/`Deleted` lifecycle, pinned linearizable
 //! views, bounded pages and atomic conditional mutations with immutable
 //! operation receipts.
+//!
+//! D04-P1 appends the authorized `Provisioning` and `Provisioned` lifecycle
+//! states, the durable provisioning progress record, the two explicit initial
+//! publication-domain records and their exact keys/decoders. That metadata is
+//! written only through the Coordinator's dedicated fenced provisioning
+//! transaction route; the catalog itself still performs no ObjectStore I/O.
 //!
 //! It deliberately does **not** implement shard placement, writer fencing,
 //! shard publication, physical deletion, index-set authorization, query
@@ -14,9 +20,10 @@
 //!
 //! The only durable authority is etcd; local memory is never authoritative.
 //! D03 desired placement lives in the separate `control` module, which reads
-//! the catalog only through the crate-private bridge in `store`.
+//! the catalog only through the crate-private bridge in `store` and submits
+//! only the approved provisioning plans through the provisioning route.
 
-mod codec;
+pub(crate) mod codec;
 pub(crate) mod kv;
 pub(crate) mod store;
 
@@ -30,8 +37,11 @@ pub use schema::SchemaDescriptor;
 pub use types::{
     CatalogEntry, CatalogError, CatalogPage, CatalogResult, CatalogVersion, CatalogView, ClusterId,
     EntryVersion, IndexId, IndexLifecycle, IndexMetadata, IndexName, LogicalShardId,
-    MutationReceipt, OperationId, RoutingTopology, SchemaVersion,
+    MutationReceipt, OperationId, ProvisioningOperationId, RoutingTopology, SchemaVersion,
 };
+
+#[cfg(test)]
+mod provisioning_tests;
 
 #[cfg(test)]
 mod tests;

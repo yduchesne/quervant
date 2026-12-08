@@ -9,26 +9,72 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use crate::catalog::{IndexId, IndexLifecycle};
+use crate::catalog::{EntryVersion, IndexId, LogicalShardId, OperationId, ProvisioningOperationId};
+use crate::publication::{PublicationPointer, pointer_key};
+use quervant_objectstore::{ObjectStore, ObjectStoreError, TransferLimits};
 
 use super::backend::{
     Connector, ControlCompare, ControlTxn, ControlWrite, LEASE_SAFETY_MARGIN, LEASE_TTL_SECONDS,
-    OPERATION_BUDGET, await_before, check_deadline, epoch_key, leader_key, live_key, state_key,
-    term_key,
+    OPERATION_BUDGET, ProvisioningKind, await_before, check_deadline, epoch_key, leader_key,
+    live_key, state_key, term_key,
 };
 use super::codec;
 use super::etcd::{ControlEndpoints, EtcdFactory};
 use super::scheduler::{self};
-use super::store::{Snapshot, Store};
+use super::store::{
+    BeginDecision, FinishDecision, ProgressDecision, Snapshot, Store, build_provisioning_txn,
+};
 use super::types::{
-    AssignmentRevision, ChangeOutcome, ControlError, ControlResult, ControlView, CoordinatorId,
-    CoordinatorTick, Incarnation, LeaderRecord, LeadershipTerm, LiveRecord, MAX_INDEXES, MAX_NODES,
-    MAX_REPORTS, MAX_TOTAL_SHARDS, ManagedRecord, NodeId, NodeMode, NodeProfile, NodeTick,
-    PlacementPolicy, ReaderMode, ReaderReport, ReportRequest, StateRecord, StoredReport,
-    TermRecord, VERSION_CAP,
+    AssignmentRevision, BeginOutcome, ChangeOutcome, ConfirmOutcome, ControlError, ControlResult,
+    ControlView, CoordinatorId, CoordinatorTick, FinishOutcome, Incarnation, LeaderRecord,
+    LeadershipTerm, LiveRecord, MAX_INDEXES, MAX_NODES, MAX_REPORTS, MAX_TOTAL_SHARDS,
+    ManagedRecord, NodeId, NodeMode, NodeProfile, NodeTick, PlacementPolicy, ReaderMode,
+    ReaderReport, ReportRequest, StateRecord, StoredReport, TermRecord, VERSION_CAP,
 };
 
 const CONNECT_BUDGET: Duration = Duration::from_secs(3);
+
+/// The approved hard bound for one read-only QPUB pointer transfer.
+const POINTER_READ_LIMIT_BYTES: u64 = 512;
+
+/// Map one provider-neutral ObjectStore failure to a typed control failure.
+///
+/// A missing pointer is `MissingAuthority`; malformed, oversized or non-initial
+/// bytes are `InvalidAuthority`; transport and deadline failures stay
+/// `Unavailable`/`Deadline`. No provider payload is retained.
+fn map_object_error(error: ObjectStoreError) -> ControlError {
+    use ObjectStoreError as E;
+    match error {
+        E::NotFound { .. } => ControlError::MissingAuthority,
+        E::Timeout | E::Cancelled => ControlError::Deadline,
+        E::Transient { .. } | E::Backend { .. } => ControlError::Unavailable,
+        E::UnsupportedCapability { .. } => ControlError::Unavailable,
+        _ => ControlError::InvalidAuthority,
+    }
+}
+
+/// Read and validate the exact initial publication pointer for one shard.
+///
+/// The read is bounded to the approved 512-byte transfer limit and the caller's
+/// absolute deadline. Nothing is created, replaced or deleted, and only the
+/// exact [`PublicationPointer::initial`] value is accepted.
+async fn require_initial_pointer<S: ObjectStore>(
+    objects: &S,
+    shard: LogicalShardId,
+    deadline: Instant,
+) -> ControlResult<()> {
+    let key = pointer_key(shard).map_err(|_| ControlError::InvalidAuthority)?;
+    let limits = TransferLimits::new(POINTER_READ_LIMIT_BYTES);
+    let bytes = await_before(deadline, objects.get(&key, None, &limits))
+        .await?
+        .map_err(map_object_error)?;
+    let pointer =
+        PublicationPointer::decode(&bytes, shard).map_err(|_| ControlError::InvalidAuthority)?;
+    if pointer != PublicationPointer::initial(shard) {
+        return Err(ControlError::InvalidAuthority);
+    }
+    Ok(())
+}
 
 fn operation_deadline() -> ControlResult<Instant> {
     Instant::now()
@@ -168,6 +214,10 @@ fn keep_on_semantic(error: ControlError) -> bool {
             | ControlError::StaleAssignment
             | ControlError::NodeBusy
             | ControlError::AlreadyInitialized
+            | ControlError::StaleEntry
+            | ControlError::OperationConflict
+            | ControlError::MissingAuthority
+            | ControlError::InvalidAuthority
     )
 }
 
@@ -802,7 +852,7 @@ impl<C: Connector> CoordinatorDriver<C> {
             .catalog_entry(id)
             .cloned()
             .ok_or(ControlError::NotFound)?;
-        if metadata.lifecycle() != IndexLifecycle::Creating {
+        if !metadata.lifecycle().admits_placement() {
             return Err(ControlError::InvalidLifecycle);
         }
         if let Some(existing) = snapshot.state.managed(id) {
@@ -857,6 +907,264 @@ impl<C: Connector> CoordinatorDriver<C> {
         )
         .await?;
         Ok(AdminOutcome::Changed(next))
+    }
+
+    // -- provisioning operations (D04-P1) ----------------------------------
+
+    /// Begin catalog provisioning for one expected entry version.
+    ///
+    /// Requires current Coordinator leadership and an exact fresh anchor. A
+    /// schema replacement, rename or unprovisioned deletion that wins first
+    /// makes this invocation conflict; a later explicit call must re-observe
+    /// current state.
+    pub async fn begin_provisioning(
+        &mut self,
+        index: IndexId,
+        expected: EntryVersion,
+        operation: ProvisioningOperationId,
+    ) -> ControlResult<BeginOutcome> {
+        let deadline = operation_deadline()?;
+        let Some(session) = self.session.take() else {
+            return Err(ControlError::NotLeader);
+        };
+        let result = self
+            .begin_inner(&session, index, expected, operation, deadline)
+            .await;
+        self.finish_provisioning_typed(session, deadline, result)
+            .await
+    }
+
+    async fn begin_inner(
+        &self,
+        session: &CoordinatorSession,
+        index: IndexId,
+        expected: EntryVersion,
+        operation: ProvisioningOperationId,
+        deadline: Instant,
+    ) -> ControlResult<BeginOutcome> {
+        let deadline = bounded(deadline, session.valid_until);
+        let (mut store, snapshot) = self
+            .prepare_admin(session, deadline, Some(index), None)
+            .await?;
+        match store
+            .begin_provisioning_plan(deadline, &snapshot, index, expected, operation)
+            .await?
+        {
+            BeginDecision::Replay => Ok(BeginOutcome::Admitted),
+            BeginDecision::AlreadyProvisioned => Ok(BeginOutcome::AlreadyProvisioned),
+            BeginDecision::Commit(plan) => {
+                let spec = build_provisioning_txn(
+                    &snapshot,
+                    ProvisioningKind::Begin,
+                    index,
+                    operation,
+                    None,
+                    &plan,
+                )?;
+                match store
+                    .submit_provisioning(deadline, spec, snapshot.revision)
+                    .await?
+                {
+                    super::store::CommitOutcome::Committed { .. } => {
+                        check_committed(deadline)?;
+                        Ok(BeginOutcome::Admitted)
+                    }
+                    super::store::CommitOutcome::Conflict => Err(ControlError::Conflict),
+                }
+            }
+        }
+    }
+
+    /// Confirm one shard: validate the exact initial pointer, then atomically
+    /// create only missing exact domains and set only that shard's bit.
+    pub async fn confirm_provisioning_shard<S: ObjectStore>(
+        &mut self,
+        index: IndexId,
+        operation: ProvisioningOperationId,
+        shard: u32,
+        objects: &S,
+    ) -> ControlResult<ConfirmOutcome> {
+        let deadline = operation_deadline()?;
+        let Some(session) = self.session.take() else {
+            return Err(ControlError::NotLeader);
+        };
+        let result = self
+            .confirm_inner(&session, index, operation, shard, objects, deadline)
+            .await;
+        self.finish_provisioning_typed(session, deadline, result)
+            .await
+    }
+
+    async fn confirm_inner<S: ObjectStore>(
+        &self,
+        session: &CoordinatorSession,
+        index: IndexId,
+        operation: ProvisioningOperationId,
+        shard: u32,
+        objects: &S,
+        deadline: Instant,
+    ) -> ControlResult<ConfirmOutcome> {
+        let deadline = bounded(deadline, session.valid_until);
+        let cluster = self.connector.cluster_id();
+        let (mut store, snapshot) = self
+            .prepare_admin(session, deadline, Some(index), None)
+            .await?;
+        match store
+            .confirm_provisioning_plan(deadline, &snapshot, index, operation, shard)
+            .await?
+        {
+            ProgressDecision::AlreadyConfirmed(binding) => {
+                let logical = binding
+                    .shard(cluster, shard)
+                    .map_err(super::types::map_catalog)?;
+                require_initial_pointer(objects, logical, deadline).await?;
+                check_deadline(deadline)?;
+                Ok(ConfirmOutcome::AlreadyConfirmed)
+            }
+            ProgressDecision::Commit(plan) => {
+                let logical = plan
+                    .binding
+                    .shard(cluster, shard)
+                    .map_err(super::types::map_catalog)?;
+                require_initial_pointer(objects, logical, deadline).await?;
+                let spec = build_provisioning_txn(
+                    &snapshot,
+                    ProvisioningKind::Progress,
+                    index,
+                    operation,
+                    Some(shard),
+                    &plan,
+                )?;
+                match store
+                    .submit_provisioning(deadline, spec, snapshot.revision)
+                    .await?
+                {
+                    super::store::CommitOutcome::Committed { .. } => {
+                        check_committed(deadline)?;
+                        Ok(ConfirmOutcome::Confirmed)
+                    }
+                    super::store::CommitOutcome::Conflict => Err(ControlError::Conflict),
+                }
+            }
+        }
+    }
+
+    /// Finish provisioning after every shard, domain and initial pointer is
+    /// confirmed. Bounded 1..=1024 topology; a slow scan surfaces `Deadline`
+    /// with no write.
+    pub async fn finish_provisioning<S: ObjectStore>(
+        &mut self,
+        index: IndexId,
+        operation: ProvisioningOperationId,
+        finish_operation: OperationId,
+        objects: &S,
+    ) -> ControlResult<FinishOutcome> {
+        let deadline = operation_deadline()?;
+        let Some(session) = self.session.take() else {
+            return Err(ControlError::NotLeader);
+        };
+        let result = self
+            .finish_inner(
+                &session,
+                index,
+                operation,
+                finish_operation,
+                objects,
+                deadline,
+            )
+            .await;
+        self.finish_provisioning_typed(session, deadline, result)
+            .await
+    }
+
+    async fn finish_inner<S: ObjectStore>(
+        &self,
+        session: &CoordinatorSession,
+        index: IndexId,
+        operation: ProvisioningOperationId,
+        finish_operation: OperationId,
+        objects: &S,
+        deadline: Instant,
+    ) -> ControlResult<FinishOutcome> {
+        let deadline = bounded(deadline, session.valid_until);
+        let cluster = self.connector.cluster_id();
+        let (mut store, snapshot) = self
+            .prepare_admin(session, deadline, Some(index), None)
+            .await?;
+        let decision = store
+            .finish_provisioning_plan(deadline, &snapshot, index, operation, finish_operation)
+            .await?;
+        let (binding, commit) = match decision {
+            FinishDecision::Replay(binding) => (binding, None),
+            FinishDecision::Commit(plan) => (plan.binding, Some(plan)),
+        };
+        for shard in binding.routing.shards() {
+            let logical = binding
+                .shard(cluster, shard)
+                .map_err(super::types::map_catalog)?;
+            require_initial_pointer(objects, logical, deadline).await?;
+        }
+        let Some(plan) = commit else {
+            check_deadline(deadline)?;
+            return Ok(FinishOutcome::AlreadyProvisioned);
+        };
+        let spec = build_provisioning_txn(
+            &snapshot,
+            ProvisioningKind::Finish,
+            index,
+            operation,
+            None,
+            &plan,
+        )?;
+        match store
+            .submit_provisioning(deadline, spec, snapshot.revision)
+            .await?
+        {
+            super::store::CommitOutcome::Committed { .. } => {
+                check_committed(deadline)?;
+                Ok(FinishOutcome::Provisioned)
+            }
+            super::store::CommitOutcome::Conflict => Err(ControlError::Conflict),
+        }
+    }
+
+    /// Restore or abandon the leader session after a provisioning operation.
+    async fn finish_provisioning_typed<T>(
+        &mut self,
+        session: CoordinatorSession,
+        deadline: Instant,
+        result: ControlResult<T>,
+    ) -> ControlResult<T> {
+        let deadline = bounded(deadline, session.valid_until);
+        match result {
+            Ok(value) => {
+                if Instant::now() >= deadline {
+                    self.maybe_rotate(ControlError::Deadline);
+                    return Err(ControlError::Deadline);
+                }
+                self.session = Some(session);
+                Ok(value)
+            }
+            Err(error) if keep_on_semantic(error) => {
+                if Instant::now() >= deadline {
+                    self.maybe_rotate(ControlError::Deadline);
+                    return Err(ControlError::Deadline);
+                }
+                self.session = Some(session);
+                Err(error)
+            }
+            Err(ControlError::Conflict) => {
+                if self.still_leader(&session, deadline).await {
+                    self.session = Some(session);
+                }
+                Err(ControlError::Conflict)
+            }
+            Err(error) => {
+                emit_lost(error);
+                self.maybe_rotate(error);
+                Err(error)
+            }
+        }
     }
 
     /// Explicitly resign the current leadership.
@@ -1638,6 +1946,44 @@ impl Coordinator {
         policy: PlacementPolicy,
     ) -> ControlResult<ChangeOutcome> {
         self.driver.manage_index(id, policy).await
+    }
+
+    /// Begin catalog provisioning for one expected entry version.
+    pub async fn begin_provisioning(
+        &mut self,
+        index: IndexId,
+        expected: EntryVersion,
+        operation: ProvisioningOperationId,
+    ) -> ControlResult<BeginOutcome> {
+        self.driver
+            .begin_provisioning(index, expected, operation)
+            .await
+    }
+
+    /// Confirm one shard against the exact initial publication pointer.
+    pub async fn confirm_provisioning_shard<S: ObjectStore>(
+        &mut self,
+        index: IndexId,
+        operation: ProvisioningOperationId,
+        shard: u32,
+        objects: &S,
+    ) -> ControlResult<ConfirmOutcome> {
+        self.driver
+            .confirm_provisioning_shard(index, operation, shard, objects)
+            .await
+    }
+
+    /// Finish provisioning after every shard and initial pointer is confirmed.
+    pub async fn finish_provisioning<S: ObjectStore>(
+        &mut self,
+        index: IndexId,
+        operation: ProvisioningOperationId,
+        finish_operation: OperationId,
+        objects: &S,
+    ) -> ControlResult<FinishOutcome> {
+        self.driver
+            .finish_provisioning(index, operation, finish_operation, objects)
+            .await
     }
 
     /// Resign leadership.

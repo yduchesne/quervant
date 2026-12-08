@@ -1652,8 +1652,53 @@ impl ClusterFixture {
             ("d03-bootstrap-role", "readwrite", "/quervant/v1/control/"),
             ("d03-coord-a-role", "read", "/quervant/v1/catalog/"),
             ("d03-coord-a-role", "read", "/quervant/v1/control/"),
+            // D04-P1: the Coordinator owns the fenced provisioning route.
+            ("d03-coord-a-role", "readwrite", "/quervant/v1/catalog/meta"),
+            (
+                "d03-coord-a-role",
+                "readwrite",
+                "/quervant/v1/catalog/indexes/",
+            ),
+            ("d03-coord-a-role", "readwrite", "/quervant/v1/catalog/ops/"),
+            (
+                "d03-coord-a-role",
+                "readwrite",
+                "/quervant/v1/catalog/provisioning/",
+            ),
+            (
+                "d03-coord-a-role",
+                "readwrite",
+                "/quervant/v1/publication/grants/",
+            ),
+            (
+                "d03-coord-a-role",
+                "readwrite",
+                "/quervant/v1/publication/recovery/",
+            ),
             ("d03-coord-b-role", "read", "/quervant/v1/catalog/"),
             ("d03-coord-b-role", "read", "/quervant/v1/control/"),
+            ("d03-coord-b-role", "readwrite", "/quervant/v1/catalog/meta"),
+            (
+                "d03-coord-b-role",
+                "readwrite",
+                "/quervant/v1/catalog/indexes/",
+            ),
+            ("d03-coord-b-role", "readwrite", "/quervant/v1/catalog/ops/"),
+            (
+                "d03-coord-b-role",
+                "readwrite",
+                "/quervant/v1/catalog/provisioning/",
+            ),
+            (
+                "d03-coord-b-role",
+                "readwrite",
+                "/quervant/v1/publication/grants/",
+            ),
+            (
+                "d03-coord-b-role",
+                "readwrite",
+                "/quervant/v1/publication/recovery/",
+            ),
             ("d03-observer-role", "read", "/quervant/v1/catalog/"),
             ("d03-observer-role", "read", "/quervant/v1/control/"),
         ] {
