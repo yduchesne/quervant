@@ -20,7 +20,7 @@ The job roster and order are exactly:
 |---|---|---|
 | `scope` | Always | Classifier, deterministic QA tests, whitespace and documentation-link checks |
 | `workspace` | `RPC`, `BENCHMARK`, `FULL` | Broad workspace tests, Clippy, docs and coverage |
-| `etcd-catalog` | `RPC`, `FULL` | Real authenticated etcd v3.6.17 D02 single-member catalog acceptance and D03 three-member coordinator acceptance (`tests/etcd/run.sh`; native Rust assertions and Cargo exit status) |
+| `etcd-catalog` | `RPC`, `FULL` | Real authenticated etcd v3.6.17 D02 single-member catalog acceptance, D03 three-member coordinator acceptance, and D04-P1 three-member provisioning acceptance (`tests/etcd/run.sh`; three serial native-Rust suites with independent fixture assertions and Cargo exit status) |
 | `rustfs` | `FULL` only | Existing real-RustFS acceptance roster |
 | `benchmark-adapter-contract` | `BENCHMARK`, `FULL` | Existing adapter unit tests and Lucene compile |
 | `python-benchmark-framework` | `BENCHMARK`, `FULL` | Existing Python benchmark suite, once under coverage |
@@ -103,7 +103,7 @@ The `workspace` and `etcd-catalog` jobs each resolve the pinned vendored `protoc
 | Workspace line floor and test execution | `cargo llvm-cov --workspace --all-targets --all-features --locked --no-cfg-coverage --fail-under-lines 85` |
 | Same-profile JSON export (no tests re-run) | `cargo llvm-cov report --workspace --locked --json --summary-only --output-path "$RUNNER_TEMP/quervant-coverage.json"` |
 | Distributed floor from that export | `python3 tests/qa/check_coverage.py --root "$PWD" --report "$RUNNER_TEMP/quervant-coverage.json" --package quervant-distributed` |
-| Real etcd catalog and coordinator integration | `bash tests/etcd/run.sh` (pinned official etcd v3.6.17; D02 single-member mTLS + RBAC, followed by D03 authenticated three-member scenarios; both serial, with native fixture assertions and Cargo exit status) |
+| Real etcd catalog, coordinator and provisioning integration | `bash tests/etcd/run.sh` (pinned official etcd v3.6.17; D02 single-member mTLS + RBAC, then D03 authenticated three-member scenarios, then D04-P1 three-member provisioning acceptance; all three serial suites use native fixture assertions and Cargo exit status) |
 
 `cargo llvm-cov report` only reads existing profiles; build-only flags such as `--all-features` are invalid for it and are not passed. The coverage tool's normal file exclusions are retained; this policy adds no exclusion regex. `check_coverage.py` uses integer LLVM line counts, rejects zero denominators, duplicate or untracked package files, sibling prefixes and traversal, and requires covered `src/` rows. It aggregates Distributed by covered/total lines, not by averaging file percentages.
 
@@ -180,7 +180,7 @@ The new target is `#[ignore]`d in ordinary Cargo runs and is selected exactly on
 
 ## Milestones and preservation
 
-PRE-D04-TEST replaces the D02/D03 log-validation gates with direct Rust assertions. The existing CI job `etcd-catalog` invokes `bash tests/etcd/run.sh` for both real suites and propagates Cargo exit status. Use `bash tests/distributed/run.sh` locally when a complete ordinary-plus-real run without coverage is needed. For coverage, run the applicable ordinary package under `cargo llvm-cov` and run the real-etcd script separately; do not repeat an equivalent ordinary suite.
+PRE-D04-TEST replaces the D02/D03 log-validation gates with direct Rust assertions. The existing CI job `etcd-catalog` invokes `bash tests/etcd/run.sh` for all three serial real suites (catalog, coordinator, provisioning) and propagates Cargo exit status. Use `bash tests/distributed/run.sh` locally when a complete ordinary-plus-real run without coverage is needed. For coverage, run the applicable ordinary package under `cargo llvm-cov` and run the real-etcd script separately; do not repeat an equivalent ordinary suite.
 
 Full standard CI runs on a frozen release candidate and whenever owning safety plans require it (especially D04/D14/D15). D15 also requires real multi-node etcd/RustFS, correctness and failure matrices. The weekly schedule is regression surveillance, not release acceptance or a waiver. Explicit full comparative correctness, controlled real AWS and qualified performance evidence remain separately required where prescribed. Preserve all existing floors, provider qualification, adversarial oracles and historical results. No dependency or product behavior change is implied.
 

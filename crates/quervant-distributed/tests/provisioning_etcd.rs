@@ -24,8 +24,8 @@ use quervant_core::contract::schema::{FieldDefinition, FieldOptions, Schema};
 use quervant_core::contract::value::FieldType;
 
 use quervant_distributed::catalog::{
-    ClusterId, EntryVersion, EtcdCatalog, IndexId, IndexName, LogicalShardId, OperationId,
-    ProvisioningOperationId, RoutingTopology,
+    CatalogError, ClusterId, EntryVersion, EtcdCatalog, IndexId, IndexName, LogicalShardId,
+    OperationId, ProvisioningOperationId, RoutingTopology, SchemaDescriptor,
 };
 use quervant_distributed::control::{
     BeginOutcome, ConfirmOutcome, ControlEndpoints, ControlError, Coordinator, CoordinatorId,
@@ -34,7 +34,7 @@ use quervant_distributed::control::{
 use quervant_distributed::publication::pointer_key;
 use quervant_objectstore::FakeObjectStore;
 
-use control::fixture::ClusterFixture;
+use control::fixture::{ClusterFixture, RawRecord, RawSnapshot};
 use control::pki::Leaf;
 
 const CID_BYTES: [u8; 16] = [0x21; 16];
@@ -47,6 +47,16 @@ fn simple_schema() -> Schema {
     let n = FieldDefinition::new(
         "n",
         FieldType::I64,
+        Cardinality::Single,
+        FieldOptions::new(false, true, false),
+    );
+    Schema::new(vec![n], None).unwrap()
+}
+
+fn simple_schema_u64() -> Schema {
+    let n = FieldDefinition::new(
+        "n",
+        FieldType::U64,
         Cardinality::Single,
         FieldOptions::new(false, true, false),
     );
@@ -168,6 +178,18 @@ fn provisioning_key(id: IndexId) -> Vec<u8> {
     format!("/quervant/v1/catalog/provisioning/{id}").into_bytes()
 }
 
+fn meta_key() -> Vec<u8> {
+    b"/quervant/v1/catalog/meta".to_vec()
+}
+
+fn name_key(name: &str) -> Vec<u8> {
+    format!("/quervant/v1/catalog/names/{name}").into_bytes()
+}
+
+fn schema_key(id: IndexId, version: u64) -> Vec<u8> {
+    format!("/quervant/v1/catalog/schemas/{id}/{version:016x}").into_bytes()
+}
+
 fn grant_key(id: IndexId, shard: u32) -> Vec<u8> {
     format!("/quervant/v1/publication/grants/{id}/{shard:08x}").into_bytes()
 }
@@ -184,23 +206,65 @@ fn receipt_key(operation: OperationId) -> Vec<u8> {
     format!("/quervant/v1/catalog/ops/{operation}").into_bytes()
 }
 
-// Fixed offsets inside an independently framed record.
+// Fixed offsets inside an independently framed record. The index lifecycle and
+// following fields start after the variable-length stored name, so their offsets
+// are derived from that stored length rather than assumed for one fixture name.
 const BODY: usize = 12;
-const INDEX_LIFECYCLE: usize = BODY + 16 + 8 + 1 + 5; // cluster, id, name len, "alpha"
-const INDEX_ENTRY_VERSION: usize = INDEX_LIFECYCLE + 1;
+const INDEX_NAME_LEN: usize = BODY + 16 + 8;
 const PROVISIONING_BITMAP_LEN: usize = BODY + 16 + 8 + 16 + 8 + 32 + 4 + 2 + 8;
 const PROVISIONING_BITMAP: usize = PROVISIONING_BITMAP_LEN + 2;
+const SCHEMA_DESCRIPTOR_LEN: usize = BODY + 16 + 8 + 8;
+
+fn index_lifecycle_offset(value: &[u8]) -> usize {
+    INDEX_NAME_LEN + 1 + usize::from(value[INDEX_NAME_LEN])
+}
 
 fn lifecycle_tag(value: &[u8]) -> u8 {
-    value[INDEX_LIFECYCLE]
+    value[index_lifecycle_offset(value)]
+}
+
+fn index_name(value: &[u8]) -> &[u8] {
+    &value[INDEX_NAME_LEN + 1..index_lifecycle_offset(value)]
 }
 
 fn entry_version(value: &[u8]) -> u64 {
-    u64::from_be_bytes(
-        value[INDEX_ENTRY_VERSION..INDEX_ENTRY_VERSION + 8]
+    let at = index_lifecycle_offset(value) + 1;
+    u64::from_be_bytes(value[at..at + 8].try_into().unwrap())
+}
+
+fn schema_version(value: &[u8]) -> u64 {
+    let at = index_lifecycle_offset(value) + 1 + 8;
+    u64::from_be_bytes(value[at..at + 8].try_into().unwrap())
+}
+
+fn index_schema_sha(value: &[u8]) -> &[u8] {
+    let at = index_lifecycle_offset(value) + 1 + 8 + 8;
+    &value[at..at + 32]
+}
+
+fn schema_descriptor(value: &[u8]) -> &[u8] {
+    let len = u32::from_be_bytes(
+        value[SCHEMA_DESCRIPTOR_LEN..SCHEMA_DESCRIPTOR_LEN + 4]
             .try_into()
             .unwrap(),
-    )
+    ) as usize;
+    &value[SCHEMA_DESCRIPTOR_LEN + 4..SCHEMA_DESCRIPTOR_LEN + 4 + len]
+}
+
+fn schema_sha(value: &[u8]) -> &[u8] {
+    let descriptor = schema_descriptor(value);
+    let at = SCHEMA_DESCRIPTOR_LEN + 4 + descriptor.len();
+    &value[at..at + 32]
+}
+
+fn meta_next_index(value: &[u8]) -> u64 {
+    let at = BODY + 16 + 8;
+    u64::from_be_bytes(value[at..at + 8].try_into().unwrap())
+}
+
+fn meta_catalog_version(value: &[u8]) -> u64 {
+    let at = BODY + 16 + 8 + 8;
+    u64::from_be_bytes(value[at..at + 8].try_into().unwrap())
 }
 
 fn bitmap(value: &[u8]) -> Vec<u8> {
@@ -210,6 +274,212 @@ fn bitmap(value: &[u8]) -> Vec<u8> {
             .unwrap(),
     );
     value[PROVISIONING_BITMAP..PROVISIONING_BITMAP + usize::from(len)].to_vec()
+}
+
+// ---------------------------------------------------------------------------
+// Independent expected-record assembly.
+// ---------------------------------------------------------------------------
+
+fn meta_image(native: u64, next_index: u64, catalog_version: u64) -> Vec<u8> {
+    let mut body = CID_BYTES.to_vec();
+    body.extend_from_slice(&native.to_be_bytes());
+    body.extend_from_slice(&next_index.to_be_bytes());
+    body.extend_from_slice(&catalog_version.to_be_bytes());
+    qcat(1, &body)
+}
+
+fn name_image(id: IndexId, name: &str) -> Vec<u8> {
+    let mut body = CID_BYTES.to_vec();
+    body.push(u8::try_from(name.len()).unwrap());
+    body.extend_from_slice(name.as_bytes());
+    body.extend_from_slice(&id.get().to_be_bytes());
+    qcat(3, &body)
+}
+
+fn index_image(
+    id: IndexId,
+    name: &str,
+    lifecycle: u8,
+    entry: u64,
+    schema: u64,
+    sha: &[u8],
+    shard_count: u32,
+) -> Vec<u8> {
+    let routing = RoutingTopology::new(shard_count).unwrap();
+    let mut body = CID_BYTES.to_vec();
+    body.extend_from_slice(&id.get().to_be_bytes());
+    body.push(u8::try_from(name.len()).unwrap());
+    body.extend_from_slice(name.as_bytes());
+    body.push(lifecycle);
+    body.extend_from_slice(&entry.to_be_bytes());
+    body.extend_from_slice(&schema.to_be_bytes());
+    body.extend_from_slice(sha);
+    body.extend_from_slice(&routing.shard_count().to_be_bytes());
+    body.extend_from_slice(&routing.hash_tag().to_be_bytes());
+    body.extend_from_slice(&routing.routing_version().to_be_bytes());
+    qcat(2, &body)
+}
+
+fn schema_image(id: IndexId, version: u64, descriptor: &[u8], sha: &[u8]) -> Vec<u8> {
+    let mut body = CID_BYTES.to_vec();
+    body.extend_from_slice(&id.get().to_be_bytes());
+    body.extend_from_slice(&version.to_be_bytes());
+    body.extend_from_slice(&u32::try_from(descriptor.len()).unwrap().to_be_bytes());
+    body.extend_from_slice(descriptor);
+    body.extend_from_slice(sha);
+    qcat(4, &body)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn receipt_image(
+    operation: OperationId,
+    command_kind: u8,
+    command_sha: &[u8],
+    catalog_version: u64,
+    id: IndexId,
+    name: &str,
+    lifecycle: u8,
+    schema: u64,
+    sha: &[u8],
+) -> Vec<u8> {
+    let mut body = CID_BYTES.to_vec();
+    body.extend_from_slice(operation.as_bytes());
+    body.push(command_kind);
+    body.extend_from_slice(command_sha);
+    body.extend_from_slice(&catalog_version.to_be_bytes());
+    body.extend_from_slice(&id.get().to_be_bytes());
+    body.push(u8::try_from(name.len()).unwrap());
+    body.extend_from_slice(name.as_bytes());
+    body.push(lifecycle);
+    body.extend_from_slice(&schema.to_be_bytes());
+    body.extend_from_slice(sha);
+    qcat(5, &body)
+}
+
+fn progress_image(
+    id: IndexId,
+    operation: ProvisioningOperationId,
+    schema: u64,
+    sha: &[u8],
+    shard_count: u32,
+    bitmap: &[u8],
+) -> Vec<u8> {
+    let routing = RoutingTopology::new(shard_count).unwrap();
+    let mut body = CID_BYTES.to_vec();
+    body.extend_from_slice(&id.get().to_be_bytes());
+    body.extend_from_slice(operation.as_bytes());
+    body.extend_from_slice(&schema.to_be_bytes());
+    body.extend_from_slice(sha);
+    body.extend_from_slice(&routing.shard_count().to_be_bytes());
+    body.extend_from_slice(&routing.hash_tag().to_be_bytes());
+    body.extend_from_slice(&routing.routing_version().to_be_bytes());
+    body.extend_from_slice(&u16::try_from(bitmap.len()).unwrap().to_be_bytes());
+    body.extend_from_slice(bitmap);
+    qcat(6, &body)
+}
+
+fn catalog_command_digest(
+    operation: OperationId,
+    command_kind: u8,
+    id: IndexId,
+    expected: u64,
+    descriptor: Option<&[u8]>,
+) -> [u8; 32] {
+    let mut bytes = b"quervant-catalog-command-v1\0".to_vec();
+    bytes.extend_from_slice(&CID_BYTES);
+    bytes.extend_from_slice(operation.as_bytes());
+    bytes.push(command_kind);
+    bytes.extend_from_slice(&id.get().to_be_bytes());
+    bytes.extend_from_slice(&expected.to_be_bytes());
+    if let Some(descriptor) = descriptor {
+        bytes.extend_from_slice(&u32::try_from(descriptor.len()).unwrap().to_be_bytes());
+        bytes.extend_from_slice(descriptor);
+    }
+    Sha256::digest(&bytes).into()
+}
+
+fn begin_digest(operation: ProvisioningOperationId, id: IndexId, expected: u64) -> [u8; 32] {
+    let mut bytes = b"quervant-catalog-provisioning-command-v1\0".to_vec();
+    bytes.extend_from_slice(&CID_BYTES);
+    bytes.extend_from_slice(operation.as_bytes());
+    bytes.push(6);
+    bytes.extend_from_slice(&id.get().to_be_bytes());
+    bytes.push(1);
+    bytes.extend_from_slice(&expected.to_be_bytes());
+    bytes.push(0);
+    Sha256::digest(&bytes).into()
+}
+
+// ---------------------------------------------------------------------------
+// Raw snapshot oracles.
+// ---------------------------------------------------------------------------
+
+fn record<'a>(snapshot: &'a RawSnapshot, key: &[u8]) -> &'a RawRecord {
+    snapshot
+        .records
+        .get(key)
+        .unwrap_or_else(|| panic!("missing raw record {key:?}"))
+}
+
+fn changed_keys(before: &RawSnapshot, after: &RawSnapshot) -> Vec<Vec<u8>> {
+    let mut keys = Vec::new();
+    for (key, prior) in &before.records {
+        if after.records.get(key) != Some(prior) {
+            keys.push(key.clone());
+        }
+    }
+    for key in after.records.keys() {
+        if !before.records.contains_key(key) {
+            keys.push(key.clone());
+        }
+    }
+    keys.sort();
+    keys
+}
+
+fn assert_single_revision(before: &RawSnapshot, after: &RawSnapshot, permitted: &[Vec<u8>]) {
+    let mut expected = permitted.to_vec();
+    expected.sort();
+    assert_eq!(
+        changed_keys(before, after),
+        expected,
+        "a race must commit exactly one permitted transaction"
+    );
+    assert_eq!(after.revision, before.revision + 1);
+    for (key, current) in &after.records {
+        if permitted.contains(key) {
+            assert_eq!(
+                current.mod_revision, after.revision,
+                "changed record {key:?} must belong to the single race revision"
+            );
+            if !before.records.contains_key(key) {
+                assert_eq!(current.create_revision, after.revision);
+                assert_eq!(current.version, 1);
+            }
+        } else {
+            assert_eq!(
+                Some(current),
+                before.records.get(key),
+                "record {key:?} must be byte/MVCC-identical"
+            );
+        }
+    }
+    for key in before.records.keys() {
+        assert!(
+            after.records.contains_key(key),
+            "a losing race must not delete {key:?}"
+        );
+    }
+}
+
+fn assert_no_publication_records(snapshot: &RawSnapshot) {
+    assert!(
+        !snapshot
+            .records
+            .keys()
+            .any(|key| key.starts_with(b"/quervant/v1/publication/")),
+        "provisioning races must never create a publication domain record"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -806,6 +1076,475 @@ async fn provisioning_survives_leader_replacement_on_real_etcd() {
         finished.records[&provisioning_key(index)]
     );
     fixture.finish_after_restarts(1).await;
+}
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd v3.6.17; run tests/etcd/run.sh"]
+async fn provisioning_begin_and_schema_replacement_race_on_real_etcd() {
+    let mut fixture = ClusterFixture::start().await;
+    bootstrap_d02(&fixture).await;
+    bootstrap_control_or_panic(&fixture).await;
+    let mut coord = coordinator(&fixture, &fixture.pki.coord_a, 1);
+    acquire(&mut coord).await;
+
+    let native = fixture.native();
+    let mut creator = EtcdCatalog::open(fixture.config(&fixture.pki.catalog_writer))
+        .await
+        .expect("D02 open");
+    let created = creator
+        .create(op(0x60), name("gamma"), &simple_schema(), 2)
+        .await
+        .expect("create gamma");
+    let index = created.index_id();
+    let expected = created.entry_version();
+    assert_eq!(expected, EntryVersion::new(2).unwrap());
+
+    // A distinct writer handle races the Coordinator's Begin; the replacement
+    // schema is genuinely different from the created one.
+    let mut writer = EtcdCatalog::open(fixture.config(&fixture.pki.catalog_writer))
+        .await
+        .expect("D02 open");
+    let replacement = SchemaDescriptor::from_schema(&simple_schema_u64()).unwrap();
+    let replacement_descriptor = replacement.bytes().to_vec();
+    let replacement_sha = *replacement.sha();
+
+    let before = fixture.root().snapshot(b"/quervant/v1/").await;
+    assert_no_publication_records(&before);
+    let gamma_index = record(&before, &index_key(index)).clone();
+    let gamma_schema = record(&before, &schema_key(index, 1)).clone();
+    let gamma_name = record(&before, &name_key("gamma")).clone();
+    assert_eq!(gamma_name.value, name_image(index, "gamma"));
+    assert_eq!(lifecycle_tag(&gamma_index.value), 1, "Creating");
+    assert_eq!(entry_version(&gamma_index.value), expected.get());
+    assert_eq!(schema_version(&gamma_index.value), 1);
+    assert_eq!(index_name(&gamma_index.value), b"gamma");
+    let original_sha = schema_sha(&gamma_schema.value).to_vec();
+    assert_eq!(
+        index_schema_sha(&gamma_index.value),
+        original_sha.as_slice()
+    );
+    assert_ne!(
+        schema_descriptor(&gamma_schema.value),
+        replacement_descriptor.as_slice()
+    );
+    let next_index = meta_next_index(&record(&before, &meta_key()).value);
+    let next_catalog = meta_catalog_version(&record(&before, &meta_key()).value) + 1;
+    assert_eq!(next_catalog, expected.get() + 1);
+
+    let begin_op = provisioning_op(0x61);
+    let replace_op = op(0x62);
+    let barrier = tokio::sync::Barrier::new(2);
+    let (begin_result, replace_result) = tokio::join!(
+        async {
+            barrier.wait().await;
+            coord.begin_provisioning(index, expected, begin_op).await
+        },
+        async {
+            barrier.wait().await;
+            writer
+                .replace_schema(replace_op, index, expected, &simple_schema_u64())
+                .await
+        },
+    );
+
+    let begin_won = match begin_result {
+        Ok(BeginOutcome::Admitted) => true,
+        Ok(other) => panic!("unexpected Begin race outcome {other:?}"),
+        Err(error) => {
+            assert!(
+                matches!(error, ControlError::Conflict | ControlError::StaleEntry),
+                "losing Begin must be a typed Conflict/StaleEntry, got {error:?}"
+            );
+            false
+        }
+    };
+    let replace_won = match replace_result {
+        Ok(_) => true,
+        Err(error) => {
+            assert!(
+                matches!(error, CatalogError::Conflict | CatalogError::StaleEntry),
+                "losing schema replacement must be a typed Conflict/StaleEntry, got {error:?}"
+            );
+            false
+        }
+    };
+    assert_ne!(
+        begin_won, replace_won,
+        "exactly one schema-race transaction may commit"
+    );
+
+    let after = fixture.root().snapshot(b"/quervant/v1/").await;
+    assert_no_publication_records(&after);
+
+    if begin_won {
+        // One revision: meta/index plus the Begin progress and receipt only.
+        let begin_receipt_key = receipt_key(begin_op.operation_id());
+        assert_single_revision(
+            &before,
+            &after,
+            &[
+                meta_key(),
+                index_key(index),
+                provisioning_key(index),
+                begin_receipt_key.clone(),
+            ],
+        );
+        let index_value = &record(&after, &index_key(index)).value;
+        assert_eq!(lifecycle_tag(index_value), 4, "Provisioning");
+        assert_eq!(entry_version(index_value), next_catalog);
+        assert_eq!(schema_version(index_value), 1);
+        assert_eq!(index_schema_sha(index_value), original_sha.as_slice());
+        assert_eq!(index_name(index_value), b"gamma");
+        assert_eq!(
+            record(&after, &index_key(index)).value,
+            index_image(index, "gamma", 4, next_catalog, 1, &original_sha, 2)
+        );
+        assert_eq!(
+            record(&after, &meta_key()).value,
+            meta_image(native, next_index, next_catalog)
+        );
+        let progress_value = &record(&after, &provisioning_key(index)).value;
+        assert_eq!(bitmap(progress_value), vec![0u8]);
+        assert_eq!(
+            progress_value,
+            &progress_image(index, begin_op, 1, &original_sha, 2, &[0u8])
+        );
+        assert_eq!(
+            record(&after, &begin_receipt_key).value,
+            receipt_image(
+                begin_op.operation_id(),
+                6,
+                &begin_digest(begin_op, index, expected.get()),
+                next_catalog,
+                index,
+                "gamma",
+                4,
+                1,
+                &original_sha,
+            )
+        );
+        assert!(!after.records.contains_key(&schema_key(index, 2)));
+        assert!(!after.records.contains_key(&receipt_key(replace_op)));
+        assert_eq!(
+            record(&after, &schema_key(index, 1)).value,
+            gamma_schema.value
+        );
+        assert_eq!(record(&after, &name_key("gamma")).value, gamma_name.value);
+
+        // A schema replacement from the now-current entry version is refused
+        // by the frozen lifecycle without producing any write.
+        let protected = fixture.root().snapshot(b"/quervant/v1/").await;
+        assert_eq!(
+            writer
+                .replace_schema(
+                    op(0x63),
+                    index,
+                    EntryVersion::new(next_catalog).unwrap(),
+                    &simple_schema_u64(),
+                )
+                .await
+                .unwrap_err(),
+            CatalogError::InvalidLifecycle
+        );
+        assert_eq!(fixture.root().snapshot(b"/quervant/v1/").await, protected);
+    } else {
+        // One revision: meta/index plus the immutable version-2 schema and the
+        // replacement receipt only.
+        assert_single_revision(
+            &before,
+            &after,
+            &[
+                meta_key(),
+                index_key(index),
+                schema_key(index, 2),
+                receipt_key(replace_op),
+            ],
+        );
+        let index_value = &record(&after, &index_key(index)).value;
+        assert_eq!(lifecycle_tag(index_value), 1, "Creating");
+        assert_eq!(entry_version(index_value), next_catalog);
+        assert_eq!(schema_version(index_value), 2);
+        assert_eq!(index_schema_sha(index_value), replacement_sha.as_slice());
+        assert_eq!(index_name(index_value), b"gamma");
+        assert_eq!(
+            record(&after, &index_key(index)).value,
+            index_image(index, "gamma", 1, next_catalog, 2, &replacement_sha, 2)
+        );
+        assert_eq!(
+            record(&after, &schema_key(index, 2)).value,
+            schema_image(index, 2, &replacement_descriptor, &replacement_sha)
+        );
+        assert_eq!(
+            record(&after, &meta_key()).value,
+            meta_image(native, next_index, next_catalog)
+        );
+        assert_eq!(
+            record(&after, &receipt_key(replace_op)).value,
+            receipt_image(
+                replace_op,
+                3,
+                &catalog_command_digest(
+                    replace_op,
+                    3,
+                    index,
+                    expected.get(),
+                    Some(&replacement_descriptor)
+                ),
+                next_catalog,
+                index,
+                "gamma",
+                1,
+                2,
+                &replacement_sha,
+            )
+        );
+        assert!(!after.records.contains_key(&provisioning_key(index)));
+        assert!(
+            !after
+                .records
+                .contains_key(&receipt_key(begin_op.operation_id()))
+        );
+        assert_eq!(
+            record(&after, &schema_key(index, 1)).value,
+            gamma_schema.value
+        );
+        assert_eq!(record(&after, &name_key("gamma")).value, gamma_name.value);
+
+        // A fresh Begin with a new operation binds the replacement version 2.
+        let replaced_entry = EntryVersion::new(entry_version(index_value)).unwrap();
+        assert_eq!(replaced_entry, EntryVersion::new(next_catalog).unwrap());
+        let fresh_op = provisioning_op(0x64);
+        assert_eq!(
+            coord
+                .begin_provisioning(index, replaced_entry, fresh_op)
+                .await
+                .expect("begin after replacement"),
+            BeginOutcome::Admitted
+        );
+        let after_begin = fixture.root().snapshot(b"/quervant/v1/").await;
+        assert_no_publication_records(&after_begin);
+        let begin_catalog = next_catalog + 1;
+        assert_single_revision(
+            &after,
+            &after_begin,
+            &[
+                meta_key(),
+                index_key(index),
+                provisioning_key(index),
+                receipt_key(fresh_op.operation_id()),
+            ],
+        );
+        let bound_index = &record(&after_begin, &index_key(index)).value;
+        assert_eq!(lifecycle_tag(bound_index), 4, "Provisioning");
+        assert_eq!(entry_version(bound_index), begin_catalog);
+        assert_eq!(schema_version(bound_index), 2);
+        assert_eq!(index_schema_sha(bound_index), replacement_sha.as_slice());
+        assert_eq!(
+            bitmap(&record(&after_begin, &provisioning_key(index)).value),
+            vec![0u8]
+        );
+        assert_eq!(
+            record(&after_begin, &provisioning_key(index)).value,
+            progress_image(index, fresh_op, 2, &replacement_sha, 2, &[0u8])
+        );
+        assert_eq!(
+            record(&after_begin, &receipt_key(fresh_op.operation_id())).value,
+            receipt_image(
+                fresh_op.operation_id(),
+                6,
+                &begin_digest(fresh_op, index, replaced_entry.get()),
+                begin_catalog,
+                index,
+                "gamma",
+                4,
+                2,
+                &replacement_sha,
+            )
+        );
+    }
+
+    fixture.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd v3.6.17; run tests/etcd/run.sh"]
+async fn provisioning_begin_and_unprovisioned_delete_race_on_real_etcd() {
+    let mut fixture = ClusterFixture::start().await;
+    bootstrap_d02(&fixture).await;
+    bootstrap_control_or_panic(&fixture).await;
+    let mut coord = coordinator(&fixture, &fixture.pki.coord_a, 1);
+    acquire(&mut coord).await;
+
+    let native = fixture.native();
+    let mut creator = EtcdCatalog::open(fixture.config(&fixture.pki.catalog_writer))
+        .await
+        .expect("D02 open");
+    let created = creator
+        .create(op(0x70), name("delta"), &simple_schema(), 2)
+        .await
+        .expect("create delta");
+    let index = created.index_id();
+    let expected = created.entry_version();
+    assert_eq!(expected, EntryVersion::new(2).unwrap());
+
+    let mut writer = EtcdCatalog::open(fixture.config(&fixture.pki.catalog_writer))
+        .await
+        .expect("D02 open");
+
+    let before = fixture.root().snapshot(b"/quervant/v1/").await;
+    assert_no_publication_records(&before);
+    let delta_index = record(&before, &index_key(index)).clone();
+    let delta_schema = record(&before, &schema_key(index, 1)).clone();
+    let delta_name = record(&before, &name_key("delta")).clone();
+    assert_eq!(delta_name.value, name_image(index, "delta"));
+    assert_eq!(lifecycle_tag(&delta_index.value), 1, "Creating");
+    assert_eq!(entry_version(&delta_index.value), expected.get());
+    let original_sha = schema_sha(&delta_schema.value).to_vec();
+    let next_index = meta_next_index(&record(&before, &meta_key()).value);
+    let next_catalog = meta_catalog_version(&record(&before, &meta_key()).value) + 1;
+
+    let begin_op = provisioning_op(0x71);
+    let delete_op = op(0x72);
+    let barrier = tokio::sync::Barrier::new(2);
+    let (begin_result, delete_result) = tokio::join!(
+        async {
+            barrier.wait().await;
+            coord.begin_provisioning(index, expected, begin_op).await
+        },
+        async {
+            barrier.wait().await;
+            writer
+                .begin_delete_unprovisioned(delete_op, index, expected)
+                .await
+        },
+    );
+
+    let begin_won = match begin_result {
+        Ok(BeginOutcome::Admitted) => true,
+        Ok(other) => panic!("unexpected Begin race outcome {other:?}"),
+        Err(error) => {
+            assert!(
+                matches!(error, ControlError::Conflict | ControlError::StaleEntry),
+                "losing Begin must be a typed Conflict/StaleEntry, got {error:?}"
+            );
+            false
+        }
+    };
+    let delete_won = match delete_result {
+        Ok(_) => true,
+        Err(error) => {
+            assert!(
+                matches!(error, CatalogError::Conflict | CatalogError::StaleEntry),
+                "losing deletion must be a typed Conflict/StaleEntry, got {error:?}"
+            );
+            false
+        }
+    };
+    assert_ne!(
+        begin_won, delete_won,
+        "exactly one deletion-race transaction may commit"
+    );
+
+    let after = fixture.root().snapshot(b"/quervant/v1/").await;
+    assert_no_publication_records(&after);
+    assert_eq!(
+        record(&after, &schema_key(index, 1)).value,
+        delta_schema.value
+    );
+    assert_eq!(record(&after, &name_key("delta")).value, delta_name.value);
+
+    if begin_won {
+        let begin_receipt_key = receipt_key(begin_op.operation_id());
+        assert_single_revision(
+            &before,
+            &after,
+            &[
+                meta_key(),
+                index_key(index),
+                provisioning_key(index),
+                begin_receipt_key.clone(),
+            ],
+        );
+        let index_value = &record(&after, &index_key(index)).value;
+        assert_eq!(lifecycle_tag(index_value), 4, "Provisioning");
+        assert_eq!(entry_version(index_value), next_catalog);
+        assert_eq!(schema_version(index_value), 1);
+        assert_eq!(index_schema_sha(index_value), original_sha.as_slice());
+        assert_eq!(index_name(index_value), b"delta");
+        assert_eq!(
+            record(&after, &index_key(index)).value,
+            index_image(index, "delta", 4, next_catalog, 1, &original_sha, 2)
+        );
+        assert_eq!(
+            record(&after, &meta_key()).value,
+            meta_image(native, next_index, next_catalog)
+        );
+        assert_eq!(
+            bitmap(&record(&after, &provisioning_key(index)).value),
+            vec![0u8]
+        );
+        assert_eq!(
+            record(&after, &provisioning_key(index)).value,
+            progress_image(index, begin_op, 1, &original_sha, 2, &[0u8])
+        );
+        assert_eq!(
+            record(&after, &begin_receipt_key).value,
+            receipt_image(
+                begin_op.operation_id(),
+                6,
+                &begin_digest(begin_op, index, expected.get()),
+                next_catalog,
+                index,
+                "delta",
+                4,
+                1,
+                &original_sha,
+            )
+        );
+        assert!(!after.records.contains_key(&receipt_key(delete_op)));
+    } else {
+        assert_single_revision(
+            &before,
+            &after,
+            &[meta_key(), index_key(index), receipt_key(delete_op)],
+        );
+        let index_value = &record(&after, &index_key(index)).value;
+        assert_eq!(lifecycle_tag(index_value), 2, "DeletingUnprovisioned");
+        assert_eq!(entry_version(index_value), next_catalog);
+        assert_eq!(schema_version(index_value), 1);
+        assert_eq!(index_schema_sha(index_value), original_sha.as_slice());
+        assert_eq!(index_name(index_value), b"delta");
+        assert_eq!(
+            record(&after, &index_key(index)).value,
+            index_image(index, "delta", 2, next_catalog, 1, &original_sha, 2)
+        );
+        assert_eq!(
+            record(&after, &meta_key()).value,
+            meta_image(native, next_index, next_catalog)
+        );
+        assert_eq!(
+            record(&after, &receipt_key(delete_op)).value,
+            receipt_image(
+                delete_op,
+                4,
+                &catalog_command_digest(delete_op, 4, index, expected.get(), None),
+                next_catalog,
+                index,
+                "delta",
+                2,
+                1,
+                &original_sha,
+            )
+        );
+        assert!(!after.records.contains_key(&provisioning_key(index)));
+        assert!(
+            !after
+                .records
+                .contains_key(&receipt_key(begin_op.operation_id()))
+        );
+    }
+
+    fixture.finish().await;
 }
 
 /// Keep the endpoint constructor used so the import list stays exact.

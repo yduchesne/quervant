@@ -405,6 +405,210 @@ async fn begin_conflicts_when_another_writer_wins_first() {
     );
 }
 
+#[tokio::test]
+async fn begin_loses_to_a_schema_replacement_and_rebinds_on_retry() {
+    let mut fixture = Fixture::new(4).await;
+    let operation = provisioning_op(0x54);
+    let replacement_op = op(0x55);
+    let retry_operation = provisioning_op(0x56);
+    let replacement = SchemaDescriptor::from_schema(&simple_schema_u64()).unwrap();
+    let descriptor = replacement.bytes().to_vec();
+    let replacement_sha = *replacement.sha();
+    let routing = RoutingTopology::new(4).unwrap();
+    let replacement_digest = replace_schema_digest(replacement_op, 1, 1, &descriptor);
+
+    // Pre-existing immutable records the replacement must not touch.
+    let original_schema = fixture.value(&schema_key(1, 1)).unwrap();
+    let original_name = fixture.value(&name_key("alpha")).unwrap();
+    let original_name_mod = fixture
+        .model
+        .lock()
+        .unwrap()
+        .current(&name_key("alpha"))
+        .unwrap()
+        .mod_revision;
+
+    // A coherent D02 replacement commits exactly between Begin's pinned read
+    // and its fenced transaction.
+    fixture.connector.script().push(
+        ScriptInvocation::AnyProvisioningTxn,
+        ScriptAction::BeforeTxn(Box::new(move |model: &mut Model| {
+            let at = model.revision + 1;
+            model.put_at(at, meta_key(), raw_meta(2, 2), 0);
+            model.put_at(
+                at,
+                index_key(1),
+                raw_index(
+                    1,
+                    "alpha",
+                    IndexLifecycle::Creating,
+                    2,
+                    2,
+                    &replacement_sha,
+                    routing,
+                ),
+                0,
+            );
+            model.put_at(
+                at,
+                schema_key(1, 2),
+                raw_schema(1, 2, &descriptor, &replacement_sha),
+                0,
+            );
+            model.put_at(
+                at,
+                op_key(replacement_op),
+                raw_receipt(
+                    replacement_op,
+                    crate::catalog::types::command_tag::REPLACE_SCHEMA,
+                    &replacement_digest,
+                    2,
+                    1,
+                    "alpha",
+                    IndexLifecycle::Creating,
+                    2,
+                    &replacement_sha,
+                ),
+                0,
+            );
+        })),
+    );
+
+    assert_eq!(
+        fixture.begin(operation).await.unwrap_err(),
+        ControlError::Conflict
+    );
+
+    // The losing Begin wrote no partial progress, receipt or publication state.
+    assert!(fixture.absence(&provisioning_key(id1())));
+    assert!(fixture.absence(&op_key(operation.operation_id())));
+    assert!(fixture.absence(&grant_key(logical_shard(4, 0))));
+    assert!(fixture.absence(&recovery_key(logical_shard(4, 0))));
+
+    // Every replacement record shares the one external MVCC revision.
+    let replacement_revision = fixture
+        .model
+        .lock()
+        .unwrap()
+        .current(&index_key(1))
+        .unwrap()
+        .mod_revision;
+    assert_eq!(fixture.revision(), replacement_revision);
+    for key in [
+        meta_key(),
+        index_key(1),
+        schema_key(1, 2),
+        op_key(replacement_op),
+    ] {
+        assert_eq!(
+            fixture
+                .model
+                .lock()
+                .unwrap()
+                .current(&key)
+                .unwrap()
+                .mod_revision,
+            replacement_revision,
+            "record {key:?} must share the replacement revision"
+        );
+    }
+
+    // The replacement is canonical and leaves the old schema/name intact.
+    let index = fixture.index_record();
+    assert_eq!(index.lifecycle, IndexLifecycle::Creating);
+    assert_eq!(index.entry_version, EntryVersion::new(2).unwrap());
+    assert_eq!(
+        index.schema_version,
+        crate::catalog::SchemaVersion::new(2).unwrap()
+    );
+    assert_eq!(index.schema_sha, replacement_sha);
+    assert_eq!(index.name.as_str(), "alpha");
+    assert_eq!(index.routing, routing);
+    assert_eq!(fixture.value(&schema_key(1, 1)).unwrap(), original_schema);
+    assert_eq!(fixture.value(&name_key("alpha")).unwrap(), original_name);
+    assert_eq!(
+        fixture
+            .model
+            .lock()
+            .unwrap()
+            .current(&name_key("alpha"))
+            .unwrap()
+            .mod_revision,
+        original_name_mod
+    );
+    let replacement_receipt = crate::catalog::codec::ReceiptRecord::decode(
+        &fixture.value(&op_key(replacement_op)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        replacement_receipt.command_kind,
+        crate::catalog::types::command_tag::REPLACE_SCHEMA
+    );
+    assert_eq!(replacement_receipt.catalog_version.get(), 2);
+    assert_eq!(
+        replacement_receipt.resulting_lifecycle,
+        IndexLifecycle::Creating
+    );
+    assert_eq!(replacement_receipt.resulting_schema_sha, replacement_sha);
+
+    // A new explicit Begin from the schema-replacement version binds version 2.
+    let before_retry = fixture.revision();
+    assert_eq!(
+        fixture
+            .coord
+            .begin_provisioning(id1(), entry(2), retry_operation)
+            .await
+            .unwrap(),
+        BeginOutcome::Admitted
+    );
+    assert_eq!(fixture.revision(), before_retry + 1);
+    let index = fixture.index_record();
+    assert_eq!(index.lifecycle, IndexLifecycle::Provisioning);
+    assert_eq!(
+        index.schema_version,
+        crate::catalog::SchemaVersion::new(2).unwrap()
+    );
+    assert_eq!(index.schema_sha, replacement_sha);
+    assert_eq!(index.name.as_str(), "alpha");
+    assert_eq!(index.routing, routing);
+
+    // One canonical zero-bitmap progress record, independently assembled.
+    let progress = fixture.provisioning_record();
+    assert_eq!(progress.operation, retry_operation);
+    assert_eq!(progress.schema_version, index.schema_version);
+    assert_eq!(progress.schema_sha, replacement_sha);
+    assert_eq!(progress.routing, routing);
+    assert_eq!(progress.bitmap, vec![0u8]);
+    assert_eq!(
+        fixture.value(&provisioning_key(id1())).unwrap(),
+        raw_progress(1, retry_operation, 2, &replacement_sha, routing, &[0u8],)
+    );
+    let begin_receipt = crate::catalog::codec::ReceiptRecord::decode(
+        &fixture
+            .value(&op_key(retry_operation.operation_id()))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        begin_receipt.command_kind,
+        crate::catalog::types::command_tag::BEGIN_PROVISIONING
+    );
+    assert_eq!(begin_receipt.catalog_version.get(), 3);
+    assert_eq!(
+        begin_receipt.resulting_lifecycle,
+        IndexLifecycle::Provisioning
+    );
+    assert_eq!(begin_receipt.resulting_schema_sha, replacement_sha);
+
+    // The retry never reached the provider nor created a publication domain.
+    assert_eq!(fixture.objects.put_calls(), 0);
+    assert_eq!(fixture.objects.delete_calls(), 0);
+    for shard in 0..4 {
+        assert!(fixture.absence(&grant_key(logical_shard(4, shard))));
+        assert!(fixture.absence(&recovery_key(logical_shard(4, shard))));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // I2/I3 — per-shard progress and atomic domains.
 // ---------------------------------------------------------------------------
@@ -1129,6 +1333,125 @@ fn raw_recovery(record: &crate::catalog::codec::RecoveryControl) -> Vec<u8> {
     body.push(record.phase);
     body.push(record.operation_present);
     qcat_bytes(8, &body)
+}
+
+/// Independently assembled QCAT meta record (kind 1).
+fn raw_meta(next_index: u64, catalog_version: u64) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&CID_BYTES);
+    body.extend_from_slice(&NATIVE.to_be_bytes());
+    body.extend_from_slice(&next_index.to_be_bytes());
+    body.extend_from_slice(&catalog_version.to_be_bytes());
+    qcat_bytes(1, &body)
+}
+
+/// Independently assembled QCAT index record (kind 2).
+fn raw_index(
+    id: u64,
+    name: &str,
+    lifecycle: IndexLifecycle,
+    entry_version: u64,
+    schema_version: u64,
+    schema_sha: &[u8; 32],
+    routing: RoutingTopology,
+) -> Vec<u8> {
+    let name_bytes = name.as_bytes();
+    let mut body = Vec::new();
+    body.extend_from_slice(&CID_BYTES);
+    body.extend_from_slice(&id.to_be_bytes());
+    body.push(u8::try_from(name_bytes.len()).unwrap());
+    body.extend_from_slice(name_bytes);
+    body.push(lifecycle.tag());
+    body.extend_from_slice(&entry_version.to_be_bytes());
+    body.extend_from_slice(&schema_version.to_be_bytes());
+    body.extend_from_slice(schema_sha);
+    body.extend_from_slice(&routing.shard_count().to_be_bytes());
+    body.extend_from_slice(&routing.hash_tag().to_be_bytes());
+    body.extend_from_slice(&routing.routing_version().to_be_bytes());
+    qcat_bytes(2, &body)
+}
+
+/// Independently assembled QCAT schema record (kind 4).
+fn raw_schema(id: u64, version: u64, descriptor: &[u8], schema_sha: &[u8; 32]) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&CID_BYTES);
+    body.extend_from_slice(&id.to_be_bytes());
+    body.extend_from_slice(&version.to_be_bytes());
+    body.extend_from_slice(&u32::try_from(descriptor.len()).unwrap().to_be_bytes());
+    body.extend_from_slice(descriptor);
+    body.extend_from_slice(schema_sha);
+    qcat_bytes(4, &body)
+}
+
+/// Independently assembled QCAT operation receipt (kind 5).
+#[allow(clippy::too_many_arguments)]
+fn raw_receipt(
+    operation: OperationId,
+    command_kind: u8,
+    command_sha: &[u8; 32],
+    catalog_version: u64,
+    id: u64,
+    name: &str,
+    lifecycle: IndexLifecycle,
+    schema_version: u64,
+    schema_sha: &[u8; 32],
+) -> Vec<u8> {
+    let name_bytes = name.as_bytes();
+    let mut body = Vec::new();
+    body.extend_from_slice(&CID_BYTES);
+    body.extend_from_slice(operation.as_bytes());
+    body.push(command_kind);
+    body.extend_from_slice(command_sha);
+    body.extend_from_slice(&catalog_version.to_be_bytes());
+    body.extend_from_slice(&id.to_be_bytes());
+    body.push(u8::try_from(name_bytes.len()).unwrap());
+    body.extend_from_slice(name_bytes);
+    body.push(lifecycle.tag());
+    body.extend_from_slice(&schema_version.to_be_bytes());
+    body.extend_from_slice(schema_sha);
+    qcat_bytes(5, &body)
+}
+
+/// Independently assembled QCAT provisioning progress record (kind 6).
+fn raw_progress(
+    id: u64,
+    operation: ProvisioningOperationId,
+    schema_version: u64,
+    schema_sha: &[u8; 32],
+    routing: RoutingTopology,
+    bitmap: &[u8],
+) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&CID_BYTES);
+    body.extend_from_slice(&id.to_be_bytes());
+    body.extend_from_slice(operation.as_bytes());
+    body.extend_from_slice(&schema_version.to_be_bytes());
+    body.extend_from_slice(schema_sha);
+    body.extend_from_slice(&routing.shard_count().to_be_bytes());
+    body.extend_from_slice(&routing.hash_tag().to_be_bytes());
+    body.extend_from_slice(&routing.routing_version().to_be_bytes());
+    body.extend_from_slice(&u16::try_from(bitmap.len()).unwrap().to_be_bytes());
+    body.extend_from_slice(bitmap);
+    qcat_bytes(6, &body)
+}
+
+/// The canonical D02 `ReplaceSchema` command digest, assembled independently.
+fn replace_schema_digest(
+    operation: OperationId,
+    id: u64,
+    expected: u64,
+    descriptor: &[u8],
+) -> [u8; 32] {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"quervant-catalog-command-v1\0");
+    bytes.extend_from_slice(&CID_BYTES);
+    bytes.extend_from_slice(operation.as_bytes());
+    bytes.push(crate::catalog::types::command_tag::REPLACE_SCHEMA);
+    bytes.extend_from_slice(&id.to_be_bytes());
+    bytes.extend_from_slice(&expected.to_be_bytes());
+    bytes.extend_from_slice(&u32::try_from(descriptor.len()).unwrap().to_be_bytes());
+    bytes.extend_from_slice(descriptor);
+    Sha256::digest(&bytes).into()
 }
 
 /// Replace the index lifecycle in place (external-writer fixture).
