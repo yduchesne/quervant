@@ -61,6 +61,16 @@ pub enum ControlError {
     StaleAssignment,
     /// A requested report transition is invalid for the current phase.
     InvalidTransition,
+    /// The caller's expected catalog entry version is stale.
+    StaleEntry,
+    /// A reused operation id carries a different command, or the submitted
+    /// provisioning operation is not the one bound to the index.
+    OperationConflict,
+    /// A required publication authority record is absent.
+    MissingAuthority,
+    /// A publication authority record is malformed or not the exact initial
+    /// value this lifecycle transition requires.
+    InvalidAuthority,
 }
 
 impl fmt::Display for ControlError {
@@ -87,6 +97,10 @@ impl fmt::Display for ControlError {
             Self::InvalidLifecycle => "invalid lifecycle",
             Self::StaleAssignment => "stale assignment",
             Self::InvalidTransition => "invalid transition",
+            Self::StaleEntry => "stale entry version",
+            Self::OperationConflict => "operation conflict",
+            Self::MissingAuthority => "missing authority",
+            Self::InvalidAuthority => "invalid authority",
         })
     }
 }
@@ -1175,6 +1189,45 @@ pub enum ChangeOutcome {
     Changed,
 }
 
+/// The typed result of `begin_provisioning`.
+///
+/// `Admitted` confirms the index is currently bound to this exact provisioning
+/// operation. It authorizes only the guarded per-shard confirmation path; it
+/// never creates a pointer, and neither outcome implies readiness.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BeginOutcome {
+    /// The begin transition committed, or its exact receipt was replayed while
+    /// the same operation is still bound in `Provisioning`.
+    Admitted,
+    /// The index already completed valid provisioning under this operation.
+    AlreadyProvisioned,
+}
+
+/// The typed result of `confirm_provisioning_shard`.
+///
+/// `Confirmed`/`AlreadyConfirmed` mean the durable bitmap bit and both exact
+/// initial metadata domains are established and the exact initial pointer was
+/// observed. This is metadata convergence, not a grant or readiness claim.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ConfirmOutcome {
+    /// The bit and domains were committed by this invocation.
+    Confirmed,
+    /// The bit and both domains were already exactly confirmed.
+    AlreadyConfirmed,
+}
+
+/// The typed result of `finish_provisioning`.
+///
+/// `Provisioned` is a catalog lifecycle result only. No P1 path implies
+/// readiness, activation, publication or a writer grant.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FinishOutcome {
+    /// The `Provisioned` transition was committed by this invocation.
+    Provisioned,
+    /// The index was already validly `Provisioned`.
+    AlreadyProvisioned,
+}
+
 // ---------------------------------------------------------------------------
 // Internal durable records (crate-private).
 // ---------------------------------------------------------------------------
@@ -1341,7 +1394,16 @@ pub(crate) fn map_catalog(error: crate::catalog::CatalogError) -> ControlError {
         E::Deadline => ControlError::Deadline,
         E::Unavailable => ControlError::Unavailable,
         E::LimitExceeded => ControlError::LimitExceeded,
-        // No mutation-only D02 error can escape the read-only bridge.
+        // `InvalidInput` keeps its historical TLS/config mapping at the coarse
+        // bridge boundary; the provisioning plans map their own ordinal/shard
+        // input failures explicitly.
+        E::NotFound => ControlError::NotFound,
+        E::StaleEntry => ControlError::StaleEntry,
+        E::InvalidLifecycle => ControlError::InvalidLifecycle,
+        E::InvalidTransition => ControlError::InvalidTransition,
+        E::OperationConflict => ControlError::OperationConflict,
+        E::Conflict => ControlError::Conflict,
+        // No other mutation-only D02 error can escape the provisioning bridge.
         _ => ControlError::CorruptMetadata,
     }
 }

@@ -5,6 +5,12 @@
 //! lease, per-node incarnations, one durable desired-state record written only
 //! through fenced CAS, and a deterministic sticky scheduler.
 //!
+//! D04-P1 adds the fenced metadata-only provisioning operations
+//! (`begin_provisioning`, `confirm_provisioning_shard`, `finish_provisioning`).
+//! They own leadership proof, submit only the approved catalog plans through a
+//! dedicated provisioning transaction route and read the exact initial QPUB
+//! pointer through a provider-neutral `ObjectStore` (never writing one).
+//!
 //! It deliberately does **not** grant writers, publish shards, verify manifests,
 //! start or stop data-plane work, or provide any query-readiness API. Node
 //! membership and reported readiness are typed observations, not attested
@@ -28,11 +34,12 @@ pub mod types;
 pub use driver::{ControlReader, Coordinator, NodeAgent, bootstrap_control};
 pub use etcd::ControlEndpoints;
 pub use types::{
-    Advertisement, Assignment, AssignmentRevision, AssignmentRole, ChangeOutcome, ControlError,
-    ControlResult, ControlView, CoordinatorId, CoordinatorTick, DEFAULT_POLICY, Diagnostic,
-    FailureDomain, Incarnation, LeaderObservation, LeadershipTerm, ManagedIndexView, NodeCapacity,
-    NodeId, NodeMode, NodeProfile, NodeStatus, NodeTick, NodeView, ObservedReader, PlacementPolicy,
-    ReaderMode, ReaderPlacementView, ReaderReport, ReportRequest, RoleMask, ShardPlacementView,
+    Advertisement, Assignment, AssignmentRevision, AssignmentRole, BeginOutcome, ChangeOutcome,
+    ConfirmOutcome, ControlError, ControlResult, ControlView, CoordinatorId, CoordinatorTick,
+    DEFAULT_POLICY, Diagnostic, FailureDomain, FinishOutcome, Incarnation, LeaderObservation,
+    LeadershipTerm, ManagedIndexView, NodeCapacity, NodeId, NodeMode, NodeProfile, NodeStatus,
+    NodeTick, NodeView, ObservedReader, PlacementPolicy, ReaderMode, ReaderPlacementView,
+    ReaderReport, ReportRequest, RoleMask, ShardPlacementView,
 };
 
 #[cfg(test)]

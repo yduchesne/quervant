@@ -7210,3 +7210,141 @@ async fn d02_f4_u02_schema_version_cap_and_last_replacement() {
         assert!(kv.raw(&f3_op_key(0x75)).is_none());
     }
 }
+
+// ---------------------------------------------------------------------------
+// D04-P1 — lifecycle freeze and metadata-only scope.
+// ---------------------------------------------------------------------------
+
+/// Rewrite the single seeded index record's lifecycle without touching any
+/// other catalog record (fixture only; the production path never does this).
+fn force_lifecycle(kv: &MemoryKv, lifecycle: IndexLifecycle) {
+    let pair = {
+        let inner = kv.inner.lock().unwrap();
+        inner
+            .log
+            .get(&index_key(id1()))
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone()
+    };
+    let mut record = IndexRecord::decode(&pair.value).unwrap();
+    record.lifecycle = lifecycle;
+    kv.overwrite(index_key(id1()), record.encode().unwrap());
+}
+
+#[tokio::test]
+async fn d04_p1_rename_is_allowed_in_provisioning_and_provisioned() {
+    for lifecycle in [IndexLifecycle::Provisioning, IndexLifecycle::Provisioned] {
+        let (mut catalog, kv) = created_alpha().await;
+        force_lifecycle(&kv, lifecycle);
+        let receipt = catalog
+            .rename(op(2), id1(), EntryVersion::new(1).unwrap(), name("beta"))
+            .await
+            .expect("rename must be allowed");
+        assert_eq!(receipt.resulting_lifecycle(), lifecycle);
+        assert_eq!(receipt.resulting_name().as_str(), "beta");
+        assert_eq!(receipt.entry_version(), EntryVersion::new(2).unwrap());
+        let view = catalog.view().await.unwrap();
+        let entry = catalog.get_by_id(&view, id1()).await.unwrap().unwrap();
+        assert_eq!(entry.metadata().lifecycle(), lifecycle);
+        assert_eq!(entry.metadata().name().as_str(), "beta");
+        // Rename changed only name/entry version: schema and routing are frozen.
+        assert_eq!(entry.metadata().schema_version(), SchemaVersion::INITIAL);
+        assert_eq!(entry.metadata().routing().shard_count(), 16);
+        // A stale expected version is still rejected.
+        assert_eq!(
+            catalog
+                .rename(op(3), id1(), EntryVersion::new(1).unwrap(), name("gamma"))
+                .await
+                .unwrap_err(),
+            CatalogError::StaleEntry
+        );
+    }
+}
+
+#[tokio::test]
+async fn d04_p1_schema_replace_and_delete_are_rejected_after_begin() {
+    for lifecycle in [IndexLifecycle::Provisioning, IndexLifecycle::Provisioned] {
+        let (mut catalog, kv) = created_alpha().await;
+        force_lifecycle(&kv, lifecycle);
+        let expected = EntryVersion::new(1).unwrap();
+        assert_eq!(
+            catalog
+                .replace_schema(op(2), id1(), expected, &schema_b())
+                .await
+                .unwrap_err(),
+            CatalogError::InvalidLifecycle
+        );
+        assert_eq!(
+            catalog
+                .begin_delete_unprovisioned(op(3), id1(), expected)
+                .await
+                .unwrap_err(),
+            CatalogError::InvalidLifecycle
+        );
+        assert_eq!(
+            catalog
+                .finish_delete_unprovisioned(op(4), id1(), expected)
+                .await
+                .unwrap_err(),
+            CatalogError::InvalidLifecycle
+        );
+        // Nothing was written: the catalog stays at the original version.
+        assert_eq!(catalog.view().await.unwrap().catalog_version().get(), 1);
+    }
+}
+
+#[tokio::test]
+async fn d04_p1_provisioning_keys_and_digests_are_exact() {
+    use super::store::{grant_key, provisioning_digest, provisioning_key, recovery_key};
+    use super::types::{ProvisioningOperationId, command_tag};
+
+    assert_eq!(
+        provisioning_key(id1()),
+        b"/quervant/v1/catalog/provisioning/0000000000000001".to_vec()
+    );
+    let shard = RoutingTopology::new(16)
+        .unwrap()
+        .shard(cid(), id1(), 3)
+        .unwrap();
+    assert_eq!(
+        grant_key(shard),
+        b"/quervant/v1/publication/grants/0000000000000001/00000003".to_vec()
+    );
+    assert_eq!(
+        recovery_key(shard),
+        b"/quervant/v1/publication/recovery/0000000000000001/00000003".to_vec()
+    );
+
+    let operation = OperationId::from_bytes([0x77; 16]).unwrap();
+    let bound = ProvisioningOperationId::new(operation);
+    let begin = provisioning_digest(
+        cid(),
+        operation,
+        command_tag::BEGIN_PROVISIONING,
+        id1(),
+        Some(EntryVersion::new(1).unwrap()),
+        None,
+    );
+    let finish = provisioning_digest(
+        cid(),
+        op(9),
+        command_tag::FINISH_PROVISIONING,
+        id1(),
+        None,
+        Some(bound),
+    );
+    assert_ne!(begin, finish);
+    // Independent canonical assembly of the Begin digest body.
+    let mut body = Vec::new();
+    body.extend_from_slice(b"quervant-catalog-provisioning-command-v1\0");
+    body.extend_from_slice(cid().as_bytes());
+    body.extend_from_slice(operation.as_bytes());
+    body.push(command_tag::BEGIN_PROVISIONING);
+    body.extend_from_slice(&id1().get().to_be_bytes());
+    body.push(1);
+    body.extend_from_slice(&1u64.to_be_bytes());
+    body.push(0);
+    assert_eq!(begin, super::codec::sha256(&body));
+}

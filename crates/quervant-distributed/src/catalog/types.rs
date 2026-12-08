@@ -47,6 +47,8 @@ pub enum CatalogError {
     StaleEntry,
     /// The requested transition is invalid for the current lifecycle.
     InvalidLifecycle,
+    /// The requested transition is invalid for the current record state.
+    InvalidTransition,
     /// A different command was already committed under this operation id.
     OperationConflict,
     /// A compare-and-swap precondition failed; no writes were applied.
@@ -80,6 +82,7 @@ impl fmt::Display for CatalogError {
             Self::NameConflict => "name conflict",
             Self::StaleEntry => "stale entry version",
             Self::InvalidLifecycle => "invalid lifecycle",
+            Self::InvalidTransition => "invalid transition",
             Self::OperationConflict => "operation conflict",
             Self::Conflict => "conflict",
             Self::SnapshotExpired => "snapshot expired",
@@ -248,6 +251,59 @@ impl fmt::Display for OperationId {
 impl fmt::Debug for OperationId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "OperationId({self})")
+    }
+}
+
+/// A validated, nonzero provisioning-operation identity.
+///
+/// This is a distinct type from [`OperationId`] even though it shares the same
+/// 16-byte width: one provisioning operation is a D04-P1 initialization
+/// identity, while a catalog operation id is a D02 idempotency identity. The
+/// Begin receipt is keyed by the underlying catalog operation id, but callers
+/// cannot accidentally pass an arbitrary catalog operation where a provisioning
+/// operation is required (or the reverse).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ProvisioningOperationId(OperationId);
+
+impl ProvisioningOperationId {
+    /// Wrap an already validated nonzero catalog operation id.
+    #[must_use]
+    pub const fn new(operation: OperationId) -> Self {
+        Self(operation)
+    }
+
+    /// Construct from raw bytes, rejecting the all-zero identity.
+    pub fn from_bytes(bytes: [u8; 16]) -> CatalogResult<Self> {
+        Ok(Self(OperationId::from_bytes(bytes)?))
+    }
+
+    /// Parse exactly 32 lowercase hex ASCII characters.
+    pub fn parse(text: &str) -> CatalogResult<Self> {
+        Ok(Self(OperationId::parse(text)?))
+    }
+
+    /// The underlying catalog operation id used for the immutable Begin receipt.
+    #[must_use]
+    pub const fn operation_id(self) -> OperationId {
+        self.0
+    }
+
+    /// Raw big-endian bytes.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 16] {
+        self.0.as_bytes()
+    }
+}
+
+impl fmt::Display for ProvisioningOperationId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, formatter)
+    }
+}
+
+impl fmt::Debug for ProvisioningOperationId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "ProvisioningOperationId({self})")
     }
 }
 
@@ -547,6 +603,11 @@ impl LogicalShardId {
 }
 
 /// The explicit, metadata-only index lifecycle.
+///
+/// The authorized order is `Creating -> Provisioning -> Provisioned`; the
+/// metadata-only `Creating -> DeletingUnprovisioned -> Deleted` tombstone path
+/// is retained. `Provisioning` and `Provisioned` never return to `Creating`.
+/// No variant asserts readiness, activation, publication or grant allocation.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum IndexLifecycle {
     /// Name and schema may still change; never provisioned.
@@ -555,6 +616,12 @@ pub enum IndexLifecycle {
     DeletingUnprovisioned,
     /// Terminal metadata tombstone.
     Deleted,
+    /// Initialization in progress: schema/routing are frozen and confirmed
+    /// shard authority is durably recorded. Not ready.
+    Provisioning,
+    /// Initialization completed: every shard has a confirmed initial authority
+    /// and both explicit domain records. Not ready and not activated.
+    Provisioned,
 }
 
 impl IndexLifecycle {
@@ -565,6 +632,8 @@ impl IndexLifecycle {
             Self::Creating => 1,
             Self::DeletingUnprovisioned => 2,
             Self::Deleted => 3,
+            Self::Provisioning => 4,
+            Self::Provisioned => 5,
         }
     }
 
@@ -574,8 +643,33 @@ impl IndexLifecycle {
             1 => Ok(Self::Creating),
             2 => Ok(Self::DeletingUnprovisioned),
             3 => Ok(Self::Deleted),
+            4 => Ok(Self::Provisioning),
+            5 => Ok(Self::Provisioned),
             _ => Err(CatalogError::CorruptMetadata),
         }
+    }
+
+    /// Whether this lifecycle still admits desired placement when the frozen
+    /// schema and routing match. `Creating`, `Provisioning` and `Provisioned`
+    /// are placement-valid; the tombstone states remove placement.
+    #[must_use]
+    pub const fn admits_placement(self) -> bool {
+        matches!(
+            self,
+            Self::Creating | Self::Provisioning | Self::Provisioned
+        )
+    }
+
+    /// Whether the exact name/schema may still be replaced. Only `Creating`.
+    #[must_use]
+    pub const fn admits_schema_replacement(self) -> bool {
+        matches!(self, Self::Creating)
+    }
+
+    /// Whether the metadata-only unprovisioned tombstone may begin.
+    #[must_use]
+    pub const fn admits_unprovisioned_delete(self) -> bool {
+        matches!(self, Self::Creating)
     }
 }
 
@@ -585,6 +679,8 @@ impl fmt::Display for IndexLifecycle {
             Self::Creating => "Creating",
             Self::DeletingUnprovisioned => "DeletingUnprovisioned",
             Self::Deleted => "Deleted",
+            Self::Provisioning => "Provisioning",
+            Self::Provisioned => "Provisioned",
         })
     }
 }
@@ -878,4 +974,6 @@ pub(crate) mod command_tag {
     pub(crate) const REPLACE_SCHEMA: u8 = 3;
     pub(crate) const BEGIN_DELETE_UNPROVISIONED: u8 = 4;
     pub(crate) const FINISH_DELETE_UNPROVISIONED: u8 = 5;
+    pub(crate) const BEGIN_PROVISIONING: u8 = 6;
+    pub(crate) const FINISH_PROVISIONING: u8 = 7;
 }

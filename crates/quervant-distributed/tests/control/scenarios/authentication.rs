@@ -72,10 +72,30 @@ async fn scoped_mtls_rbac_and_wrong_cluster() {
         renew_r06(&mut fixture, &mut coord, &mut node_a, &mut node_b, 1).await;
         assert_eq!(before, fixture.root().snapshot(b"/quervant/v1/").await);
 
-        // Coordinator cannot write catalog meta or a node epoch.
+        // Coordinator cannot write a node epoch/live, a catalog name/schema or
+        // an unrelated publication key. Its D04-P1 fenced provisioning route
+        // (catalog meta/index/ops/provisioning plus the two publication-domain
+        // prefixes) is separately proved by the provisioning RBAC case.
         let mut coord_raw = fixture.raw_client(&fixture.pki.coord_a).await;
         assert_eq!(
-            coord_raw.try_put(META_KEY, b"x").await,
+            coord_raw
+                .try_put(b"/quervant/v1/catalog/names/alpha", b"x")
+                .await,
+            Err(tonic::Code::PermissionDenied)
+        );
+        assert_eq!(
+            coord_raw
+                .try_put(
+                    b"/quervant/v1/catalog/schemas/0000000000000001/0000000000000001",
+                    b"x"
+                )
+                .await,
+            Err(tonic::Code::PermissionDenied)
+        );
+        assert_eq!(
+            coord_raw
+                .try_put(b"/quervant/v1/publication/other/x", b"x")
+                .await,
             Err(tonic::Code::PermissionDenied)
         );
         assert_eq!(

@@ -21,7 +21,7 @@ use crate::catalog::kv::{Kv, KvFailure, RangeReply, RangeSpec, TxnReply, TxnSpec
 
 use super::backend::{
     Connector, ControlBackend, ControlCompare, ControlTxn, ControlWrite, LeaseReply,
-    checked_kv_header, validate_lease_reply,
+    ProvisioningTxn, checked_kv_header, validate_lease_reply,
 };
 use super::types::{ControlError, ControlResult};
 
@@ -150,9 +150,8 @@ fn map_lease_error(error: &etcd_client::Error) -> ControlError {
     }
 }
 
-fn build_control_txn(spec: &ControlTxn) -> Txn {
-    let compares: Vec<Compare> = spec
-        .compares
+fn build_control_txn(compares: &[ControlCompare], writes: &[ControlWrite]) -> Txn {
+    let compares: Vec<Compare> = compares
         .iter()
         .map(|compare| match compare {
             ControlCompare::VersionEq(key, value) => {
@@ -172,8 +171,7 @@ fn build_control_txn(spec: &ControlTxn) -> Txn {
             }
         })
         .collect();
-    let writes: Vec<TxnOp> = spec
-        .writes
+    let writes: Vec<TxnOp> = writes
         .iter()
         .map(|write| match write {
             ControlWrite::Put { key, value, lease } => {
@@ -223,7 +221,20 @@ impl ControlBackend for EtcdControlBackend {
     ) -> Pin<Box<dyn Future<Output = Result<TxnReply, KvFailure>> + Send + 'a>> {
         Box::pin(async move {
             spec.validate().map_err(|_| KvFailure::InvalidResponse)?;
-            let txn = build_control_txn(&spec);
+            let txn = build_control_txn(&spec.compares, &spec.writes);
+            let response = self.kv.txn(txn).await.map_err(|error| map_error(&error))?;
+            Self::validate_txn_reply(&response)
+        })
+    }
+
+    fn provisioning_txn<'a>(
+        &'a mut self,
+        spec: ProvisioningTxn,
+    ) -> Pin<Box<dyn Future<Output = Result<TxnReply, KvFailure>> + Send + 'a>> {
+        Box::pin(async move {
+            spec.validate().map_err(|_| KvFailure::InvalidResponse)?;
+            let (compares, writes) = spec.parts();
+            let txn = build_control_txn(compares, writes);
             let response = self.kv.txn(txn).await.map_err(|error| map_error(&error))?;
             Self::validate_txn_reply(&response)
         })

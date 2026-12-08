@@ -559,7 +559,7 @@ class StandardWorkflowContractTests(unittest.TestCase):
         )
         self.assertNotIn("msrv", job_names(text()))
 
-    def test_real_etcd_runner_executes_both_suites(self) -> None:
+    def test_real_etcd_runner_executes_all_suites(self) -> None:
         runner_path = ROOT / "tests" / "etcd" / "run.sh"
         runner = runner_path.read_text(encoding="utf-8")
         self.assertIn("set -euo pipefail", runner)
@@ -570,12 +570,19 @@ class StandardWorkflowContractTests(unittest.TestCase):
         self.assertIn("QUERVANT_D03_REAL_ETCD=1", runner)
         self.assertIn("--test catalog_etcd", runner)
         self.assertIn("--test control_etcd", runner)
-        # Both opt-in suites are explicitly selected, serially, catalog first.
-        self.assertEqual(runner.count("-- --ignored --test-threads=1"), 2)
+        self.assertIn("--test provisioning_etcd", runner)
+        # Every opt-in suite is explicitly selected, serially, catalog first and
+        # the D04-P1 provisioning suite last.
+        self.assertEqual(runner.count("-- --ignored --test-threads=1"), 3)
         self.assertLess(
             runner.index("--test catalog_etcd"),
             runner.index("--test control_etcd"),
             "coordinator integration must run after the catalog suite",
+        )
+        self.assertLess(
+            runner.index("--test control_etcd"),
+            runner.index("--test provisioning_etcd"),
+            "provisioning integration must run after the coordinator suite",
         )
         self.assertNotIn("--skip", runner)
         self.assertNotIn("validate_log", runner)

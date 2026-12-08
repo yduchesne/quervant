@@ -78,6 +78,10 @@ impl Coordinator {
     pub async fn configure_node(&mut self, profile: NodeProfile) -> ControlResult<ChangeOutcome>;
     pub async fn set_node_mode(&mut self, id: NodeId, mode: NodeMode) -> ControlResult<ChangeOutcome>;
     pub async fn manage_index(&mut self, id: IndexId, policy: PlacementPolicy) -> ControlResult<ChangeOutcome>;
+    // D04-P1 fenced provisioning metadata operations.
+    pub async fn begin_provisioning(&mut self, id: IndexId, expected: EntryVersion, operation: ProvisioningOperationId) -> ControlResult<BeginOutcome>;
+    pub async fn confirm_provisioning_shard<S: ObjectStore>(&mut self, id: IndexId, operation: ProvisioningOperationId, shard: u32, objects: &S) -> ControlResult<ConfirmOutcome>;
+    pub async fn finish_provisioning<S: ObjectStore>(&mut self, id: IndexId, operation: ProvisioningOperationId, finish_operation: OperationId, objects: &S) -> ControlResult<FinishOutcome>;
     pub async fn resign(&mut self) -> ControlResult<ChangeOutcome>;
 }
 
@@ -99,8 +103,11 @@ writer-grant method.
 
 ## Persisted layout
 
-All keys live under `/quervant/v1/control/`; D02 `/quervant/v1/catalog/` is
-unchanged.
+All D03 control keys live under `/quervant/v1/control/`; D02 catalog records are
+unchanged. The D04-P1 provisioning route additionally writes exactly the
+catalog meta/index/ops/provisioning records and the two publication-domain
+prefixes under `/quervant/v1/publication/{grants,recovery}/`; it never writes a
+name or schema record and never asks D02 to run a mutation.
 
 | Key | Kind | Authority |
 |---|---|---|
@@ -127,7 +134,25 @@ sorted; decode re-encodes and compares exact bytes. Unknown format is
 
 ## Snapshot and transactions
 
-The approved [D04-D grant allocation design](D04-PUBLICATION-AUTHORITY.md#durable-grant-allocation-and-installation-d04-d--d04-e) will extend this pinned-read and leader-fenced transaction approach with a separate durable per-shard publication allocation record. D03 writer intent remains desired placement, not installed authority; grant allocation is not yet implemented. [D04-P1/P2 provisioning admission](D04-PUBLICATION-AUTHORITY.md#durable-catalog-provisioning-and-authority-initialization-d04-p1--d04-p2) is an explicit prerequisite. D04-P1 extends the D03 Creating-only managed binding to Creating, Provisioning and Provisioned, preserving otherwise valid assignments across those transitions; remove deleting/deleted bindings and preserve schema/routing checks. Grants and publication require Provisioned, existing durable allocation metadata and a matching explicit NORMAL recovery gate initialized by D04-P1/P2; D04-H extends the gate with operational recovery phases.
+The approved [D04-D grant allocation design](D04-PUBLICATION-AUTHORITY.md#durable-grant-allocation-and-installation-d04-d--d04-e) will extend this pinned-read and leader-fenced transaction approach with a separate durable per-shard publication allocation record. D03 writer intent remains desired placement, not installed authority; grant allocation is not yet implemented. [D04-P1/P2 provisioning admission](D04-PUBLICATION-AUTHORITY.md#durable-catalog-provisioning-and-authority-initialization-d04-p1--d04-p2) is an explicit prerequisite. D04-P1 extends the D03 Creating-only managed binding to Creating, Provisioning and Provisioned (implemented), preserving otherwise valid assignments across those transitions; deleting/deleted bindings are removed and schema/routing checks are preserved. Grants and publication require Provisioned, existing durable allocation metadata and a matching explicit NORMAL recovery gate initialized by D04-P1/P2; D04-H extends the gate with operational recovery phases.
+
+### D04-P1 provisioning transaction route
+
+A separate discriminated transaction shape is admitted only for `Begin`,
+per-shard `Progress` and `Finish`. Its validator accepts only the prescribed
+catalog/provisioning/grant/recovery keys and writes for that variant (≤ 96
+comparisons; four writes for Begin, at most three for Progress/Finish; 256-byte
+keys; 65,536-byte values; 256 KiB aggregate input), and every provisioning write
+is durable and unleased. The ordinary three-write control transaction and its
+control-only key policy are unchanged. The production etcd adapter and the
+deterministic MVCC fixture implement the same route.
+
+`Begin` and `Finish` write the incremented catalog meta and the affected index
+entry, so the Coordinator credential needs write access to exactly
+`/quervant/v1/catalog/{meta,indexes,ops,provisioning}` and
+`/quervant/v1/publication/{grants,recovery}`; it still cannot write catalog
+names, schemas or unrelated publication keys. No node credential receives those
+writes. Real RBAC denial is covered by the provisioning fixture suite.
 
 Every operation takes one fresh linearizable D02 catalog anchor and pins all
 dependent reads to that exact revision. There are **no watches and no cache**;

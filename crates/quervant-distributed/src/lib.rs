@@ -15,6 +15,12 @@
 //! QPUB v1 pointer codec and pure pointer transitions. It performs no
 //! ObjectStore, etcd, network or credential I/O and asserts no durable
 //! publication, provider CAS, authorization or activation.
+//!
+//! D04-P1 adds only the fenced metadata initialization path: the catalog
+//! provisioning lifecycle and records, and Coordinator operations that confirm
+//! the exact initial QPUB pointer through bounded read-only ObjectStore calls.
+//! No P1 path creates or mutates an object, allocates a grant, publishes,
+//! activates or reports readiness.
 
 #![forbid(unsafe_code)]
 
