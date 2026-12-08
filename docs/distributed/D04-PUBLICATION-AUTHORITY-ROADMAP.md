@@ -256,6 +256,9 @@ Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative 
 - crates/quervant-distributed/tests/**
 - Cargo.lock
 - crates/quervant-distributed/src/control/**
+- crates/quervant-distributed/src/catalog/codec.rs
+- crates/quervant-distributed/src/catalog/store.rs
+- crates/quervant-distributed/src/catalog/provisioning_tests.rs
 - tests/rustfs/**
 - .github/workflows/ci.yml
 - tests/qa/test_workflow.py
