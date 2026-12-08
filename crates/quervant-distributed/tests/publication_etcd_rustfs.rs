@@ -13,6 +13,7 @@
 mod control;
 mod support;
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -189,8 +190,64 @@ fn record<'a>(snapshot: &'a RawSnapshot, key: &[u8]) -> &'a RawRecord {
         .unwrap_or_else(|| panic!("missing raw record {key:?}"))
 }
 
-fn pointer_path(fixture: &PublicationFixture, shard: usize) -> String {
-    fixture.layouts[shard].full("authority/CURRENT")
+/// Every key whose raw record differs between two independent observations.
+fn changed_keys(before: &RawSnapshot, after: &RawSnapshot) -> Vec<Vec<u8>> {
+    let mut keys: Vec<Vec<u8>> = after
+        .records
+        .iter()
+        .filter(|(key, value)| before.records.get(*key) != Some(*value))
+        .map(|(key, _)| key.clone())
+        .collect();
+    keys.extend(
+        before
+            .records
+            .keys()
+            .filter(|key| !after.records.contains_key(*key))
+            .cloned(),
+    );
+    keys.sort();
+    keys
+}
+
+/// Independently assemble a canonical kind-8 recovery record with explicit
+/// fields so a test can seed a noninitial or otherwise invalid value.
+fn recovery_record(
+    index: IndexId,
+    shard: u32,
+    effective_generation: u64,
+    phase: u8,
+    operation_present: u8,
+) -> Vec<u8> {
+    let mut body = CID_BYTES.to_vec();
+    body.extend_from_slice(&index.get().to_be_bytes());
+    body.extend_from_slice(&shard.to_be_bytes());
+    body.extend_from_slice(&effective_generation.to_be_bytes());
+    body.push(phase);
+    body.push(operation_present);
+    qcat(8, &body)
+}
+
+/// Independently assemble a canonical kind-7 grant record with explicit fields.
+fn grant_record(
+    index: IndexId,
+    shard: u32,
+    recovery_generation: u64,
+    presence_flags: u8,
+) -> Vec<u8> {
+    let mut body = CID_BYTES.to_vec();
+    body.extend_from_slice(&index.get().to_be_bytes());
+    body.extend_from_slice(&shard.to_be_bytes());
+    body.extend_from_slice(&recovery_generation.to_be_bytes());
+    body.push(presence_flags);
+    qcat(7, &body)
+}
+
+fn receipt_key(operation: OperationId) -> Vec<u8> {
+    format!("/quervant/v1/catalog/ops/{operation}").into_bytes()
+}
+
+fn pointer_path(fixture: &PublicationFixture, shard: u32) -> String {
+    fixture.layouts[shard as usize].full("authority/CURRENT")
 }
 
 // ---------------------------------------------------------------------------
@@ -222,7 +279,12 @@ fn coordinator(fixture: &ClusterFixture, leaf: &Leaf, id: u64) -> Coordinator {
 }
 
 async fn acquire(coord: &mut Coordinator) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    acquire_within(coord, Duration::from_secs(60)).await;
+}
+
+/// Acquire leadership under a caller-provided bound for race-specific cases.
+async fn acquire_within(coord: &mut Coordinator, budget: Duration) {
+    let deadline = tokio::time::Instant::now() + budget;
     loop {
         assert!(
             tokio::time::Instant::now() < deadline,
@@ -239,26 +301,48 @@ async fn acquire(coord: &mut Coordinator) {
     }
 }
 
-/// A forwarding production-store wrapper that counts provider mutations and can
-/// hold or alter an acknowledgment after the real call.
+/// One test-only pause immediately before forwarding a strict create.
+///
+/// The store signals `arrived` and then waits for `release` under a bounded
+/// timeout. The test keeps the far ends of both channels, so a missing release
+/// cannot strand fixture cleanup.
+struct PreCreatePause {
+    arrived: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+}
+
+/// A forwarding production-store wrapper that counts provider operations and
+/// can hold, park or alter an acknowledgment around the real call.
 struct GuardedStore<S> {
     inner: S,
+    reads: AtomicU64,
+    gets: AtomicU64,
+    puts: AtomicU64,
     creates: AtomicU64,
+    create_successes: AtomicU64,
+    create_conflicts: AtomicU64,
     swaps: AtomicU64,
     deletes: AtomicU64,
     hold_after_create: AtomicBool,
     uncertain_after_create: AtomicBool,
+    pre_create_pause: Mutex<Option<PreCreatePause>>,
 }
 
 impl<S> GuardedStore<S> {
     fn new(inner: S) -> Self {
         Self {
             inner,
+            reads: AtomicU64::new(0),
+            gets: AtomicU64::new(0),
+            puts: AtomicU64::new(0),
             creates: AtomicU64::new(0),
+            create_successes: AtomicU64::new(0),
+            create_conflicts: AtomicU64::new(0),
             swaps: AtomicU64::new(0),
             deletes: AtomicU64::new(0),
             hold_after_create: AtomicBool::new(false),
             uncertain_after_create: AtomicBool::new(false),
+            pre_create_pause: Mutex::new(None),
         }
     }
 
@@ -270,11 +354,51 @@ impl<S> GuardedStore<S> {
         self.uncertain_after_create.store(true, Ordering::SeqCst);
     }
 
+    /// Arm a one-shot pause before the next forwarded strict create.
+    ///
+    /// Returns the arrival receiver and the release sender. Only one pause may
+    /// be armed at a time.
+    fn arm_pre_create_pause(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (arrived, arrived_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release) = tokio::sync::oneshot::channel();
+        let mut slot = self.pre_create_pause.lock().expect("pre-create pause lock");
+        assert!(slot.is_none(), "only one pre-create pause may be armed");
+        *slot = Some(PreCreatePause { arrived, release });
+        (arrived_rx, release_tx)
+    }
+
     fn counts(&self) -> (u64, u64, u64) {
         (
             self.creates.load(Ordering::SeqCst),
             self.swaps.load(Ordering::SeqCst),
             self.deletes.load(Ordering::SeqCst),
+        )
+    }
+
+    fn read_counts(&self) -> (u64, u64) {
+        (
+            self.reads.load(Ordering::SeqCst),
+            self.gets.load(Ordering::SeqCst),
+        )
+    }
+
+    fn mutation_counts(&self) -> (u64, u64, u64) {
+        (
+            self.puts.load(Ordering::SeqCst),
+            self.swaps.load(Ordering::SeqCst),
+            self.deletes.load(Ordering::SeqCst),
+        )
+    }
+
+    fn create_outcomes(&self) -> (u64, u64) {
+        (
+            self.create_successes.load(Ordering::SeqCst),
+            self.create_conflicts.load(Ordering::SeqCst),
         )
     }
 }
@@ -292,6 +416,7 @@ impl<S: ObjectStore> ObjectStore for GuardedStore<S> {
         precondition: PutPrecondition,
         limits: &TransferLimits,
     ) -> Result<PutOutcome, ObjectStoreError> {
+        self.puts.fetch_add(1, Ordering::SeqCst);
         self.inner
             .put(key, expected, body, precondition, limits)
             .await
@@ -303,6 +428,7 @@ impl<S: ObjectStore> ObjectStore for GuardedStore<S> {
         range: Option<quervant_objectstore::ByteRange>,
         limits: &TransferLimits,
     ) -> Result<Vec<u8>, ObjectStoreError> {
+        self.gets.fetch_add(1, Ordering::SeqCst);
         self.inner.get(key, range, limits).await
     }
 
@@ -322,6 +448,7 @@ impl<S: ConditionalObjectStore> ConditionalObjectStore for GuardedStore<S> {
         key: &ObjectKey,
         limits: &TransferLimits,
     ) -> Result<VersionedObject, ObjectStoreError> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
         self.inner.read_versioned(key, limits).await
     }
 
@@ -332,11 +459,32 @@ impl<S: ConditionalObjectStore> ConditionalObjectStore for GuardedStore<S> {
         body: &[u8],
         limits: &TransferLimits,
     ) -> Result<(), ConditionalWriteError> {
+        // Take any channel or lock state before awaiting so a parked call never
+        // holds the mutex. The arrival signal and release wait are bounded.
+        let pause = self
+            .pre_create_pause
+            .lock()
+            .expect("pre-create pause lock")
+            .take();
+        if let Some(pause) = pause {
+            let _ = pause.arrived.send(());
+            let _ = tokio::time::timeout(Duration::from_secs(10), pause.release).await;
+        }
+        // Count only forwarded provider submissions, never a parked call.
+        self.creates.fetch_add(1, Ordering::SeqCst);
         let result = self
             .inner
             .create_if_absent(key, content, body, limits)
             .await;
-        self.creates.fetch_add(1, Ordering::SeqCst);
+        match &result {
+            Ok(()) => {
+                self.create_successes.fetch_add(1, Ordering::SeqCst);
+            }
+            Err(ConditionalWriteError::Conflict) => {
+                self.create_conflicts.fetch_add(1, Ordering::SeqCst);
+            }
+            Err(_) => {}
+        }
         if result.is_ok() && self.hold_after_create.swap(false, Ordering::SeqCst) {
             std::future::pending::<()>().await;
         }
@@ -842,6 +990,784 @@ async fn publication_initialization_reconciles_a_lost_create_acknowledgment() {
     );
     let raw = cluster.root().snapshot(b"/quervant/v1/").await;
     assert_eq!(bitmap(&record(&raw, &progress_key(index)).value), vec![1]);
+
+    cluster.finish().await;
+}
+
+// ---------------------------------------------------------------------------
+// Pre-admission rejection, overlapping initializers, partial domains and a
+// complete-bitmap Finish gate.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn publication_initialization_rejects_unadmitted_real_services() {
+    let mut cluster = ClusterFixture::start().await;
+    let (index, expected) = bootstrap_d02(&cluster).await;
+    bootstrap_control_or_panic(&cluster).await;
+    let mut coord = coordinator(&cluster, &cluster.pki.coord_a, 1);
+    acquire(&mut coord).await;
+
+    let fixture = PublicationFixture::provision("unadmitted", cid(), index, 2).await;
+    let operation = provisioning_op(0x47);
+    let path0 = pointer_path(&fixture, 0);
+    let store0 = GuardedStore::new(fixture.authority_store(0));
+
+    // No durable bound admission yet: the initialization must fail before any
+    // provider read or mutation and must leave the catalog untouched.
+    let before_rejection = cluster.root().snapshot(b"/quervant/v1/").await;
+    assert_eq!(fixture.root_get(&path0).status, 404);
+    assert_eq!(
+        coord
+            .initialize_provisioning_shard(index, operation, 0, &store0)
+            .await
+            .unwrap_err(),
+        ControlError::InvalidLifecycle
+    );
+    assert_eq!(store0.read_counts(), (0, 0));
+    assert_eq!(store0.mutation_counts(), (0, 0, 0));
+    assert_eq!(fixture.root_get(&path0).status, 404);
+    assert_eq!(
+        cluster.root().snapshot(b"/quervant/v1/").await.records,
+        before_rejection.records,
+        "a rejected unadmitted call must not write metadata"
+    );
+
+    // Bind one exact operation durably, then reject a different operation
+    // without observing or creating authority.
+    assert_eq!(
+        coord
+            .begin_provisioning(index, expected, operation)
+            .await
+            .expect("begin"),
+        BeginOutcome::Admitted
+    );
+    let after_begin = cluster.root().snapshot(b"/quervant/v1/").await;
+    assert_eq!(
+        bitmap(&record(&after_begin, &progress_key(index)).value),
+        vec![0]
+    );
+    let reads_after_begin = store0.read_counts();
+    let mutations_after_begin = store0.mutation_counts();
+    assert_eq!(
+        coord
+            .initialize_provisioning_shard(index, provisioning_op(0x48), 0, &store0)
+            .await
+            .unwrap_err(),
+        ControlError::OperationConflict
+    );
+    assert_eq!(
+        store0.read_counts(),
+        reads_after_begin,
+        "a wrong bound operation is rejected before any provider read"
+    );
+    assert_eq!(store0.mutation_counts(), mutations_after_begin);
+    assert_eq!(fixture.root_get(&path0).status, 404);
+    let after_conflict = cluster.root().snapshot(b"/quervant/v1/").await;
+    assert_eq!(
+        after_conflict.records, after_begin.records,
+        "a wrong bound operation must not write metadata"
+    );
+    assert_eq!(
+        bitmap(&record(&after_conflict, &progress_key(index)).value),
+        vec![0]
+    );
+
+    // Only the durable bound operation authorizes the exact initial pointer and
+    // the guarded progress transaction.
+    assert_eq!(
+        coord
+            .initialize_provisioning_shard(index, operation, 0, &store0)
+            .await
+            .expect("bound initialize"),
+        ConfirmOutcome::Confirmed
+    );
+    assert_eq!(store0.counts(), (1, 0, 0));
+    assert_eq!(
+        fixture.root_get(&path0).body,
+        initial_qpub(logical_shard(index, 0))
+    );
+    let after_bound = cluster.root().snapshot(b"/quervant/v1/").await;
+    assert_eq!(after_bound.revision, after_conflict.revision + 1);
+    assert_eq!(
+        bitmap(&record(&after_bound, &progress_key(index)).value),
+        vec![1]
+    );
+    assert_eq!(
+        record(&after_bound, &grant_key(index, 0)).value,
+        initial_grant(index, 0)
+    );
+    assert_eq!(
+        record(&after_bound, &recovery_key(index, 0)).value,
+        initial_recovery(index, 0)
+    );
+
+    cluster.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn publication_initialization_overlaps_on_real_services() {
+    let mut cluster = ClusterFixture::start().await;
+    let (index, expected) = bootstrap_d02(&cluster).await;
+    bootstrap_control_or_panic(&cluster).await;
+    let mut first = coordinator(&cluster, &cluster.pki.coord_a, 1);
+    acquire(&mut first).await;
+
+    let fixture = PublicationFixture::provision("overlap", cid(), index, 1).await;
+    let operation = provisioning_op(0x49);
+    assert_eq!(
+        first
+            .begin_provisioning(index, expected, operation)
+            .await
+            .expect("begin"),
+        BeginOutcome::Admitted
+    );
+    let path0 = pointer_path(&fixture, 0);
+    assert_eq!(fixture.root_get(&path0).status, 404);
+    let before = cluster.root().snapshot(b"/quervant/v1/").await;
+    let progress_before = record(&before, &progress_key(index)).clone();
+    let first_leader = record(&before, LEADER_KEY).clone();
+
+    // Park A after its fresh etcd plan and absent-pointer read, before the real
+    // provider create is forwarded.
+    let first_store = GuardedStore::new(fixture.authority_store(0));
+    let (first_arrived, first_release) = first_store.arm_pre_create_pause();
+    let first_future = first.initialize_provisioning_shard(index, operation, 0, &first_store);
+    tokio::pin!(first_future);
+    tokio::select! {
+        result = &mut first_future => {
+            panic!("A completed before its pre-create boundary: {result:?}")
+        }
+        arrived = first_arrived => arrived.expect("A pre-create arrival"),
+    }
+
+    // Revoke A's leader lease while it is parked, then elect B.
+    let leader = record(&cluster.root().snapshot(b"/quervant/v1/").await, LEADER_KEY).clone();
+    assert!(leader.lease > 0);
+    assert!(cluster.root().try_revoke_lease(leader.lease).await.is_ok());
+    let mut second = coordinator(&cluster, &cluster.pki.coord_b, 2);
+    acquire_within(&mut second, Duration::from_secs(20)).await;
+    let after_election = cluster.root().snapshot(b"/quervant/v1/").await;
+    let elected_leader = record(&after_election, LEADER_KEY).clone();
+    assert_ne!(elected_leader.value, first_leader.value);
+    assert!(elected_leader.mod_revision > first_leader.mod_revision);
+
+    // Park B at its own pre-create boundary after the fresh absent-pointer read.
+    let second_store = GuardedStore::new(fixture.authority_store(0));
+    let (second_arrived, second_release) = second_store.arm_pre_create_pause();
+    let second_future = second.initialize_provisioning_shard(index, operation, 0, &second_store);
+    tokio::pin!(second_future);
+    tokio::select! {
+        result = &mut second_future => {
+            panic!("B completed before its pre-create boundary: {result:?}")
+        }
+        arrived = second_arrived => arrived.expect("B pre-create arrival"),
+    }
+
+    // Release both overlapping strict creates inside the invocation budget.
+    assert!(first_release.send(()).is_ok());
+    assert!(second_release.send(()).is_ok());
+    let (first_result, second_result) = tokio::join!(&mut first_future, &mut second_future);
+
+    let first_error =
+        first_result.expect_err("a revoked leader must never report initialization success");
+    assert!(
+        matches!(
+            first_error,
+            ControlError::NotLeader
+                | ControlError::LeaseLost
+                | ControlError::LeaseUncertain
+                | ControlError::Deadline
+                | ControlError::AmbiguousWrite
+        ),
+        "unexpected stale-leader result: {first_error:?}"
+    );
+    let second_outcome = second_result.expect("B initializer");
+    assert!(
+        matches!(
+            second_outcome,
+            ConfirmOutcome::Confirmed | ConfirmOutcome::AlreadyConfirmed
+        ),
+        "unexpected B outcome: {second_outcome:?}"
+    );
+
+    // Exactly one strict create wins across the two forwarded provider calls.
+    assert_eq!(
+        first_store.counts().0,
+        1,
+        "A must forward its strict create"
+    );
+    assert_eq!(
+        second_store.counts().0,
+        1,
+        "B must forward its strict create"
+    );
+    let (first_successes, first_conflicts) = first_store.create_outcomes();
+    let (second_successes, second_conflicts) = second_store.create_outcomes();
+    assert_eq!(first_successes + second_successes, 1);
+    assert_eq!(first_conflicts + second_conflicts, 1);
+    assert_eq!(first_store.mutation_counts(), (0, 0, 0));
+    assert_eq!(second_store.mutation_counts(), (0, 0, 0));
+
+    // One surviving exact QPUB with an independently observed ETag.
+    let expected_qpub = initial_qpub(logical_shard(index, 0));
+    assert_eq!(fixture.root_get(&path0).body, expected_qpub);
+    let etag = fixture.root_etag(&path0).expect("pointer ETag");
+    assert!(!etag.is_empty());
+
+    // Exactly one guarded progress transition, after B's election and never as
+    // an A transaction: both exact initial domains and the bit share its
+    // revision.
+    let after = cluster.root().snapshot(b"/quervant/v1/").await;
+    let progress_after = record(&after, &progress_key(index));
+    assert_eq!(
+        bitmap(&progress_after.value),
+        vec![1],
+        "the durable bitmap advances exactly once"
+    );
+    assert_eq!(
+        progress_after.create_revision,
+        progress_before.create_revision
+    );
+    assert_eq!(progress_after.version, progress_before.version + 1);
+    assert_eq!(progress_after.mod_revision, after.revision);
+    assert!(
+        progress_after.mod_revision > elected_leader.mod_revision,
+        "progress must commit after B's leader record, never as A's stale transaction"
+    );
+    assert_eq!(progress_after.lease, 0);
+    for key in [grant_key(index, 0), recovery_key(index, 0)] {
+        let current = record(&after, &key);
+        assert_eq!(current.mod_revision, after.revision);
+        assert_eq!(current.create_revision, after.revision);
+        assert_eq!(current.version, 1);
+        assert_eq!(current.lease, 0);
+        assert!(!before.records.contains_key(&key));
+    }
+    assert_eq!(
+        record(&after, &grant_key(index, 0)).value,
+        initial_grant(index, 0)
+    );
+    assert_eq!(
+        record(&after, &recovery_key(index, 0)).value,
+        initial_recovery(index, 0)
+    );
+
+    cluster.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn publication_initialization_preserves_partial_domains_on_real_services() {
+    let mut cluster = ClusterFixture::start().await;
+    let (index, expected) = bootstrap_d02(&cluster).await;
+    bootstrap_control_or_panic(&cluster).await;
+    let mut coord = coordinator(&cluster, &cluster.pki.coord_a, 1);
+    acquire(&mut coord).await;
+
+    let fixture = PublicationFixture::provision("partial", cid(), index, 2).await;
+    let operation = provisioning_op(0x4a);
+    assert_eq!(
+        coord
+            .begin_provisioning(index, expected, operation)
+            .await
+            .expect("begin"),
+        BeginOutcome::Admitted
+    );
+
+    // Seed exactly one canonical initial domain for each shard and leave its
+    // counterpart absent. These are test-root fixtures, not production writes.
+    assert!(
+        cluster
+            .root()
+            .try_put(&grant_key(index, 0), &initial_grant(index, 0))
+            .await
+            .is_ok()
+    );
+    assert!(
+        cluster
+            .root()
+            .try_put(&recovery_key(index, 1), &initial_recovery(index, 1))
+            .await
+            .is_ok()
+    );
+    let seeded = cluster.root().snapshot(b"/quervant/v1/").await;
+    let seeded_grant = record(&seeded, &grant_key(index, 0)).clone();
+    let seeded_recovery = record(&seeded, &recovery_key(index, 1)).clone();
+    assert!(!seeded.records.contains_key(&recovery_key(index, 0)));
+    assert!(!seeded.records.contains_key(&grant_key(index, 1)));
+
+    // Shard 0 already has an exact grant: only its recovery and the bit may be
+    // written, in one guarded transaction.
+    let store0 = GuardedStore::new(fixture.authority_store(0));
+    let before0 = cluster.root().snapshot(b"/quervant/v1/").await;
+    assert_eq!(
+        coord
+            .initialize_provisioning_shard(index, operation, 0, &store0)
+            .await
+            .expect("initialize partial shard 0"),
+        ConfirmOutcome::Confirmed
+    );
+    assert_eq!(store0.counts(), (1, 0, 0));
+    assert_eq!(store0.mutation_counts(), (0, 0, 0));
+    assert_eq!(
+        fixture.root_get(&pointer_path(&fixture, 0)).body,
+        initial_qpub(logical_shard(index, 0))
+    );
+    let after0 = cluster.root().snapshot(b"/quervant/v1/").await;
+    assert_eq!(after0.revision, before0.revision + 1);
+    let mut expected0 = vec![progress_key(index), recovery_key(index, 0)];
+    expected0.sort();
+    assert_eq!(changed_keys(&before0, &after0), expected0);
+    assert_eq!(record(&after0, &grant_key(index, 0)), &seeded_grant);
+    assert_eq!(
+        record(&after0, &recovery_key(index, 0)).value,
+        initial_recovery(index, 0)
+    );
+    for key in [progress_key(index), recovery_key(index, 0)] {
+        assert_eq!(record(&after0, &key).mod_revision, after0.revision);
+    }
+    assert_eq!(
+        bitmap(&record(&after0, &progress_key(index)).value),
+        vec![1]
+    );
+
+    // Shard 1 already has an exact recovery: only its grant and the bit may be
+    // written, in one guarded transaction.
+    let store1 = GuardedStore::new(fixture.authority_store(1));
+    let before1 = cluster.root().snapshot(b"/quervant/v1/").await;
+    assert_eq!(
+        coord
+            .initialize_provisioning_shard(index, operation, 1, &store1)
+            .await
+            .expect("initialize partial shard 1"),
+        ConfirmOutcome::Confirmed
+    );
+    assert_eq!(store1.counts(), (1, 0, 0));
+    assert_eq!(store1.mutation_counts(), (0, 0, 0));
+    assert_eq!(
+        fixture.root_get(&pointer_path(&fixture, 1)).body,
+        initial_qpub(logical_shard(index, 1))
+    );
+    let after1 = cluster.root().snapshot(b"/quervant/v1/").await;
+    assert_eq!(after1.revision, before1.revision + 1);
+    let mut expected1 = vec![progress_key(index), grant_key(index, 1)];
+    expected1.sort();
+    assert_eq!(changed_keys(&before1, &after1), expected1);
+    assert_eq!(record(&after1, &recovery_key(index, 1)), &seeded_recovery);
+    assert_eq!(
+        record(&after1, &grant_key(index, 1)).value,
+        initial_grant(index, 1)
+    );
+    for key in [progress_key(index), grant_key(index, 1)] {
+        assert_eq!(record(&after1, &key).mod_revision, after1.revision);
+    }
+    assert_eq!(
+        bitmap(&record(&after1, &progress_key(index)).value),
+        vec![0b11]
+    );
+
+    cluster.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn publication_initialization_rejects_bad_domains_on_real_services() {
+    let mut cluster = ClusterFixture::start().await;
+    let (index, expected) = bootstrap_d02(&cluster).await;
+    bootstrap_control_or_panic(&cluster).await;
+    let mut coord = coordinator(&cluster, &cluster.pki.coord_a, 1);
+    acquire(&mut coord).await;
+
+    let fixture = PublicationFixture::provision("bad-domains", cid(), index, 2).await;
+    let operation = provisioning_op(0x4b);
+    assert_eq!(
+        coord
+            .begin_provisioning(index, expected, operation)
+            .await
+            .expect("begin"),
+        BeginOutcome::Admitted
+    );
+
+    // A noninitial recovery record under an unset bit is corruption, not an
+    // invitation to create the pointer or rewrite the domain.
+    let bad_recovery = recovery_record(index, 0, 2, 1, 0);
+    assert!(
+        cluster
+            .root()
+            .try_put(&recovery_key(index, 0), &bad_recovery)
+            .await
+            .is_ok()
+    );
+    let before_bad_recovery = cluster.root().snapshot(b"/quervant/v1/").await;
+    let store0 = GuardedStore::new(fixture.authority_store(0));
+    assert_eq!(
+        coord
+            .initialize_provisioning_shard(index, operation, 0, &store0)
+            .await
+            .unwrap_err(),
+        ControlError::CorruptMetadata
+    );
+    assert_eq!(store0.mutation_counts(), (0, 0, 0));
+    assert_eq!(fixture.root_get(&pointer_path(&fixture, 0)).status, 404);
+    assert_eq!(
+        cluster.root().snapshot(b"/quervant/v1/").await.records,
+        before_bad_recovery.records,
+        "an invalid recovery domain must not be repaired or replaced"
+    );
+
+    // The corresponding grant-domain inconsistency is also corruption.
+    let bad_grant = grant_record(index, 1, 2, 0);
+    assert!(
+        cluster
+            .root()
+            .try_put(&grant_key(index, 1), &bad_grant)
+            .await
+            .is_ok()
+    );
+    let store1 = GuardedStore::new(fixture.authority_store(1));
+    acquire(&mut coord).await;
+    let before_bad_grant = cluster.root().snapshot(b"/quervant/v1/").await;
+    assert_eq!(
+        coord
+            .initialize_provisioning_shard(index, operation, 1, &store1)
+            .await
+            .unwrap_err(),
+        ControlError::CorruptMetadata
+    );
+    assert_eq!(store1.mutation_counts(), (0, 0, 0));
+    assert_eq!(fixture.root_get(&pointer_path(&fixture, 1)).status, 404);
+    assert_eq!(
+        cluster.root().snapshot(b"/quervant/v1/").await.records,
+        before_bad_grant.records,
+        "an invalid grant domain must not be repaired or replaced"
+    );
+
+    // Remove only the deliberate test-root corruption, then establish a valid
+    // confirmed shard state.
+    assert!(
+        cluster
+            .root()
+            .try_delete(&recovery_key(index, 0))
+            .await
+            .is_ok()
+    );
+    assert!(
+        cluster
+            .root()
+            .try_delete(&grant_key(index, 1))
+            .await
+            .is_ok()
+    );
+    acquire(&mut coord).await;
+    assert_eq!(
+        coord
+            .initialize_provisioning_shard(index, operation, 0, &store0)
+            .await
+            .expect("initialize shard 0"),
+        ConfirmOutcome::Confirmed
+    );
+    let path0 = pointer_path(&fixture, 0);
+    let expected_qpub = initial_qpub(logical_shard(index, 0));
+    assert_eq!(fixture.root_get(&path0).body, expected_qpub);
+    let confirmed_etag = fixture.root_etag(&path0).expect("confirmed ETag");
+
+    // Confirmed state with a missing recovery record fails closed without any
+    // provider mutation or metadata repair.
+    assert!(
+        cluster
+            .root()
+            .try_delete(&recovery_key(index, 0))
+            .await
+            .is_ok()
+    );
+    let before_missing = cluster.root().snapshot(b"/quervant/v1/").await;
+    let mutations_before_missing = store0.mutation_counts();
+    assert_eq!(
+        coord
+            .initialize_provisioning_shard(index, operation, 0, &store0)
+            .await
+            .unwrap_err(),
+        ControlError::CorruptMetadata
+    );
+    assert_eq!(store0.mutation_counts(), mutations_before_missing);
+    let after_missing = cluster.root().snapshot(b"/quervant/v1/").await;
+    assert_eq!(after_missing.records, before_missing.records);
+    assert_eq!(
+        bitmap(&record(&after_missing, &progress_key(index)).value),
+        vec![1]
+    );
+    assert_eq!(fixture.root_get(&path0).body, expected_qpub);
+    assert_eq!(
+        fixture.root_etag(&path0).as_deref(),
+        Some(confirmed_etag.as_str())
+    );
+
+    // Restore the exact initial recovery with the test root only. The confirmed
+    // state is valid again and remains read-only.
+    let initial_recovery0 = initial_recovery(index, 0);
+    assert!(
+        cluster
+            .root()
+            .try_put(&recovery_key(index, 0), &initial_recovery0)
+            .await
+            .is_ok()
+    );
+    acquire(&mut coord).await;
+    let mutations_before_replay = store0.mutation_counts();
+    assert_eq!(
+        coord
+            .initialize_provisioning_shard(index, operation, 0, &store0)
+            .await
+            .expect("confirmed replay after restore"),
+        ConfirmOutcome::AlreadyConfirmed
+    );
+    assert_eq!(store0.mutation_counts(), mutations_before_replay);
+    assert_eq!(fixture.root_get(&path0).body, expected_qpub);
+
+    // Replace the restored record with a new immutable noninitial MVCC record;
+    // repeated initialization must still fail closed with no production write.
+    assert!(
+        cluster
+            .root()
+            .try_delete(&recovery_key(index, 0))
+            .await
+            .is_ok()
+    );
+    let noninitial_recovery = recovery_record(index, 0, 2, 1, 0);
+    assert!(
+        cluster
+            .root()
+            .try_put(&recovery_key(index, 0), &noninitial_recovery)
+            .await
+            .is_ok()
+    );
+    let before_noninitial = cluster.root().snapshot(b"/quervant/v1/").await;
+    assert_eq!(
+        record(&before_noninitial, &recovery_key(index, 0)).version,
+        1
+    );
+    let mutations_before_noninitial = store0.mutation_counts();
+    assert_eq!(
+        coord
+            .initialize_provisioning_shard(index, operation, 0, &store0)
+            .await
+            .unwrap_err(),
+        ControlError::CorruptMetadata
+    );
+    assert_eq!(store0.mutation_counts(), mutations_before_noninitial);
+    assert_eq!(
+        cluster.root().snapshot(b"/quervant/v1/").await.records,
+        before_noninitial.records
+    );
+    assert_eq!(
+        bitmap(&record(&before_noninitial, &progress_key(index)).value),
+        vec![1]
+    );
+    assert_eq!(
+        fixture.root_etag(&path0).as_deref(),
+        Some(confirmed_etag.as_str())
+    );
+
+    cluster.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn publication_finish_checks_complete_authority_on_real_services() {
+    let mut cluster = ClusterFixture::start().await;
+    let (index, expected) = bootstrap_d02(&cluster).await;
+    bootstrap_control_or_panic(&cluster).await;
+    let mut coord = coordinator(&cluster, &cluster.pki.coord_a, 1);
+    acquire(&mut coord).await;
+
+    let fixture = PublicationFixture::provision("finish-check", cid(), index, 2).await;
+    let operation = provisioning_op(0x4c);
+    assert_eq!(
+        coord
+            .begin_provisioning(index, expected, operation)
+            .await
+            .expect("begin"),
+        BeginOutcome::Admitted
+    );
+    let store = GuardedStore::new(fixture.authority_store(0));
+    for shard in 0..2 {
+        assert_eq!(
+            coord
+                .initialize_provisioning_shard(index, operation, shard, &store)
+                .await
+                .expect("initialize shard"),
+            ConfirmOutcome::Confirmed
+        );
+    }
+
+    let complete = cluster.root().snapshot(b"/quervant/v1/").await;
+    assert_eq!(
+        bitmap(&record(&complete, &progress_key(index)).value),
+        vec![0b11]
+    );
+    for shard in 0..2 {
+        assert_eq!(
+            record(&complete, &grant_key(index, shard)).value,
+            initial_grant(index, shard)
+        );
+        assert_eq!(
+            record(&complete, &recovery_key(index, shard)).value,
+            initial_recovery(index, shard)
+        );
+        assert_eq!(
+            fixture.root_get(&pointer_path(&fixture, shard)).body,
+            initial_qpub(logical_shard(index, shard))
+        );
+    }
+
+    let finish_operation = op(0x4d);
+    let finish_receipt = receipt_key(finish_operation);
+    assert!(!complete.records.contains_key(&finish_receipt));
+    let stable_pointer_etag = fixture
+        .root_etag(&pointer_path(&fixture, 0))
+        .expect("stable pointer ETag");
+
+    // The complete bitmap is not sufficient: a missing initial pointer fails
+    // Finish before any catalog write or receipt.
+    assert_eq!(fixture.root_delete(&pointer_path(&fixture, 1)).status, 204);
+    let before_missing_pointer = cluster.root().snapshot(b"/quervant/v1/").await;
+    let mutations_before_missing_pointer = store.mutation_counts();
+    assert_eq!(
+        coord
+            .finish_provisioning(index, operation, finish_operation, &store)
+            .await
+            .unwrap_err(),
+        ControlError::MissingAuthority
+    );
+    assert_eq!(store.mutation_counts(), mutations_before_missing_pointer);
+    let after_missing_pointer = cluster.root().snapshot(b"/quervant/v1/").await;
+    assert_eq!(
+        after_missing_pointer.records,
+        before_missing_pointer.records
+    );
+    assert!(!after_missing_pointer.records.contains_key(&finish_receipt));
+    assert_eq!(
+        bitmap(&record(&after_missing_pointer, &progress_key(index)).value),
+        vec![0b11]
+    );
+    assert_eq!(
+        lifecycle_tag(&record(&after_missing_pointer, &index_key(index)).value),
+        4,
+        "Finish rejection leaves the Provisioning lifecycle unchanged"
+    );
+
+    // Restore the exact pointer and remove one recovery record. Finish must
+    // reject the incomplete domain set without a receipt, pointer rewrite or
+    // metadata repair.
+    assert_eq!(
+        fixture
+            .root_put(
+                &pointer_path(&fixture, 1),
+                &initial_qpub(logical_shard(index, 1)),
+            )
+            .status,
+        200
+    );
+    let restored_etag = fixture
+        .root_etag(&pointer_path(&fixture, 1))
+        .expect("restored ETag");
+    assert!(
+        cluster
+            .root()
+            .try_delete(&recovery_key(index, 0))
+            .await
+            .is_ok()
+    );
+    let before_corrupt_domain = cluster.root().snapshot(b"/quervant/v1/").await;
+    let mutations_before_corrupt = store.mutation_counts();
+    assert_eq!(
+        coord
+            .finish_provisioning(index, operation, finish_operation, &store)
+            .await
+            .unwrap_err(),
+        ControlError::CorruptMetadata
+    );
+    assert_eq!(store.mutation_counts(), mutations_before_corrupt);
+    let after_corrupt_domain = cluster.root().snapshot(b"/quervant/v1/").await;
+    assert_eq!(after_corrupt_domain.records, before_corrupt_domain.records);
+    assert!(!after_corrupt_domain.records.contains_key(&finish_receipt));
+    assert_eq!(
+        bitmap(&record(&after_corrupt_domain, &progress_key(index)).value),
+        vec![0b11]
+    );
+    assert_eq!(
+        lifecycle_tag(&record(&after_corrupt_domain, &index_key(index)).value),
+        4
+    );
+    assert_eq!(
+        fixture.root_etag(&pointer_path(&fixture, 1)).as_deref(),
+        Some(restored_etag.as_str())
+    );
+    assert_eq!(
+        fixture.root_etag(&pointer_path(&fixture, 0)).as_deref(),
+        Some(stable_pointer_etag.as_str())
+    );
+
+    // Restore the exact initial recovery with the test root and finish once.
+    assert!(
+        cluster
+            .root()
+            .try_put(&recovery_key(index, 0), &initial_recovery(index, 0))
+            .await
+            .is_ok()
+    );
+    acquire(&mut coord).await;
+    let before_finish = cluster.root().snapshot(b"/quervant/v1/").await;
+    let mutations_before_finish = store.mutation_counts();
+    assert_eq!(
+        coord
+            .finish_provisioning(index, operation, finish_operation, &store)
+            .await
+            .expect("finish"),
+        FinishOutcome::Provisioned
+    );
+    assert_eq!(store.mutation_counts(), mutations_before_finish);
+    let after_finish = cluster.root().snapshot(b"/quervant/v1/").await;
+    assert_eq!(after_finish.revision, before_finish.revision + 1);
+    assert!(!before_finish.records.contains_key(&finish_receipt));
+    assert!(after_finish.records.contains_key(&finish_receipt));
+    let receipt = record(&after_finish, &finish_receipt);
+    assert_eq!(
+        receipt.version, 1,
+        "Finish creates its receipt exactly once"
+    );
+    assert_eq!(receipt.create_revision, after_finish.revision);
+    assert_eq!(receipt.mod_revision, after_finish.revision);
+    assert_eq!(
+        lifecycle_tag(&record(&after_finish, &index_key(index)).value),
+        5
+    );
+    assert_eq!(
+        record(&after_finish, &progress_key(index)),
+        record(&before_finish, &progress_key(index)),
+        "Finish must not rewrite the completed progress bitmap"
+    );
+    for shard in 0..2 {
+        assert_eq!(
+            record(&after_finish, &grant_key(index, shard)).value,
+            initial_grant(index, shard)
+        );
+        assert_eq!(
+            record(&after_finish, &recovery_key(index, shard)).value,
+            initial_recovery(index, shard)
+        );
+        assert_eq!(
+            fixture.root_get(&pointer_path(&fixture, shard)).body,
+            initial_qpub(logical_shard(index, shard))
+        );
+    }
+    assert_eq!(
+        fixture.root_etag(&pointer_path(&fixture, 0)).as_deref(),
+        Some(stable_pointer_etag.as_str()),
+        "Finish must not rewrite the surviving pointer"
+    );
 
     cluster.finish().await;
 }

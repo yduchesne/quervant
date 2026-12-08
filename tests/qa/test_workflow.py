@@ -412,6 +412,27 @@ class StandardWorkflowContractTests(unittest.TestCase):
         )
         self.assertIn('readonly -a PUBLICATION_TESTS=(', rustfs_runner)
         self.assertIn('for name in "${PUBLICATION_TESTS[@]}"', rustfs_runner)
+        publication_source = (
+            ROOT
+            / "crates"
+            / "quervant-distributed"
+            / "tests"
+            / "publication_etcd_rustfs.rs"
+        ).read_text(encoding="utf-8")
+        publication_tests = (
+            "publication_initialization_creates_exact_authority_on_real_services",
+            "publication_initialization_never_overwrites_invalid_authority",
+            "publication_initialization_reconciles_a_lost_create_acknowledgment",
+            "publication_initialization_resumes_after_crash_between_create_and_progress",
+            "publication_initialization_rejects_unadmitted_real_services",
+            "publication_initialization_overlaps_on_real_services",
+            "publication_initialization_preserves_partial_domains_on_real_services",
+            "publication_initialization_rejects_bad_domains_on_real_services",
+            "publication_finish_checks_complete_authority_on_real_services",
+        )
+        for name in publication_tests:
+            self.assertIn(name, rustfs_runner)
+            self.assertIn(name, publication_source)
         self.assertIn("-- --list", rustfs_runner)
         self.assertIn("is missing executable test", rustfs_runner)
         self.assertIn("--publication)", rustfs_runner)
