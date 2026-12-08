@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
@@ -338,11 +339,25 @@ class StandardWorkflowContractTests(unittest.TestCase):
         self.assertIn("QUERVANT_RUSTFS_ACCESS_KEY", runner)
         self.assertIn("QUERVANT_RUSTFS_SECRET_KEY", runner)
         self.assertIn("compose -p \"$project\"", runner)
+        # The no-argument command remains the complete D04 runner and executes
+        # both the D04-A conditional and D04-B credential suites serially.
+        self.assertIn('readonly CONDITIONAL_TARGET="d04_conditional_rustfs"', runner)
+        self.assertIn('readonly CREDENTIAL_TARGET="d04_credentials_rustfs"', runner)
+        self.assertIn('run_target "$CONDITIONAL_TARGET"', runner)
+        self.assertIn('run_target "$CREDENTIAL_TARGET"', runner)
         self.assertIn(
             "cargo test --locked -p quervant-objectstore --features s3 "
-            "--test \"$TEST_TARGET\" -- --ignored --test-threads=1",
+            '--test "$target" -- \\\n    --ignored --test-threads=1 "$@"',
             runner,
         )
+        # A focused development mode selects only R1 from the credential suite.
+        self.assertIn("--credential-smoke)", runner)
+        self.assertIn(
+            'readonly SMOKE_FILTER="r01_authority_pointer_and_absence"', runner
+        )
+        self.assertIn('run_target "$CREDENTIAL_TARGET" "$SMOKE_FILTER"', runner)
+        # Readiness must require an authenticated request, not only /health.
+        self.assertIn('curl --config "$readiness_config"', runner)
         checked = subprocess.run(
             ["bash", "-n", str(ROOT / "tests" / "rustfs" / "run-d04.sh")],
             capture_output=True,
@@ -350,6 +365,117 @@ class StandardWorkflowContractTests(unittest.TestCase):
             timeout=30,
         )
         self.assertEqual(checked.returncode, 0, checked.stderr)
+
+    def test_d04_boundary_smoke_routes_exact_tests_and_propagates_failure(self) -> None:
+        runner = ROOT / "tests" / "rustfs" / "run-d04.sh"
+        source = (ROOT / "crates" / "quervant-objectstore" / "tests" / "d04_credentials_rustfs.rs").read_text(encoding="utf-8")
+        filters = ("r06_iam_administration_denied", "r07_bypass_routes_denied")
+        for name in filters:
+            self.assertRegex(
+                source,
+                rf'(?m)^#\[ignore = "requires a running pinned RustFS instance"\]\nasync fn {name}\(\)',
+            )
+        with tempfile.TemporaryDirectory() as scratch:
+            bin_dir = Path(scratch) / "bin"
+            bin_dir.mkdir()
+            curl = bin_dir / "curl"
+            curl.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            curl.chmod(0o755)
+            cargo = bin_dir / "cargo"
+            cargo.write_text(
+                "#!/usr/bin/env bash\n"
+                'printf "%s\\n" "$*" >> "$QA_CARGO_LOG"\n'
+                'if [[ "${QA_FAIL_SECOND:-0}" == 1 && "$*" == *r07_bypass_routes_denied* ]]; then exit 42; fi\n'
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            cargo.chmod(0o755)
+            env = os.environ.copy()
+            env.update({
+                "PATH": f"{bin_dir}{os.pathsep}{env.get('PATH', '')}",
+                "QUERVANT_RUSTFS_ENDPOINT": "http://127.0.0.1:9000",
+                "QUERVANT_RUSTFS_REGION": "us-east-1",
+                "QUERVANT_RUSTFS_BUCKET": "qa-disposable",
+                "QUERVANT_RUSTFS_ACCESS_KEY": "qa-root",
+                "QUERVANT_RUSTFS_SECRET_KEY": "qa-secret",
+            })
+            expected = [
+                f"test --locked -p quervant-objectstore --features s3 --test d04_credentials_rustfs -- --ignored --test-threads=1 --exact {name}"
+                for name in filters
+            ]
+            for fail_second in ("0", "1"):
+                log = Path(scratch) / f"cargo-{fail_second}.log"
+                env["QA_CARGO_LOG"] = str(log)
+                env["QA_FAIL_SECOND"] = fail_second
+                result = subprocess.run(
+                    ["bash", str(runner), "--credential-boundary-smoke"],
+                    cwd=ROOT, env=env, capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(log.read_text(encoding="utf-8").splitlines(), expected)
+                if fail_second == "0":
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertNotIn("credential boundary smoke passed", result.stdout)
+            for invalid in (("--credential-boundary-smoke", "extra"), ("--unknown",)):
+                rejected = subprocess.run(
+                    ["bash", str(runner), *invalid], cwd=ROOT, env=env,
+                    capture_output=True, text=True, timeout=30,
+                )
+                self.assertNotEqual(rejected.returncode, 0)
+                self.assertIn("usage:", rejected.stderr)
+
+    def test_d04_owned_fixture_startup_failure_is_credential_free(self) -> None:
+        runner = ROOT / "tests" / "rustfs" / "run-d04.sh"
+        with tempfile.TemporaryDirectory() as scratch:
+            bin_dir = Path(scratch) / "bin"
+            bin_dir.mkdir()
+            stub = bin_dir / "podman"
+            stub.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -u\n"
+                'if [[ " $* " == *" up "* ]]; then\n'
+                "  printf 'STDOUT-SECRET-MARKER=%s\\n' \"${RUSTFS_SECRET_KEY:-}\"\n"
+                "  printf 'STDERR-SECRET-MARKER=%s\\n' \"${RUSTFS_SECRET_KEY:-}\" >&2\n"
+                "  exit 1\n"
+                "fi\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            stub.chmod(0o755)
+            env = os.environ.copy()
+            for name in (
+                "QUERVANT_RUSTFS_ENDPOINT",
+                "QUERVANT_RUSTFS_REGION",
+                "QUERVANT_RUSTFS_BUCKET",
+                "QUERVANT_RUSTFS_ACCESS_KEY",
+                "QUERVANT_RUSTFS_SECRET_KEY",
+                "RUSTFS_ACCESS_KEY",
+                "RUSTFS_SECRET_KEY",
+                "RUSTFS_PORT",
+                "RUSTFS_CONSOLE_PORT",
+            ):
+                env.pop(name, None)
+            env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
+            result = subprocess.run(
+                ["bash", str(runner)],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+        output = result.stdout + result.stderr
+        self.assertNotEqual(
+            result.returncode, 0, "owned fixture startup failure must be fatal"
+        )
+        self.assertIn("owned RustFS fixture compose startup failed", output)
+        self.assertNotIn("STDOUT-SECRET-MARKER", output)
+        self.assertNotIn("STDERR-SECRET-MARKER", output)
+        self.assertIsNone(
+            re.search(r"\b[0-9a-f]{64}\b", output),
+            "captured runner output must not contain a 256-bit fixture secret",
+        )
 
     def test_d04_owned_fixture_has_no_fixed_container_name(self) -> None:
         # The runner owns a unique compose project; a fixed container_name
