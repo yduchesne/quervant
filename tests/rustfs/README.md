@@ -111,8 +111,9 @@ disposable key returns HTTP 200 with that key in `Deleted` and root `NoSuchKey`.
 Every successfully initiated multipart upload is registered in a test-only
 root-abort guard immediately after initiation; normal paths require a checked
 200/204 abort, and unwinding makes one bounded best-effort attempt without
-claiming success. Each denial is followed by an independent root re-read of the
-exact bytes/ETag, and attempted creations are proven absent. Response bodies and
+claiming success. Direct authorization denials and the separately permitted fail-closed
+responses are followed by independent root re-reads of exact bytes/ETag;
+attempted creations are proven absent. Response bodies and
 headers are capped at 1 MiB by curl and by the reading helper; a missing or
 over-limit response is a transport error, never a provider denial. See
 [`docs/TESTING.md`](../../docs/TESTING.md) for R1–R7 and the invariant mapping.
@@ -120,19 +121,24 @@ This is fixture evidence for the pinned single-instance provider only; D04-C/F/G
 and D14 retain production key, grant/publication, credential and destructive-GC
 ownership.
 
-Pinned-provider qualification: RustFS 1.0.7 still implements standard HTTP
+Pinned-provider qualification: RustFS 1.0.7 implements standard HTTP
 `If-Match: *` semantics (the wildcard matches an existing representation). The
-maintainer approved a narrow test-only correction, so the Authority CURRENT
-replacement statement also constrains `s3:if-match` with IAM string operators:
-only one quoted, nonempty, exact observed ETag is admitted, while the wildcard,
-quoted lone star, empty quoted tag, weak, unquoted, comma-separated and
-internally quoted forms are excluded. Against the pinned provider, R1 observed
-HTTP 403 `AccessDenied` for every excluded form, wildcard multipart initiation,
-wildcard completion from a valid-token upload and comma-list completion, while
-exact quoted tokens still create/CAS CURRENT and initiate/upload multipart
-parts. The final full runner passed six D04-A and seven D04-B real tests
-(R1–R7), including R6 eligible detached-user/policy deletion and attachment
-denials and R7 bypass probes. When R7's root copy-part control returns a valid `200 CopyPartResult`, the
+Authority CURRENT replacement statement uses IAM string operators to admit the
+shape of one quoted nonempty tag; the provider's conditional write enforces
+equality to the current ETag. R1 requires the primary scoped raw wildcard PUT
+to return direct `403 AccessDenied` with unchanged root-observed bytes/ETag,
+paired with a final root wildcard PUT of the same request shape returning `200`
+and replacing that present key with new bytes/ETag. Quoted lone star, empty,
+weak, unquoted and both comma-list raw PUT forms require direct `403`. An
+internally quoted malformed raw PUT permits definite `400` syntax rejection or
+`403`; wildcard multipart initiation permits `400`, `403` or `412`, or guarded
+initiation followed by denied completion. Wildcard completion from a valid-token
+upload requires direct `403`; comma-list completion permits `400` or `403`.
+Those permitted branches are fail-closed evidence, not observed IAM denials.
+The prior full runner passed six D04-A and seven D04-B real tests (R1–R7),
+including R6 eligible detached-user/policy deletion and attachment denials and
+R7 bypass probes; it preceded the stricter wildcard oracle and root control.
+When R7's root copy-part control returns a valid `200 CopyPartResult`, the
 test requires direct `403 AccessDenied` for Writer segment, Authority intent
 and Authority exact-token CURRENT copy-part requests,
 followed by checked aborts and root state checks; its separate definitive

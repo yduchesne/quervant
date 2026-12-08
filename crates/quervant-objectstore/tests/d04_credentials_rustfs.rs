@@ -1576,14 +1576,11 @@ async fn r01_authority_pointer_and_absence() {
         wildcard_put.status,
         wildcard_put.error_code()
     );
-    assert_wildcard_current_rejected(
-        &wildcard_put,
-        &current_full,
-        "R1 wildcard Authority pointer PUT",
-    );
+    assert_access_denied(&wildcard_put, "R1 wildcard Authority pointer PUT");
 
-    // I2 negative: the IAM string conditions on `s3:if-match` admit only one
-    // quoted, nonempty, exact observed ETag. Each probe is a signed raw PUT with
+    // I2 negative: the IAM string conditions on `s3:if-match` admit the shape
+    // of one quoted, nonempty tag; the provider enforces equality to the
+    // current ETag. Each probe is a signed raw PUT with
     // a payload distinct from the authoritative REV_2 bytes and is followed by
     // an independent root read captured before the assertions, so a provider
     // that admitted the condition reports its native status/code and the
@@ -2274,6 +2271,48 @@ async fn r01_authority_pointer_and_absence() {
         );
         assert_upload_aborted_checked(&mut second_upload_guard, "R1 unconditional CURRENT upload");
     }
+
+    // Root can use the same raw wildcard request shape against this present
+    // key. Run this only after all scoped denials and protected-state checks.
+    let root_before = fixture.root_get(&current_full);
+    assert_eq!(
+        root_before.status,
+        200,
+        "R1 root wildcard control pre-read: {}",
+        root_before.body_text()
+    );
+    assert!(
+        root_before.body == REV_2 || root_before.body == REV_3,
+        "R1 root wildcard control pre-read: unexpected CURRENT bytes {:?}",
+        root_before.body_text()
+    );
+    let root_before_etag = root_etag(&fixture, &current_full, "R1 root wildcard control pre-read");
+    let root_payload = b"d04-b root wildcard control 000004";
+    let root_wildcard_put = fixture.object(
+        &fixture.root,
+        "PUT",
+        &current_full,
+        &conditionals(Some("*"), None),
+        Some(root_payload),
+    );
+    assert_eq!(
+        root_wildcard_put.status,
+        200,
+        "R1 root wildcard control PUT: expected HTTP 200, got {} ({})",
+        root_wildcard_put.status,
+        root_wildcard_put.body_text()
+    );
+    assert_bytes(
+        &fixture,
+        &current_full,
+        root_payload,
+        "R1 root wildcard control",
+    );
+    assert_ne!(
+        root_etag(&fixture, &current_full, "R1 root wildcard control"),
+        root_before_etag,
+        "R1 root wildcard control: CURRENT ETag did not change"
+    );
 }
 
 // ---------------------------------------------------------------------------
