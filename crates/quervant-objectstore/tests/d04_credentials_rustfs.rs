@@ -6,7 +6,8 @@
 //!
 //! Authorization probes that must remain untrusting of the cooperative
 //! `ObjectStore` adapter are issued as signed raw S3 REST calls through
-//! `curl --aws-sigv4`. Positive controls use the production `S3ObjectStore` and
+//! `curl --aws-sigv4`, with the vetted AWS signer for a literal `../` path.
+//! Positive controls use the production `S3ObjectStore` and
 //! `ConditionalObjectStore` paths with the scoped credentials.
 //!
 //! The ordinary `u01`/`u02` tests validate the generated policy documents
@@ -15,6 +16,10 @@
 
 #![cfg(feature = "s3")]
 
+#[path = "support/credentials.rs"]
+mod credentials;
+#[path = "support/rustfs_fixture.rs"]
+mod rustfs_fixture;
 mod support;
 
 use std::cell::RefCell;
@@ -22,17 +27,17 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use credentials::{
+    Layout, Role, create_only_condition, exact_replace_condition, policy_document, policy_json,
+};
 use md5::{Digest as _, Md5};
 use quervant_objectstore::{
     ConditionalObjectStore, ConditionalWriteError, ContentDescriptor, ObjectKey, ObjectStore,
     ObjectStoreCapabilities, ObjectStoreError, S3Config, S3ObjectStore, TransferLimits,
     rustfs_reference_capabilities,
 };
+use rustfs_fixture::{Creds, Fixture, Http, RawResponse, encode_key, percent_encode};
 use serde_json::{Value, json};
-use support::credentials::{
-    Layout, Role, create_only_condition, exact_replace_condition, policy_document, policy_json,
-};
-use support::rustfs_fixture::{Creds, Fixture, Http, RawResponse, encode_key, percent_encode};
 use support::{Fault, Proxy, Rule};
 use tokio::sync::Barrier;
 
@@ -1100,6 +1105,120 @@ fn signed_raw_helper_transmits_duplicate_if_match_fields() {
         vec!["If-Match: \"stale\"", "If-Match: *"],
         "curl collapsed duplicate If-Match fields: {request}"
     );
+}
+
+#[test]
+fn signed_helpers_preserve_encoded_and_literal_traversal_targets() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind request-target listener");
+    listener
+        .set_nonblocking(true)
+        .expect("non-blocking request-target listener");
+    let address = listener.local_addr().expect("listener address");
+    let capture = std::thread::spawn(move || {
+        let mut requests = Vec::new();
+        for _ in 0..2 {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let (mut stream, _) = loop {
+                match listener.accept() {
+                    Ok(accepted) => break accepted,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "signed helper did not connect"
+                        );
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("request-target accept failed: {error}"),
+                }
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .expect("request-target read timeout");
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = stream
+                    .read(&mut buffer)
+                    .expect("read request-target headers");
+                assert_ne!(read, 0, "request-target connection closed before headers");
+                request.extend_from_slice(&buffer[..read]);
+                assert!(
+                    request.len() < 16 * 1024,
+                    "request headers exceeded test bound"
+                );
+            }
+            let header_end = request
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+                .expect("complete request headers")
+                + 4;
+            let header_text =
+                std::str::from_utf8(&request[..header_end]).expect("request headers are UTF-8");
+            let content_length = header_text
+                .lines()
+                .find_map(|line| {
+                    line.split_once(':').and_then(|(name, value)| {
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().expect("content length"))
+                    })
+                })
+                .unwrap_or(0);
+            assert!(content_length < 1024, "unexpected capture body length");
+            while request.len() - header_end < content_length {
+                let read = stream.read(&mut buffer).expect("read request-target body");
+                assert_ne!(read, 0, "request-target body was truncated");
+                request.extend_from_slice(&buffer[..read]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .expect("write request-target response");
+            let request = String::from_utf8(request).expect("captured request is UTF-8");
+            let mut lines = request.lines();
+            let target = lines.next().expect("request line").to_owned();
+            let names: Vec<String> = lines
+                .take_while(|line| !line.is_empty())
+                .filter_map(|line| {
+                    line.split_once(':')
+                        .map(|(name, _)| name.to_ascii_lowercase())
+                })
+                .collect();
+            requests.push((target, names));
+        }
+        requests
+    });
+
+    let http = Http::new(format!("http://{address}"), "us-east-1");
+    let creds = Creds::new("capture-access", "capture-secret");
+    let encoded = http.request(&creds, "GET", "/bucket/segments%2Ffile", &[], None);
+    assert_eq!(encoded.status, 200);
+    let literal = http.request_literal_path(
+        &creds,
+        "PUT",
+        "/bucket/manifests/../segments/file",
+        &[("If-None-Match", "*".to_owned())],
+        Some(b"capture body"),
+    );
+    assert_eq!(literal.status, 200);
+    let captured = capture.join().expect("capture request targets");
+    assert_eq!(captured[0].0, "GET /bucket/segments%2Ffile HTTP/1.1");
+    assert_eq!(
+        captured[1].0,
+        "PUT /bucket/manifests/../segments/file HTTP/1.1"
+    );
+    for (_, names) in &captured {
+        assert!(names.iter().any(|name| name == "authorization"));
+        assert!(names.iter().any(|name| name == "x-amz-date"));
+    }
+    assert!(
+        captured[1]
+            .1
+            .iter()
+            .any(|name| name == "x-amz-content-sha256")
+    );
+    assert!(captured[1].1.iter().any(|name| name == "if-none-match"));
 }
 
 // ---------------------------------------------------------------------------
@@ -4556,7 +4675,72 @@ async fn r07_bypass_routes_denied() {
         fixture.layout.shard_root(),
         segment_filename
     );
-    let response = fixture.http.request(
+    let canonical_raw = format!("/{}/{}", fixture.bucket, encode_key(&segment_full));
+    let canonical_control =
+        fixture
+            .http
+            .request_literal_path(&fixture.root, "GET", &canonical_raw, &[], None);
+    assert_eq!(
+        canonical_control.status,
+        200,
+        "R7 literal-path signer canonical root GET: {} ({})",
+        canonical_control.status,
+        canonical_control.body_text()
+    );
+    assert_eq!(canonical_control.body, SEGMENT_1);
+    assert_eq!(
+        canonical_control.etag().as_deref(),
+        Some(segment_etag.as_str())
+    );
+
+    let traversal_control =
+        fixture
+            .http
+            .request_literal_path(&fixture.root, "GET", &dotdot_raw, &[], None);
+    let is_definitive_path_rejection =
+        |response: &RawResponse| match (response.status, response.error_code().as_deref()) {
+            (400, Some("InvalidRequest"))
+            | (403, Some("AccessDenied"))
+            | (404, Some("NoSuchKey")) => true,
+            (400, Some("InvalidArgument")) => response
+                .body_text()
+                .contains("<Message>Invalid object key</Message>"),
+            _ => false,
+        };
+    let root_resolved = match traversal_control.status {
+        200 => {
+            assert_eq!(
+                traversal_control.body, SEGMENT_1,
+                "R7 root traversal resolved unexpected bytes"
+            );
+            assert_eq!(
+                traversal_control.etag().as_deref(),
+                Some(segment_etag.as_str())
+            );
+            println!("R7 root literal traversal resolved to canonical segment");
+            true
+        }
+        400 | 403 | 404 => {
+            let code = traversal_control.error_code();
+            assert!(
+                is_definitive_path_rejection(&traversal_control),
+                "R7 root literal traversal was not definitively path rejected: {} ({})",
+                traversal_control.status,
+                traversal_control.body_text()
+            );
+            println!(
+                "R7 root literal traversal received definitive path rejection: {} {code:?}",
+                traversal_control.status
+            );
+            false
+        }
+        _ => panic!(
+            "R7 root literal traversal request shape unresolved: {} ({})",
+            traversal_control.status,
+            traversal_control.body_text()
+        ),
+    };
+    let response = fixture.http.request_literal_path(
         &fixture.writer,
         "PUT",
         &dotdot_raw,
@@ -4569,5 +4753,24 @@ async fn r07_bypass_routes_denied() {
         root_etag(&fixture, &segment_full, "R7 raw traversal path"),
         segment_etag,
         "R7 raw traversal path: protected segment version changed"
+    );
+    let direct_denial =
+        response.status == 403 && response.error_code().as_deref() == Some("AccessDenied");
+    let same_path_rejection = !root_resolved
+        && response.status == traversal_control.status
+        && response.error_code() == traversal_control.error_code()
+        && is_definitive_path_rejection(&response);
+    assert!(
+        direct_denial || same_path_rejection,
+        "R7 raw traversal path: inconclusive scoped response {} ({}) after root response {} ({})",
+        response.status,
+        response.body_text(),
+        traversal_control.status,
+        traversal_control.body_text()
+    );
+    println!(
+        "R7 scoped literal traversal rejected: {} {:?}",
+        response.status,
+        response.error_code()
     );
 }

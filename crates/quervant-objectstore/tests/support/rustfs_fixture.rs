@@ -8,8 +8,9 @@
 //!
 //! # Signing
 //!
-//! Every request is signed by `curl --aws-sigv4`; no request-signing or other
-//! cryptographic primitive is implemented here (see `AGENTS.md`). Credentials
+//! Ordinary requests use `curl --aws-sigv4`. The literal-path traversal probe
+//! uses the vetted AWS SigV4 signer so curl can preserve `../` on the wire.
+//! No cryptographic primitive is implemented here (see `AGENTS.md`). Credentials
 //! are passed through a mode-0600 temporary curl config file, never through
 //! command-line arguments, and are never printed. Each request is bounded to
 //! ten seconds and automatic retries are disabled.
@@ -28,7 +29,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 
+use aws_credential_types::Credentials;
+use aws_sigv4::http_request::{
+    PayloadChecksumKind, PercentEncodingMode, SignableBody, SignableRequest, SignatureLocation,
+    SigningSettings, UriPathNormalizationMode, sign,
+};
+use aws_sigv4::sign::v4;
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -155,6 +163,70 @@ fn curl_escape(value: &str) -> String {
         "curl config values must not contain newlines"
     );
     value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn signing_option_lines(creds: &Creds, region: &str, literal_path: bool) -> String {
+    if literal_path {
+        "path-as-is\n".to_owned()
+    } else {
+        format!(
+            "user = \"{}\"\naws-sigv4 = \"{}\"\n",
+            curl_escape(&format!("{}:{}", creds.access, creds.secret)),
+            curl_escape(&format!("aws:amz:{region}:s3"))
+        )
+    }
+}
+
+#[test]
+fn curl_signing_modes_keep_incompatible_options_separate() {
+    let creds = Creds::new("capture-access", "capture-secret");
+    let ordinary = signing_option_lines(&creds, "us-east-1", false);
+    assert!(ordinary.contains("aws-sigv4 = "));
+    assert!(!ordinary.contains("path-as-is"));
+    let literal = signing_option_lines(&creds, "us-east-1", true);
+    assert!(literal.contains("path-as-is"));
+    assert!(!literal.contains("aws-sigv4"));
+    assert!(!literal.contains("user = "));
+}
+
+#[test]
+fn literal_path_signer_binds_target_method_and_condition() {
+    fn value<'a>(headers: &'a [(String, String)], name: &str) -> &'a str {
+        headers
+            .iter()
+            .find(|(header, _)| header.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+            .expect("required signing header")
+    }
+    let http = Http::new("http://127.0.0.1:9000", "us-east-1");
+    let creds = Creds::new("capture-access", "capture-secret");
+    let canonical = http
+        .literal_path_headers(
+            &creds,
+            "GET",
+            "http://127.0.0.1:9000/bucket/segments/file",
+            &[],
+        )
+        .expect("sign canonical control");
+    let traversal = http
+        .literal_path_headers(
+            &creds,
+            "PUT",
+            "http://127.0.0.1:9000/bucket/manifests/../segments/file",
+            &[("If-None-Match", "*".to_owned())],
+        )
+        .expect("sign literal traversal");
+    assert_eq!(
+        value(&traversal, "x-amz-content-sha256"),
+        "UNSIGNED-PAYLOAD"
+    );
+    assert!(!value(&traversal, "x-amz-date").is_empty());
+    assert!(value(&traversal, "authorization").contains("if-none-match"));
+    assert_ne!(
+        value(&canonical, "authorization"),
+        value(&traversal, "authorization"),
+        "literal target, method and condition must change the signature"
+    );
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -335,6 +407,33 @@ impl Http {
         headers: &[(&str, String)],
         body: Option<&[u8]>,
     ) -> Result<RawResponse, String> {
+        self.try_request_inner(creds, method, path_and_query, headers, body, false)
+    }
+
+    /// Send a request with its literal path preserved, signed by the AWS SDK.
+    /// This is reserved for the R7 traversal probe and its root controls.
+    #[must_use]
+    pub fn request_literal_path(
+        &self,
+        creds: &Creds,
+        method: &str,
+        path_and_query: &str,
+        headers: &[(&str, String)],
+        body: Option<&[u8]>,
+    ) -> RawResponse {
+        self.try_request_inner(creds, method, path_and_query, headers, body, true)
+            .unwrap_or_else(|error| panic!("literal-path provider request failed: {error}"))
+    }
+
+    fn try_request_inner(
+        &self,
+        creds: &Creds,
+        method: &str,
+        path_and_query: &str,
+        headers: &[(&str, String)],
+        body: Option<&[u8]>,
+        literal_path: bool,
+    ) -> Result<RawResponse, String> {
         let request = REQUEST.fetch_add(1, Ordering::SeqCst);
         let files = RequestFiles::new(self.inner.dir.path(), request);
         let config_path = &files.config;
@@ -352,7 +451,12 @@ impl Http {
             }
         );
         let mut config = String::new();
-        config.push_str("silent\nshow-error\npath-as-is\n");
+        config.push_str("silent\nshow-error\n");
+        config.push_str(&signing_option_lines(
+            creds,
+            &self.inner.region,
+            literal_path,
+        ));
         config.push_str("max-time = 10\nretry = 0\n");
         config.push_str(&format!("max-filesize = {MAX_RESPONSE_BYTES}\n"));
         config.push_str(&format!("url = \"{}\"\n", curl_escape(&url)));
@@ -363,14 +467,14 @@ impl Http {
         } else {
             config.push_str(&format!("request = \"{}\"\n", curl_escape(method)));
         }
-        config.push_str(&format!(
-            "user = \"{}\"\n",
-            curl_escape(&format!("{}:{}", creds.access, creds.secret))
-        ));
-        config.push_str(&format!(
-            "aws-sigv4 = \"{}\"\n",
-            curl_escape(&format!("aws:amz:{}:s3", self.inner.region))
-        ));
+        if literal_path {
+            for (name, value) in self.literal_path_headers(creds, method, &url, headers)? {
+                config.push_str(&format!(
+                    "header = \"{}\"\n",
+                    curl_escape(&format!("{name}: {value}"))
+                ));
+            }
+        }
         config.push_str(&format!(
             "output = \"{}\"\n",
             curl_escape(&output_path.to_string_lossy())
@@ -423,6 +527,54 @@ impl Http {
                 headers,
             })
         })()
+    }
+
+    fn literal_path_headers(
+        &self,
+        creds: &Creds,
+        method: &str,
+        url: &str,
+        headers: &[(&str, String)],
+    ) -> Result<Vec<(String, String)>, String> {
+        let identity = Credentials::new(
+            creds.access.clone(),
+            creds.secret.clone(),
+            None,
+            None,
+            "d04-test-fixture",
+        )
+        .into();
+        let mut settings = SigningSettings::default();
+        settings.uri_path_normalization_mode = UriPathNormalizationMode::Disabled;
+        settings.percent_encoding_mode = PercentEncodingMode::Single;
+        settings.payload_checksum_kind = PayloadChecksumKind::XAmzSha256;
+        settings.signature_location = SignatureLocation::Headers;
+        let params = v4::SigningParams::builder()
+            .identity(&identity)
+            .region(&self.inner.region)
+            .name("s3")
+            .time(SystemTime::now())
+            .settings(settings)
+            .build()
+            .map_err(|_| "could not configure literal-path signer".to_owned())?;
+        let params = params.into();
+        let request = SignableRequest::new(
+            method,
+            url,
+            headers.iter().map(|(name, value)| (*name, value.as_str())),
+            SignableBody::UnsignedPayload,
+        )
+        .map_err(|_| "could not prepare literal-path signing request".to_owned())?;
+        let (instructions, _) = sign(request, &params)
+            .map_err(|_| "could not sign literal-path request".to_owned())?
+            .into_parts();
+        if !instructions.params().is_empty() {
+            return Err("literal-path signer unexpectedly returned query parameters".to_owned());
+        }
+        Ok(instructions
+            .headers()
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .collect())
     }
 
     /// Issue one signed provider administration request.

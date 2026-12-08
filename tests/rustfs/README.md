@@ -89,8 +89,11 @@ one single-action control policy as eligible deletion targets; root removes
 both after direct scoped denials and verifies their absence. The suite removes
 only owned users, policies and buckets. Root credentials are fixture-only.
 
-Negative probes use signed raw S3 requests (`curl --aws-sigv4`) so a cooperative
-adapter cannot hide a provider-policy defect; allowed operations use the
+Negative probes use signed raw S3 requests so a cooperative
+adapter cannot hide a provider-policy defect. Ordinary raw requests use
+`curl --aws-sigv4`; the literal `../` traversal request uses the vetted
+`aws-sigv4` signer with curl `path-as-is` and a root signed-transport control.
+Allowed operations use the
 production adapters. The probes include Authority CopyObject to absent CURRENT
 and intent/history, Writer/Reader strict creation of absent metadata, full-key
 batch deletion, multipart stale/unconditional completion for metadata and
