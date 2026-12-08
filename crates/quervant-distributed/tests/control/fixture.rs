@@ -622,6 +622,27 @@ impl RawClient {
             .map_err(|_| tonic::Code::DeadlineExceeded)?
     }
 
+    /// Revoke one exact lease through the real etcd lease API. This is used
+    /// only by failover fixtures to remove the keys the lease owns.
+    #[allow(dead_code)]
+    pub async fn try_revoke_lease(&mut self, id: i64) -> Result<(), tonic::Code> {
+        let expected_native = self.expected_native;
+        let expected_member = self.expected_member;
+        let work = async {
+            let response = self
+                .client
+                .lease_client()
+                .revoke(id)
+                .await
+                .map_err(map_error)?;
+            checked_header(response.header(), expected_native, expected_member)?;
+            Ok(())
+        };
+        tokio::time::timeout(RAW_BUDGET, work)
+            .await
+            .map_err(|_| tonic::Code::DeadlineExceeded)?
+    }
+
     /// Exact lease TTL observation (authority remains the leased key + txn).
     pub async fn lease_time_to_live(&mut self, id: i64) -> Result<i64, tonic::Code> {
         let work = async {

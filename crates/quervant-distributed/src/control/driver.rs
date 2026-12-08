@@ -11,7 +11,10 @@ use tokio::time::Instant;
 
 use crate::catalog::{EntryVersion, IndexId, LogicalShardId, OperationId, ProvisioningOperationId};
 use crate::publication::{PublicationPointer, pointer_key};
-use quervant_objectstore::{ObjectStore, ObjectStoreError, TransferLimits};
+use quervant_objectstore::{
+    ConditionalObjectStore, ConditionalWriteError, ContentDescriptor, ObjectKey, ObjectStore,
+    ObjectStoreError, TransferLimits,
+};
 
 use super::backend::{
     Connector, ControlCompare, ControlTxn, ControlWrite, LEASE_SAFETY_MARGIN, LEASE_TTL_SECONDS,
@@ -74,6 +77,104 @@ async fn require_initial_pointer<S: ObjectStore>(
         return Err(ControlError::InvalidAuthority);
     }
     Ok(())
+}
+
+/// One bounded versioned observation of the authority pointer.
+enum PointerObservation {
+    /// The canonical initial QPUB record is present.
+    Exact,
+    /// No object exists at the canonical pointer key.
+    Absent,
+}
+
+/// Observe `pointer_key(shard)` through the conditional storage contract.
+///
+/// Only the exact canonical [`PublicationPointer::initial`] image is accepted;
+/// any other present image is `InvalidAuthority`. Nothing is written, replaced
+/// or deleted by this helper.
+async fn observe_initial_pointer<S: ConditionalObjectStore>(
+    objects: &S,
+    key: &ObjectKey,
+    shard: LogicalShardId,
+    expected: &[u8],
+    limits: &TransferLimits,
+    deadline: Instant,
+) -> ControlResult<PointerObservation> {
+    let observed = await_before(deadline, objects.read_versioned(key, limits)).await?;
+    match observed {
+        Ok(versioned) => {
+            if versioned.bytes.len() as u64 > limits.max_bytes {
+                return Err(ControlError::InvalidAuthority);
+            }
+            let pointer = PublicationPointer::decode(&versioned.bytes, shard)
+                .map_err(|_| ControlError::InvalidAuthority)?;
+            if pointer != PublicationPointer::initial(shard) || versioned.bytes != expected {
+                return Err(ControlError::InvalidAuthority);
+            }
+            Ok(PointerObservation::Exact)
+        }
+        Err(ObjectStoreError::NotFound { .. }) => Ok(PointerObservation::Absent),
+        Err(error) => Err(map_object_error(error)),
+    }
+}
+
+/// Ensure the one canonical initial pointer exists, performing at most one
+/// strict create and reconciling from a fresh authoritative read afterwards.
+///
+/// A create that may have been submitted is never retried in this invocation.
+/// An absent or unreadable pointer after `OutcomeUnknown` stays ambiguous; a
+/// definitive conflict with an absent pointer stays a conflict.
+async fn ensure_initial_pointer<S: ConditionalObjectStore>(
+    objects: &S,
+    shard: LogicalShardId,
+    deadline: Instant,
+) -> ControlResult<()> {
+    let key = pointer_key(shard).map_err(|_| ControlError::InvalidAuthority)?;
+    let initial = PublicationPointer::initial(shard);
+    let bytes = initial
+        .encode()
+        .map_err(|_| ControlError::InvalidAuthority)?;
+    let descriptor = ContentDescriptor::of(&bytes);
+    let limits = TransferLimits::new(POINTER_READ_LIMIT_BYTES);
+
+    match observe_initial_pointer(objects, &key, shard, &bytes, &limits, deadline).await? {
+        PointerObservation::Exact => Ok(()),
+        PointerObservation::Absent => {
+            let created = match await_before(
+                deadline,
+                objects.create_if_absent(&key, &descriptor, &bytes, &limits),
+            )
+            .await
+            {
+                // A rejected create was never applied; map it to the existing
+                // typed control failure immediately.
+                Ok(Err(ConditionalWriteError::Rejected(error))) => {
+                    return Err(map_object_error(error));
+                }
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(error)) => Err(error),
+                // The future may have been submitted before the deadline; the
+                // outcome is unknown, never a definite failure.
+                Err(ControlError::Deadline) => return Err(ControlError::AmbiguousWrite),
+                Err(error) => return Err(error),
+            };
+            match observe_initial_pointer(objects, &key, shard, &bytes, &limits, deadline).await {
+                Ok(PointerObservation::Exact) => Ok(()),
+                Ok(PointerObservation::Absent) => Err(match created {
+                    Ok(()) => ControlError::AmbiguousWrite,
+                    Err(ConditionalWriteError::Conflict) => ControlError::Conflict,
+                    Err(ConditionalWriteError::OutcomeUnknown(_)) => ControlError::AmbiguousWrite,
+                    Err(ConditionalWriteError::Rejected(_)) => ControlError::AmbiguousWrite,
+                }),
+                Err(error) => match created {
+                    Err(ConditionalWriteError::OutcomeUnknown(_)) => {
+                        Err(ControlError::AmbiguousWrite)
+                    }
+                    _ => Err(error),
+                },
+            }
+        }
+    }
 }
 
 fn operation_deadline() -> ControlResult<Instant> {
@@ -1049,6 +1150,73 @@ impl<C: Connector> CoordinatorDriver<C> {
         }
     }
 
+    /// Initialize one shard's authority pointer, then commit guarded progress.
+    ///
+    /// The supplied store must advertise the qualified conditional-versioned
+    /// capability. This invocation creates at most one canonical initial
+    /// pointer and, after a fresh confirmation, submits at most one guarded
+    /// etcd progress transaction. `AlreadyConfirmed` is read-only.
+    pub async fn initialize_provisioning_shard<S: ConditionalObjectStore>(
+        &mut self,
+        index: IndexId,
+        operation: ProvisioningOperationId,
+        shard: u32,
+        objects: &S,
+    ) -> ControlResult<ConfirmOutcome> {
+        let deadline = operation_deadline()?;
+        let Some(session) = self.session.take() else {
+            return Err(ControlError::NotLeader);
+        };
+        let result = self
+            .initialize_inner(&session, index, operation, shard, objects, deadline)
+            .await;
+        self.finish_provisioning_typed(session, deadline, result)
+            .await
+    }
+
+    async fn initialize_inner<S: ConditionalObjectStore>(
+        &self,
+        session: &CoordinatorSession,
+        index: IndexId,
+        operation: ProvisioningOperationId,
+        shard: u32,
+        objects: &S,
+        deadline: Instant,
+    ) -> ControlResult<ConfirmOutcome> {
+        let deadline = bounded(deadline, session.valid_until);
+        // An unqualified adapter is rejected before any provider mutation.
+        if !objects.capabilities().conditional_versioned_update {
+            return Err(ControlError::Unavailable);
+        }
+        let cluster = self.connector.cluster_id();
+        let (mut store, snapshot) = self
+            .prepare_admin(session, deadline, Some(index), None)
+            .await?;
+        let decision = store
+            .confirm_provisioning_plan(deadline, &snapshot, index, operation, shard)
+            .await?;
+        let logical = match decision {
+            ProgressDecision::AlreadyConfirmed(_) => {
+                // A confirmed bit/domain set never authorizes a write here.
+                drop(store);
+                // Reuse the read-only confirmation path for the exact pointer.
+                return self
+                    .confirm_inner(session, index, operation, shard, objects, deadline)
+                    .await;
+            }
+            ProgressDecision::Commit(plan) => plan
+                .binding
+                .shard(cluster, shard)
+                .map_err(super::types::map_catalog)?,
+        };
+        drop(store);
+        ensure_initial_pointer(objects, logical, deadline).await?;
+        // Re-observe the pinned catalog and leader, then submit the guarded
+        // progress transaction exactly once through the existing P1 path.
+        self.confirm_inner(session, index, operation, shard, objects, deadline)
+            .await
+    }
+
     /// Finish provisioning after every shard, domain and initial pointer is
     /// confirmed. Bounded 1..=1024 topology; a slow scan surfaces `Deadline`
     /// with no write.
@@ -1970,6 +2138,23 @@ impl Coordinator {
     ) -> ControlResult<ConfirmOutcome> {
         self.driver
             .confirm_provisioning_shard(index, operation, shard, objects)
+            .await
+    }
+
+    /// Initialize one shard's canonical authority pointer and guarded progress.
+    ///
+    /// The caller supplies an externally qualified Authority store. The
+    /// operation creates at most one exact initial QPUB pointer and submits at
+    /// most one guarded etcd progress transaction.
+    pub async fn initialize_provisioning_shard<S: ConditionalObjectStore>(
+        &mut self,
+        index: IndexId,
+        operation: ProvisioningOperationId,
+        shard: u32,
+        objects: &S,
+    ) -> ControlResult<ConfirmOutcome> {
+        self.driver
+            .initialize_provisioning_shard(index, operation, shard, objects)
             .await
     }
 

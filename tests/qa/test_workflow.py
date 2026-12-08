@@ -366,6 +366,72 @@ class StandardWorkflowContractTests(unittest.TestCase):
         )
         self.assertEqual(checked.returncode, 0, checked.stderr)
 
+    def test_d04_publication_runner_is_required_once(self) -> None:
+        rustfs = job_block(text(), "rustfs")
+        step = (
+            "      - name: D04-P2 publication authority initialization "
+            "(real etcd + RustFS)\n"
+            "        run: bash tests/distributed/run-publication.sh\n"
+        )
+        self.assertEqual(rustfs.count(step), 1)
+        self.assertEqual(rustfs.count("tests/distributed/run-publication.sh"), 1)
+        self.assertIn("python-version: '3.12'", rustfs)
+        # The new real-service step is inserted between the existing D04 and
+        # core remote steps, preserving the rest of the roster.
+        self.assertLess(rustfs.index("run-d04.sh"), rustfs.index("run-publication.sh"))
+        self.assertLess(rustfs.index("run-publication.sh"), rustfs.index("--test pr13_remote"))
+
+        runner = (ROOT / "tests" / "distributed" / "run-publication.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("set -euo pipefail", runner)
+        self.assertIn('"rustc 1.98.1 "*', runner)
+        self.assertIn('"cargo 1.98.1 "*', runner)
+        self.assertIn("run-publication.sh takes no arguments", runner)
+        self.assertIn("tests/etcd/install-fixture.sh", runner)
+        self.assertIn("export QUERVANT_D02_REAL_ETCD=1", runner)
+        self.assertIn("export QUERVANT_D03_REAL_ETCD=1", runner)
+        self.assertIn("cargo fetch --locked", runner)
+        self.assertIn("tests/etcd/protoc-path.py", runner)
+        self.assertIn('"libprotoc 31.1"', runner)
+        self.assertIn("bash tests/rustfs/run-d04.sh --publication", runner)
+        self.assertIn('trap \'rm -rf -- "$work"\' EXIT', runner)
+        checked = subprocess.run(
+            ["bash", "-n", str(ROOT / "tests" / "distributed" / "run-publication.sh")],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+
+        rustfs_runner = (ROOT / "tests" / "rustfs" / "run-d04.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn(
+            'readonly PUBLICATION_TARGET="publication_etcd_rustfs"', rustfs_runner
+        )
+        self.assertIn('readonly -a PUBLICATION_TESTS=(', rustfs_runner)
+        self.assertIn('for name in "${PUBLICATION_TESTS[@]}"', rustfs_runner)
+        self.assertIn("-- --list", rustfs_runner)
+        self.assertIn("is missing executable test", rustfs_runner)
+        self.assertIn("--publication)", rustfs_runner)
+        self.assertIn(
+            "cargo test --locked -p quervant-distributed --all-features "
+            '--test "$PUBLICATION_TARGET"',
+            rustfs_runner,
+        )
+        self.assertIn(
+            "D04-P2 publication authority initialization acceptance passed",
+            rustfs_runner,
+        )
+        checked = subprocess.run(
+            ["bash", "-n", str(ROOT / "tests" / "rustfs" / "run-d04.sh")],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+
     def test_d04_boundary_smoke_routes_exact_tests_and_propagates_failure(self) -> None:
         runner = ROOT / "tests" / "rustfs" / "run-d04.sh"
         source = (ROOT / "crates" / "quervant-objectstore" / "tests" / "d04_credentials_rustfs.rs").read_text(encoding="utf-8")

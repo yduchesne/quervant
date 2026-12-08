@@ -149,12 +149,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.98.1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - name: S3 adapter acceptance (real RustFS)
         run: |
           cargo test -p quervant-objectstore --features s3 --test pr13_s3_rustfs -- --ignored --test-threads=1
           cargo test -p quervant-objectstore --features s3 --test pr13_proxy_rustfs -- --ignored --test-threads=1
       - name: D04 conditional-update acceptance (real RustFS)
         run: bash tests/rustfs/run-d04.sh
+      - name: D04-P2 publication authority initialization (real etcd + RustFS)
+        run: bash tests/distributed/run-publication.sh
       - name: Core remote acceptance (real RustFS)
         run: |
           cargo test -p quervant-core --all-features --test pr13_remote -- --ignored --test-threads=1

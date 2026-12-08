@@ -11,6 +11,12 @@
 //! dedicated provisioning transaction route and read the exact initial QPUB
 //! pointer through a provider-neutral `ObjectStore` (never writing one).
 //!
+//! D04-P2 adds `initialize_provisioning_shard`, which creates the one canonical
+//! initial QPUB pointer through an externally qualified
+//! `ConditionalObjectStore` before committing the existing guarded progress
+//! transaction. It performs at most one strict create and never overwrites,
+//! repairs or deletes an existing authority object.
+//!
 //! It deliberately does **not** grant writers, publish shards, verify manifests,
 //! start or stop data-plane work, or provide any query-readiness API. Node
 //! membership and reported readiness are typed observations, not attested
