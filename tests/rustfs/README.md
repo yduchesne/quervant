@@ -130,10 +130,23 @@ internally quoted forms are excluded. Against the pinned provider, R1 observed
 HTTP 403 `AccessDenied` for every excluded form, wildcard multipart initiation,
 wildcard completion from a valid-token upload and comma-list completion, while
 exact quoted tokens still create/CAS CURRENT and initiate/upload multipart
-parts; the prior R1–R7 and full runner passed before the detached IAM and
-copy-part oracles were added, which require a fresh real-provider run. Duplicate `If-Match` fields were rejected
-with HTTP 403 `SignatureDoesNotMatch` before IAM evaluation, so that duplicate
-probe is fail-closed evidence only and is not counted as IAM proof. HTTP wildcard
+parts. The final full runner passed six D04-A and seven D04-B real tests
+(R1–R7), including R6 eligible detached-user/policy deletion and attachment
+denials and R7 bypass probes. When R7's root copy-part control returns a valid `200 CopyPartResult`, the
+test requires direct `403 AccessDenied` for Writer segment, Authority intent
+and Authority exact-token CURRENT copy-part requests,
+followed by checked aborts and root state checks; its separate definitive
+`501 NotImplemented` branch establishes only route unavailability. Root copy-part
+success alone is not scoped authorization evidence. An earlier R7 run recorded
+root literal traversal as `400 InvalidArgument` / `Invalid object key`, a
+provider key-path rejection rather than IAM proof. The passing R7 test accepts
+the scoped literal PUT only on direct `403 AccessDenied` or the same definitive
+path rejection, and independently confirms unchanged canonical segment bytes
+and ETag; the passing runner output does not identify which scoped branch
+occurred. Generic non-2xx responses, signature failures and transport errors
+are not authorization evidence. Duplicate `If-Match` fields were rejected with
+HTTP 403 `SignatureDoesNotMatch` before IAM evaluation, so that duplicate probe
+is fail-closed evidence only and is not counted as IAM proof. HTTP wildcard
 semantics remain in the provider but are excluded by the scoped policy for the
 single-instance fixture; this is not multi-node, production-credential or remote
 GC qualification.
