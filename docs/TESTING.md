@@ -733,3 +733,27 @@ bash tests/rustfs/run-d04.sh --credential-boundary-smoke
 The five-variable all-or-none `QUERVANT_RUSTFS_*` contract, unique digest-pinned compose project, authenticated readiness wait and owned-project cleanup are unchanged. For the owned fixture the runner now draws a fresh 256-bit root secret from Python's standard `secrets` module, passes it only through the environment (never a command line or log), and discards both Compose `up` streams; a startup failure reports only a fixed credential-free error while the owned-project cleanup trap still runs. After `/health` succeeds, the runner also requires a signed request to succeed because RustFS can report liveness before storage/IAM quorum is ready. Missing infrastructure, an unhealthy fixture or either failing Cargo target is a non-zero failure, never a SKIP-success. The hosted `rustfs` job invokes `bash tests/rustfs/run-d04.sh` once, so the extended runner also extends hosted coverage without a duplicate job or trigger.
 
 The credential suite is `#[ignore]`d in ordinary Cargo runs and does not affect the objectstore all-feature line-coverage gate, which remains the ordinary service-free `cargo llvm-cov` command. Local success of R1–R7 against the pinned image qualifies this fixture configuration only: it does not assert production readiness, multi-node RustFS behavior, credential rotation, malicious valid-content uploads, destructive GC, or completion of FP-002/GC-002.
+
+## D04-C publication pointer types, keys, QPUB codec and pure transitions
+
+D04-C adds `quervant_distributed::publication` as a deterministic structural layer: validated shard-scoped identities, canonical ObjectStore key constructors, the bounded QPUB v1 pointer codec and pure non-mutating transitions. It performs no ObjectStore, etcd, RPC, credential, activation, retention or GC I/O and proves no durable publication, provider CAS, authorization or historical provenance.
+
+The executable native acceptance is:
+
+- `crates/quervant-distributed/src/publication/tests.rs` covers K1–K3 (canonical keys and collision separation), I1–I3 (typed identities, deterministic pair encodings, stale recovery-generation grants), C1–C8 (golden vector, all reachable optional combinations, truncation/append, 512-byte cap, tags/shard, checksum versus checksum-correct invalid fields, provider-free layout), T1–T8 (owner/publication/recovery transitions, counter exhaustion, preservation and revision progression) and N1–N4 (exact structural replay and the absence of a publish no-op).
+- `crates/quervant-distributed/tests/publication_contract.rs` is the public-only production-type vertical slice. It uses the exported module, actual `ObjectKey` values and real `ContentDescriptor`s; it does not construct private records or require a service.
+- The fixed 88-byte initial QPUB v1 fixture in C1 was independently calculated with Python `hashlib`; the checksum and truncation cases are product-metadata checks, not test certification. Tests use fixed literals, independent expected field tables and round-trip/metamorphic assertions. No property-test dependency or second production codec is used.
+
+Run with Rust 1.98.1 and the pinned vendored `protoc`:
+
+```sh
+cargo fetch --locked
+PROTOC="$(python3 tests/etcd/protoc-path.py)"; export PROTOC
+cargo test --locked -p quervant-distributed --all-features --test publication_contract
+cargo test --locked -p quervant-distributed --all-features --lib publication::
+cargo clippy --locked -p quervant-distributed --all-targets --all-features -- -D warnings
+cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85
+RUSTDOCFLAGS="-D warnings" cargo doc --locked -p quervant-distributed --all-features --no-deps
+```
+
+D04-C has no partial I/O, timeout, cancellation, task concurrency, network retry or in-process crash point; those operational cases are N/A for this structural PR and remain owned by D04-E/G2/H/I. The native tests do not establish provider conditional-write behavior, IAM enforcement, historical confirmation, cross-store recovery, writer activation or destructive GC. Hosted FULL regression, including real etcd/RustFS jobs, is regression evidence rather than D04-C feature acceptance. The ordinary all-feature coverage command above is the affected-package coverage run and must remain at least 85% line coverage.
