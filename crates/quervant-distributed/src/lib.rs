@@ -9,11 +9,18 @@
 //! provides only a metadata-only etcd-backed index catalog (D02); the `control`
 //! module provides a trusted metadata-only Coordinator control plane (D03).
 //! Neither advertises shard readiness, physical placement or query capability.
+//!
+//! The `publication` module (D04-C) is a deterministic structural layer: typed
+//! shard-scoped identities, canonical ObjectStore key construction, the bounded
+//! QPUB v1 pointer codec and pure pointer transitions. It performs no
+//! ObjectStore, etcd, network or credential I/O and asserts no durable
+//! publication, provider CAS, authorization or activation.
 
 #![forbid(unsafe_code)]
 
 pub mod catalog;
 pub mod control;
+pub mod publication;
 pub mod rpc;
 pub mod service;
 

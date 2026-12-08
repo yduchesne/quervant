@@ -8,6 +8,7 @@ description = "Source-available distributed search foundation for Quervant"
 
 [dependencies]
 quervant-core = { version = "0.1.0", path = "../quervant-core" }
+quervant-objectstore = { version = "0.1.0", path = "../quervant-objectstore" }
 tokio = { version = "=1.53.3", default-features = false, features = [
     "rt-multi-thread",
     "macros",
