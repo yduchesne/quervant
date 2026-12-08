@@ -270,6 +270,13 @@ Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative 
 - docs/QA_EXECUTION_POLICY.md
 - docs/distributed/D03-COORDINATOR-PLACEMENT.md
 - docs/distributed/06-SAFETY-PROTOCOLS.md
+- crates/quervant-distributed/src/**
+- crates/quervant-distributed/build.rs
+- crates/quervant-distributed/proto/**
+- tests/etcd/**
+- tests/qa/**
+- tests/toolchain/**
+- install.sh
 
 ### Checks
 - cargo fmt --all -- --check
@@ -317,6 +324,13 @@ Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative 
 - docs/QA_EXECUTION_POLICY.md
 - docs/distributed/06-SAFETY-PROTOCOLS.md
 - docs/distributed/01-TOPOLOGY-PLACEMENT.md
+- crates/quervant-distributed/src/**
+- crates/quervant-distributed/build.rs
+- crates/quervant-distributed/proto/**
+- tests/etcd/**
+- tests/qa/**
+- tests/toolchain/**
+- install.sh
 
 ### Checks
 - cargo fmt --all -- --check
@@ -361,6 +375,16 @@ Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative 
 - docs/QA_EXECUTION_POLICY.md
 - docs/distributed/05-STORAGE-GC.md
 - docs/distributed/02-INGESTION.md
+- crates/quervant-distributed/src/**
+- crates/quervant-distributed/tests/**
+- crates/quervant-distributed/build.rs
+- crates/quervant-distributed/proto/**
+- crates/quervant-distributed/Cargo.toml
+- tests/distributed/**
+- tests/etcd/**
+- tests/qa/**
+- tests/toolchain/**
+- install.sh
 
 ### Checks
 - cargo fmt --all -- --check
@@ -406,6 +430,14 @@ Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative 
 - docs/QA_EXECUTION_POLICY.md
 - docs/distributed/06-SAFETY-PROTOCOLS.md
 - docs/distributed/05-STORAGE-GC.md
+- crates/quervant-distributed/src/**
+- crates/quervant-distributed/build.rs
+- crates/quervant-distributed/proto/**
+- tests/distributed/**
+- tests/etcd/**
+- tests/qa/**
+- tests/toolchain/**
+- install.sh
 
 ### Checks
 - cargo fmt --all -- --check
@@ -456,6 +488,13 @@ Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative 
 - docs/distributed/05-STORAGE-GC.md
 - docs/distributed/02-INGESTION.md
 - docs/distributed/09-SERVICE-PROTOCOLS.md
+- crates/quervant-distributed/src/**
+- crates/quervant-distributed/build.rs
+- crates/quervant-distributed/proto/**
+- tests/etcd/**
+- tests/qa/**
+- tests/toolchain/**
+- install.sh
 
 ### Checks
 - cargo fmt --all -- --check
@@ -502,6 +541,13 @@ Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative 
 - docs/QA_EXECUTION_POLICY.md
 - docs/distributed/06-SAFETY-PROTOCOLS.md
 - docs/distributed/04-AVAILABILITY-OPERATIONS.md
+- crates/quervant-distributed/src/**
+- crates/quervant-distributed/build.rs
+- crates/quervant-distributed/proto/**
+- tests/etcd/**
+- tests/qa/**
+- tests/toolchain/**
+- install.sh
 
 ### Checks
 - cargo fmt --all -- --check
@@ -545,6 +591,15 @@ Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative 
 - docs/TESTING.md
 - docs/QA_EXECUTION_POLICY.md
 - docs/distributed/06-SAFETY-PROTOCOLS.md
+- crates/quervant-distributed/src/**
+- crates/quervant-distributed/build.rs
+- crates/quervant-distributed/proto/**
+- crates/quervant-distributed/Cargo.toml
+- Cargo.lock
+- tests/etcd/**
+- tests/qa/**
+- tests/toolchain/**
+- install.sh
 
 ### Checks
 - cargo fmt --all -- --check
