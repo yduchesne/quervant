@@ -361,7 +361,7 @@ C-F1 also corrects the earlier coverage-label misreading: the original
   searches (28 NoScores, 16 CountOnly, 3 Legacy controls), 73 per-hit checks,
   12 NoScores + 3 Legacy continuation checks, one stale rejection; RF01 39
   successful searches (20/16/3), 27 per-hit checks, 4 NoScores + 1 Legacy
-  continuation checks, provider pairs 1→1, 2→2, 1→1.
+  continuation checks, provider pairs 3→3, 4→4, 3→3.
 - **No performance claim:** D performs no benchmark or timing campaign and
   PERF-07-I remains the qualification owner.
 
@@ -544,10 +544,10 @@ Real boundaries:
   original objects and task-root removal. Marker:
   `PERF07H_I01_PASS successes=40 hit_checks=360 token_checks=36 stale_errors=1 root_removed=true`.
 - `pr15g_b_rustfs::perf07h_rf01_real_rustfs_sort_bound_lifecycle` — ignored; the
-  four-workspace cold-bootstrap lifecycle with provider pairs `(1,1),(2,2),(1,1)`,
+  four-workspace cold-bootstrap lifecycle with provider pairs `(3,3),(4,4),(3,3)`,
   remote generations `1,2,4,1`, re-read original objects and exact workspace
   cleanup. Marker:
-  `PERF07H_RF01_PASS successes=40 hit_checks=360 token_checks=36 stale_errors=1 pairs=(1,1),(2,2),(1,1)`.
+  `PERF07H_RF01_PASS successes=40 hit_checks=360 token_checks=36 stale_errors=1 pairs=(3,3),(4,4),(3,3)`.
 
 After the ten-request bundle the compacted view also checks a two-page
 descending rank query. Q08 measures 128 avoided preparations and compares the
@@ -881,5 +881,15 @@ bash tests/rustfs/run-d04.sh --core-preparation-smoke
 ```
 
 The smoke mode discovers the named executable case, fails on a missing runtime, unhealthy service, missing target or failing test, and never reports a passing skip. `--include-ignored` coverage is not a substitute for either mode.
+
+D04-F routes standalone hydration and external preparation through the same bounded materialization helper, so `TransferStats` now counts the manifest and mutation-state sidecar GETs in addition to segment GETs. The affected real RustFS provider pairs are therefore `3→3, 4→4, 3→3` (one manifest, one sidecar and one, two and one segments respectively); repeated queries still add zero provider GETs. This is test-accounting wording for current behavior, not a change to any historical measurement.
+
+A second focused development mode runs the whole `pr15g_b_rustfs` target after requiring the PERF-07-E/F/H cases, so the exact cold-transfer totals are reproducible locally:
+
+```sh
+bash tests/rustfs/run-d04.sh --standalone-counter-regression
+```
+
+It does not add an automatic CI trigger; the hosted `rustfs` job already executes that target once in its separate core-remote step.
 
 D04-F does not implement operational distributed publication: authority `CURRENT`, publication intent/history, admission, CAS, historical reconciliation, Search Node activation, distributed mutation admission or destructive GC remain D04-G/D05/D06/D14 work. Local confirmation is not a durable acknowledgment.

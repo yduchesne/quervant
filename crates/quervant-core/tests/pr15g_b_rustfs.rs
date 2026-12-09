@@ -1961,14 +1961,16 @@ fn perf07e_rf01_real_rustfs_postings_detail_lifecycle() {
         );
         let saved_token = g1_responses[0].next_cursor.clone().expect("saved token");
 
-        // Phase 2: repeat the walk; record the provider pair 1 -> 1.
+        // Phase 2: repeat the walk; the total budgeted transfer GETs stay
+        // 3 -> 3 because the cold open already fetched one manifest, one
+        // mutation-state sidecar and one segment, and the repeat adds none.
         let before = g1_index.transfer_stats().requests();
         let repeat = perf07e::walk_docs_alpha(&g1_snapshot, &schema, ViewCase::G1, 1, &mut counts);
         assert_eq!(repeat.len(), 2);
         assert_eq!(repeat[0], g1_responses[0]);
         assert_eq!(repeat[1], g1_responses[1]);
         let pair_g1 = (before, g1_index.transfer_stats().requests());
-        assert_eq!(pair_g1, (1, 1), "phase2 provider pair");
+        assert_eq!(pair_g1, (3, 3), "phase2 provider pair");
         drop(g1_snapshot);
 
         // Phase 3: publish g2 through the retained g1 owner. Its workspace
@@ -2021,14 +2023,15 @@ fn perf07e_rf01_real_rustfs_postings_detail_lifecycle() {
         let g2_responses =
             perf07e::verify_view(&g2_snapshot, &schema, ViewCase::EffectiveG2, 2, &mut counts);
 
-        // Phase 4: repeat the single Docs page; provider pair 2 -> 2.
+        // Phase 4: repeat the single Docs page; the total budgeted transfer
+        // GETs stay 4 -> 4 (manifest, sidecar and two cold segments).
         let before = g2_index.transfer_stats().requests();
         let repeat =
             perf07e::walk_docs_alpha(&g2_snapshot, &schema, ViewCase::EffectiveG2, 2, &mut counts);
         assert_eq!(repeat.len(), 1);
         assert_eq!(repeat[0], g2_responses[0], "complete g2 repeat response");
         let pair_g2 = (before, g2_index.transfer_stats().requests());
-        assert_eq!(pair_g2, (2, 2), "phase4 provider pair");
+        assert_eq!(pair_g2, (4, 4), "phase4 provider pair");
         // Stale g1 token on the g2 PIT.
         let registry_for_stale = reg2;
         let searcher = UnifiedSearcher::new(
@@ -2129,7 +2132,8 @@ fn perf07e_rf01_real_rustfs_postings_detail_lifecycle() {
             4,
             &mut counts,
         );
-        // Phase 6: repeat the single Docs page; provider pair 1 -> 1.
+        // Phase 6: repeat the single Docs page; the total budgeted transfer
+        // GETs stay 3 -> 3 (manifest, sidecar and the one compacted segment).
         let before = compacted.transfer_stats().requests();
         let repeat = perf07e::walk_docs_alpha(
             &compacted_snapshot,
@@ -2144,7 +2148,7 @@ fn perf07e_rf01_real_rustfs_postings_detail_lifecycle() {
             "complete compacted repeat response"
         );
         let pair_compacted = (before, compacted.transfer_stats().requests());
-        assert_eq!(pair_compacted, (1, 1), "phase6 provider pair");
+        assert_eq!(pair_compacted, (3, 3), "phase6 provider pair");
         drop(compacted_snapshot);
 
         // Phase 7: the held g1 PIT is unchanged.
@@ -2321,7 +2325,9 @@ fn perf07f_rf01_real_rustfs_bounded_execution_lifecycle() {
         perf07f::assert_view_counts(perf07f::ViewCase::G1, &view);
         merge(&mut total, &view);
         let pair_g1 = (before, after);
-        assert_eq!(pair_g1, (1, 1), "G1 V02 provider segment-request pair");
+        // Total budgeted transfer GETs at cold open: one manifest, one
+        // mutation-state sidecar and one segment; V02 adds none.
+        assert_eq!(pair_g1, (3, 3), "G1 V02 provider segment-request pair");
         let saved_token = g1_responses[0]
             .next_cursor
             .clone()
@@ -2405,7 +2411,8 @@ fn perf07f_rf01_real_rustfs_bounded_execution_lifecycle() {
         perf07f::assert_view_counts(perf07f::ViewCase::G2, &view);
         merge(&mut total, &view);
         let pair_g2 = (before, after);
-        assert_eq!(pair_g2, (2, 2), "G2 V02 provider segment-request pair");
+        // Two cold segments plus the manifest and sidecar; V02 adds none.
+        assert_eq!(pair_g2, (4, 4), "G2 V02 provider segment-request pair");
         drop(g2_snapshot);
 
         // Phase 4: real local compaction, published by the prescribed absent-key
@@ -2484,9 +2491,10 @@ fn perf07f_rf01_real_rustfs_bounded_execution_lifecycle() {
         perf07f::assert_view_counts(perf07f::ViewCase::G2, &view);
         merge(&mut total, &view);
         let pair_compacted = (before, after);
+        // One compacted segment plus the manifest and sidecar; V02 adds none.
         assert_eq!(
             pair_compacted,
-            (1, 1),
+            (3, 3),
             "compacted V02 provider segment-request pair"
         );
         drop(compacted_snapshot);
@@ -2520,7 +2528,7 @@ fn perf07f_rf01_real_rustfs_bounded_execution_lifecycle() {
         );
         assert_eq!(
             (pair_g1, pair_g2, pair_compacted),
-            ((1, 1), (2, 2), (1, 1)),
+            ((3, 3), (4, 4), (3, 3)),
             "PERF-07-F RF01 provider segment-request pairs"
         );
 
@@ -2656,7 +2664,9 @@ fn perf07h_rf01_real_rustfs_sort_bound_lifecycle() {
         perf07h::assert_view_counts(&view);
         merge(&mut total, &view);
         let pair_g1 = (before, after);
-        assert_eq!(pair_g1, (1, 1), "G1 V02 provider pair");
+        // Total budgeted transfer GETs at cold open: one manifest, one
+        // mutation-state sidecar and one segment; V02 adds none.
+        assert_eq!(pair_g1, (3, 3), "G1 V02 provider pair");
         let saved_token = g1_responses[2].next_cursor.clone().expect("G1 V03 token");
         // Original immutable remote segment bytes.
         let mut originals = Vec::new();
@@ -2750,7 +2760,8 @@ fn perf07h_rf01_real_rustfs_sort_bound_lifecycle() {
         perf07h::assert_view_counts(&view);
         merge(&mut total, &view);
         let pair_g2 = (before, after);
-        assert_eq!(pair_g2, (2, 2), "G2 V02 provider pair");
+        // Two cold segments plus the manifest and sidecar; V02 adds none.
+        assert_eq!(pair_g2, (4, 4), "G2 V02 provider pair");
         drop(g2_snapshot);
 
         // 4. Local compaction published with the existing absent-key tombstone.
@@ -2818,7 +2829,8 @@ fn perf07h_rf01_real_rustfs_sort_bound_lifecycle() {
         perf07h::assert_view_counts(&view);
         merge(&mut total, &view);
         let pair_compacted = (before, after);
-        assert_eq!(pair_compacted, (1, 1), "compacted V02 provider pair");
+        // One compacted segment plus the manifest and sidecar; V02 adds none.
+        assert_eq!(pair_compacted, (3, 3), "compacted V02 provider pair");
         perf07h::verify_compacted_probe(&compacted_snapshot, &schema, 4);
         drop(compacted_snapshot);
         drop(compacted);
@@ -2846,7 +2858,7 @@ fn perf07h_rf01_real_rustfs_sort_bound_lifecycle() {
             assert_eq!(&reread, bytes, "original remote object unchanged");
         }
         perf07h::assert_bundle_counts(&total);
-        assert_eq!((pair_g1, pair_g2, pair_compacted), ((1, 1), (2, 2), (1, 1)));
+        assert_eq!((pair_g1, pair_g2, pair_compacted), ((3, 3), (4, 4), (3, 3)));
         drop(store);
         for suffix in ["initial", "g1", "g2", "compacted"] {
             let path = workspace(suffix);

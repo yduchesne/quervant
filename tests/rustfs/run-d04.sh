@@ -19,6 +19,7 @@
 #   tests/rustfs/run-d04.sh --credential-smoke D04-B r01 only (development)
 #   tests/rustfs/run-d04.sh --credential-boundary-smoke D04-B R6 then R7
 #   tests/rustfs/run-d04.sh --core-preparation-smoke D04-F r01 only (development)
+#   tests/rustfs/run-d04.sh --standalone-counter-regression PERF-07-E/F/H totals only
 #   tests/rustfs/run-d04.sh --publication      D04-P2 etcd+RustFS authority initialization
 set -euo pipefail
 
@@ -45,6 +46,12 @@ readonly -a PUBLICATION_TESTS=(
 readonly CREDENTIAL_TARGET="d04_credentials_rustfs"
 readonly CORE_PREPARATION_TARGET="d04_external_publication"
 readonly STANDALONE_REMOTE_TARGET="pr13_remote"
+readonly STANDALONE_COUNTER_TARGET="pr15g_b_rustfs"
+readonly -a STANDALONE_COUNTER_TESTS=(
+  perf07e_rf01_real_rustfs_postings_detail_lifecycle
+  perf07f_rf01_real_rustfs_bounded_execution_lifecycle
+  perf07h_rf01_real_rustfs_sort_bound_lifecycle
+)
 readonly CORE_SMOKE_FILTER="real::r01_verification_and_exact_reopen_on_real_services"
 readonly SMOKE_FILTER="r01_authority_pointer_and_absence"
 readonly IAM_FILTER="r06_iam_administration_denied"
@@ -57,7 +64,7 @@ fail() {
 }
 
 if [[ "$#" -gt 1 ]]; then
-  fail "usage: $0 [--credential-smoke|--credential-boundary-smoke|--core-preparation-smoke|--publication]"
+  fail "usage: $0 [--credential-smoke|--credential-boundary-smoke|--core-preparation-smoke|--standalone-counter-regression|--publication]"
 fi
 case "${1:-}" in
   "")
@@ -72,11 +79,14 @@ case "${1:-}" in
   --core-preparation-smoke)
     mode="core-preparation-smoke"
     ;;
+  --standalone-counter-regression)
+    mode="standalone-counter-regression"
+    ;;
   --publication)
     mode="publication"
     ;;
   *)
-    fail "usage: $0 [--credential-smoke|--credential-boundary-smoke|--core-preparation-smoke|--publication]"
+    fail "usage: $0 [--credential-smoke|--credential-boundary-smoke|--core-preparation-smoke|--standalone-counter-regression|--publication]"
     ;;
 esac
 
@@ -274,6 +284,19 @@ if [[ "$mode" == "core-preparation-smoke" ]]; then
     fail "${CORE_PREPARATION_TARGET} ${CORE_SMOKE_FILTER} failed"
   fi
   log "D04-F core preparation smoke passed"
+  exit 0
+fi
+
+if [[ "$mode" == "standalone-counter-regression" ]]; then
+  # The whole ignored target runs once so the ordinary output shows every
+  # executing body, including the three exact cold-transfer totals.
+  for name in "${STANDALONE_COUNTER_TESTS[@]}"; do
+    require_core_case "$STANDALONE_COUNTER_TARGET" "$name"
+  done
+  if ! run_core_target "$STANDALONE_COUNTER_TARGET"; then
+    fail "${STANDALONE_COUNTER_TARGET} failed"
+  fi
+  log "PERF-07-E/F/H standalone transfer-counter regression passed"
   exit 0
 fi
 
