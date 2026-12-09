@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use etcd_client::{Client, Compare, ConnectOptions, GetOptions, Txn, TxnOp};
@@ -30,6 +31,8 @@ const SUBPROCESS_BUDGET: Duration = Duration::from_secs(8);
 const RAW_BUDGET: Duration = Duration::from_secs(8);
 const SHUTDOWN_BUDGET: Duration = Duration::from_secs(8);
 const MAX_CAPTURED_BYTES: usize = 128 * 1024;
+const LOG_EVIDENCE_BUDGET: Duration = Duration::from_secs(2);
+const LOG_POLL_INTERVAL: Duration = Duration::from_millis(25);
 pub const META_KEY: &[u8] = b"/quervant/v1/catalog/meta";
 
 pub fn cluster_id() -> ClusterId {
@@ -225,6 +228,234 @@ pub enum TlsFirstReadError {
     Range(etcd_client::Error),
     BadResponse(tonic::Code),
     Budget { stage: TlsProbeStage, outer: bool },
+}
+
+/// Result of auditing one TLS probe's bounded error-source chain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TlsSourceAudit {
+    /// Deterministic description of the inspected chain.
+    pub chain: String,
+    /// False when a nested status is disallowed or the chain is truncated.
+    pub admissible: bool,
+    /// True only when a typed `std::io::ErrorKind::BrokenPipe` was inspected.
+    pub broken_pipe: bool,
+}
+
+const TLS_AUDIT_SOURCES: usize = 8;
+
+fn tls_nested_status_allowed(code: tonic::Code) -> bool {
+    matches!(
+        code,
+        tonic::Code::Unavailable | tonic::Code::DeadlineExceeded | tonic::Code::Cancelled
+    )
+}
+
+fn tls_exposed_source<'a>(
+    error: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a (dyn std::error::Error + 'static)> {
+    // Preserve typed inner errors even if a wrapper's Error::source
+    // implementation does not expose its immediate contained error.
+    if let Some(error) = error.downcast_ref::<etcd_client::Error>() {
+        match error {
+            etcd_client::Error::GRpcStatus(status) => return Some(status),
+            etcd_client::Error::TransportError(transport) => return Some(transport),
+            etcd_client::Error::IoError(io) => return Some(io),
+            _ => {}
+        }
+    }
+    if let Some(error) = error.downcast_ref::<std::io::Error>()
+        && let Some(inner) = error.get_ref()
+    {
+        return Some(inner);
+    }
+    error.source()
+}
+
+/// Audit at most [`TLS_AUDIT_SOURCES`] links and record typed broken pipes.
+pub fn tls_source_audit(root: &(dyn std::error::Error + 'static)) -> TlsSourceAudit {
+    let mut next = tls_exposed_source(root);
+    let mut kinds = Vec::new();
+    let mut admissible = true;
+    let mut broken_pipe = false;
+    for _ in 0..TLS_AUDIT_SOURCES {
+        let Some(source) = next else {
+            break;
+        };
+        if let Some(status) = source.downcast_ref::<tonic::Status>() {
+            kinds.push(format!("status:{:?}", status.code()));
+            admissible &= tls_nested_status_allowed(status.code());
+        } else if source.downcast_ref::<etcd_client::Error>().is_some() {
+            kinds.push("etcd".to_owned());
+        } else if source.downcast_ref::<tonic::transport::Error>().is_some() {
+            kinds.push("transport".to_owned());
+        } else if let Some(error) = source.downcast_ref::<std::io::Error>() {
+            if error.kind() == io::ErrorKind::BrokenPipe {
+                broken_pipe = true;
+            }
+            kinds.push(format!("io:{:?}", error.kind()));
+        } else {
+            kinds.push("other".to_owned());
+        }
+        next = tls_exposed_source(source);
+    }
+    if next.is_some() {
+        kinds.push("truncated".to_owned());
+        // Do not claim the absence of a disallowed status beyond the bound.
+        admissible = false;
+    }
+    if kinds.is_empty() {
+        kinds.push("none".to_owned());
+    }
+    TlsSourceAudit {
+        chain: kinds.join(">"),
+        admissible,
+        broken_pipe,
+    }
+}
+
+pub fn tls_error_audit(error: &TlsFirstReadError) -> TlsSourceAudit {
+    use TlsFirstReadError as E;
+    match error {
+        E::Connect(error) => tls_source_audit(error),
+        E::FromChannel(error) | E::Range(error) => match error {
+            // The outer status is matched separately by the classifier.
+            etcd_client::Error::GRpcStatus(status) => tls_source_audit(status),
+            _ => tls_source_audit(error),
+        },
+        E::Config(_) | E::BadResponse(_) | E::Budget { .. } => TlsSourceAudit {
+            chain: "none".to_owned(),
+            admissible: true,
+            broken_pipe: false,
+        },
+    }
+}
+
+/// Print bounded TLS probe diagnostics, including the audited source chain.
+pub fn tls_diag(case: &str, side: &str, error: &TlsFirstReadError) {
+    use TlsFirstReadError as E;
+    let audit = tls_error_audit(error);
+    let (stage, variant, code, source, outer) = match error {
+        E::Config(label) => ("config", "config", label.clone(), "none", "na"),
+        E::Connect(err) => {
+            let source = if std::error::Error::source(err).is_some() {
+                "transport-source"
+            } else {
+                "transport"
+            };
+            ("connect", "transport", "none".to_owned(), source, "na")
+        }
+        E::FromChannel(err) => {
+            let (code, source) = match err {
+                etcd_client::Error::TransportError(_) => ("none".to_owned(), "transport"),
+                etcd_client::Error::IoError(e) => (format!("{:?}", e.kind()), "io"),
+                etcd_client::Error::GRpcStatus(status) => {
+                    (format!("{:?}", status.code()), "status")
+                }
+                _ => ("none".to_owned(), "other"),
+            };
+            ("from-channel", "etcd", code, source, "na")
+        }
+        E::Range(err) => {
+            let (code, source) = match err {
+                etcd_client::Error::TransportError(_) => ("none".to_owned(), "transport"),
+                etcd_client::Error::IoError(e) => (format!("{:?}", e.kind()), "io"),
+                etcd_client::Error::GRpcStatus(status) => {
+                    (format!("{:?}", status.code()), "status")
+                }
+                _ => ("none".to_owned(), "other"),
+            };
+            ("range", "etcd", code, source, "na")
+        }
+        E::BadResponse(code) => (
+            "response",
+            "bad-response",
+            format!("{code:?}"),
+            "none",
+            "na",
+        ),
+        E::Budget { stage, outer } => (
+            match stage {
+                TlsProbeStage::Connect => "connect",
+                TlsProbeStage::Range => "range",
+            },
+            "budget",
+            "none".to_owned(),
+            "none",
+            if *outer { "true" } else { "false" },
+        ),
+    };
+    println!(
+        "TLS probe {case} side={side} stage={stage} variant={variant} code={code} source={source} outer={outer} chain={} broken_pipe={}",
+        audit.chain, audit.broken_pipe
+    );
+}
+
+/// Classify one differential TLS negative.
+///
+/// `R06-tls-no-client` additionally requires independently observed
+/// server-side certificate rejection: without it no representation, including
+/// a direct first-Range `Unknown`, is admitted.
+pub fn tls_admitted_label(
+    case: &str,
+    error: &TlsFirstReadError,
+    certificate_rejection_observed: bool,
+) -> Option<&'static str> {
+    use TlsFirstReadError as E;
+    let audit = tls_error_audit(error);
+    if !audit.admissible {
+        return None;
+    }
+    let label = match error {
+        E::Config(_) | E::BadResponse(_) => None,
+        E::Connect(_) => Some("connect-stage"),
+        E::FromChannel(err) => match err {
+            etcd_client::Error::TransportError(_) | etcd_client::Error::IoError(_) => {
+                Some("from-channel-transport")
+            }
+            etcd_client::Error::GRpcStatus(status) => match status.code() {
+                tonic::Code::Unavailable => Some("from-channel-unavailable"),
+                tonic::Code::DeadlineExceeded => Some("from-channel-deadline"),
+                tonic::Code::Cancelled => Some("from-channel-cancelled"),
+                _ => None,
+            },
+            _ => None,
+        },
+        E::Range(err) => match err {
+            etcd_client::Error::TransportError(_) | etcd_client::Error::IoError(_) => {
+                Some("rpc-typed-transport")
+            }
+            etcd_client::Error::GRpcStatus(status) => match status.code() {
+                tonic::Code::Unavailable => Some("rpc-unavailable-first"),
+                tonic::Code::DeadlineExceeded => Some("rpc-deadline-first"),
+                tonic::Code::Cancelled => Some("rpc-cancelled-first"),
+                // Narrow amendment: only the no-client negative's direct
+                // first-Range `Unknown`, with a typed broken pipe in the
+                // bounded source chain and correlated server-side evidence.
+                tonic::Code::Unknown
+                    if case == "R06-tls-no-client"
+                        && audit.broken_pipe
+                        && certificate_rejection_observed =>
+                {
+                    Some("rpc-unknown-first-no-client")
+                }
+                // Preserved owner-approved untrusted-duplicate rule.
+                tonic::Code::Unknown if case == "R06-tls-untrusted" => {
+                    Some("rpc-unknown-first-untrusted")
+                }
+                _ => None,
+            },
+            _ => None,
+        },
+        E::Budget { stage, outer } => match (stage, outer) {
+            (_, true) => None,
+            (TlsProbeStage::Connect, false) => Some("connect-budget"),
+            (TlsProbeStage::Range, false) => Some("rpc-budget"),
+        },
+    };
+    if case == "R06-tls-no-client" && !certificate_rejection_observed {
+        return None;
+    }
+    label
 }
 
 async fn tls_probe_budget<F, T>(
@@ -781,6 +1012,167 @@ pub fn stale_desired_cas(
 }
 
 // ---------------------------------------------------------------------------
+// Bounded member stderr capture and R06 server-evidence correlation.
+// ---------------------------------------------------------------------------
+
+/// One structured etcd warning rejecting a loopback client without a cert.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CertificateRejectionEvidence {
+    pub remote_addr: String,
+    pub message: String,
+}
+
+const CLIENT_CERT_REJECTION_ERROR: &str = "tls: client didn't provide a certificate";
+const CLIENT_CERT_REJECTION_MESSAGES: [&str; 2] = [
+    "rejected connection",
+    "rejected connection on client endpoint",
+];
+
+/// Shared handle to one member run's bounded stderr bytes.
+#[derive(Clone, Default)]
+pub struct MemberStderrCapture {
+    state: Arc<Mutex<MemberStderrState>>,
+}
+
+#[derive(Default)]
+struct MemberStderrState {
+    bytes: Vec<u8>,
+    overflow: bool,
+}
+
+impl MemberStderrCapture {
+    fn append(&self, chunk: &[u8]) {
+        let mut state = self.state.lock().expect("member stderr capture lock");
+        if state.overflow {
+            return;
+        }
+        if state.bytes.len() + chunk.len() > MAX_CAPTURED_BYTES {
+            state.overflow = true;
+            return;
+        }
+        state.bytes.extend_from_slice(chunk);
+    }
+
+    fn snapshot(&self) -> (Vec<u8>, bool) {
+        let state = self.state.lock().expect("member stderr capture lock");
+        (state.bytes.clone(), state.overflow)
+    }
+
+    fn mark_overflow(&self) {
+        self.state
+            .lock()
+            .expect("member stderr capture lock")
+            .overflow = true;
+    }
+}
+
+/// Fixture-only position in one member run's captured stderr.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemberLogCursor {
+    pub member: usize,
+    pub run: u32,
+    pub offset: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemberLogError {
+    WrongMember,
+    StaleRun,
+    StaleCursor,
+    CaptureOverflow,
+}
+
+impl MemberLogError {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::WrongMember => "cursor member does not match the inspected member",
+            Self::StaleRun => "cursor belongs to a previous member run",
+            Self::StaleCursor => "cursor offset is beyond the captured bytes",
+            Self::CaptureOverflow => "member stderr capture overflowed",
+        }
+    }
+}
+
+/// Bytes appended to one live member run strictly after `cursor`.
+fn member_log_window(
+    capture: &MemberStderrCapture,
+    member: usize,
+    run: u32,
+    cursor: MemberLogCursor,
+) -> Result<Vec<u8>, MemberLogError> {
+    if cursor.member != member {
+        return Err(MemberLogError::WrongMember);
+    }
+    if cursor.run != run {
+        return Err(MemberLogError::StaleRun);
+    }
+    let (bytes, overflow) = capture.snapshot();
+    if overflow {
+        return Err(MemberLogError::CaptureOverflow);
+    }
+    if cursor.offset > bytes.len() {
+        return Err(MemberLogError::StaleCursor);
+    }
+    Ok(bytes[cursor.offset..].to_vec())
+}
+
+fn loopback_remote_addr(remote_addr: &str) -> bool {
+    let host = if let Some(rest) = remote_addr.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((host, _)) => host,
+            None => return false,
+        }
+    } else {
+        match remote_addr.rsplit_once(':') {
+            Some((host, port)) if !port.is_empty() => host,
+            _ => return false,
+        }
+    };
+    host == "127.0.0.1" || host == "::1"
+}
+
+fn parse_certificate_rejection_line(line: &str) -> Option<CertificateRejectionEvidence> {
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    if value.get("level")?.as_str()? != "warn" {
+        return None;
+    }
+    let message = value.get("msg")?.as_str()?;
+    if !CLIENT_CERT_REJECTION_MESSAGES.contains(&message) {
+        return None;
+    }
+    if value.get("error")?.as_str()? != CLIENT_CERT_REJECTION_ERROR {
+        return None;
+    }
+    let remote_addr = value.get("remote-addr")?.as_str()?;
+    if !loopback_remote_addr(remote_addr) {
+        return None;
+    }
+    Some(CertificateRejectionEvidence {
+        remote_addr: remote_addr.to_owned(),
+        message: message.to_owned(),
+    })
+}
+
+/// Find a complete structured certificate-rejection warning in appended bytes.
+///
+/// Only complete JSON lines are considered; incomplete trailing data is never
+/// evidence and generic transport errors never match.
+pub fn certificate_rejection_evidence(appended: &[u8]) -> Option<CertificateRejectionEvidence> {
+    for raw in appended.split_inclusive(|byte| *byte == b'\n') {
+        let Some(line) = raw.strip_suffix(b"\n") else {
+            continue;
+        };
+        let Ok(line) = std::str::from_utf8(line) else {
+            continue;
+        };
+        if let Some(evidence) = parse_certificate_rejection_line(line) {
+            return Some(evidence);
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
 // Owned multi-member fixture.
 // ---------------------------------------------------------------------------
 
@@ -792,6 +1184,7 @@ struct Member {
     child: Option<Child>,
     pid: Option<u32>,
     stderr_task: Option<JoinHandle<io::Result<(usize, bool)>>>,
+    stderr_capture: MemberStderrCapture,
     member_id: Option<u64>,
     last_reaped_pid: Option<u32>,
     run: u32,
@@ -855,6 +1248,7 @@ impl ClusterFixture {
                 child: None,
                 pid: None,
                 stderr_task: None,
+                stderr_capture: MemberStderrCapture::default(),
                 member_id: None,
                 last_reaped_pid: None,
                 run: 1,
@@ -949,8 +1343,12 @@ impl ClusterFixture {
         let pid = child.id().expect("child pid");
         assert!(pid > 0 && pid != std::process::id());
         member.pid = Some(pid);
+        // Each run owns a fresh bounded capture so a cursor can only ever
+        // inspect bytes appended by this live member run.
+        let capture = MemberStderrCapture::default();
+        member.stderr_capture = capture.clone();
         if let Some(stderr) = child.stderr.take() {
-            member.stderr_task = Some(tokio::spawn(drain_bounded(stderr)));
+            member.stderr_task = Some(tokio::spawn(drain_bounded_captured(stderr, capture)));
         }
         member.child = Some(child);
     }
@@ -1252,6 +1650,61 @@ impl ClusterFixture {
 
     pub fn client_port_at(&self, index: usize) -> u16 {
         self.client_port(index)
+    }
+
+    /// Capture position immediately before a raw probe against a live member.
+    pub fn member_log_cursor(&self, index: usize) -> MemberLogCursor {
+        let member = self.members.get(index).expect("known member");
+        assert!(
+            member.child.is_some(),
+            "member {} has no live child",
+            index + 1
+        );
+        let (bytes, overflow) = member.stderr_capture.snapshot();
+        assert!(!overflow, "member {} stderr capture overflowed", index + 1);
+        MemberLogCursor {
+            member: index,
+            run: member.run,
+            offset: bytes.len(),
+        }
+    }
+
+    /// Wait (bounded by the caller's deadline) for this live member run to log
+    /// a structured rejection of a loopback client that presented no cert.
+    pub async fn await_client_certificate_rejection(
+        &self,
+        cursor: MemberLogCursor,
+        deadline: tokio::time::Instant,
+    ) -> Result<CertificateRejectionEvidence, String> {
+        let member = self
+            .members
+            .get(cursor.member)
+            .ok_or_else(|| "cursor names an unknown member".to_owned())?;
+        if member.child.is_none() {
+            return Err("member is not live".to_owned());
+        }
+        if member.run != cursor.run {
+            return Err(MemberLogError::StaleRun.message().to_owned());
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err("deadline already exhausted".to_owned());
+        }
+        let evidence_deadline = deadline.min(now + LOG_EVIDENCE_BUDGET);
+        loop {
+            let appended =
+                member_log_window(&member.stderr_capture, cursor.member, member.run, cursor)
+                    .map_err(|error| error.message().to_owned())?;
+            if let Some(evidence) = certificate_rejection_evidence(&appended) {
+                return Ok(evidence);
+            }
+            let now = tokio::time::Instant::now();
+            if now >= evidence_deadline {
+                return Err("no complete correlated certificate-rejection warning".to_owned());
+            }
+            let remaining = evidence_deadline.saturating_duration_since(now);
+            tokio::time::sleep(remaining.min(LOG_POLL_INTERVAL)).await;
+        }
     }
 
     /// The agreed Raft leader id among all currently live members.
@@ -1915,7 +2368,29 @@ impl Drop for OwnedDrain {
     }
 }
 
-async fn drain_bounded<R>(mut reader: R) -> io::Result<(usize, bool)>
+async fn drain_bounded<R>(reader: R) -> io::Result<(usize, bool)>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    drain_into(reader, None).await
+}
+
+async fn drain_bounded_captured<R>(
+    reader: R,
+    capture: MemberStderrCapture,
+) -> io::Result<(usize, bool)>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    drain_into(reader, Some(&capture)).await
+}
+
+/// Drain a child pipe continuously while retaining at most
+/// [`MAX_CAPTURED_BYTES`] in the optional capture.
+async fn drain_into<R>(
+    mut reader: R,
+    capture: Option<&MemberStderrCapture>,
+) -> io::Result<(usize, bool)>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
@@ -1930,8 +2405,14 @@ where
         }
         if retained + read > MAX_CAPTURED_BYTES {
             overflow = true;
+            if let Some(capture) = capture {
+                capture.mark_overflow();
+            }
         } else {
             retained += read;
+            if let Some(capture) = capture {
+                capture.append(&buffer[..read]);
+            }
         }
     }
 }
@@ -2020,5 +2501,395 @@ mod tests {
             .await
             .expect("aborted drain must terminate");
         assert!(result.is_err(), "task must drop its owned witness");
+    }
+
+    // -----------------------------------------------------------------------
+    // Deterministic R06 oracle controls. These use constructed typed errors
+    // and captured etcd log bytes; none requires TLS or a real service.
+    // -----------------------------------------------------------------------
+
+    #[derive(Debug)]
+    struct NestedSource(Box<dyn std::error::Error + Send + Sync>);
+
+    impl std::fmt::Display for NestedSource {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("R06 test nested source")
+        }
+    }
+
+    impl std::error::Error for NestedSource {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(self.0.as_ref())
+        }
+    }
+
+    fn status_with_source(
+        code: tonic::Code,
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> tonic::Status {
+        let mut status = tonic::Status::new(code, "R06 test status");
+        status.set_source(Arc::new(source));
+        status
+    }
+
+    fn broken_pipe_source() -> NestedSource {
+        NestedSource(Box::new(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "R06 test broken pipe",
+        )))
+    }
+
+    fn broken_pipe_status() -> tonic::Status {
+        status_with_source(tonic::Code::Unknown, broken_pipe_source())
+    }
+
+    const REAL_REJECTION_LINE: &str = r#"{"level":"warn","ts":"2026-12-08T20:25:04.704902-0800","caller":"embed/config_logging.go:194","msg":"rejected connection on client endpoint","remote-addr":"127.0.0.1:39760","server-name":"","error":"tls: client didn't provide a certificate"}"#;
+
+    #[test]
+    fn tls_oracle_admits_only_correlated_no_client_broken_pipe() {
+        let error = TlsFirstReadError::Range(etcd_client::Error::GRpcStatus(broken_pipe_status()));
+        let audit = tls_error_audit(&error);
+        assert!(audit.admissible, "{}", audit.chain);
+        assert!(audit.broken_pipe, "{}", audit.chain);
+        assert!(audit.chain.contains("io:BrokenPipe"), "{}", audit.chain);
+        assert_eq!(
+            tls_admitted_label("R06-tls-no-client", &error, true),
+            Some("rpc-unknown-first-no-client")
+        );
+        // The same transport representation without server-side evidence is
+        // rejected, as is the representation in another TLS case.
+        assert_eq!(tls_admitted_label("R06-tls-no-client", &error, false), None);
+        for other in ["R06-tls-ca", "R06-tls-dns"] {
+            assert_eq!(tls_admitted_label(other, &error, true), None, "{other}");
+        }
+        // Preserved owner-approved untrusted-duplicate direct-Unknown rule.
+        assert_eq!(
+            tls_admitted_label("R06-tls-untrusted", &error, false),
+            Some("rpc-unknown-first-untrusted")
+        );
+    }
+
+    #[test]
+    fn tls_oracle_rejects_untyped_or_uncorroborated_unknown() {
+        // Direct first-Range Unknown with no typed broken pipe.
+        let plain = TlsFirstReadError::Range(etcd_client::Error::GRpcStatus(tonic::Status::new(
+            tonic::Code::Unknown,
+            "R06 test status",
+        )));
+        assert!(!tls_error_audit(&plain).broken_pipe);
+        assert_eq!(tls_admitted_label("R06-tls-no-client", &plain, true), None);
+
+        // The same typed representation at the from-channel stage.
+        let from_channel =
+            TlsFirstReadError::FromChannel(etcd_client::Error::GRpcStatus(broken_pipe_status()));
+        assert!(tls_error_audit(&from_channel).broken_pipe);
+        assert_eq!(
+            tls_admitted_label("R06-tls-no-client", &from_channel, true),
+            None
+        );
+
+        // Another typed I/O kind is not a broken pipe.
+        let reset = status_with_source(
+            tonic::Code::Unknown,
+            NestedSource(Box::new(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "R06 test reset",
+            ))),
+        );
+        let reset = TlsFirstReadError::Range(etcd_client::Error::GRpcStatus(reset));
+        assert!(!tls_error_audit(&reset).broken_pipe);
+        assert_eq!(tls_admitted_label("R06-tls-no-client", &reset, true), None);
+
+        // A connect-stage transport failure is likewise evidence-gated.
+        let transport = tonic::transport::Endpoint::from_shared("not a uri".to_owned())
+            .expect_err("invalid endpoint");
+        let connect = TlsFirstReadError::Connect(transport);
+        assert_eq!(
+            tls_admitted_label("R06-tls-no-client", &connect, true),
+            Some("connect-stage")
+        );
+        assert_eq!(
+            tls_admitted_label("R06-tls-no-client", &connect, false),
+            None
+        );
+        assert_eq!(
+            tls_admitted_label("R06-tls-ca", &connect, false),
+            Some("connect-stage")
+        );
+    }
+
+    #[test]
+    fn tls_oracle_retains_nested_status_and_truncation_rules() {
+        // A disallowed nested status blocks an otherwise qualifying chain.
+        let inner = status_with_source(tonic::Code::PermissionDenied, broken_pipe_source());
+        let disallowed = status_with_source(tonic::Code::Unknown, NestedSource(Box::new(inner)));
+        let disallowed = TlsFirstReadError::Range(etcd_client::Error::GRpcStatus(disallowed));
+        let audit = tls_error_audit(&disallowed);
+        assert!(audit.broken_pipe, "{}", audit.chain);
+        assert!(!audit.admissible, "{}", audit.chain);
+        assert!(
+            audit.chain.contains("status:PermissionDenied"),
+            "{}",
+            audit.chain
+        );
+        assert_eq!(
+            tls_admitted_label("R06-tls-no-client", &disallowed, true),
+            None
+        );
+
+        // A broken pipe beyond the audited bound is truncated, not evidence.
+        let mut tail: Box<dyn std::error::Error + Send + Sync> =
+            Box::new(io::Error::other("R06 test tail"));
+        for _ in 0..8 {
+            tail = Box::new(NestedSource(tail));
+        }
+        let io = io::Error::new(io::ErrorKind::BrokenPipe, NestedSource(tail));
+        let status = status_with_source(tonic::Code::Unknown, NestedSource(Box::new(io)));
+        let truncated = TlsFirstReadError::Range(etcd_client::Error::GRpcStatus(status));
+        let audit = tls_error_audit(&truncated);
+        assert!(audit.chain.ends_with(">truncated"), "{}", audit.chain);
+        assert!(!audit.admissible);
+        assert_eq!(
+            tls_admitted_label("R06-tls-no-client", &truncated, true),
+            None
+        );
+
+        // An over-eight plain chain remains truncated and inadmissible.
+        let mut tail: Box<dyn std::error::Error + Send + Sync> =
+            Box::new(tonic::Status::new(tonic::Code::Unavailable, "R06 test"));
+        for _ in 0..9 {
+            tail = Box::new(NestedSource(tail));
+        }
+        let audit = tls_source_audit(tail.as_ref());
+        assert!(audit.chain.ends_with(">truncated"), "{}", audit.chain);
+        assert!(!audit.admissible);
+    }
+
+    #[test]
+    fn tls_oracle_retains_admitted_status_codes_and_budgets() {
+        for code in [
+            tonic::Code::Unavailable,
+            tonic::Code::DeadlineExceeded,
+            tonic::Code::Cancelled,
+        ] {
+            let range = TlsFirstReadError::Range(etcd_client::Error::GRpcStatus(
+                tonic::Status::new(code, "R06 test"),
+            ));
+            let from_channel = TlsFirstReadError::FromChannel(etcd_client::Error::GRpcStatus(
+                tonic::Status::new(code, "R06 test"),
+            ));
+            assert!(tls_error_audit(&range).admissible, "{code:?}");
+            assert!(tls_error_audit(&from_channel).admissible, "{code:?}");
+            assert!(
+                tls_admitted_label("R06-tls-ca", &range, false).is_some(),
+                "{code:?}"
+            );
+            assert!(
+                tls_admitted_label("R06-tls-ca", &from_channel, false).is_some(),
+                "{code:?}"
+            );
+        }
+        for code in [
+            tonic::Code::PermissionDenied,
+            tonic::Code::DataLoss,
+            tonic::Code::InvalidArgument,
+        ] {
+            let nested = NestedSource(Box::new(tonic::Status::new(code, "R06 test")));
+            assert!(!tls_source_audit(&nested).admissible, "{code:?}");
+        }
+        for (stage, outer, expected) in [
+            (TlsProbeStage::Connect, false, Some("connect-budget")),
+            (TlsProbeStage::Range, false, Some("rpc-budget")),
+            (TlsProbeStage::Connect, true, None),
+            (TlsProbeStage::Range, true, None),
+        ] {
+            let error = TlsFirstReadError::Budget { stage, outer };
+            assert_eq!(
+                tls_admitted_label("R06-tls-no-client", &error, true),
+                expected
+            );
+            assert_eq!(tls_admitted_label("R06-tls-no-client", &error, false), None);
+        }
+    }
+
+    #[test]
+    fn member_tls_log_matches_pinned_structured_rejection() {
+        let mut line = REAL_REJECTION_LINE.as_bytes().to_vec();
+        line.push(b'\n');
+        let evidence = certificate_rejection_evidence(&line).expect("pinned warning");
+        assert_eq!(evidence.remote_addr, "127.0.0.1:39760");
+        assert_eq!(evidence.message, "rejected connection on client endpoint");
+
+        // The other pinned spelling and an IPv6 loopback peer are accepted.
+        let short = r#"{"level":"warn","msg":"rejected connection","remote-addr":"[::1]:4444","error":"tls: client didn't provide a certificate"}"#;
+        assert!(certificate_rejection_evidence(format!("{short}\n").as_bytes()).is_some());
+
+        // Only complete lines count, and later complete lines still match.
+        assert_eq!(
+            certificate_rejection_evidence(&line[..line.len() - 1]),
+            None
+        );
+        let mut trailing = line.clone();
+        trailing.extend_from_slice(br#"{"level":"warn""#);
+        assert!(certificate_rejection_evidence(&trailing).is_some());
+    }
+
+    #[test]
+    fn member_tls_log_rejects_generic_or_unrelated_evidence() {
+        let template = |level: &str, message: &str, addr: &str, error: &str| {
+            format!(
+                r#"{{"level":"{level}","msg":"{message}","remote-addr":"{addr}","error":"{error}"}}"#
+            )
+        };
+        for line in [
+            template(
+                "warn",
+                "rejected connection on client endpoint",
+                "127.0.0.1:1",
+                "EOF",
+            ),
+            template(
+                "warn",
+                "rejected connection on client endpoint",
+                "127.0.0.1:1",
+                "connection reset by peer",
+            ),
+            template(
+                "warn",
+                "rejected connection on client endpoint",
+                "127.0.0.1:1",
+                "i/o timeout",
+            ),
+            template(
+                "warn",
+                "rejected connection on client endpoint",
+                "127.0.0.1:1",
+                "tls: bad certificate",
+            ),
+            template(
+                "warn",
+                "rejected connection on client endpoint",
+                "127.0.0.1:1",
+                "tls: client didn't provide a certificate (unexpected suffix)",
+            ),
+            template(
+                "warn",
+                "rejected connection on peer endpoint",
+                "127.0.0.1:1",
+                "tls: client didn't provide a certificate",
+            ),
+            template(
+                "warn",
+                "rejected connection",
+                "10.1.2.3:5555",
+                "tls: client didn't provide a certificate",
+            ),
+            template(
+                "info",
+                "rejected connection",
+                "127.0.0.1:1",
+                "tls: client didn't provide a certificate",
+            ),
+        ] {
+            assert_eq!(
+                certificate_rejection_evidence(format!("{line}\n").as_bytes()),
+                None,
+                "{line}"
+            );
+        }
+        for raw in [
+            "tls: client didn't provide a certificate\n",
+            "rejected connection on client endpoint tls: client didn't provide a certificate\n",
+            r#"{"level":"warn","msg":"rejected connection on client endpoint","remote-addr":"127.0.0.1:1","error":"tls: client didn't provide a cert"#,
+            r#"not-json {"level":"warn","msg":"rejected connection"}"#,
+        ] {
+            assert_eq!(
+                certificate_rejection_evidence(raw.as_bytes()),
+                None,
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn member_tls_log_cursor_rejects_stale_runs_and_overflow() {
+        let mut line = REAL_REJECTION_LINE.as_bytes().to_vec();
+        line.push(b'\n');
+        let capture = MemberStderrCapture::default();
+        capture.append(&line);
+        let cursor = MemberLogCursor {
+            member: 0,
+            run: 3,
+            offset: 0,
+        };
+        assert_eq!(member_log_window(&capture, 0, 3, cursor), Ok(line.clone()));
+        assert_eq!(
+            member_log_window(&capture, 1, 3, cursor),
+            Err(MemberLogError::WrongMember)
+        );
+        assert_eq!(
+            member_log_window(&capture, 0, 4, cursor),
+            Err(MemberLogError::StaleRun)
+        );
+        let stale = MemberLogCursor {
+            member: 0,
+            run: 3,
+            offset: line.len() + 1,
+        };
+        assert_eq!(
+            member_log_window(&capture, 0, 3, stale),
+            Err(MemberLogError::StaleCursor)
+        );
+        // A cursor positioned after the rejection sees no new evidence bytes.
+        let after = MemberLogCursor {
+            member: 0,
+            run: 3,
+            offset: line.len(),
+        };
+        assert_eq!(member_log_window(&capture, 0, 3, after), Ok(Vec::new()));
+
+        let overflow = MemberStderrCapture::default();
+        overflow.append(&vec![b'x'; MAX_CAPTURED_BYTES + 1]);
+        assert_eq!(
+            member_log_window(
+                &overflow,
+                0,
+                1,
+                MemberLogCursor {
+                    member: 0,
+                    run: 1,
+                    offset: 0,
+                },
+            ),
+            Err(MemberLogError::CaptureOverflow)
+        );
+    }
+
+    #[tokio::test]
+    async fn member_tls_log_drain_retains_bounded_bytes() {
+        let line = REAL_REJECTION_LINE.as_bytes();
+        let capture = MemberStderrCapture::default();
+        let drained = drain_bounded_captured(line, capture.clone())
+            .await
+            .expect("drain");
+        assert_eq!(drained, (line.len(), false));
+        let (bytes, overflow) = capture.snapshot();
+        assert!(!overflow);
+        assert_eq!(bytes, line);
+
+        let big = vec![b'x'; MAX_CAPTURED_BYTES + 1];
+        let overflow_capture = MemberStderrCapture::default();
+        let drained = drain_bounded_captured(big.as_slice(), overflow_capture.clone())
+            .await
+            .expect("drain");
+        assert!(drained.1);
+        assert!(drained.0 <= MAX_CAPTURED_BYTES);
+        assert!(overflow_capture.snapshot().1);
+
+        // The non-capturing drain keeps its previous result shape.
+        assert_eq!(
+            drain_bounded(line).await.expect("drain"),
+            (line.len(), false)
+        );
     }
 }
