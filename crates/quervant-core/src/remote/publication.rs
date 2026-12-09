@@ -108,18 +108,22 @@ fn canonical_digest(digest: [u8; 32]) -> (String, ContentDigest) {
     (digest.to_hex(), digest)
 }
 
-/// The complete materialization budget for one decoded generation.
+/// The complete decoded materialization budget for one generation.
 ///
-/// This is the single admission rule shared by external preparation and remote
-/// materialization, so a candidate can never be uploaded under a budget that
-/// the corresponding read-back would reject. Every bound is checked against
-/// already-decoded values and no bulk bytes are retained or returned.
+/// This is the admission rule shared by external preparation and remote
+/// materialization. Every bound is checked against already-decoded values and no
+/// bulk bytes are retained or returned.
 ///
 /// Precedence is fixed and matches the historical read-back order: per-segment
 /// and aggregate snapshot bounds, the mutation-state sidecar bound, the checked
 /// temporary-disk total (segments plus manifest plus sidecar plus the local
 /// `CURRENT` size, refusing `u64` overflow), and finally the pinned-segment
 /// cache capacity.
+///
+/// This helper does **not** cover every read-back limit: the cache's per-object
+/// response ceiling and the capability-dependent no-range whole-object ceiling
+/// are transfer-path limits, so external preparation enforces them separately
+/// through [`validate_external_read_back_limits`] before the first PUT.
 pub(crate) fn validate_materialization_budget(
     manifest: &Manifest,
     manifest_length: u64,
@@ -168,15 +172,79 @@ pub(crate) fn validate_materialization_budget(
     Ok(())
 }
 
+/// External-only preparation admission context.
+///
+/// `range_read` is the store's advertised local capability observation, taken
+/// before any request. It is not discovered by a GET or HEAD probe.
+struct ExternalPreflight<'a> {
+    schema: &'a CodecSchema,
+    config: &'a RemoteConfig,
+    range_read: bool,
+}
+
+/// Enforce the read-back transfer limits that the shared decoded budget cannot
+/// express, before the first external PUT.
+///
+/// The verified segment cache rejects a segment longer than
+/// `cache.max_response_bytes`. Without range reads, the transfer path also
+/// rejects any whole-object GET longer than the aggregate response ceiling, so
+/// the manifest, the optional mutation-state sidecar and every segment must each
+/// fit that ceiling individually. Comparisons are inclusive at equality and are
+/// per object, never a sum of objects. With range reads advertised, large
+/// objects are transferred in bounded chunks and only the cache ceiling applies.
+fn validate_external_read_back_limits(
+    manifest: &Manifest,
+    manifest_length: u64,
+    config: &RemoteConfig,
+    range_read: bool,
+) -> IndexResult<()> {
+    let response_limit = config.cache().max_response_bytes;
+    for reference in &manifest.segments {
+        if reference.content_length > response_limit {
+            return Err(IndexError::ResourceLimit {
+                limit: response_limit,
+                requested: reference.content_length,
+            });
+        }
+    }
+    if range_read {
+        return Ok(());
+    }
+    let aggregate_limit = config.transfer().max_aggregate_response_bytes();
+    if manifest_length > aggregate_limit {
+        return Err(IndexError::ResourceLimit {
+            limit: aggregate_limit,
+            requested: manifest_length,
+        });
+    }
+    if let Some(reference) = &manifest.mutation_state
+        && reference.content_length > aggregate_limit
+    {
+        return Err(IndexError::ResourceLimit {
+            limit: aggregate_limit,
+            requested: reference.content_length,
+        });
+    }
+    for reference in &manifest.segments {
+        if reference.content_length > aggregate_limit {
+            return Err(IndexError::ResourceLimit {
+                limit: aggregate_limit,
+                requested: reference.content_length,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Capture the complete candidate inventory and validate it before any upload.
 ///
 /// The decoded manifest drives the inventory, so a malformed or unsupported
 /// manifest is rejected before any object is written. When the external
-/// `(expected_schema, config)` pair is supplied (external preparation) the
-/// manifest must bind exactly that codec schema and must pass the complete
-/// shared materialization budget before the candidate is returned. Standalone
-/// collection keeps only its historical aggregate segment-total admission and
-/// never acquires external publication rules.
+/// preflight context is supplied (external preparation) the manifest must bind
+/// exactly that codec schema and must pass both the shared decoded materialization
+/// budget and the external read-back transfer limits before the candidate is
+/// returned. Standalone collection keeps only its historical aggregate
+/// segment-total admission and never acquires external publication rules.
 fn preflight_candidate(
     directory: &dyn Directory,
     limits: &IndexLimits,
@@ -184,7 +252,7 @@ fn preflight_candidate(
     local_manifest_key: &StorageKey,
     manifest_descriptor: ContentDescriptor,
     remote_manifest_key: Option<StorageKey>,
-    external: Option<(&CodecSchema, &RemoteConfig)>,
+    external: Option<ExternalPreflight<'_>>,
 ) -> IndexResult<Candidate> {
     let manifest_bytes = support::read_verified(
         directory,
@@ -193,8 +261,8 @@ fn preflight_candidate(
         limits.max_manifest_bytes(),
     )?;
     let manifest = Manifest::decode(&manifest_bytes, limits.segment_limits())?;
-    if let Some((expected, _)) = external
-        && manifest.schema != *expected
+    if let Some(external) = &external
+        && manifest.schema != *external.schema
     {
         return Err(IndexError::SchemaMismatch {
             detail: "committed schema/analyzer bindings differ from the supplied schema and \
@@ -238,12 +306,24 @@ fn preflight_candidate(
 
     // Admission before any upload: external preparation applies the complete
     // shared materialization budget (segment/snapshot/sidecar/temporary-disk
-    // and cache capacity) so an over-budget candidate can never leave immutable
-    // remote objects; standalone collection keeps its historical aggregate
+    // and cache capacity) plus the transfer limits its mandatory read-back will
+    // enforce, so an over-budget candidate can never leave immutable remote
+    // objects; standalone collection keeps its historical aggregate
     // segment-total check.
-    match external {
-        Some((_, config)) => {
-            validate_materialization_budget(&manifest, manifest_descriptor.length, limits, config)?
+    match &external {
+        Some(external) => {
+            validate_materialization_budget(
+                &manifest,
+                manifest_descriptor.length,
+                limits,
+                external.config,
+            )?;
+            validate_external_read_back_limits(
+                &manifest,
+                manifest_descriptor.length,
+                external.config,
+                external.range_read,
+            )?;
         }
         None => {
             let _declared_total = support::bounded_segment_total(
@@ -288,7 +368,8 @@ pub(crate) fn collect_candidate(
 ///
 /// The manifest is addressed by generation plus digest, the manifest must bind
 /// exactly the supplied schema/analyzer registry, and the candidate must pass
-/// the complete materialization budget before the caller uploads anything.
+/// the complete materialization budget plus the capability-dependent read-back
+/// transfer limits before the caller uploads anything.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_external_candidate(
     directory: &dyn Directory,
@@ -299,6 +380,7 @@ pub(crate) fn collect_external_candidate(
     generation: u64,
     remote_manifest_key: StorageKey,
     manifest_descriptor: ContentDescriptor,
+    range_read: bool,
 ) -> IndexResult<Candidate> {
     let expected = support::expected_codec_schema(schema, registry)?;
     // The locked local workspace holds the manifest under its canonical
@@ -312,7 +394,11 @@ pub(crate) fn collect_external_candidate(
         &local_manifest_key,
         manifest_descriptor,
         Some(remote_manifest_key),
-        Some((&expected, config)),
+        Some(ExternalPreflight {
+            schema: &expected,
+            config,
+            range_read,
+        }),
     )
 }
 

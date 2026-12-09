@@ -2321,6 +2321,47 @@ fn local_fixture_sizes(config: &RemoteConfig) -> (u64, u64, u64) {
     (segments, sidecar, bytes.len() as u64)
 }
 
+/// Read the locally committed generation-1 manifest and return the declared
+/// per-segment lengths in order, the sidecar length and the manifest length.
+fn local_fixture_object_lengths(config: &RemoteConfig) -> (Vec<u64>, u64, u64) {
+    let workspace = only_external_workspace(config, "external-writer");
+    let bytes = std::fs::read(
+        workspace
+            .join("index")
+            .join("manifests")
+            .join("g-0000000000000001.manifest"),
+    )
+    .expect("locally committed manifest");
+    let manifest = decode_manifest(&bytes);
+    let segments = manifest
+        .segments
+        .iter()
+        .map(|reference| reference.content_length)
+        .collect();
+    let sidecar = manifest
+        .mutation_state
+        .as_ref()
+        .map_or(0, |reference| reference.content_length);
+    (segments, sidecar, bytes.len() as u64)
+}
+
+/// Establish a real writer fixture and return its literal object lengths.
+fn writer_fixture_object_lengths(
+    name: &str,
+    build: impl FnOnce(Arc<Probe>, RemoteConfig) -> ExternalPublicationWriter<Probe>,
+) -> (Vec<u64>, u64, u64) {
+    let store = probe();
+    let config = config(name);
+    let root = config.workspace_root().to_path_buf();
+    let mut writer = build(Arc::clone(&store), config.clone());
+    let prepared = expect_prepared(block_on(writer.prepare_commit()).expect("baseline prepare"));
+    assert_eq!(prepared.candidate().generation(), 1);
+    let sizes = local_fixture_object_lengths(&config);
+    writer.close().expect("close baseline writer");
+    let _ = std::fs::remove_dir_all(&root);
+    sizes
+}
+
 /// Establish the literal `(S, M, L, D)` fixture sizes with default limits.
 fn boundary_fixture(name: &str) -> (u64, u64, u64, u64) {
     let store = probe();
@@ -2529,6 +2570,477 @@ fn f1_exact_preparation_budget_reaches_prepared_after_read_back() {
     assert_eq!(query(&reader.snapshot(), "gamma"), vec!["c".to_owned()]);
     drop(reader);
 
+    assert_no_pointer_or_authority_write(&store, &prefix);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A deterministic single-segment fixture whose mutation-state sidecar is larger
+/// than its manifest, so a no-range sidecar ceiling can be tested independently.
+fn open_sidecar_heavy_writer(
+    store: Arc<Probe>,
+    config: RemoteConfig,
+) -> ExternalPublicationWriter<Probe> {
+    let mut writer = block_on(ExternalPublicationWriter::open_from_base(
+        Arc::clone(&store),
+        config,
+        schema(),
+        registry(),
+        IndexLimits::default(),
+        RemoteBaseGeneration::Empty,
+    ))
+    .expect("open empty sidecar-heavy writer");
+    for index in 0..256u32 {
+        writer
+            .insert(document(
+                &format!("doc-{index:03}"),
+                &format!("sidecar token {index}"),
+            ))
+            .expect("insert sidecar document");
+    }
+    assert_eq!(
+        writer
+            .flush()
+            .expect("flush the single sidecar-heavy segment")
+            .segments_flushed,
+        1,
+        "the sidecar-heavy fixture must have exactly one segment"
+    );
+    writer
+}
+
+/// A no-range transfer policy whose per-request and per-chunk bounds both fit
+/// exactly the supplied aggregate response ceiling.
+fn no_range_transfer(aggregate: u64) -> RemoteTransferConfig {
+    let transfer = RemoteTransferConfig::default()
+        .with_chunk_size(aggregate)
+        .with_range_threshold(aggregate)
+        .with_max_aggregate_response_bytes(aggregate)
+        .with_max_total_http_requests(16)
+        .with_max_concurrent_ranges(4)
+        .with_max_concurrent_segment_fills(4);
+    transfer.validate().expect("valid no-range transfer config");
+    transfer
+}
+
+fn no_range_probe() -> Arc<Probe> {
+    Arc::new(Probe::with_capabilities(
+        ObjectStoreCapabilities::IMMUTABLE_BASELINE.with_range_read(false),
+    ))
+}
+
+/// Prove one external preparation rejection happens before any remote operation.
+fn assert_no_range_preparation_rejection(
+    name: &str,
+    aggregate: u64,
+    expected_limit: u64,
+    expected_requested: u64,
+    expected_sizes: &(Vec<u64>, u64, u64),
+    build: impl FnOnce(Arc<Probe>, RemoteConfig) -> ExternalPublicationWriter<Probe>,
+) {
+    let config = config_with_prefix(
+        &RemoteKeyPrefix::parse(format!("d04f/{name}")).expect("prefix"),
+        name,
+    )
+    .with_transfer(no_range_transfer(aggregate));
+    let store = no_range_probe();
+    let prefix = config.prefix().clone();
+    let root = config.workspace_root().to_path_buf();
+    let sentinel = b"d04f-f1-no-range-authority-sentinel";
+    seed(store.fake(), &prefix, "authority/CURRENT", sentinel);
+    let mut writer = build(Arc::clone(&store), config.clone());
+    store.reset();
+    let error = block_on(writer.prepare_commit()).expect_err("over-ceiling object must fail");
+    assert!(
+        matches!(
+            error,
+            IndexError::ResourceLimit { limit, requested }
+                if limit == expected_limit && requested == expected_requested
+        ),
+        "{name}: expected ResourceLimit {{ limit: {expected_limit}, requested: \
+         {expected_requested} }}, got {error:?}"
+    );
+    assert_eq!(
+        store.puts(),
+        0,
+        "{name}: no immutable object may be uploaded"
+    );
+    assert_eq!(store.gets(), 0, "{name}: no remote object may be read");
+    assert_eq!(store.heads(), 0, "{name}: no remote HEAD may be issued");
+    assert_eq!(
+        store.deletes(),
+        0,
+        "{name}: external mode must never delete"
+    );
+    assert!(store.get_keys().is_empty(), "{name}: no GET key recorded");
+    assert!(store.put_keys().is_empty(), "{name}: no PUT key recorded");
+    assert_eq!(
+        raw(store.fake(), &prefix, "authority/CURRENT"),
+        sentinel,
+        "{name}: the authority pointer sentinel must be preserved"
+    );
+    assert!(
+        !exists(store.fake(), &prefix, "index/CURRENT"),
+        "{name}: no remote index pointer may be created"
+    );
+    assert_eq!(
+        &local_fixture_object_lengths(&config),
+        expected_sizes,
+        "{name}: the failed candidate is the same fixture"
+    );
+    assert_poisoned(&mut writer);
+    writer.close().expect("close poisoned writer");
+    assert_no_pointer_or_authority_write(&store, &prefix);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn f1_cache_response_limit_is_checked_before_the_first_put() {
+    let (segment_lengths, sidecar, manifest_length) =
+        writer_fixture_object_lengths("f1-response-fixture", |store, config| {
+            open_two_segment_writer(store, config, IndexLimits::default())
+        });
+    assert_eq!(segment_lengths.len(), 2, "fixture has two real segments");
+    let segments: u64 = segment_lengths.iter().sum();
+    let largest = *segment_lengths.iter().max().expect("largest segment");
+
+    // One byte below the largest declared segment in the verified cache's
+    // per-object response ceiling. All other bounds admit the candidate.
+    let response_config = config_with_prefix(
+        &RemoteKeyPrefix::parse("d04f/f1-response-short").expect("prefix"),
+        "f1-response-short",
+    )
+    .with_cache(CacheConfig::new(segments, 4, largest - 1));
+    let store = probe();
+    let prefix = response_config.prefix().clone();
+    let root = response_config.workspace_root().to_path_buf();
+    let sentinel = b"d04f-f1-response-authority-sentinel";
+    seed(store.fake(), &prefix, "authority/CURRENT", sentinel);
+    let mut writer = open_two_segment_writer(
+        Arc::clone(&store),
+        response_config.clone(),
+        IndexLimits::default(),
+    );
+    store.reset();
+    let error = block_on(writer.prepare_commit()).expect_err("over-response segment must fail");
+    assert!(
+        matches!(
+            error,
+            IndexError::ResourceLimit { limit, requested }
+                if limit == largest - 1 && requested == largest
+        ),
+        "expected the exact cache response bound, got {error:?}"
+    );
+    assert_eq!(store.puts(), 0, "no immutable object may be uploaded");
+    assert_eq!(store.gets(), 0, "no remote object may be read");
+    assert_eq!(store.heads(), 0, "no remote HEAD may be issued");
+    assert_eq!(store.deletes(), 0, "external mode must never delete");
+    assert_eq!(
+        raw(store.fake(), &prefix, "authority/CURRENT"),
+        sentinel,
+        "the authority pointer sentinel must be preserved"
+    );
+    assert!(
+        !exists(store.fake(), &prefix, "index/CURRENT"),
+        "no remote index pointer may be created"
+    );
+    assert_eq!(
+        local_fixture_object_lengths(&response_config),
+        (segment_lengths.clone(), sidecar, manifest_length),
+        "the failed candidate is the same fixture"
+    );
+    assert_poisoned(&mut writer);
+    writer.close().expect("close poisoned writer");
+    assert_no_pointer_or_authority_write(&store, &prefix);
+    let _ = std::fs::remove_dir_all(&root);
+
+    // Equality is admitted and still requires the exact independent read-back.
+    let exact_config = config_with_prefix(
+        &RemoteKeyPrefix::parse("d04f/f1-response-exact").expect("prefix"),
+        "f1-response-exact",
+    )
+    .with_cache(CacheConfig::new(segments, 4, largest));
+    let store = probe();
+    let prefix = exact_config.prefix().clone();
+    let root = exact_config.workspace_root().to_path_buf();
+    let mut writer = open_two_segment_writer(
+        Arc::clone(&store),
+        exact_config.clone(),
+        IndexLimits::default(),
+    );
+    store.reset();
+    let prepared =
+        expect_prepared(block_on(writer.prepare_commit()).expect("exact response limit passes"));
+    let manifest_key = literal_manifest_key(1, prepared.candidate().manifest().digest);
+    let manifest_bytes = raw(store.fake(), &prefix, &manifest_key);
+    assert_eq!(manifest_bytes.len() as u64, manifest_length);
+    let manifest = decode_manifest(&manifest_bytes);
+    let state = manifest.mutation_state.as_ref().expect("sidecar present");
+    let mut expected = vec![
+        physical(&prefix, &manifest_key).as_str().to_owned(),
+        physical(&prefix, &state.object_key).as_str().to_owned(),
+    ];
+    for reference in &manifest.segments {
+        expected.push(physical(&prefix, &reference.object_key).as_str().to_owned());
+    }
+    assert_eq!(
+        store.get_keys(),
+        expected,
+        "read-back must fetch the exact manifest, sidecar and segments"
+    );
+    assert_eq!(
+        store.puts(),
+        4,
+        "two segments, one sidecar and one manifest"
+    );
+    assert_no_pointer_or_authority_write(&store, &prefix);
+    writer.confirm_publication(&prepared).expect("confirm");
+    writer.close().expect("close writer");
+
+    let reader = block_on(ExternalGenerationReader::open_exact(
+        Arc::clone(&store),
+        exact_config.clone(),
+        schema(),
+        registry(),
+        IndexLimits::default(),
+        prepared.candidate().clone(),
+    ))
+    .expect("fresh exact reader");
+    assert_eq!(query(&reader.snapshot(), "alpha"), vec!["a".to_owned()]);
+    assert!(query(&reader.snapshot(), "beta").is_empty());
+    assert_eq!(query(&reader.snapshot(), "gamma"), vec!["c".to_owned()]);
+    drop(reader);
+    assert_no_pointer_or_authority_write(&store, &prefix);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn f1_no_range_per_object_limit_is_checked_before_the_first_put() {
+    let fixture = writer_fixture_object_lengths("f1-norange-fixture", |store, config| {
+        open_two_segment_writer(store, config, IndexLimits::default())
+    });
+    let (segment_lengths, sidecar, manifest_length) = fixture.clone();
+    let largest_segment = *segment_lengths.iter().max().expect("largest segment");
+    assert!(
+        manifest_length < largest_segment && sidecar < largest_segment,
+        "the segment fixture must exceed its metadata objects"
+    );
+
+    // One over the manifest's own whole-object ceiling.
+    assert_no_range_preparation_rejection(
+        "f1-norange-manifest",
+        manifest_length - 1,
+        manifest_length - 1,
+        manifest_length,
+        &fixture,
+        |store, config| open_two_segment_writer(store, config, IndexLimits::default()),
+    );
+
+    // One over the segment's own whole-object ceiling. The manifest and sidecar
+    // both fit the ceiling, so the segment is the first excess.
+    assert_no_range_preparation_rejection(
+        "f1-norange-segment",
+        largest_segment - 1,
+        largest_segment - 1,
+        largest_segment,
+        &fixture,
+        |store, config| open_two_segment_writer(store, config, IndexLimits::default()),
+    );
+
+    // One over the sidecar's own whole-object ceiling, using a deterministic
+    // single-segment fixture whose sidecar exceeds its manifest.
+    let sidecar_fixture =
+        writer_fixture_object_lengths("f1-norange-sidecar-fixture", |store, config| {
+            open_sidecar_heavy_writer(store, config)
+        });
+    let (sidecar_segments, sidecar_length, sidecar_manifest) = sidecar_fixture.clone();
+    assert_eq!(sidecar_segments.len(), 1, "sidecar fixture has one segment");
+    assert!(
+        sidecar_length > sidecar_manifest,
+        "the sidecar must exceed the manifest for this fixture"
+    );
+    assert_no_range_preparation_rejection(
+        "f1-norange-sidecar",
+        sidecar_length - 1,
+        sidecar_length - 1,
+        sidecar_length,
+        &sidecar_fixture,
+        open_sidecar_heavy_writer,
+    );
+}
+
+#[test]
+fn f1_no_range_exact_object_ceiling_is_admitted_after_read_back() {
+    let (segment_lengths, sidecar, manifest_length) =
+        writer_fixture_object_lengths("f1-norange-exact-fixture", |store, config| {
+            open_two_segment_writer(store, config, IndexLimits::default())
+        });
+    let aggregate = segment_lengths
+        .iter()
+        .copied()
+        .chain(std::iter::once(sidecar))
+        .chain(std::iter::once(manifest_length))
+        .max()
+        .expect("declared object lengths");
+    let config = config_with_prefix(
+        &RemoteKeyPrefix::parse("d04f/f1-norange-exact").expect("prefix"),
+        "f1-norange-exact",
+    )
+    .with_transfer(no_range_transfer(aggregate));
+    let store = no_range_probe();
+    let prefix = config.prefix().clone();
+    let root = config.workspace_root().to_path_buf();
+    let sentinel = b"d04f-f1-norange-exact-authority-sentinel";
+    seed(store.fake(), &prefix, "authority/CURRENT", sentinel);
+    let mut writer =
+        open_two_segment_writer(Arc::clone(&store), config.clone(), IndexLimits::default());
+    store.reset();
+    let prepared =
+        expect_prepared(block_on(writer.prepare_commit()).expect("exact no-range ceiling passes"));
+
+    let manifest_key = literal_manifest_key(1, prepared.candidate().manifest().digest);
+    let manifest_bytes = raw(store.fake(), &prefix, &manifest_key);
+    let manifest = decode_manifest(&manifest_bytes);
+    let state = manifest.mutation_state.as_ref().expect("sidecar present");
+    let mut expected = vec![
+        physical(&prefix, &manifest_key).as_str().to_owned(),
+        physical(&prefix, &state.object_key).as_str().to_owned(),
+    ];
+    for reference in &manifest.segments {
+        expected.push(physical(&prefix, &reference.object_key).as_str().to_owned());
+    }
+    assert_eq!(
+        store.get_keys(),
+        expected,
+        "read-back must fetch the exact manifest, sidecar and segments"
+    );
+    assert_eq!(
+        store.puts(),
+        4,
+        "two segments, one sidecar and one manifest"
+    );
+    assert_eq!(
+        raw(store.fake(), &prefix, "authority/CURRENT"),
+        sentinel,
+        "the authority pointer sentinel must be preserved"
+    );
+    assert!(!exists(store.fake(), &prefix, "index/CURRENT"));
+    writer.confirm_publication(&prepared).expect("confirm");
+    writer.close().expect("close writer");
+
+    // A fresh cold reader on the same no-range capability re-materializes the
+    // exact generation with equality-at-ceiling whole GETs.
+    let reader = block_on(ExternalGenerationReader::open_exact(
+        Arc::clone(&store),
+        config.clone(),
+        schema(),
+        registry(),
+        IndexLimits::default(),
+        prepared.candidate().clone(),
+    ))
+    .expect("fresh no-range exact reader");
+    assert_eq!(query(&reader.snapshot(), "alpha"), vec!["a".to_owned()]);
+    assert!(query(&reader.snapshot(), "beta").is_empty());
+    assert_eq!(query(&reader.snapshot(), "gamma"), vec!["c".to_owned()]);
+    drop(reader);
+    assert_no_pointer_or_authority_write(&store, &prefix);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn f1_range_capable_store_admits_over_aggregate_segment_in_bounded_chunks() {
+    let (segment_lengths, sidecar, manifest_length) =
+        writer_fixture_object_lengths("f1-range-fixture", |store, config| {
+            open_two_segment_writer(store, config, IndexLimits::default())
+        });
+    let largest_segment = *segment_lengths.iter().max().expect("largest segment");
+    // The aggregate response ceiling is one byte below the largest segment, so
+    // only bounded ranged chunks may transfer it.
+    let aggregate = largest_segment - 1;
+    let chunk = (aggregate / 4).max(1);
+    let transfer = RemoteTransferConfig::default()
+        .with_chunk_size(chunk)
+        .with_range_threshold(chunk)
+        .with_max_aggregate_response_bytes(aggregate)
+        .with_max_total_http_requests(32)
+        .with_max_concurrent_ranges(4)
+        .with_max_concurrent_segment_fills(4);
+    transfer.validate().expect("valid range transfer config");
+
+    let config = config_with_prefix(
+        &RemoteKeyPrefix::parse("d04f/f1-range-over-ceiling").expect("prefix"),
+        "f1-range-over-ceiling",
+    )
+    .with_transfer(transfer);
+    let store = probe();
+    let prefix = config.prefix().clone();
+    let root = config.workspace_root().to_path_buf();
+    let mut writer =
+        open_two_segment_writer(Arc::clone(&store), config.clone(), IndexLimits::default());
+    store.reset();
+    let prepared =
+        expect_prepared(block_on(writer.prepare_commit()).expect("ranged read-back passes"));
+
+    let manifest_key = literal_manifest_key(1, prepared.candidate().manifest().digest);
+    let manifest_bytes = raw(store.fake(), &prefix, &manifest_key);
+    let manifest = decode_manifest(&manifest_bytes);
+    let state = manifest.mutation_state.as_ref().expect("sidecar present");
+    let mut expected = vec![
+        physical(&prefix, &manifest_key).as_str().to_owned(),
+        physical(&prefix, &state.object_key).as_str().to_owned(),
+    ];
+    for reference in &manifest.segments {
+        expected.push(physical(&prefix, &reference.object_key).as_str().to_owned());
+    }
+    let mut observed = store.get_keys();
+    observed.sort();
+    observed.dedup();
+    let mut expected_sorted = expected;
+    expected_sorted.sort();
+    assert_eq!(
+        observed, expected_sorted,
+        "read-back must fetch the exact manifest, sidecar and segments"
+    );
+    assert_eq!(
+        store.puts(),
+        4,
+        "two segments, one sidecar and one manifest"
+    );
+
+    // The over-ceiling segment was transferred as multiple bounded ranges, not
+    // as one whole GET.
+    let over = manifest
+        .segments
+        .iter()
+        .find(|reference| reference.content_length > aggregate)
+        .expect("fixture has an over-ceiling segment");
+    let over_physical = physical(&prefix, &over.object_key).as_str().to_owned();
+    assert!(
+        store
+            .get_keys()
+            .iter()
+            .filter(|key| **key == over_physical)
+            .count()
+            >= 2,
+        "the over-ceiling segment must use bounded ranges"
+    );
+    assert!(sidecar > 0, "fixture has a real sidecar");
+    assert!(manifest_length > 0 && largest_segment > aggregate);
+    writer.confirm_publication(&prepared).expect("confirm");
+    writer.close().expect("close writer");
+
+    let reader = block_on(ExternalGenerationReader::open_exact(
+        Arc::clone(&store),
+        config.clone(),
+        schema(),
+        registry(),
+        IndexLimits::default(),
+        prepared.candidate().clone(),
+    ))
+    .expect("fresh ranged exact reader");
+    assert_eq!(query(&reader.snapshot(), "alpha"), vec!["a".to_owned()]);
+    assert!(query(&reader.snapshot(), "beta").is_empty());
+    assert_eq!(query(&reader.snapshot(), "gamma"), vec!["c".to_owned()]);
+    drop(reader);
     assert_no_pointer_or_authority_write(&store, &prefix);
     let _ = std::fs::remove_dir_all(&root);
 }

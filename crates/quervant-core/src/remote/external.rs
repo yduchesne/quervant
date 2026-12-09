@@ -19,8 +19,10 @@
 //! ```text
 //! open_from_base(Empty|Committed)  -> private local FsDirectory workspace
 //!   prepare_commit                 -> IndexWriter::commit (local CURRENT)
-//!                                  -> preflight candidate (schema/keys and the
-//!                                     complete disk/cache materialization budget)
+//!                                  -> preflight candidate (schema/keys, the
+//!                                     complete disk/cache materialization budget
+//!                                     and the capability-dependent read-back
+//!                                     transfer limits)
 //!                                  -> bounded per-object verified upload
 //!                                  -> bounded independent verification and
 //!                                     materialization of the exact candidate
@@ -398,9 +400,11 @@ pub(crate) async fn materialize_generation<S: ObjectStore + 'static>(
         None => None,
     };
 
-    // Checked complete admission before any dependency fetch. The same helper
-    // runs during external preparation before the first PUT, so an uploaded
-    // candidate can never exceed the budget its read-back enforces.
+    // Checked complete admission before any dependency fetch. The same decoded
+    // budget runs during external preparation before the first PUT; preparation
+    // additionally enforces the cache per-object response ceiling and, without
+    // range reads, the whole-object aggregate response ceiling that this
+    // read-back path also applies.
     publication::validate_materialization_budget(
         &manifest,
         manifest_descriptor.length,
@@ -862,6 +866,9 @@ impl<S: ObjectStore + 'static> ExternalPublicationWriter<S> {
         }
         let manifest_key = candidate.manifest_key()?;
         let directory = self.writer.directory().clone();
+        // The advertised capability is a local, read-only observation; it is
+        // never discovered through a GET or HEAD probe.
+        let range_read = self.store.capabilities().range_read;
         let inventory = publication::collect_external_candidate(
             directory.as_ref(),
             &self.limits,
@@ -871,6 +878,7 @@ impl<S: ObjectStore + 'static> ExternalPublicationWriter<S> {
             generation,
             manifest_key,
             candidate.manifest(),
+            range_read,
         )?;
         publication::upload_candidate(
             self.store.as_ref(),
