@@ -17,6 +17,13 @@
 //! transaction. It performs at most one strict create and never overwrites,
 //! repairs or deletes an existing authority object.
 //!
+//! D04-E adds `install_owner`, the trusted operational owner installation. It
+//! admits the exact latest durable grant through a fresh pinned catalog/control
+//! anchor and submits at most one exact-token replacement of the canonical QPUB
+//! pointer through an externally qualified `ConditionalObjectStore`. It reports
+//! observed ownership only: it never writes etcd, publishes a generation,
+//! enters or completes recovery, activates a writer or provides readiness.
+//!
 //! It deliberately does **not** grant writers, publish shards, verify manifests,
 //! start or stop data-plane work, or provide any query-readiness API. Node
 //! membership and reported readiness are typed observations, not attested
@@ -44,8 +51,8 @@ pub use types::{
     ConfirmOutcome, ControlError, ControlResult, ControlView, CoordinatorId, CoordinatorTick,
     DEFAULT_POLICY, Diagnostic, FailureDomain, FinishOutcome, Incarnation, LeaderObservation,
     LeadershipTerm, ManagedIndexView, NodeCapacity, NodeId, NodeMode, NodeProfile, NodeStatus,
-    NodeTick, NodeView, ObservedReader, PlacementPolicy, ReaderMode, ReaderPlacementView,
-    ReaderReport, ReportRequest, RoleMask, ShardPlacementView,
+    NodeTick, NodeView, ObservedReader, OwnershipInstallation, PlacementPolicy, ReaderMode,
+    ReaderPlacementView, ReaderReport, ReportRequest, RoleMask, ShardPlacementView,
 };
 
 #[cfg(test)]

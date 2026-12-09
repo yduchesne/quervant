@@ -7,8 +7,9 @@
 //! allocate grants, verify manifests, CAS the authority pointer, publish
 //! history, activate a writer, run retention/GC or prove durable recovery.
 //! Those operational responsibilities remain with D04-P1/P2 (initialization),
-//! D04-D (grants), D04-E/G2/H (authorized CAS and recovery) and D04-F/G1
-//! (candidate preparation and history).
+//! D04-D (grants), D04-E (owner-installation CAS and bounded reconciliation),
+//! D04-G2/H (generation publication and recovery) and D04-F/G1 (candidate
+//! preparation and history).
 //!
 //! The QPUB checksum protects persisted product metadata; it is not test
 //! certification and does not establish provider behavior, historical

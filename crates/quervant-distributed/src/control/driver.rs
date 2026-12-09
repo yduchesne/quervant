@@ -9,19 +9,19 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use crate::catalog::codec::{GrantAllocation, GrantRecord};
-use crate::catalog::store::grant_key;
+use crate::catalog::codec::{GrantAllocation, GrantRecord, RecoveryControl};
+use crate::catalog::store::{AllocationContext, grant_key};
 use crate::catalog::{
     EntryVersion, IndexId, LogicalShardId, OperationId, ProvisioningOperationId, RoutingTopology,
     SchemaVersion,
 };
 use crate::publication::{
-    GrantId, OwnerEpoch, PointerState, PublicationPointer, RecoveryGeneration, WriterGrant,
-    pointer_key,
+    GrantId, InstalledOwner, OwnerEpoch, PointerState, PublicationError, PublicationPointer,
+    RecoveryGeneration, Transition, WriterGrant, pointer_key,
 };
 use quervant_objectstore::{
     ConditionalObjectStore, ConditionalWriteError, ContentDescriptor, ObjectKey, ObjectStore,
-    ObjectStoreError, TransferLimits,
+    ObjectStoreError, ObjectVersion, TransferLimits,
 };
 
 use super::backend::{
@@ -39,8 +39,8 @@ use super::types::{
     AssignmentRevision, BeginOutcome, ChangeOutcome, ConfirmOutcome, ControlError, ControlResult,
     ControlView, CoordinatorId, CoordinatorTick, FinishOutcome, Incarnation, LeaderRecord,
     LeadershipTerm, LiveRecord, MAX_INDEXES, MAX_NODES, MAX_REPORTS, MAX_TOTAL_SHARDS,
-    ManagedRecord, NodeId, NodeMode, NodeProfile, NodeTick, PlacementPolicy, ReaderMode,
-    ReaderReport, ReportRequest, StateRecord, StoredReport, TermRecord, VERSION_CAP,
+    ManagedRecord, NodeId, NodeMode, NodeProfile, NodeTick, OwnershipInstallation, PlacementPolicy,
+    ReaderMode, ReaderReport, ReportRequest, StateRecord, StoredReport, TermRecord, VERSION_CAP,
 };
 
 const CONNECT_BUDGET: Duration = Duration::from_secs(3);
@@ -396,6 +396,170 @@ fn stored_writer_grant(
         routing,
     )
     .map_err(|_| ControlError::CorruptMetadata)
+}
+
+/// Map one pure pointer-transition failure to the closed control failure set.
+///
+/// A later installed owner epoch is a stale request; an equal-epoch owner
+/// conflict, a recovery/state mismatch or a structural inconsistency is an
+/// invalid authority record. Counters stay bounded limits.
+fn map_publication_installation(error: PublicationError) -> ControlError {
+    match error {
+        PublicationError::LimitExceeded | PublicationError::RecordTooLarge => {
+            ControlError::LimitExceeded
+        }
+        PublicationError::EpochNotIncreasing => ControlError::StaleAssignment,
+        _ => ControlError::InvalidAuthority,
+    }
+}
+
+/// One bounded versioned read of the canonical authority pointer.
+///
+/// Only `pointer_key(shard)` is read, with the approved 512-byte transfer limit
+/// and the caller's absolute deadline. The exact provider storage token is
+/// returned so a later conditional replacement is bound to those bytes.
+async fn read_authority_pointer<S: ConditionalObjectStore>(
+    objects: &S,
+    key: &ObjectKey,
+    shard: LogicalShardId,
+    limits: &TransferLimits,
+    deadline: Instant,
+) -> ControlResult<(PublicationPointer, ObjectVersion)> {
+    let observed = await_before(deadline, objects.read_versioned(key, limits)).await?;
+    match observed {
+        Ok(versioned) => {
+            if versioned.bytes.len() as u64 > limits.max_bytes {
+                return Err(ControlError::InvalidAuthority);
+            }
+            let pointer = PublicationPointer::decode(&versioned.bytes, shard)
+                .map_err(|_| ControlError::InvalidAuthority)?;
+            Ok((pointer, versioned.version))
+        }
+        Err(error) => Err(map_object_error(error)),
+    }
+}
+
+/// Validate the exact latest durable writer grant for one installation request.
+///
+/// Admission is taken only from the fresh pinned catalog/control snapshot and
+/// the pinned catalog allocation context. The request's `grant_id` selects the
+/// durable record; possessing the identity is never authorization. A record
+/// that is not the exact latest grant, or that no longer matches the current
+/// desired writer, frozen schema/routing binding or generation-1 `NORMAL`
+/// recovery gate, fails before any provider submission.
+fn installation_owner(
+    snapshot: &Snapshot,
+    context: &AllocationContext,
+    shard: LogicalShardId,
+    grant_id: GrantId,
+    generation: RecoveryGeneration,
+) -> ControlResult<InstalledOwner> {
+    // The pointer and both durable domains are scoped to one recovery
+    // generation. D04-H owns every noninitial gate; this operation admits only
+    // the exact unleased generation-1 NORMAL record.
+    if context.allocation.recovery_generation != generation.get()
+        || context.recovery.effective_generation != generation.get()
+        || context.recovery != RecoveryControl::initial(shard)
+    {
+        return Err(ControlError::InvalidAuthority);
+    }
+
+    // Exact desired writer: managed binding, writer row and live identity.
+    let managed = snapshot
+        .state
+        .managed(shard.index())
+        .ok_or(ControlError::StaleAssignment)?;
+    if !snapshot.catalog_current(managed) {
+        return Err(ControlError::StaleAssignment);
+    }
+    let shard_record = managed
+        .shards
+        .iter()
+        .find(|record| record.shard_number == shard.shard())
+        .ok_or(ControlError::StaleAssignment)?;
+    let writer = shard_record
+        .writer
+        .as_ref()
+        .ok_or(ControlError::StaleAssignment)?;
+    if !snapshot.eligible(writer.node_id, true)
+        || snapshot.epoch(writer.node_id) != Some(writer.incarnation)
+    {
+        return Err(ControlError::StaleAssignment);
+    }
+    let live = snapshot
+        .live(writer.node_id)
+        .ok_or(ControlError::StaleAssignment)?;
+    if live.incarnation != writer.incarnation {
+        return Err(ControlError::StaleAssignment);
+    }
+
+    // Exactly one populated latest allocation whose decoded grant identity and
+    // high-water epoch agree with the durable encoded record.
+    let high = allocation_high_epoch(&context.allocation)?;
+    let latest = match (high, context.allocation.grant.as_ref()) {
+        (Some(high), Some(record)) => stored_writer_grant(shard, generation, high, record)?,
+        (None, None) => return Err(ControlError::MissingAuthority),
+        _ => return Err(ControlError::CorruptMetadata),
+    };
+    // The complete `(shard, grant_id)` must equal the request. A superseded id
+    // is stale regardless of how freshly the storage token was observed.
+    if latest.shard() != shard || latest.grant_id() != grant_id {
+        return Err(ControlError::StaleAssignment);
+    }
+    // The latest grant must still describe the exact current desired writer and
+    // the frozen catalog schema/routing binding.
+    if latest.node_id() != writer.node_id
+        || latest.incarnation() != writer.incarnation
+        || latest.assignment_revision() != writer.assignment_rev
+        || latest.schema_version() != context.binding.schema_version
+        || latest.schema_sha() != &context.binding.schema_sha
+        || latest.routing() != context.binding.routing
+    {
+        return Err(ControlError::StaleAssignment);
+    }
+
+    InstalledOwner::new(
+        latest.node_id(),
+        latest.incarnation(),
+        latest.epoch(),
+        latest.grant_id(),
+        generation,
+    )
+    .map_err(|_| ControlError::CorruptMetadata)
+}
+
+/// The confirmed provider characterization of one submitted compare-and-swap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CasOutcome {
+    /// The provider returned success for the exact submitted token.
+    Applied,
+    /// The provider definitively did not apply the replacement.
+    Conflict,
+    /// The replacement may or may not have been applied.
+    Unknown,
+}
+
+/// Map a pure encode failure from an already-validated proposal.
+fn map_publication_encode(error: PublicationError) -> ControlError {
+    match error {
+        PublicationError::LimitExceeded | PublicationError::RecordTooLarge => {
+            ControlError::LimitExceeded
+        }
+        _ => ControlError::InvalidAuthority,
+    }
+}
+
+/// One in-flight installation observation carried into bounded reconciliation.
+struct InstallationAttempt<'a, S: ConditionalObjectStore> {
+    objects: &'a S,
+    key: &'a ObjectKey,
+    limits: &'a TransferLimits,
+    shard: LogicalShardId,
+    grant_id: GrantId,
+    generation: RecoveryGeneration,
+    proposed: InstalledOwner,
+    proposed_pointer: PublicationPointer,
+    base: PublicationPointer,
 }
 
 // ---------------------------------------------------------------------------
@@ -1671,6 +1835,288 @@ impl<C: Connector> CoordinatorDriver<C> {
         }
     }
 
+    // -- operational owner installation (D04-E) ----------------------------
+
+    /// Install the exact latest durable grant as the shard's pointer owner.
+    ///
+    /// The operation reads only the canonical QPUB pointer through the supplied
+    /// qualified `ConditionalObjectStore`, takes a fresh pinned catalog/control
+    /// anchor, and admits only the exact latest durable grant for the current
+    /// desired writer, incarnation, assignment revision and frozen schema/
+    /// routing binding under the unleased generation-1 `NORMAL` gate. It then
+    /// submits at most one exact-token compare-and-swap on the originally
+    /// observed storage token. A conflict or unknown outcome permits only one
+    /// bounded read-only reconciliation; a later explicit invocation starts
+    /// again from a fresh token. No path creates, deletes, blindly overwrites,
+    /// writes an etcd record or publishes a generation.
+    pub async fn install_owner<S: ConditionalObjectStore>(
+        &mut self,
+        shard: LogicalShardId,
+        grant_id: GrantId,
+        objects: &S,
+    ) -> ControlResult<OwnershipInstallation> {
+        let deadline = operation_deadline()?;
+        let Some(session) = self.session.take() else {
+            return Err(ControlError::NotLeader);
+        };
+        let result = self
+            .install_owner_inner(&session, shard, grant_id, objects, deadline)
+            .await;
+        self.finish_allocation_typed(session, deadline, result)
+            .await
+    }
+
+    async fn install_owner_inner<S: ConditionalObjectStore>(
+        &self,
+        session: &CoordinatorSession,
+        shard: LogicalShardId,
+        grant_id: GrantId,
+        objects: &S,
+        deadline: Instant,
+    ) -> ControlResult<OwnershipInstallation> {
+        let deadline = bounded(deadline, session.valid_until);
+        if Instant::now() >= session.valid_until {
+            return Err(ControlError::LeaseLost);
+        }
+        // An unqualified adapter is rejected before any provider I/O.
+        if !objects.capabilities().conditional_versioned_update {
+            return Err(ControlError::Unavailable);
+        }
+        let key = pointer_key(shard).map_err(|_| ControlError::InvalidAuthority)?;
+        let limits = TransferLimits::new(POINTER_READ_LIMIT_BYTES);
+        // One coherent versioned read binds every later replacement to exactly
+        // these bytes and this provider token.
+        let (pointer, version) =
+            read_authority_pointer(objects, &key, shard, &limits, deadline).await?;
+        let generation = pointer.recovery_generation();
+        // D04-H owns every other generation. A recovering/closed pointer or a
+        // future recovery generation is inadmissible without a write.
+        if pointer.state() != PointerState::Normal || generation.get() != 1 {
+            return Err(ControlError::InvalidAuthority);
+        }
+
+        let proposed = self
+            .installation_admission(session, shard, grant_id, generation, deadline)
+            .await?;
+
+        // Cross-store floor and equal-epoch consistency with any installed
+        // owner. A higher allocated but uninstalled epoch is normal.
+        if let Some(installed) = pointer.owner() {
+            if installed.epoch().get() > proposed.epoch().get() {
+                return Err(ControlError::InvalidAuthority);
+            }
+            if installed.epoch() == proposed.epoch()
+                && (installed.node_id() != proposed.node_id()
+                    || installed.incarnation() != proposed.incarnation()
+                    || installed.grant_id() != proposed.grant_id())
+            {
+                return Err(ControlError::InvalidAuthority);
+            }
+        }
+
+        // The pure transition decides replay versus successor and rejects a
+        // stale or conflicting owner without mutating anything.
+        let transition = pointer
+            .install_owner(pointer.revision(), shard, generation, proposed)
+            .map_err(map_publication_installation)?;
+        let next = match transition {
+            Transition::Unchanged => {
+                return Ok(OwnershipInstallation::observed(
+                    proposed,
+                    pointer.revision(),
+                ));
+            }
+            Transition::Changed(next) => next,
+        };
+        let bytes = next.encode().map_err(map_publication_encode)?;
+        let descriptor = ContentDescriptor::of(&bytes);
+
+        // Re-check the absolute deadline and the local bounded leader proof
+        // immediately before the single submission.
+        let submit_deadline = bounded(deadline, session.valid_until);
+        if Instant::now() >= session.valid_until {
+            return Err(ControlError::LeaseLost);
+        }
+        check_deadline(submit_deadline)?;
+        let submitted = await_before(
+            submit_deadline,
+            objects.compare_and_swap(&key, &version, &descriptor, &bytes, &limits),
+        )
+        .await;
+        let outcome = match submitted {
+            Ok(Ok(())) => CasOutcome::Applied,
+            Ok(Err(ConditionalWriteError::Conflict)) => CasOutcome::Conflict,
+            // A definitive preapplication rejection was never applied.
+            Ok(Err(ConditionalWriteError::Rejected(error))) => {
+                return Err(map_object_error(error));
+            }
+            Ok(Err(ConditionalWriteError::OutcomeUnknown(_))) => CasOutcome::Unknown,
+            // A deadline after possible submission is never a definite abort.
+            Err(ControlError::Deadline) => CasOutcome::Unknown,
+            Err(error) => return Err(error),
+        };
+        let attempt = InstallationAttempt {
+            objects,
+            key: &key,
+            limits: &limits,
+            shard,
+            grant_id,
+            generation,
+            proposed,
+            proposed_pointer: next,
+            base: pointer,
+        };
+        self.reconcile_installation(session, deadline, &attempt, outcome)
+            .await
+    }
+
+    /// Take one fresh pinned admission for the exact requested grant.
+    async fn installation_admission(
+        &self,
+        session: &CoordinatorSession,
+        shard: LogicalShardId,
+        grant_id: GrantId,
+        generation: RecoveryGeneration,
+        deadline: Instant,
+    ) -> ControlResult<InstalledOwner> {
+        let deadline = bounded(deadline, session.valid_until);
+        if Instant::now() >= deadline {
+            return Err(ControlError::Deadline);
+        }
+        let (mut store, snapshot) = self
+            .prepare_admin(session, deadline, Some(shard.index()), None)
+            .await?;
+        let context = store.allocation_context(deadline, &snapshot, shard).await?;
+        installation_owner(&snapshot, &context, shard, grant_id, generation)
+    }
+
+    /// One bounded read-only reconciliation after a submitted replacement.
+    ///
+    /// Only the pointer is re-read. Exact requested ownership is confirmed as
+    /// observed ownership only after one fresh pinned admission; a higher owner
+    /// makes the request stale, and an unchanged or unreadable image never
+    /// proves nonapplication for an unknown outcome. No second CAS, token
+    /// refresh, create, replacement `put` or delete is performed here.
+    async fn reconcile_installation<S: ConditionalObjectStore>(
+        &self,
+        session: &CoordinatorSession,
+        deadline: Instant,
+        attempt: &InstallationAttempt<'_, S>,
+        outcome: CasOutcome,
+    ) -> ControlResult<OwnershipInstallation> {
+        if outcome == CasOutcome::Applied {
+            // A provider-confirmed replacement is durable even if the bounded
+            // observation cannot complete. Re-read only to report the exact
+            // observed revision and to re-check current admission.
+            if Instant::now() < bounded(deadline, session.valid_until) {
+                match read_authority_pointer(
+                    attempt.objects,
+                    attempt.key,
+                    attempt.shard,
+                    attempt.limits,
+                    deadline,
+                )
+                .await
+                {
+                    Ok((observed, _)) if observed.owner() == Some(attempt.proposed) => {
+                        if self
+                            .confirm_installation(session, attempt, deadline)
+                            .await
+                            .is_ok()
+                        {
+                            return Ok(OwnershipInstallation::observed(
+                                attempt.proposed,
+                                observed.revision(),
+                            ));
+                        }
+                    }
+                    Ok((observed, _)) => {
+                        if let Some(installed) = observed.owner() {
+                            if installed.epoch().get() > attempt.proposed.epoch().get() {
+                                return Err(ControlError::StaleAssignment);
+                            }
+                            return Err(ControlError::InvalidAuthority);
+                        }
+                        if observed != attempt.base {
+                            return Err(ControlError::InvalidAuthority);
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+            return Ok(OwnershipInstallation::observed(
+                attempt.proposed,
+                attempt.proposed_pointer.revision(),
+            ));
+        }
+
+        // No confirmed application: at most one bounded pointer read, and never
+        // attribute the installation to any particular attempt.
+        if Instant::now() >= bounded(deadline, session.valid_until) {
+            return Err(ControlError::AmbiguousWrite);
+        }
+        let observed = match read_authority_pointer(
+            attempt.objects,
+            attempt.key,
+            attempt.shard,
+            attempt.limits,
+            deadline,
+        )
+        .await
+        {
+            Ok((observed, _)) => observed,
+            Err(_) => return Err(ControlError::AmbiguousWrite),
+        };
+
+        if observed == attempt.base {
+            return match outcome {
+                CasOutcome::Conflict => Err(ControlError::Conflict),
+                _ => Err(ControlError::AmbiguousWrite),
+            };
+        }
+        if observed.owner() == Some(attempt.proposed) {
+            let now = Instant::now();
+            if now >= deadline || now >= session.valid_until {
+                return Err(ControlError::AmbiguousWrite);
+            }
+            if self
+                .confirm_installation(session, attempt, deadline)
+                .await
+                .is_err()
+            {
+                return Err(ControlError::AmbiguousWrite);
+            }
+            return Ok(OwnershipInstallation::observed(
+                attempt.proposed,
+                observed.revision(),
+            ));
+        }
+        match observed.owner() {
+            Some(installed) if installed.epoch().get() > attempt.proposed.epoch().get() => {
+                Err(ControlError::StaleAssignment)
+            }
+            _ => Err(ControlError::InvalidAuthority),
+        }
+    }
+
+    /// One fresh pinned admission plus local leader proof for confirmation.
+    async fn confirm_installation<S: ConditionalObjectStore>(
+        &self,
+        session: &CoordinatorSession,
+        attempt: &InstallationAttempt<'_, S>,
+        deadline: Instant,
+    ) -> ControlResult<()> {
+        self.installation_admission(
+            session,
+            attempt.shard,
+            attempt.grant_id,
+            attempt.generation,
+            deadline,
+        )
+        .await
+        .map(|_| ())
+    }
+
     /// Explicitly resign the current leadership.
     pub async fn resign(&mut self) -> ControlResult<ChangeOutcome> {
         let deadline = operation_deadline()?;
@@ -2519,6 +2965,22 @@ impl Coordinator {
         objects: &S,
     ) -> ControlResult<WriterGrant> {
         self.driver.allocate_writer_grant(shard, objects).await
+    }
+
+    /// Install the exact latest durable grant as the shard's pointer owner.
+    ///
+    /// The operation reads the canonical QPUB pointer through the supplied
+    /// externally qualified `ConditionalObjectStore`, re-establishes fresh
+    /// pinned admission and submits at most one exact-token compare-and-swap.
+    /// It never creates or deletes authority, writes etcd, publishes a
+    /// generation or grants data-plane activation.
+    pub async fn install_owner<S: ConditionalObjectStore>(
+        &mut self,
+        shard: LogicalShardId,
+        grant_id: GrantId,
+        objects: &S,
+    ) -> ControlResult<OwnershipInstallation> {
+        self.driver.install_owner(shard, grant_id, objects).await
     }
 
     /// Resign leadership.
