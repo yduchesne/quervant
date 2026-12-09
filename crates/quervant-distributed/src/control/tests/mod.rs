@@ -21,7 +21,7 @@ use crate::catalog::{
 };
 
 use super::backend::{
-    Connector, ControlBackend, ControlCompare, ControlTxn, ControlWrite, LeaseReply,
+    Connector, ControlBackend, ControlCompare, ControlTxn, ControlWrite, GrantTxn, LeaseReply,
     MAX_CONTROL_COMPARES, ProvisioningTxn, checked_kv_header, epoch_key, leader_key, live_key,
     state_key, term_key, validate_lease_reply,
 };
@@ -383,12 +383,14 @@ enum ScriptInvocation {
     Range(RangeSpec),
     Txn(ControlTxn),
     Provisioning(ProvisioningTxn),
+    GrantTxn(GrantTxn),
     Grant(i64),
     Renew(i64),
     AnyConnect,
     AnyRange,
     AnyTxn,
     AnyProvisioningTxn,
+    AnyGrantTxn,
     AnyGrant,
     AnyRenew,
 }
@@ -401,6 +403,7 @@ impl ScriptInvocation {
                 | Self::Range(_)
                 | Self::Txn(_)
                 | Self::Provisioning(_)
+                | Self::GrantTxn(_)
                 | Self::Grant(_)
                 | Self::Renew(_)
         )
@@ -412,6 +415,7 @@ impl ScriptInvocation {
             | (Self::AnyRange, Self::Range(_))
             | (Self::AnyTxn, Self::Txn(_))
             | (Self::AnyProvisioningTxn, Self::Provisioning(_))
+            | (Self::AnyGrantTxn, Self::GrantTxn(_))
             | (Self::AnyGrant, Self::Grant(_))
             | (Self::AnyRenew, Self::Renew(_)) => true,
             (expected, actual) => expected == actual,
@@ -525,8 +529,16 @@ enum Call {
     Range,
     Txn(ControlTxn),
     Provisioning(ProvisioningTxn),
+    GrantTxn(GrantTxn),
     Grant(i64),
     Renew(i64),
+}
+
+/// Which admitted transaction route produced one fake submission.
+enum TxnRoute {
+    Control,
+    Provisioning(ProvisioningTxn),
+    Grant(GrantTxn),
 }
 
 type Image = (i64, BTreeMap<Vec<u8>, KvPair>);
@@ -626,22 +638,25 @@ impl Kv for FakeBackend {
 }
 
 impl FakeBackend {
-    /// Shared submission path for both admitted transaction routes. The
-    /// `provisioning` marker changes only the recorded route/invocation; the
-    /// independent MVCC model applies the same exact comparisons and writes.
+    /// Shared submission path for the three admitted transaction routes. The
+    /// route marker changes only the recorded call/invocation; the independent
+    /// MVCC model applies the same exact comparisons and writes.
     fn run_txn<'a>(
         &'a mut self,
         spec: ControlTxn,
-        provisioning: Option<ProvisioningTxn>,
+        route: TxnRoute,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<TxnReply, KvFailure>> + Send + 'a>>
     {
-        let call = match &provisioning {
-            Some(spec) => Call::Provisioning(spec.clone()),
-            None => Call::Txn(spec.clone()),
-        };
-        let invocation = match &provisioning {
-            Some(spec) => ScriptInvocation::Provisioning(spec.clone()),
-            None => ScriptInvocation::Txn(spec.clone()),
+        let (call, invocation) = match &route {
+            TxnRoute::Control => (Call::Txn(spec.clone()), ScriptInvocation::Txn(spec.clone())),
+            TxnRoute::Provisioning(spec) => (
+                Call::Provisioning(spec.clone()),
+                ScriptInvocation::Provisioning(spec.clone()),
+            ),
+            TxnRoute::Grant(spec) => (
+                Call::GrantTxn(spec.clone()),
+                ScriptInvocation::GrantTxn(spec.clone()),
+            ),
         };
         Box::pin(async move {
             self.calls.lock().unwrap().push(call);
@@ -744,7 +759,7 @@ impl ControlBackend for FakeBackend {
             .lock()
             .unwrap()
             .push(ScriptInvocation::Txn(spec.clone()));
-        self.run_txn(spec, None)
+        self.run_txn(spec, TxnRoute::Control)
     }
 
     fn provisioning_txn<'a>(
@@ -763,7 +778,26 @@ impl ControlBackend for FakeBackend {
             compares: spec.compares.clone(),
             writes: spec.writes.clone(),
         };
-        self.run_txn(wire, Some(spec))
+        self.run_txn(wire, TxnRoute::Provisioning(spec))
+    }
+
+    fn grant_txn<'a>(
+        &'a mut self,
+        spec: GrantTxn,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<TxnReply, KvFailure>> + Send + 'a>>
+    {
+        if spec.validate().is_err() {
+            return Box::pin(async { Err(KvFailure::InvalidResponse) });
+        }
+        self.invocations
+            .lock()
+            .unwrap()
+            .push(ScriptInvocation::GrantTxn(spec.clone()));
+        let wire = ControlTxn {
+            compares: spec.compares.clone(),
+            writes: spec.writes.clone(),
+        };
+        self.run_txn(wire, TxnRoute::Grant(spec))
     }
 
     fn grant_lease<'a>(
@@ -913,6 +947,13 @@ impl FakeConnector {
         self.calls()
             .iter()
             .filter(|call| matches!(call, Call::Txn(_)))
+            .count()
+    }
+
+    fn grant_txn_calls(&self) -> usize {
+        self.calls()
+            .iter()
+            .filter(|call| matches!(call, Call::GrantTxn(_)))
             .count()
     }
 
@@ -2596,4 +2637,5 @@ mod transactions;
 // D04-P1 — provisioning lifecycle fixtures.
 // ===========================================================================
 
+mod allocation;
 mod provisioning;

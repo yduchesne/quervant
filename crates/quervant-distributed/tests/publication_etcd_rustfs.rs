@@ -28,8 +28,9 @@ use quervant_distributed::catalog::{
     ProvisioningOperationId, RoutingTopology,
 };
 use quervant_distributed::control::{
-    BeginOutcome, ConfirmOutcome, ControlError, Coordinator, CoordinatorId, CoordinatorTick,
-    FinishOutcome, bootstrap_control,
+    Advertisement, BeginOutcome, ConfirmOutcome, ControlError, ControlReader, Coordinator,
+    CoordinatorId, CoordinatorTick, FailureDomain, FinishOutcome, NodeAgent, NodeCapacity, NodeId,
+    NodeProfile, NodeTick, PlacementPolicy, RoleMask, bootstrap_control,
 };
 use quervant_objectstore::{
     ConditionalObjectStore, ConditionalWriteError, ContentDescriptor, ObjectKey, ObjectMetadata,
@@ -1770,4 +1771,221 @@ async fn publication_finish_checks_complete_authority_on_real_services() {
     );
 
     cluster.finish().await;
+}
+
+// ---------------------------------------------------------------------------
+// X1 — grant allocation across real RustFS authority and real etcd.
+// ---------------------------------------------------------------------------
+
+fn grant_profile(id: u64) -> NodeProfile {
+    NodeProfile::new(
+        NodeId::new(id).unwrap(),
+        FailureDomain::new(id as u32).unwrap(),
+        RoleMask::BOTH,
+        NodeCapacity::new(2, 2, 1, 12, 16).unwrap(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn publication_grant_allocation_is_cross_store_safe_on_real_services() {
+    let mut cluster = ClusterFixture::start().await;
+    let (index, expected) = bootstrap_d02(&cluster).await;
+    bootstrap_control_or_panic(&cluster).await;
+    let mut coord = coordinator(&cluster, &cluster.pki.coord_a, 1);
+    acquire(&mut coord).await;
+    coord
+        .configure_node(grant_profile(1))
+        .await
+        .expect("configure node");
+    coord
+        .manage_index(index, PlacementPolicy::new(2, 2, 3, 3, 4).unwrap())
+        .await
+        .expect("manage index");
+    let mut node = NodeAgent::new(
+        cluster.endpoints(&cluster.pki.nodes[0]),
+        NodeId::new(1).unwrap(),
+        Advertisement::new(RoleMask::BOTH, 1, 0).unwrap(),
+    );
+    node.tick().await.expect("node registration");
+    for _ in 0..6 {
+        match coord.tick().await {
+            Ok(CoordinatorTick::Changed { .. }) => break,
+            Ok(_)
+            | Err(ControlError::Conflict | ControlError::Unavailable | ControlError::Deadline) => {}
+            Err(error) => panic!("unexpected coordinator tick: {error:?}"),
+        }
+    }
+    let before_writer = ControlReader::new(cluster.endpoints(&cluster.pki.observer))
+        .view()
+        .await
+        .expect("control view");
+    let writer = before_writer.managed()[0].shards()[0]
+        .writer()
+        .expect("writer assignment");
+    let assignment_revision = writer.assignment_revision().get();
+
+    let fixture = PublicationFixture::provision("grant", cid(), index, 2).await;
+    let operation = provisioning_op(0x81);
+    assert_eq!(
+        coord
+            .begin_provisioning(index, expected, operation)
+            .await
+            .expect("begin"),
+        BeginOutcome::Admitted
+    );
+    let store0 = GuardedStore::new(fixture.authority_store(0));
+    let store1 = GuardedStore::new(fixture.authority_store(1));
+    for (shard, store) in [(0u32, &store0), (1u32, &store1)] {
+        assert_eq!(
+            coord
+                .initialize_provisioning_shard(index, operation, shard, store)
+                .await
+                .expect("initialize"),
+            ConfirmOutcome::Confirmed
+        );
+    }
+    assert_eq!(
+        coord
+            .finish_provisioning(index, operation, op(0x82), &store0)
+            .await
+            .expect("finish"),
+        FinishOutcome::Provisioned
+    );
+
+    // Independently observe the exact QPUB bytes and ETag before allocation.
+    let path0 = pointer_path(&fixture, 0);
+    let pointer_before = fixture.root_get(&path0);
+    assert_eq!(pointer_before.status, 200);
+    assert_eq!(pointer_before.body, initial_qpub(logical_shard(index, 0)));
+    let etag_before = fixture.root_etag(&path0).expect("pointer ETag");
+    let etcd_before = cluster.root().snapshot(b"/quervant/v1/").await;
+    let grant_before = record(&etcd_before, &grant_key(index, 0)).clone();
+    let gets = store0.read_counts();
+
+    // One real etcd grant transaction; the scoped Authority store is read-only.
+    let grant = coord
+        .allocate_writer_grant(logical_shard(index, 0), &store0)
+        .await
+        .expect("allocate");
+    assert_eq!(grant.epoch().get(), 1);
+    assert_eq!(grant.grant_id().as_bytes(), &grant_id_bytes(1, 1));
+    assert_eq!(grant.node_id(), NodeId::new(1).unwrap());
+    assert_eq!(grant.incarnation().get(), 1);
+    assert_eq!(grant.assignment_revision().get(), assignment_revision);
+
+    let etcd_after = cluster.root().snapshot(b"/quervant/v1/").await;
+    assert_eq!(etcd_after.revision, etcd_before.revision + 1);
+    assert_eq!(
+        changed_keys(&etcd_before, &etcd_after),
+        vec![grant_key(index, 0)],
+        "grant allocation writes only the canonical allocation record"
+    );
+    let grant_after = record(&etcd_after, &grant_key(index, 0));
+    assert_eq!(grant_after.create_revision, grant_before.create_revision);
+    assert_eq!(grant_after.version, grant_before.version + 1);
+    assert_eq!(grant_after.lease, 0);
+    assert_eq!(&grant_after.value[12..28], &CID_BYTES);
+
+    // The authority bytes and ETag are untouched by allocation.
+    assert_eq!(fixture.root_get(&path0).body, pointer_before.body);
+    assert_eq!(
+        fixture.root_etag(&path0).as_deref(),
+        Some(etag_before.as_str())
+    );
+    assert_eq!(store0.read_counts().0, gets.0);
+    assert_eq!(store0.read_counts().1, gets.1 + 1);
+    assert_eq!(store0.mutation_counts(), (0, 0, 0));
+
+    // Exact replay after a fresh read submits no second transaction.
+    let replay = coord
+        .allocate_writer_grant(logical_shard(index, 0), &store0)
+        .await
+        .expect("replay");
+    assert_eq!(replay, grant);
+    let etcd_replay = cluster.root().snapshot(b"/quervant/v1/").await;
+    assert_eq!(etcd_replay.records, etcd_after.records);
+    assert_eq!(fixture.root_get(&path0).body, pointer_before.body);
+    assert_eq!(
+        fixture.root_etag(&path0).as_deref(),
+        Some(etag_before.as_str())
+    );
+
+    // Missing cross-store authority fails closed and repairs nothing.
+    assert_eq!(fixture.root_delete(&path0).status, 204);
+    let etcd_missing = cluster.root().snapshot(b"/quervant/v1/").await;
+    assert_eq!(
+        coord
+            .allocate_writer_grant(logical_shard(index, 0), &store0)
+            .await
+            .unwrap_err(),
+        ControlError::MissingAuthority
+    );
+    assert_eq!(
+        cluster.root().snapshot(b"/quervant/v1/").await.records,
+        etcd_missing.records
+    );
+    assert_eq!(fixture.root_get(&path0).status, 404);
+    assert_eq!(fixture.root_put(&path0, &pointer_before.body).status, 200);
+
+    // Inconsistent authority bytes (a structurally closed pointer) reject.
+    let mut closed = initial_qpub(logical_shard(index, 0));
+    closed[52] = 2; // Recovering without the required generation/operation pair.
+    let closed = reseal_qpub(closed);
+    assert_eq!(fixture.root_put(&path0, &closed).status, 200);
+    let etcd_closed = cluster.root().snapshot(b"/quervant/v1/").await;
+    assert_eq!(
+        coord
+            .allocate_writer_grant(logical_shard(index, 0), &store0)
+            .await
+            .unwrap_err(),
+        ControlError::InvalidAuthority
+    );
+    assert_eq!(
+        cluster.root().snapshot(b"/quervant/v1/").await.records,
+        etcd_closed.records
+    );
+    assert_eq!(fixture.root_put(&path0, &pointer_before.body).status, 200);
+
+    // An intact pointer with a missing etcd allocation also fails closed.
+    assert!(
+        cluster
+            .root()
+            .try_delete(&grant_key(index, 0))
+            .await
+            .is_ok()
+    );
+    let etcd_no_grant = cluster.root().snapshot(b"/quervant/v1/").await;
+    assert_eq!(
+        coord
+            .allocate_writer_grant(logical_shard(index, 0), &store0)
+            .await
+            .unwrap_err(),
+        ControlError::MissingAuthority
+    );
+    assert_eq!(
+        cluster.root().snapshot(b"/quervant/v1/").await.records,
+        etcd_no_grant.records
+    );
+    assert!(!etcd_no_grant.records.contains_key(&grant_key(index, 0)));
+    assert_eq!(
+        fixture.root_get(&path0).body,
+        pointer_before.body,
+        "allocation never rewrites or recreates the authority pointer"
+    );
+
+    // Node membership remains valid and untouched by the metadata operation.
+    assert!(matches!(
+        node.tick().await.expect("node renewal"),
+        NodeTick::Renewed { .. }
+    ));
+    cluster.finish().await;
+}
+
+fn grant_id_bytes(generation: u64, epoch: u64) -> [u8; 16] {
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&generation.to_be_bytes());
+    bytes[8..].copy_from_slice(&epoch.to_be_bytes());
+    bytes
 }

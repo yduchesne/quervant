@@ -13,7 +13,7 @@ use crate::catalog::kv::{
     CompareSpec, Kv, KvFailure, MAX_KEY_BYTES, MAX_TXN_BYTES, MAX_VALUE_BYTES, RangeReply,
     RangeSpec, TxnReply, TxnSpec, WriteSpec,
 };
-use crate::catalog::{IndexId, IndexName, OperationId, ProvisioningOperationId};
+use crate::catalog::{IndexId, IndexName, LogicalShardId, OperationId, ProvisioningOperationId};
 
 use super::types::{ControlError, ControlResult};
 
@@ -31,6 +31,10 @@ pub(crate) const MAX_CONTROL_WRITES: usize = 3;
 pub(crate) const MAX_PROVISIONING_BEGIN_WRITES: usize = 4;
 /// Maximum writes in one `Progress`/`Finish` provisioning transaction.
 pub(crate) const MAX_PROVISIONING_WRITES: usize = 3;
+/// Maximum compares in one writer-grant allocation transaction.
+pub(crate) const MAX_GRANT_COMPARES: usize = 32;
+/// Maximum writes in one writer-grant allocation transaction.
+pub(crate) const MAX_GRANT_WRITES: usize = 1;
 
 /// The fixed control namespace prefix.
 pub(crate) const CONTROL_PREFIX: &[u8] = b"/quervant/v1/control/";
@@ -631,6 +635,151 @@ impl ProvisioningTxn {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Writer-grant allocation transaction route (D04-D).
+// ---------------------------------------------------------------------------
+
+/// The exact allowed key classes for one grant-allocation transaction.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum GrantKey {
+    Meta,
+    Term,
+    State,
+    Leader,
+    Epoch,
+    Live,
+    Provisioning,
+    Grant,
+    Recovery,
+}
+
+/// Classify one exact grant-allocation key. Anything else is rejected.
+fn classify_grant_key(key: &[u8], shard: LogicalShardId) -> ControlResult<GrantKey> {
+    if let Ok(kind) = classify_control_key(key) {
+        return Ok(match kind {
+            ControlKeyKind::ExternalMeta => GrantKey::Meta,
+            ControlKeyKind::Term => GrantKey::Term,
+            ControlKeyKind::State => GrantKey::State,
+            ControlKeyKind::Leader => GrantKey::Leader,
+            ControlKeyKind::Epoch => GrantKey::Epoch,
+            ControlKeyKind::Live => GrantKey::Live,
+        });
+    }
+    if key == crate::catalog::store::provisioning_key(shard.index()) {
+        return Ok(GrantKey::Provisioning);
+    }
+    if key == crate::catalog::store::grant_key(shard) {
+        return Ok(GrantKey::Grant);
+    }
+    if key == crate::catalog::store::recovery_key(shard) {
+        return Ok(GrantKey::Recovery);
+    }
+    Err(ControlError::CorruptMetadata)
+}
+
+/// One writer-grant allocation transaction.
+///
+/// It admits exactly one unleased replacement of the canonical grant record for
+/// the requested shard and no delete, recovery write, pointer write or arbitrary
+/// publication key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GrantTxn {
+    pub(crate) shard: LogicalShardId,
+    pub(crate) compares: Vec<ControlCompare>,
+    pub(crate) writes: Vec<ControlWrite>,
+}
+
+impl GrantTxn {
+    /// Validate the exact grant route policy and hard bounds.
+    pub(crate) fn validate(&self) -> ControlResult<()> {
+        if self.compares.is_empty() || self.compares.len() > MAX_GRANT_COMPARES {
+            return Err(ControlError::CorruptMetadata);
+        }
+        if self.writes.len() != MAX_GRANT_WRITES {
+            return Err(ControlError::CorruptMetadata);
+        }
+        let mut total = 0usize;
+        let mut seen_compares: Vec<(u8, Vec<u8>)> = Vec::with_capacity(self.compares.len());
+        for compare in &self.compares {
+            let key = compare.key();
+            if key.is_empty() || key.len() > MAX_KEY_BYTES {
+                return Err(ControlError::CorruptMetadata);
+            }
+            total = total
+                .checked_add(key.len())
+                .ok_or(ControlError::CorruptMetadata)?;
+            let kind = classify_grant_key(key, self.shard)?;
+            match compare {
+                ControlCompare::VersionEq(_, expected) => {
+                    if *expected < 0 {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                }
+                ControlCompare::ModRevisionEq(_, expected) => {
+                    if *expected <= 0 {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                }
+                ControlCompare::ValueEq(_, value) => {
+                    if value.is_empty() || value.len() > MAX_VALUE_BYTES {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                    total = total
+                        .checked_add(value.len())
+                        .ok_or(ControlError::CorruptMetadata)?;
+                }
+                ControlCompare::LeaseEq(_, expected) => {
+                    if *expected <= 0 || !matches!(kind, GrantKey::Leader | GrantKey::Live) {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                }
+                ControlCompare::PrefixVersionZero(_) => {
+                    return Err(ControlError::CorruptMetadata);
+                }
+            }
+            let identity = (compare.kind_tag(), key.to_vec());
+            if seen_compares.contains(&identity) {
+                return Err(ControlError::CorruptMetadata);
+            }
+            seen_compares.push(identity);
+        }
+
+        let canonical = crate::catalog::store::grant_key(self.shard);
+        for write in &self.writes {
+            let key = write.key();
+            if key.is_empty() || key.len() > MAX_KEY_BYTES {
+                return Err(ControlError::CorruptMetadata);
+            }
+            total = total
+                .checked_add(key.len())
+                .ok_or(ControlError::CorruptMetadata)?;
+            if *key != canonical || classify_grant_key(key, self.shard)? != GrantKey::Grant {
+                return Err(ControlError::CorruptMetadata);
+            }
+            match write {
+                ControlWrite::Put { value, lease, .. } => {
+                    if lease.is_some() || value.is_empty() || value.len() > MAX_VALUE_BYTES {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                    total = total
+                        .checked_add(value.len())
+                        .ok_or(ControlError::CorruptMetadata)?;
+                }
+                ControlWrite::DeleteExact(_) => return Err(ControlError::CorruptMetadata),
+            }
+        }
+        if total > MAX_TXN_BYTES {
+            return Err(ControlError::CorruptMetadata);
+        }
+        Ok(())
+    }
+
+    /// The exact wire comparisons/writes (used by both backends).
+    pub(crate) fn parts(&self) -> (&[ControlCompare], &[ControlWrite]) {
+        (&self.compares, &self.writes)
+    }
+}
+
 impl From<CompareSpec> for ControlCompare {
     fn from(spec: CompareSpec) -> Self {
         match spec {
@@ -721,6 +870,13 @@ pub(crate) trait ControlBackend: Kv + Send {
     fn provisioning_txn<'a>(
         &'a mut self,
         spec: ProvisioningTxn,
+    ) -> Pin<Box<dyn Future<Output = Result<TxnReply, KvFailure>> + Send + 'a>>;
+
+    /// Submit one admitted writer-grant allocation transaction. Exactly one
+    /// unleased replacement of the canonical grant key is permitted.
+    fn grant_txn<'a>(
+        &'a mut self,
+        spec: GrantTxn,
     ) -> Pin<Box<dyn Future<Output = Result<TxnReply, KvFailure>> + Send + 'a>>;
 
     fn grant_lease<'a>(

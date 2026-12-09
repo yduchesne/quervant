@@ -1923,7 +1923,12 @@ impl<K: Kv + Send> Catalog<K> {
         Ok(Some((pair, record)))
     }
 
-    /// Read and validate one exact initial domain record at the pinned revision.
+    /// Read and validate one exact domain record at the pinned revision.
+    ///
+    /// Grant-allocation admission is intentionally narrow: the initial empty
+    /// value is immutable (version 1, create == mod), while a populated value
+    /// is only accepted for a confirmed `Provisioned` replay at a durable,
+    /// positive version above 1 with a strictly newer modification revision.
     async fn read_domain(
         &mut self,
         deadline: tokio::time::Instant,
@@ -1931,12 +1936,12 @@ impl<K: Kv + Send> Catalog<K> {
         revision: i64,
         expected: LogicalShardId,
         kind: DomainKind,
+        allow_populated_grant: bool,
     ) -> CatalogResult<Option<KvPair>> {
         let Some(pair) = self.read_exact(deadline, key, Some(revision)).await? else {
             return Ok(None);
         };
-        require_immutable_pair(&pair)?;
-        if pair.lease != 0 {
+        if pair.lease != 0 || pair.version <= 0 || pair.mod_revision < pair.create_revision {
             return Err(CatalogError::CorruptMetadata);
         }
         match kind {
@@ -1948,8 +1953,17 @@ impl<K: Kv + Send> Catalog<K> {
                 {
                     return Err(CatalogError::CorruptMetadata);
                 }
+                if record.is_empty() {
+                    require_immutable_pair(&pair)?;
+                } else if !allow_populated_grant
+                    || pair.version < 2
+                    || pair.mod_revision <= pair.create_revision
+                {
+                    return Err(CatalogError::CorruptMetadata);
+                }
             }
             DomainKind::Recovery => {
+                require_immutable_pair(&pair)?;
                 let record = RecoveryControl::decode(&pair.value)?;
                 if record.cluster_id != expected.cluster()
                     || record.index_id != expected.index()
@@ -1960,6 +1974,88 @@ impl<K: Kv + Send> Catalog<K> {
             }
         }
         Ok(Some(pair))
+    }
+
+    /// Read the complete allocation admission context at the pinned anchor.
+    ///
+    /// The provisioning progress record is the confirmation oracle: it must be
+    /// complete, this shard's bit must be set, and its frozen binding must
+    /// equal the current index entry. A missing allocation or recovery gate is
+    /// `NotFound` (mapped to `MissingAuthority` by the control layer).
+    pub(crate) async fn control_allocation_context(
+        &mut self,
+        deadline: tokio::time::Instant,
+        guard: &ControlCatalogGuard,
+        shard: LogicalShardId,
+    ) -> CatalogResult<AllocationContext> {
+        if shard.cluster() != self.cluster_id {
+            return Err(CatalogError::WrongCluster);
+        }
+        let meta = self.read_meta_at_guard(deadline, guard).await?;
+        let loaded = self
+            .load_entry_inner(deadline, guard.view, meta.next_index, shard.index(), None)
+            .await?
+            .ok_or(CatalogError::NotFound)?;
+        if !matches!(loaded.record.lifecycle, IndexLifecycle::Provisioned) {
+            return Err(CatalogError::InvalidLifecycle);
+        }
+        let Some((provisioning_pair, provisioning)) = self
+            .read_provisioning_record(deadline, guard.view.revision(), shard.index())
+            .await?
+        else {
+            return Err(CatalogError::CorruptMetadata);
+        };
+        let binding = ProvisioningBinding::from_record(&provisioning);
+        if !binding.matches(&loaded.record) {
+            return Err(CatalogError::CorruptMetadata);
+        }
+        if binding.shard(self.cluster_id, shard.shard())? != shard {
+            return Err(CatalogError::InvalidInput);
+        }
+        if !provisioning.is_complete() || !provisioning.bit(shard.shard())? {
+            return Err(CatalogError::CorruptMetadata);
+        }
+        let allocation_key = grant_key(shard);
+        let Some(allocation_pair) = self
+            .read_domain(
+                deadline,
+                allocation_key,
+                guard.view.revision(),
+                shard,
+                DomainKind::Grant,
+                true,
+            )
+            .await?
+        else {
+            return Err(CatalogError::NotFound);
+        };
+        let allocation = GrantAllocation::decode(&allocation_pair.value)?;
+        let recovery_key = recovery_key(shard);
+        let Some(recovery_pair) = self
+            .read_domain(
+                deadline,
+                recovery_key,
+                guard.view.revision(),
+                shard,
+                DomainKind::Recovery,
+                false,
+            )
+            .await?
+        else {
+            return Err(CatalogError::NotFound);
+        };
+        let recovery = RecoveryControl::decode(&recovery_pair.value)?;
+        finish_read(
+            deadline,
+            AllocationContext {
+                binding,
+                provisioning_pair,
+                allocation_pair,
+                allocation,
+                recovery_pair,
+                recovery,
+            },
+        )
     }
 
     /// Begin provisioning from one fresh admitted anchor.
@@ -2154,6 +2250,7 @@ impl<K: Kv + Send> Catalog<K> {
                 guard.view.revision(),
                 logical,
                 DomainKind::Grant,
+                loaded.record.lifecycle == IndexLifecycle::Provisioned,
             )
             .await?;
         let recovery = self
@@ -2163,6 +2260,7 @@ impl<K: Kv + Send> Catalog<K> {
                 guard.view.revision(),
                 logical,
                 DomainKind::Recovery,
+                false,
             )
             .await?;
 
@@ -2292,7 +2390,14 @@ impl<K: Kv + Send> Catalog<K> {
                 (recovery_key(logical), DomainKind::Recovery),
             ] {
                 if self
-                    .read_domain(deadline, key, guard.view.revision(), logical, kind)
+                    .read_domain(
+                        deadline,
+                        key,
+                        guard.view.revision(),
+                        logical,
+                        kind,
+                        loaded.record.lifecycle == IndexLifecycle::Provisioned,
+                    )
                     .await?
                     .is_none()
                 {
@@ -2394,4 +2499,17 @@ impl<K: Kv + Send> Catalog<K> {
 enum DomainKind {
     Grant,
     Recovery,
+}
+
+/// The exact pinned inputs of one allocation admission decision.
+///
+/// Every guard pair is retained so the control transaction can compare the
+/// exact observed revision and value rather than manufacture an absence.
+pub(crate) struct AllocationContext {
+    pub(crate) binding: ProvisioningBinding,
+    pub(crate) provisioning_pair: KvPair,
+    pub(crate) allocation_pair: KvPair,
+    pub(crate) allocation: GrantAllocation,
+    pub(crate) recovery_pair: KvPair,
+    pub(crate) recovery: RecoveryControl,
 }

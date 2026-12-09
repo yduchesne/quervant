@@ -7,14 +7,16 @@
 use std::collections::BTreeMap;
 
 use crate::catalog::kv::{KvPair, RangeReply, RangeSpec, TxnReply};
+use crate::catalog::store::{AllocationContext, Catalog, ControlCatalogGuard, ProvisioningCommit};
 pub(crate) use crate::catalog::store::{BeginDecision, FinishDecision, ProgressDecision};
-use crate::catalog::store::{Catalog, ControlCatalogGuard, ProvisioningCommit};
-use crate::catalog::{ClusterId, EntryVersion, IndexId, IndexMetadata, ProvisioningOperationId};
+use crate::catalog::{
+    ClusterId, EntryVersion, IndexId, IndexMetadata, LogicalShardId, ProvisioningOperationId,
+};
 
 use super::backend::{
     CATALOG_META_KEY, CONTROL_PREFIX, ControlBackend, ControlCompare, ControlTxn, ControlWrite,
-    ProvisioningKind, ProvisioningTxn, epoch_key, leader_key, live_key, map_range_failure,
-    state_key, term_key,
+    GrantTxn, ProvisioningKind, ProvisioningTxn, epoch_key, leader_key, live_key,
+    map_range_failure, state_key, term_key,
 };
 use super::codec;
 use super::types::{
@@ -1047,6 +1049,57 @@ impl<B: ControlBackend> Store<B> {
             .map_err(map_provisioning_catalog)
     }
 
+    /// Read the exact catalog allocation context at the snapshot's pinned anchor.
+    pub(crate) async fn allocation_context(
+        &mut self,
+        deadline: tokio::time::Instant,
+        snapshot: &Snapshot,
+        shard: LogicalShardId,
+    ) -> ControlResult<AllocationContext> {
+        let cluster = self.cluster_id;
+        let native = self.native;
+        let mut catalog = Catalog::new(&mut self.backend, cluster, native);
+        catalog
+            .control_allocation_context(deadline, &snapshot.guard, shard)
+            .await
+            .map_err(map_allocation_catalog)
+    }
+
+    /// Submit one admitted grant transaction under the absolute budget.
+    pub(crate) async fn submit_grant(
+        &mut self,
+        deadline: tokio::time::Instant,
+        spec: GrantTxn,
+        read_r: i64,
+    ) -> ControlResult<CommitOutcome> {
+        spec.validate()?;
+        crate::control::backend::check_deadline(deadline)?;
+        let future = self.backend.grant_txn(spec);
+        let outcome = tokio::time::timeout_at(deadline, future).await;
+        let reply: TxnReply = match outcome {
+            Err(_elapsed) => return Err(ControlError::AmbiguousWrite),
+            Ok(Err(_failure)) => return Err(ControlError::AmbiguousWrite),
+            Ok(Ok(reply)) => reply,
+        };
+        if crate::control::backend::check_deadline(deadline).is_err()
+            || reply.native_cluster_id == 0
+            || reply.native_cluster_id != self.native
+            || reply.revision <= 0
+            || reply.revision < read_r
+        {
+            return Err(ControlError::AmbiguousWrite);
+        }
+        if !reply.succeeded {
+            return Ok(CommitOutcome::Conflict);
+        }
+        if reply.revision == read_r {
+            return Err(ControlError::AmbiguousWrite);
+        }
+        Ok(CommitOutcome::Committed {
+            revision: reply.revision,
+        })
+    }
+
     /// Submit one admitted provisioning transaction under the absolute budget.
     pub(crate) async fn submit_provisioning(
         &mut self,
@@ -1088,6 +1141,16 @@ impl<B: ControlBackend> Store<B> {
 fn map_provisioning_catalog(error: crate::catalog::CatalogError) -> ControlError {
     match error {
         crate::catalog::CatalogError::InvalidInput => ControlError::InvalidInput,
+        other => super::types::map_catalog(other),
+    }
+}
+
+/// Map one allocation-plan failure: a missing allocation/gate record is
+/// `MissingAuthority`, while caller-input and lifecycle failures stay typed.
+fn map_allocation_catalog(error: crate::catalog::CatalogError) -> ControlError {
+    match error {
+        crate::catalog::CatalogError::InvalidInput => ControlError::InvalidInput,
+        crate::catalog::CatalogError::NotFound => ControlError::MissingAuthority,
         other => super::types::map_catalog(other),
     }
 }

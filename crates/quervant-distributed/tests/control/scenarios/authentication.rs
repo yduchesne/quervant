@@ -231,253 +231,6 @@ async fn scoped_mtls_rbac_and_wrong_cluster() {
             Option<(&'a std::path::Path, &'a std::path::Path)>,
             &'a str,
         );
-        // Only the direct, explicitly amended first-Range status can admit
-        // Unknown. Independently exposed nested statuses remain fail-closed.
-        fn tls_nested_status_allowed(code: tonic::Code) -> bool {
-            matches!(
-                code,
-                tonic::Code::Unavailable | tonic::Code::DeadlineExceeded | tonic::Code::Cancelled
-            )
-        }
-
-        fn tls_exposed_source<'a>(
-            error: &'a (dyn std::error::Error + 'static),
-        ) -> Option<&'a (dyn std::error::Error + 'static)> {
-            // Preserve typed inner errors even if a wrapper's Error::source
-            // implementation does not expose its immediate contained error.
-            if let Some(error) = error.downcast_ref::<etcd_client::Error>() {
-                match error {
-                    etcd_client::Error::GRpcStatus(status) => return Some(status),
-                    etcd_client::Error::TransportError(transport) => return Some(transport),
-                    etcd_client::Error::IoError(io) => return Some(io),
-                    _ => {}
-                }
-            }
-            if let Some(error) = error.downcast_ref::<std::io::Error>()
-                && let Some(inner) = error.get_ref()
-            {
-                return Some(inner);
-            }
-            error.source()
-        }
-
-        fn tls_source_audit(root: &(dyn std::error::Error + 'static)) -> (String, bool) {
-            let mut next = tls_exposed_source(root);
-            let mut kinds = Vec::new();
-            let mut admissible = true;
-            for _ in 0..8 {
-                let Some(source) = next else {
-                    break;
-                };
-                if let Some(status) = source.downcast_ref::<tonic::Status>() {
-                    kinds.push(format!("status:{:?}", status.code()));
-                    admissible &= tls_nested_status_allowed(status.code());
-                } else if source.downcast_ref::<etcd_client::Error>().is_some() {
-                    kinds.push("etcd".to_owned());
-                } else {
-                    let kind = if source.downcast_ref::<tonic::transport::Error>().is_some() {
-                        "transport".to_owned()
-                    } else if let Some(error) = source.downcast_ref::<std::io::Error>() {
-                        format!("io:{:?}", error.kind())
-                    } else {
-                        "other".to_owned()
-                    };
-                    kinds.push(kind);
-                }
-                next = tls_exposed_source(source);
-            }
-            if next.is_some() {
-                kinds.push("truncated".to_owned());
-                // Do not claim the absence of a disallowed status beyond
-                // the inspected bound.
-                admissible = false;
-            }
-            if kinds.is_empty() {
-                kinds.push("none".to_owned());
-            }
-            (kinds.join(">"), admissible)
-        }
-
-        fn tls_error_sources(error: &control::fixture::TlsFirstReadError) -> (String, bool) {
-            use control::fixture::TlsFirstReadError as E;
-            match error {
-                E::Connect(error) => tls_source_audit(error),
-                E::FromChannel(error) | E::Range(error) => match error {
-                    // The outer status is matched separately below. Audit its
-                    // descendants without counting that direct status twice.
-                    etcd_client::Error::GRpcStatus(status) => tls_source_audit(status),
-                    _ => tls_source_audit(error),
-                },
-                E::Config(_) | E::BadResponse(_) | E::Budget { .. } => ("none".to_owned(), true),
-            }
-        }
-
-        fn tls_diag(case: &str, side: &str, error: &control::fixture::TlsFirstReadError) {
-            use control::fixture::TlsFirstReadError as E;
-            let (chain, _) = tls_error_sources(error);
-            let (stage, variant, code, source, outer) = match error {
-                E::Config(label) => ("config", "config", label.clone(), "none", "na"),
-                E::Connect(err) => {
-                    let source = if std::error::Error::source(err).is_some() {
-                        "transport-source"
-                    } else {
-                        "transport"
-                    };
-                    ("connect", "transport", "none".to_owned(), source, "na")
-                }
-                E::FromChannel(err) => {
-                    let (code, source) = match err {
-                        etcd_client::Error::TransportError(_) => ("none".to_owned(), "transport"),
-                        etcd_client::Error::IoError(e) => (format!("{:?}", e.kind()), "io"),
-                        etcd_client::Error::GRpcStatus(status) => {
-                            (format!("{:?}", status.code()), "status")
-                        }
-                        _ => ("none".to_owned(), "other"),
-                    };
-                    ("from-channel", "etcd", code, source, "na")
-                }
-                E::Range(err) => {
-                    let (code, source) = match err {
-                        etcd_client::Error::TransportError(_) => ("none".to_owned(), "transport"),
-                        etcd_client::Error::IoError(e) => (format!("{:?}", e.kind()), "io"),
-                        etcd_client::Error::GRpcStatus(status) => {
-                            (format!("{:?}", status.code()), "status")
-                        }
-                        _ => ("none".to_owned(), "other"),
-                    };
-                    ("range", "etcd", code, source, "na")
-                }
-                E::BadResponse(code) => ("response", "bad-response", format!("{code:?}"), "none", "na"),
-                E::Budget { stage, outer } => (
-                    match stage {
-                        control::fixture::TlsProbeStage::Connect => "connect",
-                        control::fixture::TlsProbeStage::Range => "range",
-                    },
-                    "budget",
-                    "none".to_owned(),
-                    "none",
-                    if *outer { "true" } else { "false" },
-                ),
-            };
-            println!(
-                "TLS probe {case} side={side} stage={stage} variant={variant} code={code} source={source} outer={outer} chain={chain}"
-            );
-        }
-        fn tls_admitted_label(
-            case: &str,
-            error: &control::fixture::TlsFirstReadError,
-        ) -> Option<&'static str> {
-            use control::fixture::TlsFirstReadError as E;
-            if !tls_error_sources(error).1 {
-                return None;
-            }
-            match error {
-                E::Config(_) | E::BadResponse(_) => None,
-                E::Connect(_) => Some("connect-stage"),
-                E::FromChannel(err) => match err {
-                    etcd_client::Error::TransportError(_) | etcd_client::Error::IoError(_) => {
-                        Some("from-channel-transport")
-                    }
-                    etcd_client::Error::GRpcStatus(status) => match status.code() {
-                        tonic::Code::Unavailable => Some("from-channel-unavailable"),
-                        tonic::Code::DeadlineExceeded => Some("from-channel-deadline"),
-                        tonic::Code::Cancelled => Some("from-channel-cancelled"),
-                        _ => None,
-                    },
-                    _ => None,
-                },
-                E::Range(err) => match err {
-                    etcd_client::Error::TransportError(_) | etcd_client::Error::IoError(_) => {
-                        Some("rpc-typed-transport")
-                    }
-                    etcd_client::Error::GRpcStatus(status) => match status.code() {
-                        tonic::Code::Unavailable => Some("rpc-unavailable-first"),
-                        tonic::Code::DeadlineExceeded => Some("rpc-deadline-first"),
-                        tonic::Code::Cancelled => Some("rpc-cancelled-first"),
-                        // Narrow owner-approved amendment: Unknown is admissible
-                        // only for the untrusted-duplicate negative's first Range RPC.
-                        tonic::Code::Unknown if case == "R06-tls-untrusted" => {
-                            Some("rpc-unknown-first-untrusted")
-                        }
-                        _ => None,
-                    },
-                    _ => None,
-                },
-                E::Budget { stage, outer } => match (stage, outer) {
-                    (_, true) => None,
-                    (control::fixture::TlsProbeStage::Connect, false) => Some("connect-budget"),
-                    (control::fixture::TlsProbeStage::Range, false) => Some("rpc-budget"),
-                },
-            }
-        }
-        // Exercise the classification guard itself within the existing R06
-        // parent. These are local oracle checks, not extra real cases or
-        // substitutions for the real differential.
-        fn check_tls_classifier() {
-            use control::fixture::TlsFirstReadError as E;
-            use tonic::Code;
-
-            #[derive(Debug)]
-            struct Nested(Box<dyn std::error::Error>);
-            impl std::fmt::Display for Nested {
-                fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                    f.write_str("R06 nested error oracle")
-                }
-            }
-            impl std::error::Error for Nested {
-                fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-                    Some(self.0.as_ref())
-                }
-            }
-
-            for (code, permitted) in [
-                (Code::Unavailable, true),
-                (Code::DeadlineExceeded, true),
-                (Code::Cancelled, true),
-                (Code::Unknown, false),
-                (Code::PermissionDenied, false),
-                (Code::Unauthenticated, false),
-                (Code::DataLoss, false),
-                (Code::InvalidArgument, false),
-            ] {
-                let status = tonic::Status::new(code, "R06 oracle check");
-                let error = Nested(Box::new(Nested(Box::new(status))));
-                let (chain, admitted) = tls_source_audit(&error);
-                assert_eq!(chain, format!("other>status:{code:?}"));
-                assert_eq!(admitted, permitted);
-                let nested = Nested(Box::new(etcd_client::Error::GRpcStatus(
-                    tonic::Status::new(code, "R06 oracle check"),
-                )));
-                assert_eq!(tls_source_audit(&nested).1, permitted);
-            }
-
-            let unknown = E::Range(etcd_client::Error::GRpcStatus(tonic::Status::new(
-                Code::Unknown,
-                "R06 oracle check",
-            )));
-            assert_eq!(
-                tls_admitted_label("R06-tls-untrusted", &unknown),
-                Some("rpc-unknown-first-untrusted")
-            );
-            assert_eq!(tls_admitted_label("R06-tls-dns", &unknown), None);
-            let unknown_connect = E::FromChannel(etcd_client::Error::GRpcStatus(
-                tonic::Status::new(Code::Unknown, "R06 oracle check"),
-            ));
-            assert_eq!(
-                tls_admitted_label("R06-tls-untrusted", &unknown_connect),
-                None
-            );
-
-            let mut tail: Box<dyn std::error::Error> =
-                Box::new(tonic::Status::new(Code::Unavailable, "R06 oracle check"));
-            for _ in 0..9 {
-                tail = Box::new(Nested(tail));
-            }
-            let (chain, admitted) = tls_source_audit(tail.as_ref());
-            assert!(chain.ends_with(">truncated"));
-            assert!(!admitted);
-        }
-
         async fn tls_differential(
             fixture: &mut ClusterFixture,
             case: &str,
@@ -498,6 +251,9 @@ async fn scoped_mtls_rbac_and_wrong_cluster() {
             );
             assert_eq!(expected_meta.lease, 0, "{case}: metadata is durable");
             let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            // Cursor the live member 0 log immediately before the raw probe.
+            // Only complete lines appended after it may corroborate rejection.
+            let cursor = fixture.member_log_cursor(0);
             let negative = control::fixture::RawClient::tls_first_read(
                 neg.0, neg.1, neg.2, port, deadline, native, member,
             )
@@ -505,8 +261,28 @@ async fn scoped_mtls_rbac_and_wrong_cluster() {
             let _label = match &negative {
                 Ok(_) => panic!("{case}: negative TLS read unexpectedly succeeded"),
                 Err(error) => {
-                    tls_diag(case, "negative", error);
-                    tls_admitted_label(case, error)
+                    control::fixture::tls_diag(case, "negative", error);
+                    // Every accepted no-client negative, including transport
+                    // representations, requires independently observed
+                    // server-side certificate rejection.
+                    let observed = if case == "R06-tls-no-client" {
+                        let evidence = fixture
+                            .await_client_certificate_rejection(cursor, deadline)
+                            .await
+                            .unwrap_or_else(|reason| {
+                                panic!(
+                                    "{case}: missing correlated certificate rejection: {reason}"
+                                )
+                            });
+                        println!(
+                            "TLS probe {case} server-evidence remote={} msg={:?}",
+                            evidence.remote_addr, evidence.message
+                        );
+                        true
+                    } else {
+                        false
+                    };
+                    control::fixture::tls_admitted_label(case, error, observed)
                         .unwrap_or_else(|| panic!("{case}: non-admissible TLS rejection"))
                 }
             };
@@ -517,7 +293,7 @@ async fn scoped_mtls_rbac_and_wrong_cluster() {
             let (pos_native, pos_member, pos_revision, pos_record) = match positive {
                 Ok(value) => value,
                 Err(error) => {
-                    tls_diag(case, "positive", &error);
+                    control::fixture::tls_diag(case, "positive", &error);
                     panic!("{case}: positive TLS counterpart failed");
                 }
             };
@@ -548,8 +324,6 @@ async fn scoped_mtls_rbac_and_wrong_cluster() {
         let coord_key = fixture.pki.coord_a.key.clone();
         let dup_cert = fixture.pki.untrusted_dup.cert.clone();
         let dup_key = fixture.pki.untrusted_dup.key.clone();
-
-        check_tls_classifier();
 
         // Fixed order and exact single-dimension differential tuples.
         let cases: Vec<(&str, TlsProbe<'_>, TlsProbe<'_>, Option<ClientTlsMaterial>)> = vec![

@@ -134,7 +134,44 @@ sorted; decode re-encodes and compares exact bytes. Unknown format is
 
 ## Snapshot and transactions
 
-The approved [D04-D grant allocation design](D04-PUBLICATION-AUTHORITY.md#durable-grant-allocation-and-installation-d04-d--d04-e) will extend this pinned-read and leader-fenced transaction approach with a separate durable per-shard publication allocation record. D03 writer intent remains desired placement, not installed authority; grant allocation is not yet implemented. [D04-P1/P2 provisioning admission](D04-PUBLICATION-AUTHORITY.md#durable-catalog-provisioning-and-authority-initialization-d04-p1--d04-p2) is an explicit prerequisite. D04-P1 extends the D03 Creating-only managed binding to Creating, Provisioning and Provisioned (implemented), preserving otherwise valid assignments across those transitions; deleting/deleted bindings are removed and schema/routing checks are preserved. Grants and publication require Provisioned, existing durable allocation metadata and a matching explicit NORMAL recovery gate initialized by D04-P1/P2; D04-H extends the gate with operational recovery phases.
+D04-D implements durable writer-grant allocation on this same pinned-read and
+leader-fenced transaction approach. `Coordinator::allocate_writer_grant` reads
+the exact QPUB authority pointer read-only (512-byte limit), then takes a fresh
+linearizable catalog anchor plus a D03 pinned snapshot. Admission requires a
+`Provisioned` index whose complete provisioning bitmap confirms the shard and
+whose frozen schema/routing equal the current entry, an exact managed desired
+binding, the exact desired writer row, an Enabled profile, a live writer
+advertisement and the exact durable/live incarnation. The existing durable
+allocation and generation-1 `NORMAL` recovery records must be present, unleased
+and generation-consistent with the pointer; any future recovery generation stays
+inadmissible until D04-H extends the gate codec. An installed owner at the same
+epoch must match the latest allocation, while a higher allocated but uninstalled
+epoch is legal.
+
+The latest grant is replayed without a transaction only when it exactly matches
+the current writer node, incarnation, assignment revision and frozen binding.
+Otherwise the checked successor of the durable high-water mark is allocated
+(epoch 1 only from the exact empty value; `u64::MAX` returns `LimitExceeded` and
+never wraps) and persisted together with the latest grant in one replacement of
+the same canonical kind-7 key. A dedicated grant transaction route admits
+exactly one unleased `Put` to that key and no delete, recovery write, pointer
+write or arbitrary publication key. Its compares are the observed catalog meta,
+term, desired state, leader lease, confirmed provisioning progress, target node
+epoch/live, allocation and recovery gate (≤ 32 compares). Verified compare-false
+is `Conflict`; a submitted transaction with a lost, malformed or expired reply is
+`AmbiguousWrite` and is never resubmitted in the same invocation. Allocation never
+installs an owner, writes an ObjectStore pointer, publishes data, resets a domain
+or activates a writer.
+
+D03 writer intent remains desired placement, not installed authority.
+[D04-P1/P2 provisioning admission](D04-PUBLICATION-AUTHORITY.md#durable-catalog-provisioning-and-authority-initialization-d04-p1--d04-p2)
+is an explicit prerequisite. D04-P1 extends the D03 Creating-only managed
+binding to Creating, Provisioning and Provisioned (implemented), preserving
+otherwise valid assignments across those transitions; deleting/deleted bindings
+are removed and schema/routing checks are preserved. Grants and publication
+require Provisioned, existing durable allocation metadata and a matching explicit
+NORMAL recovery gate initialized by D04-P1/P2; D04-H extends the gate with
+operational recovery phases. D04-E owns owner installation.
 
 ### D04-P1 provisioning transaction route
 

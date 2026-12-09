@@ -9,8 +9,8 @@ use std::fmt;
 
 use quervant_objectstore::{ContentDescriptor, DigestAlgorithm};
 
-use crate::catalog::LogicalShardId;
-use crate::control::{Incarnation, NodeId};
+use crate::catalog::{LogicalShardId, RoutingTopology, SchemaVersion};
+use crate::control::{AssignmentRevision, Incarnation, NodeId};
 
 /// Result alias for publication type, codec, key and transition operations.
 pub type PublicationResult<T> = Result<T, PublicationError>;
@@ -393,6 +393,126 @@ impl InstalledOwner {
     #[must_use]
     pub const fn grant_id(self) -> GrantId {
         self.grant_id
+    }
+}
+
+/// One admitted durable writer grant for a logical shard.
+///
+/// The value is immutable and only obtainable from the Coordinator's allocation
+/// operation. Possessing it proves that the durable catalog high-water mark was
+/// advanced through one leader-fenced transaction; it does not install an owner,
+/// publish data, activate a writer or weaken a later installation check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WriterGrant {
+    shard: LogicalShardId,
+    recovery_generation: RecoveryGeneration,
+    epoch: OwnerEpoch,
+    grant_id: GrantId,
+    node_id: NodeId,
+    incarnation: Incarnation,
+    assignment_revision: AssignmentRevision,
+    schema_version: SchemaVersion,
+    schema_sha: [u8; 32],
+    routing: RoutingTopology,
+}
+
+impl WriterGrant {
+    /// Build a grant from already-validated identities.
+    ///
+    /// The deterministic grant pair must exactly match the recovery generation
+    /// and owner epoch; every other component is a checked newtype.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        shard: LogicalShardId,
+        recovery_generation: RecoveryGeneration,
+        epoch: OwnerEpoch,
+        grant_id: GrantId,
+        node_id: NodeId,
+        incarnation: Incarnation,
+        assignment_revision: AssignmentRevision,
+        schema_version: SchemaVersion,
+        schema_sha: [u8; 32],
+        routing: RoutingTopology,
+    ) -> PublicationResult<Self> {
+        if grant_id.recovery_generation() != recovery_generation || grant_id.owner_epoch() != epoch
+        {
+            return Err(PublicationError::InvalidInput);
+        }
+        if shard.shard() >= routing.shard_count() {
+            return Err(PublicationError::InvalidInput);
+        }
+        Ok(Self {
+            shard,
+            recovery_generation,
+            epoch,
+            grant_id,
+            node_id,
+            incarnation,
+            assignment_revision,
+            schema_version,
+            schema_sha,
+            routing,
+        })
+    }
+
+    /// The owning logical shard.
+    #[must_use]
+    pub const fn shard(self) -> LogicalShardId {
+        self.shard
+    }
+
+    /// The recovery generation this grant is scoped to.
+    #[must_use]
+    pub const fn recovery_generation(self) -> RecoveryGeneration {
+        self.recovery_generation
+    }
+
+    /// The monotonically allocated owner epoch.
+    #[must_use]
+    pub const fn epoch(self) -> OwnerEpoch {
+        self.epoch
+    }
+
+    /// The deterministic grant identity.
+    #[must_use]
+    pub const fn grant_id(self) -> GrantId {
+        self.grant_id
+    }
+
+    /// The desired writer node.
+    #[must_use]
+    pub const fn node_id(self) -> NodeId {
+        self.node_id
+    }
+
+    /// The writer node incarnation observed at allocation.
+    #[must_use]
+    pub const fn incarnation(self) -> Incarnation {
+        self.incarnation
+    }
+
+    /// The desired assignment revision observed at allocation.
+    #[must_use]
+    pub const fn assignment_revision(self) -> AssignmentRevision {
+        self.assignment_revision
+    }
+
+    /// The frozen schema version.
+    #[must_use]
+    pub const fn schema_version(self) -> SchemaVersion {
+        self.schema_version
+    }
+
+    /// The frozen schema fingerprint.
+    #[must_use]
+    pub const fn schema_sha(&self) -> &[u8; 32] {
+        &self.schema_sha
+    }
+
+    /// The frozen routing topology.
+    #[must_use]
+    pub const fn routing(self) -> RoutingTopology {
+        self.routing
     }
 }
 
