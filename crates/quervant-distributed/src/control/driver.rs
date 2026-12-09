@@ -413,6 +413,25 @@ fn map_publication_installation(error: PublicationError) -> ControlError {
     }
 }
 
+/// Map one failed post-submission admission to the closed reconciliation set.
+///
+/// A fresh admission that proves the request is superseded or that this handle
+/// lost leadership is definitive. Definitive malformed, missing or invalid
+/// durable authority is retained. Every transport, snapshot-expiry, deadline
+/// or local-proof uncertainty means the submitted replacement may have applied
+/// and is never a confirmation.
+fn map_installation_confirmation(error: ControlError) -> ControlError {
+    match error {
+        ControlError::NotLeader => ControlError::NotLeader,
+        ControlError::StaleAssignment => ControlError::StaleAssignment,
+        ControlError::CorruptMetadata
+        | ControlError::MissingAuthority
+        | ControlError::InvalidAuthority
+        | ControlError::InvalidLifecycle => error,
+        _ => ControlError::AmbiguousWrite,
+    }
+}
+
 /// One bounded versioned read of the canonical authority pointer.
 ///
 /// Only `pointer_key(shard)` is read, with the approved 512-byte transfer limit
@@ -558,7 +577,6 @@ struct InstallationAttempt<'a, S: ConditionalObjectStore> {
     grant_id: GrantId,
     generation: RecoveryGeneration,
     proposed: InstalledOwner,
-    proposed_pointer: PublicationPointer,
     base: PublicationPointer,
 }
 
@@ -1963,7 +1981,6 @@ impl<C: Connector> CoordinatorDriver<C> {
             grant_id,
             generation,
             proposed,
-            proposed_pointer: next,
             base: pointer,
         };
         self.reconcile_installation(session, deadline, &attempt, outcome)
@@ -1992,11 +2009,16 @@ impl<C: Connector> CoordinatorDriver<C> {
 
     /// One bounded read-only reconciliation after a submitted replacement.
     ///
-    /// Only the pointer is re-read. Exact requested ownership is confirmed as
-    /// observed ownership only after one fresh pinned admission; a higher owner
-    /// makes the request stale, and an unchanged or unreadable image never
-    /// proves nonapplication for an unknown outcome. No second CAS, token
-    /// refresh, create, replacement `put` or delete is performed here.
+    /// Every submitted outcome -- provider-confirmed application, a definite
+    /// conflict or an unknown result -- follows this one rule. The pointer is
+    /// re-read at most once; only an exact requested owner in a structurally
+    /// valid pointer followed by one fresh pinned admission for the same
+    /// shard/grant/generation returns observed ownership. A provider `Ok(())`
+    /// is never sufficient on its own. A higher owner is stale, a same-epoch
+    /// mismatch or inconsistent image is invalid, an unchanged base after a
+    /// definite conflict is `Conflict`, and an unchanged base after an applied
+    /// or unknown outcome is `AmbiguousWrite`. No second CAS, token refresh,
+    /// create, replacement `put` or delete is performed here.
     async fn reconcile_installation<S: ConditionalObjectStore>(
         &self,
         session: &CoordinatorSession,
@@ -2004,55 +2026,10 @@ impl<C: Connector> CoordinatorDriver<C> {
         attempt: &InstallationAttempt<'_, S>,
         outcome: CasOutcome,
     ) -> ControlResult<OwnershipInstallation> {
-        if outcome == CasOutcome::Applied {
-            // A provider-confirmed replacement is durable even if the bounded
-            // observation cannot complete. Re-read only to report the exact
-            // observed revision and to re-check current admission.
-            if Instant::now() < bounded(deadline, session.valid_until) {
-                match read_authority_pointer(
-                    attempt.objects,
-                    attempt.key,
-                    attempt.shard,
-                    attempt.limits,
-                    deadline,
-                )
-                .await
-                {
-                    Ok((observed, _)) if observed.owner() == Some(attempt.proposed) => {
-                        if self
-                            .confirm_installation(session, attempt, deadline)
-                            .await
-                            .is_ok()
-                        {
-                            return Ok(OwnershipInstallation::observed(
-                                attempt.proposed,
-                                observed.revision(),
-                            ));
-                        }
-                    }
-                    Ok((observed, _)) => {
-                        if let Some(installed) = observed.owner() {
-                            if installed.epoch().get() > attempt.proposed.epoch().get() {
-                                return Err(ControlError::StaleAssignment);
-                            }
-                            return Err(ControlError::InvalidAuthority);
-                        }
-                        if observed != attempt.base {
-                            return Err(ControlError::InvalidAuthority);
-                        }
-                    }
-                    Err(_) => {}
-                }
-            }
-            return Ok(OwnershipInstallation::observed(
-                attempt.proposed,
-                attempt.proposed_pointer.revision(),
-            ));
-        }
-
-        // No confirmed application: at most one bounded pointer read, and never
-        // attribute the installation to any particular attempt.
-        if Instant::now() >= bounded(deadline, session.valid_until) {
+        let bound = bounded(deadline, session.valid_until);
+        // A missing or unreadable follow-up cannot prove nonapplication for any
+        // submitted outcome, and no time remains to confirm one.
+        if Instant::now() >= bound {
             return Err(ControlError::AmbiguousWrite);
         }
         let observed = match read_authority_pointer(
@@ -2060,52 +2037,77 @@ impl<C: Connector> CoordinatorDriver<C> {
             attempt.key,
             attempt.shard,
             attempt.limits,
-            deadline,
+            bound,
         )
         .await
         {
             Ok((observed, _)) => observed,
+            // A malformed follow-up pointer is definitive structural evidence.
+            // A missing or transport-unreadable follow-up is not: the submitted
+            // replacement may have applied before the authority disappeared or
+            // the read failed.
+            Err(error @ ControlError::InvalidAuthority) => return Err(error),
             Err(_) => return Err(ControlError::AmbiguousWrite),
         };
 
-        if observed == attempt.base {
-            return match outcome {
-                CasOutcome::Conflict => Err(ControlError::Conflict),
-                _ => Err(ControlError::AmbiguousWrite),
-            };
+        // The observed image must still be the attempt's shard, recovery
+        // generation and normal (non-recovering) state.
+        if observed.shard() != attempt.shard
+            || observed.state() != PointerState::Normal
+            || observed.recovery_generation() != attempt.generation
+        {
+            return Err(ControlError::InvalidAuthority);
         }
+
         if observed.owner() == Some(attempt.proposed) {
-            let now = Instant::now();
-            if now >= deadline || now >= session.valid_until {
+            // Exact requested ownership is never reported from the observed
+            // bytes alone: a fresh pinned admission must still prove the grant,
+            // assignment, incarnation and leadership are current.
+            if Instant::now() >= bound {
                 return Err(ControlError::AmbiguousWrite);
             }
-            if self
+            let confirmed = self
                 .confirm_installation(session, attempt, deadline)
                 .await
-                .is_err()
-            {
-                return Err(ControlError::AmbiguousWrite);
+                .map_err(map_installation_confirmation)?;
+            if confirmed != attempt.proposed {
+                return Err(ControlError::InvalidAuthority);
             }
             return Ok(OwnershipInstallation::observed(
                 attempt.proposed,
                 observed.revision(),
             ));
         }
-        match observed.owner() {
-            Some(installed) if installed.epoch().get() > attempt.proposed.epoch().get() => {
-                Err(ControlError::StaleAssignment)
+
+        if let Some(installed) = observed.owner() {
+            if installed.epoch().get() > attempt.proposed.epoch().get() {
+                return Err(ControlError::StaleAssignment);
             }
-            _ => Err(ControlError::InvalidAuthority),
+            if installed.epoch() == attempt.proposed.epoch() {
+                return Err(ControlError::InvalidAuthority);
+            }
         }
+
+        if observed == attempt.base {
+            return match outcome {
+                CasOutcome::Conflict => Err(ControlError::Conflict),
+                CasOutcome::Applied | CasOutcome::Unknown => Err(ControlError::AmbiguousWrite),
+            };
+        }
+        Err(ControlError::InvalidAuthority)
     }
 
     /// One fresh pinned admission plus local leader proof for confirmation.
+    ///
+    /// The returned owner is compared with the exact attempted owner by the
+    /// caller, so a coincidentally matching pointer cannot substitute for a
+    /// currently admissible grant.
     async fn confirm_installation<S: ConditionalObjectStore>(
         &self,
         session: &CoordinatorSession,
         attempt: &InstallationAttempt<'_, S>,
         deadline: Instant,
-    ) -> ControlResult<()> {
+    ) -> ControlResult<InstalledOwner> {
         self.installation_admission(
             session,
             attempt.shard,
@@ -2114,7 +2116,6 @@ impl<C: Connector> CoordinatorDriver<C> {
             deadline,
         )
         .await
-        .map(|_| ())
     }
 
     /// Explicitly resign the current leadership.

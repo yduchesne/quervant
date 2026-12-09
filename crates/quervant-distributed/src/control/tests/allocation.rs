@@ -337,6 +337,29 @@ impl Fixture {
         panic!("coordinator did not re-acquire leadership");
     }
 
+    /// Create a second Coordinator handle and let it acquire leadership by
+    /// expiring the current leader lease. Test metadata may establish legal
+    /// assignment and leadership, but never writes the competing pointer.
+    async fn acquire_other(&self, id: u64) -> CoordinatorDriver<FakeConnector> {
+        let mut coord =
+            CoordinatorDriver::new(self.connector.clone(), CoordinatorId::new(id).unwrap());
+        let leader_lease = self
+            .model
+            .lock()
+            .unwrap()
+            .current(&leader_key())
+            .map(|version| version.lease);
+        if let Some(lease) = leader_lease {
+            self.model.lock().unwrap().expire(lease);
+        }
+        for _ in 0..10 {
+            if let Ok(CoordinatorTick::Acquired { .. }) = coord.tick().await {
+                return coord;
+            }
+        }
+        panic!("second coordinator did not acquire leadership");
+    }
+
     fn grant_transactions(&self) -> usize {
         self.connector.grant_txn_calls()
     }
@@ -1352,6 +1375,17 @@ fn next_owner_pointer(
     ))
 }
 
+/// One pointer in the generation-1 `RECOVERING` state.
+fn recovering_pointer(shard: LogicalShardId) -> PublicationPointer {
+    let operation = RecoveryOperationId::from_source(generation_one()).unwrap();
+    changed(PublicationPointer::initial(shard).begin_recovery(
+        PointerRevision::new(1).unwrap(),
+        shard,
+        generation_one(),
+        operation,
+    ))
+}
+
 /// A complete committed generation descriptor attached to an owned pointer.
 fn with_committed(pointer: PublicationPointer) -> PublicationPointer {
     let shard = pointer.shard();
@@ -2040,11 +2074,13 @@ async fn installation_t5_leadership_loss_is_typed_and_never_instant_revocation()
     assert_eq!(store.swaps(), 0);
     assert_eq!(store.mutation_counts(), (0, 0, 0));
 
-    // A locally valid proof at submission is a temporal race: lease loss after
-    // admission neither cancels the submitted CAS nor grants activation.
+    // A locally valid proof at submission still permits the CAS, but a fresh
+    // confirmation after the submitted replacement observes the replaced
+    // leader and never reports admissible ownership.
     let mut fixture = Fixture::ready(1).await;
     let grant = fixture.allocate(0).await.unwrap();
     let shard = fixture.shard(0);
+    let model = fixture.model.clone();
     let store = Arc::new(fixture.guarded());
     let (arrived, release) = store.arm_pre_cas();
     let mut future = Box::pin(
@@ -2064,16 +2100,24 @@ async fn installation_t5_leadership_loss_is_typed_and_never_instant_revocation()
         .map(|version| version.lease)
         .unwrap();
     fixture.model.lock().unwrap().expire(leader_lease);
+    let before = model_image(&model.lock().unwrap());
     release.send(()).expect("release the parked CAS");
-    let installed = future
-        .await
-        .expect("a locally valid proof still permits the submitted CAS");
-    assert_eq!(installed.owner(), owner_at(1, 1, 1));
-    assert_eq!(installed.revision().get(), 2);
-    assert_eq!(store.swaps(), 1);
+    assert_eq!(
+        future.await.unwrap_err(),
+        ControlError::NotLeader,
+        "the forwarded CAS may apply but the replaced leader cannot confirm"
+    );
+    assert_eq!(store.swaps(), 1, "exactly one forwarded CAS");
+    assert_eq!(store.mutation_counts(), (0, 0, 0));
     assert_eq!(
         fixture.pointer_object(0),
-        installed_pointer(shard, 1, 1, 1).encode().unwrap()
+        installed_pointer(shard, 1, 1, 1).encode().unwrap(),
+        "the already-submitted CAS really applied"
+    );
+    assert_eq!(
+        model_image(&model.lock().unwrap()),
+        before,
+        "confirmation performs no etcd mutation"
     );
 }
 
@@ -2112,95 +2156,130 @@ async fn installation_t5_expired_local_proof_rejects_before_any_provider_io() {
 
 #[tokio::test]
 async fn installation_t6_cas_order_never_revives_a_superseded_grant() {
-    // Old before successor: both legal installs serialize and the successor is
-    // the final owner.
+    // Old before successor: a separate old Coordinator is parked before its
+    // exact-token CAS while the fixture establishes successor leadership and a
+    // real higher grant. The old CAS may still apply first, but its fresh
+    // confirmation observes the replaced leader and never reports success; the
+    // successor then advances the revision.
     let mut fixture = Fixture::ready(1).await;
     let old = fixture.allocate(0).await.unwrap();
     let shard = fixture.shard(0);
-    let old_store = fixture.guarded();
-    let old_installed = fixture
-        .coord
-        .install_owner(shard, old.grant_id(), &old_store)
-        .await
-        .unwrap();
-    assert_eq!(old_installed.revision().get(), 2);
+    let mut old_coord = fixture.acquire_other(2).await;
+    let old_store = Arc::new(fixture.guarded());
+    let (arrived, release) = old_store.arm_pre_cas();
+    let mut old_future = Box::pin(old_coord.install_owner(shard, old.grant_id(), &*old_store));
+    tokio::select! {
+        result = &mut old_future => panic!("completed before its pre-CAS boundary: {result:?}"),
+        arrived = arrived => arrived.expect("pre-CAS arrival"),
+    }
+    fixture.reacquire_leader().await;
     seed_assignment_change(&fixture).await;
     let successor = fixture.allocate(0).await.unwrap();
+    assert_eq!(successor.epoch().get(), 2);
+    let etcd_before_old = fixture.etcd_image();
+    release.send(()).expect("release the parked old CAS");
+    assert_eq!(
+        old_future.await.unwrap_err(),
+        ControlError::NotLeader,
+        "the applied old pointer is confirmed only under current leadership"
+    );
+    assert_eq!(
+        fixture.etcd_image(),
+        etcd_before_old,
+        "old confirmation writes no etcd"
+    );
+    assert_eq!(
+        fixture.pointer_object(0),
+        installed_pointer(shard, 1, 1, 1).encode().unwrap(),
+        "the old exact-token CAS serialized first"
+    );
+    assert_eq!(old_store.swaps(), 1);
+    assert_eq!(
+        old_store.reads(),
+        2,
+        "one base read and one confirmation read"
+    );
+    assert_eq!(old_store.mutation_counts(), (0, 0, 0));
+
+    let etcd_before_successor = fixture.etcd_image();
     let successor_store = fixture.guarded();
     let successor_installed = fixture
         .coord
         .install_owner(shard, successor.grant_id(), &successor_store)
         .await
-        .unwrap();
+        .expect("successor installation");
+    assert_eq!(successor_installed.owner(), owner_at(2, 1, 1));
     assert_eq!(successor_installed.revision().get(), 3);
-    assert_eq!(old_store.swaps(), 1);
     assert_eq!(successor_store.swaps(), 1);
+    assert_eq!(
+        successor_store.reads(),
+        2,
+        "one base read and one confirmation read"
+    );
+    assert_eq!(successor_store.mutation_counts(), (0, 0, 0));
+    assert_eq!(
+        fixture.etcd_image(),
+        etcd_before_successor,
+        "successor installation writes no etcd"
+    );
     assert_eq!(
         fixture.pointer_object(0),
         next_owner_pointer(installed_pointer(shard, 1, 1, 1), 2, 1, 1)
             .encode()
-            .unwrap()
+            .unwrap(),
+        "the successor is the final owner"
     );
 
-    // Successor first: the old exact-token CAS conflicts and is reported as a
-    // stale request without asserting that it never applied.
+    // Successor first through its own Coordinator: the successor's real CAS
+    // lands before the parked old CAS is released, so the old exact-token CAS
+    // conflicts and the observed higher owner is stale.
     let mut fixture = Fixture::ready(1).await;
     let old = fixture.allocate(0).await.unwrap();
     let shard = fixture.shard(0);
-    let key = pointer_key(shard).unwrap();
-    let (node, incarnation, _) = fixture.writer().await;
-    let mut state = snapshot_of(&fixture.connector, None, None)
-        .await
-        .unwrap()
-        .state;
-    state.state_rev += 1;
-    state.last_writing_term = 1;
-    let new_revision = state.state_rev;
-    state.managed[0].shards[0]
-        .writer
-        .as_mut()
-        .unwrap()
-        .assignment_rev = AssignmentRevision::new(new_revision).unwrap();
-    let successor_grant = RawGrant::at(
-        1,
-        2,
-        node.get(),
-        incarnation.get(),
-        new_revision,
-        fixture.seed.schema_version,
-        fixture.seed.sha,
-        fixture.count,
-    )
-    .encode(shard);
-    let successor_pointer = next_owner_pointer(installed_pointer(shard, 1, 1, 1), 2, 1, 1);
-    let successor_bytes = successor_pointer.encode().unwrap();
-    let store = Arc::new(fixture.guarded());
-    let (arrived, release) = store.arm_pre_cas();
-    let mut future = Box::pin(fixture.coord.install_owner(shard, old.grant_id(), &*store));
+    let mut old_coord = fixture.acquire_other(2).await;
+    let old_store = Arc::new(fixture.guarded());
+    let (arrived, release) = old_store.arm_pre_cas();
+    let mut old_future = Box::pin(old_coord.install_owner(shard, old.grant_id(), &*old_store));
     tokio::select! {
-        result = &mut future => panic!("completed before its pre-CAS boundary: {result:?}"),
+        result = &mut old_future => panic!("completed before its pre-CAS boundary: {result:?}"),
         arrived = arrived => arrived.expect("pre-CAS arrival"),
     }
-    {
-        // The competing successor CAS and its durable allocation complete first.
-        let mut model = fixture.model.lock().unwrap();
-        force_state(&mut model, &state, (new_revision + 1) as i64);
-        let at = model.revision + 1;
-        model.put_at(at, grant_key(shard), successor_grant, 0);
-    }
-    fixture.objects.insert_raw(&key, &successor_bytes);
-    release.send(()).expect("release the parked CAS");
+    fixture.reacquire_leader().await;
+    seed_assignment_change(&fixture).await;
+    let successor = fixture.allocate(0).await.unwrap();
+    assert_eq!(successor.epoch().get(), 2);
+    let successor_store = fixture.guarded();
+    let successor_installed = fixture
+        .coord
+        .install_owner(shard, successor.grant_id(), &successor_store)
+        .await
+        .expect("successor installation");
+    assert_eq!(successor_installed.owner(), owner_at(2, 1, 1));
+    assert_eq!(successor_installed.revision().get(), 2);
+    let successor_bytes = installed_pointer(shard, 2, 1, 1).encode().unwrap();
+    assert_eq!(fixture.pointer_object(0), successor_bytes);
+    let etcd_before_old = fixture.etcd_image();
+    release.send(()).expect("release the parked old CAS");
     assert_eq!(
-        future.await.unwrap_err(),
+        old_future.await.unwrap_err(),
         ControlError::StaleAssignment,
-        "the pointer-order check reports the request as no longer current"
+        "the old exact-token CAS conflicts with the already installed successor"
     );
-    assert_eq!(store.swaps(), 1);
     assert_eq!(
-        store.mutation_counts(),
-        (0, 0, 0),
-        "no repair, replacement or delete"
+        fixture.etcd_image(),
+        etcd_before_old,
+        "conflict reconciliation writes no etcd"
     );
+    assert_eq!(old_store.swaps(), 1);
+    assert_eq!(old_store.reads(), 2, "one base read and one conflict read");
+    assert_eq!(old_store.mutation_counts(), (0, 0, 0));
+    assert_eq!(successor_store.swaps(), 1);
+    assert_eq!(
+        successor_store.reads(),
+        2,
+        "one base read and one confirmation read"
+    );
+    assert_eq!(successor_store.mutation_counts(), (0, 0, 0));
     assert_eq!(fixture.pointer_object(0), successor_bytes);
 
     // A later explicit invocation begins with a fresh token and still rejects
@@ -2457,6 +2536,243 @@ async fn installation_t7_late_response_is_ambiguous_and_never_a_confirmation() {
     assert_eq!(confirmed.owner(), owner_at(1, 1, 1));
     assert_eq!(confirmed.revision().get(), 2);
     assert_eq!(confirm_store.swaps(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// T7 — provider-confirmed application still requires fresh confirmation.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn installation_t7_applied_cas_confirmation_is_fresh_and_never_fallback_success() {
+    // A provider `Ok(())` with an unreadable reconciliation is ambiguous, not
+    // success: the observed pointer cannot confirm current admission.
+    let mut fixture = Fixture::ready(1).await;
+    let grant = fixture.allocate(0).await.unwrap();
+    let shard = fixture.shard(0);
+    let store = Arc::new(fixture.guarded());
+    let (arrived, release) = store.arm_post_cas();
+    let mut future = Box::pin(
+        fixture
+            .coord
+            .install_owner(shard, grant.grant_id(), &*store),
+    );
+    tokio::select! {
+        result = &mut future => panic!("completed before its post-CAS boundary: {result:?}"),
+        arrived = arrived => arrived.expect("post-CAS arrival"),
+    }
+    fixture
+        .objects
+        .set_conditional_read_fault(FaultKind::ReadInterrupt);
+    release.send(()).expect("release the parked CAS");
+    assert_eq!(
+        future.await.unwrap_err(),
+        ControlError::AmbiguousWrite,
+        "an applied provider call without a readable confirmation is ambiguous"
+    );
+    assert_eq!(store.swaps(), 1, "no duplicate CAS");
+    assert_eq!(
+        fixture.pointer_object(0),
+        installed_pointer(shard, 1, 1, 1).encode().unwrap(),
+        "the forwarded provider call really applied"
+    );
+
+    // A provider `Ok(())` after leadership was replaced never reports success.
+    let mut fixture = Fixture::ready(1).await;
+    let grant = fixture.allocate(0).await.unwrap();
+    let shard = fixture.shard(0);
+    let store = Arc::new(fixture.guarded());
+    let (arrived, release) = store.arm_post_cas();
+    let mut future = Box::pin(
+        fixture
+            .coord
+            .install_owner(shard, grant.grant_id(), &*store),
+    );
+    tokio::select! {
+        result = &mut future => panic!("completed before its post-CAS boundary: {result:?}"),
+        arrived = arrived => arrived.expect("post-CAS arrival"),
+    }
+    let leader_lease = fixture
+        .model
+        .lock()
+        .unwrap()
+        .current(&leader_key())
+        .map(|version| version.lease)
+        .unwrap();
+    fixture.model.lock().unwrap().expire(leader_lease);
+    release.send(()).expect("release the parked CAS");
+    assert_eq!(future.await.unwrap_err(), ControlError::NotLeader);
+    assert_eq!(store.swaps(), 1);
+    assert_eq!(
+        fixture.pointer_object(0),
+        installed_pointer(shard, 1, 1, 1).encode().unwrap()
+    );
+
+    // A provider `Ok(())` after the latest durable grant was superseded is a
+    // stale request even though the exact attempted owner is on the pointer.
+    let mut fixture = Fixture::ready(1).await;
+    let grant = fixture.allocate(0).await.unwrap();
+    let shard = fixture.shard(0);
+    let model = fixture.model.clone();
+    let grant_key_bytes = grant_key(shard);
+    let superseded_at = fixture.revision() + 1;
+    let (node, incarnation, assignment) = fixture.writer().await;
+    let superseded = RawGrant::at(
+        1,
+        2,
+        node.get(),
+        incarnation.get(),
+        assignment.get(),
+        fixture.seed.schema_version,
+        fixture.seed.sha,
+        fixture.count,
+    )
+    .encode(shard);
+    let store = Arc::new(fixture.guarded());
+    let (arrived, release) = store.arm_post_cas();
+    let mut future = Box::pin(
+        fixture
+            .coord
+            .install_owner(shard, grant.grant_id(), &*store),
+    );
+    tokio::select! {
+        result = &mut future => panic!("completed before its post-CAS boundary: {result:?}"),
+        arrived = arrived => arrived.expect("post-CAS arrival"),
+    }
+    model
+        .lock()
+        .unwrap()
+        .put_at(superseded_at, grant_key_bytes, superseded, 0);
+    release.send(()).expect("release the parked CAS");
+    assert_eq!(
+        future.await.unwrap_err(),
+        ControlError::StaleAssignment,
+        "fresh admission proves the submitted grant was superseded"
+    );
+    assert_eq!(store.swaps(), 1);
+    assert_eq!(
+        fixture.pointer_object(0),
+        installed_pointer(shard, 1, 1, 1).encode().unwrap()
+    );
+
+    // A provider `Ok(())` after a higher owner was installed observes that
+    // higher owner and reports a stale request, never its own proposal.
+    let mut fixture = Fixture::ready(1).await;
+    let grant = fixture.allocate(0).await.unwrap();
+    let shard = fixture.shard(0);
+    let key = pointer_key(shard).unwrap();
+    let store = Arc::new(fixture.guarded());
+    let (arrived, release) = store.arm_post_cas();
+    let mut future = Box::pin(
+        fixture
+            .coord
+            .install_owner(shard, grant.grant_id(), &*store),
+    );
+    tokio::select! {
+        result = &mut future => panic!("completed before its post-CAS boundary: {result:?}"),
+        arrived = arrived => arrived.expect("post-CAS arrival"),
+    }
+    let higher = next_owner_pointer(installed_pointer(shard, 1, 1, 1), 2, 1, 1);
+    fixture.objects.insert_raw(&key, &higher.encode().unwrap());
+    release.send(()).expect("release the parked CAS");
+    assert_eq!(future.await.unwrap_err(), ControlError::StaleAssignment);
+    assert_eq!(store.swaps(), 1);
+    assert_eq!(fixture.pointer_object(0), higher.encode().unwrap());
+    assert_eq!(store.mutation_counts(), (0, 0, 0));
+
+    // A malformed follow-up pointer is definitive invalid authority even after
+    // the provider confirmed application.
+    let mut fixture = Fixture::ready(1).await;
+    let grant = fixture.allocate(0).await.unwrap();
+    let shard = fixture.shard(0);
+    let key = pointer_key(shard).unwrap();
+    let store = Arc::new(fixture.guarded());
+    let (arrived, release) = store.arm_post_cas();
+    let mut future = Box::pin(
+        fixture
+            .coord
+            .install_owner(shard, grant.grant_id(), &*store),
+    );
+    tokio::select! {
+        result = &mut future => panic!("completed before its post-CAS boundary: {result:?}"),
+        arrived = arrived => arrived.expect("post-CAS arrival"),
+    }
+    fixture.objects.insert_raw(&key, b"not-a-pointer");
+    release.send(()).expect("release the parked CAS");
+    assert_eq!(future.await.unwrap_err(), ControlError::InvalidAuthority);
+    assert_eq!(store.swaps(), 1);
+
+    // A missing follow-up pointer cannot prove nonapplication or success.
+    let mut fixture = Fixture::ready(1).await;
+    let grant = fixture.allocate(0).await.unwrap();
+    let shard = fixture.shard(0);
+    let key = pointer_key(shard).unwrap();
+    let store = Arc::new(fixture.guarded());
+    let (arrived, release) = store.arm_post_cas();
+    let mut future = Box::pin(
+        fixture
+            .coord
+            .install_owner(shard, grant.grant_id(), &*store),
+    );
+    tokio::select! {
+        result = &mut future => panic!("completed before its post-CAS boundary: {result:?}"),
+        arrived = arrived => arrived.expect("post-CAS arrival"),
+    }
+    fixture.objects.delete(&key).await.unwrap();
+    release.send(()).expect("release the parked CAS");
+    assert_eq!(future.await.unwrap_err(), ControlError::AmbiguousWrite);
+    assert_eq!(store.swaps(), 1);
+
+    // A structurally valid but non-NORMAL follow-up is invalid authority.
+    let mut fixture = Fixture::ready(1).await;
+    let grant = fixture.allocate(0).await.unwrap();
+    let shard = fixture.shard(0);
+    let key = pointer_key(shard).unwrap();
+    let store = Arc::new(fixture.guarded());
+    let (arrived, release) = store.arm_post_cas();
+    let mut future = Box::pin(
+        fixture
+            .coord
+            .install_owner(shard, grant.grant_id(), &*store),
+    );
+    tokio::select! {
+        result = &mut future => panic!("completed before its post-CAS boundary: {result:?}"),
+        arrived = arrived => arrived.expect("post-CAS arrival"),
+    }
+    fixture.objects.insert_raw(
+        &key,
+        &recovering_pointer(shard)
+            .encode()
+            .expect("recovering bytes"),
+    );
+    release.send(()).expect("release the parked CAS");
+    assert_eq!(future.await.unwrap_err(), ControlError::InvalidAuthority);
+    assert_eq!(store.swaps(), 1);
+
+    // A same-epoch different owner observed after application is invalid and
+    // is never confused with replay or success.
+    let mut fixture = Fixture::ready(1).await;
+    let grant = fixture.allocate(0).await.unwrap();
+    let shard = fixture.shard(0);
+    let key = pointer_key(shard).unwrap();
+    let store = Arc::new(fixture.guarded());
+    let (arrived, release) = store.arm_post_cas();
+    let mut future = Box::pin(
+        fixture
+            .coord
+            .install_owner(shard, grant.grant_id(), &*store),
+    );
+    tokio::select! {
+        result = &mut future => panic!("completed before its post-CAS boundary: {result:?}"),
+        arrived = arrived => arrived.expect("post-CAS arrival"),
+    }
+    let conflicting = installed_pointer(shard, 1, 2, 2);
+    fixture
+        .objects
+        .insert_raw(&key, &conflicting.encode().unwrap());
+    release.send(()).expect("release the parked CAS");
+    assert_eq!(future.await.unwrap_err(), ControlError::InvalidAuthority);
+    assert_eq!(store.swaps(), 1);
+    assert_eq!(fixture.pointer_object(0), conflicting.encode().unwrap());
 }
 
 // ---------------------------------------------------------------------------

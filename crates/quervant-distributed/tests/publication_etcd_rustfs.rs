@@ -2344,6 +2344,27 @@ async fn elect_successor(rig: &mut InstallationRig, id: u64) {
     acquire_within(&mut rig.coord, Duration::from_secs(30)).await;
 }
 
+/// Revoke the observed leader lease and return a fresh, independently elected
+/// Coordinator handle without replacing `rig.coord`.
+async fn elect_coordinator(rig: &mut InstallationRig, id: u64) -> Coordinator {
+    let snapshot = rig.cluster.root().snapshot(b"/quervant/v1/").await;
+    if let Some(leader) = snapshot.records.get(LEADER_KEY)
+        && leader.lease > 0
+    {
+        assert!(
+            rig.cluster
+                .root()
+                .try_revoke_lease(leader.lease)
+                .await
+                .is_ok(),
+            "revoke the observed leader lease"
+        );
+    }
+    let mut fresh = coordinator(&rig.cluster, &rig.cluster.pki.coord_a, id);
+    acquire_within(&mut fresh, Duration::from_secs(30)).await;
+    fresh
+}
+
 #[tokio::test]
 #[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
 async fn publication_owner_installation_is_cross_store_safe_on_real_services() {
@@ -2425,23 +2446,133 @@ async fn publication_owner_installation_is_cross_store_safe_on_real_services() {
         "replay never writes etcd"
     );
 
+    // A genuine higher-epoch owner installation changes the pointer through one
+    // real CAS while preserving the complete committed descriptor. The fixture
+    // establishes legal successor leadership, writer incarnation and grant; the
+    // installation itself must not create/replace/delete any object or write
+    // etcd.
+    restart_writer(&mut rig).await;
+    let successor = allocate_epoch(&mut rig).await;
+    assert_eq!(successor.epoch().get(), 2);
+    assert_eq!(successor.incarnation().get(), 2);
+    let etcd_before_owner_change = rig.cluster.root().snapshot(b"/quervant/v1/").await;
+    let successor_store = GuardedStore::new(rig.fixture.authority_store(0));
+    let installed_successor = rig
+        .coord
+        .install_owner(shard, successor.grant_id(), &successor_store)
+        .await
+        .expect("higher-epoch owner installation");
+    assert_eq!(installed_successor.owner().epoch().get(), 2);
+    assert_eq!(
+        installed_successor.owner().node_id(),
+        NodeId::new(1).unwrap()
+    );
+    assert_eq!(installed_successor.owner().incarnation().get(), 2);
+    assert_eq!(installed_successor.owner().grant_id(), successor.grant_id());
+    assert_eq!(installed_successor.revision().get(), 4);
+    let expected_owner_change = committed_owner_qpub(
+        shard,
+        4,
+        2,
+        1,
+        2,
+        b"d04e manifest bytes",
+        [0xa1; 16],
+        b"d04e intent bytes",
+    );
+    assert_eq!(
+        rig.fixture.root_get(&path).body,
+        expected_owner_change,
+        "the complete committed descriptor survives the owner-changing CAS"
+    );
+    let owner_change_etag = rig.fixture.root_etag(&path).expect("owner-change ETag");
+    assert_ne!(owner_change_etag, seeded_etag);
+    assert_eq!(successor_store.counts(), (0, 1, 0));
+    assert_eq!(successor_store.mutation_counts(), (0, 1, 0));
+    assert_eq!(
+        rig.cluster.root().snapshot(b"/quervant/v1/").await.records,
+        etcd_before_owner_change.records,
+        "the owner-changing installation writes no etcd"
+    );
+
     rig.cluster.finish().await;
 }
 
 #[tokio::test]
 #[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
 async fn publication_owner_installation_cas_order_preserves_final_owner_on_real_services() {
-    // Old before successor: both admitted installs serialize at the provider.
+    // Old before successor: a separate old Coordinator is parked before its
+    // exact-token CAS while the fixture establishes successor leadership,
+    // writer reassignment and a real higher grant. The controlled release still
+    // lets the old CAS serialize first; its fresh confirmation must observe the
+    // replaced leader and never report success. The successor then advances the
+    // revision through its own real CAS.
     let mut rig = installation_rig("install-r2a").await;
     let shard = rig.shard();
     let old = allocate_epoch(&mut rig).await;
-    let old_store = GuardedStore::new(rig.fixture.authority_store(0));
-    let old_installed = rig
+    let mut old_coord = elect_coordinator(&mut rig, 2).await;
+    let path = rig.path();
+    let old_store = std::sync::Arc::new(GuardedStore::new(rig.fixture.authority_store(0)));
+    let (arrived, release) = old_store.arm_pre_cas_pause();
+    let mut old_future = Box::pin(old_coord.install_owner(shard, old.grant_id(), &*old_store));
+    tokio::select! {
+        result = &mut old_future => panic!("completed before its pre-CAS boundary: {result:?}"),
+        arrived = arrived => arrived.expect("pre-CAS arrival"),
+    }
+    rig.coord = elect_coordinator(&mut rig, 3).await;
+    restart_writer(&mut rig).await;
+    let successor = allocate_epoch(&mut rig).await;
+    assert_eq!(successor.epoch().get(), 2);
+    assert_eq!(successor.incarnation().get(), 2);
+    release.send(()).expect("release the parked old CAS");
+    assert_eq!(
+        old_future.await.unwrap_err(),
+        ControlError::NotLeader,
+        "the applied old pointer is confirmed only under current leadership"
+    );
+    assert_eq!(
+        rig.fixture.root_get(&path).body,
+        owner_qpub(shard, 2, 1, 1, 1),
+        "the old exact-token CAS serialized first"
+    );
+    assert_eq!(old_store.counts(), (0, 1, 0));
+    assert_eq!(old_store.read_counts().0, 2);
+    assert_eq!(old_store.mutation_counts(), (0, 1, 0));
+
+    let successor_store = GuardedStore::new(rig.fixture.authority_store(0));
+    let successor_installed = rig
         .coord
-        .install_owner(shard, old.grant_id(), &old_store)
+        .install_owner(shard, successor.grant_id(), &successor_store)
         .await
-        .expect("old installation");
-    assert_eq!(old_installed.revision().get(), 2);
+        .expect("successor installation");
+    assert_eq!(successor_installed.owner().epoch().get(), 2);
+    assert_eq!(successor_installed.revision().get(), 3);
+    let expected = owner_qpub(shard, 3, 2, 1, 2);
+    assert_eq!(rig.fixture.root_get(&path).body, expected);
+    assert_eq!(successor_store.counts(), (0, 1, 0));
+    assert_eq!(successor_store.read_counts().0, 2);
+    assert_eq!(successor_store.mutation_counts(), (0, 1, 0));
+    assert_eq!(old_store.counts(), (0, 1, 0), "no old retry");
+    rig.cluster.finish().await;
+
+    // Successor first: a second real Coordinator installation lands its CAS
+    // while the old admitted invocation is parked before its exact-token CAS.
+    // The old CAS must conflict and be reported stale, leaving the successor as
+    // the final owner with unchanged bytes and ETag.
+    let mut rig = installation_rig("install-r2b").await;
+    let shard = rig.shard();
+    let old = allocate_epoch(&mut rig).await;
+    let mut old_coord = elect_coordinator(&mut rig, 2).await;
+    let path = rig.path();
+    let initial_etag = rig.fixture.root_etag(&path).expect("initial ETag");
+    let store = std::sync::Arc::new(GuardedStore::new(rig.fixture.authority_store(0)));
+    let (arrived, release) = store.arm_pre_cas_pause();
+    let mut future = Box::pin(old_coord.install_owner(shard, old.grant_id(), &*store));
+    tokio::select! {
+        result = &mut future => panic!("completed before its pre-CAS boundary: {result:?}"),
+        arrived = arrived => arrived.expect("pre-CAS arrival"),
+    }
+    rig.coord = elect_coordinator(&mut rig, 3).await;
     restart_writer(&mut rig).await;
     let successor = allocate_epoch(&mut rig).await;
     assert_eq!(successor.epoch().get(), 2);
@@ -2453,47 +2584,27 @@ async fn publication_owner_installation_cas_order_preserves_final_owner_on_real_
         .await
         .expect("successor installation");
     assert_eq!(successor_installed.owner().epoch().get(), 2);
-    assert_eq!(successor_installed.revision().get(), 3);
-    let expected = owner_qpub(shard, 3, 2, 1, 2);
-    assert_eq!(rig.fixture.root_get(&rig.path()).body, expected);
-    assert_eq!(old_store.counts(), (0, 1, 0));
-    assert_eq!(successor_store.counts(), (0, 1, 0));
-    rig.cluster.finish().await;
-
-    // Successor first: a competing provider replacement lands while the old
-    // admitted invocation is parked before its exact-token CAS. The old CAS
-    // must conflict and be reported as a stale request, leaving the successor
-    // as the final owner.
-    let mut rig = installation_rig("install-r2b").await;
-    let shard = rig.shard();
-    let old = allocate_epoch(&mut rig).await;
-    let path = rig.path();
-    let initial_etag = rig.fixture.root_etag(&path).expect("initial ETag");
-    let store = std::sync::Arc::new(GuardedStore::new(rig.fixture.authority_store(0)));
-    let (arrived, release) = store.arm_pre_cas_pause();
-    let mut future = Box::pin(rig.coord.install_owner(shard, old.grant_id(), &*store));
-    tokio::select! {
-        result = &mut future => panic!("completed before its pre-CAS boundary: {result:?}"),
-        arrived = arrived => arrived.expect("pre-CAS arrival"),
-    }
-    // Apply the competing successor pointer directly through the root fixture.
-    // This forces the provider CAS order without a second production transition
-    // or a competing CAS algorithm in the test wrapper.
-    let successor_bytes = owner_qpub(shard, 2, 2, 1, 1);
-    assert_eq!(rig.fixture.root_put(&path, &successor_bytes).status, 200);
+    assert_eq!(successor_installed.revision().get(), 2);
+    let successor_bytes = owner_qpub(shard, 2, 2, 1, 2);
+    assert_eq!(rig.fixture.root_get(&path).body, successor_bytes);
     let successor_etag = rig.fixture.root_etag(&path).expect("successor ETag");
     assert_ne!(successor_etag, initial_etag);
     release.send(()).expect("release the parked CAS");
     assert_eq!(
         future.await.unwrap_err(),
         ControlError::StaleAssignment,
-        "the pointer-order check reports the superseded request"
+        "the old exact-token CAS conflicts with the already installed successor"
     );
     assert_eq!(
         store.counts(),
         (0, 1, 0),
         "the old exact-token CAS was forwarded once"
     );
+    assert_eq!(store.read_counts().0, 2);
+    assert_eq!(store.mutation_counts(), (0, 1, 0));
+    assert_eq!(successor_store.counts(), (0, 1, 0));
+    assert_eq!(successor_store.read_counts().0, 2);
+    assert_eq!(successor_store.mutation_counts(), (0, 1, 0));
     assert_eq!(rig.fixture.root_get(&path).body, successor_bytes);
     assert_eq!(
         rig.fixture.root_etag(&path).as_deref(),
@@ -2597,12 +2708,19 @@ async fn publication_owner_installation_stale_grant_and_leadership_rejects_on_re
             .is_ok()
     );
     release.send(()).expect("release the parked CAS");
-    let installed = future
-        .await
-        .expect("the already-submitted request is judged by pointer order");
-    assert_eq!(installed.owner().epoch().get(), 2);
-    assert_eq!(installed.revision().get(), 2);
+    assert_eq!(
+        future.await.unwrap_err(),
+        ControlError::NotLeader,
+        "the already-submitted request may apply but the replaced leader cannot confirm"
+    );
     assert_eq!(store.counts(), (0, 1, 0));
+    assert_eq!(store.mutation_counts(), (0, 1, 0));
+    let applied = owner_qpub(shard, 2, 2, 1, 2);
+    assert_eq!(
+        rig.fixture.root_get(&path).body,
+        applied,
+        "the already-forwarded CAS really applied"
+    );
 
     // The stale local proof is not reused. A later fresh-token stale attempt is
     // rejected without a CAS after a successor grant is seeded.
@@ -2723,6 +2841,44 @@ async fn publication_owner_installation_lost_ack_is_reconciled_once_on_real_serv
         "the forwarded real CAS really applied"
     );
     elect_successor(&mut rig, 9).await;
+    let confirm_store = GuardedStore::new(rig.fixture.authority_store(0));
+    let confirmed = rig
+        .coord
+        .install_owner(shard, grant.grant_id(), &confirm_store)
+        .await
+        .expect("fresh read-only confirmation");
+    assert_eq!(confirmed.owner().epoch().get(), 1);
+    assert_eq!(confirmed.revision().get(), 2);
+    assert_eq!(confirm_store.counts(), (0, 0, 0));
+    assert_eq!(rig.fixture.root_get(&path).body, applied);
+    rig.cluster.finish().await;
+
+    // A provider-confirmed apply with the one bounded reconciliation read
+    // unavailable is ambiguous. The wrapper returns `Ok(())` for the real CAS;
+    // only the follow-up read is faulted. The applied bytes are verified
+    // independently and a later invocation confirms them read-only.
+    let mut rig = installation_rig("install-r4c").await;
+    let shard = rig.shard();
+    let grant = allocate_epoch(&mut rig).await;
+    let path = rig.path();
+    let store = std::sync::Arc::new(GuardedStore::new(rig.fixture.authority_store(0)));
+    let (arrived, release) = store.arm_post_cas_pause();
+    let mut future = Box::pin(rig.coord.install_owner(shard, grant.grant_id(), &*store));
+    tokio::select! {
+        result = &mut future => panic!("completed before its post-CAS boundary: {result:?}"),
+        arrived = arrived => arrived.expect("post-CAS arrival"),
+    }
+    store.fail_next_versioned_read();
+    release.send(()).expect("release the parked CAS");
+    assert_eq!(future.await.unwrap_err(), ControlError::AmbiguousWrite);
+    assert_eq!(store.counts(), (0, 1, 0), "no duplicate CAS");
+    let applied = owner_qpub(shard, 2, 1, 1, 1);
+    assert_eq!(
+        rig.fixture.root_get(&path).body,
+        applied,
+        "the forwarded real CAS really applied"
+    );
+    elect_successor(&mut rig, 10).await;
     let confirm_store = GuardedStore::new(rig.fixture.authority_store(0));
     let confirmed = rig
         .coord
