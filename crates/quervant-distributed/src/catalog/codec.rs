@@ -50,6 +50,8 @@ pub(crate) const PHASE_NORMAL: u8 = 1;
 pub(crate) const OPERATION_ABSENT: u8 = 0;
 /// The initial grant-allocation presence flags (no epoch, no grant).
 pub(crate) const ALLOCATION_EMPTY: u8 = 0;
+/// The populated grant-allocation presence flags (epoch and latest grant).
+pub(crate) const ALLOCATION_POPULATED: u8 = 3;
 /// Maximum provisioned shards (matching the catalog routing cap).
 pub(crate) const MAX_PROVISIONING_SHARDS: u32 = 1024;
 
@@ -141,6 +143,13 @@ impl<'a> Reader<'a> {
         let mut array = [0u8; 8];
         array.copy_from_slice(bytes);
         Ok(u64::from_be_bytes(array))
+    }
+
+    fn array16(&mut self) -> CatalogResult<[u8; 16]> {
+        let bytes = self.take(16)?;
+        let mut array = [0u8; 16];
+        array.copy_from_slice(bytes);
+        Ok(array)
     }
 
     fn array32(&mut self) -> CatalogResult<[u8; 32]> {
@@ -744,22 +753,42 @@ impl ProvisioningRecord {
 }
 
 // ---------------------------------------------------------------------------
-// Kind 7 — Initial grant-allocation domain.
+// Kind 7 — Initial and populated grant-allocation domain.
 // ---------------------------------------------------------------------------
 
-/// The explicitly established empty grant-allocation domain for one shard.
+/// The immutable numeric payload of the latest durable writer grant.
 ///
-/// Both the highest installed owner epoch and the latest grant are absent. The
-/// presence flags are reserved for D04-D's compatible extension; D04-P1 only
-/// accepts the exact empty value and rejects flags `1`, `2`, `3` (and any other
-/// value) plus trailing bytes.
+/// This is deliberately control-plane agnostic: every identity is its raw
+/// big-endian number and the control layer converts those numbers through its
+/// own checked newtypes. The catalog codec only enforces structural ranges
+/// (nonzero identities, a matching grant pair and a decodable topology).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GrantRecord {
+    pub(crate) grant_id: [u8; 16],
+    pub(crate) node: u64,
+    pub(crate) incarnation: u64,
+    pub(crate) assignment_revision: u64,
+    pub(crate) schema_version: u64,
+    pub(crate) schema_sha: [u8; 32],
+    pub(crate) routing_shard_count: u32,
+    pub(crate) routing_hash_tag: u16,
+    pub(crate) routing_version: u64,
+}
+
+/// The durable high-water mark and latest grant for one shard.
+///
+/// Exactly two shapes exist: the exact 37-byte initial value with both fields
+/// absent, and a populated value with both fields present. The empty shape is
+/// the byte-for-byte D04-P1 record; a populated record is the only compatible
+/// extension and preserves the same kind and key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct GrantAllocation {
     pub(crate) cluster_id: ClusterId,
     pub(crate) index_id: IndexId,
     pub(crate) shard: u32,
     pub(crate) recovery_generation: u64,
-    pub(crate) presence_flags: u8,
+    pub(crate) highest_epoch: Option<u64>,
+    pub(crate) grant: Option<GrantRecord>,
 }
 
 impl GrantAllocation {
@@ -769,27 +798,99 @@ impl GrantAllocation {
             index_id: shard.index(),
             shard: shard.shard(),
             recovery_generation: INITIAL_RECOVERY_GENERATION,
-            presence_flags: ALLOCATION_EMPTY,
+            highest_epoch: None,
+            grant: None,
+        }
+    }
+
+    /// Build a populated allocation from already-validated numeric fields.
+    pub(crate) fn allocated(
+        shard: LogicalShardId,
+        recovery_generation: u64,
+        highest_epoch: u64,
+        grant: GrantRecord,
+    ) -> Self {
+        Self {
+            cluster_id: shard.cluster(),
+            index_id: shard.index(),
+            shard: shard.shard(),
+            recovery_generation,
+            highest_epoch: Some(highest_epoch),
+            grant: Some(grant),
+        }
+    }
+
+    /// Whether this is the exact initial empty value.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.highest_epoch.is_none() && self.grant.is_none()
+    }
+
+    /// The persisted presence flags for this shape (`0` or `3`).
+    pub(crate) fn presence_flags(&self) -> u8 {
+        if self.is_empty() {
+            ALLOCATION_EMPTY
+        } else {
+            ALLOCATION_POPULATED
         }
     }
 
     fn validate(&self) -> CatalogResult<()> {
-        if self.recovery_generation != INITIAL_RECOVERY_GENERATION
-            || self.presence_flags != ALLOCATION_EMPTY
-        {
-            return Err(CatalogError::CorruptMetadata);
+        match (self.highest_epoch, self.grant) {
+            (None, None) => {
+                if self.recovery_generation != INITIAL_RECOVERY_GENERATION {
+                    return Err(CatalogError::CorruptMetadata);
+                }
+                Ok(())
+            }
+            (Some(highest_epoch), Some(grant)) => {
+                if self.recovery_generation == 0 || highest_epoch == 0 {
+                    return Err(CatalogError::CorruptMetadata);
+                }
+                let mut expected = [0u8; 16];
+                expected[..8].copy_from_slice(&self.recovery_generation.to_be_bytes());
+                expected[8..].copy_from_slice(&highest_epoch.to_be_bytes());
+                if grant.grant_id != expected
+                    || grant.node == 0
+                    || grant.incarnation == 0
+                    || grant.assignment_revision == 0
+                    || grant.schema_version == 0
+                {
+                    return Err(CatalogError::CorruptMetadata);
+                }
+                let routing = RoutingTopology::decode(
+                    grant.routing_shard_count,
+                    grant.routing_hash_tag,
+                    grant.routing_version,
+                )?;
+                if self.shard >= routing.shard_count() {
+                    return Err(CatalogError::CorruptMetadata);
+                }
+                Ok(())
+            }
+            _ => Err(CatalogError::CorruptMetadata),
         }
-        Ok(())
     }
 
     pub(crate) fn encode(&self) -> CatalogResult<Vec<u8>> {
         self.validate()?;
-        let mut body = Writer::with_capacity(37);
+        let mut body = Writer::with_capacity(139);
         body.raw(self.cluster_id.as_bytes());
         body.u64(self.index_id.get());
         body.u32(self.shard);
         body.u64(self.recovery_generation);
-        body.u8(self.presence_flags);
+        body.u8(self.presence_flags());
+        if let (Some(highest_epoch), Some(grant)) = (self.highest_epoch, self.grant) {
+            body.u64(highest_epoch);
+            body.raw(&grant.grant_id);
+            body.u64(grant.node);
+            body.u64(grant.incarnation);
+            body.u64(grant.assignment_revision);
+            body.u64(grant.schema_version);
+            body.raw(&grant.schema_sha);
+            body.u32(grant.routing_shard_count);
+            body.u16(grant.routing_hash_tag);
+            body.u64(grant.routing_version);
+        }
         wrap(KIND_GRANT, &body.out)
     }
 
@@ -801,13 +902,33 @@ impl GrantAllocation {
         let shard = reader.u32()?;
         let recovery_generation = reader.u64()?;
         let presence_flags = reader.u8()?;
+        let (highest_epoch, grant) = match presence_flags {
+            ALLOCATION_EMPTY => (None, None),
+            ALLOCATION_POPULATED => {
+                let highest_epoch = reader.u64()?;
+                let grant = GrantRecord {
+                    grant_id: reader.array16()?,
+                    node: reader.u64()?,
+                    incarnation: reader.u64()?,
+                    assignment_revision: reader.u64()?,
+                    schema_version: reader.u64()?,
+                    schema_sha: reader.array32()?,
+                    routing_shard_count: reader.u32()?,
+                    routing_hash_tag: reader.u16()?,
+                    routing_version: reader.u64()?,
+                };
+                (Some(highest_epoch), Some(grant))
+            }
+            _ => return Err(CatalogError::CorruptMetadata),
+        };
         reader.expect_end()?;
         let record = Self {
             cluster_id,
             index_id,
             shard,
             recovery_generation,
-            presence_flags,
+            highest_epoch,
+            grant,
         };
         record.validate()?;
         require_canonical(&record.encode()?, bytes)?;

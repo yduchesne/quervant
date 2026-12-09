@@ -9,17 +9,25 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use crate::catalog::{EntryVersion, IndexId, LogicalShardId, OperationId, ProvisioningOperationId};
-use crate::publication::{PublicationPointer, pointer_key};
+use crate::catalog::codec::{GrantAllocation, GrantRecord};
+use crate::catalog::store::grant_key;
+use crate::catalog::{
+    EntryVersion, IndexId, LogicalShardId, OperationId, ProvisioningOperationId, RoutingTopology,
+    SchemaVersion,
+};
+use crate::publication::{
+    GrantId, OwnerEpoch, PointerState, PublicationPointer, RecoveryGeneration, WriterGrant,
+    pointer_key,
+};
 use quervant_objectstore::{
     ConditionalObjectStore, ConditionalWriteError, ContentDescriptor, ObjectKey, ObjectStore,
     ObjectStoreError, TransferLimits,
 };
 
 use super::backend::{
-    Connector, ControlCompare, ControlTxn, ControlWrite, LEASE_SAFETY_MARGIN, LEASE_TTL_SECONDS,
-    OPERATION_BUDGET, ProvisioningKind, await_before, check_deadline, epoch_key, leader_key,
-    live_key, state_key, term_key,
+    Connector, ControlCompare, ControlTxn, ControlWrite, GrantTxn, LEASE_SAFETY_MARGIN,
+    LEASE_TTL_SECONDS, OPERATION_BUDGET, ProvisioningKind, await_before, check_deadline, epoch_key,
+    leader_key, live_key, state_key, term_key,
 };
 use super::codec;
 use super::etcd::{ControlEndpoints, EtcdFactory};
@@ -320,6 +328,74 @@ fn keep_on_semantic(error: ControlError) -> bool {
             | ControlError::MissingAuthority
             | ControlError::InvalidAuthority
     )
+}
+
+/// Allocation failures that leave the local leader proof intact.
+///
+/// `CorruptMetadata` is included because a malformed persisted authority record
+/// is a semantic rejection, not evidence that this Coordinator lost leadership.
+fn keep_allocation(error: ControlError) -> bool {
+    matches!(
+        error,
+        ControlError::InvalidInput
+            | ControlError::LimitExceeded
+            | ControlError::CorruptMetadata
+            | ControlError::NotFound
+            | ControlError::InvalidLifecycle
+            | ControlError::StaleAssignment
+            | ControlError::StaleEntry
+            | ControlError::OperationConflict
+            | ControlError::MissingAuthority
+            | ControlError::InvalidAuthority
+    )
+}
+
+/// Convert a persisted high-water mark through the checked control newtype.
+fn allocation_high_epoch(allocation: &GrantAllocation) -> ControlResult<Option<OwnerEpoch>> {
+    match allocation.highest_epoch {
+        None => Ok(None),
+        Some(raw) => Ok(Some(
+            OwnerEpoch::new(raw).map_err(|_| ControlError::CorruptMetadata)?,
+        )),
+    }
+}
+
+/// Convert and validate one persisted numeric grant through current newtypes.
+fn stored_writer_grant(
+    shard: LogicalShardId,
+    recovery_generation: RecoveryGeneration,
+    epoch: OwnerEpoch,
+    record: &GrantRecord,
+) -> ControlResult<WriterGrant> {
+    let grant_id =
+        GrantId::from_bytes(record.grant_id).map_err(|_| ControlError::CorruptMetadata)?;
+    if grant_id.recovery_generation() != recovery_generation || grant_id.owner_epoch() != epoch {
+        return Err(ControlError::CorruptMetadata);
+    }
+    let node = NodeId::new(record.node).map_err(|_| ControlError::CorruptMetadata)?;
+    let incarnation = Incarnation::decode(record.incarnation)?;
+    let assignment_revision = AssignmentRevision::decode(record.assignment_revision)?;
+    let schema_version =
+        SchemaVersion::new(record.schema_version).map_err(|_| ControlError::CorruptMetadata)?;
+    let routing = RoutingTopology::decode(
+        record.routing_shard_count,
+        record.routing_hash_tag,
+        record.routing_version,
+    )
+    .map_err(|_| ControlError::CorruptMetadata)?;
+    WriterGrant::new(
+        shard,
+        recovery_generation,
+        epoch,
+        grant_id,
+        node,
+        incarnation,
+        assignment_revision,
+        schema_version,
+        record.schema_sha,
+        routing,
+    )
+    .map_err(|_| ControlError::CorruptMetadata)
 }
 
 // ---------------------------------------------------------------------------
@@ -1296,6 +1372,266 @@ impl<C: Connector> CoordinatorDriver<C> {
         }
     }
 
+    // -- writer-grant allocation (D04-D) ------------------------------------
+
+    /// Allocate or replay one durable writer grant for `shard`.
+    ///
+    /// The QPUB authority record is read first and never written. A fresh
+    /// pinned catalog/control snapshot then authorizes exactly one comparison-
+    /// fenced replacement of the canonical grant key, or an exact replay with no
+    /// transaction.
+    pub async fn allocate_writer_grant<S: ObjectStore>(
+        &mut self,
+        shard: LogicalShardId,
+        objects: &S,
+    ) -> ControlResult<WriterGrant> {
+        let deadline = operation_deadline()?;
+        let Some(session) = self.session.take() else {
+            return Err(ControlError::NotLeader);
+        };
+        let result = self
+            .allocate_inner(&session, shard, objects, deadline)
+            .await;
+        self.finish_allocation_typed(session, deadline, result)
+            .await
+    }
+
+    async fn allocate_inner<S: ObjectStore>(
+        &self,
+        session: &CoordinatorSession,
+        shard: LogicalShardId,
+        objects: &S,
+        deadline: Instant,
+    ) -> ControlResult<WriterGrant> {
+        let deadline = bounded(deadline, session.valid_until);
+        if Instant::now() >= session.valid_until {
+            return Err(ControlError::LeaseLost);
+        }
+        // The authority pointer is read-only here and bounded to 512 bytes.
+        let key = pointer_key(shard).map_err(|_| ControlError::InvalidAuthority)?;
+        let limits = TransferLimits::new(POINTER_READ_LIMIT_BYTES);
+        let bytes = await_before(deadline, objects.get(&key, None, &limits))
+            .await?
+            .map_err(map_object_error)?;
+        let pointer = PublicationPointer::decode(&bytes, shard)
+            .map_err(|_| ControlError::InvalidAuthority)?;
+        // D04-H owns every other generation. A recovering/closed pointer or a
+        // future recovery generation is inadmissible without a write.
+        if pointer.state() != PointerState::Normal || pointer.recovery_generation().get() != 1 {
+            return Err(ControlError::InvalidAuthority);
+        }
+        let generation = pointer.recovery_generation();
+        check_deadline(deadline)?;
+
+        let (mut store, snapshot) = self
+            .prepare_admin(session, deadline, Some(shard.index()), None)
+            .await?;
+        let context = store.allocation_context(deadline, &snapshot, shard).await?;
+        if context.allocation.recovery_generation != generation.get()
+            || context.recovery.effective_generation != generation.get()
+        {
+            return Err(ControlError::InvalidAuthority);
+        }
+
+        // Exact desired writer: managed binding, writer row and live identity.
+        let managed = snapshot
+            .state
+            .managed(shard.index())
+            .ok_or(ControlError::StaleAssignment)?;
+        if !snapshot.catalog_current(managed) {
+            return Err(ControlError::StaleAssignment);
+        }
+        let shard_record = managed
+            .shards
+            .iter()
+            .find(|record| record.shard_number == shard.shard())
+            .ok_or(ControlError::StaleAssignment)?;
+        let writer = shard_record
+            .writer
+            .as_ref()
+            .ok_or(ControlError::StaleAssignment)?;
+        if !snapshot.eligible(writer.node_id, true)
+            || snapshot.epoch(writer.node_id) != Some(writer.incarnation)
+        {
+            return Err(ControlError::StaleAssignment);
+        }
+        let live = snapshot
+            .live(writer.node_id)
+            .ok_or(ControlError::StaleAssignment)?;
+        if live.incarnation != writer.incarnation {
+            return Err(ControlError::StaleAssignment);
+        }
+
+        // The durable allocation must be consistent with any installed owner.
+        let high = allocation_high_epoch(&context.allocation)?;
+        if let Some(owner) = pointer.owner() {
+            match high {
+                None => return Err(ControlError::InvalidAuthority),
+                Some(high) if high.get() < owner.epoch().get() => {
+                    return Err(ControlError::InvalidAuthority);
+                }
+                Some(high) if high.get() == owner.epoch().get() => {
+                    let record = context
+                        .allocation
+                        .grant
+                        .as_ref()
+                        .ok_or(ControlError::InvalidAuthority)?;
+                    let stored = stored_writer_grant(shard, generation, high, record)?;
+                    if stored.node_id() != owner.node_id()
+                        || stored.incarnation() != owner.incarnation()
+                        || stored.grant_id() != owner.grant_id()
+                    {
+                        return Err(ControlError::InvalidAuthority);
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+
+        // Validate any populated latest grant, then replay it only if it is
+        // exactly the current writer and frozen binding.
+        let latest = match (high, context.allocation.grant.as_ref()) {
+            (Some(high), Some(record)) => {
+                Some(stored_writer_grant(shard, generation, high, record)?)
+            }
+            (None, None) => None,
+            _ => return Err(ControlError::CorruptMetadata),
+        };
+        if let Some(existing) = latest
+            && existing.node_id() == writer.node_id
+            && existing.incarnation() == writer.incarnation
+            && existing.assignment_revision() == writer.assignment_rev
+            && existing.schema_version() == context.binding.schema_version
+            && existing.schema_sha() == &context.binding.schema_sha
+            && existing.routing() == context.binding.routing
+        {
+            check_deadline(deadline)?;
+            return Ok(existing);
+        }
+
+        // Durable high-water mark: exactly one checked successor, never a reset.
+        let epoch = match high {
+            None => OwnerEpoch::new(1).map_err(|_| ControlError::CorruptMetadata)?,
+            Some(high) => high
+                .checked_next()
+                .map_err(|_| ControlError::LimitExceeded)?,
+        };
+        let grant_id = GrantId::from_parts(generation, epoch);
+        let record = GrantRecord {
+            grant_id: *grant_id.as_bytes(),
+            node: writer.node_id.get(),
+            incarnation: writer.incarnation.get(),
+            assignment_revision: writer.assignment_rev.get(),
+            schema_version: context.binding.schema_version.get(),
+            schema_sha: context.binding.schema_sha,
+            routing_shard_count: context.binding.routing.shard_count(),
+            routing_hash_tag: context.binding.routing.hash_tag(),
+            routing_version: context.binding.routing.routing_version(),
+        };
+        let next = GrantAllocation::allocated(shard, generation.get(), epoch.get(), record);
+        let value = next.encode().map_err(|error| match error {
+            crate::catalog::CatalogError::LimitExceeded => ControlError::LimitExceeded,
+            _ => ControlError::CorruptMetadata,
+        })?;
+
+        let obs = snapshot
+            .nodes
+            .get(&writer.node_id)
+            .ok_or(ControlError::StaleAssignment)?;
+        let epoch_pair = obs
+            .epoch_pair
+            .as_ref()
+            .ok_or(ControlError::StaleAssignment)?;
+        let live_pair = obs
+            .live_pair
+            .as_ref()
+            .ok_or(ControlError::StaleAssignment)?;
+        let mut compares = snapshot.provisioning_guards()?;
+        for pair in [
+            &context.provisioning_pair,
+            epoch_pair,
+            live_pair,
+            &context.allocation_pair,
+            &context.recovery_pair,
+        ] {
+            compares.push(ControlCompare::ModRevisionEq(
+                pair.key.clone(),
+                pair.mod_revision,
+            ));
+            compares.push(ControlCompare::ValueEq(
+                pair.key.clone(),
+                pair.value.clone(),
+            ));
+        }
+        compares.push(ControlCompare::LeaseEq(
+            live_pair.key.clone(),
+            live_pair.lease,
+        ));
+        let spec = GrantTxn {
+            shard,
+            compares,
+            writes: vec![ControlWrite::Put {
+                key: grant_key(shard),
+                value,
+                lease: None,
+            }],
+        };
+        let submit_deadline = bounded(deadline, session.valid_until);
+        if Instant::now() >= session.valid_until {
+            return Err(ControlError::LeaseLost);
+        }
+        check_deadline(submit_deadline)?;
+        match store
+            .submit_grant(submit_deadline, spec, snapshot.revision)
+            .await?
+        {
+            super::store::CommitOutcome::Committed { .. } => {
+                check_committed(submit_deadline)?;
+                stored_writer_grant(shard, generation, epoch, &record)
+            }
+            super::store::CommitOutcome::Conflict => Err(ControlError::Conflict),
+        }
+    }
+
+    /// Restore or abandon the leader session after an allocation operation.
+    async fn finish_allocation_typed<T>(
+        &mut self,
+        session: CoordinatorSession,
+        deadline: Instant,
+        result: ControlResult<T>,
+    ) -> ControlResult<T> {
+        let deadline = bounded(deadline, session.valid_until);
+        match result {
+            Ok(value) => {
+                if Instant::now() >= deadline {
+                    self.maybe_rotate(ControlError::Deadline);
+                    return Err(ControlError::Deadline);
+                }
+                self.session = Some(session);
+                Ok(value)
+            }
+            Err(error) if keep_allocation(error) => {
+                if Instant::now() >= deadline {
+                    self.maybe_rotate(ControlError::Deadline);
+                    return Err(ControlError::Deadline);
+                }
+                self.session = Some(session);
+                Err(error)
+            }
+            Err(ControlError::Conflict) => {
+                if self.still_leader(&session, deadline).await {
+                    self.session = Some(session);
+                }
+                Err(ControlError::Conflict)
+            }
+            Err(error) => {
+                emit_lost(error);
+                self.maybe_rotate(error);
+                Err(error)
+            }
+        }
+    }
+
     /// Restore or abandon the leader session after a provisioning operation.
     async fn finish_provisioning_typed<T>(
         &mut self,
@@ -2169,6 +2505,20 @@ impl Coordinator {
         self.driver
             .finish_provisioning(index, operation, finish_operation, objects)
             .await
+    }
+
+    /// Allocate or replay one durable writer grant for a logical shard.
+    ///
+    /// The Coordinator reads the exact QPUB authority pointer read-only and
+    /// advances the durable catalog high-water mark through one leader-fenced
+    /// transaction. It never installs an owner, publishes data, resets a domain
+    /// or writes an ObjectStore pointer.
+    pub async fn allocate_writer_grant<S: ObjectStore>(
+        &mut self,
+        shard: LogicalShardId,
+        objects: &S,
+    ) -> ControlResult<WriterGrant> {
+        self.driver.allocate_writer_grant(shard, objects).await
     }
 
     /// Resign leadership.

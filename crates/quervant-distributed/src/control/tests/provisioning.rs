@@ -1340,7 +1340,19 @@ fn raw_grant(record: &crate::catalog::codec::GrantAllocation) -> Vec<u8> {
     body.extend_from_slice(&record.index_id.get().to_be_bytes());
     body.extend_from_slice(&record.shard.to_be_bytes());
     body.extend_from_slice(&record.recovery_generation.to_be_bytes());
-    body.push(record.presence_flags);
+    body.push(record.presence_flags());
+    if let (Some(highest_epoch), Some(grant)) = (record.highest_epoch, record.grant) {
+        body.extend_from_slice(&highest_epoch.to_be_bytes());
+        body.extend_from_slice(&grant.grant_id);
+        body.extend_from_slice(&grant.node.to_be_bytes());
+        body.extend_from_slice(&grant.incarnation.to_be_bytes());
+        body.extend_from_slice(&grant.assignment_revision.to_be_bytes());
+        body.extend_from_slice(&grant.schema_version.to_be_bytes());
+        body.extend_from_slice(&grant.schema_sha);
+        body.extend_from_slice(&grant.routing_shard_count.to_be_bytes());
+        body.extend_from_slice(&grant.routing_hash_tag.to_be_bytes());
+        body.extend_from_slice(&grant.routing_version.to_be_bytes());
+    }
     qcat_bytes(7, &body)
 }
 

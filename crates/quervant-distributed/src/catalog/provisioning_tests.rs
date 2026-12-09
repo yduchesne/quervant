@@ -8,7 +8,8 @@
 use sha2::{Digest, Sha256};
 
 use super::codec::{
-    GrantAllocation, MAX_RECORD_BYTES, ProvisioningRecord, RecoveryControl, provisioning_bitmap_len,
+    GrantAllocation, GrantRecord, MAX_RECORD_BYTES, ProvisioningRecord, RecoveryControl,
+    provisioning_bitmap_len,
 };
 use super::types::{
     CatalogError, ClusterId, EntryVersion, IndexId, IndexLifecycle, LogicalShardId, OperationId,
@@ -73,6 +74,76 @@ fn grant_body(flags: u8, generation: u64) -> Vec<u8> {
     body.extend_from_slice(&generation.to_be_bytes());
     body.push(flags);
     body
+}
+
+/// Independently assemble the populated kind-7 fields in wire order.
+struct Populated {
+    generation: u64,
+    highest_epoch: u64,
+    grant_id: [u8; 16],
+    node: u64,
+    incarnation: u64,
+    assignment_revision: u64,
+    schema_version: u64,
+    schema_sha: [u8; 32],
+    shard_count: u32,
+    routing_hash_tag: u16,
+    routing_version: u64,
+}
+
+impl Populated {
+    fn valid() -> Self {
+        let mut grant_id = [0u8; 16];
+        grant_id[..8].copy_from_slice(&1u64.to_be_bytes());
+        grant_id[8..].copy_from_slice(&7u64.to_be_bytes());
+        Self {
+            generation: 1,
+            highest_epoch: 7,
+            grant_id,
+            node: 0x0102_0304_0506_0708,
+            incarnation: 3,
+            assignment_revision: 4,
+            schema_version: 2,
+            schema_sha: SCHEMA_SHA,
+            shard_count: 16,
+            routing_hash_tag: 1,
+            routing_version: 1,
+        }
+    }
+
+    fn body(&self) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&CID_BYTES);
+        body.extend_from_slice(&1u64.to_be_bytes());
+        body.extend_from_slice(&3u32.to_be_bytes());
+        body.extend_from_slice(&self.generation.to_be_bytes());
+        body.push(3);
+        body.extend_from_slice(&self.highest_epoch.to_be_bytes());
+        body.extend_from_slice(&self.grant_id);
+        body.extend_from_slice(&self.node.to_be_bytes());
+        body.extend_from_slice(&self.incarnation.to_be_bytes());
+        body.extend_from_slice(&self.assignment_revision.to_be_bytes());
+        body.extend_from_slice(&self.schema_version.to_be_bytes());
+        body.extend_from_slice(&self.schema_sha);
+        body.extend_from_slice(&self.shard_count.to_be_bytes());
+        body.extend_from_slice(&self.routing_hash_tag.to_be_bytes());
+        body.extend_from_slice(&self.routing_version.to_be_bytes());
+        body
+    }
+
+    fn record(&self) -> GrantRecord {
+        GrantRecord {
+            grant_id: self.grant_id,
+            node: self.node,
+            incarnation: self.incarnation,
+            assignment_revision: self.assignment_revision,
+            schema_version: self.schema_version,
+            schema_sha: self.schema_sha,
+            routing_shard_count: self.shard_count,
+            routing_hash_tag: self.routing_hash_tag,
+            routing_version: self.routing_version,
+        }
+    }
 }
 
 fn recovery_body(generation: u64, phase: u8, present: u8) -> Vec<u8> {
@@ -350,21 +421,88 @@ fn grant_allocation_initial_golden_bytes() {
     let decoded = GrantAllocation::decode(&expected).unwrap();
     assert_eq!(decoded, record);
     assert_eq!(decoded.recovery_generation, 1);
-    assert_eq!(decoded.presence_flags, 0);
+    assert_eq!(decoded.presence_flags(), 0);
+    assert!(decoded.is_empty());
     assert_eq!(decoded.shard, 3);
-    // Both highest epoch and latest grant are explicitly established absent:
-    // no other value is encodable.
-    assert!(record.encode().is_ok());
+    // The initial value remains exactly the 37-byte D04-P1 body.
+    assert_eq!(decoded.encode().unwrap().len(), 12 + 37 + 32);
+}
+
+#[test]
+fn grant_allocation_populated_golden_bytes_and_roundtrip() {
+    let populated = Populated::valid();
+    let expected = qcat(7, &populated.body());
+    let record = GrantAllocation::allocated(
+        shard(1, 3, 16),
+        populated.generation,
+        populated.highest_epoch,
+        populated.record(),
+    );
+    assert_eq!(record.encode().unwrap(), expected);
+    assert!(!record.is_empty());
+    assert_eq!(record.presence_flags(), 3);
+    let decoded = GrantAllocation::decode(&expected).unwrap();
+    assert_eq!(decoded, record);
+    assert_eq!(decoded.encode().unwrap(), expected);
+    assert_eq!(decoded.highest_epoch, Some(7));
+    let grant = decoded.grant.unwrap();
+    assert_eq!(grant.grant_id, populated.grant_id);
+    assert_eq!(grant.node, populated.node);
+    assert_eq!(grant.incarnation, populated.incarnation);
+    assert_eq!(grant.assignment_revision, populated.assignment_revision);
+    assert_eq!(grant.schema_version, populated.schema_version);
+    assert_eq!(grant.schema_sha, SCHEMA_SHA);
+    assert_eq!(grant.routing_shard_count, 16);
+    assert_eq!(grant.routing_hash_tag, 1);
+    assert_eq!(grant.routing_version, 1);
+    // The populated extension keeps the same kind and the 36-byte identity
+    // prefix; only the presence flags differ, so a replay after allocation is
+    // decodable at the original key.
+    let initial = qcat(7, &grant_body(0, 1));
+    assert_eq!(&expected[12..12 + 36], &initial[12..12 + 36]);
+    assert_eq!(expected[12 + 36], 3);
+    assert_eq!(initial[12 + 36], 0);
+    assert_eq!(expected[6], 7);
+}
+
+#[test]
+fn grant_allocation_accepts_the_same_kind_after_allocation() {
+    // The allocation transition replaces the value at the one canonical key;
+    // the kind, magic and identity prefix do not change, so a provisioning
+    // replay decodes the populated record with the same decoder.
+    let initial = GrantAllocation::initial(shard(1, 3, 16));
+    let initial_bytes = initial.encode().unwrap();
+    let populated = Populated::valid();
+    let populated_record = GrantAllocation::allocated(
+        shard(1, 3, 16),
+        populated.generation,
+        populated.highest_epoch,
+        populated.record(),
+    );
+    let populated_bytes = populated_record.encode().unwrap();
+    assert_eq!(&initial_bytes[..8], &populated_bytes[..8]);
+    assert_eq!(initial_bytes[6], 7);
+    assert_eq!(populated_bytes[6], 7);
+    assert_eq!(
+        GrantAllocation::decode(&initial_bytes).unwrap(),
+        initial,
+        "the initial value remains decodable"
+    );
+    assert_eq!(
+        GrantAllocation::decode(&populated_bytes).unwrap(),
+        populated_record,
+        "the populated replay value uses the same decoder"
+    );
 }
 
 #[test]
 fn grant_allocation_rejects_reserved_and_noninitial_values() {
-    for flags in [1u8, 2, 3, 4, 0xff] {
+    for flags in [1u8, 2, 4, 0xff] {
         let bytes = qcat(7, &grant_body(flags, 1));
         assert_eq!(
             GrantAllocation::decode(&bytes).unwrap_err(),
             CatalogError::CorruptMetadata,
-            "flags {flags} must be rejected in D04-P1"
+            "flags {flags} must be rejected"
         );
     }
     for generation in [0u64, 2, u64::MAX] {
@@ -387,6 +525,98 @@ fn grant_allocation_rejects_reserved_and_noninitial_values() {
     );
     assert_eq!(
         GrantAllocation::decode(&qcat(6, &grant_body(0, 1))).unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+}
+
+#[test]
+fn grant_allocation_rejects_malformed_populated_values() {
+    // Zero or mismatched high-water/grant identity.
+    let mut zero_epoch = Populated::valid();
+    zero_epoch.highest_epoch = 0;
+    assert_eq!(
+        GrantAllocation::decode(&qcat(7, &zero_epoch.body())).unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    let mut zero_generation = Populated::valid();
+    zero_generation.generation = 0;
+    assert_eq!(
+        GrantAllocation::decode(&qcat(7, &zero_generation.body())).unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    let mut mismatched = Populated::valid();
+    mismatched.grant_id[8..].copy_from_slice(&8u64.to_be_bytes());
+    assert_eq!(
+        GrantAllocation::decode(&qcat(7, &mismatched.body())).unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    let mut mismatched_generation = Populated::valid();
+    mismatched_generation.grant_id[..8].copy_from_slice(&2u64.to_be_bytes());
+    assert_eq!(
+        GrantAllocation::decode(&qcat(7, &mismatched_generation.body())).unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    // Zero persisted identities.
+    for zero in 0..5 {
+        let mut value = Populated::valid();
+        match zero {
+            0 => value.node = 0,
+            1 => value.incarnation = 0,
+            2 => value.assignment_revision = 0,
+            3 => value.schema_version = 0,
+            _ => value.grant_id = [0; 16],
+        }
+        assert_eq!(
+            GrantAllocation::decode(&qcat(7, &value.body())).unwrap_err(),
+            CatalogError::CorruptMetadata,
+            "zero identity {zero}"
+        );
+    }
+    // Invalid/foreign routing and an out-of-range shard ordinal.
+    for (count, hash, version) in [
+        (16u32, 2u16, 1u64),
+        (16, 1, 2),
+        (0, 1, 1),
+        (1025, 1, 1),
+        (2, 1, 1),
+    ] {
+        let mut value = Populated::valid();
+        value.shard_count = count;
+        value.routing_hash_tag = hash;
+        value.routing_version = version;
+        assert!(
+            GrantAllocation::decode(&qcat(7, &value.body())).is_err(),
+            "routing {count}/{hash}/{version} must be rejected"
+        );
+    }
+    // Truncated, trailing and noncanonical frames.
+    let good = qcat(7, &Populated::valid().body());
+    for cut in [0, 1, 7, 8, 12, 36, 37, good.len() - 33, good.len() - 1] {
+        assert_eq!(
+            GrantAllocation::decode(&good[..cut]).unwrap_err(),
+            CatalogError::CorruptMetadata,
+            "cut={cut}"
+        );
+    }
+    let mut trailing = Populated::valid().body();
+    trailing.push(0);
+    assert_eq!(
+        GrantAllocation::decode(&qcat(7, &trailing)).unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    let mut flipped = good.clone();
+    let last = flipped.len() - 1;
+    flipped[last] ^= 0xff;
+    assert_eq!(
+        GrantAllocation::decode(&flipped).unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    assert_eq!(
+        GrantAllocation::decode(&qcat(8, &Populated::valid().body())).unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    assert_eq!(
+        GrantAllocation::decode(&vec![0u8; MAX_RECORD_BYTES + 1]).unwrap_err(),
         CatalogError::CorruptMetadata
     );
 }

@@ -24,7 +24,7 @@ pub use transition::Transition;
 pub use types::{
     CommittedGeneration, CommittedGenerationId, GrantId, InstalledOwner, OwnerEpoch,
     PointerRevision, PointerState, PublicationError, PublicationId, PublicationPointer,
-    PublicationResult, RecoveryGeneration, RecoveryOperationId,
+    PublicationResult, RecoveryGeneration, RecoveryOperationId, WriterGrant,
 };
 
 #[cfg(test)]

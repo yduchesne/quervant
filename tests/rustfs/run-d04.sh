@@ -31,6 +31,7 @@ readonly -a PUBLICATION_TESTS=(
   publication_initialization_preserves_partial_domains_on_real_services
   publication_initialization_rejects_bad_domains_on_real_services
   publication_finish_checks_complete_authority_on_real_services
+  publication_grant_allocation_is_cross_store_safe_on_real_services
 )
 readonly CREDENTIAL_TARGET="d04_credentials_rustfs"
 readonly SMOKE_FILTER="r01_authority_pointer_and_absence"

@@ -20,7 +20,7 @@ use crate::catalog::etcd::{
 use crate::catalog::kv::{Kv, KvFailure, RangeReply, RangeSpec, TxnReply, TxnSpec};
 
 use super::backend::{
-    Connector, ControlBackend, ControlCompare, ControlTxn, ControlWrite, LeaseReply,
+    Connector, ControlBackend, ControlCompare, ControlTxn, ControlWrite, GrantTxn, LeaseReply,
     ProvisioningTxn, checked_kv_header, validate_lease_reply,
 };
 use super::types::{ControlError, ControlResult};
@@ -230,6 +230,19 @@ impl ControlBackend for EtcdControlBackend {
     fn provisioning_txn<'a>(
         &'a mut self,
         spec: ProvisioningTxn,
+    ) -> Pin<Box<dyn Future<Output = Result<TxnReply, KvFailure>> + Send + 'a>> {
+        Box::pin(async move {
+            spec.validate().map_err(|_| KvFailure::InvalidResponse)?;
+            let (compares, writes) = spec.parts();
+            let txn = build_control_txn(compares, writes);
+            let response = self.kv.txn(txn).await.map_err(|error| map_error(&error))?;
+            Self::validate_txn_reply(&response)
+        })
+    }
+
+    fn grant_txn<'a>(
+        &'a mut self,
+        spec: GrantTxn,
     ) -> Pin<Box<dyn Future<Output = Result<TxnReply, KvFailure>> + Send + 'a>> {
         Box::pin(async move {
             spec.validate().map_err(|_| KvFailure::InvalidResponse)?;

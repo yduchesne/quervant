@@ -658,9 +658,10 @@ class StandardWorkflowContractTests(unittest.TestCase):
         self.assertIn("--test catalog_etcd", runner)
         self.assertIn("--test control_etcd", runner)
         self.assertIn("--test provisioning_etcd", runner)
-        # Every opt-in suite is explicitly selected, serially, catalog first and
-        # the D04-P1 provisioning suite last.
-        self.assertEqual(runner.count("-- --ignored --test-threads=1"), 3)
+        self.assertIn("--test grant_etcd", runner)
+        # Every opt-in suite is explicitly selected, serially: catalog, control,
+        # D04-P1 provisioning and then the D04-D grant allocation suite.
+        self.assertEqual(runner.count("-- --ignored --test-threads=1"), 4)
         self.assertLess(
             runner.index("--test catalog_etcd"),
             runner.index("--test control_etcd"),
@@ -670,6 +671,11 @@ class StandardWorkflowContractTests(unittest.TestCase):
             runner.index("--test control_etcd"),
             runner.index("--test provisioning_etcd"),
             "provisioning integration must run after the coordinator suite",
+        )
+        self.assertLess(
+            runner.index("--test provisioning_etcd"),
+            runner.index("--test grant_etcd"),
+            "grant allocation integration must run after the provisioning suite",
         )
         self.assertNotIn("--skip", runner)
         self.assertNotIn("validate_log", runner)
