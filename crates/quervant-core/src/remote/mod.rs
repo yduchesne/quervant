@@ -1,4 +1,4 @@
-//! Opt-in remote-backed single-shard index mode (PR 13).
+//! Opt-in remote-backed single-shard index mode (PR 13, D04-F).
 //!
 //! Authoritative durable committed objects live in a provider-neutral
 //! [`ObjectStore`] (for example RustFS via the S3 adapter). A private local
@@ -17,17 +17,23 @@
 //!                    -> SegmentCache + bounded transfer
 //!                    -> verified local FsDirectory -> existing Index
 //! ```
+//!
+//! D04-F adds the cluster-neutral [`ExternalPublicationWriter`] and
+//! [`ExternalGenerationReader`]: the external writer prepares immutable data
+//! from an explicit base and never writes a remote pointer, and the reader/
+//! [`verify_remote_generation`] independently verify exactly one selected
+//! generation. Standalone behavior and every existing byte format are
+//! unchanged.
 
 pub mod config;
+mod external;
 mod publication;
 mod transfer;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use quervant_objectstore::{
-    ContentDescriptor, ContentDigest, ObjectKey, ObjectStore, ObjectStoreError, TransferLimits,
-};
+use quervant_objectstore::{ObjectStore, ObjectStoreError, TransferLimits};
 
 use crate::analysis::AnalyzerRegistry;
 use crate::analysis::Cancellation;
@@ -38,10 +44,8 @@ use crate::index::{
     CURRENT_KEY, CURRENT_MAX_BYTES, CommitOutcome, CurrentPointer, FlushOutcome, Index, IndexError,
     IndexLimits, IndexResult, IndexWriter, PitHandle, ReaderSnapshot,
 };
-use crate::segment::Manifest;
 use crate::storage::{
-    CacheConfig, Directory, FsDirectory, PinnedSegment, SegmentCache, SegmentDescriptor,
-    StorageError, StorageKey,
+    CacheConfig, Directory, FsDirectory, PinnedSegment, SegmentCache, StorageError, StorageKey,
 };
 
 pub use config::{
@@ -50,19 +54,23 @@ pub use config::{
     HARD_MAX_TOTAL_HTTP_REQUESTS, HARD_RANGE_THRESHOLD, HARD_REQUEST_TIMEOUT, RemoteConfig,
     RemoteKeyPrefix, RemoteTransferConfig,
 };
+pub use external::{
+    ExternalGenerationReader, ExternalPublicationWriter, PreparationOutcome, PreparedGeneration,
+    RemoteBaseGeneration, RemoteGeneration, verify_remote_generation,
+};
 use transfer::TransferBudget;
 pub use transfer::TransferStats;
 
 /// Monotonic id assigning each writer a distinct private workspace.
-static WRITER_SEQ: AtomicU64 = AtomicU64::new(0);
+pub(crate) static WRITER_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use publication::{RemoteBase, collect_candidate};
 
 /// The result of hydrating authoritative remote committed state into a
 /// disposable local workspace.
 struct Hydrated {
-    generation: Option<u64>,
     base: RemoteBase,
+    index: Index,
     pins: Vec<PinnedSegment>,
 }
 
@@ -164,7 +172,7 @@ impl<S: ObjectStore + 'static> RemoteIndex<S> {
         let hydrated = hydrate(
             &store,
             config.prefix(),
-            directory.as_ref(),
+            &directory,
             &cache,
             &config,
             &limits,
@@ -174,12 +182,9 @@ impl<S: ObjectStore + 'static> RemoteIndex<S> {
         )
         .await?
         .ok_or(IndexError::NotInitialized)?;
-        let index = Index::open_with_limits(
-            Arc::clone(&directory),
-            schema.clone(),
-            registry.clone(),
-            limits.clone(),
-        )?;
+        let Hydrated {
+            index, pins: _pins, ..
+        } = hydrated;
         Ok(Self {
             store,
             config,
@@ -187,7 +192,7 @@ impl<S: ObjectStore + 'static> RemoteIndex<S> {
             registry,
             limits,
             index,
-            _pins: hydrated.pins,
+            _pins,
             _cache: cache,
             stats,
         })
@@ -311,7 +316,7 @@ impl<S: ObjectStore + 'static> RemoteIndexWriter<S> {
         let hydrated = hydrate(
             &store,
             config.prefix(),
-            directory.as_ref(),
+            &directory,
             &cache,
             &config,
             &limits,
@@ -326,24 +331,22 @@ impl<S: ObjectStore + 'static> RemoteIndexWriter<S> {
             .unwrap_or(RemoteBase {
                 current_bytes: None,
             });
-        let index = match hydrated.as_ref().and_then(|state| state.generation) {
-            Some(_) => Index::open_with_limits(
-                Arc::clone(&directory),
-                schema.clone(),
-                registry.clone(),
-                limits.clone(),
-            )?,
-            None => Index::create_with_limits(
-                Arc::clone(&directory),
-                schema.clone(),
-                registry.clone(),
-                limits.clone(),
-            )?,
+        let (index, pins) = match hydrated {
+            Some(state) => (state.index, state.pins),
+            None => (
+                Index::create_with_limits(
+                    Arc::clone(&directory),
+                    schema.clone(),
+                    registry.clone(),
+                    limits.clone(),
+                )?,
+                Vec::new(),
+            ),
         };
         let writer = index.writer()?;
         // The hydration pins are dropped here: the local reader has already
         // copied and verified the bytes, and the writer owns the workspace.
-        drop(hydrated);
+        drop(pins);
         Ok(Self {
             store,
             config,
@@ -513,7 +516,7 @@ impl<S: ObjectStore + 'static> RemoteIndexWriter<S> {
         // before the first await, so a dropped commit future can never leave a
         // reusable advanced local writer.
         self.terminal = Some(TerminalState::Recovery);
-        let candidate = {
+        let (current_bytes, candidate) = {
             let directory = self.writer.directory();
             let current_key = StorageKey::parse(CURRENT_KEY)?;
             let bytes = crate::index::support::read_bounded(
@@ -522,20 +525,25 @@ impl<S: ObjectStore + 'static> RemoteIndexWriter<S> {
                 CURRENT_MAX_BYTES as u64,
             )?;
             let pointer = CurrentPointer::parse(&bytes)?;
-            collect_candidate(directory.as_ref(), &pointer, &self.limits)?
+            (
+                pointer.encode()?,
+                collect_candidate(directory.as_ref(), &pointer, &self.limits)?,
+            )
         };
         match publication::publish(
             self.store.as_ref(),
             self.config.prefix(),
             &self.base,
+            self.writer.directory().as_ref(),
             &candidate,
+            &current_bytes,
             CURRENT_MAX_BYTES as u64,
         )
         .await
         {
             Ok(generation) => {
                 self.base = RemoteBase {
-                    current_bytes: Some(candidate.current_bytes.clone()),
+                    current_bytes: Some(current_bytes),
                 };
                 // Confirmed durable remote publication clears the terminal
                 // state.
@@ -558,7 +566,7 @@ impl<S: ObjectStore + 'static> RemoteIndexWriter<S> {
     }
 }
 
-fn cache_config(config: &RemoteConfig) -> CacheConfig {
+pub(crate) fn cache_config(config: &RemoteConfig) -> CacheConfig {
     CacheConfig::new(
         config.cache().max_cache_bytes,
         config.effective_max_concurrent_fills(),
@@ -580,49 +588,12 @@ fn prepare_workspace(path: std::path::PathBuf) -> IndexResult<()> {
     })
 }
 
-/// Fetch and verify one small metadata object.
-async fn fetch_verified<S: ObjectStore>(
-    store: &S,
-    physical: &ObjectKey,
-    logical: &StorageKey,
-    descriptor: ContentDescriptor,
-    max: u64,
-) -> Result<Vec<u8>, StorageError> {
-    if descriptor.length > max {
-        return Err(StorageError::LimitExceeded {
-            limit: max,
-            requested: descriptor.length,
-        });
-    }
-    let limits = TransferLimits::new(descriptor.length.max(1));
-    let bytes = store
-        .get(physical, None, &limits)
-        .await
-        .map_err(|error| StorageError::from_object_store(error, logical))?;
-    if bytes.len() as u64 != descriptor.length {
-        return Err(StorageError::LengthMismatch {
-            key: logical.clone(),
-            expected: descriptor.length,
-            actual: bytes.len() as u64,
-        });
-    }
-    let actual = ContentDigest::sha256_v1(&bytes);
-    if actual != descriptor.digest {
-        return Err(StorageError::IntegrityMismatch {
-            key: logical.clone(),
-            expected: descriptor.digest,
-            actual,
-        });
-    }
-    Ok(bytes)
-}
-
 /// Hydrate authoritative remote committed state into a bounded local workspace.
 #[allow(clippy::too_many_arguments)]
 async fn hydrate<S: ObjectStore + 'static>(
     store: &Arc<S>,
     prefix: &RemoteKeyPrefix,
-    directory: &dyn Directory,
+    directory: &Arc<dyn Directory>,
     cache: &SegmentCache<Arc<S>, FsDirectory>,
     config: &RemoteConfig,
     limits: &IndexLimits,
@@ -630,15 +601,14 @@ async fn hydrate<S: ObjectStore + 'static>(
     registry: &AnalyzerRegistry,
     budget: &TransferBudget,
 ) -> IndexResult<Option<Hydrated>> {
-    crate::index::support::ensure_layout(directory)?;
     let current_logical = StorageKey::parse(CURRENT_KEY)?;
     let current_physical = prefix.key_for(&current_logical)?;
+    // The pointer is a fixed-size selector, but every whole response still
+    // obeys the caller's aggregate response ceiling.
+    let current_limit =
+        (CURRENT_MAX_BYTES as u64).min(config.transfer().max_aggregate_response_bytes());
     let current_bytes = match store
-        .get(
-            &current_physical,
-            None,
-            &TransferLimits::new(CURRENT_MAX_BYTES as u64),
-        )
+        .get(&current_physical, None, &TransferLimits::new(current_limit))
         .await
     {
         Ok(bytes) => bytes,
@@ -651,111 +621,29 @@ async fn hydrate<S: ObjectStore + 'static>(
         }
     };
     let pointer = CurrentPointer::parse(&current_bytes)?;
-
-    // Manifest first: schema/analyzer bindings and aggregate bounds are checked
-    // before any segment download.
-    let manifest_logical = pointer.manifest_key().clone();
-    let manifest_physical = prefix.key_for(&manifest_logical)?;
-    let manifest_descriptor =
-        ContentDescriptor::new(pointer.manifest_length(), pointer.manifest_digest());
-    let manifest_bytes = fetch_verified(
-        store.as_ref(),
-        &manifest_physical,
-        &manifest_logical,
-        manifest_descriptor,
-        limits.max_manifest_bytes(),
+    let (index, pins) = external::materialize_generation(
+        store,
+        prefix,
+        directory,
+        cache,
+        config,
+        limits,
+        schema,
+        registry,
+        budget,
+        pointer.generation(),
+        pointer.manifest_key(),
+        quervant_objectstore::ContentDescriptor::new(
+            pointer.manifest_length(),
+            pointer.manifest_digest(),
+        ),
     )
     .await?;
-    let manifest = Manifest::decode(&manifest_bytes, limits.segment_limits())?;
-    let expected = crate::index::support::expected_codec_schema(schema, registry)?;
-    if manifest.schema != expected {
-        return Err(IndexError::SchemaMismatch {
-            detail: "remote committed schema/analyzer bindings differ".to_owned(),
-        });
-    }
-    let declared_total = crate::index::support::bounded_segment_total(
-        manifest
-            .segments
-            .iter()
-            .map(|reference| reference.content_length),
-        limits.segment_limits().accepted_segment_bytes(),
-        limits.max_snapshot_bytes(),
-    )?;
-    if declared_total > config.transfer().max_temp_disk_bytes() {
-        return Err(IndexError::ResourceLimit {
-            limit: config.transfer().max_temp_disk_bytes(),
-            requested: declared_total,
-        });
-    }
-
-    // Fetch the optional mutation-state sidecar (bounded).
-    let mut state_bytes = None;
-    if let Some(state_ref) = &manifest.mutation_state {
-        let logical = StorageKey::parse(&state_ref.object_key)?;
-        let physical = prefix.key_for(&logical)?;
-        let descriptor = ContentDescriptor::new(
-            state_ref.content_length,
-            ContentDigest::from_sha256_v1_bytes(state_ref.content_digest),
-        );
-        let bytes = fetch_verified(
-            store.as_ref(),
-            &physical,
-            &logical,
-            descriptor,
-            limits.max_mutation_state_bytes(),
-        )
-        .await?;
-        state_bytes = Some((logical, bytes));
-    }
-
-    // Materialize every segment through the shared bounded transfer and the
-    // existing cache admission/promotion path.
-    let mut pins = Vec::with_capacity(manifest.segments.len());
-    for reference in &manifest.segments {
-        let logical = StorageKey::parse(&reference.object_key)?;
-        let physical = prefix.key_for(&logical)?;
-        let object_key = ObjectKey::parse(reference.object_key.clone())
-            .map_err(|reason| StorageError::InvalidKey { reason })?;
-        let descriptor = ContentDescriptor::new(
-            reference.content_length,
-            ContentDigest::from_sha256_v1_bytes(reference.content_digest),
-        );
-        let segment = SegmentDescriptor::new(object_key, descriptor);
-        let destination = logical.clone();
-        let fetch_physical = physical.clone();
-        let fetch_logical = logical.clone();
-        let pin = Box::pin(cache.prepare_remote(&segment, destination, move |sink| {
-            let physical = fetch_physical.clone();
-            let logical = fetch_logical.clone();
-            async move {
-                transfer::fetch_to_stage(
-                    store.as_ref(),
-                    &physical,
-                    descriptor,
-                    config.transfer(),
-                    budget,
-                    &logical,
-                    &sink,
-                )
-                .await
-            }
-        }))
-        .await?;
-        pins.push(pin);
-    }
-
-    // Publish metadata into the workspace with CURRENT last.
-    if let Some((logical, bytes)) = state_bytes {
-        directory.atomic_write(&logical, &bytes)?;
-    }
-    directory.atomic_write(pointer.manifest_key(), &manifest_bytes)?;
-    directory.atomic_write(&current_logical, &current_bytes)?;
-
     Ok(Some(Hydrated {
-        generation: Some(pointer.generation()),
         base: RemoteBase {
             current_bytes: Some(current_bytes),
         },
+        index,
         pins,
     }))
 }
@@ -763,7 +651,9 @@ async fn hydrate<S: ObjectStore + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use quervant_objectstore::{FakeObjectStore, FaultKind, ObjectStoreCapabilities};
+    use quervant_objectstore::{
+        ContentDescriptor, FakeObjectStore, FaultKind, ObjectKey, ObjectStoreCapabilities,
+    };
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -771,6 +661,7 @@ mod tests {
     use crate::contract::document::{Cardinality, Document, DocumentKey, FieldValues};
     use crate::contract::schema::{FieldDefinition, FieldOptions};
     use crate::contract::value::{FieldType, FieldValue};
+    use crate::storage::SegmentDescriptor;
     use crate::storage::cache::StagedWriter;
 
     static DIRS: AtomicU64 = AtomicU64::new(0);
