@@ -2,20 +2,24 @@
 //!
 //! Authoritative durable committed objects live in a provider-neutral
 //! [`ObjectStore`] (for example RustFS via the S3 adapter). A private local
-//! [`FsDirectory`] workspace holds only disposable, verified materializations;
-//! the remote `CURRENT` alone selects the committed generation.
+//! [`FsDirectory`] workspace holds only disposable, verified materializations.
+//! In **standalone** remote mode the remote `index/CURRENT` alone selects the
+//! committed generation; external publication preparation instead starts from
+//! an explicit caller-selected generation and never reads or writes a remote
+//! pointer.
 //!
 //! This module reuses the **existing** immutable codecs, the existing local
 //! single-writer lifecycle and the existing verified [`SegmentCache`]. It adds
 //! no persisted format, no distributed dependency and no query evaluator.
 //!
 //! ```text
-//! RemoteIndexWriter -> existing IndexWriter in a private workspace
-//!                    -> immutable segments/state/manifest -> ObjectStore
-//!                    -> CAS remote index/CURRENT  (last)
-//! RemoteIndex        -> remote CURRENT -> verified manifest/state
-//!                    -> SegmentCache + bounded transfer
-//!                    -> verified local FsDirectory -> existing Index
+//! standalone: RemoteIndexWriter -> existing IndexWriter in a private workspace
+//!                               -> immutable segments/state/manifest -> ObjectStore
+//!                               -> CAS remote index/CURRENT  (last)
+//!             RemoteIndex       -> remote CURRENT -> verified manifest/state
+//!                               -> SegmentCache + bounded transfer
+//!                               -> verified local FsDirectory -> existing Index
+//! external:   ExternalPublicationWriter -> explicit base, no remote pointer
 //! ```
 //!
 //! D04-F adds the cluster-neutral [`ExternalPublicationWriter`] and

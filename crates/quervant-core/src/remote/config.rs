@@ -1,10 +1,15 @@
 //! Remote-backed index configuration and key mapping (PR 13).
 //!
 //! A remote index stores the **same** immutable codecs as a local index under a
-//! single validated object prefix `P`. The logical key grammar is unchanged:
-//! the layout remains `index/CURRENT`, `index/manifests/g-<16hex>.manifest`,
-//! `index/segments/<digest>.seg` and `index/state/<digest>.state`. `P` is
-//! prepended at the object-store boundary, so no persisted format changes.
+//! single validated object prefix `P`. The logical key grammar is unchanged.
+//! Standalone remote mode keeps the existing layout `index/CURRENT`,
+//! `index/manifests/g-<16hex>.manifest`, `index/segments/<digest>.seg` and
+//! `index/state/<digest>.state`. External publication preparation uses the same
+//! prefix and the same segment/state keys, but addresses its manifest by
+//! generation **and** digest as
+//! `index/manifests/g-<16hex>-<64hex digest>.manifest` and never writes a remote
+//! `index/CURRENT`. `P` is prepended at the object-store boundary, so no
+//! persisted format changes.
 
 use std::path::PathBuf;
 use std::time::Duration;

@@ -2140,7 +2140,9 @@ fn t7_checked_add_overflow_fails_before_dependency_transfer() {
     let huge_digest = ContentDigest::sha256_v1(b"overflow-a");
     huge.object_key = format!("index/segments/{}.seg", huge_digest.to_hex());
     huge.content_digest = *huge_digest.as_bytes();
-    huge.content_length = u64::MAX;
+    // The declared segment total is exactly `u64::MAX`, so the checked-add of
+    // the manifest/sidecar disk budget is what must overflow.
+    huge.content_length = u64::MAX - 1;
 
     let mut one = template;
     one.segment_id = format!("s-{:064x}", 2u64);
@@ -2255,6 +2257,280 @@ fn t7_no_range_oversize_dependency_is_rejected_before_transfer() {
     );
     assert_no_pointer_or_authority_write(&no_ranges, &prefix);
     let _ = std::fs::remove_dir_all(&workspace);
+}
+
+// ---------------------------------------------------------------------------
+// F1: the complete preparation budget is enforced before the first PUT.
+// ---------------------------------------------------------------------------
+
+/// Build a deterministic candidate with two real writer-produced segments and a
+/// real mutation-state sidecar.
+fn open_two_segment_writer(
+    store: Arc<Probe>,
+    config: RemoteConfig,
+    limits: IndexLimits,
+) -> ExternalPublicationWriter<Probe> {
+    let mut writer = block_on(ExternalPublicationWriter::open_from_base(
+        Arc::clone(&store),
+        config,
+        schema(),
+        registry(),
+        limits,
+        RemoteBaseGeneration::Empty,
+    ))
+    .expect("open empty two-segment writer");
+    writer.insert(document("a", "alpha")).expect("insert a");
+    writer.insert(document("b", "beta")).expect("insert b");
+    assert_eq!(
+        writer
+            .flush()
+            .expect("flush the first segment")
+            .segments_flushed,
+        1
+    );
+    writer.insert(document("c", "gamma")).expect("insert c");
+    writer
+        .apply(MutationRequest::delete(document_key("b")))
+        .expect("delete b");
+    writer
+}
+
+/// Read the writer's locally committed generation-1 manifest and independently
+/// derive `(S, M, L)` from it: segment bytes, sidecar bytes and manifest bytes.
+fn local_fixture_sizes(config: &RemoteConfig) -> (u64, u64, u64) {
+    let workspace = only_external_workspace(config, "external-writer");
+    let bytes = std::fs::read(
+        workspace
+            .join("index")
+            .join("manifests")
+            .join("g-0000000000000001.manifest"),
+    )
+    .expect("locally committed manifest");
+    let manifest = decode_manifest(&bytes);
+    let segments = manifest
+        .segments
+        .iter()
+        .try_fold(0u64, |total, reference| {
+            total.checked_add(reference.content_length)
+        })
+        .expect("checked segment total");
+    let sidecar = manifest
+        .mutation_state
+        .as_ref()
+        .map_or(0, |reference| reference.content_length);
+    (segments, sidecar, bytes.len() as u64)
+}
+
+/// Establish the literal `(S, M, L, D)` fixture sizes with default limits.
+fn boundary_fixture(name: &str) -> (u64, u64, u64, u64) {
+    let store = probe();
+    let config = config(name);
+    let root = config.workspace_root().to_path_buf();
+    let mut writer =
+        open_two_segment_writer(Arc::clone(&store), config.clone(), IndexLimits::default());
+    let prepared = expect_prepared(block_on(writer.prepare_commit()).expect("baseline prepare"));
+    assert_eq!(prepared.candidate().generation(), 1);
+
+    let (segments, sidecar, manifest_length) = local_fixture_sizes(&config);
+    let remote_manifest = raw(
+        store.fake(),
+        config.prefix(),
+        &literal_manifest_key(1, prepared.candidate().manifest().digest),
+    );
+    assert_eq!(remote_manifest.len() as u64, manifest_length);
+    let manifest = decode_manifest(&remote_manifest);
+    assert_eq!(manifest.segments.len(), 2, "fixture has two real segments");
+    assert!(sidecar > 0, "fixture has a real mutation-state sidecar");
+    assert_eq!(prepared.candidate().manifest().length, manifest_length);
+
+    let disk = segments
+        .checked_add(sidecar)
+        .and_then(|total| total.checked_add(manifest_length))
+        .and_then(|total| total.checked_add(CURRENT_MAX_BYTES as u64))
+        .expect("checked temporary-disk total");
+    writer.close().expect("close baseline writer");
+    let _ = std::fs::remove_dir_all(&root);
+    (segments, sidecar, manifest_length, disk)
+}
+
+#[test]
+fn f1_preparation_budget_is_checked_before_the_first_put() {
+    let (segments, sidecar, manifest_length, disk) = boundary_fixture("f1-budget-fixture");
+    assert!(disk > segments && disk > sidecar && disk > manifest_length);
+
+    // One byte short on the temporary-disk total.
+    let disk_config = config_with_prefix(
+        &RemoteKeyPrefix::parse("d04f/f1-disk-short").expect("prefix"),
+        "f1-disk-short",
+    )
+    .with_transfer(transfer_config().with_max_temp_disk_bytes(disk - 1));
+    let store = probe();
+    let prefix = disk_config.prefix().clone();
+    let root = disk_config.workspace_root().to_path_buf();
+    let sentinel = b"d04f-f1-authority-sentinel";
+    seed(store.fake(), &prefix, "authority/CURRENT", sentinel);
+    let mut writer = open_two_segment_writer(
+        Arc::clone(&store),
+        disk_config.clone(),
+        IndexLimits::default(),
+    );
+    let error = block_on(writer.prepare_commit()).expect_err("over-budget disk must fail");
+    assert!(
+        matches!(
+            error,
+            IndexError::ResourceLimit { limit, requested }
+                if limit == disk - 1 && requested == disk
+        ),
+        "expected the exact typed disk bound, got {error:?}"
+    );
+    assert_eq!(store.puts(), 0, "no immutable object may be uploaded");
+    assert_eq!(store.gets(), 0, "no remote object may be read");
+    assert_eq!(store.heads(), 0, "no remote HEAD may be issued");
+    assert_eq!(store.deletes(), 0, "external mode must never delete");
+    assert_eq!(
+        raw(store.fake(), &prefix, "authority/CURRENT"),
+        sentinel,
+        "the authority pointer sentinel must be preserved"
+    );
+    assert!(
+        !exists(store.fake(), &prefix, "index/CURRENT"),
+        "no remote index pointer may be created"
+    );
+    assert_eq!(
+        local_fixture_sizes(&disk_config),
+        (segments, sidecar, manifest_length),
+        "the failed candidate is the same fixture"
+    );
+    assert_poisoned(&mut writer);
+    writer.close().expect("close poisoned writer");
+    assert_no_pointer_or_authority_write(&store, &prefix);
+    let _ = std::fs::remove_dir_all(&root);
+
+    // One byte short on the pinned-segment cache capacity.
+    let cache_config = config_with_prefix(
+        &RemoteKeyPrefix::parse("d04f/f1-cache-short").expect("prefix"),
+        "f1-cache-short",
+    )
+    .with_cache(CacheConfig::new(segments - 1, 4, 1024 * 1024));
+    let store = probe();
+    let prefix = cache_config.prefix().clone();
+    let root = cache_config.workspace_root().to_path_buf();
+    let sentinel = b"d04f-f1-authority-sentinel";
+    seed(store.fake(), &prefix, "authority/CURRENT", sentinel);
+    let mut writer = open_two_segment_writer(
+        Arc::clone(&store),
+        cache_config.clone(),
+        IndexLimits::default(),
+    );
+    let error = block_on(writer.prepare_commit()).expect_err("over-budget cache must fail");
+    assert!(
+        matches!(
+            error,
+            IndexError::ResourceLimit { limit, requested }
+                if limit == segments - 1 && requested == segments
+        ),
+        "expected the exact typed cache bound, got {error:?}"
+    );
+    assert_eq!(store.puts(), 0, "no immutable object may be uploaded");
+    assert_eq!(store.gets(), 0, "no remote object may be read");
+    assert_eq!(store.heads(), 0, "no remote HEAD may be issued");
+    assert_eq!(store.deletes(), 0, "external mode must never delete");
+    assert_eq!(
+        raw(store.fake(), &prefix, "authority/CURRENT"),
+        sentinel,
+        "the authority pointer sentinel must be preserved"
+    );
+    assert!(
+        !exists(store.fake(), &prefix, "index/CURRENT"),
+        "no remote index pointer may be created"
+    );
+    assert_eq!(
+        local_fixture_sizes(&cache_config),
+        (segments, sidecar, manifest_length),
+        "the failed candidate is the same fixture"
+    );
+    assert_poisoned(&mut writer);
+    writer.close().expect("close poisoned writer");
+    assert_no_pointer_or_authority_write(&store, &prefix);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn f1_exact_preparation_budget_reaches_prepared_after_read_back() {
+    let (segments, _sidecar, manifest_length, disk) = boundary_fixture("f1-exact-fixture");
+
+    let config = config_with_prefix(
+        &RemoteKeyPrefix::parse("d04f/f1-exact").expect("prefix"),
+        "f1-exact",
+    )
+    .with_transfer(transfer_config().with_max_temp_disk_bytes(disk))
+    .with_cache(CacheConfig::new(segments, 4, 1024 * 1024));
+    let store = probe();
+    let prefix = config.prefix().clone();
+    let root = config.workspace_root().to_path_buf();
+    let mut writer =
+        open_two_segment_writer(Arc::clone(&store), config.clone(), IndexLimits::default());
+    assert_eq!(store.gets(), 0, "an Empty base performs no remote read");
+    store.reset();
+    let prepared = expect_prepared(block_on(writer.prepare_commit()).expect("exact limits pass"));
+    assert_eq!(prepared.candidate().generation(), 1);
+
+    // The exact read-back covers the literal digest-addressed manifest, the
+    // declared sidecar and both declared segments.
+    let manifest_key = literal_manifest_key(1, prepared.candidate().manifest().digest);
+    let manifest_physical = physical(&prefix, &manifest_key);
+    let manifest_bytes = raw(store.fake(), &prefix, &manifest_key);
+    assert_eq!(manifest_bytes.len() as u64, manifest_length);
+    assert_eq!(
+        ContentDescriptor::of(&manifest_bytes),
+        prepared.candidate().manifest()
+    );
+    let manifest = decode_manifest(&manifest_bytes);
+    assert_eq!(manifest.segments.len(), 2);
+    let state = manifest.mutation_state.as_ref().expect("sidecar present");
+    let mut expected = vec![
+        manifest_physical.as_str().to_owned(),
+        physical(&prefix, &state.object_key).as_str().to_owned(),
+    ];
+    for reference in &manifest.segments {
+        expected.push(physical(&prefix, &reference.object_key).as_str().to_owned());
+    }
+    assert_eq!(
+        store.get_keys(),
+        expected,
+        "read-back must fetch the exact manifest, sidecar and segments"
+    );
+    assert_eq!(
+        store.puts(),
+        4,
+        "two segments, one sidecar and one manifest"
+    );
+    assert_no_pointer_or_authority_write(&store, &prefix);
+
+    writer.confirm_publication(&prepared).expect("confirm");
+    writer.close().expect("close writer");
+
+    // A fresh exact reader returns the literal expected live/deleted keys.
+    let reader = block_on(ExternalGenerationReader::open_exact(
+        Arc::clone(&store),
+        config.clone(),
+        schema(),
+        registry(),
+        IndexLimits::default(),
+        prepared.candidate().clone(),
+    ))
+    .expect("fresh exact reader");
+    assert_eq!(reader.generation(), 1);
+    assert_eq!(query(&reader.snapshot(), "alpha"), vec!["a".to_owned()]);
+    assert!(
+        query(&reader.snapshot(), "beta").is_empty(),
+        "the deleted document must not be observable"
+    );
+    assert_eq!(query(&reader.snapshot(), "gamma"), vec!["c".to_owned()]);
+    drop(reader);
+
+    assert_no_pointer_or_authority_write(&store, &prefix);
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 // ---------------------------------------------------------------------------

@@ -40,13 +40,13 @@ use crate::analysis::AnalyzerRegistry;
 use crate::contract::schema::Schema;
 use crate::index::support;
 use crate::index::{
-    CURRENT_KEY, CurrentPointer, IndexError, IndexLimits, IndexResult, segment_key_for_hex,
-    state_key_for_hex,
+    CURRENT_KEY, CURRENT_MAX_BYTES, CurrentPointer, IndexError, IndexLimits, IndexResult,
+    segment_key_for_hex, state_key_for_hex,
 };
 use crate::segment::{CodecSchema, Manifest};
 use crate::storage::{Directory, StorageError, StorageKey};
 
-use super::config::RemoteKeyPrefix;
+use super::config::{RemoteConfig, RemoteKeyPrefix};
 
 /// The authoritative remote base a standalone writer last observed.
 #[derive(Debug, Clone)]
@@ -108,13 +108,75 @@ fn canonical_digest(digest: [u8; 32]) -> (String, ContentDigest) {
     (digest.to_hex(), digest)
 }
 
+/// The complete materialization budget for one decoded generation.
+///
+/// This is the single admission rule shared by external preparation and remote
+/// materialization, so a candidate can never be uploaded under a budget that
+/// the corresponding read-back would reject. Every bound is checked against
+/// already-decoded values and no bulk bytes are retained or returned.
+///
+/// Precedence is fixed and matches the historical read-back order: per-segment
+/// and aggregate snapshot bounds, the mutation-state sidecar bound, the checked
+/// temporary-disk total (segments plus manifest plus sidecar plus the local
+/// `CURRENT` size, refusing `u64` overflow), and finally the pinned-segment
+/// cache capacity.
+pub(crate) fn validate_materialization_budget(
+    manifest: &Manifest,
+    manifest_length: u64,
+    limits: &IndexLimits,
+    config: &RemoteConfig,
+) -> IndexResult<()> {
+    let declared_total = support::bounded_segment_total(
+        manifest
+            .segments
+            .iter()
+            .map(|reference| reference.content_length),
+        limits.segment_limits().accepted_segment_bytes(),
+        limits.max_snapshot_bytes(),
+    )?;
+    let state_length = manifest
+        .mutation_state
+        .as_ref()
+        .map_or(0, |reference| reference.content_length);
+    if state_length > limits.max_mutation_state_bytes() {
+        return Err(IndexError::ResourceLimit {
+            limit: limits.max_mutation_state_bytes(),
+            requested: state_length,
+        });
+    }
+    let max_disk = config.transfer().max_temp_disk_bytes();
+    let total_materialized = declared_total
+        .checked_add(manifest_length)
+        .and_then(|total| total.checked_add(state_length))
+        .and_then(|total| total.checked_add(CURRENT_MAX_BYTES as u64))
+        .ok_or(IndexError::ResourceLimit {
+            limit: max_disk,
+            requested: u64::MAX,
+        })?;
+    if total_materialized > max_disk {
+        return Err(IndexError::ResourceLimit {
+            limit: max_disk,
+            requested: total_materialized,
+        });
+    }
+    if declared_total > config.cache().max_cache_bytes {
+        return Err(IndexError::ResourceLimit {
+            limit: config.cache().max_cache_bytes,
+            requested: declared_total,
+        });
+    }
+    Ok(())
+}
+
 /// Capture the complete candidate inventory and validate it before any upload.
 ///
 /// The decoded manifest drives the inventory, so a malformed or unsupported
-/// manifest is rejected before any object is written. When `expected_schema` is
-/// supplied (external preparation) the manifest must bind exactly that codec
-/// schema. Every segment and mutation-state reference must resolve to its
-/// canonical descriptor-derived key; no caller-supplied path is ever accepted.
+/// manifest is rejected before any object is written. When the external
+/// `(expected_schema, config)` pair is supplied (external preparation) the
+/// manifest must bind exactly that codec schema and must pass the complete
+/// shared materialization budget before the candidate is returned. Standalone
+/// collection keeps only its historical aggregate segment-total admission and
+/// never acquires external publication rules.
 fn preflight_candidate(
     directory: &dyn Directory,
     limits: &IndexLimits,
@@ -122,7 +184,7 @@ fn preflight_candidate(
     local_manifest_key: &StorageKey,
     manifest_descriptor: ContentDescriptor,
     remote_manifest_key: Option<StorageKey>,
-    expected_schema: Option<&CodecSchema>,
+    external: Option<(&CodecSchema, &RemoteConfig)>,
 ) -> IndexResult<Candidate> {
     let manifest_bytes = support::read_verified(
         directory,
@@ -131,7 +193,7 @@ fn preflight_candidate(
         limits.max_manifest_bytes(),
     )?;
     let manifest = Manifest::decode(&manifest_bytes, limits.segment_limits())?;
-    if let Some(expected) = expected_schema
+    if let Some((expected, _)) = external
         && manifest.schema != *expected
     {
         return Err(IndexError::SchemaMismatch {
@@ -174,16 +236,26 @@ fn preflight_candidate(
         });
     }
 
-    // Aggregate preflight before any upload: bound every declared segment and
-    // the running total, refusing `u64` overflow.
-    let _declared_total = support::bounded_segment_total(
-        manifest
-            .segments
-            .iter()
-            .map(|reference| reference.content_length),
-        segment_limit,
-        limits.max_snapshot_bytes(),
-    )?;
+    // Admission before any upload: external preparation applies the complete
+    // shared materialization budget (segment/snapshot/sidecar/temporary-disk
+    // and cache capacity) so an over-budget candidate can never leave immutable
+    // remote objects; standalone collection keeps its historical aggregate
+    // segment-total check.
+    match external {
+        Some((_, config)) => {
+            validate_materialization_budget(&manifest, manifest_descriptor.length, limits, config)?
+        }
+        None => {
+            let _declared_total = support::bounded_segment_total(
+                manifest
+                    .segments
+                    .iter()
+                    .map(|reference| reference.content_length),
+                segment_limit,
+                limits.max_snapshot_bytes(),
+            )?;
+        }
+    }
 
     Ok(Candidate {
         generation,
@@ -215,11 +287,13 @@ pub(crate) fn collect_candidate(
 /// Collect a candidate for externally authorized publication.
 ///
 /// The manifest is addressed by generation plus digest, the manifest must bind
-/// exactly the supplied schema/analyzer registry, and the candidate is fully
-/// preflighted before the caller uploads anything.
+/// exactly the supplied schema/analyzer registry, and the candidate must pass
+/// the complete materialization budget before the caller uploads anything.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_external_candidate(
     directory: &dyn Directory,
     limits: &IndexLimits,
+    config: &RemoteConfig,
     schema: &Schema,
     registry: &AnalyzerRegistry,
     generation: u64,
@@ -238,7 +312,7 @@ pub(crate) fn collect_external_candidate(
         &local_manifest_key,
         manifest_descriptor,
         Some(remote_manifest_key),
-        Some(&expected),
+        Some((&expected, config)),
     )
 }
 

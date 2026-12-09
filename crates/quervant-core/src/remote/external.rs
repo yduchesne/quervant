@@ -19,8 +19,11 @@
 //! ```text
 //! open_from_base(Empty|Committed)  -> private local FsDirectory workspace
 //!   prepare_commit                 -> IndexWriter::commit (local CURRENT)
-//!                                  -> preflight candidate (schema/keys/limits)
+//!                                  -> preflight candidate (schema/keys and the
+//!                                     complete disk/cache materialization budget)
 //!                                  -> bounded per-object verified upload
+//!                                  -> bounded independent verification and
+//!                                     materialization of the exact candidate
 //!                                  -> PreparedGeneration (base + candidate)
 //! confirm_publication              -> local transition only (no remote write)
 //! ```
@@ -363,7 +366,6 @@ pub(crate) async fn materialize_generation<S: ObjectStore + 'static>(
         });
     }
 
-    let segment_limit = limits.segment_limits().accepted_segment_bytes();
     let mut segment_keys = Vec::with_capacity(manifest.segments.len());
     let mut segment_descriptors = Vec::with_capacity(manifest.segments.len());
     for reference in &manifest.segments {
@@ -396,45 +398,15 @@ pub(crate) async fn materialize_generation<S: ObjectStore + 'static>(
         None => None,
     };
 
-    // Checked aggregate admission before any dependency fetch.
-    let declared_total = support::bounded_segment_total(
-        segment_descriptors
-            .iter()
-            .map(|descriptor| descriptor.length),
-        segment_limit,
-        limits.max_snapshot_bytes(),
+    // Checked complete admission before any dependency fetch. The same helper
+    // runs during external preparation before the first PUT, so an uploaded
+    // candidate can never exceed the budget its read-back enforces.
+    publication::validate_materialization_budget(
+        &manifest,
+        manifest_descriptor.length,
+        limits,
+        config,
     )?;
-    let state_length = state_reference
-        .as_ref()
-        .map_or(0, |(_, descriptor)| descriptor.length);
-    if state_length > limits.max_mutation_state_bytes() {
-        return Err(IndexError::ResourceLimit {
-            limit: limits.max_mutation_state_bytes(),
-            requested: state_length,
-        });
-    }
-    let max_disk = config.transfer().max_temp_disk_bytes();
-    let total_materialized = declared_total
-        .checked_add(manifest_descriptor.length)
-        .and_then(|total| total.checked_add(state_length))
-        .and_then(|total| total.checked_add(CURRENT_MAX_BYTES as u64))
-        .ok_or(IndexError::ResourceLimit {
-            limit: max_disk,
-            requested: u64::MAX,
-        })?;
-    if total_materialized > max_disk {
-        return Err(IndexError::ResourceLimit {
-            limit: max_disk,
-            requested: total_materialized,
-        });
-    }
-    // Pinned segment bytes must fit the cache that holds them.
-    if declared_total > config.cache().max_cache_bytes {
-        return Err(IndexError::ResourceLimit {
-            limit: config.cache().max_cache_bytes,
-            requested: declared_total,
-        });
-    }
 
     // ---- Mutation-state sidecar (bounded, verified) before segments.
     let mut state_bytes = None;
@@ -893,6 +865,7 @@ impl<S: ObjectStore + 'static> ExternalPublicationWriter<S> {
         let inventory = publication::collect_external_candidate(
             directory.as_ref(),
             &self.limits,
+            &self.config,
             &self.schema,
             &self.registry,
             generation,
