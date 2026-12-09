@@ -1814,6 +1814,106 @@ impl<C: Connector> CoordinatorDriver<C> {
         }
     }
 
+    /// Restore or abandon the leader session after an owner installation.
+    ///
+    /// This deliberately does not reuse the allocation finisher for submitted
+    /// results. Once a replacement may have reached the provider, an expired
+    /// absolute deadline or local leader proof can neither confirm nor deny it,
+    /// so an exact observed success becomes `AmbiguousWrite` and a definitive
+    /// reconciliation error keeps its type instead of becoming `Deadline`.
+    /// Only a pre-submission result (an exact replay or an earlier exit) keeps
+    /// the allocation finisher's deadline behaviour.
+    async fn finish_installation_typed(
+        &mut self,
+        session: CoordinatorSession,
+        deadline: Instant,
+        submitted: bool,
+        result: ControlResult<OwnershipInstallation>,
+    ) -> ControlResult<OwnershipInstallation> {
+        let deadline = bounded(deadline, session.valid_until);
+        match result {
+            Ok(value) if !submitted => {
+                if Instant::now() >= deadline {
+                    self.maybe_rotate(ControlError::Deadline);
+                    return Err(ControlError::Deadline);
+                }
+                self.session = Some(session);
+                Ok(value)
+            }
+            Ok(value) => {
+                if Instant::now() >= deadline {
+                    // The provider may already hold the replacement; an
+                    // expired proof never turns that into a definite outcome.
+                    emit_lost(ControlError::AmbiguousWrite);
+                    self.maybe_rotate(ControlError::AmbiguousWrite);
+                    return Err(ControlError::AmbiguousWrite);
+                }
+                self.session = Some(session);
+                Ok(value)
+            }
+            Err(error) if submitted => {
+                if keep_allocation(error) {
+                    // Definitive semantic rejections stay typed even after the
+                    // proof expires; only a live proof may be restored.
+                    if Instant::now() >= deadline {
+                        return Err(error);
+                    }
+                    self.session = Some(session);
+                    return Err(error);
+                }
+                if error == ControlError::Conflict {
+                    if self.still_leader(&session, deadline).await {
+                        self.session = Some(session);
+                    }
+                    return Err(ControlError::Conflict);
+                }
+                emit_lost(error);
+                self.maybe_rotate(error);
+                Err(error)
+            }
+            Err(error) if keep_allocation(error) => {
+                if Instant::now() >= deadline {
+                    self.maybe_rotate(ControlError::Deadline);
+                    return Err(ControlError::Deadline);
+                }
+                self.session = Some(session);
+                Err(error)
+            }
+            Err(ControlError::Conflict) => {
+                if self.still_leader(&session, deadline).await {
+                    self.session = Some(session);
+                }
+                Err(ControlError::Conflict)
+            }
+            Err(error) => {
+                emit_lost(error);
+                self.maybe_rotate(error);
+                Err(error)
+            }
+        }
+    }
+
+    /// Test-only entry point for the production installation finisher.
+    ///
+    /// It consumes the current private leader session, applies an injected
+    /// absolute deadline and submitted tag to one supplied result, and reports
+    /// both the outcome and whether the session was retained.
+    #[cfg(test)]
+    pub(crate) async fn finish_installation_for_test(
+        &mut self,
+        deadline: Instant,
+        submitted: bool,
+        result: ControlResult<OwnershipInstallation>,
+    ) -> (ControlResult<OwnershipInstallation>, bool) {
+        let Some(session) = self.session.take() else {
+            return (Err(ControlError::NotLeader), false);
+        };
+        let outcome = self
+            .finish_installation_typed(session, deadline, submitted, result)
+            .await;
+        (outcome, self.session.is_some())
+    }
+
     /// Restore or abandon the leader session after a provisioning operation.
     async fn finish_provisioning_typed<T>(
         &mut self,
@@ -1863,10 +1963,14 @@ impl<C: Connector> CoordinatorDriver<C> {
     /// desired writer, incarnation, assignment revision and frozen schema/
     /// routing binding under the unleased generation-1 `NORMAL` gate. It then
     /// submits at most one exact-token compare-and-swap on the originally
-    /// observed storage token. A conflict or unknown outcome permits only one
-    /// bounded read-only reconciliation; a later explicit invocation starts
-    /// again from a fresh token. No path creates, deletes, blindly overwrites,
-    /// writes an etcd record or publishes a generation.
+    /// observed storage token. Any submitted outcome -- a provider-confirmed
+    /// `Ok(())`, a conflict or an unknown result -- permits only one bounded
+    /// read-only reconciliation; a later explicit invocation starts again from
+    /// a fresh token. A submitted success whose absolute deadline or local
+    /// leader proof expires before return is `AmbiguousWrite`, never `Deadline`
+    /// or an unconfirmed success, while an expired pre-submission exact replay
+    /// stays `Deadline`. No path creates, deletes, blindly overwrites, writes an
+    /// etcd record or publishes a generation.
     pub async fn install_owner<S: ConditionalObjectStore>(
         &mut self,
         shard: LogicalShardId,
@@ -1877,10 +1981,11 @@ impl<C: Connector> CoordinatorDriver<C> {
         let Some(session) = self.session.take() else {
             return Err(ControlError::NotLeader);
         };
+        let mut submitted = false;
         let result = self
-            .install_owner_inner(&session, shard, grant_id, objects, deadline)
+            .install_owner_inner(&session, shard, grant_id, objects, deadline, &mut submitted)
             .await;
-        self.finish_allocation_typed(session, deadline, result)
+        self.finish_installation_typed(session, deadline, submitted, result)
             .await
     }
 
@@ -1891,6 +1996,7 @@ impl<C: Connector> CoordinatorDriver<C> {
         grant_id: GrantId,
         objects: &S,
         deadline: Instant,
+        submitted: &mut bool,
     ) -> ControlResult<OwnershipInstallation> {
         let deadline = bounded(deadline, session.valid_until);
         if Instant::now() >= session.valid_until {
@@ -1956,12 +2062,16 @@ impl<C: Connector> CoordinatorDriver<C> {
             return Err(ControlError::LeaseLost);
         }
         check_deadline(submit_deadline)?;
-        let submitted = await_before(
+        // Any later outcome -- including a timed-out, dropped or late future --
+        // may already have reached the provider, so the finisher treats it as
+        // a submitted result from this point on.
+        *submitted = true;
+        let attempted = await_before(
             submit_deadline,
             objects.compare_and_swap(&key, &version, &descriptor, &bytes, &limits),
         )
         .await;
-        let outcome = match submitted {
+        let outcome = match attempted {
             Ok(Ok(())) => CasOutcome::Applied,
             Ok(Err(ConditionalWriteError::Conflict)) => CasOutcome::Conflict,
             // A definitive preapplication rejection was never applied.

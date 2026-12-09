@@ -2539,6 +2539,152 @@ async fn installation_t7_late_response_is_ambiguous_and_never_a_confirmation() {
 }
 
 // ---------------------------------------------------------------------------
+// T7 — the installation finisher separates submitted from pre-submission.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn installation_finisher_submitted_success_after_expiry_is_ambiguous() {
+    let mut fixture = Fixture::ready(1).await;
+    let grant = fixture.allocate(0).await.unwrap();
+    let shard = fixture.shard(0);
+    let store = fixture.guarded();
+    let installed = fixture
+        .coord
+        .install_owner(shard, grant.grant_id(), &store)
+        .await
+        .expect("real installation");
+    assert_eq!(store.swaps(), 1);
+    let applied = installed_pointer(shard, 1, 1, 1).encode().unwrap();
+    assert_eq!(fixture.pointer_object(0), applied);
+
+    // Reconciliation observed the exact requested owner, but the absolute
+    // deadline expired before the finisher could restore the session. The
+    // replacement may already be durable, so this is never `Deadline` or an
+    // unconfirmed success.
+    let expired = tokio::time::Instant::now();
+    let (result, retained) = fixture
+        .coord
+        .finish_installation_for_test(expired, true, Ok(installed))
+        .await;
+    assert_eq!(result.unwrap_err(), ControlError::AmbiguousWrite);
+    assert!(
+        !retained,
+        "an expired submitted success abandons the session"
+    );
+    assert_eq!(
+        fixture.pointer_object(0),
+        applied,
+        "the finisher performs no further provider write"
+    );
+    let no_session = fixture.guarded();
+    assert_eq!(
+        fixture
+            .coord
+            .install_owner(shard, grant.grant_id(), &no_session)
+            .await
+            .unwrap_err(),
+        ControlError::NotLeader
+    );
+    assert_eq!(no_session.swaps(), 0);
+}
+
+#[tokio::test]
+async fn installation_finisher_expired_replay_stays_deadline() {
+    let mut fixture = Fixture::ready(1).await;
+    let grant = fixture.allocate(0).await.unwrap();
+    let shard = fixture.shard(0);
+    let store = fixture.guarded();
+    let installed = fixture
+        .coord
+        .install_owner(shard, grant.grant_id(), &store)
+        .await
+        .expect("initial installation");
+    // A second real invocation is an exact replay: no CAS, observed result.
+    let replay_store = fixture.guarded();
+    let replay = fixture
+        .coord
+        .install_owner(shard, grant.grant_id(), &replay_store)
+        .await
+        .expect("exact replay");
+    assert_eq!(replay_store.swaps(), 0);
+    assert_eq!(replay, installed);
+
+    let expired = tokio::time::Instant::now();
+    let (result, retained) = fixture
+        .coord
+        .finish_installation_for_test(expired, false, Ok(replay))
+        .await;
+    assert_eq!(
+        result.unwrap_err(),
+        ControlError::Deadline,
+        "an untagged exact replay keeps the allocation deadline behaviour"
+    );
+    assert!(!retained, "an expired replay abandons the session");
+    assert_eq!(
+        fixture.pointer_object(0),
+        installed_pointer(shard, 1, 1, 1).encode().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn installation_finisher_live_submitted_success_retains_session() {
+    let mut fixture = Fixture::ready(1).await;
+    let grant = fixture.allocate(0).await.unwrap();
+    let shard = fixture.shard(0);
+    let store = fixture.guarded();
+    let installed = fixture
+        .coord
+        .install_owner(shard, grant.grant_id(), &store)
+        .await
+        .expect("real installation");
+
+    let live = tokio::time::Instant::now() + Duration::from_secs(1);
+    let (result, retained) = fixture
+        .coord
+        .finish_installation_for_test(live, true, Ok(installed))
+        .await;
+    let observed = result.expect("a live submitted success");
+    assert_eq!(observed.owner(), owner_at(1, 1, 1));
+    assert_eq!(observed.revision().get(), 2);
+    assert!(retained, "a live submitted success restores the session");
+    // The retained session remains usable for the next control operation.
+    let next = fixture.allocate(0).await.expect("session survives");
+    assert_eq!(next.epoch().get(), 1);
+}
+
+#[tokio::test]
+async fn installation_finisher_submitted_errors_keep_their_typed_outcome() {
+    let mut fixture = Fixture::ready(1).await;
+    let grant = fixture.allocate(0).await.unwrap();
+    let shard = fixture.shard(0);
+    let store = fixture.guarded();
+    fixture
+        .coord
+        .install_owner(shard, grant.grant_id(), &store)
+        .await
+        .expect("real installation");
+
+    for error in [
+        ControlError::StaleAssignment,
+        ControlError::Conflict,
+        ControlError::AmbiguousWrite,
+    ] {
+        let expired = tokio::time::Instant::now();
+        let (result, retained) = fixture
+            .coord
+            .finish_installation_for_test(expired, true, Err(error))
+            .await;
+        assert_eq!(
+            result.unwrap_err(),
+            error,
+            "a submitted {error:?} is never rewritten as Deadline"
+        );
+        assert!(!retained, "an expired proof is never restored");
+        fixture.reacquire_leader().await;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // T7 — provider-confirmed application still requires fresh confirmation.
 // ---------------------------------------------------------------------------
 

@@ -430,7 +430,11 @@ impl<S> GuardedStore<S> {
         self.uncertain_after_cas.store(true, Ordering::SeqCst);
     }
 
-    /// Make the next versioned read fail after the real call was forwarded.
+    /// Make the next versioned-read attempt fail before it is forwarded.
+    ///
+    /// The injected fault returns `Backend` before the production adapter is
+    /// called and before the forwarded-read counter increases, so that attempt
+    /// is not provider evidence.
     fn fail_next_versioned_read(&self) {
         self.fail_next_read.store(true, Ordering::SeqCst);
     }
@@ -2512,6 +2516,7 @@ async fn publication_owner_installation_cas_order_preserves_final_owner_on_real_
     let old = allocate_epoch(&mut rig).await;
     let mut old_coord = elect_coordinator(&mut rig, 2).await;
     let path = rig.path();
+    let etcd_before_old = rig.cluster.root().snapshot(b"/quervant/v1/").await;
     let old_store = std::sync::Arc::new(GuardedStore::new(rig.fixture.authority_store(0)));
     let (arrived, release) = old_store.arm_pre_cas_pause();
     let mut old_future = Box::pin(old_coord.install_owner(shard, old.grant_id(), &*old_store));
@@ -2519,26 +2524,67 @@ async fn publication_owner_installation_cas_order_preserves_final_owner_on_real_
         result = &mut old_future => panic!("completed before its pre-CAS boundary: {result:?}"),
         arrived = arrived => arrived.expect("pre-CAS arrival"),
     }
+    // Parked before the provider submission: no CAS and no etcd write yet.
+    assert_eq!(
+        old_store.counts().1,
+        0,
+        "the parked old invocation forwards no CAS"
+    );
+    assert_eq!(
+        rig.cluster.root().snapshot(b"/quervant/v1/").await.records,
+        etcd_before_old.records,
+        "the parked old invocation writes no etcd"
+    );
+    let initial_bytes = rig.fixture.root_get(&path).body;
+    assert_eq!(initial_bytes, initial_qpub(shard));
+    let initial_etag = rig.fixture.root_etag(&path).expect("initial ETag");
+
     rig.coord = elect_coordinator(&mut rig, 3).await;
     restart_writer(&mut rig).await;
     let successor = allocate_epoch(&mut rig).await;
     assert_eq!(successor.epoch().get(), 2);
     assert_eq!(successor.incarnation().get(), 2);
+
+    // Fixture setup above is legal and changes etcd; the contender-CAS
+    // comparison therefore starts from a fresh baseline taken here.
+    let etcd_before_old_release = rig.cluster.root().snapshot(b"/quervant/v1/").await;
+    let before_release_bytes = rig.fixture.root_get(&path).body;
+    assert_eq!(
+        before_release_bytes, initial_bytes,
+        "fixture setup never writes the QPUB"
+    );
+    let before_release_etag = rig.fixture.root_etag(&path).expect("pre-release ETag");
+    assert_eq!(
+        before_release_etag, initial_etag,
+        "fixture setup never replaces the QPUB"
+    );
     release.send(()).expect("release the parked old CAS");
     assert_eq!(
         old_future.await.unwrap_err(),
         ControlError::NotLeader,
         "the applied old pointer is confirmed only under current leadership"
     );
+    let old_bytes = rig.fixture.root_get(&path).body;
     assert_eq!(
-        rig.fixture.root_get(&path).body,
+        old_bytes,
         owner_qpub(shard, 2, 1, 1, 1),
         "the old exact-token CAS serialized first"
+    );
+    let old_etag = rig.fixture.root_etag(&path).expect("old-owner ETag");
+    assert_ne!(
+        old_etag, before_release_etag,
+        "the old CAS changed the root-observed ETag"
+    );
+    assert_eq!(
+        rig.cluster.root().snapshot(b"/quervant/v1/").await.records,
+        etcd_before_old_release.records,
+        "releasing the old CAS writes no etcd"
     );
     assert_eq!(old_store.counts(), (0, 1, 0));
     assert_eq!(old_store.read_counts().0, 2);
     assert_eq!(old_store.mutation_counts(), (0, 1, 0));
 
+    let etcd_before_successor = rig.cluster.root().snapshot(b"/quervant/v1/").await;
     let successor_store = GuardedStore::new(rig.fixture.authority_store(0));
     let successor_installed = rig
         .coord
@@ -2547,12 +2593,22 @@ async fn publication_owner_installation_cas_order_preserves_final_owner_on_real_
         .expect("successor installation");
     assert_eq!(successor_installed.owner().epoch().get(), 2);
     assert_eq!(successor_installed.revision().get(), 3);
-    let expected = owner_qpub(shard, 3, 2, 1, 2);
-    assert_eq!(rig.fixture.root_get(&path).body, expected);
+    let successor_bytes = owner_qpub(shard, 3, 2, 1, 2);
+    assert_eq!(rig.fixture.root_get(&path).body, successor_bytes);
+    let successor_etag = rig.fixture.root_etag(&path).expect("successor ETag");
+    assert_ne!(
+        successor_etag, old_etag,
+        "the successor CAS changed the root-observed ETag"
+    );
     assert_eq!(successor_store.counts(), (0, 1, 0));
     assert_eq!(successor_store.read_counts().0, 2);
     assert_eq!(successor_store.mutation_counts(), (0, 1, 0));
     assert_eq!(old_store.counts(), (0, 1, 0), "no old retry");
+    assert_eq!(
+        rig.cluster.root().snapshot(b"/quervant/v1/").await.records,
+        etcd_before_successor.records,
+        "successor installation writes no etcd"
+    );
     rig.cluster.finish().await;
 
     // Successor first: a second real Coordinator installation lands its CAS
@@ -2564,7 +2620,7 @@ async fn publication_owner_installation_cas_order_preserves_final_owner_on_real_
     let old = allocate_epoch(&mut rig).await;
     let mut old_coord = elect_coordinator(&mut rig, 2).await;
     let path = rig.path();
-    let initial_etag = rig.fixture.root_etag(&path).expect("initial ETag");
+    let etcd_before_old = rig.cluster.root().snapshot(b"/quervant/v1/").await;
     let store = std::sync::Arc::new(GuardedStore::new(rig.fixture.authority_store(0)));
     let (arrived, release) = store.arm_pre_cas_pause();
     let mut future = Box::pin(old_coord.install_owner(shard, old.grant_id(), &*store));
@@ -2572,11 +2628,39 @@ async fn publication_owner_installation_cas_order_preserves_final_owner_on_real_
         result = &mut future => panic!("completed before its pre-CAS boundary: {result:?}"),
         arrived = arrived => arrived.expect("pre-CAS arrival"),
     }
+    assert_eq!(
+        store.counts().1,
+        0,
+        "the parked old invocation forwards no CAS"
+    );
+    assert_eq!(
+        rig.cluster.root().snapshot(b"/quervant/v1/").await.records,
+        etcd_before_old.records,
+        "the parked old invocation writes no etcd"
+    );
+    let initial_bytes = rig.fixture.root_get(&path).body;
+    assert_eq!(initial_bytes, initial_qpub(shard));
+    let initial_etag = rig.fixture.root_etag(&path).expect("initial ETag");
+
     rig.coord = elect_coordinator(&mut rig, 3).await;
     restart_writer(&mut rig).await;
     let successor = allocate_epoch(&mut rig).await;
     assert_eq!(successor.epoch().get(), 2);
     assert_eq!(successor.incarnation().get(), 2);
+
+    // Fixture setup above is legal and changes etcd; the first contender CAS
+    // starts from this fresh baseline.
+    let etcd_before_successor = rig.cluster.root().snapshot(b"/quervant/v1/").await;
+    let before_successor_bytes = rig.fixture.root_get(&path).body;
+    assert_eq!(
+        before_successor_bytes, initial_bytes,
+        "fixture setup never writes the QPUB"
+    );
+    let before_successor_etag = rig.fixture.root_etag(&path).expect("pre-successor ETag");
+    assert_eq!(
+        before_successor_etag, initial_etag,
+        "fixture setup never replaces the QPUB"
+    );
     let successor_store = GuardedStore::new(rig.fixture.authority_store(0));
     let successor_installed = rig
         .coord
@@ -2588,7 +2672,17 @@ async fn publication_owner_installation_cas_order_preserves_final_owner_on_real_
     let successor_bytes = owner_qpub(shard, 2, 2, 1, 2);
     assert_eq!(rig.fixture.root_get(&path).body, successor_bytes);
     let successor_etag = rig.fixture.root_etag(&path).expect("successor ETag");
-    assert_ne!(successor_etag, initial_etag);
+    assert_ne!(
+        successor_etag, before_successor_etag,
+        "the successor CAS changed the root-observed ETag"
+    );
+    assert_eq!(
+        rig.cluster.root().snapshot(b"/quervant/v1/").await.records,
+        etcd_before_successor.records,
+        "successor installation writes no etcd"
+    );
+
+    let etcd_before_old_release = rig.cluster.root().snapshot(b"/quervant/v1/").await;
     release.send(()).expect("release the parked CAS");
     assert_eq!(
         future.await.unwrap_err(),
@@ -2605,6 +2699,11 @@ async fn publication_owner_installation_cas_order_preserves_final_owner_on_real_
     assert_eq!(successor_store.counts(), (0, 1, 0));
     assert_eq!(successor_store.read_counts().0, 2);
     assert_eq!(successor_store.mutation_counts(), (0, 1, 0));
+    assert_eq!(
+        rig.cluster.root().snapshot(b"/quervant/v1/").await.records,
+        etcd_before_old_release.records,
+        "releasing the conflicting old CAS writes no etcd"
+    );
     assert_eq!(rig.fixture.root_get(&path).body, successor_bytes);
     assert_eq!(
         rig.fixture.root_etag(&path).as_deref(),
