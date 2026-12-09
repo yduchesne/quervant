@@ -32,6 +32,7 @@ use quervant_distributed::control::{
     CoordinatorId, CoordinatorTick, FailureDomain, FinishOutcome, NodeAgent, NodeCapacity, NodeId,
     NodeProfile, NodeTick, PlacementPolicy, RoleMask, bootstrap_control,
 };
+use quervant_distributed::publication::WriterGrant;
 use quervant_objectstore::{
     ConditionalObjectStore, ConditionalWriteError, ContentDescriptor, ObjectKey, ObjectMetadata,
     ObjectStore, ObjectStoreCapabilities, ObjectStoreError, PutOutcome, PutPrecondition, S3Config,
@@ -312,6 +313,12 @@ struct PreCreatePause {
     release: tokio::sync::oneshot::Receiver<()>,
 }
 
+/// One test-only pause around a forwarded compare-and-swap.
+struct CasPause {
+    arrived: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+}
+
 /// A forwarding production-store wrapper that counts provider operations and
 /// can hold, park or alter an acknowledgment around the real call.
 struct GuardedStore<S> {
@@ -327,6 +334,10 @@ struct GuardedStore<S> {
     hold_after_create: AtomicBool,
     uncertain_after_create: AtomicBool,
     pre_create_pause: Mutex<Option<PreCreatePause>>,
+    pre_cas_pause: Mutex<Option<CasPause>>,
+    post_cas_pause: Mutex<Option<CasPause>>,
+    uncertain_after_cas: AtomicBool,
+    fail_next_read: AtomicBool,
 }
 
 impl<S> GuardedStore<S> {
@@ -344,6 +355,10 @@ impl<S> GuardedStore<S> {
             hold_after_create: AtomicBool::new(false),
             uncertain_after_create: AtomicBool::new(false),
             pre_create_pause: Mutex::new(None),
+            pre_cas_pause: Mutex::new(None),
+            post_cas_pause: Mutex::new(None),
+            uncertain_after_cas: AtomicBool::new(false),
+            fail_next_read: AtomicBool::new(false),
         }
     }
 
@@ -371,6 +386,57 @@ impl<S> GuardedStore<S> {
         assert!(slot.is_none(), "only one pre-create pause may be armed");
         *slot = Some(PreCreatePause { arrived, release });
         (arrived_rx, release_tx)
+    }
+
+    /// Arm a one-shot pause before the next forwarded compare-and-swap.
+    fn arm_pre_cas_pause(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        Self::arm_cas_pause(&self.pre_cas_pause, "pre-CAS")
+    }
+
+    /// Arm a one-shot pause after the real compare-and-swap, before its
+    /// acknowledgment is returned to the caller.
+    fn arm_post_cas_pause(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        Self::arm_cas_pause(&self.post_cas_pause, "post-CAS")
+    }
+
+    fn arm_cas_pause(
+        slot: &Mutex<Option<CasPause>>,
+        label: &str,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (arrived, arrived_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release) = tokio::sync::oneshot::channel();
+        let mut slot = slot.lock().expect("CAS pause lock");
+        assert!(slot.is_none(), "only one {label} pause may be armed");
+        *slot = Some(CasPause { arrived, release });
+        (arrived_rx, release_tx)
+    }
+
+    /// Suppress the acknowledgment of the next applied CAS as an unknown
+    /// provider outcome (the real CAS is still forwarded exactly once).
+    fn make_next_cas_uncertain(&self) {
+        self.uncertain_after_cas.store(true, Ordering::SeqCst);
+    }
+
+    /// Make the next versioned-read attempt fail before it is forwarded.
+    ///
+    /// The injected fault returns `Backend` before the production adapter is
+    /// called and before the forwarded-read counter increases, so that attempt
+    /// is not provider evidence.
+    fn fail_next_versioned_read(&self) {
+        self.fail_next_read.store(true, Ordering::SeqCst);
     }
 
     fn counts(&self) -> (u64, u64, u64) {
@@ -449,6 +515,11 @@ impl<S: ConditionalObjectStore> ConditionalObjectStore for GuardedStore<S> {
         key: &ObjectKey,
         limits: &TransferLimits,
     ) -> Result<VersionedObject, ObjectStoreError> {
+        if self.fail_next_read.swap(false, Ordering::SeqCst) {
+            return Err(ObjectStoreError::Backend {
+                detail: "injected reconciliation read failure".to_owned(),
+            });
+        }
         self.reads.fetch_add(1, Ordering::SeqCst);
         self.inner.read_versioned(key, limits).await
     }
@@ -505,10 +576,38 @@ impl<S: ConditionalObjectStore> ConditionalObjectStore for GuardedStore<S> {
         body: &[u8],
         limits: &TransferLimits,
     ) -> Result<(), ConditionalWriteError> {
+        // Take any pause out of the lock before awaiting so a parked call never
+        // holds the mutex, and signal arrival before the real provider call.
+        let pause = self
+            .pre_cas_pause
+            .lock()
+            .expect("pre-CAS pause lock")
+            .take();
+        if let Some(pause) = pause {
+            let _ = pause.arrived.send(());
+            let _ = tokio::time::timeout(Duration::from_secs(10), pause.release).await;
+        }
+        // Count only forwarded provider submissions, never a parked call.
         self.swaps.fetch_add(1, Ordering::SeqCst);
-        self.inner
+        let result = self
+            .inner
             .compare_and_swap(key, expected_version, content, body, limits)
-            .await
+            .await;
+        let pause = self
+            .post_cas_pause
+            .lock()
+            .expect("post-CAS pause lock")
+            .take();
+        if let Some(pause) = pause {
+            let _ = pause.arrived.send(());
+            let _ = tokio::time::timeout(Duration::from_secs(10), pause.release).await;
+        }
+        if result.is_ok() && self.uncertain_after_cas.swap(false, Ordering::SeqCst) {
+            return Err(ConditionalWriteError::OutcomeUnknown(
+                ObjectStoreError::Timeout,
+            ));
+        }
+        result
     }
 }
 
@@ -1988,4 +2087,906 @@ fn grant_id_bytes(generation: u64, epoch: u64) -> [u8; 16] {
     bytes[..8].copy_from_slice(&generation.to_be_bytes());
     bytes[8..].copy_from_slice(&epoch.to_be_bytes());
     bytes
+}
+
+// ---------------------------------------------------------------------------
+// X2 — D04-E operational owner installation across real etcd and RustFS.
+// ---------------------------------------------------------------------------
+
+/// Independently assemble the QPUB body through the installed-owner block.
+fn owner_body(
+    shard: LogicalShardId,
+    revision: u64,
+    epoch: u64,
+    node: u64,
+    incarnation: u64,
+) -> Vec<u8> {
+    let mut frame = b"QPUB".to_vec();
+    frame.extend_from_slice(&1u16.to_be_bytes());
+    frame.extend_from_slice(&[0, 0]);
+    frame.extend_from_slice(shard.cluster().as_bytes());
+    frame.extend_from_slice(&shard.index().get().to_be_bytes());
+    frame.extend_from_slice(&shard.shard().to_be_bytes());
+    frame.extend_from_slice(&revision.to_be_bytes());
+    frame.extend_from_slice(&1u64.to_be_bytes()); // recovery generation
+    frame.push(1); // NORMAL
+    frame.push(0); // no recovery operation
+    frame.push(1); // owner present
+    frame.extend_from_slice(&node.to_be_bytes());
+    frame.extend_from_slice(&incarnation.to_be_bytes());
+    frame.extend_from_slice(&epoch.to_be_bytes());
+    frame.extend_from_slice(&grant_id_bytes(1, epoch));
+    frame
+}
+
+fn seal_qpub(mut body: Vec<u8>) -> Vec<u8> {
+    let mut hasher = Sha256::new();
+    hasher.update(b"quervant-publication-pointer-v1\0");
+    hasher.update(&body);
+    body.extend_from_slice(&hasher.finalize());
+    body
+}
+
+fn push_descriptor(frame: &mut Vec<u8>, bytes: &[u8]) {
+    frame.push(1); // SHA-256 v1
+    frame.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+    frame.extend_from_slice(&Sha256::digest(bytes));
+}
+
+/// Independently assemble a QPUB with an installed owner and no generation.
+fn owner_qpub(
+    shard: LogicalShardId,
+    revision: u64,
+    epoch: u64,
+    node: u64,
+    incarnation: u64,
+) -> Vec<u8> {
+    let mut body = owner_body(shard, revision, epoch, node, incarnation);
+    body.push(0); // no committed generation
+    seal_qpub(body)
+}
+
+/// Independently assemble a QPUB with an installed owner and a complete
+/// committed generation descriptor.
+#[allow(clippy::too_many_arguments)]
+fn committed_owner_qpub(
+    shard: LogicalShardId,
+    revision: u64,
+    epoch: u64,
+    node: u64,
+    incarnation: u64,
+    manifest: &[u8],
+    publication: [u8; 16],
+    intent: &[u8],
+) -> Vec<u8> {
+    let mut body = owner_body(shard, revision, epoch, node, incarnation);
+    body.push(1); // committed generation present
+    body.extend_from_slice(&1u64.to_be_bytes());
+    push_descriptor(&mut body, manifest);
+    body.extend_from_slice(&publication);
+    push_descriptor(&mut body, intent);
+    seal_qpub(body)
+}
+
+/// Independently assemble one populated kind-7 grant record.
+#[allow(clippy::too_many_arguments)]
+fn populated_grant_record(
+    index: IndexId,
+    shard: u32,
+    recovery_generation: u64,
+    highest_epoch: u64,
+    grant_id: [u8; 16],
+    node: u64,
+    incarnation: u64,
+    assignment_revision: u64,
+    schema_version: u64,
+    schema_sha: [u8; 32],
+    shard_count: u32,
+    hash_tag: u16,
+    routing_version: u64,
+) -> Vec<u8> {
+    let mut body = CID_BYTES.to_vec();
+    body.extend_from_slice(&index.get().to_be_bytes());
+    body.extend_from_slice(&shard.to_be_bytes());
+    body.extend_from_slice(&recovery_generation.to_be_bytes());
+    body.push(3);
+    body.extend_from_slice(&highest_epoch.to_be_bytes());
+    body.extend_from_slice(&grant_id);
+    body.extend_from_slice(&node.to_be_bytes());
+    body.extend_from_slice(&incarnation.to_be_bytes());
+    body.extend_from_slice(&assignment_revision.to_be_bytes());
+    body.extend_from_slice(&schema_version.to_be_bytes());
+    body.extend_from_slice(&schema_sha);
+    body.extend_from_slice(&shard_count.to_be_bytes());
+    body.extend_from_slice(&hash_tag.to_be_bytes());
+    body.extend_from_slice(&routing_version.to_be_bytes());
+    qcat(7, &body)
+}
+
+/// One fully provisioned and writer-assigned rig for owner installation.
+struct InstallationRig {
+    cluster: ClusterFixture,
+    fixture: PublicationFixture,
+    index: IndexId,
+    coord: Coordinator,
+    node: NodeAgent,
+}
+
+impl InstallationRig {
+    fn shard(&self) -> LogicalShardId {
+        logical_shard(self.index, 0)
+    }
+
+    fn path(&self) -> String {
+        pointer_path(&self.fixture, 0)
+    }
+
+    fn grant_key(&self) -> Vec<u8> {
+        grant_key(self.index, 0)
+    }
+}
+
+async fn installation_rig(label: &str) -> InstallationRig {
+    let cluster = ClusterFixture::start().await;
+    let (index, expected) = bootstrap_d02(&cluster).await;
+    bootstrap_control_or_panic(&cluster).await;
+    let mut coord = coordinator(&cluster, &cluster.pki.coord_a, 1);
+    acquire(&mut coord).await;
+    coord
+        .configure_node(grant_profile(1))
+        .await
+        .expect("configure node");
+    coord
+        .manage_index(index, PlacementPolicy::new(2, 2, 3, 3, 4).unwrap())
+        .await
+        .expect("manage index");
+    let mut node = NodeAgent::new(
+        cluster.endpoints(&cluster.pki.nodes[0]),
+        NodeId::new(1).unwrap(),
+        Advertisement::new(RoleMask::BOTH, 1, 0).unwrap(),
+    );
+    node.tick().await.expect("node registration");
+    for _ in 0..8 {
+        match coord.tick().await {
+            Ok(CoordinatorTick::Changed { .. }) => break,
+            Ok(_)
+            | Err(ControlError::Conflict | ControlError::Unavailable | ControlError::Deadline) => {}
+            Err(error) => panic!("unexpected coordinator tick: {error:?}"),
+        }
+    }
+
+    let fixture = PublicationFixture::provision(label, cid(), index, 2).await;
+    let operation = provisioning_op(0x91);
+    assert_eq!(
+        coord
+            .begin_provisioning(index, expected, operation)
+            .await
+            .expect("begin"),
+        BeginOutcome::Admitted
+    );
+    let init_store = GuardedStore::new(fixture.authority_store(0));
+    for shard in 0..2u32 {
+        assert_eq!(
+            coord
+                .initialize_provisioning_shard(index, operation, shard, &init_store)
+                .await
+                .expect("initialize"),
+            ConfirmOutcome::Confirmed
+        );
+    }
+    let finish_store = GuardedStore::new(fixture.authority_store(0));
+    assert_eq!(
+        coord
+            .finish_provisioning(index, operation, op(0x92), &finish_store)
+            .await
+            .expect("finish"),
+        FinishOutcome::Provisioned
+    );
+    InstallationRig {
+        cluster,
+        fixture,
+        index,
+        coord,
+        node,
+    }
+}
+
+async fn allocate_epoch(rig: &mut InstallationRig) -> WriterGrant {
+    let store = GuardedStore::new(rig.fixture.authority_store(0));
+    rig.coord
+        .allocate_writer_grant(rig.shard(), &store)
+        .await
+        .expect("allocate writer grant")
+}
+
+/// Restart the node incarnation and let the Coordinator reassign the writer.
+async fn restart_writer(rig: &mut InstallationRig) {
+    rig.node.leave().await.expect("node leave");
+    rig.node.tick().await.expect("node re-register");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "writer reassignment after restart"
+        );
+        match rig.coord.tick().await {
+            Ok(_)
+            | Err(ControlError::Conflict | ControlError::Unavailable | ControlError::Deadline) => {}
+            Err(error) => panic!("unexpected coordinator tick: {error:?}"),
+        }
+        let view = ControlReader::new(rig.cluster.endpoints(&rig.cluster.pki.observer))
+            .view()
+            .await
+            .expect("control view");
+        if view.managed()[0].shards()[0]
+            .writer()
+            .is_some_and(|writer| writer.incarnation().get() == 2)
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Revoke the observed leader lease and elect a fresh Coordinator handle.
+async fn elect_successor(rig: &mut InstallationRig, id: u64) {
+    let snapshot = rig.cluster.root().snapshot(b"/quervant/v1/").await;
+    if let Some(leader) = snapshot.records.get(LEADER_KEY)
+        && leader.lease > 0
+    {
+        assert!(
+            rig.cluster
+                .root()
+                .try_revoke_lease(leader.lease)
+                .await
+                .is_ok(),
+            "revoke the observed leader lease"
+        );
+    }
+    let fresh = coordinator(&rig.cluster, &rig.cluster.pki.coord_a, id);
+    rig.coord = fresh;
+    acquire_within(&mut rig.coord, Duration::from_secs(30)).await;
+}
+
+/// Revoke the observed leader lease and return a fresh, independently elected
+/// Coordinator handle without replacing `rig.coord`.
+async fn elect_coordinator(rig: &mut InstallationRig, id: u64) -> Coordinator {
+    let snapshot = rig.cluster.root().snapshot(b"/quervant/v1/").await;
+    if let Some(leader) = snapshot.records.get(LEADER_KEY)
+        && leader.lease > 0
+    {
+        assert!(
+            rig.cluster
+                .root()
+                .try_revoke_lease(leader.lease)
+                .await
+                .is_ok(),
+            "revoke the observed leader lease"
+        );
+    }
+    let mut fresh = coordinator(&rig.cluster, &rig.cluster.pki.coord_a, id);
+    acquire_within(&mut fresh, Duration::from_secs(30)).await;
+    fresh
+}
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn publication_owner_installation_is_cross_store_safe_on_real_services() {
+    let mut rig = installation_rig("install-r1").await;
+    let shard = rig.shard();
+    let grant = allocate_epoch(&mut rig).await;
+    assert_eq!(grant.epoch().get(), 1);
+    let path = rig.path();
+    let pointer_before = rig.fixture.root_get(&path);
+    assert_eq!(pointer_before.status, 200);
+    assert_eq!(pointer_before.body, initial_qpub(shard));
+    let etag_before = rig.fixture.root_etag(&path).expect("initial pointer ETag");
+    let etcd_before = rig.cluster.root().snapshot(b"/quervant/v1/").await;
+
+    let store = GuardedStore::new(rig.fixture.authority_store(0));
+    let installed = rig
+        .coord
+        .install_owner(shard, grant.grant_id(), &store)
+        .await
+        .expect("install owner");
+    assert_eq!(installed.owner().epoch().get(), 1);
+    assert_eq!(installed.owner().node_id(), NodeId::new(1).unwrap());
+    assert_eq!(installed.owner().incarnation().get(), 1);
+    assert_eq!(installed.owner().grant_id(), grant.grant_id());
+    assert_eq!(installed.revision().get(), 2);
+
+    let expected = owner_qpub(shard, 2, 1, 1, 1);
+    let after_install = rig.fixture.root_get(&path);
+    assert_eq!(after_install.status, 200);
+    assert_eq!(after_install.body, expected);
+    let etag_after = rig
+        .fixture
+        .root_etag(&path)
+        .expect("installed pointer ETag");
+    assert_ne!(etag_after, etag_before, "the provider replaced the pointer");
+    assert_eq!(store.counts(), (0, 1, 0), "one CAS, no create or delete");
+    assert_eq!(
+        store.mutation_counts(),
+        (0, 1, 0),
+        "one CAS, no put or delete"
+    );
+    let etcd_after_install = rig.cluster.root().snapshot(b"/quervant/v1/").await;
+    assert_eq!(
+        etcd_after_install.records, etcd_before.records,
+        "owner installation never writes etcd"
+    );
+
+    // Seed a complete committed descriptor independently and prove an exact
+    // replay leaves the whole record and its ETag untouched with no CAS.
+    let seeded = committed_owner_qpub(
+        shard,
+        3,
+        1,
+        1,
+        1,
+        b"d04e manifest bytes",
+        [0xa1; 16],
+        b"d04e intent bytes",
+    );
+    assert_eq!(rig.fixture.root_put(&path, &seeded).status, 200);
+    let seeded_etag = rig.fixture.root_etag(&path).expect("seeded ETag");
+    let replay_store = GuardedStore::new(rig.fixture.authority_store(0));
+    let replay = rig
+        .coord
+        .install_owner(shard, grant.grant_id(), &replay_store)
+        .await
+        .expect("exact replay");
+    assert_eq!(replay.owner(), installed.owner());
+    assert_eq!(replay.revision().get(), 3);
+    assert_eq!(replay_store.counts(), (0, 0, 0), "replay submits no CAS");
+    assert_eq!(rig.fixture.root_get(&path).body, seeded);
+    assert_eq!(
+        rig.fixture.root_etag(&path).as_deref(),
+        Some(seeded_etag.as_str())
+    );
+    assert_eq!(
+        rig.cluster.root().snapshot(b"/quervant/v1/").await.records,
+        etcd_before.records,
+        "replay never writes etcd"
+    );
+
+    // A genuine higher-epoch owner installation changes the pointer through one
+    // real CAS while preserving the complete committed descriptor. The fixture
+    // establishes legal successor leadership, writer incarnation and grant; the
+    // installation itself must not create/replace/delete any object or write
+    // etcd.
+    restart_writer(&mut rig).await;
+    let successor = allocate_epoch(&mut rig).await;
+    assert_eq!(successor.epoch().get(), 2);
+    assert_eq!(successor.incarnation().get(), 2);
+    let etcd_before_owner_change = rig.cluster.root().snapshot(b"/quervant/v1/").await;
+    let successor_store = GuardedStore::new(rig.fixture.authority_store(0));
+    let installed_successor = rig
+        .coord
+        .install_owner(shard, successor.grant_id(), &successor_store)
+        .await
+        .expect("higher-epoch owner installation");
+    assert_eq!(installed_successor.owner().epoch().get(), 2);
+    assert_eq!(
+        installed_successor.owner().node_id(),
+        NodeId::new(1).unwrap()
+    );
+    assert_eq!(installed_successor.owner().incarnation().get(), 2);
+    assert_eq!(installed_successor.owner().grant_id(), successor.grant_id());
+    assert_eq!(installed_successor.revision().get(), 4);
+    let expected_owner_change = committed_owner_qpub(
+        shard,
+        4,
+        2,
+        1,
+        2,
+        b"d04e manifest bytes",
+        [0xa1; 16],
+        b"d04e intent bytes",
+    );
+    assert_eq!(
+        rig.fixture.root_get(&path).body,
+        expected_owner_change,
+        "the complete committed descriptor survives the owner-changing CAS"
+    );
+    let owner_change_etag = rig.fixture.root_etag(&path).expect("owner-change ETag");
+    assert_ne!(owner_change_etag, seeded_etag);
+    assert_eq!(successor_store.counts(), (0, 1, 0));
+    assert_eq!(successor_store.mutation_counts(), (0, 1, 0));
+    assert_eq!(
+        rig.cluster.root().snapshot(b"/quervant/v1/").await.records,
+        etcd_before_owner_change.records,
+        "the owner-changing installation writes no etcd"
+    );
+
+    rig.cluster.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn publication_owner_installation_cas_order_preserves_final_owner_on_real_services() {
+    // Old before successor: a separate old Coordinator is parked before its
+    // exact-token CAS while the fixture establishes successor leadership,
+    // writer reassignment and a real higher grant. The controlled release still
+    // lets the old CAS serialize first; its fresh confirmation must observe the
+    // replaced leader and never report success. The successor then advances the
+    // revision through its own real CAS.
+    let mut rig = installation_rig("install-r2a").await;
+    let shard = rig.shard();
+    let old = allocate_epoch(&mut rig).await;
+    let mut old_coord = elect_coordinator(&mut rig, 2).await;
+    let path = rig.path();
+    let etcd_before_old = rig.cluster.root().snapshot(b"/quervant/v1/").await;
+    let old_store = std::sync::Arc::new(GuardedStore::new(rig.fixture.authority_store(0)));
+    let (arrived, release) = old_store.arm_pre_cas_pause();
+    let mut old_future = Box::pin(old_coord.install_owner(shard, old.grant_id(), &*old_store));
+    tokio::select! {
+        result = &mut old_future => panic!("completed before its pre-CAS boundary: {result:?}"),
+        arrived = arrived => arrived.expect("pre-CAS arrival"),
+    }
+    // Parked before the provider submission: no CAS and no etcd write yet.
+    assert_eq!(
+        old_store.counts().1,
+        0,
+        "the parked old invocation forwards no CAS"
+    );
+    assert_eq!(
+        rig.cluster.root().snapshot(b"/quervant/v1/").await.records,
+        etcd_before_old.records,
+        "the parked old invocation writes no etcd"
+    );
+    let initial_bytes = rig.fixture.root_get(&path).body;
+    assert_eq!(initial_bytes, initial_qpub(shard));
+    let initial_etag = rig.fixture.root_etag(&path).expect("initial ETag");
+
+    rig.coord = elect_coordinator(&mut rig, 3).await;
+    restart_writer(&mut rig).await;
+    let successor = allocate_epoch(&mut rig).await;
+    assert_eq!(successor.epoch().get(), 2);
+    assert_eq!(successor.incarnation().get(), 2);
+
+    // Fixture setup above is legal and changes etcd; the contender-CAS
+    // comparison therefore starts from a fresh baseline taken here.
+    let etcd_before_old_release = rig.cluster.root().snapshot(b"/quervant/v1/").await;
+    let before_release_bytes = rig.fixture.root_get(&path).body;
+    assert_eq!(
+        before_release_bytes, initial_bytes,
+        "fixture setup never writes the QPUB"
+    );
+    let before_release_etag = rig.fixture.root_etag(&path).expect("pre-release ETag");
+    assert_eq!(
+        before_release_etag, initial_etag,
+        "fixture setup never replaces the QPUB"
+    );
+    release.send(()).expect("release the parked old CAS");
+    assert_eq!(
+        old_future.await.unwrap_err(),
+        ControlError::NotLeader,
+        "the applied old pointer is confirmed only under current leadership"
+    );
+    let old_bytes = rig.fixture.root_get(&path).body;
+    assert_eq!(
+        old_bytes,
+        owner_qpub(shard, 2, 1, 1, 1),
+        "the old exact-token CAS serialized first"
+    );
+    let old_etag = rig.fixture.root_etag(&path).expect("old-owner ETag");
+    assert_ne!(
+        old_etag, before_release_etag,
+        "the old CAS changed the root-observed ETag"
+    );
+    assert_eq!(
+        rig.cluster.root().snapshot(b"/quervant/v1/").await.records,
+        etcd_before_old_release.records,
+        "releasing the old CAS writes no etcd"
+    );
+    assert_eq!(old_store.counts(), (0, 1, 0));
+    assert_eq!(old_store.read_counts().0, 2);
+    assert_eq!(old_store.mutation_counts(), (0, 1, 0));
+
+    let etcd_before_successor = rig.cluster.root().snapshot(b"/quervant/v1/").await;
+    let successor_store = GuardedStore::new(rig.fixture.authority_store(0));
+    let successor_installed = rig
+        .coord
+        .install_owner(shard, successor.grant_id(), &successor_store)
+        .await
+        .expect("successor installation");
+    assert_eq!(successor_installed.owner().epoch().get(), 2);
+    assert_eq!(successor_installed.revision().get(), 3);
+    let successor_bytes = owner_qpub(shard, 3, 2, 1, 2);
+    assert_eq!(rig.fixture.root_get(&path).body, successor_bytes);
+    let successor_etag = rig.fixture.root_etag(&path).expect("successor ETag");
+    assert_ne!(
+        successor_etag, old_etag,
+        "the successor CAS changed the root-observed ETag"
+    );
+    assert_eq!(successor_store.counts(), (0, 1, 0));
+    assert_eq!(successor_store.read_counts().0, 2);
+    assert_eq!(successor_store.mutation_counts(), (0, 1, 0));
+    assert_eq!(old_store.counts(), (0, 1, 0), "no old retry");
+    assert_eq!(
+        rig.cluster.root().snapshot(b"/quervant/v1/").await.records,
+        etcd_before_successor.records,
+        "successor installation writes no etcd"
+    );
+    rig.cluster.finish().await;
+
+    // Successor first: a second real Coordinator installation lands its CAS
+    // while the old admitted invocation is parked before its exact-token CAS.
+    // The old CAS must conflict and be reported stale, leaving the successor as
+    // the final owner with unchanged bytes and ETag.
+    let mut rig = installation_rig("install-r2b").await;
+    let shard = rig.shard();
+    let old = allocate_epoch(&mut rig).await;
+    let mut old_coord = elect_coordinator(&mut rig, 2).await;
+    let path = rig.path();
+    let etcd_before_old = rig.cluster.root().snapshot(b"/quervant/v1/").await;
+    let store = std::sync::Arc::new(GuardedStore::new(rig.fixture.authority_store(0)));
+    let (arrived, release) = store.arm_pre_cas_pause();
+    let mut future = Box::pin(old_coord.install_owner(shard, old.grant_id(), &*store));
+    tokio::select! {
+        result = &mut future => panic!("completed before its pre-CAS boundary: {result:?}"),
+        arrived = arrived => arrived.expect("pre-CAS arrival"),
+    }
+    assert_eq!(
+        store.counts().1,
+        0,
+        "the parked old invocation forwards no CAS"
+    );
+    assert_eq!(
+        rig.cluster.root().snapshot(b"/quervant/v1/").await.records,
+        etcd_before_old.records,
+        "the parked old invocation writes no etcd"
+    );
+    let initial_bytes = rig.fixture.root_get(&path).body;
+    assert_eq!(initial_bytes, initial_qpub(shard));
+    let initial_etag = rig.fixture.root_etag(&path).expect("initial ETag");
+
+    rig.coord = elect_coordinator(&mut rig, 3).await;
+    restart_writer(&mut rig).await;
+    let successor = allocate_epoch(&mut rig).await;
+    assert_eq!(successor.epoch().get(), 2);
+    assert_eq!(successor.incarnation().get(), 2);
+
+    // Fixture setup above is legal and changes etcd; the first contender CAS
+    // starts from this fresh baseline.
+    let etcd_before_successor = rig.cluster.root().snapshot(b"/quervant/v1/").await;
+    let before_successor_bytes = rig.fixture.root_get(&path).body;
+    assert_eq!(
+        before_successor_bytes, initial_bytes,
+        "fixture setup never writes the QPUB"
+    );
+    let before_successor_etag = rig.fixture.root_etag(&path).expect("pre-successor ETag");
+    assert_eq!(
+        before_successor_etag, initial_etag,
+        "fixture setup never replaces the QPUB"
+    );
+    let successor_store = GuardedStore::new(rig.fixture.authority_store(0));
+    let successor_installed = rig
+        .coord
+        .install_owner(shard, successor.grant_id(), &successor_store)
+        .await
+        .expect("successor installation");
+    assert_eq!(successor_installed.owner().epoch().get(), 2);
+    assert_eq!(successor_installed.revision().get(), 2);
+    let successor_bytes = owner_qpub(shard, 2, 2, 1, 2);
+    assert_eq!(rig.fixture.root_get(&path).body, successor_bytes);
+    let successor_etag = rig.fixture.root_etag(&path).expect("successor ETag");
+    assert_ne!(
+        successor_etag, before_successor_etag,
+        "the successor CAS changed the root-observed ETag"
+    );
+    assert_eq!(
+        rig.cluster.root().snapshot(b"/quervant/v1/").await.records,
+        etcd_before_successor.records,
+        "successor installation writes no etcd"
+    );
+
+    let etcd_before_old_release = rig.cluster.root().snapshot(b"/quervant/v1/").await;
+    release.send(()).expect("release the parked CAS");
+    assert_eq!(
+        future.await.unwrap_err(),
+        ControlError::StaleAssignment,
+        "the old exact-token CAS conflicts with the already installed successor"
+    );
+    assert_eq!(
+        store.counts(),
+        (0, 1, 0),
+        "the old exact-token CAS was forwarded once"
+    );
+    assert_eq!(store.read_counts().0, 2);
+    assert_eq!(store.mutation_counts(), (0, 1, 0));
+    assert_eq!(successor_store.counts(), (0, 1, 0));
+    assert_eq!(successor_store.read_counts().0, 2);
+    assert_eq!(successor_store.mutation_counts(), (0, 1, 0));
+    assert_eq!(
+        rig.cluster.root().snapshot(b"/quervant/v1/").await.records,
+        etcd_before_old_release.records,
+        "releasing the conflicting old CAS writes no etcd"
+    );
+    assert_eq!(rig.fixture.root_get(&path).body, successor_bytes);
+    assert_eq!(
+        rig.fixture.root_etag(&path).as_deref(),
+        Some(successor_etag.as_str())
+    );
+    rig.cluster.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn publication_owner_installation_stale_grant_and_leadership_rejects_on_real_services() {
+    let mut rig = installation_rig("install-r3").await;
+    let shard = rig.shard();
+    let grant = allocate_epoch(&mut rig).await;
+    let path = rig.path();
+    let pointer_before = rig.fixture.root_get(&path).body;
+    let etcd_before = rig.cluster.root().snapshot(b"/quervant/v1/").await;
+    let raw_grant = record(&etcd_before, &rig.grant_key()).value.clone();
+
+    // Supersede the latest durable grant and prove the request is stale before
+    // any provider mutation.
+    let grant_key_bytes = rig.grant_key();
+    let superseded = populated_grant_record(
+        rig.index,
+        0,
+        1,
+        2,
+        grant_id_bytes(1, 2),
+        grant.node_id().get(),
+        grant.incarnation().get(),
+        grant.assignment_revision().get(),
+        grant.schema_version().get(),
+        *grant.schema_sha(),
+        grant.routing().shard_count(),
+        grant.routing().hash_tag(),
+        grant.routing().routing_version(),
+    );
+    assert!(
+        rig.cluster
+            .root()
+            .try_put(&grant_key_bytes, &superseded)
+            .await
+            .is_ok()
+    );
+    let stale_store = GuardedStore::new(rig.fixture.authority_store(0));
+    assert_eq!(
+        rig.coord
+            .install_owner(shard, grant.grant_id(), &stale_store)
+            .await
+            .unwrap_err(),
+        ControlError::StaleAssignment
+    );
+    assert_eq!(stale_store.counts(), (0, 0, 0));
+    assert_eq!(stale_store.mutation_counts(), (0, 0, 0));
+    assert_eq!(rig.fixture.root_get(&path).body, pointer_before);
+
+    // Restore the original allocation, restart the writer incarnation, and
+    // prove the old grant is stale against the new desired writer.
+    assert!(
+        rig.cluster
+            .root()
+            .try_put(&grant_key_bytes, &raw_grant)
+            .await
+            .is_ok()
+    );
+    restart_writer(&mut rig).await;
+    let incarnation_store = GuardedStore::new(rig.fixture.authority_store(0));
+    assert_eq!(
+        rig.coord
+            .install_owner(shard, grant.grant_id(), &incarnation_store)
+            .await
+            .unwrap_err(),
+        ControlError::StaleAssignment
+    );
+    assert_eq!(incarnation_store.counts(), (0, 0, 0));
+    assert_eq!(rig.fixture.root_get(&path).body, pointer_before);
+
+    // A submitted old request is judged by pointer order even when leadership
+    // is revoked while it is parked. It reports observed ownership only and
+    // never an activation claim.
+    let current = allocate_epoch(&mut rig).await;
+    assert_eq!(current.epoch().get(), 2);
+    let store = std::sync::Arc::new(GuardedStore::new(rig.fixture.authority_store(0)));
+    let (arrived, release) = store.arm_pre_cas_pause();
+    let mut future = Box::pin(rig.coord.install_owner(shard, current.grant_id(), &*store));
+    tokio::select! {
+        result = &mut future => panic!("completed before its pre-CAS boundary: {result:?}"),
+        arrived = arrived => arrived.expect("pre-CAS arrival"),
+    }
+    let leader = record(
+        &rig.cluster.root().snapshot(b"/quervant/v1/").await,
+        LEADER_KEY,
+    )
+    .clone();
+    assert!(leader.lease > 0);
+    assert!(
+        rig.cluster
+            .root()
+            .try_revoke_lease(leader.lease)
+            .await
+            .is_ok()
+    );
+    release.send(()).expect("release the parked CAS");
+    assert_eq!(
+        future.await.unwrap_err(),
+        ControlError::NotLeader,
+        "the already-submitted request may apply but the replaced leader cannot confirm"
+    );
+    assert_eq!(store.counts(), (0, 1, 0));
+    assert_eq!(store.mutation_counts(), (0, 1, 0));
+    let applied = owner_qpub(shard, 2, 2, 1, 2);
+    assert_eq!(
+        rig.fixture.root_get(&path).body,
+        applied,
+        "the already-forwarded CAS really applied"
+    );
+
+    // The stale local proof is not reused. A later fresh-token stale attempt is
+    // rejected without a CAS after a successor grant is seeded.
+    let stale_session_store = GuardedStore::new(rig.fixture.authority_store(0));
+    assert_eq!(
+        rig.coord
+            .install_owner(shard, current.grant_id(), &stale_session_store)
+            .await
+            .unwrap_err(),
+        ControlError::NotLeader
+    );
+    assert_eq!(stale_session_store.counts(), (0, 0, 0));
+
+    let later = populated_grant_record(
+        rig.index,
+        0,
+        1,
+        3,
+        grant_id_bytes(1, 3),
+        current.node_id().get(),
+        current.incarnation().get(),
+        current.assignment_revision().get(),
+        current.schema_version().get(),
+        *current.schema_sha(),
+        current.routing().shard_count(),
+        current.routing().hash_tag(),
+        current.routing().routing_version(),
+    );
+    assert!(
+        rig.cluster
+            .root()
+            .try_put(&grant_key_bytes, &later)
+            .await
+            .is_ok()
+    );
+    let installed_bytes = rig.fixture.root_get(&path).body;
+    elect_successor(&mut rig, 7).await;
+    let late_store = GuardedStore::new(rig.fixture.authority_store(0));
+    assert_eq!(
+        rig.coord
+            .install_owner(shard, current.grant_id(), &late_store)
+            .await
+            .unwrap_err(),
+        ControlError::StaleAssignment
+    );
+    assert_eq!(late_store.counts(), (0, 0, 0));
+    assert_eq!(rig.fixture.root_get(&path).body, installed_bytes);
+    rig.cluster.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn publication_owner_installation_lost_ack_is_reconciled_once_on_real_services() {
+    // A waiting future cancelled after the real CAS leaves the applied owner;
+    // a fresh invocation confirms read-only under current admission.
+    let mut rig = installation_rig("install-r4a").await;
+    let shard = rig.shard();
+    let grant = allocate_epoch(&mut rig).await;
+    let path = rig.path();
+    let store = std::sync::Arc::new(GuardedStore::new(rig.fixture.authority_store(0)));
+    let (arrived, release) = store.arm_post_cas_pause();
+    let mut future = Box::pin(rig.coord.install_owner(shard, grant.grant_id(), &*store));
+    tokio::select! {
+        result = &mut future => panic!("completed before its post-CAS boundary: {result:?}"),
+        arrived = arrived => arrived.expect("post-CAS arrival"),
+    }
+    drop(future);
+    let _ = release.send(());
+    assert_eq!(store.counts(), (0, 1, 0));
+    let applied = owner_qpub(shard, 2, 1, 1, 1);
+    assert_eq!(rig.fixture.root_get(&path).body, applied);
+    // The dropped future abandoned its local proof.
+    let no_session = GuardedStore::new(rig.fixture.authority_store(0));
+    assert_eq!(
+        rig.coord
+            .install_owner(shard, grant.grant_id(), &no_session)
+            .await
+            .unwrap_err(),
+        ControlError::NotLeader
+    );
+    assert_eq!(no_session.counts(), (0, 0, 0));
+    elect_successor(&mut rig, 8).await;
+    let confirm_store = GuardedStore::new(rig.fixture.authority_store(0));
+    let confirmed = rig
+        .coord
+        .install_owner(shard, grant.grant_id(), &confirm_store)
+        .await
+        .expect("fresh read-only confirmation");
+    assert_eq!(confirmed.owner().epoch().get(), 1);
+    assert_eq!(confirmed.revision().get(), 2);
+    assert_eq!(confirm_store.counts(), (0, 0, 0));
+    assert_eq!(rig.fixture.root_get(&path).body, applied);
+    rig.cluster.finish().await;
+
+    // A lost acknowledgment plus an unreadable reconciliation stays ambiguous
+    // and never claims success or nonapplication. A later invocation confirms
+    // the observed owner without a duplicate CAS.
+    let mut rig = installation_rig("install-r4b").await;
+    let shard = rig.shard();
+    let grant = allocate_epoch(&mut rig).await;
+    let path = rig.path();
+    let store = std::sync::Arc::new(GuardedStore::new(rig.fixture.authority_store(0)));
+    let (arrived, release) = store.arm_pre_cas_pause();
+    let mut future = Box::pin(rig.coord.install_owner(shard, grant.grant_id(), &*store));
+    tokio::select! {
+        result = &mut future => panic!("completed before its pre-CAS boundary: {result:?}"),
+        arrived = arrived => arrived.expect("pre-CAS arrival"),
+    }
+    store.make_next_cas_uncertain();
+    store.fail_next_versioned_read();
+    release.send(()).expect("release the parked CAS");
+    assert_eq!(future.await.unwrap_err(), ControlError::AmbiguousWrite);
+    assert_eq!(store.counts(), (0, 1, 0), "no duplicate CAS");
+    let applied = owner_qpub(shard, 2, 1, 1, 1);
+    assert_eq!(
+        rig.fixture.root_get(&path).body,
+        applied,
+        "the forwarded real CAS really applied"
+    );
+    elect_successor(&mut rig, 9).await;
+    let confirm_store = GuardedStore::new(rig.fixture.authority_store(0));
+    let confirmed = rig
+        .coord
+        .install_owner(shard, grant.grant_id(), &confirm_store)
+        .await
+        .expect("fresh read-only confirmation");
+    assert_eq!(confirmed.owner().epoch().get(), 1);
+    assert_eq!(confirmed.revision().get(), 2);
+    assert_eq!(confirm_store.counts(), (0, 0, 0));
+    assert_eq!(rig.fixture.root_get(&path).body, applied);
+    rig.cluster.finish().await;
+
+    // A provider-confirmed apply with the one bounded reconciliation read
+    // unavailable is ambiguous. The wrapper returns `Ok(())` for the real CAS;
+    // only the follow-up read is faulted. The applied bytes are verified
+    // independently and a later invocation confirms them read-only.
+    let mut rig = installation_rig("install-r4c").await;
+    let shard = rig.shard();
+    let grant = allocate_epoch(&mut rig).await;
+    let path = rig.path();
+    let store = std::sync::Arc::new(GuardedStore::new(rig.fixture.authority_store(0)));
+    let (arrived, release) = store.arm_post_cas_pause();
+    let mut future = Box::pin(rig.coord.install_owner(shard, grant.grant_id(), &*store));
+    tokio::select! {
+        result = &mut future => panic!("completed before its post-CAS boundary: {result:?}"),
+        arrived = arrived => arrived.expect("post-CAS arrival"),
+    }
+    store.fail_next_versioned_read();
+    release.send(()).expect("release the parked CAS");
+    assert_eq!(future.await.unwrap_err(), ControlError::AmbiguousWrite);
+    assert_eq!(store.counts(), (0, 1, 0), "no duplicate CAS");
+    let applied = owner_qpub(shard, 2, 1, 1, 1);
+    assert_eq!(
+        rig.fixture.root_get(&path).body,
+        applied,
+        "the forwarded real CAS really applied"
+    );
+    elect_successor(&mut rig, 10).await;
+    let confirm_store = GuardedStore::new(rig.fixture.authority_store(0));
+    let confirmed = rig
+        .coord
+        .install_owner(shard, grant.grant_id(), &confirm_store)
+        .await
+        .expect("fresh read-only confirmation");
+    assert_eq!(confirmed.owner().epoch().get(), 1);
+    assert_eq!(confirmed.revision().get(), 2);
+    assert_eq!(confirm_store.counts(), (0, 0, 0));
+    assert_eq!(rig.fixture.root_get(&path).body, applied);
+    rig.cluster.finish().await;
 }

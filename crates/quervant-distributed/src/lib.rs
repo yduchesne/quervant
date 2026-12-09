@@ -21,6 +21,18 @@
 //! the exact initial QPUB pointer through bounded read-only ObjectStore calls.
 //! No P1 path creates or mutates an object, allocates a grant, publishes,
 //! activates or reports readiness.
+//!
+//! D04-E adds only the trusted operational owner installation
+//! (`Coordinator::install_owner`). It admits the exact latest durable grant
+//! from a fresh pinned catalog/control anchor and submits at most one
+//! exact-token replacement of the canonical QPUB pointer through a qualified
+//! `ConditionalObjectStore`, with one bounded read-only reconciliation after
+//! any submitted outcome, including a provider-confirmed `Ok(())`, a conflict
+//! or an unknown result. A submitted success that observes an expired deadline
+//! or local proof before return is `AmbiguousWrite`. It never writes etcd,
+//! publishes a generation, enters recovery, activates a writer or reports
+//! readiness; the result is an observation of ownership, not an activation
+//! token.
 
 #![forbid(unsafe_code)]
 

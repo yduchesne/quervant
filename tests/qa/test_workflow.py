@@ -429,6 +429,11 @@ class StandardWorkflowContractTests(unittest.TestCase):
             "publication_initialization_preserves_partial_domains_on_real_services",
             "publication_initialization_rejects_bad_domains_on_real_services",
             "publication_finish_checks_complete_authority_on_real_services",
+            "publication_grant_allocation_is_cross_store_safe_on_real_services",
+            "publication_owner_installation_is_cross_store_safe_on_real_services",
+            "publication_owner_installation_cas_order_preserves_final_owner_on_real_services",
+            "publication_owner_installation_stale_grant_and_leadership_rejects_on_real_services",
+            "publication_owner_installation_lost_ack_is_reconciled_once_on_real_services",
         )
         for name in publication_tests:
             self.assertIn(name, rustfs_runner)
@@ -442,7 +447,7 @@ class StandardWorkflowContractTests(unittest.TestCase):
             rustfs_runner,
         )
         self.assertIn(
-            "D04-P2 publication authority initialization acceptance passed",
+            "D04-P2/D04-D/D04-E publication authority acceptance passed",
             rustfs_runner,
         )
         checked = subprocess.run(

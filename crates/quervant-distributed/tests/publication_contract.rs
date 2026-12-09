@@ -5,7 +5,9 @@
 //! I/O and treat every transition as a structural proposal only.
 
 use quervant_distributed::catalog::{ClusterId, IndexId, RoutingTopology};
-use quervant_distributed::control::{Incarnation, NodeId};
+use quervant_distributed::control::{
+    ControlError, Coordinator, Incarnation, NodeId, OwnershipInstallation,
+};
 use quervant_distributed::publication::{
     CommittedGeneration, CommittedGenerationId, GrantId, InstalledOwner, OwnerEpoch,
     PointerRevision, PointerState, PublicationError, PublicationId, PublicationPointer,
@@ -301,4 +303,27 @@ fn public_contract_repeated_publish_is_not_a_noop() {
             .unwrap_err(),
         PublicationError::BaseMismatch
     );
+}
+
+/// The approved D04-E public signature: a trusted Coordinator operation over a
+/// qualified conditional store that observes one installed ownership result.
+#[allow(dead_code)]
+fn installation_signature<'a, S: quervant_objectstore::ConditionalObjectStore>(
+    coordinator: &'a mut Coordinator,
+    shard: quervant_distributed::catalog::LogicalShardId,
+    grant_id: GrantId,
+    objects: &'a S,
+) -> impl std::future::Future<Output = Result<OwnershipInstallation, ControlError>> + 'a {
+    coordinator.install_owner(shard, grant_id, objects)
+}
+
+#[test]
+fn public_contract_ownership_installation_result_is_exported() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<OwnershipInstallation>();
+    // The result exposes only read-only observations of the installed owner and
+    // the observed pointer revision; it carries no provider token or raw bytes.
+    let owner: fn(&OwnershipInstallation) -> InstalledOwner = OwnershipInstallation::owner;
+    let revision: fn(&OwnershipInstallation) -> PointerRevision = OwnershipInstallation::revision;
+    let _ = (owner, revision);
 }

@@ -9,6 +9,7 @@
 use std::fmt;
 
 use crate::catalog::{IndexId, LogicalShardId, RoutingTopology, SchemaVersion};
+use crate::publication::{InstalledOwner, PointerRevision};
 
 /// Result alias for control operations.
 pub type ControlResult<T> = Result<T, ControlError>;
@@ -1226,6 +1227,37 @@ pub enum FinishOutcome {
     Provisioned,
     /// The index was already validly `Provisioned`.
     AlreadyProvisioned,
+}
+
+/// The ownership observed by one operational owner-installation invocation.
+///
+/// This is a report of the exact installed owner and the pointer revision
+/// observed by the operation. It is neither an activation token nor proof that
+/// the same invocation performed the provider compare-and-swap, and it grants
+/// no data-plane authority. A later invocation may observe different ownership
+/// after another admitted installation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct OwnershipInstallation {
+    owner: InstalledOwner,
+    revision: PointerRevision,
+}
+
+impl OwnershipInstallation {
+    pub(crate) fn observed(owner: InstalledOwner, revision: PointerRevision) -> Self {
+        Self { owner, revision }
+    }
+
+    /// The ownership observed by this operation.
+    #[must_use]
+    pub fn owner(&self) -> InstalledOwner {
+        self.owner
+    }
+
+    /// The pointer revision observed for that ownership.
+    #[must_use]
+    pub fn revision(&self) -> PointerRevision {
+        self.revision
+    }
 }
 
 // ---------------------------------------------------------------------------
