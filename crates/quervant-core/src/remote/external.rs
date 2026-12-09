@@ -511,18 +511,47 @@ pub(crate) async fn materialize_generation<S: ObjectStore + 'static>(
     Ok((index, pins))
 }
 
+/// An exclusively created, privately owned disposable workspace directory.
+///
+/// The guard owns the exact child directory returned by its successful
+/// exclusive `create_dir`. Dropping it attempts to remove only that child, so a
+/// caller error, a dropped future and an ordinary handle drop all release the
+/// workspace without ever touching the shared root or a pre-existing path.
+///
+/// The process-crash and operating-system-refusal cases are outside what a Rust
+/// `Drop` guarantee can cover; the attempt is still made exactly once.
+struct OwnedWorkspace {
+    path: PathBuf,
+}
+
+impl OwnedWorkspace {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for OwnedWorkspace {
+    fn drop(&mut self) {
+        // Only the exact owned child is removed; the shared root and any
+        // pre-existing/colliding directory are never guessed or deleted.
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
 /// Create an exclusively owned disposable workspace directory.
 ///
 /// A pre-existing directory is never reused or deleted: creation is exclusive
-/// and a name collision advances the process-local sequence.
-fn create_exclusive_workspace(root: &Path, label: &str) -> IndexResult<PathBuf> {
+/// and a name collision advances the process-local sequence. The returned guard
+/// is installed immediately after the exclusive creation succeeds, with no
+/// fallible operation or await in between.
+fn create_exclusive_workspace(root: &Path, label: &str) -> IndexResult<OwnedWorkspace> {
     std::fs::create_dir_all(root)
         .map_err(|error| IndexError::Storage(StorageError::io(StorageOp::CreateDir, error)))?;
     for _ in 0..64 {
         let id = WRITER_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = root.join(format!("{label}-{}-{id}", std::process::id()));
         match std::fs::create_dir(&path) {
-            Ok(()) => return Ok(path),
+            Ok(()) => return Ok(OwnedWorkspace { path }),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => {
                 return Err(IndexError::Storage(StorageError::io(
@@ -535,12 +564,6 @@ fn create_exclusive_workspace(root: &Path, label: &str) -> IndexResult<PathBuf> 
     Err(invalid(
         "could not create an exclusive external publication workspace",
     ))
-}
-
-fn materialized_error(error: IndexError, workspace: &Path) -> IndexError {
-    // Only owned disposable files are removed; remote immutables are retained.
-    let _ = std::fs::remove_dir_all(workspace);
-    error
 }
 
 /// A cluster-neutral writer that prepares immutable data for an external
@@ -558,8 +581,10 @@ pub struct ExternalPublicationWriter<S: ObjectStore + 'static> {
     registry: AnalyzerRegistry,
     writer: IndexWriter,
     confirmed: RemoteBaseGeneration,
-    workspace: PathBuf,
     lifecycle: LifecycleState,
+    // Declared last so every dependent local handle is dropped before the
+    // owned workspace is removed.
+    workspace: OwnedWorkspace,
 }
 
 impl<S: ObjectStore + 'static> ExternalPublicationWriter<S> {
@@ -578,44 +603,31 @@ impl<S: ObjectStore + 'static> ExternalPublicationWriter<S> {
         base: RemoteBaseGeneration,
     ) -> IndexResult<Self> {
         config.validate()?;
+        // Declared before every dependent local handle: on error, ordinary drop
+        // or cancellation those handles are dropped first and this owned guard
+        // removes only the child it created.
         let workspace = create_exclusive_workspace(config.workspace_root(), "external-writer")?;
-        let directory: Arc<dyn Directory> = match FsDirectory::open(&workspace) {
-            Ok(directory) => Arc::new(directory),
-            Err(error) => {
-                let _ = std::fs::remove_dir_all(&workspace);
-                return Err(error.into());
-            }
-        };
+        let directory: Arc<dyn Directory> = Arc::new(FsDirectory::open(workspace.path())?);
         let confirmed = base.clone();
         let writer = match base {
             RemoteBaseGeneration::Empty => {
-                let index = match Index::create_with_limits(
+                let index = Index::create_with_limits(
                     Arc::clone(&directory),
                     schema.clone(),
                     registry.clone(),
                     limits.clone(),
-                ) {
-                    Ok(index) => index,
-                    Err(error) => return Err(materialized_error(error, &workspace)),
-                };
-                index.writer()
+                )?;
+                index.writer()?
             }
             RemoteBaseGeneration::Committed(selected) => {
-                let cache = match FsDirectory::open(&workspace) {
-                    Ok(directory) => {
-                        SegmentCache::new(Arc::clone(&store), directory, cache_config(&config))
-                    }
-                    Err(error) => {
-                        let _ = std::fs::remove_dir_all(&workspace);
-                        return Err(error.into());
-                    }
-                };
+                let cache = SegmentCache::new(
+                    Arc::clone(&store),
+                    FsDirectory::open(workspace.path())?,
+                    cache_config(&config),
+                );
                 let budget = TransferBudget::new(config.transfer(), transfer::default_sleeper());
-                let manifest_key = match selected.manifest_key() {
-                    Ok(key) => key,
-                    Err(error) => return Err(materialized_error(error, &workspace)),
-                };
-                let materialized = materialize_generation(
+                let manifest_key = selected.manifest_key()?;
+                let (index, _pins) = materialize_generation(
                     &store,
                     config.prefix(),
                     &directory,
@@ -629,16 +641,9 @@ impl<S: ObjectStore + 'static> ExternalPublicationWriter<S> {
                     &manifest_key,
                     selected.manifest(),
                 )
-                .await;
-                match materialized {
-                    Ok((index, _pins)) => index.writer(),
-                    Err(error) => return Err(materialized_error(error, &workspace)),
-                }
+                .await?;
+                index.writer()?
             }
-        };
-        let writer = match writer {
-            Ok(writer) => writer,
-            Err(error) => return Err(materialized_error(error, &workspace)),
         };
         Ok(Self {
             store,
@@ -648,8 +653,8 @@ impl<S: ObjectStore + 'static> ExternalPublicationWriter<S> {
             registry,
             writer,
             confirmed,
-            workspace,
             lifecycle: LifecycleState::Usable,
+            workspace,
         })
     }
 
@@ -791,6 +796,19 @@ impl<S: ObjectStore + 'static> ExternalPublicationWriter<S> {
         }
         self.lifecycle = LifecycleState::Recovery;
         let prepared = self.upload_committed_candidate(expected).await?;
+        // A returned candidate is never trusted on upload acknowledgment alone:
+        // the exact uploaded manifest, sidecar and segments are independently
+        // read back through the existing bounded materialization path. Any
+        // failure or cancellation leaves the writer in `Recovery`.
+        verify_remote_generation(
+            Arc::clone(&self.store),
+            self.config.clone(),
+            self.schema.clone(),
+            self.registry.clone(),
+            self.limits.clone(),
+            prepared.candidate().clone(),
+        )
+        .await?;
         self.lifecycle = LifecycleState::AwaitingPublication(prepared.clone());
         Ok(PreparationOutcome::Prepared(prepared))
     }
@@ -828,8 +846,10 @@ impl<S: ObjectStore + 'static> ExternalPublicationWriter<S> {
         let Self {
             writer, workspace, ..
         } = self;
+        // `IndexWriter::close` consumes and releases the lock; the owned guard
+        // is dropped afterwards even when lock release returns an error.
         let released = writer.close();
-        let _ = std::fs::remove_dir_all(&workspace);
+        drop(workspace);
         released
     }
 
@@ -919,6 +939,9 @@ pub struct ExternalGenerationReader<S: ObjectStore + 'static> {
     _cache: SegmentCache<Arc<S>, FsDirectory>,
     stats: Arc<TransferStats>,
     selected: RemoteGeneration,
+    // Declared last so the index, pins and cache release their handles before
+    // the owned workspace is removed.
+    _workspace: OwnedWorkspace,
 }
 
 impl<S: ObjectStore + 'static> ExternalGenerationReader<S> {
@@ -932,30 +955,19 @@ impl<S: ObjectStore + 'static> ExternalGenerationReader<S> {
         selected: RemoteGeneration,
     ) -> IndexResult<Self> {
         config.validate()?;
+        // Declared before every dependent local handle so error and
+        // cancellation paths drop them first and then remove only this child.
         let workspace = create_exclusive_workspace(config.workspace_root(), "external-reader")?;
-        let directory: Arc<dyn Directory> = match FsDirectory::open(&workspace) {
-            Ok(directory) => Arc::new(directory),
-            Err(error) => {
-                let _ = std::fs::remove_dir_all(&workspace);
-                return Err(error.into());
-            }
-        };
-        let cache = match FsDirectory::open(&workspace) {
-            Ok(directory) => {
-                SegmentCache::new(Arc::clone(&store), directory, cache_config(&config))
-            }
-            Err(error) => {
-                let _ = std::fs::remove_dir_all(&workspace);
-                return Err(error.into());
-            }
-        };
+        let directory: Arc<dyn Directory> = Arc::new(FsDirectory::open(workspace.path())?);
+        let cache = SegmentCache::new(
+            Arc::clone(&store),
+            FsDirectory::open(workspace.path())?,
+            cache_config(&config),
+        );
         let budget = TransferBudget::new(config.transfer(), transfer::default_sleeper());
         let stats = budget.stats();
-        let manifest_key = match selected.manifest_key() {
-            Ok(key) => key,
-            Err(error) => return Err(materialized_error(error, &workspace)),
-        };
-        let materialized = materialize_generation(
+        let manifest_key = selected.manifest_key()?;
+        let (index, pins) = materialize_generation(
             &store,
             config.prefix(),
             &directory,
@@ -969,18 +981,16 @@ impl<S: ObjectStore + 'static> ExternalGenerationReader<S> {
             &manifest_key,
             selected.manifest(),
         )
-        .await;
-        match materialized {
-            Ok((index, pins)) => Ok(Self {
-                _store: store,
-                index,
-                _pins: pins,
-                _cache: cache,
-                stats,
-                selected,
-            }),
-            Err(error) => Err(materialized_error(error, &workspace)),
-        }
+        .await?;
+        Ok(Self {
+            _store: store,
+            index,
+            _pins: pins,
+            _cache: cache,
+            stats,
+            selected,
+            _workspace: workspace,
+        })
     }
 
     /// An immutable snapshot of the verified selected generation.
@@ -1036,27 +1046,18 @@ pub async fn verify_remote_generation<S: ObjectStore + 'static>(
     selected: RemoteGeneration,
 ) -> IndexResult<()> {
     config.validate()?;
+    // Declared before every dependent local handle: a verification error or a
+    // dropped future drops the index/pins/cache and then only this child.
     let workspace = create_exclusive_workspace(config.workspace_root(), "external-verify")?;
-    let directory: Arc<dyn Directory> = match FsDirectory::open(&workspace) {
-        Ok(directory) => Arc::new(directory),
-        Err(error) => {
-            let _ = std::fs::remove_dir_all(&workspace);
-            return Err(error.into());
-        }
-    };
-    let cache = match FsDirectory::open(&workspace) {
-        Ok(directory) => SegmentCache::new(Arc::clone(&store), directory, cache_config(&config)),
-        Err(error) => {
-            let _ = std::fs::remove_dir_all(&workspace);
-            return Err(error.into());
-        }
-    };
+    let directory: Arc<dyn Directory> = Arc::new(FsDirectory::open(workspace.path())?);
+    let cache = SegmentCache::new(
+        Arc::clone(&store),
+        FsDirectory::open(workspace.path())?,
+        cache_config(&config),
+    );
     let budget = TransferBudget::new(config.transfer(), transfer::default_sleeper());
-    let manifest_key = match selected.manifest_key() {
-        Ok(key) => key,
-        Err(error) => return Err(materialized_error(error, &workspace)),
-    };
-    let outcome = materialize_generation(
+    let manifest_key = selected.manifest_key()?;
+    let (index, pins) = materialize_generation(
         &store,
         config.prefix(),
         &directory,
@@ -1070,18 +1071,12 @@ pub async fn verify_remote_generation<S: ObjectStore + 'static>(
         &manifest_key,
         selected.manifest(),
     )
-    .await;
-    let result = match outcome {
-        Ok((index, pins)) => {
-            drop(pins);
-            drop(index);
-            drop(cache);
-            Ok(())
-        }
-        Err(error) => Err(error),
-    };
-    let _ = std::fs::remove_dir_all(&workspace);
-    result
+    .await?;
+    drop(pins);
+    drop(index);
+    drop(cache);
+    drop(directory);
+    Ok(())
 }
 
 #[cfg(test)]

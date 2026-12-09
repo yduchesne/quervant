@@ -16,6 +16,7 @@
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
@@ -184,18 +185,28 @@ fn expect_prepared(outcome: PreparationOutcome) -> PreparedGeneration {
 // Operation-recording / fault-injecting ObjectStore wrapper
 // ---------------------------------------------------------------------------
 
-/// A deterministic poll gate used to stop one upload at a controlled await.
+/// A deterministic poll gate used to stop one external I/O operation at a
+/// controlled await.
 #[derive(Default)]
-struct PutGate {
+struct IoGate {
     entered: AtomicBool,
     released: AtomicBool,
     waker: Mutex<Option<Waker>>,
+    observer: Mutex<Option<Waker>>,
 }
 
-impl PutGate {
+impl IoGate {
     fn pass(&self) -> impl Future<Output = ()> + Send + '_ {
         std::future::poll_fn(move |cx: &mut Context<'_>| {
             self.entered.store(true, Ordering::SeqCst);
+            if let Some(observer) = self
+                .observer
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take()
+            {
+                observer.wake();
+            }
             if self.released.load(Ordering::SeqCst) {
                 return Poll::Ready(());
             }
@@ -208,12 +219,47 @@ impl PutGate {
         self.entered.load(Ordering::SeqCst)
     }
 
+    fn watch(&self, waker: &Waker) {
+        *self.observer.lock().unwrap_or_else(|p| p.into_inner()) = Some(waker.clone());
+    }
+
     fn release(&self) {
         self.released.store(true, Ordering::SeqCst);
         if let Some(waker) = self.waker.lock().unwrap_or_else(|p| p.into_inner()).take() {
             waker.wake();
         }
     }
+}
+
+/// Poll `future` until it parks at `gate`, using only wakers: the gate wakes the
+/// observer when the awaited operation is entered, and the future's own waker
+/// drives any genuinely pending work (such as offloaded filesystem staging).
+fn drive_until_gate<F: Future>(future: &mut Pin<Box<F>>, gate: &IoGate) {
+    block_on(std::future::poll_fn(|cx: &mut Context<'_>| {
+        if gate.entered() {
+            return Poll::Ready(());
+        }
+        gate.watch(cx.waker());
+        match future.as_mut().poll(cx) {
+            Poll::Ready(_) => panic!("future completed before it reached the gate"),
+            Poll::Pending => {
+                if gate.entered() {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+    }));
+}
+
+/// A one-shot read-back fault injected after the real store accepted writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GetFault {
+    /// Fail the request with a typed backend storage error.
+    Fail,
+    /// Return the stored bytes minus their final byte.
+    Truncate,
 }
 
 #[derive(Default)]
@@ -231,7 +277,9 @@ struct Probe {
     capabilities: ObjectStoreCapabilities,
     stats: ProbeStats,
     truncate: Mutex<Option<ObjectKey>>,
-    gate: Mutex<Option<Arc<PutGate>>>,
+    gate: Mutex<Option<Arc<IoGate>>>,
+    get_gate: Mutex<Option<(String, Arc<IoGate>)>>,
+    get_faults: Mutex<Vec<(String, GetFault)>>,
 }
 
 impl Probe {
@@ -242,6 +290,8 @@ impl Probe {
             stats: ProbeStats::default(),
             truncate: Mutex::new(None),
             gate: Mutex::new(None),
+            get_gate: Mutex::new(None),
+            get_faults: Mutex::new(Vec::new()),
         }
     }
 
@@ -302,12 +352,30 @@ impl Probe {
         *self.truncate.lock().unwrap_or_else(|p| p.into_inner()) = key;
     }
 
-    fn set_gate(&self, gate: Arc<PutGate>) {
+    fn set_gate(&self, gate: Arc<IoGate>) {
         *self.gate.lock().unwrap_or_else(|p| p.into_inner()) = Some(gate);
     }
 
     fn clear_gate(&self) {
         *self.gate.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    /// Park any `get` whose physical key contains `needle`.
+    fn set_get_gate(&self, needle: &str, gate: Arc<IoGate>) {
+        *self.get_gate.lock().unwrap_or_else(|p| p.into_inner()) = Some((needle.to_owned(), gate));
+    }
+
+    fn clear_get_gate(&self) {
+        *self.get_gate.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    /// Inject one read fault on the first `get` whose physical key contains
+    /// `needle`; the rule is consumed when it fires.
+    fn fault_get(&self, needle: &str, fault: GetFault) {
+        self.get_faults
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push((needle.to_owned(), fault));
     }
 }
 
@@ -351,13 +419,38 @@ impl ObjectStore for Probe {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .push(key.as_str().to_owned());
+        let physical = key.as_str();
+        let gate = {
+            let guard = self.get_gate.lock().unwrap_or_else(|p| p.into_inner());
+            guard
+                .as_ref()
+                .filter(|(needle, _)| physical.contains(needle.as_str()))
+                .map(|(_, gate)| Arc::clone(gate))
+        };
+        if let Some(gate) = gate {
+            gate.pass().await;
+        }
+        let fault = {
+            let mut guard = self.get_faults.lock().unwrap_or_else(|p| p.into_inner());
+            guard
+                .iter()
+                .position(|(needle, _)| physical.contains(needle.as_str()))
+                .map(|index| guard.remove(index).1)
+        };
+        if fault == Some(GetFault::Fail) {
+            return Err(ObjectStoreError::Backend {
+                detail: "injected read-back failure".to_owned(),
+            });
+        }
         let mut bytes = self.inner.get(key, range, limits).await?;
         let truncate = self
             .truncate
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        if truncate.as_ref() == Some(key) && !bytes.is_empty() {
+        if (truncate.as_ref() == Some(key) || fault == Some(GetFault::Truncate))
+            && !bytes.is_empty()
+        {
             bytes.truncate(bytes.len() - 1);
         }
         Ok(bytes)
@@ -501,9 +594,11 @@ fn walk_files(root: &Path) -> Vec<PathBuf> {
     files
 }
 
-fn only_external_workspace(config: &RemoteConfig, label: &str) -> PathBuf {
-    let mut matches: Vec<PathBuf> = std::fs::read_dir(config.workspace_root())
-        .expect("workspace root")
+fn external_workspaces(config: &RemoteConfig, label: &str) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(config.workspace_root()) else {
+        return Vec::new();
+    };
+    let mut matches: Vec<PathBuf> = entries
         .flatten()
         .map(|entry| entry.path())
         .filter(|path| {
@@ -512,6 +607,12 @@ fn only_external_workspace(config: &RemoteConfig, label: &str) -> PathBuf {
                 .is_some_and(|name| name.starts_with(label))
         })
         .collect();
+    matches.sort();
+    matches
+}
+
+fn only_external_workspace(config: &RemoteConfig, label: &str) -> PathBuf {
+    let mut matches = external_workspaces(config, label);
     assert_eq!(matches.len(), 1, "expected exactly one {label} workspace");
     matches.pop().expect("workspace")
 }
@@ -1114,7 +1215,7 @@ fn t3_pending_candidate_blocks_work_and_wrong_confirmation_poisons() {
 #[test]
 fn t4_dropped_upload_future_after_local_commit_requires_recovery() {
     let store = probe();
-    let gate = Arc::new(PutGate::default());
+    let gate = Arc::new(IoGate::default());
     store.set_gate(Arc::clone(&gate));
     let config = config("t4-drop");
     let workspace = config.workspace_root().to_path_buf();
@@ -2334,6 +2435,650 @@ fn t9_standalone_writer_preserves_current_v1_bytes_and_reopen() {
     assert_eq!(query(&reopened.snapshot(), "alpha"), vec!["a".to_owned()]);
     assert_eq!(query(&reopened.snapshot(), "delta"), vec!["d".to_owned()]);
     let _ = std::fs::remove_dir_all(&workspace);
+}
+
+// ---------------------------------------------------------------------------
+// F1: every exclusive workspace is owned until its handles finish.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn f1a_owned_workspaces_release_and_preexisting_paths_survive() {
+    let (store, config, prepared) =
+        prepare_empty_generation("f1a", &[("a", "alpha"), ("b", "beta")]);
+    let root = config.workspace_root().to_path_buf();
+    let sentinel = root.join("sibling-sentinel.bin");
+    std::fs::write(&sentinel, b"sibling sentinel bytes").expect("sentinel");
+    let selected = prepared.candidate().clone();
+
+    // A successful exact reader owns its child and releases it on ordinary drop;
+    // a retained snapshot still answers the in-memory committed documents.
+    let reader = block_on(ExternalGenerationReader::open_exact(
+        Arc::clone(&store),
+        config.clone(),
+        schema(),
+        registry(),
+        IndexLimits::default(),
+        selected.clone(),
+    ))
+    .expect("open exact reader");
+    let reader_workspace = only_external_workspace(&config, "external-reader");
+    assert!(reader_workspace.is_dir(), "the reader must own its child");
+    let snapshot = reader.snapshot();
+    assert_eq!(query(&snapshot, "alpha"), vec!["a".to_owned()]);
+    drop(reader);
+    assert!(
+        !reader_workspace.exists(),
+        "ordinary reader drop must remove its owned child"
+    );
+    assert_eq!(query(&snapshot, "alpha"), vec!["a".to_owned()]);
+    assert_eq!(query(&snapshot, "beta"), vec!["b".to_owned()]);
+    assert!(
+        sentinel.is_file(),
+        "a sibling file must survive reader drop"
+    );
+
+    // A deliberately pre-existing directory under the exact previously owned
+    // name is never reused or removed, and the new owned child is still
+    // removed on drop.
+    std::fs::create_dir(&reader_workspace).expect("pre-existing collision directory");
+    let keep = reader_workspace.join("keep.bin");
+    std::fs::write(&keep, b"pre-existing bytes").expect("keep file");
+    let second = block_on(ExternalGenerationReader::open_exact(
+        Arc::clone(&store),
+        config.clone(),
+        schema(),
+        registry(),
+        IndexLimits::default(),
+        selected.clone(),
+    ))
+    .expect("open exact reader again");
+    let workspaces = external_workspaces(&config, "external-reader");
+    assert_eq!(
+        workspaces.len(),
+        2,
+        "the pre-existing collision directory and the new owned child both exist"
+    );
+    let second_workspace = workspaces
+        .into_iter()
+        .find(|path| *path != reader_workspace)
+        .expect("new owned child");
+    assert!(second_workspace.is_dir());
+    drop(second);
+    assert!(!second_workspace.exists(), "the new owned child is removed");
+    assert!(
+        reader_workspace.is_dir(),
+        "a pre-existing collision directory is never deleted"
+    );
+    assert_eq!(
+        std::fs::read(&keep).expect("pre-existing file survives"),
+        b"pre-existing bytes"
+    );
+    std::fs::remove_dir_all(&reader_workspace).expect("remove collision fixture");
+
+    // An ordinary writer drop without `close` in a usable state.
+    let usable = block_on(ExternalPublicationWriter::open_from_base(
+        Arc::clone(&store),
+        config.clone(),
+        schema(),
+        registry(),
+        IndexLimits::default(),
+        RemoteBaseGeneration::Empty,
+    ))
+    .expect("open usable writer to drop");
+    let usable_workspace = only_external_workspace(&config, "external-writer");
+    assert!(usable_workspace.is_dir());
+    drop(usable);
+    assert!(
+        !usable_workspace.exists(),
+        "ordinary writer drop must remove its owned child"
+    );
+
+    // `close` in a usable state.
+    let usable = block_on(ExternalPublicationWriter::open_from_base(
+        Arc::clone(&store),
+        config.clone(),
+        schema(),
+        registry(),
+        IndexLimits::default(),
+        RemoteBaseGeneration::Empty,
+    ))
+    .expect("open usable writer to close");
+    let usable_workspace = only_external_workspace(&config, "external-writer");
+    usable.close().expect("close usable writer");
+    assert!(
+        !usable_workspace.exists(),
+        "close must remove the owned child"
+    );
+
+    // `close` in a pending state.
+    let mut pending = block_on(ExternalPublicationWriter::open_from_base(
+        Arc::clone(&store),
+        config.clone(),
+        schema(),
+        registry(),
+        IndexLimits::default(),
+        RemoteBaseGeneration::Empty,
+    ))
+    .expect("open pending writer");
+    pending
+        .insert(document("p", "pending alpha"))
+        .expect("insert");
+    let prepared_pending = expect_prepared(block_on(pending.prepare_commit()).expect("prepare"));
+    assert_eq!(prepared_pending.candidate().generation(), 1);
+    let pending_workspace = only_external_workspace(&config, "external-writer");
+    assert!(pending_workspace.is_dir());
+    pending.close().expect("close pending writer");
+    assert!(
+        !pending_workspace.exists(),
+        "close must remove the owned child"
+    );
+
+    // Ordinary drop in a pending state.
+    let mut dropped = block_on(ExternalPublicationWriter::open_from_base(
+        Arc::clone(&store),
+        config.clone(),
+        schema(),
+        registry(),
+        IndexLimits::default(),
+        RemoteBaseGeneration::Empty,
+    ))
+    .expect("open writer to drop while pending");
+    dropped
+        .insert(document("q", "dropped beta"))
+        .expect("insert");
+    expect_prepared(block_on(dropped.prepare_commit()).expect("prepare"));
+    let dropped_workspace = only_external_workspace(&config, "external-writer");
+    assert!(dropped_workspace.is_dir());
+    drop(dropped);
+    assert!(
+        !dropped_workspace.exists(),
+        "ordinary drop must remove the pending writer child"
+    );
+
+    assert_eq!(
+        std::fs::read(&sentinel).expect("sibling sentinel survives"),
+        b"sibling sentinel bytes"
+    );
+    assert_no_pointer_or_authority_write(&store, config.prefix());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn f1b_cancelled_and_failed_opens_release_only_their_own_child() {
+    let (store, config, prepared) =
+        prepare_empty_generation("f1b", &[("a", "alpha"), ("b", "beta")]);
+    let root = config.workspace_root().to_path_buf();
+    let sentinel = root.join("sibling-sentinel.bin");
+    std::fs::write(&sentinel, b"sibling sentinel bytes").expect("sentinel");
+    let selected = prepared.candidate().clone();
+
+    // A future dropped before its first poll creates no child at all.
+    drop(ExternalPublicationWriter::open_from_base(
+        Arc::clone(&store),
+        config.clone(),
+        schema(),
+        registry(),
+        IndexLimits::default(),
+        RemoteBaseGeneration::Committed(selected.clone()),
+    ));
+    drop(ExternalGenerationReader::open_exact(
+        Arc::clone(&store),
+        config.clone(),
+        schema(),
+        registry(),
+        IndexLimits::default(),
+        selected.clone(),
+    ));
+    drop(verify_remote_generation(
+        Arc::clone(&store),
+        config.clone(),
+        schema(),
+        registry(),
+        IndexLimits::default(),
+        selected.clone(),
+    ));
+    for label in ["external-writer", "external-reader", "external-verify"] {
+        assert!(
+            external_workspaces(&config, label).is_empty(),
+            "an unpolled {label} future must create no child"
+        );
+    }
+
+    // `open_from_base` parked at the manifest GET after creating its child.
+    let gate = Arc::new(IoGate::default());
+    store.set_get_gate("index/manifests/", Arc::clone(&gate));
+    {
+        let mut future = Box::pin(ExternalPublicationWriter::open_from_base(
+            Arc::clone(&store),
+            config.clone(),
+            schema(),
+            registry(),
+            IndexLimits::default(),
+            RemoteBaseGeneration::Committed(selected.clone()),
+        ));
+        drive_until_gate(&mut future, &gate);
+        assert_eq!(
+            external_workspaces(&config, "external-writer").len(),
+            1,
+            "the writer child exists while its manifest GET is parked"
+        );
+        drop(future);
+    }
+    store.clear_get_gate();
+    assert!(
+        external_workspaces(&config, "external-writer").is_empty(),
+        "a cancelled open_from_base must remove its owned child"
+    );
+
+    // `open_exact` parked at the manifest GET.
+    let gate = Arc::new(IoGate::default());
+    store.set_get_gate("index/manifests/", Arc::clone(&gate));
+    {
+        let mut future = Box::pin(ExternalGenerationReader::open_exact(
+            Arc::clone(&store),
+            config.clone(),
+            schema(),
+            registry(),
+            IndexLimits::default(),
+            selected.clone(),
+        ));
+        drive_until_gate(&mut future, &gate);
+        assert_eq!(external_workspaces(&config, "external-reader").len(), 1);
+        drop(future);
+    }
+    store.clear_get_gate();
+    assert!(
+        external_workspaces(&config, "external-reader").is_empty(),
+        "a cancelled open_exact must remove its owned child"
+    );
+
+    // `verify_remote_generation` parked at the manifest GET.
+    let gate = Arc::new(IoGate::default());
+    store.set_get_gate("index/manifests/", Arc::clone(&gate));
+    {
+        let mut future = Box::pin(verify_remote_generation(
+            Arc::clone(&store),
+            config.clone(),
+            schema(),
+            registry(),
+            IndexLimits::default(),
+            selected.clone(),
+        ));
+        drive_until_gate(&mut future, &gate);
+        assert_eq!(external_workspaces(&config, "external-verify").len(), 1);
+        drop(future);
+    }
+    store.clear_get_gate();
+    assert!(
+        external_workspaces(&config, "external-verify").is_empty(),
+        "a cancelled verification must remove its owned child"
+    );
+
+    // An exact read parked during a staged segment GET: the child exists and is
+    // already partially materialized when the future is dropped.
+    let gate = Arc::new(IoGate::default());
+    store.set_get_gate("index/segments/", Arc::clone(&gate));
+    {
+        let mut future = Box::pin(ExternalGenerationReader::open_exact(
+            Arc::clone(&store),
+            config.clone(),
+            schema(),
+            registry(),
+            IndexLimits::default(),
+            selected.clone(),
+        ));
+        drive_until_gate(&mut future, &gate);
+        let children = external_workspaces(&config, "external-reader");
+        assert_eq!(children.len(), 1);
+        assert!(
+            !walk_files(&children[0]).is_empty(),
+            "the parked read already staged local files"
+        );
+        drop(future);
+    }
+    store.clear_get_gate();
+    assert!(
+        external_workspaces(&config, "external-reader").is_empty(),
+        "a cancelled partially materialized read must remove its child"
+    );
+
+    // An initial-open error removes its owned child.
+    let wrong_digest = RemoteGeneration::new(
+        1,
+        ContentDescriptor::new(
+            selected.manifest().length,
+            ContentDigest::sha256_v1(b"absent manifest bytes"),
+        ),
+    )
+    .expect("valid identity");
+    let error = block_on(ExternalGenerationReader::open_exact(
+        Arc::clone(&store),
+        config.clone(),
+        schema(),
+        registry(),
+        IndexLimits::default(),
+        wrong_digest,
+    ))
+    .expect_err("an absent manifest must fail");
+    assert!(
+        matches!(error, IndexError::Storage(StorageError::NotFound { .. })),
+        "expected a typed absence, got {error:?}"
+    );
+    assert!(
+        external_workspaces(&config, "external-reader").is_empty(),
+        "an initial-open error must remove its owned child"
+    );
+
+    // A successful verification removes its own child before returning.
+    block_on(verify_remote_generation(
+        Arc::clone(&store),
+        config.clone(),
+        schema(),
+        registry(),
+        IndexLimits::default(),
+        selected.clone(),
+    ))
+    .expect("verification succeeds");
+    assert!(
+        external_workspaces(&config, "external-verify").is_empty(),
+        "a successful verification must remove its owned child"
+    );
+    assert!(sentinel.is_file());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// ---------------------------------------------------------------------------
+// F2: preparation independently reads the exact candidate back from storage.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn f2a_preparation_reads_back_exactly_the_uploaded_candidate() {
+    let store = probe();
+    let config = config("f2a");
+    let root = config.workspace_root().to_path_buf();
+    let prefix = config.prefix().clone();
+
+    let mut writer = block_on(ExternalPublicationWriter::open_from_base(
+        Arc::clone(&store),
+        config.clone(),
+        schema(),
+        registry(),
+        IndexLimits::default(),
+        RemoteBaseGeneration::Empty,
+    ))
+    .expect("open empty");
+    writer.insert(document("a", "alpha")).expect("insert a");
+    writer.insert(document("b", "beta")).expect("insert b");
+    writer
+        .apply(MutationRequest::delete(document_key("b")))
+        .expect("delete b");
+    assert_eq!(store.gets(), 0, "an Empty base performs no remote read");
+    store.reset();
+    let prepared = expect_prepared(block_on(writer.prepare_commit()).expect("prepare"));
+    assert_eq!(prepared.candidate().generation(), 1);
+
+    // The exact uploaded manifest is the last immutable PUT and is re-read.
+    let manifest_key = literal_manifest_key(1, prepared.candidate().manifest().digest);
+    let manifest_physical = physical(&prefix, &manifest_key);
+    let manifest_bytes = raw(store.fake(), &prefix, &manifest_key);
+    assert_eq!(
+        ContentDescriptor::of(&manifest_bytes),
+        prepared.candidate().manifest()
+    );
+    let puts = store.put_keys();
+    assert_eq!(
+        puts.last().map(String::as_str),
+        Some(manifest_physical.as_str()),
+        "the manifest is uploaded last, before the read-back"
+    );
+
+    // Read-back covers exactly the manifest, the sidecar and every declared
+    // segment, each under its literal canonical key.
+    let manifest = decode_manifest(&manifest_bytes);
+    let state = manifest.mutation_state.as_ref().expect("sidecar present");
+    let state_physical = physical(&prefix, &state.object_key);
+    let mut expected = vec![
+        manifest_physical.as_str().to_owned(),
+        state_physical.as_str().to_owned(),
+    ];
+    for reference in &manifest.segments {
+        expected.push(physical(&prefix, &reference.object_key).as_str().to_owned());
+    }
+    assert_eq!(
+        store.get_keys(),
+        expected,
+        "preparation must read back the exact manifest, sidecar and segments"
+    );
+    assert_no_pointer_or_authority_write(&store, &prefix);
+
+    // The read-back candidate is independently re-openable and exact.
+    let reader = block_on(ExternalGenerationReader::open_exact(
+        Arc::clone(&store),
+        config.clone(),
+        schema(),
+        registry(),
+        IndexLimits::default(),
+        prepared.candidate().clone(),
+    ))
+    .expect("fresh exact reader");
+    assert_eq!(query(&reader.snapshot(), "alpha"), vec!["a".to_owned()]);
+    assert!(
+        query(&reader.snapshot(), "beta").is_empty(),
+        "the deleted document must not be observable"
+    );
+    drop(reader);
+
+    writer.confirm_publication(&prepared).expect("confirm");
+    writer.close().expect("close");
+    assert_no_pointer_or_authority_write(&store, &prefix);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn f2b_failed_read_back_after_successful_puts_requires_recovery() {
+    let store = probe();
+    let config = config("f2b");
+    let root = config.workspace_root().to_path_buf();
+    let prefix = config.prefix().clone();
+
+    // A manifest read fault after every immutable PUT succeeded.
+    store.fault_get("index/manifests/", GetFault::Fail);
+    let mut poisoned = block_on(ExternalPublicationWriter::open_from_base(
+        Arc::clone(&store),
+        config.clone(),
+        schema(),
+        registry(),
+        IndexLimits::default(),
+        RemoteBaseGeneration::Empty,
+    ))
+    .expect("open empty");
+    poisoned.insert(document("a", "alpha")).expect("insert");
+    poisoned
+        .apply(MutationRequest::delete(document_key("a")))
+        .expect("delete");
+    let error = block_on(poisoned.prepare_commit()).expect_err("read-back must fail");
+    assert!(
+        matches!(error, IndexError::Storage(_)),
+        "expected a typed storage failure, got {error:?}"
+    );
+    assert_eq!(
+        store.puts(),
+        3,
+        "one segment, one sidecar and one manifest uploaded"
+    );
+    let puts = store.put_keys();
+    assert!(
+        puts.iter()
+            .any(|key| key.contains("/index/manifests/g-0000000000000001-")),
+        "the exact manifest PUT preceded the failed read-back"
+    );
+    assert_no_pointer_or_authority_write(&store, &prefix);
+    assert_poisoned(&mut poisoned);
+    poisoned.close().expect("close poisoned writer");
+
+    // The one-shot fault is consumed: an independent verifier now succeeds on
+    // the exact bytes the failed preparation uploaded.
+    let manifest_physical = puts
+        .iter()
+        .find(|key| key.contains("/index/manifests/g-0000000000000001-"))
+        .expect("manifest key")
+        .clone();
+    let manifest_bytes = store
+        .fake()
+        .object(&ObjectKey::parse(manifest_physical).expect("physical key"))
+        .expect("stored manifest bytes");
+    let selected = RemoteGeneration::new(1, ContentDescriptor::of(&manifest_bytes))
+        .expect("uploaded manifest identity");
+    block_on(verify_remote_generation(
+        Arc::clone(&store),
+        config.clone(),
+        schema(),
+        registry(),
+        IndexLimits::default(),
+        selected.clone(),
+    ))
+    .expect("the uploaded candidate is independently valid");
+
+    // The poisoned writer still requires a newly externally validated base.
+    store.reset();
+    let mut recovered = block_on(ExternalPublicationWriter::open_from_base(
+        Arc::clone(&store),
+        config.clone(),
+        schema(),
+        registry(),
+        IndexLimits::default(),
+        RemoteBaseGeneration::Committed(selected),
+    ))
+    .expect("open from the newly validated base");
+    recovered.insert(document("b", "beta")).expect("insert");
+    let next = expect_prepared(block_on(recovered.prepare_commit()).expect("prepare"));
+    assert_eq!(next.candidate().generation(), 2);
+    recovered.close().expect("close recovered writer");
+
+    // A truncated segment after every PUT succeeded.
+    store.reset();
+    store.fault_get("index/segments/", GetFault::Truncate);
+    let mut segment_poisoned = block_on(ExternalPublicationWriter::open_from_base(
+        Arc::clone(&store),
+        config.clone(),
+        schema(),
+        registry(),
+        IndexLimits::default(),
+        RemoteBaseGeneration::Empty,
+    ))
+    .expect("open empty");
+    segment_poisoned
+        .insert(document("c", "gamma"))
+        .expect("insert");
+    segment_poisoned
+        .apply(MutationRequest::delete(document_key("c")))
+        .expect("delete");
+    let error = block_on(segment_poisoned.prepare_commit()).expect_err("truncated segment");
+    assert!(
+        matches!(error, IndexError::Storage(_)),
+        "expected a typed integrity failure, got {error:?}"
+    );
+    assert_eq!(store.puts(), 3);
+    assert_no_pointer_or_authority_write(&store, &prefix);
+    assert_poisoned(&mut segment_poisoned);
+    segment_poisoned.close().expect("close poisoned writer");
+
+    // A truncated sidecar after every PUT succeeded.
+    store.reset();
+    store.fault_get("index/state/", GetFault::Truncate);
+    let mut state_poisoned = block_on(ExternalPublicationWriter::open_from_base(
+        Arc::clone(&store),
+        config.clone(),
+        schema(),
+        registry(),
+        IndexLimits::default(),
+        RemoteBaseGeneration::Empty,
+    ))
+    .expect("open empty");
+    state_poisoned
+        .insert(document("d", "delta"))
+        .expect("insert");
+    state_poisoned
+        .apply(MutationRequest::delete(document_key("d")))
+        .expect("delete");
+    let error = block_on(state_poisoned.prepare_commit()).expect_err("truncated sidecar");
+    assert!(
+        matches!(error, IndexError::Storage(_)),
+        "expected a typed integrity failure, got {error:?}"
+    );
+    assert_eq!(store.puts(), 3);
+    assert_no_pointer_or_authority_write(&store, &prefix);
+    assert_poisoned(&mut state_poisoned);
+    state_poisoned.close().expect("close poisoned writer");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn f2c_cancelled_read_back_after_upload_requires_recovery() {
+    let store = probe();
+    let config = config("f2c");
+    let root = config.workspace_root().to_path_buf();
+    let prefix = config.prefix().clone();
+
+    let mut writer = block_on(ExternalPublicationWriter::open_from_base(
+        Arc::clone(&store),
+        config.clone(),
+        schema(),
+        registry(),
+        IndexLimits::default(),
+        RemoteBaseGeneration::Empty,
+    ))
+    .expect("open empty");
+    writer.insert(document("a", "alpha")).expect("insert");
+
+    let gate = Arc::new(IoGate::default());
+    store.set_get_gate("index/manifests/", Arc::clone(&gate));
+    {
+        let mut future = Box::pin(writer.prepare_commit());
+        drive_until_gate(&mut future, &gate);
+        // Every immutable PUT is recorded before the read-back GET is parked.
+        assert_eq!(store.puts(), 3, "the manifest read-back follows all PUTs");
+        let puts = store.put_keys();
+        assert!(
+            puts.iter()
+                .any(|key| key.contains("/index/manifests/g-0000000000000001-")),
+            "the exact candidate manifest was uploaded"
+        );
+        assert_eq!(
+            external_workspaces(&config, "external-verify").len(),
+            1,
+            "the read-back owns its own verification child"
+        );
+        drop(future);
+    }
+    store.clear_get_gate();
+    gate.release();
+
+    assert!(
+        external_workspaces(&config, "external-verify").is_empty(),
+        "cancelled read-back must remove its owned child"
+    );
+    assert_no_pointer_or_authority_write(&store, &prefix);
+    assert_poisoned(&mut writer);
+    writer.close().expect("close");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A writer that advanced locally is never reusable after any failure.
+fn assert_poisoned<S: ObjectStore + 'static>(writer: &mut ExternalPublicationWriter<S>) {
+    assert!(matches!(
+        writer.insert(document("z", "zulu")),
+        Err(IndexError::RecoveryRequired { .. })
+    ));
+    assert!(matches!(
+        writer.reader(),
+        Err(IndexError::RecoveryRequired { .. })
+    ));
+    assert!(matches!(
+        block_on(writer.prepare_commit()),
+        Err(IndexError::RecoveryRequired { .. })
+    ));
 }
 
 // ---------------------------------------------------------------------------
