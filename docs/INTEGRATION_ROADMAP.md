@@ -115,7 +115,7 @@ The [W0 contract review](distributed/W0-CONTRACT-REVIEW.md) records the source b
 
 | Track | Current architectural status | Runtime claim in this PR | Next authorized planning action |
 |---|---|---|---|
-| Distributed D01–D15 / XJ-001 | Documented proposed v0.2 plan | None | Detailed D01 plan after fresh-main API inventory; inspect FP-002 risk before D04 |
+| Distributed D01–D15 / XJ-001 | D04 merged; D05–D15 remain planned | [D04 closeout](distributed/D04-CLOSEOUT.md) records the bounded publication-authority contribution. IG-02 and IG-05 remain open for their broader consumer/retention/recovery obligations. | Review D05 Search Node lifecycle architecture and decomposition against fresh main before opening its executable roadmap. |
 | Graph G0–G9 / QGS-001–008 | Conceptual approval, execution unassigned | None | G0 identity/codec/IR compatibility review; plan isolated G1 local storage |
 | Ontology QOS-001–004 | Conceptual approval, post-v0.1 | None | Prepare O1/O2 designs and QOS-003A/B/C mapping amendment boundary |
 | Distributed graph/ontology | Post-v0.2 and safety-gated | None | DG-P1/DG-P2 proposals, later XJ-002–006; federated inference only after separate scope approval |
