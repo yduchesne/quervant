@@ -23,7 +23,8 @@
 #   tests/rustfs/run-d04.sh --core-preparation-smoke D04-F r01 only (development)
 #   tests/rustfs/run-d04.sh --metadata-smoke   D04-G1 R1 only (development)
 #   tests/rustfs/run-d04.sh --standalone-counter-regression PERF-07-E/F/H totals only
-#   tests/rustfs/run-d04.sh --publication      D04-P2 etcd+RustFS authority initialization
+#   tests/rustfs/run-d04.sh --publication      D04-P2/D04-I etcd+RustFS authority initialization
+#   tests/rustfs/run-d04.sh --publication-smoke D04-I R2 integration smoke only
 set -euo pipefail
 
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -48,6 +49,15 @@ readonly -a PUBLICATION_G2_LIB_TESTS=(
   publication_g2_real_r11_revision_exhaustion_never_submits_pointer_cas
   publication_g2_real_r12_reconciling_requires_exact_recovering_authority
 )
+readonly -a PUBLICATION_I_REAL_LIB_TESTS=(
+  publication_i_real_r01_initial_domains_precede_grants
+  publication_i_real_r02_owner_takeover_preserves_generation_and_opens_both_views
+  publication_i_real_r03_single_winner_per_base_in_both_legal_orders
+  publication_i_real_r04_ambiguous_submission_reconciles_exact_history
+  publication_i_real_r05_failover_resumes_exact_recovery_operation
+  publication_i_real_r06_barrier_fences_both_orders_and_reopens_exactly
+)
+readonly PUBLICATION_I_SMOKE_TEST="control::tests::publication_g2_real::publication_i_real_r02_owner_takeover_preserves_generation_and_opens_both_views"
 readonly -a PUBLICATION_TESTS=(
   publication_initialization_creates_exact_authority_on_real_services
   publication_initialization_never_overwrites_invalid_authority
@@ -93,7 +103,7 @@ fail() {
 }
 
 if [[ "$#" -gt 1 ]]; then
-  fail "usage: $0 [--credential-smoke|--credential-boundary-smoke|--core-preparation-smoke|--metadata-smoke|--standalone-counter-regression|--publication]"
+  fail "usage: $0 [--credential-smoke|--credential-boundary-smoke|--core-preparation-smoke|--metadata-smoke|--standalone-counter-regression|--publication|--publication-smoke]"
 fi
 case "${1:-}" in
   "")
@@ -117,8 +127,11 @@ case "${1:-}" in
   --publication)
     mode="publication"
     ;;
+  --publication-smoke)
+    mode="publication-smoke"
+    ;;
   *)
-    fail "usage: $0 [--credential-smoke|--credential-boundary-smoke|--core-preparation-smoke|--metadata-smoke|--standalone-counter-regression|--publication]"
+    fail "usage: $0 [--credential-smoke|--credential-boundary-smoke|--core-preparation-smoke|--metadata-smoke|--standalone-counter-regression|--publication|--publication-smoke]"
     ;;
 esac
 
@@ -312,31 +325,54 @@ require_pinned_protoc() {
   fi
 }
 
-if [[ "$mode" == "publication" ]]; then
+if [[ "$mode" == "publication" || "$mode" == "publication-smoke" ]]; then
   # The combined owned-etcd + real-provider target polls a large orchestration
   # future; keep a bounded, explicit test-thread stack rather than relying on
   # the harness default.
   export RUST_MIN_STACK="${RUST_MIN_STACK:-33554432}"
-  log "verifying ${PUBLICATION_TARGET} has every executable case"
-  if ! publication_list="$(cargo test --locked -p quervant-distributed --all-features \
-    --test "$PUBLICATION_TARGET" -- --list)"; then
-    fail "${PUBLICATION_TARGET} discovery failed"
-  fi
-  for name in "${PUBLICATION_TESTS[@]}"; do
-    if ! grep -Fq "${name}: test" <<< "$publication_list"; then
-      fail "${PUBLICATION_TARGET} is missing executable test ${name}"
+  require_pinned_protoc
+  if [[ "$mode" == "publication" ]]; then
+    log "verifying ${PUBLICATION_TARGET} has every executable case"
+    if ! publication_list="$(cargo test --locked -p quervant-distributed --all-features \
+      --test "$PUBLICATION_TARGET" -- --list)"; then
+      fail "${PUBLICATION_TARGET} discovery failed"
     fi
-  done
-  log "verifying the crate-internal D04-G2 publication cases"
+    for name in "${PUBLICATION_TESTS[@]}"; do
+      if ! grep -Fq "${name}: test" <<< "$publication_list"; then
+        fail "${PUBLICATION_TARGET} is missing executable test ${name}"
+      fi
+    done
+  fi
+  log "verifying the crate-internal publication cases"
   if ! g2_list="$(cargo test --locked -p quervant-distributed --all-features \
     --lib -- --list)"; then
-    fail "D04-G2 lib discovery failed"
+    fail "publication lib discovery failed"
   fi
-  for name in "${PUBLICATION_G2_LIB_TESTS[@]}"; do
+  if [[ "$mode" == "publication" ]]; then
+    for name in "${PUBLICATION_G2_LIB_TESTS[@]}"; do
+      if ! grep -Fq "${name}: test" <<< "$g2_list"; then
+        fail "D04-G2 lib target is missing executable test ${name}"
+      fi
+    done
+  fi
+  log "verifying the crate-internal D04-I cross-component cases"
+  for name in "${PUBLICATION_I_REAL_LIB_TESTS[@]}"; do
     if ! grep -Fq "${name}: test" <<< "$g2_list"; then
-      fail "D04-G2 lib target is missing executable test ${name}"
+      fail "D04-I lib target is missing executable test ${name}"
     fi
   done
+  if ! grep -Fq "${PUBLICATION_I_SMOKE_TEST}: test" <<< "$g2_list"; then
+    fail "D04-I lib target is missing the integration smoke case"
+  fi
+  if [[ "$mode" == "publication-smoke" ]]; then
+    log "running the D04-I R2 integration smoke case serially"
+    if ! cargo test --locked -p quervant-distributed --all-features --lib -- \
+      --ignored --test-threads=1 --exact "$PUBLICATION_I_SMOKE_TEST"; then
+      fail "D04-I integration smoke case failed"
+    fi
+    log "D04-I integration smoke passed"
+    exit 0
+  fi
   log "running ${PUBLICATION_TARGET} serially against ${QUERVANT_RUSTFS_ENDPOINT}"
   if ! cargo test --locked -p quervant-distributed --all-features --test "$PUBLICATION_TARGET" -- \
     --ignored --test-threads=1; then
@@ -347,7 +383,12 @@ if [[ "$mode" == "publication" ]]; then
     --ignored --test-threads=1 publication_g2_real_; then
     fail "D04-G2 publication cases failed"
   fi
-  log "D04-P2/D04-D/D04-E/D04-G2 publication authority acceptance passed"
+  log "running the D04-I cross-component cases serially against ${QUERVANT_RUSTFS_ENDPOINT}"
+  if ! cargo test --locked -p quervant-distributed --all-features --lib -- \
+    --ignored --test-threads=1 publication_i_real_; then
+    fail "D04-I cross-component cases failed"
+  fi
+  log "D04-P2/D04-D/D04-E/D04-G2/D04-I publication authority acceptance passed"
   exit 0
 fi
 

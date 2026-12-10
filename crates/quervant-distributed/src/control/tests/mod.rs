@@ -2684,3 +2684,4 @@ mod provisioning;
 
 mod publication_g2;
 mod publication_g2_real;
+mod publication_i_model;

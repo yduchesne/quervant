@@ -33,15 +33,19 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
-use quervant_core::analysis::AnalyzerRegistry;
+use quervant_core::analysis::{AnalyzerRegistry, NeverCancel};
+use quervant_core::contract::budget::Budgets;
 use quervant_core::contract::document::{Cardinality, Document, DocumentKey, FieldValues};
+use quervant_core::contract::query::Query;
+use quervant_core::contract::result::TopK;
 use quervant_core::contract::schema::{FieldDefinition, FieldOptions, Schema};
 use quervant_core::contract::value::{FieldType, FieldValue};
 use quervant_core::index::IndexLimits;
 use quervant_core::remote::{
-    ExternalPublicationWriter, PreparationOutcome, PreparedGeneration, RemoteBaseGeneration,
-    RemoteConfig, RemoteGeneration,
+    ExternalGenerationReader, ExternalPublicationWriter, PreparationOutcome, PreparedGeneration,
+    RemoteBaseGeneration, RemoteConfig, RemoteGeneration,
 };
+use quervant_core::search::{LexicalSearcher, SearchLimits};
 use quervant_core::segment::{Manifest, SegmentLimits};
 
 use quervant_distributed::catalog::{
@@ -101,7 +105,7 @@ fn logical_shard(index: IndexId, shard: u32) -> LogicalShardId {
         .unwrap()
 }
 
-fn schema() -> Schema {
+fn numeric_schema() -> Schema {
     let n = FieldDefinition::new(
         "n",
         FieldType::U64,
@@ -111,10 +115,32 @@ fn schema() -> Schema {
     Schema::new(vec![n], None).unwrap()
 }
 
+fn text_schema() -> Schema {
+    let body = FieldDefinition::new(
+        "body",
+        FieldType::Text,
+        Cardinality::Single,
+        FieldOptions::indexed_stored(),
+    )
+    .with_analyzer("standard_folded");
+    Schema::new(vec![body], None).unwrap()
+}
+
 fn document(key: &str, value: u64) -> Document {
     let mut document = Document::new(DocumentKey::new(key).unwrap());
     document
         .insert("n", FieldValues::Single(FieldValue::U64(value)))
+        .unwrap();
+    document
+}
+
+fn text_document(key: &str, text: &str) -> Document {
+    let mut document = Document::new(DocumentKey::new(key).unwrap());
+    document
+        .insert(
+            "body",
+            FieldValues::Single(FieldValue::Text(text.to_owned())),
+        )
         .unwrap();
     document
 }
@@ -290,6 +316,85 @@ fn committed_owner_qpub(
     body.extend_from_slice(&publication_id);
     push_descriptor(&mut body, intent);
     seal_qpub(body)
+}
+
+/// Independently assemble the exact initial `NORMAL`, generation-one QPUB with
+/// no recovery operation, owner or committed generation.
+fn remote_of(
+    committed: quervant_distributed::publication::CommittedGeneration,
+) -> RemoteGeneration {
+    RemoteGeneration::new(committed.generation().get(), committed.manifest())
+        .expect("committed generation is a valid remote selection")
+}
+
+fn initial_qpub(shard: LogicalShardId, revision_value: u64) -> Vec<u8> {
+    let mut body = b"QPUB".to_vec();
+    body.extend_from_slice(&1u16.to_be_bytes());
+    body.extend_from_slice(&[0, 0]);
+    body.extend_from_slice(shard.cluster().as_bytes());
+    body.extend_from_slice(&shard.index().get().to_be_bytes());
+    body.extend_from_slice(&shard.shard().to_be_bytes());
+    body.extend_from_slice(&revision_value.to_be_bytes());
+    body.extend_from_slice(&1u64.to_be_bytes());
+    body.push(1);
+    body.push(0);
+    body.push(0);
+    body.push(0);
+    seal_qpub(body)
+}
+
+/// Independently assemble the exact initial empty grant-allocation record at
+/// generation one.
+fn initial_allocation_record(index: IndexId, shard: u32) -> Vec<u8> {
+    let mut body = CID_BYTES.to_vec();
+    body.extend_from_slice(&index.get().to_be_bytes());
+    body.extend_from_slice(&shard.to_be_bytes());
+    body.extend_from_slice(&1u64.to_be_bytes());
+    body.push(0);
+    qcat(7, &body)
+}
+
+/// Independently assemble the exact initial `NORMAL`, generation-one recovery
+/// gate with no operation.
+fn initial_gate_record(index: IndexId, shard: u32) -> Vec<u8> {
+    let mut body = CID_BYTES.to_vec();
+    body.extend_from_slice(&index.get().to_be_bytes());
+    body.extend_from_slice(&shard.to_be_bytes());
+    body.extend_from_slice(&1u64.to_be_bytes());
+    body.push(1);
+    body.push(0);
+    qcat(8, &body)
+}
+
+fn assert_term_hits(
+    rig: &RealRig,
+    reader: &ExternalGenerationReader<S3ObjectStore>,
+    term: &str,
+    expected: &[&str],
+) {
+    let mut keys = rig.search_keys(
+        reader,
+        Query::Term {
+            field: "body".to_owned(),
+            value: FieldValue::Text(term.to_owned()),
+        },
+    );
+    keys.sort();
+    let mut expected: Vec<&str> = expected.to_vec();
+    expected.sort_unstable();
+    assert_eq!(keys, expected, "term {term} hits");
+}
+
+fn assert_match_all(
+    rig: &RealRig,
+    reader: &ExternalGenerationReader<S3ObjectStore>,
+    expected: &[&str],
+) {
+    let mut keys = rig.search_keys(reader, Query::MatchAll);
+    keys.sort();
+    let mut expected: Vec<&str> = expected.to_vec();
+    expected.sort_unstable();
+    assert_eq!(keys, expected, "materialized document keys");
 }
 
 // ---------------------------------------------------------------------------
@@ -499,9 +604,13 @@ struct RealRig {
     coord: Coordinator,
     node: NodeAgent,
     root: Arc<S3ObjectStore>,
+    writer: Arc<S3ObjectStore>,
+    reader: Arc<S3ObjectStore>,
     store: Arc<GuardedStore<S3ObjectStore>>,
     verifier: PublicationVerifier,
+    schema: Schema,
     workspace: PathBuf,
+    reader_workspace: PathBuf,
 }
 
 impl RealRig {
@@ -514,7 +623,16 @@ impl RealRig {
     }
 
     fn pointer_path(&self) -> String {
-        self.layout().full("authority/CURRENT")
+        self.pointer_path_at(0)
+    }
+
+    fn pointer_path_at(&self, shard: usize) -> String {
+        assert!(shard < self.fixture.layouts.len(), "covered shard");
+        self.fixture.layouts[shard].full("authority/CURRENT")
+    }
+
+    fn shard_at(&self, shard: u32) -> LogicalShardId {
+        logical_shard(self.index, shard)
     }
 
     fn relative(&self, key: &ObjectKey) -> String {
@@ -567,20 +685,38 @@ impl RealRig {
         key: &str,
         value: u64,
     ) -> PreparedGeneration {
+        self.prepare_document(base, document(key, value)).await
+    }
+
+    async fn prepare_text(
+        &self,
+        base: RemoteBaseGeneration,
+        key: &str,
+        text: &str,
+    ) -> PreparedGeneration {
+        self.prepare_document(base, text_document(key, text)).await
+    }
+
+    async fn prepare_document(
+        &self,
+        base: RemoteBaseGeneration,
+        document: Document,
+    ) -> PreparedGeneration {
+        let key = document.key().as_str().to_owned();
         let workspace = temp_workspace(&format!("writer-{key}"));
         std::fs::create_dir_all(&workspace).unwrap();
         let config = RemoteConfig::new(canonical_data_prefix(self.shard()).unwrap(), &workspace);
         let mut writer = ExternalPublicationWriter::open_from_base(
-            Arc::clone(&self.root),
+            Arc::clone(&self.writer),
             config,
-            schema(),
+            self.schema.clone(),
             AnalyzerRegistry::builtin(),
             IndexLimits::default(),
             base,
         )
         .await
         .expect("open external writer");
-        writer.insert(document(key, value)).expect("insert");
+        writer.insert(document).expect("insert");
         let prepared = match writer.prepare_commit().await.expect("prepare commit") {
             PreparationOutcome::Prepared(prepared) => prepared,
             PreparationOutcome::NoChange => panic!("preparation must advance"),
@@ -588,6 +724,52 @@ impl RealRig {
         writer.close().expect("close writer");
         let _ = std::fs::remove_dir_all(&workspace);
         prepared
+    }
+
+    async fn open_reader(
+        &self,
+        selected: &RemoteGeneration,
+    ) -> ExternalGenerationReader<S3ObjectStore> {
+        let config = RemoteConfig::new(
+            canonical_data_prefix(self.shard()).unwrap(),
+            &self.reader_workspace,
+        );
+        ExternalGenerationReader::open_exact(
+            Arc::clone(&self.reader),
+            config,
+            self.schema.clone(),
+            AnalyzerRegistry::builtin(),
+            IndexLimits::default(),
+            selected.clone(),
+        )
+        .await
+        .expect("open scoped reader from committed generation")
+    }
+
+    fn search_keys(
+        &self,
+        reader: &ExternalGenerationReader<S3ObjectStore>,
+        query: Query,
+    ) -> Vec<String> {
+        let snapshot = reader.snapshot();
+        let registry = AnalyzerRegistry::builtin();
+        let searcher =
+            LexicalSearcher::new(&snapshot, &self.schema, &registry, SearchLimits::default());
+        let response = searcher
+            .search(
+                &query,
+                TopK::new(16).unwrap(),
+                &Budgets::new(),
+                &NeverCancel,
+            )
+            .expect("search committed generation");
+        let mut keys: Vec<String> = response
+            .hits
+            .into_iter()
+            .map(|hit| hit.key.as_str().to_owned())
+            .collect();
+        keys.sort();
+        keys
     }
 
     fn attempt(
@@ -714,6 +896,7 @@ impl RealRig {
     /// Remove the disposable local workspaces and stop the owned etcd cluster.
     async fn finish(self) {
         let _ = std::fs::remove_dir_all(&self.workspace);
+        let _ = std::fs::remove_dir_all(&self.reader_workspace);
         let _ = std::fs::remove_dir_all(self.verifier.workspace_root());
         self.cluster.finish().await;
     }
@@ -786,6 +969,17 @@ async fn reassign_writer(node: &mut NodeAgent, coord: &mut Coordinator, cluster:
 }
 
 async fn real_rig(label: &str) -> RealRig {
+    real_rig_with(label, numeric_schema()).await
+}
+
+async fn integrated_real_rig(label: &str) -> RealRig {
+    real_rig_with(label, text_schema()).await
+}
+
+async fn base_real_rig(
+    label: &str,
+    schema: Schema,
+) -> (RealRig, quervant_distributed::catalog::EntryVersion) {
     let cluster = ClusterFixture::start().await;
     let expected_entry = {
         let _ = EtcdCatalog::bootstrap_new(cluster.config(&cluster.pki.catalog_bootstrap))
@@ -795,7 +989,7 @@ async fn real_rig(label: &str) -> RealRig {
             .await
             .expect("D02 open");
         catalog
-            .create(op(1), index_name(), &schema(), 2)
+            .create(op(1), index_name(), &schema, 2)
             .await
             .expect("create alpha")
             .entry_version()
@@ -853,33 +1047,6 @@ async fn real_rig(label: &str) -> RealRig {
     }
 
     let fixture = PublicationFixture::provision(label, cid(), index_id(), 2).await;
-    let operation = provisioning_op(0x91);
-    assert_eq!(
-        coord
-            .begin_provisioning(index_id(), expected_entry, operation)
-            .await
-            .expect("begin"),
-        BeginOutcome::Admitted
-    );
-    let init_store = GuardedStore::new(fixture.authority_store(0));
-    for shard in 0..2u32 {
-        assert_eq!(
-            coord
-                .initialize_provisioning_shard(index_id(), operation, shard, &init_store)
-                .await
-                .expect("initialize"),
-            ConfirmOutcome::Confirmed
-        );
-    }
-    let finish_store = GuardedStore::new(fixture.authority_store(0));
-    assert_eq!(
-        coord
-            .finish_provisioning(index_id(), operation, op(0x92), &finish_store)
-            .await
-            .expect("finish"),
-        FinishOutcome::Provisioned
-    );
-
     let root = Arc::new(
         S3ObjectStore::new(S3Config::rustfs(
             fixture.http.endpoint().to_owned(),
@@ -891,19 +1058,65 @@ async fn real_rig(label: &str) -> RealRig {
         .expect("root store"),
     );
     let store = Arc::new(GuardedStore::new(fixture.authority_store(0)));
+    let writer = Arc::new(fixture.writer_store(0));
+    let reader = Arc::new(fixture.reader_store(0));
 
-    let mut rig = RealRig {
+    let rig = RealRig {
         workspace: temp_workspace(label),
+        reader_workspace: temp_workspace(&format!("{label}-reader")),
         cluster,
         fixture,
         index: index_id(),
         coord,
         node,
         root,
+        writer,
+        reader,
         store,
         verifier: PublicationVerifier::new(temp_workspace(&format!("{label}-verify"))),
+        schema,
     };
     std::fs::create_dir_all(&rig.workspace).unwrap();
+    std::fs::create_dir_all(&rig.reader_workspace).unwrap();
+    rig.store.reset();
+    (rig, expected_entry)
+}
+
+async fn provision_all_shards(
+    rig: &mut RealRig,
+    expected_entry: quervant_distributed::catalog::EntryVersion,
+) {
+    let operation = provisioning_op(0x91);
+    assert_eq!(
+        rig.coord
+            .begin_provisioning(index_id(), expected_entry, operation)
+            .await
+            .expect("begin"),
+        BeginOutcome::Admitted
+    );
+    let init_store = GuardedStore::new(rig.fixture.authority_store(0));
+    for shard in 0..2u32 {
+        assert_eq!(
+            rig.coord
+                .initialize_provisioning_shard(index_id(), operation, shard, &init_store)
+                .await
+                .expect("initialize"),
+            ConfirmOutcome::Confirmed
+        );
+    }
+    let finish_store = GuardedStore::new(rig.fixture.authority_store(0));
+    assert_eq!(
+        rig.coord
+            .finish_provisioning(index_id(), operation, op(0x92), &finish_store)
+            .await
+            .expect("finish"),
+        FinishOutcome::Provisioned
+    );
+}
+
+async fn real_rig_with(label: &str, schema: Schema) -> RealRig {
+    let (mut rig, expected_entry) = base_real_rig(label, schema).await;
+    provision_all_shards(&mut rig, expected_entry).await;
     let shard = rig.shard();
     let grant = rig
         .coord
@@ -3085,5 +3298,1200 @@ async fn publication_g2_real_r10_reconcile_acknowledgment_loss() {
         crate::control::RecoveryOutcome::Reopened
     );
     assert!(rig.allocation().await.is_empty());
+    rig.finish().await;
+}
+
+// ===========================================================================
+// D04-I — cross-component correctness (I1–I6).
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// I1/R1 — exact initial domains exist before any ordinary grant.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn publication_i_real_r01_initial_domains_precede_grants() {
+    let (mut rig, expected_entry) = base_real_rig("i-real-r1", text_schema()).await;
+    let operation = provisioning_op(0x91);
+    assert_eq!(
+        rig.coord
+            .begin_provisioning(index_id(), expected_entry, operation)
+            .await
+            .expect("begin"),
+        BeginOutcome::Admitted
+    );
+
+    // Interrupt after exactly one shard's pointer, allocation and gate.
+    let init_store = GuardedStore::new(rig.fixture.authority_store(0));
+    assert_eq!(
+        rig.coord
+            .initialize_provisioning_shard(index_id(), operation, 0, &init_store)
+            .await
+            .expect("initialize shard zero"),
+        ConfirmOutcome::Confirmed
+    );
+
+    let shard0 = rig.shard_at(0);
+    let shard1 = rig.shard_at(1);
+    let pointer0_path = rig.pointer_path_at(0);
+    let pointer1_path = rig.pointer_path_at(1);
+    let pointer0 = rig.fixture.root_get(&pointer0_path);
+    assert_eq!(
+        pointer0.body,
+        initial_qpub(shard0, 1),
+        "shard zero has the exact initial QPUB"
+    );
+    let pointer0_etag = pointer0.etag();
+    assert_ne!(
+        rig.fixture.root_get(&pointer1_path).status,
+        200,
+        "the interrupted shard has no pointer"
+    );
+
+    let image = rig.etcd_image().await;
+    assert_eq!(
+        image
+            .get(&grant_key(rig.index, 0))
+            .map(|record| record.value.clone()),
+        Some(initial_allocation_record(rig.index, 0)),
+        "shard zero has the exact empty allocation"
+    );
+    assert_eq!(
+        image
+            .get(&recovery_key(rig.index, 0))
+            .map(|record| record.value.clone()),
+        Some(initial_gate_record(rig.index, 0)),
+        "shard zero has the exact initial NORMAL gate"
+    );
+    assert!(!image.contains_key(&grant_key(rig.index, 1)));
+    assert!(!image.contains_key(&recovery_key(rig.index, 1)));
+    let pointer = PublicationPointer::decode(&pointer0.body, shard0).expect("initial pointer");
+    assert_eq!(pointer.revision().get(), 1);
+    assert_eq!(pointer.committed(), None, "no document is visible");
+    assert_eq!(pointer.owner(), None);
+
+    // Ordinary admission refuses the not-yet-provisioned index and writes no
+    // durable domain.
+    let before = rig.etcd_image().await;
+    assert_eq!(
+        rig.coord
+            .allocate_writer_grant(shard0, rig.store.as_ref())
+            .await
+            .unwrap_err(),
+        ControlError::InvalidLifecycle,
+        "a grant is impossible before Finish"
+    );
+    assert_eq!(
+        rig.etcd_image().await,
+        before,
+        "a refused grant writes no etcd"
+    );
+
+    // A successor Coordinator resumes the same operation and finishes only
+    // after both shards have their exact initial QPUB/allocation/gate.
+    let mut successor = acquire(&mut rig.cluster, 2).await;
+    assert_eq!(
+        successor
+            .initialize_provisioning_shard(index_id(), operation, 1, &init_store)
+            .await
+            .expect("resume shard one"),
+        ConfirmOutcome::Confirmed
+    );
+    assert_eq!(
+        successor
+            .finish_provisioning(index_id(), operation, op(0x92), &init_store)
+            .await
+            .expect("finish"),
+        FinishOutcome::Provisioned
+    );
+
+    for (ordinal, shard) in [(0u32, shard0), (1u32, shard1)] {
+        let response = rig.fixture.root_get(&rig.pointer_path_at(ordinal as usize));
+        assert_eq!(
+            response.body,
+            initial_qpub(shard, 1),
+            "shard {ordinal} has the exact initial QPUB after Finish"
+        );
+        assert!(
+            response.etag().is_some(),
+            "shard {ordinal} pointer has an ETag"
+        );
+    }
+    assert_eq!(
+        rig.fixture.root_get(&pointer0_path).body,
+        pointer0.body,
+        "Finish never rewrites the already-confirmed pointer"
+    );
+    assert_eq!(
+        rig.fixture.root_get(&pointer0_path).etag(),
+        pointer0_etag,
+        "Finish preserves the already-confirmed pointer ETag"
+    );
+
+    let image = rig.etcd_image().await;
+    for shard_ordinal in 0..2u32 {
+        assert_eq!(
+            image
+                .get(&grant_key(rig.index, shard_ordinal))
+                .map(|record| record.value.clone()),
+            Some(initial_allocation_record(rig.index, shard_ordinal)),
+            "shard {shard_ordinal} has the exact empty allocation"
+        );
+        assert_eq!(
+            image
+                .get(&recovery_key(rig.index, shard_ordinal))
+                .map(|record| record.value.clone()),
+            Some(initial_gate_record(rig.index, shard_ordinal)),
+            "shard {shard_ordinal} has the exact initial NORMAL gate"
+        );
+    }
+
+    // Only now is a normal grant admitted, and it still exposes no document.
+    let grant = successor
+        .allocate_writer_grant(shard0, rig.store.as_ref())
+        .await
+        .expect("the completed index admits a grant");
+    assert_eq!(grant.epoch().get(), 1);
+    let pointer = rig.pointer();
+    assert_eq!(
+        pointer.revision().get(),
+        1,
+        "allocation never rewrites CURRENT"
+    );
+    assert_eq!(pointer.committed(), None, "still no visible document");
+    assert_eq!(
+        rig.fixture.root_get(&pointer0_path).body,
+        pointer0.body,
+        "the confirmed pointer is never rewritten by allocation"
+    );
+    rig.finish().await;
+}
+
+// ---------------------------------------------------------------------------
+// I2/R2 — monotone allocation and owner takeover preserve the committed
+// descriptor while a stale writer cannot publish.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn publication_i_real_r02_owner_takeover_preserves_generation_and_opens_both_views() {
+    let mut rig = integrated_real_rig("i-real-r2").await;
+    let shard = rig.shard();
+    let pointer_path = rig.pointer_path();
+
+    // Writer A commits `alpha` at generation one through the scoped Writer.
+    let alpha = rig
+        .prepare_text(RemoteBaseGeneration::Empty, "alpha", "alpha")
+        .await;
+    let a_first = rig.attempt(2, RemoteBaseGeneration::Empty, &alpha, 0xa1, 1);
+    let caller_a = rig.caller(1, 1);
+    assert_eq!(
+        rig.publish(&caller_a, a_first).await.unwrap(),
+        ReconcileOutcome::CommittedCurrent
+    );
+    let generation_one = rig.pointer().committed().expect("generation one");
+    assert_eq!(generation_one.generation().get(), 1);
+    let pointer_one = rig.pointer();
+    assert_eq!(pointer_one.revision().get(), 3);
+    let old_reader = rig.open_reader(&remote_of(generation_one)).await;
+    assert_match_all(&rig, &old_reader, &["alpha"]);
+    assert_term_hits(&rig, &old_reader, "alpha", &["alpha"]);
+    assert_term_hits(&rig, &old_reader, "beta", &[]);
+
+    // A prepares a second successor from the same committed base; it remains
+    // unpublished and is later refused.
+    let beta = rig
+        .prepare_text(
+            RemoteBaseGeneration::Committed(alpha.candidate().clone()),
+            "beta",
+            "beta",
+        )
+        .await;
+    let a_stale = rig.attempt(
+        pointer_one.revision().get(),
+        RemoteBaseGeneration::Committed(alpha.candidate().clone()),
+        &beta,
+        0xcf,
+        1,
+    );
+
+    // B is installed from a newly allocated, higher durable grant.
+    rig.restart_writer().await;
+    let fresh = rig
+        .coord
+        .allocate_writer_grant(shard, rig.store.as_ref())
+        .await
+        .expect("successor grant");
+    assert_eq!(fresh.epoch().get(), 2, "allocation is monotone");
+    assert_eq!(fresh.recovery_generation(), recovery(1));
+    let installed = rig
+        .coord
+        .install_owner(shard, fresh.grant_id(), rig.store.as_ref())
+        .await
+        .expect("successor owner installation");
+    let owner_b = InstalledOwner::new(
+        NodeId::new(1).unwrap(),
+        Incarnation::new(2).unwrap(),
+        epoch(2),
+        fresh.grant_id(),
+        recovery(1),
+    )
+    .unwrap();
+    assert_eq!(installed.owner(), owner_b);
+
+    let pointer_two = rig.pointer();
+    assert_eq!(
+        pointer_two.revision().get(),
+        4,
+        "installation advances exactly one revision"
+    );
+    assert_eq!(pointer_two.owner(), Some(owner_b));
+    assert_eq!(
+        pointer_two.committed(),
+        Some(generation_one),
+        "installation preserves the complete committed descriptor"
+    );
+
+    // A stale writer and a stale high-epoch grant are both refused before any
+    // provider mutation, and the pointer is byte-identical afterwards.
+    let bytes_before = rig.fixture.root_get(&pointer_path).body;
+    let etag_before = rig.fixture.root_etag(&pointer_path);
+    rig.store.reset();
+    assert_not_admitted(
+        rig.publish(&caller_a, a_stale.clone()).await,
+        AdmissionFailure::Assignment,
+    );
+    assert_eq!(
+        rig.store.counts(),
+        (0, 0, 0),
+        "a stale writer forwards no metadata or CAS"
+    );
+    let caller_b = rig.caller(1, 2);
+    assert_not_admitted(
+        rig.publish(&caller_b, a_stale).await,
+        AdmissionFailure::Assignment,
+    );
+    assert_eq!(
+        rig.store.counts(),
+        (0, 0, 0),
+        "a stale grant forwards no metadata or CAS"
+    );
+    assert_eq!(rig.fixture.root_get(&pointer_path).body, bytes_before);
+    assert_eq!(rig.fixture.root_etag(&pointer_path), etag_before);
+
+    // B reopens the exact committed generation from the scoped Reader and
+    // publishes `beta` as its checked successor.
+    let reopened = rig.open_reader(&remote_of(generation_one)).await;
+    assert_match_all(&rig, &reopened, &["alpha"]);
+    let beta = rig
+        .prepare_text(
+            RemoteBaseGeneration::Committed(alpha.candidate().clone()),
+            "beta",
+            "beta",
+        )
+        .await;
+    let pointer_two = rig.pointer();
+    let b_attempt = rig.attempt(
+        pointer_two.revision().get(),
+        RemoteBaseGeneration::Committed(alpha.candidate().clone()),
+        &beta,
+        0xb2,
+        2,
+    );
+    let b_intent = rig.intent(&b_attempt, 1, 2, 2);
+    assert_eq!(
+        rig.publish(&caller_b, b_attempt).await.unwrap(),
+        ReconcileOutcome::CommittedCurrent
+    );
+    let generation_two = rig.pointer().committed().expect("generation two");
+    assert_eq!(generation_two.generation().get(), 2);
+    assert_eq!(rig.pointer().owner(), Some(owner_b));
+    assert_eq!(rig.pointer().revision().get(), 5);
+
+    // Root-observed exact QPUB assembled independently from the prepared
+    // manifest and persisted intent.
+    let intent_bytes = rig.fixture.root_get(&rig.intent_path(&b_intent)).body;
+    assert_eq!(
+        intent_bytes,
+        b_intent.encode().expect("canonical intent bytes")
+    );
+    let expected = committed_owner_qpub(
+        shard,
+        5,
+        2,
+        1,
+        2,
+        2,
+        &rig.manifest_bytes(beta.candidate()),
+        *b_intent.publication_id().as_bytes(),
+        &intent_bytes,
+    );
+    assert_eq!(rig.fixture.root_get(&pointer_path).body, expected);
+
+    // The old reader remains exactly `alpha`; the fresh reader sees both
+    // committed generations and no absent term.
+    assert_match_all(&rig, &old_reader, &["alpha"]);
+    assert_term_hits(&rig, &old_reader, "alpha", &["alpha"]);
+    assert_term_hits(&rig, &old_reader, "beta", &[]);
+    let fresh_reader = rig.open_reader(&remote_of(generation_two)).await;
+    assert_match_all(&rig, &fresh_reader, &["alpha", "beta"]);
+    assert_term_hits(&rig, &fresh_reader, "alpha", &["alpha"]);
+    assert_term_hits(&rig, &fresh_reader, "beta", &["beta"]);
+    assert_term_hits(&rig, &fresh_reader, "gamma", &[]);
+    rig.finish().await;
+}
+
+// ---------------------------------------------------------------------------
+// I3/R3 — exactly one candidate wins each base and the loser never confirms.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn publication_i_real_r03_single_winner_per_base_in_both_legal_orders() {
+    // Ordering one: an actual owner change fences the parked old CAS.
+    let mut rig = integrated_real_rig("i-real-r3a").await;
+    let shard = rig.shard();
+    let pointer_path = rig.pointer_path();
+    let loser = rig
+        .prepare_text(RemoteBaseGeneration::Empty, "alpha", "alpha")
+        .await;
+    let loser_manifest = rig.manifest_bytes(loser.candidate());
+    let loser_attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &loser, 0xa1, 1);
+    let caller_a = rig.caller(1, 1);
+    let verifier = rig.verifier.clone();
+    let (arrived, release) = rig.store.arm_pre_cas();
+    let mut parked = Box::pin(rig.coord.publish_generation(
+        &caller_a,
+        loser_attempt,
+        &verifier,
+        Arc::clone(&rig.store),
+    ));
+    tokio::select! {
+        result = &mut parked => panic!("completed before the CAS boundary: {result:?}"),
+        arrived = arrived => arrived.expect("pre-CAS arrival"),
+    }
+    assert_eq!(rig.store.counts().1, 0, "a parked call forwards no CAS");
+
+    revoke_leader(&mut rig.cluster).await;
+    let mut successor = acquire(&mut rig.cluster, 2).await;
+    reassign_writer(&mut rig.node, &mut successor, &rig.cluster).await;
+    let fresh = successor
+        .allocate_writer_grant(shard, rig.store.as_ref())
+        .await
+        .expect("takeover grant");
+    assert_eq!(fresh.epoch().get(), 2);
+    successor
+        .install_owner(shard, fresh.grant_id(), rig.store.as_ref())
+        .await
+        .expect("takeover installation");
+    let takeover_bytes = rig.fixture.root_get(&pointer_path).body;
+    let takeover_etag = rig.fixture.root_etag(&pointer_path);
+    rig.store.reset();
+    release.send(()).expect("release the parked CAS");
+    assert_eq!(
+        parked
+            .await
+            .expect("the fenced request is definitively rejected"),
+        ReconcileOutcome::Rejected
+    );
+    assert_eq!(rig.store.counts().1, 1, "exactly one forwarded loser CAS");
+    assert_eq!(
+        rig.fixture.root_get(&pointer_path).body,
+        takeover_bytes,
+        "the parked loser never overwrites the takeover"
+    );
+    assert_eq!(rig.fixture.root_etag(&pointer_path), takeover_etag);
+
+    // The successor publishes the only winner for this base.
+    let winner = rig
+        .prepare_text(RemoteBaseGeneration::Empty, "beta", "beta")
+        .await;
+    let winner_manifest_key = rig.layout().full(
+        &rig.relative(
+            &manifest_key(
+                shard,
+                generation(winner.candidate().generation()),
+                winner.candidate().manifest(),
+            )
+            .unwrap(),
+        ),
+    );
+    let loser_manifest_key = rig.layout().full(
+        &rig.relative(
+            &manifest_key(
+                shard,
+                generation(loser.candidate().generation()),
+                loser.candidate().manifest(),
+            )
+            .unwrap(),
+        ),
+    );
+    assert_ne!(
+        winner_manifest_key, loser_manifest_key,
+        "the two real candidates are distinct immutable objects"
+    );
+    let pointer = rig.pointer();
+    let winner_attempt = rig.attempt(
+        pointer.revision().get(),
+        RemoteBaseGeneration::Empty,
+        &winner,
+        0xb1,
+        2,
+    );
+    let caller_b = rig.caller(1, 2);
+    let winner_store = Arc::new(GuardedStore::new(rig.fixture.authority_store(0)));
+    assert_eq!(
+        successor
+            .publish_generation(
+                &caller_b,
+                winner_attempt,
+                &verifier,
+                Arc::clone(&winner_store)
+            )
+            .await
+            .unwrap(),
+        ReconcileOutcome::CommittedCurrent
+    );
+    assert_eq!(winner_store.counts().1, 1, "one winner CAS");
+    assert_eq!(
+        rig.fixture.root_get(&loser_manifest_key).body,
+        loser_manifest,
+        "the loser's immutable data is unchanged"
+    );
+    let committed = rig.pointer().committed().expect("winning generation");
+    let committed_reader = rig.open_reader(&remote_of(committed)).await;
+    assert_match_all(&rig, &committed_reader, &["beta"]);
+    assert_term_hits(&rig, &committed_reader, "beta", &["beta"]);
+    assert_term_hits(&rig, &committed_reader, "alpha", &[]);
+    rig.coord = successor;
+    rig.finish().await;
+
+    // Ordering two: a competing publication at the same base wins while the
+    // old exact-token request is parked; the old request conflicts and never
+    // submits a second CAS with a refreshed token.
+    let mut rig = integrated_real_rig("i-real-r3b").await;
+    let pointer_path = rig.pointer_path();
+    let loser = rig
+        .prepare_text(RemoteBaseGeneration::Empty, "alpha", "alpha")
+        .await;
+    let loser_manifest = rig.manifest_bytes(loser.candidate());
+    let winner = rig
+        .prepare_text(RemoteBaseGeneration::Empty, "beta", "beta")
+        .await;
+    let loser_attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &loser, 0xa1, 1);
+    let winner_attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &winner, 0xb1, 1);
+    let winner_intent = rig.intent(&winner_attempt, 1, 1, 1);
+    let caller_a = rig.caller(1, 1);
+    let verifier = rig.verifier.clone();
+    let (arrived, release) = rig.store.arm_pre_cas();
+    let mut parked = Box::pin(rig.coord.publish_generation(
+        &caller_a,
+        loser_attempt,
+        &verifier,
+        Arc::clone(&rig.store),
+    ));
+    tokio::select! {
+        result = &mut parked => panic!("completed before the CAS boundary: {result:?}"),
+        arrived = arrived => arrived.expect("pre-CAS arrival"),
+    }
+
+    revoke_leader(&mut rig.cluster).await;
+    let mut successor = acquire(&mut rig.cluster, 3).await;
+    let winner_store = Arc::new(GuardedStore::new(rig.fixture.authority_store(0)));
+    assert_eq!(
+        successor
+            .publish_generation(
+                &caller_a,
+                winner_attempt,
+                &verifier,
+                Arc::clone(&winner_store)
+            )
+            .await
+            .unwrap(),
+        ReconcileOutcome::CommittedCurrent
+    );
+    let winner_bytes = rig.fixture.root_get(&pointer_path).body;
+    rig.store.reset();
+    release.send(()).expect("release the parked CAS");
+    assert_eq!(
+        parked.await.expect("the losing candidate never confirms"),
+        ReconcileOutcome::Conflict {
+            winner: winner_intent.committed().unwrap()
+        }
+    );
+    assert_eq!(
+        rig.store.counts().1,
+        1,
+        "the loser submits no second CAS with a refreshed token"
+    );
+    assert_eq!(
+        rig.fixture.root_get(&pointer_path).body,
+        winner_bytes,
+        "the winner is unchanged"
+    );
+    assert_eq!(
+        rig.fixture
+            .root_get(&prepared_manifest_path(&rig, &loser))
+            .body,
+        loser_manifest,
+        "the loser's immutable data is unchanged"
+    );
+    let committed = rig.pointer().committed().expect("winning generation");
+    let committed_reader = rig.open_reader(&remote_of(committed)).await;
+    assert_match_all(&rig, &committed_reader, &["beta"]);
+    assert_term_hits(&rig, &committed_reader, "beta", &["beta"]);
+    assert_term_hits(&rig, &committed_reader, "alpha", &[]);
+    rig.coord = successor;
+    rig.finish().await;
+}
+
+fn prepared_manifest_path(rig: &RealRig, candidate: &PreparedGeneration) -> String {
+    let key = manifest_key(
+        rig.shard(),
+        generation(candidate.candidate().generation()),
+        candidate.candidate().manifest(),
+    )
+    .unwrap();
+    rig.layout().full(&rig.relative(&key))
+}
+
+// ---------------------------------------------------------------------------
+// I4/R4 — ambiguous submissions confirm only through exact intent/history.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn publication_i_real_r04_ambiguous_submission_reconciles_exact_history() {
+    let mut rig = integrated_real_rig("i-real-r4a").await;
+    let shard = rig.shard();
+    let pointer_path = rig.pointer_path();
+
+    // The first CAS applies but its acknowledgment is lost.
+    let first = rig
+        .prepare_text(RemoteBaseGeneration::Empty, "alpha", "alpha")
+        .await;
+    let first_attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &first, 0xa1, 1);
+    let first_intent = rig.intent(&first_attempt, 1, 1, 1);
+    rig.store
+        .uncertain_cas_applied
+        .store(true, Ordering::SeqCst);
+    let caller = rig.caller(1, 1);
+    assert_eq!(
+        rig.publish(&caller, first_attempt.clone()).await.unwrap(),
+        ReconcileOutcome::CommittedCurrent,
+        "an applied CAS is confirmed even with a lost acknowledgment"
+    );
+    assert_eq!(rig.store.counts().1, 1, "exactly one CAS");
+    let first_intent_bytes = rig.fixture.root_get(&rig.intent_path(&first_intent)).body;
+    assert_eq!(
+        first_intent_bytes,
+        first_intent.encode().expect("canonical intent bytes")
+    );
+    let expected_first = committed_owner_qpub(
+        shard,
+        3,
+        1,
+        1,
+        1,
+        1,
+        &rig.manifest_bytes(first.candidate()),
+        *first_intent.publication_id().as_bytes(),
+        &first_intent_bytes,
+    );
+    assert_eq!(rig.fixture.root_get(&pointer_path).body, expected_first);
+
+    // A later generation commits normally.
+    let second = rig
+        .prepare_text(
+            RemoteBaseGeneration::Committed(first.candidate().clone()),
+            "beta",
+            "beta",
+        )
+        .await;
+    let second_attempt = rig.attempt(
+        3,
+        RemoteBaseGeneration::Committed(first.candidate().clone()),
+        &second,
+        0xa2,
+        1,
+    );
+    let second_intent = rig.intent(&second_attempt, 1, 1, 1);
+    assert_eq!(
+        rig.publish(&caller, second_attempt.clone()).await.unwrap(),
+        ReconcileOutcome::CommittedCurrent
+    );
+    let second_intent_bytes = rig.fixture.root_get(&rig.intent_path(&second_intent)).body;
+    let expected_second = committed_owner_qpub(
+        shard,
+        4,
+        1,
+        1,
+        1,
+        2,
+        &rig.manifest_bytes(second.candidate()),
+        *second_intent.publication_id().as_bytes(),
+        &second_intent_bytes,
+    );
+    assert_eq!(rig.fixture.root_get(&pointer_path).body, expected_second);
+
+    // The exact predecessor QHIS is preserved and independently assembled.
+    let history = PublicationHistory::new(shard, first_intent.committed().unwrap()).unwrap();
+    let history_bytes = history.encode().expect("canonical history bytes");
+    let history_path = rig.history_path(1);
+    assert_eq!(rig.fixture.root_get(&history_path).body, history_bytes);
+
+    // The original exact intent reconciles historically after the later
+    // generation, without mutating any pointer or metadata.
+    let bytes_before = rig.fixture.root_get(&pointer_path).body;
+    let etag_before = rig.fixture.root_etag(&pointer_path);
+    let image_before = rig.etcd_image().await;
+    let counts_before = rig.store.counts();
+    assert_eq!(
+        rig.coord
+            .reconcile_publication(&caller, &first_intent, rig.store.as_ref())
+            .await
+            .unwrap(),
+        ReconcileOutcome::CommittedHistorical
+    );
+    assert_eq!(
+        rig.store.counts(),
+        counts_before,
+        "reconciliation never CASes"
+    );
+    assert_eq!(rig.fixture.root_get(&pointer_path).body, bytes_before);
+    assert_eq!(rig.fixture.root_etag(&pointer_path), etag_before);
+    assert_eq!(rig.fixture.root_get(&history_path).body, history_bytes);
+    assert_eq!(
+        rig.etcd_image().await,
+        image_before,
+        "reconciliation writes no etcd"
+    );
+
+    // A wrong-owner caller is never authorized, even with the exact QINT.
+    let foreign = rig.caller(2, 1);
+    assert!(matches!(
+        rig.coord
+            .reconcile_publication(&foreign, &first_intent, rig.store.as_ref())
+            .await,
+        Err(PublishError::NotAuthorized(_))
+    ));
+    let other_incarnation = rig.caller(1, 2);
+    assert!(matches!(
+        rig.coord
+            .reconcile_publication(&other_incarnation, &first_intent, rig.store.as_ref())
+            .await,
+        Err(PublishError::NotAuthorized(_))
+    ));
+    assert_eq!(rig.fixture.root_get(&pointer_path).body, bytes_before);
+
+    // Missing required history is a typed error, never a false confirmation.
+    assert_eq!(rig.fixture.root_delete(&history_path).status, 204);
+    assert!(matches!(
+        rig.coord
+            .reconcile_publication(&caller, &first_intent, rig.store.as_ref())
+            .await,
+        Err(PublishError::Metadata(MetadataError::MissingMetadata))
+    ));
+    assert_eq!(rig.fixture.root_get(&pointer_path).body, bytes_before);
+
+    // Corrupt required history is also a typed error.
+    let mut corrupt = history_bytes.clone();
+    let middle = corrupt.len() / 2;
+    corrupt[middle] ^= 0xff;
+    assert_eq!(rig.fixture.root_put(&history_path, &corrupt).status, 200);
+    let corrupt_outcome = rig
+        .coord
+        .reconcile_publication(&caller, &first_intent, rig.store.as_ref())
+        .await;
+    assert!(
+        matches!(
+            corrupt_outcome,
+            Err(PublishError::Metadata(
+                MetadataError::CorruptRecord | MetadataError::InvalidInput
+            ))
+        ),
+        "corrupt history is a typed metadata error, got {corrupt_outcome:?}"
+    );
+    assert_eq!(rig.fixture.root_get(&pointer_path).body, bytes_before);
+    rig.finish().await;
+
+    // A submission that never applied stays unknown: no false confirmation,
+    // no committed generation and an unchanged pointer.
+    let mut rig = integrated_real_rig("i-real-r4b").await;
+    let pointer_path = rig.pointer_path();
+    let prepared = rig
+        .prepare_text(RemoteBaseGeneration::Empty, "alpha", "alpha")
+        .await;
+    let attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &prepared, 0xa1, 1);
+    let intent = rig.intent(&attempt, 1, 1, 1);
+    let before = rig.fixture.root_get(&pointer_path).body;
+    let etag_before = rig.fixture.root_etag(&pointer_path);
+    rig.store
+        .uncertain_cas_not_applied
+        .store(true, Ordering::SeqCst);
+    let caller = rig.caller(1, 1);
+    assert_eq!(
+        rig.publish(&caller, attempt).await.unwrap(),
+        ReconcileOutcome::OutcomeUnknown,
+        "a nonapplied submission is never a false confirmation"
+    );
+    assert_eq!(rig.store.counts().1, 1);
+    assert_eq!(rig.fixture.root_get(&pointer_path).body, before);
+    assert_eq!(rig.fixture.root_etag(&pointer_path), etag_before);
+    assert_eq!(
+        rig.fixture.root_get(&rig.intent_path(&intent)).status,
+        200,
+        "the immutable intent exists but proves no commitment"
+    );
+    assert_eq!(
+        rig.pointer().committed(),
+        None,
+        "the pointer never commits the ambiguous candidate"
+    );
+    assert_eq!(
+        rig.coord
+            .reconcile_publication(&caller, &intent, rig.store.as_ref())
+            .await
+            .unwrap(),
+        ReconcileOutcome::OutcomeUnknown
+    );
+    assert_eq!(rig.fixture.root_get(&pointer_path).body, before);
+    rig.finish().await;
+}
+
+// ---------------------------------------------------------------------------
+// I5/R5 — Coordinator failover preserves durable operation identity and never
+// advances recovery generation by itself.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn publication_i_real_r05_failover_resumes_exact_recovery_operation() {
+    let mut rig = integrated_real_rig("i-real-r5").await;
+    let shard = rig.shard();
+    let pointer_path = rig.pointer_path();
+
+    // A committed generation exists before the recovery operations.
+    let alpha = rig
+        .prepare_text(RemoteBaseGeneration::Empty, "alpha", "alpha")
+        .await;
+    let attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &alpha, 0xa1, 1);
+    let caller = rig.caller(1, 1);
+    assert_eq!(
+        rig.publish(&caller, attempt).await.unwrap(),
+        ReconcileOutcome::CommittedCurrent
+    );
+    let committed = rig.pointer().committed().expect("committed generation");
+
+    // First recovery completes generation two with a lost Begin acknowledgment.
+    rig.store
+        .uncertain_cas_applied
+        .store(true, Ordering::SeqCst);
+    let first_operation = RecoveryOperationId::from_source(recovery(1)).unwrap();
+    assert_eq!(
+        rig.recover(first_operation).await.unwrap(),
+        crate::control::RecoveryOutcome::Reopened
+    );
+    assert_eq!(rig.pointer().recovery_generation(), recovery(2));
+    assert_eq!(rig.pointer().state(), PointerState::Normal);
+    assert_eq!(rig.pointer().committed(), Some(committed));
+
+    // The second Begin is interrupted before it applies.
+    let second_operation = RecoveryOperationId::from_source(recovery(2)).unwrap();
+    rig.store
+        .uncertain_cas_not_applied
+        .store(true, Ordering::SeqCst);
+    assert_eq!(
+        rig.recover(second_operation).await.unwrap_err(),
+        ControlError::AmbiguousWrite
+    );
+    let closed_gate = rig.gate().await;
+    assert_eq!(closed_gate.phase, crate::catalog::codec::PHASE_FENCING);
+    assert_eq!(closed_gate.effective_generation, 2);
+    assert_eq!(closed_gate.operation(), Some(*second_operation.as_bytes()));
+    let closed_allocation = rig.allocation().await;
+    assert_eq!(closed_allocation.recovery_generation, 2);
+    assert!(closed_allocation.is_empty());
+    let closed_pointer = rig.pointer();
+    assert_eq!(closed_pointer.recovery_generation(), recovery(2));
+    assert_eq!(closed_pointer.state(), PointerState::Normal);
+    assert_eq!(closed_pointer.committed(), Some(committed));
+    let closed_revision = closed_pointer.revision().get();
+    let closed_bytes = rig.fixture.root_get(&pointer_path).body;
+    let closed_etag = rig.fixture.root_etag(&pointer_path);
+
+    // Losing leadership and electing a successor alone changes neither the
+    // pointer nor the durable operation identity.
+    let image_before = rig.etcd_image().await;
+    let mut successor = acquire(&mut rig.cluster, 3).await;
+    assert_eq!(rig.fixture.root_get(&pointer_path).body, closed_bytes);
+    assert_eq!(rig.fixture.root_etag(&pointer_path), closed_etag);
+    let image_after = rig.etcd_image().await;
+    assert_eq!(
+        image_after.get(&recovery_key(rig.index, 0)),
+        image_before.get(&recovery_key(rig.index, 0)),
+        "failover preserves the durable recovery gate"
+    );
+    assert_eq!(
+        image_after.get(&grant_key(rig.index, 0)),
+        image_before.get(&grant_key(rig.index, 0)),
+        "failover preserves the durable allocation"
+    );
+    for key in changed_etcd_keys(&image_before, &image_after) {
+        assert!(
+            key.starts_with(b"/quervant/v1/control/"),
+            "failover changed only control-plane records, saw {}",
+            String::from_utf8_lossy(&key)
+        );
+    }
+    let gate_after_failover = rig.gate().await;
+    assert_eq!(gate_after_failover, closed_gate);
+    assert_eq!(
+        successor
+            .allocate_writer_grant(shard, rig.store.as_ref())
+            .await
+            .unwrap_err(),
+        ControlError::InvalidAuthority,
+        "the closed gate rejects a successor's ordinary grant"
+    );
+
+    // The successor resumes the same durable operation exactly once.
+    rig.store.reset();
+    rig.coord = successor;
+    assert_eq!(
+        rig.recover(second_operation).await.unwrap(),
+        crate::control::RecoveryOutcome::Reopened
+    );
+    let final_pointer = rig.pointer();
+    assert_eq!(final_pointer.recovery_generation(), recovery(3));
+    assert_eq!(final_pointer.recovery_operation(), Some(second_operation));
+    assert_eq!(final_pointer.state(), PointerState::Normal);
+    assert_eq!(final_pointer.owner(), None);
+    assert_eq!(final_pointer.committed(), Some(committed));
+    assert_eq!(
+        final_pointer.revision().get(),
+        closed_revision + 2,
+        "one Begin and one Finish advance exactly twice"
+    );
+    let final_gate = rig.gate().await;
+    assert_eq!(final_gate.phase, crate::catalog::codec::PHASE_NORMAL);
+    assert_eq!(final_gate.effective_generation, 3);
+    assert_eq!(final_gate.operation(), Some(*second_operation.as_bytes()));
+    let final_allocation = rig.allocation().await;
+    assert_eq!(final_allocation.recovery_generation, 3);
+    assert!(final_allocation.is_empty());
+
+    // The committed document set is unchanged across the whole failover.
+    let reader = rig.open_reader(&remote_of(committed)).await;
+    assert_match_all(&rig, &reader, &["alpha"]);
+    assert_term_hits(&rig, &reader, "alpha", &["alpha"]);
+    assert_term_hits(&rig, &reader, "beta", &[]);
+    rig.finish().await;
+}
+
+// ---------------------------------------------------------------------------
+// I6/R6 — the recovery barrier fences both publication serialization orders,
+// preserves the committed winner and reopens only through exact reconciliation.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn publication_i_real_r06_barrier_fences_both_orders_and_reopens_exactly() {
+    // Ordering one: the publication CAS serializes before the Begin barrier.
+    let mut rig = integrated_real_rig("i-real-r6a").await;
+    let shard = rig.shard();
+    let pointer_path = rig.pointer_path();
+    let operation = RecoveryOperationId::from_source(recovery(1)).unwrap();
+    let prepared = rig
+        .prepare_text(RemoteBaseGeneration::Empty, "alpha", "alpha")
+        .await;
+    let attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &prepared, 0xa1, 1);
+    let caller = rig.caller(1, 1);
+    let verifier = rig.verifier.clone();
+    let rejected_candidate = rig
+        .prepare_text(RemoteBaseGeneration::Empty, "gamma", "gamma")
+        .await;
+    let rejected_attempt =
+        rig.attempt(2, RemoteBaseGeneration::Empty, &rejected_candidate, 0xcf, 1);
+
+    let (publication_arrived, publication_release) = rig.store.arm_pre_cas();
+    let mut parked_publication =
+        Box::pin(
+            rig.coord
+                .publish_generation(&caller, attempt, &verifier, Arc::clone(&rig.store)),
+        );
+    tokio::select! {
+        result = &mut parked_publication => panic!("publication completed before its CAS: {result:?}"),
+        arrived = publication_arrived => arrived.expect("publication pre-CAS arrival"),
+    }
+
+    let mut successor = acquire(&mut rig.cluster, 2).await;
+    let (begin_arrived, begin_release) = rig.store.arm_pre_cas();
+    let authorization = RealRig::authority();
+    let mut recovery_run = Box::pin(successor.recover_generation(
+        &authorization,
+        shard,
+        operation,
+        &verifier,
+        Arc::clone(&rig.store),
+    ));
+    tokio::select! {
+        result = &mut recovery_run => panic!("recovery completed before Begin: {result:?}"),
+        arrived = begin_arrived => arrived.expect("Begin pre-CAS arrival"),
+    }
+    let closed = rig
+        .cluster
+        .root()
+        .snapshot(b"/quervant/v1/")
+        .await
+        .records
+        .get(&recovery_key(rig.index, 0))
+        .map(|record| crate::catalog::codec::RecoveryControl::decode(&record.value).unwrap())
+        .expect("durable FENCING gate");
+    assert_eq!(closed.phase, crate::catalog::codec::PHASE_FENCING);
+    assert_eq!(closed.operation(), Some(*operation.as_bytes()));
+
+    // The already-admitted publication applies before the stale Begin CAS.
+    publication_release
+        .send(())
+        .expect("release publication CAS");
+    assert_eq!(
+        parked_publication.await.expect("publication outcome"),
+        ReconcileOutcome::CommittedCurrent
+    );
+    begin_release.send(()).expect("release Begin CAS");
+    assert_eq!(recovery_run.await.unwrap_err(), ControlError::Conflict);
+    let winner = rig.pointer().committed().expect("winning descriptor");
+    assert_eq!(winner.generation().get(), 1);
+    rig.coord = successor;
+
+    // Every ordinary admission is closed while the barrier is durable.
+    let pointer_before = rig.fixture.root_get(&pointer_path).body;
+    let etag_before = rig.fixture.root_etag(&pointer_path);
+    let image_before = rig.etcd_image().await;
+    rig.store.reset();
+    assert_eq!(
+        rig.coord
+            .allocate_writer_grant(shard, rig.store.as_ref())
+            .await
+            .unwrap_err(),
+        ControlError::InvalidAuthority
+    );
+    assert_eq!(
+        rig.coord
+            .install_owner(
+                shard,
+                GrantId::from_parts(recovery(1), epoch(1)),
+                rig.store.as_ref()
+            )
+            .await
+            .unwrap_err(),
+        ControlError::InvalidAuthority
+    );
+    assert_not_admitted(
+        rig.publish(&caller, rejected_attempt).await,
+        AdmissionFailure::Gate,
+    );
+    assert_eq!(rig.store.counts(), (0, 0, 0), "closed gates never submit");
+    assert_eq!(rig.fixture.root_get(&pointer_path).body, pointer_before);
+    assert_eq!(rig.fixture.root_etag(&pointer_path), etag_before);
+    assert_eq!(rig.etcd_image().await, image_before);
+
+    // A lost Begin acknowledgment is recovered into exactly one reopen, which
+    // preserves the post-barrier committed winner and resets allocation.
+    rig.store
+        .uncertain_cas_applied
+        .store(true, Ordering::SeqCst);
+    assert_eq!(
+        rig.recover(operation).await.unwrap(),
+        crate::control::RecoveryOutcome::Reopened
+    );
+    let reopened = rig.pointer();
+    assert_eq!(reopened.state(), PointerState::Normal);
+    assert_eq!(reopened.recovery_generation(), recovery(2));
+    assert_eq!(reopened.recovery_operation(), Some(operation));
+    assert_eq!(reopened.owner(), None);
+    assert_eq!(reopened.committed(), Some(winner));
+    let gate = rig.gate().await;
+    assert_eq!(gate.phase, crate::catalog::codec::PHASE_NORMAL);
+    assert_eq!(gate.effective_generation, 2);
+    let allocation = rig.allocation().await;
+    assert_eq!(allocation.recovery_generation, 2);
+    assert!(
+        allocation.is_empty(),
+        "reopen resets allocation exactly once"
+    );
+
+    // A high-epoch grant from the old generation is stale.
+    let fresh = rig
+        .coord
+        .allocate_writer_grant(shard, rig.store.as_ref())
+        .await
+        .expect("generation-two grant");
+    assert_eq!(fresh.recovery_generation(), recovery(2));
+    assert_eq!(fresh.epoch().get(), 1);
+    assert_eq!(
+        rig.coord
+            .install_owner(
+                shard,
+                GrantId::from_parts(recovery(1), epoch(2)),
+                rig.store.as_ref(),
+            )
+            .await
+            .unwrap_err(),
+        ControlError::StaleAssignment,
+        "a stale high-epoch grant is never installed"
+    );
+    rig.coord
+        .install_owner(shard, fresh.grant_id(), rig.store.as_ref())
+        .await
+        .expect("valid generation-two installation");
+
+    // A valid generation-two publication is the checked successor of the
+    // preserved generation-one descriptor.
+    let beta = rig
+        .prepare_text(
+            RemoteBaseGeneration::Committed(prepared.candidate().clone()),
+            "beta",
+            "beta",
+        )
+        .await;
+    let pointer = rig.pointer();
+    let beta_attempt = PublishAttempt::new(
+        shard,
+        recovery(2),
+        fresh.grant_id(),
+        pointer.revision(),
+        RemoteBaseGeneration::Committed(prepared.candidate().clone()),
+        beta.candidate().clone(),
+        publication(0xb1),
+    )
+    .unwrap();
+    assert_eq!(
+        rig.publish(&caller, beta_attempt).await.unwrap(),
+        ReconcileOutcome::CommittedCurrent
+    );
+    let committed = rig.pointer().committed().expect("generation two");
+    assert_eq!(committed.generation().get(), 2);
+    let reader = rig.open_reader(&remote_of(committed)).await;
+    assert_match_all(&rig, &reader, &["alpha", "beta"]);
+    assert_term_hits(&rig, &reader, "alpha", &["alpha"]);
+    assert_term_hits(&rig, &reader, "beta", &["beta"]);
+    assert_term_hits(&rig, &reader, "gamma", &[]);
+    rig.finish().await;
+
+    // Ordering two: the Begin barrier applies before the parked publication
+    // CAS. The barrier must preserve the pre-barrier committed descriptor and
+    // the late publication must never confirm.
+    let mut rig = integrated_real_rig("i-real-r6b").await;
+    let shard = rig.shard();
+    let pointer_path = rig.pointer_path();
+    let operation = RecoveryOperationId::from_source(recovery(1)).unwrap();
+    let alpha = rig
+        .prepare_text(RemoteBaseGeneration::Empty, "alpha", "alpha")
+        .await;
+    let alpha_attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &alpha, 0xa1, 1);
+    let caller = rig.caller(1, 1);
+    assert_eq!(
+        rig.publish(&caller, alpha_attempt).await.unwrap(),
+        ReconcileOutcome::CommittedCurrent
+    );
+    let preserved = rig.pointer().committed().expect("pre-barrier generation");
+    let beta = rig
+        .prepare_text(
+            RemoteBaseGeneration::Committed(alpha.candidate().clone()),
+            "beta",
+            "beta",
+        )
+        .await;
+    let pointer_before = rig.pointer();
+    let beta_attempt = rig.attempt(
+        pointer_before.revision().get(),
+        RemoteBaseGeneration::Committed(alpha.candidate().clone()),
+        &beta,
+        0xb1,
+        1,
+    );
+    let verifier = rig.verifier.clone();
+    let (publication_arrived, publication_release) = rig.store.arm_pre_cas();
+    let mut parked_publication = Box::pin(rig.coord.publish_generation(
+        &caller,
+        beta_attempt,
+        &verifier,
+        Arc::clone(&rig.store),
+    ));
+    tokio::select! {
+        result = &mut parked_publication => panic!("publication completed before its CAS: {result:?}"),
+        arrived = publication_arrived => arrived.expect("publication pre-CAS arrival"),
+    }
+
+    let mut successor = acquire(&mut rig.cluster, 3).await;
+    let authorization = RealRig::authority();
+    assert_eq!(
+        successor
+            .recover_generation(
+                &authorization,
+                shard,
+                operation,
+                &verifier,
+                Arc::clone(&rig.store),
+            )
+            .await
+            .unwrap(),
+        crate::control::RecoveryOutcome::Reopened
+    );
+    let barrier_bytes = rig.fixture.root_get(&pointer_path).body;
+    let barrier_etag = rig.fixture.root_etag(&pointer_path);
+    let barrier_pointer =
+        PublicationPointer::decode(&barrier_bytes, shard).expect("canonical barrier pointer");
+    assert_eq!(barrier_pointer.state(), PointerState::Normal);
+    assert_eq!(barrier_pointer.recovery_generation(), recovery(2));
+    assert_eq!(barrier_pointer.owner(), None);
+    assert_eq!(
+        barrier_pointer.committed(),
+        Some(preserved),
+        "the barrier preserves the pre-barrier committed generation"
+    );
+    let barrier_image = rig.cluster.root().snapshot(b"/quervant/v1/").await.records;
+    let barrier_gate = crate::catalog::codec::RecoveryControl::decode(
+        &barrier_image
+            .get(&recovery_key(rig.index, 0))
+            .expect("durable reopened gate")
+            .value,
+    )
+    .expect("valid reopened gate");
+    assert_eq!(barrier_gate.phase, crate::catalog::codec::PHASE_NORMAL);
+    assert_eq!(barrier_gate.effective_generation, 2);
+    let barrier_allocation = crate::catalog::codec::GrantAllocation::decode(
+        &barrier_image
+            .get(&grant_key(rig.index, 0))
+            .expect("durable reopened allocation")
+            .value,
+    )
+    .expect("valid reopened allocation");
+    assert_eq!(barrier_allocation.recovery_generation, 2);
+
+    rig.store.reset();
+    publication_release.send(()).expect("release the late CAS");
+    assert_eq!(
+        parked_publication
+            .await
+            .expect("the late publication never confirms"),
+        ReconcileOutcome::Rejected
+    );
+    assert_eq!(rig.store.counts().1, 1, "the late publication submits once");
+    assert_eq!(
+        rig.fixture.root_get(&pointer_path).body,
+        barrier_bytes,
+        "the late publication never overwrites the barrier result"
+    );
+    assert_eq!(rig.fixture.root_etag(&pointer_path), barrier_etag);
+    assert_eq!(rig.pointer().committed(), Some(preserved));
+    let reader = rig.open_reader(&remote_of(preserved)).await;
+    assert_match_all(&rig, &reader, &["alpha"]);
+    assert_term_hits(&rig, &reader, "alpha", &["alpha"]);
+    assert_term_hits(&rig, &reader, "beta", &[]);
+    rig.coord = successor;
     rig.finish().await;
 }

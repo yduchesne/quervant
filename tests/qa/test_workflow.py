@@ -387,7 +387,8 @@ class StandardWorkflowContractTests(unittest.TestCase):
         self.assertIn("set -euo pipefail", runner)
         self.assertIn('"rustc 1.98.1 "*', runner)
         self.assertIn('"cargo 1.98.1 "*', runner)
-        self.assertIn("run-publication.sh takes no arguments", runner)
+        self.assertIn("usage: run-publication.sh [--integration-smoke]", runner)
+        self.assertIn("--integration-smoke)", runner)
         self.assertIn("tests/etcd/install-fixture.sh", runner)
         self.assertIn("export QUERVANT_D02_REAL_ETCD=1", runner)
         self.assertIn("export QUERVANT_D03_REAL_ETCD=1", runner)
@@ -395,6 +396,7 @@ class StandardWorkflowContractTests(unittest.TestCase):
         self.assertIn("tests/etcd/protoc-path.py", runner)
         self.assertIn('"libprotoc 31.1"', runner)
         self.assertIn("bash tests/rustfs/run-d04.sh --publication", runner)
+        self.assertIn("bash tests/rustfs/run-d04.sh --publication-smoke", runner)
         self.assertIn('trap \'rm -rf -- "$work"\' EXIT', runner)
         checked = subprocess.run(
             ["bash", "-n", str(ROOT / "tests" / "distributed" / "run-publication.sh")],
@@ -451,6 +453,9 @@ class StandardWorkflowContractTests(unittest.TestCase):
         self.assertIn('readonly -a PUBLICATION_G2_LIB_TESTS=(', rustfs_runner)
         self.assertIn("--lib -- --list", rustfs_runner)
         self.assertIn("--ignored --test-threads=1 publication_g2_real_", rustfs_runner)
+        self.assertIn("--ignored --test-threads=1 publication_i_real_", rustfs_runner)
+        self.assertIn('readonly -a PUBLICATION_I_REAL_LIB_TESTS=(', rustfs_runner)
+        self.assertIn("--publication-smoke)", rustfs_runner)
         g2_source = (
             ROOT
             / "crates"
@@ -469,10 +474,22 @@ class StandardWorkflowContractTests(unittest.TestCase):
         for name in g2_tests:
             self.assertIn(name, rustfs_runner)
             self.assertIn(name, g2_source)
+        i_tests = (
+            "publication_i_real_r01_initial_domains_precede_grants",
+            "publication_i_real_r02_owner_takeover_preserves_generation_and_opens_both_views",
+            "publication_i_real_r03_single_winner_per_base_in_both_legal_orders",
+            "publication_i_real_r04_ambiguous_submission_reconciles_exact_history",
+            "publication_i_real_r05_failover_resumes_exact_recovery_operation",
+            "publication_i_real_r06_barrier_fences_both_orders_and_reopens_exactly",
+        )
+        for name in i_tests:
+            self.assertIn(name, rustfs_runner)
+            self.assertIn(name, g2_source)
         self.assertIn(
-            "D04-P2/D04-D/D04-E/D04-G2 publication authority acceptance passed",
+            "D04-P2/D04-D/D04-E/D04-G2/D04-I publication authority acceptance passed",
             rustfs_runner,
         )
+        self.assertIn("D04-I integration smoke passed", rustfs_runner)
         checked = subprocess.run(
             ["bash", "-n", str(ROOT / "tests" / "rustfs" / "run-d04.sh")],
             capture_output=True,
@@ -692,11 +709,18 @@ class StandardWorkflowContractTests(unittest.TestCase):
             "      'metadata_real_r01_creates_exact_intent_and_history_on_real_services: test' \\\n"
             "      'metadata_real_r02_lost_create_acknowledgment_is_confirmed_on_real_services: test' \\\n"
             "      'metadata_real_r03_preserves_and_reconciles_seeded_states_on_real_services: test' \\\n"
-            "      'metadata_real_r04_required_metadata_fails_closed_on_real_services: test'\n"
+            "      'metadata_real_r04_required_metadata_fails_closed_on_real_services: test' \\\n"
+            "      'control::tests::publication_g2_real::publication_i_real_r01_initial_domains_precede_grants: test' \\\n"
+            "      'control::tests::publication_g2_real::publication_i_real_r02_owner_takeover_preserves_generation_and_opens_both_views: test' \\\n"
+            "      'control::tests::publication_g2_real::publication_i_real_r03_single_winner_per_base_in_both_legal_orders: test' \\\n"
+            "      'control::tests::publication_g2_real::publication_i_real_r04_ambiguous_submission_reconciles_exact_history: test' \\\n"
+            "      'control::tests::publication_g2_real::publication_i_real_r05_failover_resumes_exact_recovery_operation: test' \\\n"
+            "      'control::tests::publication_g2_real::publication_i_real_r06_barrier_fences_both_orders_and_reopens_exactly: test'\n"
             "  fi\n"
             "  exit 0\n"
             "fi\n"
             'if [[ "${QA_FAIL_RUN:-0}" == "1" && "$*" == *"publication_metadata_rustfs"* ]]; then exit 42; fi\n'
+            'if [[ "${QA_FAIL_I:-0}" == "1" && "$*" == *"publication_i_real"* ]]; then exit 42; fi\n'
             "exit 0\n",
             encoding="utf-8",
         )
@@ -712,6 +736,70 @@ class StandardWorkflowContractTests(unittest.TestCase):
             "QUERVANT_RUSTFS_SECRET_KEY": "qa-secret",
         })
         return env
+
+    def test_d04_i_publication_smoke_routes_exact_case_and_propagates_failure(self) -> None:
+        runner = ROOT / "tests" / "rustfs" / "run-d04.sh"
+        list_call = (
+            "test --locked -p quervant-distributed --all-features --lib -- --list"
+        )
+        smoke_call = (
+            "test --locked -p quervant-distributed --all-features --lib -- "
+            "--ignored --test-threads=1 --exact "
+            "control::tests::publication_g2_real::"
+            "publication_i_real_r02_owner_takeover_preserves_generation_and_opens_both_views"
+        )
+        with tempfile.TemporaryDirectory() as raw_scratch:
+            scratch = Path(raw_scratch)
+            env = self._metadata_runner_env(scratch, os.environ.copy())
+            log = scratch / "cargo-i-smoke.log"
+            env["QA_CARGO_LOG"] = str(log)
+            result = subprocess.run(
+                ["bash", str(runner), "--publication-smoke"],
+                cwd=ROOT, env=env, capture_output=True, text=True, timeout=120,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                log.read_text(encoding="utf-8").splitlines(),
+                ["fetch --locked", list_call, smoke_call],
+            )
+            self.assertIn("D04-I integration smoke passed", result.stdout)
+
+            # A failed Cargo result is a failure, never a passing smoke.
+            log = scratch / "cargo-i-fail.log"
+            env["QA_CARGO_LOG"] = str(log)
+            env["QA_FAIL_I"] = "1"
+            result = subprocess.run(
+                ["bash", str(runner), "--publication-smoke"],
+                cwd=ROOT, env=env, capture_output=True, text=True, timeout=120,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("D04-I integration smoke passed", result.stdout)
+
+            # A missing executable case is a failure and never runs the case.
+            log = scratch / "cargo-i-missing.log"
+            env["QA_CARGO_LOG"] = str(log)
+            env["QA_FAIL_I"] = "0"
+            env["QA_LIST_MISSING"] = "1"
+            result = subprocess.run(
+                ["bash", str(runner), "--publication-smoke"],
+                cwd=ROOT, env=env, capture_output=True, text=True, timeout=120,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("is missing executable test", result.stderr)
+            self.assertNotIn("D04-I integration smoke passed", result.stdout)
+            self.assertEqual(
+                log.read_text(encoding="utf-8").splitlines(),
+                ["fetch --locked", list_call],
+            )
+
+        # Unknown or extra arguments are rejected before any service setup.
+        for invalid in (("--bogus",), ("--integration-smoke", "extra")):
+            rejected = subprocess.run(
+                ["bash", str(ROOT / "tests" / "distributed" / "run-publication.sh"), *invalid],
+                cwd=ROOT, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(rejected.returncode, 2)
+            self.assertIn("usage:", rejected.stderr)
 
     def test_d04_metadata_runner_discovers_and_smokes_exact_cases(self) -> None:
         runner = ROOT / "tests" / "rustfs" / "run-d04.sh"
