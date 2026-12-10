@@ -36,10 +36,10 @@ use crate::catalog::{EntryVersion, OperationId, ProvisioningOperationId};
 use crate::catalog::{LogicalShardId, RoutingTopology};
 use crate::publication::{
     AdmissionFailure, CommittedGeneration, CommittedGenerationId, GrantId, InstalledOwner,
-    MetadataError, NodeEnrollment, OwnerEpoch, PointerRevision, PublicationCaller,
+    MetadataError, NodeEnrollment, OwnerEpoch, PointerRevision, PointerState, PublicationCaller,
     PublicationError, PublicationHistory, PublicationId, PublicationIntent, PublicationPointer,
     PublicationVerifier, PublishAttempt, PublishError, ReconcileOutcome, RecoveryGeneration,
-    Transition, canonical_data_prefix, history_key, intent_key, pointer_key,
+    RecoveryOperationId, Transition, canonical_data_prefix, history_key, intent_key, pointer_key,
 };
 use crate::service::{Principal, ServiceRole};
 
@@ -693,6 +693,79 @@ impl Rig {
         self.coord
             .publish_generation(caller, attempt, &verifier, Arc::clone(&self.objects))
             .await
+    }
+
+    fn recovery_key(&self) -> Vec<u8> {
+        crate::catalog::store::recovery_key(shard())
+    }
+
+    fn allocation_key(&self) -> Vec<u8> {
+        crate::catalog::store::grant_key(shard())
+    }
+
+    fn gate(&self) -> Option<crate::catalog::codec::RecoveryControl> {
+        self.model_value(&self.recovery_key())
+            .map(|bytes| crate::catalog::codec::RecoveryControl::decode(&bytes).unwrap())
+    }
+
+    fn allocation(&self) -> Option<crate::catalog::codec::GrantAllocation> {
+        self.model_value(&self.allocation_key())
+            .map(|bytes| crate::catalog::codec::GrantAllocation::decode(&bytes).unwrap())
+    }
+
+    fn seed_model_replacement(&self, key: &[u8], bytes: &[u8]) {
+        for _ in 0..2 {
+            let at = self.model.lock().unwrap().revision + 1;
+            self.model
+                .lock()
+                .unwrap()
+                .put_at(at, key.to_vec(), bytes.to_vec(), 0);
+        }
+    }
+
+    fn authority() -> crate::control::RecoveryAuthorization {
+        let principal = Principal::new(
+            "publication-authority".to_owned(),
+            ServiceRole::PublicationAuthority,
+        );
+        crate::control::RecoveryAuthorization::issue(&principal).unwrap()
+    }
+
+    async fn recover(
+        &mut self,
+        operation: RecoveryOperationId,
+    ) -> ControlResult<crate::control::RecoveryOutcome> {
+        let authorization = Self::authority();
+        let verifier = self.verifier.clone();
+        self.coord
+            .recover_generation(
+                &authorization,
+                shard(),
+                operation,
+                &verifier,
+                Arc::clone(&self.objects),
+            )
+            .await
+    }
+
+    fn new_owner(
+        &self,
+        recovery_generation: u64,
+        node: u64,
+        incarnation: u64,
+        owner_epoch: u64,
+    ) -> InstalledOwner {
+        InstalledOwner::new(
+            NodeId::new(node).unwrap(),
+            Incarnation::new(incarnation).unwrap(),
+            OwnerEpoch::new(owner_epoch).unwrap(),
+            GrantId::from_parts(
+                RecoveryGeneration::new(recovery_generation).unwrap(),
+                OwnerEpoch::new(owner_epoch).unwrap(),
+            ),
+            RecoveryGeneration::new(recovery_generation).unwrap(),
+        )
+        .unwrap()
     }
 
     /// Provision generation one through the checked path.
@@ -2210,4 +2283,625 @@ async fn publication_g2_t8_reconciliation_is_authorized_and_read_only() {
     );
     assert_eq!(rig.objects.mutations(), (0, 0, 0));
     assert_eq!(rig.pointer_bytes(), pointer_before);
+}
+
+// ---------------------------------------------------------------------------
+// D04-H deterministic recovery-generation barriers.
+// ---------------------------------------------------------------------------
+
+fn recovery_pair_operation(source: u64) -> RecoveryOperationId {
+    RecoveryOperationId::from_source(recovery(source)).unwrap()
+}
+
+#[tokio::test]
+async fn recovery_h1_completes_generation_barrier_and_new_generation_controls() {
+    let mut rig = Rig::ready("rec-h1").await;
+    let shard = shard();
+    let before = rig.pointer();
+    assert_eq!(before.recovery_generation(), recovery(1));
+    let before_committed = before.committed();
+    let before_revision = before.revision();
+    let operation = recovery_pair_operation(1);
+
+    assert_eq!(
+        rig.recover(operation).await.unwrap(),
+        crate::control::RecoveryOutcome::Reopened
+    );
+
+    let pointer = rig.pointer();
+    assert_eq!(pointer.recovery_generation(), recovery(2));
+    assert_eq!(pointer.state(), PointerState::Normal);
+    assert_eq!(pointer.recovery_operation(), Some(operation));
+    assert_eq!(pointer.owner(), None);
+    assert_eq!(pointer.committed(), before_committed);
+    assert_eq!(pointer.revision().get(), before_revision.get() + 2);
+    let gate = rig.gate().unwrap();
+    assert_eq!(gate.phase, crate::catalog::codec::PHASE_NORMAL);
+    assert_eq!(gate.effective_generation, 2);
+    assert_eq!(gate.operation(), Some(*operation.as_bytes()));
+    let allocation = rig.allocation().unwrap();
+    assert_eq!(allocation.recovery_generation, 2);
+    assert!(allocation.is_empty());
+
+    // A new-generation grant starts at epoch one and installs normally.
+    let fresh = rig
+        .coord
+        .allocate_writer_grant(shard, rig.objects.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(fresh.recovery_generation(), recovery(2));
+    assert_eq!(fresh.epoch(), epoch(1));
+    let installed = rig
+        .coord
+        .install_owner(shard, fresh.grant_id(), rig.objects.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(installed.owner(), rig.new_owner(2, 1, 1, 1));
+
+    // An old-generation grant can never install again even with a numerically
+    // higher epoch than the new generation's installed epoch.
+    let old_grant = GrantId::from_parts(recovery(1), epoch(9));
+    assert_eq!(
+        rig.coord
+            .install_owner(shard, old_grant, rig.objects.as_ref())
+            .await
+            .unwrap_err(),
+        ControlError::StaleAssignment
+    );
+
+    // Publication under the reopened target generation succeeds.
+    let prepared = rig.prepare(RemoteBaseGeneration::Empty, "h1", 1).await;
+    let attempt = rig.attempt_with(
+        fresh.grant_id(),
+        rig.pointer().revision().get(),
+        RemoteBaseGeneration::Empty,
+        &prepared,
+        0xd1,
+    );
+    assert_eq!(
+        rig.publish(&default_caller(), attempt).await.unwrap(),
+        ReconcileOutcome::CommittedCurrent
+    );
+    assert_eq!(rig.pointer().recovery_generation(), recovery(2));
+    assert_eq!(rig.pointer().recovery_operation(), Some(operation));
+}
+
+#[tokio::test]
+async fn recovery_h2_authorization_and_leader_loss_never_write() {
+    let mut rig = Rig::ready("rec-h2").await;
+    let operation = recovery_pair_operation(1);
+    let gate_before = rig.gate().unwrap();
+    let revision_before = rig.etcd_image().0;
+
+    let node_principal = Principal::new("writer-node".to_owned(), ServiceRole::SearchNode);
+    assert_eq!(
+        crate::control::RecoveryAuthorization::issue(&node_principal).unwrap_err(),
+        ControlError::PermissionDenied
+    );
+
+    expire_leader(&rig.model);
+    let revision_after_expiry = rig.etcd_image().0;
+    assert!(revision_after_expiry >= revision_before);
+    assert_eq!(
+        rig.recover(operation).await.unwrap_err(),
+        ControlError::NotLeader
+    );
+    assert_eq!(rig.gate().unwrap(), gate_before);
+    assert_eq!(rig.etcd_image().0, revision_after_expiry);
+    assert_eq!(rig.pointer_bytes(), rig.pointer_bytes());
+
+    // Failover and ordinary ticks never advance the recovery generation.
+    rig.elect(2).await;
+    let _ = rig.coord.tick().await;
+    assert_eq!(rig.gate().unwrap(), gate_before);
+    assert_eq!(rig.pointer().recovery_generation(), recovery(1));
+
+    // The same exact operation resumes under the successor leader.
+    assert_eq!(
+        rig.recover(operation).await.unwrap(),
+        crate::control::RecoveryOutcome::Reopened
+    );
+    assert_eq!(rig.pointer().recovery_generation(), recovery(2));
+    assert_eq!(rig.gate().unwrap().effective_generation, 2);
+}
+
+#[tokio::test]
+async fn recovery_h3_closed_phases_reject_all_ordinary_admissions() {
+    let mut rig = Rig::ready("rec-h3").await;
+    let shard_id = shard();
+    let operation = recovery_pair_operation(1);
+    let prepared = rig.prepare(RemoteBaseGeneration::Empty, "h3", 1).await;
+    let old_attempt = rig.attempt(
+        rig.pointer().revision().get(),
+        RemoteBaseGeneration::Empty,
+        &prepared,
+    );
+
+    // Stop after the durable FENCING close by withholding the Begin CAS.
+    rig.objects.set_cas_mode(CasMode::UnknownNoApply);
+    assert_eq!(
+        rig.recover(operation).await.unwrap_err(),
+        ControlError::AmbiguousWrite
+    );
+    rig.objects.set_cas_mode(CasMode::Normal);
+    assert_eq!(
+        rig.gate().unwrap().phase,
+        crate::catalog::codec::PHASE_FENCING
+    );
+    assert_eq!(rig.pointer().state(), PointerState::Normal);
+
+    rig.elect(2).await;
+    rig.objects.reset();
+    assert_eq!(
+        rig.coord
+            .allocate_writer_grant(shard_id, rig.objects.as_ref())
+            .await
+            .unwrap_err(),
+        ControlError::InvalidAuthority
+    );
+    assert_eq!(
+        rig.coord
+            .install_owner(shard_id, grant(1), rig.objects.as_ref())
+            .await
+            .unwrap_err(),
+        ControlError::InvalidAuthority
+    );
+    assert_not_admitted(
+        rig.publish(&default_caller(), old_attempt.clone()).await,
+        AdmissionFailure::Gate,
+    );
+    assert_eq!(rig.objects.mutations(), (0, 0, 0));
+    assert_eq!(rig.pointer().state(), PointerState::Normal);
+
+    // Resume the same operation and then model the later closed phases.
+    assert_eq!(
+        rig.recover(operation).await.unwrap(),
+        crate::control::RecoveryOutcome::Reopened
+    );
+    let mut rig = Rig::ready("rec-h3b").await;
+    let shard_id = shard();
+    let operation = recovery_pair_operation(1);
+    let prepared = rig.prepare(RemoteBaseGeneration::Empty, "h3b", 1).await;
+    let initial = rig.pointer();
+    let recovering =
+        changed(initial.begin_recovery(initial.revision(), shard_id, recovery(1), operation));
+    rig.seed_pointer(&recovering);
+    let allocation = crate::catalog::codec::GrantAllocation::empty(shard_id, 2);
+    rig.seed_model_replacement(&rig.allocation_key(), &allocation.encode().unwrap());
+    for phase in [
+        crate::catalog::codec::PHASE_RECONCILING,
+        crate::catalog::codec::PHASE_FINISHING,
+    ] {
+        let gate = crate::catalog::codec::RecoveryControl::operational(
+            shard_id,
+            phase,
+            *operation.as_bytes(),
+        )
+        .unwrap();
+        rig.seed_model_replacement(&rig.recovery_key(), &gate.encode().unwrap());
+        rig.objects.reset();
+        let attempt = rig.attempt(
+            recovering.revision().get(),
+            RemoteBaseGeneration::Empty,
+            &prepared,
+        );
+        assert_eq!(
+            rig.coord
+                .allocate_writer_grant(shard_id, rig.objects.as_ref())
+                .await
+                .unwrap_err(),
+            ControlError::InvalidAuthority
+        );
+        assert_eq!(
+            rig.coord
+                .install_owner(shard_id, grant(1), rig.objects.as_ref())
+                .await
+                .unwrap_err(),
+            ControlError::InvalidAuthority
+        );
+        assert_not_admitted(
+            rig.publish(&default_caller(), attempt).await,
+            AdmissionFailure::Gate,
+        );
+        assert_eq!(rig.objects.mutations(), (0, 0, 0));
+    }
+
+    // A matching FINISHING state can still finish and reopen normally.
+    assert_eq!(
+        rig.recover(operation).await.unwrap(),
+        crate::control::RecoveryOutcome::Reopened
+    );
+    assert_eq!(rig.pointer().recovery_generation(), recovery(2));
+    let fresh = rig
+        .coord
+        .allocate_writer_grant(shard_id, rig.objects.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(fresh.recovery_generation(), recovery(2));
+    assert_eq!(fresh.epoch(), epoch(1));
+}
+
+#[tokio::test]
+async fn recovery_h4_post_barrier_verification_precedes_the_only_reset() {
+    let mut rig = Rig::ready("rec-h4").await;
+    let shard = shard();
+    let prepared = rig.prepare(RemoteBaseGeneration::Empty, "h4", 1).await;
+    let attempt = rig.attempt(
+        rig.pointer().revision().get(),
+        RemoteBaseGeneration::Empty,
+        &prepared,
+    );
+    assert_eq!(
+        rig.publish(&default_caller(), attempt).await.unwrap(),
+        ReconcileOutcome::CommittedCurrent
+    );
+    let committed = rig.pointer().committed().expect("committed generation");
+    let manifest = crate::publication::manifest_key(
+        shard,
+        generation(committed.generation().get()),
+        committed.manifest(),
+    )
+    .unwrap();
+    let manifest_bytes = rig.object(&manifest).expect("manifest bytes");
+    rig.remove_object(&manifest).await;
+    let pointer_before = rig.pointer();
+    let allocation_before = rig.allocation().unwrap();
+    let operation = recovery_pair_operation(1);
+
+    assert_eq!(
+        rig.recover(operation).await.unwrap_err(),
+        ControlError::InvalidAuthority
+    );
+    assert_eq!(
+        rig.gate().unwrap().phase,
+        crate::catalog::codec::PHASE_FENCING
+    );
+    assert_eq!(rig.pointer().state(), PointerState::Recovering);
+    assert_eq!(rig.pointer().committed(), pointer_before.committed());
+    assert_eq!(rig.pointer().recovery_generation(), recovery(2));
+    assert_eq!(rig.allocation().unwrap(), allocation_before);
+    assert_eq!(allocation_before.recovery_generation, 1);
+
+    // Restoring the immutable dependency allows the same operation to resume,
+    // preserve the descriptor and only then replace the allocation domain.
+    rig.seed_object(&manifest, &manifest_bytes);
+    assert_eq!(
+        rig.recover(operation).await.unwrap(),
+        crate::control::RecoveryOutcome::Reopened
+    );
+    assert_eq!(rig.pointer().committed(), Some(committed));
+    assert_eq!(rig.pointer().recovery_generation(), recovery(2));
+    let allocation = rig.allocation().unwrap();
+    assert_eq!(allocation.recovery_generation, 2);
+    assert!(allocation.is_empty());
+}
+
+#[tokio::test]
+async fn recovery_h5_stale_operations_conflict_after_a_later_barrier() {
+    let mut rig = Rig::ready("rec-h5").await;
+    let first = recovery_pair_operation(1);
+    let second = recovery_pair_operation(2);
+    assert_eq!(
+        rig.recover(first).await.unwrap(),
+        crate::control::RecoveryOutcome::Reopened
+    );
+    rig.objects.reset();
+    let txns = rig.connector.recovery_txn_calls();
+    assert_eq!(
+        rig.recover(first).await.unwrap(),
+        crate::control::RecoveryOutcome::AlreadyComplete
+    );
+    assert_eq!(rig.objects.mutations(), (0, 0, 0));
+    assert_eq!(rig.connector.recovery_txn_calls(), txns);
+
+    assert_eq!(
+        rig.recover(second).await.unwrap(),
+        crate::control::RecoveryOutcome::Reopened
+    );
+    let gate = rig.gate().unwrap();
+    let pointer = rig.pointer();
+    let revision = rig.etcd_image().0;
+    rig.objects.reset();
+    let txns = rig.connector.recovery_txn_calls();
+    assert_eq!(
+        rig.recover(first).await.unwrap_err(),
+        ControlError::OperationConflict
+    );
+    assert_eq!(rig.gate().unwrap(), gate);
+    assert_eq!(rig.pointer(), pointer);
+    assert_eq!(rig.etcd_image().0, revision);
+    assert_eq!(rig.connector.recovery_txn_calls(), txns);
+    assert_eq!(rig.objects.mutations(), (0, 0, 0));
+}
+
+#[tokio::test]
+async fn recovery_h6_lost_barrier_acknowledgments_reconcile_from_fresh_reads() {
+    let mut rig = Rig::ready("rec-h6").await;
+    let operation = recovery_pair_operation(1);
+    rig.objects.set_cas_mode(CasMode::UnknownAfterApply);
+    assert_eq!(
+        rig.recover(operation).await.unwrap(),
+        crate::control::RecoveryOutcome::Reopened
+    );
+    assert_eq!(rig.objects.counts().1, 2, "begin and finish each one CAS");
+    rig.objects.set_cas_mode(CasMode::Normal);
+    assert_eq!(rig.pointer().recovery_generation(), recovery(2));
+    assert_eq!(rig.pointer().state(), PointerState::Normal);
+    assert_eq!(rig.pointer().owner(), None);
+}
+
+#[tokio::test]
+async fn recovery_h7_lost_finish_acknowledgment_never_falsely_reopens() {
+    let mut rig = Rig::ready("rec-h7").await;
+    let shard = shard();
+    let operation = recovery_pair_operation(1);
+    let initial = rig.pointer();
+    let recovering =
+        changed(initial.begin_recovery(initial.revision(), shard, recovery(1), operation));
+    rig.seed_pointer(&recovering);
+    let allocation = crate::catalog::codec::GrantAllocation::empty(shard, 2);
+    rig.seed_model_replacement(&rig.allocation_key(), &allocation.encode().unwrap());
+    let finishing = crate::catalog::codec::RecoveryControl::operational(
+        shard,
+        crate::catalog::codec::PHASE_FINISHING,
+        *operation.as_bytes(),
+    )
+    .unwrap();
+    rig.seed_model_replacement(&rig.recovery_key(), &finishing.encode().unwrap());
+
+    rig.objects.set_cas_mode(CasMode::UnknownNoApply);
+    assert_eq!(
+        rig.recover(operation).await.unwrap_err(),
+        ControlError::AmbiguousWrite
+    );
+    rig.objects.set_cas_mode(CasMode::Normal);
+    assert_eq!(rig.pointer(), recovering);
+    assert_eq!(rig.gate().unwrap(), finishing);
+    assert_eq!(rig.allocation().unwrap().recovery_generation, 2);
+
+    // The uncertain invocation abandoned its local proof; a successor resumes
+    // the same durable operation from the first incomplete phase.
+    rig.elect(2).await;
+    assert_eq!(
+        rig.recover(operation).await.unwrap(),
+        crate::control::RecoveryOutcome::Reopened
+    );
+    assert_eq!(rig.pointer().recovery_generation(), recovery(2));
+    assert_eq!(rig.pointer().state(), PointerState::Normal);
+    assert_eq!(
+        rig.gate().unwrap().phase,
+        crate::catalog::codec::PHASE_NORMAL
+    );
+}
+
+#[tokio::test]
+async fn recovery_h8_competing_pointer_cas_before_begin_conflicts_then_resumes() {
+    let mut rig = Rig::ready("rec-h8").await;
+    let shard = shard();
+    let operation = recovery_pair_operation(1);
+    let key = pointer_key(shard).unwrap();
+    let limits = TransferLimits::new(512);
+    let base = rig.pointer();
+    let version = rig
+        .objects
+        .read_versioned(&key, &limits)
+        .await
+        .unwrap()
+        .version;
+    let competing_owner = rig.new_owner(1, 1, 1, 2);
+    let competing =
+        changed(base.install_owner(base.revision(), shard, recovery(1), competing_owner));
+    let competing_bytes = competing.encode().unwrap();
+    let competing_descriptor = ContentDescriptor::of(&competing_bytes);
+    let committed = base.committed();
+    let authorization = Rig::authority();
+    let verifier = rig.verifier.clone();
+    let objects = Arc::clone(&rig.objects);
+    let model = Arc::clone(&rig.model);
+    let raw = Arc::clone(&rig.raw);
+    let recovery_key = rig.recovery_key();
+    let (arrived, release) = rig.objects.arm_pre_cas();
+    let mut parked = Box::pin(rig.coord.recover_generation(
+        &authorization,
+        shard,
+        operation,
+        &verifier,
+        objects,
+    ));
+    tokio::select! {
+        result = &mut parked => panic!("completed before the Begin CAS boundary: {result:?}"),
+        arrived = arrived => arrived.expect("pre-Begin-CAS arrival"),
+    }
+    let closed = model
+        .lock()
+        .unwrap()
+        .current(&recovery_key)
+        .map(|version| crate::catalog::codec::RecoveryControl::decode(&version.value).unwrap())
+        .expect("durable FENCING gate");
+    assert_eq!(closed.phase, crate::catalog::codec::PHASE_FENCING);
+    assert_eq!(closed.operation(), Some(*operation.as_bytes()));
+    rig.objects
+        .compare_and_swap(
+            &key,
+            &version,
+            &competing_descriptor,
+            &competing_bytes,
+            &limits,
+        )
+        .await
+        .expect("competing pointer CAS applies before Begin");
+    release.send(()).expect("release Begin CAS");
+    assert_eq!(parked.await.unwrap_err(), ControlError::Conflict);
+    let observed = raw.object(&key).expect("competing pointer");
+    assert_eq!(
+        PublicationPointer::decode(&observed, shard).unwrap(),
+        competing
+    );
+
+    // A new invocation observes the winning pointer and installs the exact
+    // barrier from the same source generation.
+    assert_eq!(
+        rig.recover(operation).await.unwrap(),
+        crate::control::RecoveryOutcome::Reopened
+    );
+    let pointer = rig.pointer();
+    assert_eq!(pointer.recovery_generation(), recovery(2));
+    assert_eq!(pointer.recovery_operation(), Some(operation));
+    assert_eq!(pointer.owner(), None);
+    assert_eq!(pointer.committed(), committed);
+    assert_eq!(rig.allocation().unwrap().recovery_generation, 2);
+    assert!(rig.allocation().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn recovery_h9_wrong_shard_and_missing_pointer_fail_before_any_write() {
+    let mut rig = Rig::ready("rec-h9").await;
+    let shard = shard();
+    let operation = recovery_pair_operation(1);
+    let authorization = Rig::authority();
+    let verifier = rig.verifier.clone();
+    let foreign = RoutingTopology::new(2)
+        .unwrap()
+        .shard(cid(), id1(), 1)
+        .unwrap();
+    let gate = rig.gate().unwrap();
+    let revision = rig.etcd_image().0;
+    let txns = rig.connector.recovery_txn_calls();
+    assert!(
+        rig.coord
+            .recover_generation(
+                &authorization,
+                foreign,
+                operation,
+                &verifier,
+                Arc::clone(&rig.objects),
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(rig.gate().unwrap(), gate);
+    assert_eq!(rig.etcd_image().0, revision);
+    assert_eq!(rig.connector.recovery_txn_calls(), txns);
+    assert_eq!(rig.objects.mutations(), (0, 0, 0));
+
+    rig.remove_object(&pointer_key(shard).unwrap()).await;
+    let revision = rig.etcd_image().0;
+    assert_eq!(
+        rig.recover(operation).await.unwrap_err(),
+        ControlError::MissingAuthority
+    );
+    assert_eq!(rig.gate().unwrap(), gate);
+    assert_eq!(rig.etcd_image().0, revision);
+    assert_eq!(rig.connector.recovery_txn_calls(), txns);
+    assert_eq!(rig.objects.mutations(), (0, 0, 0));
+}
+
+#[tokio::test]
+async fn recovery_h10_old_publisher_outcome_remains_readable_without_activation() {
+    let mut rig = Rig::ready("rec-h10").await;
+    let prepared = rig.prepare(RemoteBaseGeneration::Empty, "h10", 1).await;
+    let attempt = rig.attempt(
+        rig.pointer().revision().get(),
+        RemoteBaseGeneration::Empty,
+        &prepared,
+    );
+    let intent = rig.intent(&attempt, owner_at(1, 1, 1));
+    assert_eq!(
+        rig.publish(&default_caller(), attempt).await.unwrap(),
+        ReconcileOutcome::CommittedCurrent
+    );
+    let committed = rig.pointer().committed();
+    assert_eq!(
+        rig.recover(recovery_pair_operation(1)).await.unwrap(),
+        crate::control::RecoveryOutcome::Reopened
+    );
+    let pointer_before = rig.pointer();
+    assert_eq!(pointer_before.owner(), None);
+    assert_eq!(pointer_before.committed(), committed);
+    rig.objects.reset();
+    assert_eq!(
+        rig.coord
+            .reconcile_publication(&default_caller(), &intent, rig.objects.as_ref())
+            .await
+            .unwrap(),
+        ReconcileOutcome::CommittedCurrent
+    );
+    assert_eq!(rig.pointer(), pointer_before);
+    assert_eq!(rig.objects.mutations(), (0, 0, 0));
+}
+
+#[tokio::test]
+async fn recovery_h11_cancellation_before_begin_cas_keeps_the_gate_closed() {
+    let mut rig = Rig::ready("rec-h11").await;
+    let shard = shard();
+    let operation = recovery_pair_operation(1);
+    let authorization = Rig::authority();
+    let verifier = rig.verifier.clone();
+    let objects = Arc::clone(&rig.objects);
+    let (arrived, release) = rig.objects.arm_pre_cas();
+    let mut parked = Box::pin(rig.coord.recover_generation(
+        &authorization,
+        shard,
+        operation,
+        &verifier,
+        objects,
+    ));
+    tokio::select! {
+        result = &mut parked => panic!("completed before the Begin CAS boundary: {result:?}"),
+        arrived = arrived => arrived.expect("pre-Begin-CAS arrival"),
+    }
+    // Drop the invocation before its only Begin submission. The admission gate
+    // remains closed and no pointer CAS was forwarded.
+    drop(parked);
+    drop(release);
+    assert_eq!(rig.objects.counts().1, 0);
+    assert_eq!(
+        rig.gate().unwrap().phase,
+        crate::catalog::codec::PHASE_FENCING
+    );
+    assert_eq!(rig.pointer().state(), PointerState::Normal);
+
+    rig.elect(2).await;
+    assert_eq!(
+        rig.recover(operation).await.unwrap(),
+        crate::control::RecoveryOutcome::Reopened
+    );
+    assert_eq!(rig.pointer().recovery_generation(), recovery(2));
+    assert_eq!(rig.pointer().state(), PointerState::Normal);
+}
+
+#[tokio::test]
+async fn recovery_h12_matching_begin_barrier_replays_without_a_second_cas() {
+    let mut rig = Rig::ready("rec-h12").await;
+    let shard = shard();
+    let operation = recovery_pair_operation(1);
+    let initial = rig.pointer();
+    let recovering =
+        changed(initial.begin_recovery(initial.revision(), shard, recovery(1), operation));
+    rig.seed_pointer(&recovering);
+    let fencing = crate::catalog::codec::RecoveryControl::operational(
+        shard,
+        crate::catalog::codec::PHASE_FENCING,
+        *operation.as_bytes(),
+    )
+    .unwrap();
+    rig.seed_model_replacement(&rig.recovery_key(), &fencing.encode().unwrap());
+    rig.objects.reset();
+    assert_eq!(
+        rig.recover(operation).await.unwrap(),
+        crate::control::RecoveryOutcome::Reopened
+    );
+    assert_eq!(
+        rig.objects.counts().1,
+        1,
+        "only the exact Finish CAS is submitted"
+    );
+    let pointer = rig.pointer();
+    assert_eq!(pointer.recovery_generation(), recovery(2));
+    assert_eq!(pointer.recovery_operation(), Some(operation));
+    assert_eq!(pointer.state(), PointerState::Normal);
+    assert_eq!(pointer.owner(), None);
+    assert_eq!(pointer.revision().get(), recovering.revision().get() + 1);
+    assert_eq!(rig.allocation().unwrap().recovery_generation, 2);
+    assert!(rig.allocation().unwrap().is_empty());
 }

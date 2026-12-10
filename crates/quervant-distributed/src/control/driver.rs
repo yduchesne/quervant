@@ -10,10 +10,13 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use quervant_core::remote::RemoteBaseGeneration;
+use quervant_core::remote::{RemoteBaseGeneration, RemoteGeneration};
 
-use crate::catalog::codec::{GrantAllocation, GrantRecord, RecoveryControl};
-use crate::catalog::store::{AllocationContext, grant_key};
+use crate::catalog::codec::{
+    GrantAllocation, GrantRecord, PHASE_FENCING, PHASE_FINISHING, PHASE_NORMAL, PHASE_RECONCILING,
+    RecoveryControl,
+};
+use crate::catalog::store::{AllocationContext, grant_key, recovery_key};
 use crate::catalog::{
     EntryVersion, IndexId, IndexLifecycle, LogicalShardId, OperationId, ProvisioningOperationId,
     RoutingTopology, SchemaVersion,
@@ -22,8 +25,8 @@ use crate::publication::{
     AdmissionFailure, CallerError, GrantId, InstalledOwner, MetadataError, OwnerEpoch,
     PointerState, PublicationCaller, PublicationError, PublicationIntent, PublicationPointer,
     PublicationVerifier, PublishAttempt, PublishError, ReconcileOutcome, RecoveryGeneration,
-    Transition, WriterGrant, checked_successor, create_or_confirm_intent, map_metadata,
-    map_publication, map_submitted_metadata, pointer_key, preserve_current_history,
+    RecoveryOperationId, Transition, WriterGrant, checked_successor, create_or_confirm_intent,
+    map_metadata, map_publication, map_submitted_metadata, pointer_key, preserve_current_history,
     read_authority_observation, read_persisted_intent, reconcile_attempt, verify_candidate,
 };
 use quervant_objectstore::{
@@ -33,8 +36,8 @@ use quervant_objectstore::{
 
 use super::backend::{
     Connector, ControlCompare, ControlTxn, ControlWrite, GrantTxn, LEASE_SAFETY_MARGIN,
-    LEASE_TTL_SECONDS, OPERATION_BUDGET, ProvisioningKind, await_before, check_deadline, epoch_key,
-    leader_key, live_key, state_key, term_key,
+    LEASE_TTL_SECONDS, OPERATION_BUDGET, ProvisioningKind, RecoveryKind, RecoveryTxn, await_before,
+    check_deadline, epoch_key, leader_key, live_key, state_key, term_key,
 };
 use super::codec;
 use super::etcd::{ControlEndpoints, EtcdFactory};
@@ -47,7 +50,8 @@ use super::types::{
     ControlView, CoordinatorId, CoordinatorTick, FinishOutcome, Incarnation, LeaderRecord,
     LeadershipTerm, LiveRecord, MAX_INDEXES, MAX_NODES, MAX_REPORTS, MAX_TOTAL_SHARDS,
     ManagedRecord, NodeId, NodeMode, NodeProfile, NodeTick, OwnershipInstallation, PlacementPolicy,
-    ReaderMode, ReaderReport, ReportRequest, StateRecord, StoredReport, TermRecord, VERSION_CAP,
+    ReaderMode, ReaderReport, RecoveryAuthorization, RecoveryOutcome, ReportRequest, StateRecord,
+    StoredReport, TermRecord, VERSION_CAP,
 };
 
 const CONNECT_BUDGET: Duration = Duration::from_secs(3);
@@ -367,6 +371,151 @@ fn allocation_high_epoch(allocation: &GrantAllocation) -> ControlResult<Option<O
     }
 }
 
+/// Validate the one ordinary NORMAL recovery gate for an exact generation.
+///
+/// A closed phase, a generation disagreement with the caller's pointer and
+/// allocation, an absent later-generation operation or a malformed completed
+/// pair is a definitive refusal before any ordinary write. The initial
+/// generation-1 record must have no operation; every later generation retains
+/// the exact completed operation whose target is that generation.
+fn normal_recovery_gate(
+    shard: LogicalShardId,
+    generation: RecoveryGeneration,
+    allocation: &GrantAllocation,
+    recovery: &RecoveryControl,
+) -> ControlResult<Option<RecoveryOperationId>> {
+    if recovery.cluster_id != shard.cluster()
+        || recovery.index_id != shard.index()
+        || recovery.shard != shard.shard()
+        || allocation.cluster_id != shard.cluster()
+        || allocation.index_id != shard.index()
+        || allocation.shard != shard.shard()
+        || recovery.phase != PHASE_NORMAL
+        || recovery.effective_generation != generation.get()
+        || allocation.recovery_generation != generation.get()
+    {
+        return Err(ControlError::InvalidAuthority);
+    }
+    let operation = match recovery.operation() {
+        None => {
+            if generation.get() != 1 {
+                return Err(ControlError::InvalidAuthority);
+            }
+            None
+        }
+        Some(bytes) => {
+            let operation = RecoveryOperationId::from_bytes(bytes)
+                .map_err(|_| ControlError::CorruptMetadata)?;
+            if operation.target() != generation {
+                return Err(ControlError::InvalidAuthority);
+            }
+            Some(operation)
+        }
+    };
+    Ok(operation)
+}
+
+/// Convert one unconfirmed phase transaction into its closed error.
+///
+/// A verified compare-false is a definite conflict. Failures that provably
+/// occurred before any backend submission keep their type; every outcome that
+/// may have reached the backend is an unknown write.
+fn recovery_unconfirmed(
+    outcome: ControlResult<super::store::CommitOutcome>,
+) -> ControlResult<RecoveryOutcome> {
+    match outcome {
+        Ok(super::store::CommitOutcome::Conflict) | Err(ControlError::Conflict) => {
+            Err(ControlError::Conflict)
+        }
+        Err(
+            error @ (ControlError::InvalidInput
+            | ControlError::LimitExceeded
+            | ControlError::CorruptMetadata
+            | ControlError::Deadline
+            | ControlError::PermissionDenied),
+        ) => Err(error),
+        _ => Err(ControlError::AmbiguousWrite),
+    }
+}
+
+/// Map one control-record encode failure from an already validated value.
+fn map_recovery_encode(error: crate::catalog::CatalogError) -> ControlError {
+    match error {
+        crate::catalog::CatalogError::LimitExceeded => ControlError::LimitExceeded,
+        _ => ControlError::CorruptMetadata,
+    }
+}
+
+/// Map one authoritative QPUB observation failure to the control failure set.
+fn map_recovery_metadata(error: MetadataError) -> ControlError {
+    match error {
+        MetadataError::Deadline => ControlError::Deadline,
+        MetadataError::Unavailable(_) => ControlError::Unavailable,
+        MetadataError::OutcomeUnknown(_) => ControlError::AmbiguousWrite,
+        MetadataError::MissingAuthority | MetadataError::MissingMetadata => {
+            ControlError::MissingAuthority
+        }
+        MetadataError::UnsupportedStore => ControlError::Unavailable,
+        _ => ControlError::InvalidAuthority,
+    }
+}
+
+/// Map one candidate-verification failure during post-barrier reconciliation.
+fn map_recovery_publish(error: PublishError) -> ControlError {
+    match error {
+        PublishError::Deadline => ControlError::Deadline,
+        PublishError::Unavailable => ControlError::Unavailable,
+        PublishError::OutcomeUnknown => ControlError::AmbiguousWrite,
+        _ => ControlError::InvalidAuthority,
+    }
+}
+
+/// Build one exact fenced recovery-phase transaction.
+fn build_recovery_txn(
+    snapshot: &Snapshot,
+    context: &AllocationContext,
+    shard: LogicalShardId,
+    kind: RecoveryKind,
+    gate: &RecoveryControl,
+    allocation: Option<&GrantAllocation>,
+) -> ControlResult<RecoveryTxn> {
+    let mut compares = snapshot.provisioning_guards()?;
+    for pair in [
+        &context.provisioning_pair,
+        &context.allocation_pair,
+        &context.recovery_pair,
+    ] {
+        compares.push(ControlCompare::ModRevisionEq(
+            pair.key.clone(),
+            pair.mod_revision,
+        ));
+        compares.push(ControlCompare::ValueEq(
+            pair.key.clone(),
+            pair.value.clone(),
+        ));
+    }
+    let mut writes = vec![ControlWrite::Put {
+        key: recovery_key(shard),
+        value: gate.encode().map_err(map_recovery_encode)?,
+        lease: None,
+    }];
+    if let Some(allocation) = allocation {
+        writes.push(ControlWrite::Put {
+            key: grant_key(shard),
+            value: allocation.encode().map_err(map_recovery_encode)?,
+            lease: None,
+        });
+    }
+    let spec = RecoveryTxn {
+        kind,
+        shard,
+        compares,
+        writes,
+    };
+    spec.validate()?;
+    Ok(spec)
+}
+
 /// Convert and validate one persisted numeric grant through current newtypes.
 fn stored_writer_grant(
     shard: LogicalShardId,
@@ -528,6 +677,7 @@ struct PublicationAdmission {
     schema_version: SchemaVersion,
     schema_sha: [u8; 32],
     routing: RoutingTopology,
+    gate_operation: Option<RecoveryOperationId>,
 }
 
 /// Admit the exact publication request against one fresh pinned anchor.
@@ -545,12 +695,13 @@ fn publication_admission(
     attempt: &PublishAttempt,
     caller: &PublicationCaller,
 ) -> Result<PublicationAdmission, PublishError> {
-    let owner = installation_owner(
+    let (owner, gate_operation) = installation_owner(
         snapshot,
         context,
         shard,
         attempt.grant_id(),
         attempt.recovery_generation(),
+        None,
     )
     .map_err(map_admission)?;
     // `catalog_current` admits every placement lifecycle; publication only
@@ -572,6 +723,7 @@ fn publication_admission(
         schema_version: context.binding.schema_version,
         schema_sha: context.binding.schema_sha,
         routing: context.binding.routing,
+        gate_operation,
     })
 }
 
@@ -615,13 +767,12 @@ fn installation_owner(
     shard: LogicalShardId,
     grant_id: GrantId,
     generation: RecoveryGeneration,
-) -> ControlResult<InstalledOwner> {
-    // The pointer and both durable domains are scoped to one recovery
-    // generation. D04-H owns every noninitial gate; this operation admits only
-    // the exact unleased generation-1 NORMAL record.
-    if context.allocation.recovery_generation != generation.get()
-        || context.recovery.effective_generation != generation.get()
-        || context.recovery != RecoveryControl::initial(shard)
+    pointer_operation: Option<RecoveryOperationId>,
+) -> ControlResult<(InstalledOwner, Option<RecoveryOperationId>)> {
+    let gate_operation =
+        normal_recovery_gate(shard, generation, &context.allocation, &context.recovery)?;
+    if let Some(pointer_operation) = pointer_operation
+        && gate_operation != Some(pointer_operation)
     {
         return Err(ControlError::InvalidAuthority);
     }
@@ -687,6 +838,7 @@ fn installation_owner(
         latest.grant_id(),
         generation,
     )
+    .map(|owner| (owner, gate_operation))
     .map_err(|_| ControlError::CorruptMetadata)
 }
 
@@ -1740,9 +1892,7 @@ impl<C: Connector> CoordinatorDriver<C> {
             .map_err(map_object_error)?;
         let pointer = PublicationPointer::decode(&bytes, shard)
             .map_err(|_| ControlError::InvalidAuthority)?;
-        // D04-H owns every other generation. A recovering/closed pointer or a
-        // future recovery generation is inadmissible without a write.
-        if pointer.state() != PointerState::Normal || pointer.recovery_generation().get() != 1 {
+        if pointer.state() != PointerState::Normal {
             return Err(ControlError::InvalidAuthority);
         }
         let generation = pointer.recovery_generation();
@@ -1752,9 +1902,9 @@ impl<C: Connector> CoordinatorDriver<C> {
             .prepare_admin(session, deadline, Some(shard.index()), None)
             .await?;
         let context = store.allocation_context(deadline, &snapshot, shard).await?;
-        if context.allocation.recovery_generation != generation.get()
-            || context.recovery.effective_generation != generation.get()
-        {
+        let gate_operation =
+            normal_recovery_gate(shard, generation, &context.allocation, &context.recovery)?;
+        if gate_operation != pointer.recovery_operation() {
             return Err(ControlError::InvalidAuthority);
         }
 
@@ -2156,14 +2306,19 @@ impl<C: Connector> CoordinatorDriver<C> {
         let (pointer, version) =
             read_authority_pointer(objects, &key, shard, &limits, deadline).await?;
         let generation = pointer.recovery_generation();
-        // D04-H owns every other generation. A recovering/closed pointer or a
-        // future recovery generation is inadmissible without a write.
-        if pointer.state() != PointerState::Normal || generation.get() != 1 {
+        if pointer.state() != PointerState::Normal {
             return Err(ControlError::InvalidAuthority);
         }
 
         let proposed = self
-            .installation_admission(session, shard, grant_id, generation, deadline)
+            .installation_admission(
+                session,
+                shard,
+                grant_id,
+                generation,
+                pointer.recovery_operation(),
+                deadline,
+            )
             .await?;
 
         // Cross-store floor and equal-epoch consistency with any installed
@@ -2247,6 +2402,7 @@ impl<C: Connector> CoordinatorDriver<C> {
         shard: LogicalShardId,
         grant_id: GrantId,
         generation: RecoveryGeneration,
+        pointer_operation: Option<RecoveryOperationId>,
         deadline: Instant,
     ) -> ControlResult<InstalledOwner> {
         let deadline = bounded(deadline, session.valid_until);
@@ -2257,7 +2413,15 @@ impl<C: Connector> CoordinatorDriver<C> {
             .prepare_admin(session, deadline, Some(shard.index()), None)
             .await?;
         let context = store.allocation_context(deadline, &snapshot, shard).await?;
-        installation_owner(&snapshot, &context, shard, grant_id, generation)
+        installation_owner(
+            &snapshot,
+            &context,
+            shard,
+            grant_id,
+            generation,
+            pointer_operation,
+        )
+        .map(|(owner, _)| owner)
     }
 
     /// One bounded read-only reconciliation after a submitted replacement.
@@ -2366,9 +2530,561 @@ impl<C: Connector> CoordinatorDriver<C> {
             attempt.shard,
             attempt.grant_id,
             attempt.generation,
+            attempt.base.recovery_operation(),
             deadline,
         )
         .await
+    }
+
+    // -- privileged recovery-generation barriers (D04-H) -------------------
+
+    /// Advance one shard through the privileged recovery protocol.
+    ///
+    /// The authorization value proves an already-authenticated
+    /// `PublicationAuthority` principal; this handle must additionally hold the
+    /// current leader session. One invocation resumes at the first incomplete
+    /// durable phase and may close admission, install the exact Begin barrier,
+    /// verify the post-barrier core generation, reset the existing allocation
+    /// domain, finish the barrier and reopen admission. Every phase transition
+    /// is one fenced etcd transaction against exact observed values and
+    /// revisions; every pointer change is at most one exact-token CAS. A lost
+    /// acknowledgment or unavailable follow-up is `AmbiguousWrite` unless fresh
+    /// reads establish the exact authorized state. No path repairs missing
+    /// metadata, deletes a record, refreshes a token for a second CAS or
+    /// reconstructs QPUB from etcd.
+    pub async fn recover_generation<S: ConditionalObjectStore + 'static>(
+        &mut self,
+        authorization: &RecoveryAuthorization,
+        shard: LogicalShardId,
+        operation: RecoveryOperationId,
+        verifier: &PublicationVerifier,
+        objects: Arc<S>,
+    ) -> ControlResult<RecoveryOutcome> {
+        let _ = authorization;
+        let deadline = operation_deadline()?;
+        let Some(session) = self.session.take() else {
+            return Err(ControlError::NotLeader);
+        };
+        let result = self
+            .recover_generation_inner(&session, shard, operation, verifier, &objects, deadline)
+            .await;
+        self.finish_recovery_typed(session, deadline, result).await
+    }
+
+    async fn recover_generation_inner<S: ConditionalObjectStore + 'static>(
+        &self,
+        session: &CoordinatorSession,
+        shard: LogicalShardId,
+        operation: RecoveryOperationId,
+        verifier: &PublicationVerifier,
+        objects: &Arc<S>,
+        deadline: Instant,
+    ) -> ControlResult<RecoveryOutcome> {
+        let bound = bounded(deadline, session.valid_until);
+        if Instant::now() >= session.valid_until {
+            return Err(ControlError::NotLeader);
+        }
+        for _ in 0..6 {
+            check_deadline(bound)?;
+            let (mut store, snapshot) = self
+                .prepare_admin(session, bound, Some(shard.index()), None)
+                .await?;
+            let context = store.allocation_context(bound, &snapshot, shard).await?;
+            match context.recovery.phase {
+                PHASE_NORMAL => {
+                    let current = context
+                        .recovery
+                        .operation()
+                        .map(RecoveryOperationId::from_bytes)
+                        .transpose()
+                        .map_err(|_| ControlError::CorruptMetadata)?;
+                    if let Some(current) = current {
+                        if current == operation {
+                            let observed =
+                                read_authority_observation(objects.as_ref(), shard, bound)
+                                    .await
+                                    .map_err(map_recovery_metadata)?;
+                            let pointer = observed.pointer();
+                            if pointer.state() == PointerState::Normal
+                                && pointer.recovery_generation() == operation.target()
+                                && pointer.recovery_operation() == Some(operation)
+                                && pointer.owner().is_none()
+                                && context.allocation.recovery_generation
+                                    == operation.target().get()
+                                && context.allocation.is_empty()
+                            {
+                                return Ok(RecoveryOutcome::AlreadyComplete);
+                            }
+                            return Err(ControlError::InvalidAuthority);
+                        }
+                        if operation.source() != current.target()
+                            || operation.source().get() != context.recovery.effective_generation
+                        {
+                            return Err(ControlError::OperationConflict);
+                        }
+                    } else if operation.source().get() != 1
+                        || context.recovery.effective_generation != 1
+                    {
+                        return Err(ControlError::OperationConflict);
+                    }
+
+                    // Read the validated NORMAL source pointer before closing
+                    // admission. A publication may still win immediately after
+                    // this read; Begin then observes it afresh.
+                    let observed = read_authority_observation(objects.as_ref(), shard, bound)
+                        .await
+                        .map_err(map_recovery_metadata)?;
+                    let pointer = observed.pointer();
+                    if pointer.state() != PointerState::Normal
+                        || pointer.recovery_generation() != operation.source()
+                        || pointer.recovery_operation() != current
+                        || context.allocation.recovery_generation != operation.source().get()
+                    {
+                        return Err(ControlError::InvalidAuthority);
+                    }
+
+                    let fencing =
+                        RecoveryControl::operational(shard, PHASE_FENCING, *operation.as_bytes())
+                            .map_err(map_recovery_encode)?;
+                    let source_allocation = context.allocation.clone();
+                    let spec = build_recovery_txn(
+                        &snapshot,
+                        &context,
+                        shard,
+                        RecoveryKind::Close,
+                        &fencing,
+                        None,
+                    )?;
+                    let outcome = store.submit_recovery(bound, spec, snapshot.revision).await;
+                    let confirmed = self
+                        .recovery_confirmed(session, shard, bound, |context| {
+                            context.recovery == fencing && context.allocation == source_allocation
+                        })
+                        .await;
+                    match confirmed {
+                        Ok(true) => continue,
+                        Ok(false) | Err(_) => return recovery_unconfirmed(outcome),
+                    }
+                }
+                PHASE_FENCING => {
+                    let gate_operation = context
+                        .recovery
+                        .operation()
+                        .map(RecoveryOperationId::from_bytes)
+                        .transpose()
+                        .map_err(|_| ControlError::CorruptMetadata)?;
+                    if gate_operation != Some(operation) {
+                        return Err(ControlError::OperationConflict);
+                    }
+                    if context.allocation.recovery_generation != operation.source().get() {
+                        return Err(ControlError::InvalidAuthority);
+                    }
+
+                    let observed = read_authority_observation(objects.as_ref(), shard, bound)
+                        .await
+                        .map_err(map_recovery_metadata)?;
+                    let pointer = observed.pointer();
+                    let already = pointer.state() == PointerState::Recovering
+                        && pointer.recovery_generation() == operation.target()
+                        && pointer.recovery_operation() == Some(operation)
+                        && pointer.owner().is_none();
+                    if !already {
+                        if pointer.state() != PointerState::Normal
+                            || pointer.recovery_generation() != operation.source()
+                        {
+                            return Err(ControlError::InvalidAuthority);
+                        }
+                        let successor = match pointer
+                            .begin_recovery(
+                                pointer.revision(),
+                                shard,
+                                operation.source(),
+                                operation,
+                            )
+                            .map_err(map_publication_installation)?
+                        {
+                            Transition::Changed(pointer) => pointer,
+                            Transition::Unchanged => {
+                                return Err(ControlError::InvalidAuthority);
+                            }
+                        };
+                        let bytes = successor.encode().map_err(map_publication_encode)?;
+                        let descriptor = ContentDescriptor::of(&bytes);
+                        let key = pointer_key(shard).map_err(|_| ControlError::InvalidAuthority)?;
+                        let limits = TransferLimits::new(POINTER_READ_LIMIT_BYTES);
+                        check_deadline(bound)?;
+                        let attempted = await_before(
+                            bound,
+                            objects.compare_and_swap(
+                                &key,
+                                observed.version(),
+                                &descriptor,
+                                &bytes,
+                                &limits,
+                            ),
+                        )
+                        .await;
+                        let outcome = match attempted {
+                            Ok(Ok(())) => CasOutcome::Applied,
+                            Ok(Err(ConditionalWriteError::Conflict)) => CasOutcome::Conflict,
+                            Ok(Err(ConditionalWriteError::Rejected(error))) => {
+                                return Err(map_object_error(error));
+                            }
+                            Ok(Err(ConditionalWriteError::OutcomeUnknown(_))) => {
+                                CasOutcome::Unknown
+                            }
+                            Err(_) => CasOutcome::Unknown,
+                        };
+                        let confirmed = read_authority_observation(objects.as_ref(), shard, bound)
+                            .await
+                            .map_err(|_| ControlError::AmbiguousWrite)?;
+                        let confirmed_pointer = confirmed.pointer();
+                        let exact = confirmed_pointer.state() == PointerState::Recovering
+                            && confirmed_pointer.recovery_generation() == operation.target()
+                            && confirmed_pointer.recovery_operation() == Some(operation)
+                            && confirmed_pointer.owner().is_none();
+                        if !exact {
+                            return match outcome {
+                                CasOutcome::Conflict => Err(ControlError::Conflict),
+                                CasOutcome::Applied | CasOutcome::Unknown => {
+                                    Err(ControlError::AmbiguousWrite)
+                                }
+                            };
+                        }
+                    }
+
+                    // Re-pin the gate/allocation and verify the post-barrier
+                    // committed generation through core before any reset.
+                    let (mut verify_store, verify_snapshot) = self
+                        .prepare_admin(session, bound, Some(shard.index()), None)
+                        .await?;
+                    let verify_context = verify_store
+                        .allocation_context(bound, &verify_snapshot, shard)
+                        .await?;
+                    if verify_context.recovery != context.recovery
+                        || verify_context.allocation != context.allocation
+                    {
+                        return Err(ControlError::Conflict);
+                    }
+                    let observed = read_authority_observation(objects.as_ref(), shard, bound)
+                        .await
+                        .map_err(map_recovery_metadata)?;
+                    let pointer = observed.pointer();
+                    if pointer.state() != PointerState::Recovering
+                        || pointer.recovery_generation() != operation.target()
+                        || pointer.recovery_operation() != Some(operation)
+                        || pointer.owner().is_some()
+                    {
+                        return Err(ControlError::InvalidAuthority);
+                    }
+                    if let Some(committed) = pointer.committed() {
+                        let descriptor = verify_store
+                            .pinned_schema(
+                                bound,
+                                &verify_snapshot,
+                                shard.index(),
+                                verify_context.binding.schema_version,
+                            )
+                            .await?;
+                        if descriptor.is_empty()
+                            || descriptor.sha() != &verify_context.binding.schema_sha
+                        {
+                            return Err(ControlError::InvalidAuthority);
+                        }
+                        let schema = descriptor
+                            .to_schema()
+                            .map_err(|_| ControlError::InvalidAuthority)?;
+                        let remote = RemoteGeneration::new(
+                            committed.generation().get(),
+                            committed.manifest(),
+                        )
+                        .map_err(|_| ControlError::InvalidAuthority)?;
+                        verify_candidate(verifier, Arc::clone(objects), shard, schema, remote)
+                            .await
+                            .map_err(map_recovery_publish)?;
+                    }
+                    let recheck = read_authority_observation(objects.as_ref(), shard, bound)
+                        .await
+                        .map_err(map_recovery_metadata)?;
+                    let recheck_pointer = recheck.pointer();
+                    if recheck_pointer.state() != PointerState::Recovering
+                        || recheck_pointer.recovery_generation() != operation.target()
+                        || recheck_pointer.recovery_operation() != Some(operation)
+                        || recheck_pointer.owner().is_some()
+                        || recheck_pointer.committed() != pointer.committed()
+                    {
+                        return Err(ControlError::AmbiguousWrite);
+                    }
+
+                    let target_gate = RecoveryControl::operational(
+                        shard,
+                        PHASE_RECONCILING,
+                        *operation.as_bytes(),
+                    )
+                    .map_err(map_recovery_encode)?;
+                    let target_allocation = GrantAllocation::empty(shard, operation.target().get());
+                    let spec = build_recovery_txn(
+                        &verify_snapshot,
+                        &verify_context,
+                        shard,
+                        RecoveryKind::Reconcile,
+                        &target_gate,
+                        Some(&target_allocation),
+                    )?;
+                    let outcome = verify_store
+                        .submit_recovery(bound, spec, verify_snapshot.revision)
+                        .await;
+                    let confirmed = self
+                        .recovery_confirmed(session, shard, bound, |confirm| {
+                            confirm.recovery == target_gate
+                                && confirm.allocation == target_allocation
+                        })
+                        .await;
+                    match confirmed {
+                        Ok(true) => continue,
+                        Ok(false) | Err(_) => return recovery_unconfirmed(outcome),
+                    }
+                }
+                PHASE_RECONCILING => {
+                    let gate_operation = context
+                        .recovery
+                        .operation()
+                        .map(RecoveryOperationId::from_bytes)
+                        .transpose()
+                        .map_err(|_| ControlError::CorruptMetadata)?;
+                    if gate_operation != Some(operation)
+                        || context.recovery.effective_generation != operation.target().get()
+                        || context.allocation.recovery_generation != operation.target().get()
+                        || !context.allocation.is_empty()
+                    {
+                        return Err(ControlError::InvalidAuthority);
+                    }
+                    let finishing =
+                        RecoveryControl::operational(shard, PHASE_FINISHING, *operation.as_bytes())
+                            .map_err(map_recovery_encode)?;
+                    let spec = build_recovery_txn(
+                        &snapshot,
+                        &context,
+                        shard,
+                        RecoveryKind::Finishing,
+                        &finishing,
+                        None,
+                    )?;
+                    let outcome = store.submit_recovery(bound, spec, snapshot.revision).await;
+                    let confirmed = self
+                        .recovery_confirmed(session, shard, bound, |confirm| {
+                            confirm.recovery == finishing
+                                && confirm.allocation.recovery_generation
+                                    == operation.target().get()
+                                && confirm.allocation.is_empty()
+                        })
+                        .await;
+                    match confirmed {
+                        Ok(true) => continue,
+                        Ok(false) | Err(_) => return recovery_unconfirmed(outcome),
+                    }
+                }
+                PHASE_FINISHING => {
+                    let gate_operation = context
+                        .recovery
+                        .operation()
+                        .map(RecoveryOperationId::from_bytes)
+                        .transpose()
+                        .map_err(|_| ControlError::CorruptMetadata)?;
+                    if gate_operation != Some(operation)
+                        || context.recovery.effective_generation != operation.target().get()
+                        || context.allocation.recovery_generation != operation.target().get()
+                        || !context.allocation.is_empty()
+                    {
+                        return Err(ControlError::InvalidAuthority);
+                    }
+
+                    let observed = read_authority_observation(objects.as_ref(), shard, bound)
+                        .await
+                        .map_err(map_recovery_metadata)?;
+                    let pointer = observed.pointer();
+                    let already = pointer.state() == PointerState::Normal
+                        && pointer.recovery_generation() == operation.target()
+                        && pointer.recovery_operation() == Some(operation)
+                        && pointer.owner().is_none();
+                    if !already {
+                        if pointer.state() != PointerState::Recovering
+                            || pointer.recovery_generation() != operation.target()
+                            || pointer.recovery_operation() != Some(operation)
+                            || pointer.owner().is_some()
+                        {
+                            return Err(ControlError::InvalidAuthority);
+                        }
+                        let successor = match pointer
+                            .finish_recovery(pointer.revision(), shard, operation)
+                            .map_err(map_publication_installation)?
+                        {
+                            Transition::Changed(pointer) => pointer,
+                            Transition::Unchanged => {
+                                return Err(ControlError::InvalidAuthority);
+                            }
+                        };
+                        let bytes = successor.encode().map_err(map_publication_encode)?;
+                        let descriptor = ContentDescriptor::of(&bytes);
+                        let key = pointer_key(shard).map_err(|_| ControlError::InvalidAuthority)?;
+                        let limits = TransferLimits::new(POINTER_READ_LIMIT_BYTES);
+                        check_deadline(bound)?;
+                        let attempted = await_before(
+                            bound,
+                            objects.compare_and_swap(
+                                &key,
+                                observed.version(),
+                                &descriptor,
+                                &bytes,
+                                &limits,
+                            ),
+                        )
+                        .await;
+                        let outcome = match attempted {
+                            Ok(Ok(())) => CasOutcome::Applied,
+                            Ok(Err(ConditionalWriteError::Conflict)) => CasOutcome::Conflict,
+                            Ok(Err(ConditionalWriteError::Rejected(error))) => {
+                                return Err(map_object_error(error));
+                            }
+                            Ok(Err(ConditionalWriteError::OutcomeUnknown(_))) => {
+                                CasOutcome::Unknown
+                            }
+                            Err(_) => CasOutcome::Unknown,
+                        };
+                        let confirmed = read_authority_observation(objects.as_ref(), shard, bound)
+                            .await
+                            .map_err(|_| ControlError::AmbiguousWrite)?;
+                        let confirmed_pointer = confirmed.pointer();
+                        let exact = confirmed_pointer.state() == PointerState::Normal
+                            && confirmed_pointer.recovery_generation() == operation.target()
+                            && confirmed_pointer.recovery_operation() == Some(operation)
+                            && confirmed_pointer.owner().is_none()
+                            && confirmed_pointer.committed() == pointer.committed();
+                        if !exact {
+                            return match outcome {
+                                CasOutcome::Conflict => Err(ControlError::Conflict),
+                                CasOutcome::Applied | CasOutcome::Unknown => {
+                                    Err(ControlError::AmbiguousWrite)
+                                }
+                            };
+                        }
+                    }
+
+                    // Reopening is a separate fenced etcd transaction after a
+                    // fresh confirmed NORMAL pointer and target empty domain.
+                    let (mut reopen_store, reopen_snapshot) = self
+                        .prepare_admin(session, bound, Some(shard.index()), None)
+                        .await?;
+                    let reopen_context = reopen_store
+                        .allocation_context(bound, &reopen_snapshot, shard)
+                        .await?;
+                    if reopen_context.recovery.phase != PHASE_FINISHING
+                        || reopen_context.recovery.operation() != Some(*operation.as_bytes())
+                        || reopen_context.allocation.recovery_generation != operation.target().get()
+                        || !reopen_context.allocation.is_empty()
+                    {
+                        return Err(ControlError::Conflict);
+                    }
+                    let reopened =
+                        RecoveryControl::operational(shard, PHASE_NORMAL, *operation.as_bytes())
+                            .map_err(map_recovery_encode)?;
+                    let fresh = read_authority_observation(objects.as_ref(), shard, bound)
+                        .await
+                        .map_err(map_recovery_metadata)?;
+                    let fresh_pointer = fresh.pointer();
+                    if fresh_pointer.state() != PointerState::Normal
+                        || fresh_pointer.recovery_generation() != operation.target()
+                        || fresh_pointer.recovery_operation() != Some(operation)
+                        || fresh_pointer.owner().is_some()
+                    {
+                        return Err(ControlError::InvalidAuthority);
+                    }
+                    let spec = build_recovery_txn(
+                        &reopen_snapshot,
+                        &reopen_context,
+                        shard,
+                        RecoveryKind::Reopen,
+                        &reopened,
+                        None,
+                    )?;
+                    let outcome = reopen_store
+                        .submit_recovery(bound, spec, reopen_snapshot.revision)
+                        .await;
+                    let confirmed = self
+                        .recovery_confirmed(session, shard, bound, |confirm| {
+                            confirm.recovery == reopened
+                                && confirm.allocation.recovery_generation
+                                    == operation.target().get()
+                                && confirm.allocation.is_empty()
+                        })
+                        .await;
+                    match confirmed {
+                        Ok(true) => return Ok(RecoveryOutcome::Reopened),
+                        Ok(false) | Err(_) => return recovery_unconfirmed(outcome),
+                    }
+                }
+                _ => return Err(ControlError::InvalidAuthority),
+            }
+        }
+        Err(ControlError::AmbiguousWrite)
+    }
+
+    /// Re-read the exact gate/allocation context through one fresh pinned
+    /// snapshot. A transport failure is reported as uncertain to the caller.
+    async fn recovery_confirmed<F>(
+        &self,
+        session: &CoordinatorSession,
+        shard: LogicalShardId,
+        deadline: Instant,
+        predicate: F,
+    ) -> ControlResult<bool>
+    where
+        F: Fn(&AllocationContext) -> bool,
+    {
+        let bound = bounded(deadline, session.valid_until);
+        let (mut store, snapshot) = self
+            .prepare_admin(session, bound, Some(shard.index()), None)
+            .await?;
+        let context = store.allocation_context(bound, &snapshot, shard).await?;
+        Ok(predicate(&context))
+    }
+
+    /// Restore or abandon the leader session after a recovery invocation.
+    async fn finish_recovery_typed(
+        &mut self,
+        session: CoordinatorSession,
+        deadline: Instant,
+        result: ControlResult<RecoveryOutcome>,
+    ) -> ControlResult<RecoveryOutcome> {
+        let bound = bounded(deadline, session.valid_until);
+        match result {
+            Ok(value) => {
+                if Instant::now() >= bound {
+                    self.maybe_rotate(ControlError::AmbiguousWrite);
+                    return Err(ControlError::AmbiguousWrite);
+                }
+                self.session = Some(session);
+                Ok(value)
+            }
+            Err(error) if keep_allocation(error) => {
+                if Instant::now() >= bound {
+                    return Err(error);
+                }
+                self.session = Some(session);
+                Err(error)
+            }
+            Err(ControlError::Conflict) => {
+                if self.still_leader(&session, deadline).await {
+                    self.session = Some(session);
+                }
+                Err(ControlError::Conflict)
+            }
+            Err(error) => {
+                emit_lost(error);
+                self.maybe_rotate(error);
+                Err(error)
+            }
+        }
     }
 
     // -- authorized generation publication (D04-G2) ------------------------
@@ -2460,6 +3176,7 @@ impl<C: Connector> CoordinatorDriver<C> {
         let pointer = observation.pointer();
         if pointer.state() != PointerState::Normal
             || pointer.recovery_generation() != attempt.recovery_generation()
+            || pointer.recovery_operation() != admission.gate_operation
         {
             return Err(PublishError::NotAdmitted(AdmissionFailure::Gate));
         }
@@ -3664,6 +4381,28 @@ impl Coordinator {
     ) -> Result<ReconcileOutcome, PublishError> {
         self.driver
             .publish_generation(caller, attempt, verifier, objects)
+            .await
+    }
+
+    /// Advance one shard through the privileged recovery-generation protocol.
+    ///
+    /// Only a crate-issued [`RecoveryAuthorization`] for an authenticated
+    /// `PublicationAuthority` principal plus this Coordinator's live leader
+    /// session can invoke it. The operation resumes at the first incomplete
+    /// durable phase, may close ordinary admission, install the exact Begin
+    /// barrier, verify the post-barrier core generation, reset the existing
+    /// allocation domain, finish the barrier and reopen admission, and never
+    /// reconstructs or deletes the authoritative pointer.
+    pub async fn recover_generation<S: ConditionalObjectStore + 'static>(
+        &mut self,
+        authorization: &RecoveryAuthorization,
+        shard: LogicalShardId,
+        operation: RecoveryOperationId,
+        verifier: &PublicationVerifier,
+        objects: Arc<S>,
+    ) -> ControlResult<RecoveryOutcome> {
+        self.driver
+            .recover_generation(authorization, shard, operation, verifier, objects)
             .await
     }
 

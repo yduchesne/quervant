@@ -9,8 +9,8 @@ use std::time::Duration;
 use quervant_core::contract::schema::Schema;
 
 use super::codec::{
-    GrantAllocation, IndexRecord, MetaRecord, NameRecord, ProvisioningRecord, ReceiptRecord,
-    RecoveryControl, SchemaRecord, sha256,
+    GrantAllocation, INITIAL_RECOVERY_GENERATION, IndexRecord, MetaRecord, NameRecord,
+    ProvisioningRecord, ReceiptRecord, RecoveryControl, SchemaRecord, sha256,
 };
 use super::kv::{
     CompareSpec, Kv, KvFailure, KvPair, RangeReply, RangeSpec, TxnReply, TxnSpec, WriteSpec,
@@ -1925,10 +1925,13 @@ impl<K: Kv + Send> Catalog<K> {
 
     /// Read and validate one exact domain record at the pinned revision.
     ///
-    /// Grant-allocation admission is intentionally narrow: the initial empty
-    /// value is immutable (version 1, create == mod), while a populated value
-    /// is only accepted for a confirmed `Provisioned` replay at a durable,
-    /// positive version above 1 with a strictly newer modification revision.
+    /// The generation-1 empty allocation value and the exact generation-1
+    /// `NORMAL` recovery gate remain immutable. A `Provisioned` shard may also
+    /// carry a populated grant, a generation-above-one empty allocation reset or
+    /// a valid operational gate, each only at a durable replacement revision.
+    /// Provisioning paths pass both replacement flags as `false`, so they can
+    /// never create or accept a later-generation reset or closed gate.
+    #[allow(clippy::too_many_arguments)]
     async fn read_domain(
         &mut self,
         deadline: tokio::time::Instant,
@@ -1937,6 +1940,7 @@ impl<K: Kv + Send> Catalog<K> {
         expected: LogicalShardId,
         kind: DomainKind,
         allow_populated_grant: bool,
+        allow_operational_recovery: bool,
     ) -> CatalogResult<Option<KvPair>> {
         let Some(pair) = self.read_exact(deadline, key, Some(revision)).await? else {
             return Ok(None);
@@ -1944,6 +1948,7 @@ impl<K: Kv + Send> Catalog<K> {
         if pair.lease != 0 || pair.version <= 0 || pair.mod_revision < pair.create_revision {
             return Err(CatalogError::CorruptMetadata);
         }
+        let replacement = pair.version >= 2 && pair.mod_revision > pair.create_revision;
         match kind {
             DomainKind::Grant => {
                 let record = GrantAllocation::decode(&pair.value)?;
@@ -1954,21 +1959,26 @@ impl<K: Kv + Send> Catalog<K> {
                     return Err(CatalogError::CorruptMetadata);
                 }
                 if record.is_empty() {
-                    require_immutable_pair(&pair)?;
-                } else if !allow_populated_grant
-                    || pair.version < 2
-                    || pair.mod_revision <= pair.create_revision
-                {
+                    if record.recovery_generation == INITIAL_RECOVERY_GENERATION {
+                        require_immutable_pair(&pair)?;
+                    } else if !allow_operational_recovery || !replacement {
+                        return Err(CatalogError::CorruptMetadata);
+                    }
+                } else if !allow_populated_grant || !replacement {
                     return Err(CatalogError::CorruptMetadata);
                 }
             }
             DomainKind::Recovery => {
-                require_immutable_pair(&pair)?;
                 let record = RecoveryControl::decode(&pair.value)?;
                 if record.cluster_id != expected.cluster()
                     || record.index_id != expected.index()
                     || record.shard != expected.shard()
                 {
+                    return Err(CatalogError::CorruptMetadata);
+                }
+                if record == RecoveryControl::initial(expected) {
+                    require_immutable_pair(&pair)?;
+                } else if !allow_operational_recovery || !replacement {
                     return Err(CatalogError::CorruptMetadata);
                 }
             }
@@ -2024,6 +2034,7 @@ impl<K: Kv + Send> Catalog<K> {
                 shard,
                 DomainKind::Grant,
                 true,
+                true,
             )
             .await?
         else {
@@ -2039,6 +2050,7 @@ impl<K: Kv + Send> Catalog<K> {
                 shard,
                 DomainKind::Recovery,
                 false,
+                true,
             )
             .await?
         else {
@@ -2251,6 +2263,7 @@ impl<K: Kv + Send> Catalog<K> {
                 logical,
                 DomainKind::Grant,
                 loaded.record.lifecycle == IndexLifecycle::Provisioned,
+                loaded.record.lifecycle == IndexLifecycle::Provisioned,
             )
             .await?;
         let recovery = self
@@ -2261,6 +2274,7 @@ impl<K: Kv + Send> Catalog<K> {
                 logical,
                 DomainKind::Recovery,
                 false,
+                loaded.record.lifecycle == IndexLifecycle::Provisioned,
             )
             .await?;
 
@@ -2396,6 +2410,7 @@ impl<K: Kv + Send> Catalog<K> {
                         guard.view.revision(),
                         logical,
                         kind,
+                        loaded.record.lifecycle == IndexLifecycle::Provisioned,
                         loaded.record.lifecycle == IndexLifecycle::Provisioned,
                     )
                     .await?

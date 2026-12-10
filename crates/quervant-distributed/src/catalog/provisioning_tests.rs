@@ -505,13 +505,25 @@ fn grant_allocation_rejects_reserved_and_noninitial_values() {
             "flags {flags} must be rejected"
         );
     }
-    for generation in [0u64, 2, u64::MAX] {
-        let bytes = qcat(7, &grant_body(0, generation));
-        assert_eq!(
-            GrantAllocation::decode(&bytes).unwrap_err(),
-            CatalogError::CorruptMetadata
-        );
+    let zero_generation = qcat(7, &grant_body(0, 0));
+    assert_eq!(
+        GrantAllocation::decode(&zero_generation).unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    // A later-generation empty record is the recovery reset shape; the exact
+    // generation-1 initial bytes remain the immutable provisioning value.
+    for generation in [2u64, 3, u64::MAX - 1, u64::MAX] {
+        let record = GrantAllocation::empty(shard(1, 3, 16), generation);
+        let bytes = record.encode().unwrap();
+        assert_eq!(GrantAllocation::decode(&bytes).unwrap(), record);
+        assert!(record.is_empty());
+        assert_eq!(record.recovery_generation, generation);
     }
+    assert_eq!(
+        GrantAllocation::empty(shard(1, 3, 16), 1).encode().unwrap(),
+        qcat(7, &grant_body(0, 1)),
+        "the generation-1 empty value is byte-identical to provisioning"
+    );
     let mut extra = grant_body(0, 1);
     extra.push(0);
     assert_eq!(
@@ -634,7 +646,7 @@ fn recovery_control_initial_golden_bytes() {
     assert_eq!(decoded, record);
     assert_eq!(decoded.effective_generation, 1);
     assert_eq!(decoded.phase, 1);
-    assert_eq!(decoded.operation_present, 0);
+    assert_eq!(decoded.operation_present(), 0);
 }
 
 #[test]
@@ -669,6 +681,126 @@ fn recovery_control_rejects_reserved_and_noninitial_values() {
     );
     assert_eq!(
         RecoveryControl::decode(&qcat(7, &recovery_body(1, 1, 0))).unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+}
+
+fn recovery_pair(source: u64, target: u64) -> [u8; 16] {
+    let mut pair = [0u8; 16];
+    pair[..8].copy_from_slice(&source.to_be_bytes());
+    pair[8..].copy_from_slice(&target.to_be_bytes());
+    pair
+}
+
+fn recovery_body_with_operation(
+    generation: u64,
+    phase: u8,
+    operation: Option<[u8; 16]>,
+) -> Vec<u8> {
+    let mut body = recovery_body(generation, phase, u8::from(operation.is_some()));
+    if let Some(operation) = operation {
+        body.extend_from_slice(&operation);
+    }
+    body
+}
+
+#[test]
+fn recovery_control_operational_phases_and_pairs_round_trip() {
+    let shard = shard(1, 3, 16);
+    let one_to_two = recovery_pair(1, 2);
+    let four_to_five = recovery_pair(4, 5);
+    for (generation, phase, pair) in [
+        (1, 2, one_to_two),
+        (2, 3, one_to_two),
+        (2, 4, one_to_two),
+        (2, 1, one_to_two),
+        (5, 1, four_to_five),
+    ] {
+        let expected = recovery_body_with_operation(generation, phase, Some(pair));
+        let record = RecoveryControl::decode(&qcat(8, &expected)).unwrap();
+        assert_eq!(record.effective_generation, generation);
+        assert_eq!(record.phase, phase);
+        assert_eq!(record.operation(), Some(pair));
+        assert_eq!(record.operation_present(), 1);
+        assert_eq!(record.encode().unwrap(), qcat(8, &expected));
+        assert_eq!(
+            RecoveryControl::operational(shard, phase, pair).unwrap(),
+            record
+        );
+    }
+    // The exact 38-byte generation-1 initial body stays byte-identical.
+    let initial = RecoveryControl::initial(shard);
+    assert_eq!(initial.encode().unwrap().len(), 12 + 38 + 32);
+    assert_eq!(initial.operation(), None);
+    assert_eq!(initial.operation_present(), 0);
+}
+
+#[test]
+fn recovery_control_rejects_malformed_operational_shapes() {
+    let one_to_two = recovery_pair(1, 2);
+    let shard = shard(1, 3, 16);
+    for (generation, phase, pair) in [
+        // FENCING stores the source; later phases store the target.
+        (2, 2, one_to_two),
+        (1, 3, one_to_two),
+        (1, 4, one_to_two),
+        (3, 1, one_to_two),
+        (5, 3, one_to_two),
+        // Zero, skipped and overflowing pairs are never valid.
+        (1, 2, recovery_pair(0, 1)),
+        (1, 2, recovery_pair(1, 3)),
+        (u64::MAX, 2, recovery_pair(u64::MAX, 0)),
+    ] {
+        let bytes = qcat(
+            8,
+            &recovery_body_with_operation(generation, phase, Some(pair)),
+        );
+        assert_eq!(
+            RecoveryControl::decode(&bytes).unwrap_err(),
+            CatalogError::CorruptMetadata,
+            "generation {generation} phase {phase} must reject an inconsistent pair"
+        );
+        if pair != one_to_two {
+            assert!(
+                RecoveryControl::operational(shard, phase, pair).is_err(),
+                "the typed constructor must reject an invalid pair"
+            );
+        }
+    }
+    for phase in [0u8, 5, 0xff] {
+        let bytes = qcat(8, &recovery_body_with_operation(2, phase, Some(one_to_two)));
+        assert_eq!(
+            RecoveryControl::decode(&bytes).unwrap_err(),
+            CatalogError::CorruptMetadata
+        );
+    }
+    let mut trailing = recovery_body_with_operation(2, 3, Some(one_to_two));
+    trailing.push(0);
+    assert_eq!(
+        RecoveryControl::decode(&qcat(8, &trailing)).unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    assert_eq!(
+        RecoveryControl::decode(&qcat(
+            8,
+            &recovery_body_with_operation(2, 3, Some(one_to_two)),
+        ))
+        .unwrap()
+        .operation_present(),
+        1
+    );
+    // Unknown presence tags and truncated operation bytes fail closed.
+    for present in [2u8, 0xff] {
+        let bytes = qcat(8, &recovery_body(2, 3, present));
+        assert_eq!(
+            RecoveryControl::decode(&bytes).unwrap_err(),
+            CatalogError::CorruptMetadata
+        );
+    }
+    let mut truncated = recovery_body(2, 3, 1);
+    truncated.extend_from_slice(&one_to_two[..15]);
+    assert_eq!(
+        RecoveryControl::decode(&qcat(8, &truncated)).unwrap_err(),
         CatalogError::CorruptMetadata
     );
 }

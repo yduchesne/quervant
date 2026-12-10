@@ -35,6 +35,10 @@ pub(crate) const MAX_PROVISIONING_WRITES: usize = 3;
 pub(crate) const MAX_GRANT_COMPARES: usize = 32;
 /// Maximum writes in one writer-grant allocation transaction.
 pub(crate) const MAX_GRANT_WRITES: usize = 1;
+/// Maximum compares in one recovery-phase transaction.
+pub(crate) const MAX_RECOVERY_COMPARES: usize = 32;
+/// Maximum writes in one recovery-phase transaction (gate plus optional reset).
+pub(crate) const MAX_RECOVERY_WRITES: usize = 2;
 
 /// The fixed control namespace prefix.
 pub(crate) const CONTROL_PREFIX: &[u8] = b"/quervant/v1/control/";
@@ -780,6 +784,232 @@ impl GrantTxn {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Recovery-phase transaction route (D04-H).
+// ---------------------------------------------------------------------------
+
+/// One admitted recovery-phase transition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecoveryKind {
+    /// Close ordinary admission: write the `FENCING` gate only.
+    Close,
+    /// Confirm the barrier and reset the existing allocation domain atomically.
+    Reconcile,
+    /// Record that the target allocation has been confirmed: gate only.
+    Finishing,
+    /// Reopen ordinary admission after the exact `NORMAL` pointer: gate only.
+    Reopen,
+}
+
+impl RecoveryKind {
+    fn writes(self) -> usize {
+        match self {
+            Self::Close | Self::Finishing | Self::Reopen => 1,
+            Self::Reconcile => 2,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecoveryKey {
+    Meta,
+    Term,
+    State,
+    Leader,
+    Provisioning,
+    Grant,
+    Recovery,
+}
+
+fn classify_recovery_key(key: &[u8], shard: LogicalShardId) -> ControlResult<RecoveryKey> {
+    if let Ok(kind) = classify_control_key(key) {
+        return Ok(match kind {
+            ControlKeyKind::ExternalMeta => RecoveryKey::Meta,
+            ControlKeyKind::Term => RecoveryKey::Term,
+            ControlKeyKind::State => RecoveryKey::State,
+            ControlKeyKind::Leader => RecoveryKey::Leader,
+            ControlKeyKind::Epoch | ControlKeyKind::Live => {
+                return Err(ControlError::CorruptMetadata);
+            }
+        });
+    }
+    if key == crate::catalog::store::provisioning_key(shard.index()) {
+        return Ok(RecoveryKey::Provisioning);
+    }
+    if key == crate::catalog::store::grant_key(shard) {
+        return Ok(RecoveryKey::Grant);
+    }
+    if key == crate::catalog::store::recovery_key(shard) {
+        return Ok(RecoveryKey::Recovery);
+    }
+    Err(ControlError::CorruptMetadata)
+}
+
+/// One recovery-phase transaction over exactly one shard's canonical keys.
+///
+/// The route admits only the gate write, or the gate plus the existing
+/// allocation reset for `Reconcile`. Both domains and the pinned catalog,
+/// provisioning progress and term/state/leader lease must be compared by exact
+/// value and modification revision. No delete, unrelated key, absent-key
+/// recreation or lease-bound write is reachable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RecoveryTxn {
+    pub(crate) kind: RecoveryKind,
+    pub(crate) shard: LogicalShardId,
+    pub(crate) compares: Vec<ControlCompare>,
+    pub(crate) writes: Vec<ControlWrite>,
+}
+
+impl RecoveryTxn {
+    pub(crate) fn validate(&self) -> ControlResult<()> {
+        if self.compares.is_empty() || self.compares.len() > MAX_RECOVERY_COMPARES {
+            return Err(ControlError::CorruptMetadata);
+        }
+        if self.writes.len() != self.kind.writes() || self.writes.len() > MAX_RECOVERY_WRITES {
+            return Err(ControlError::CorruptMetadata);
+        }
+        let mut total = 0usize;
+        let mut seen_compares: Vec<(u8, Vec<u8>)> = Vec::with_capacity(self.compares.len());
+        let mut classes: Vec<RecoveryKey> = Vec::with_capacity(self.compares.len());
+        for compare in &self.compares {
+            let key = compare.key();
+            if key.is_empty() || key.len() > MAX_KEY_BYTES {
+                return Err(ControlError::CorruptMetadata);
+            }
+            total = total
+                .checked_add(key.len())
+                .ok_or(ControlError::CorruptMetadata)?;
+            let kind = classify_recovery_key(key, self.shard)?;
+            match compare {
+                ControlCompare::VersionEq(_, expected) => {
+                    if *expected < 0 {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                }
+                ControlCompare::ModRevisionEq(_, expected) => {
+                    if *expected <= 0 {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                }
+                ControlCompare::ValueEq(_, value) => {
+                    if value.is_empty() || value.len() > MAX_VALUE_BYTES {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                    total = total
+                        .checked_add(value.len())
+                        .ok_or(ControlError::CorruptMetadata)?;
+                }
+                ControlCompare::LeaseEq(_, expected) => {
+                    if *expected <= 0 || !matches!(kind, RecoveryKey::Leader) {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                }
+                ControlCompare::PrefixVersionZero(_) => {
+                    return Err(ControlError::CorruptMetadata);
+                }
+            }
+            let identity = (compare.kind_tag(), key.to_vec());
+            if seen_compares.contains(&identity) {
+                return Err(ControlError::CorruptMetadata);
+            }
+            seen_compares.push(identity);
+            classes.push(kind);
+        }
+        // Both domains and every pin must be explicitly observed, never inferred
+        // from an absence or a stale revision.
+        for wanted in [
+            RecoveryKey::Meta,
+            RecoveryKey::Term,
+            RecoveryKey::State,
+            RecoveryKey::Leader,
+            RecoveryKey::Provisioning,
+            RecoveryKey::Grant,
+            RecoveryKey::Recovery,
+        ] {
+            if !classes.contains(&wanted) {
+                return Err(ControlError::CorruptMetadata);
+            }
+        }
+        for wanted in [RecoveryKey::Grant, RecoveryKey::Recovery] {
+            let mut value_seen = false;
+            let mut revision_seen = false;
+            for (index, compare) in self.compares.iter().enumerate() {
+                if classes[index] != wanted {
+                    continue;
+                }
+                match compare {
+                    ControlCompare::ValueEq(_, _) => value_seen = true,
+                    ControlCompare::ModRevisionEq(_, _) => revision_seen = true,
+                    _ => {}
+                }
+            }
+            if !value_seen || !revision_seen {
+                return Err(ControlError::CorruptMetadata);
+            }
+        }
+
+        let gate = crate::catalog::store::recovery_key(self.shard);
+        let allocation = crate::catalog::store::grant_key(self.shard);
+        let mut wrote_gate = false;
+        let mut wrote_allocation = false;
+        for write in &self.writes {
+            let key = write.key();
+            if key.is_empty() || key.len() > MAX_KEY_BYTES {
+                return Err(ControlError::CorruptMetadata);
+            }
+            let kind = classify_recovery_key(key, self.shard)?;
+            total = total
+                .checked_add(key.len())
+                .ok_or(ControlError::CorruptMetadata)?;
+            match write {
+                ControlWrite::Put { value, lease, .. } => {
+                    if lease.is_some() || value.is_empty() || value.len() > MAX_VALUE_BYTES {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                    total = total
+                        .checked_add(value.len())
+                        .ok_or(ControlError::CorruptMetadata)?;
+                }
+                ControlWrite::DeleteExact(_) => return Err(ControlError::CorruptMetadata),
+            }
+            if *key == gate {
+                if wrote_gate {
+                    return Err(ControlError::CorruptMetadata);
+                }
+                wrote_gate = true;
+                if kind != RecoveryKey::Recovery {
+                    return Err(ControlError::CorruptMetadata);
+                }
+            } else if *key == allocation {
+                if wrote_allocation || self.kind != RecoveryKind::Reconcile {
+                    return Err(ControlError::CorruptMetadata);
+                }
+                wrote_allocation = true;
+                if kind != RecoveryKey::Grant {
+                    return Err(ControlError::CorruptMetadata);
+                }
+            } else {
+                return Err(ControlError::CorruptMetadata);
+            }
+        }
+        if !wrote_gate
+            || (self.kind == RecoveryKind::Reconcile && !wrote_allocation)
+            || (self.kind != RecoveryKind::Reconcile && wrote_allocation)
+        {
+            return Err(ControlError::CorruptMetadata);
+        }
+        if total > MAX_TXN_BYTES {
+            return Err(ControlError::CorruptMetadata);
+        }
+        Ok(())
+    }
+
+    /// The exact wire comparisons/writes (used by both backends).
+    pub(crate) fn parts(&self) -> (&[ControlCompare], &[ControlWrite]) {
+        (&self.compares, &self.writes)
+    }
+}
+
 impl From<CompareSpec> for ControlCompare {
     fn from(spec: CompareSpec) -> Self {
         match spec {
@@ -877,6 +1107,13 @@ pub(crate) trait ControlBackend: Kv + Send {
     fn grant_txn<'a>(
         &'a mut self,
         spec: GrantTxn,
+    ) -> Pin<Box<dyn Future<Output = Result<TxnReply, KvFailure>> + Send + 'a>>;
+
+    /// Submit one admitted recovery-phase transaction over the gate and, only
+    /// for reconciliation, the existing allocation record.
+    fn recovery_txn<'a>(
+        &'a mut self,
+        spec: RecoveryTxn,
     ) -> Pin<Box<dyn Future<Output = Result<TxnReply, KvFailure>> + Send + 'a>>;
 
     fn grant_lease<'a>(

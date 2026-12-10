@@ -46,8 +46,16 @@ pub(crate) const KIND_RECOVERY: u8 = 8;
 pub(crate) const INITIAL_RECOVERY_GENERATION: u64 = 1;
 /// The `NORMAL` recovery gate phase.
 pub(crate) const PHASE_NORMAL: u8 = 1;
+/// The `FENCING` recovery gate phase (ordinary admission closed).
+pub(crate) const PHASE_FENCING: u8 = 2;
+/// The `RECONCILING` recovery gate phase (barrier confirmed, reset next).
+pub(crate) const PHASE_RECONCILING: u8 = 3;
+/// The `FINISHING` recovery gate phase (reset confirmed, finish next).
+pub(crate) const PHASE_FINISHING: u8 = 4;
 /// The initial recovery-control operation-presence flag (no recovery running).
 pub(crate) const OPERATION_ABSENT: u8 = 0;
+/// The operational recovery-control operation-presence flag.
+pub(crate) const OPERATION_PRESENT: u8 = 1;
 /// The initial grant-allocation presence flags (no epoch, no grant).
 pub(crate) const ALLOCATION_EMPTY: u8 = 0;
 /// The populated grant-allocation presence flags (epoch and latest grant).
@@ -793,11 +801,19 @@ pub(crate) struct GrantAllocation {
 
 impl GrantAllocation {
     pub(crate) fn initial(shard: LogicalShardId) -> Self {
+        Self::empty(shard, INITIAL_RECOVERY_GENERATION)
+    }
+
+    /// Build an explicitly empty domain at one nonzero recovery generation.
+    ///
+    /// Generation one is the byte-identical initial value. A later generation
+    /// is only valid as the recovery transaction's existing-domain reset.
+    pub(crate) fn empty(shard: LogicalShardId, recovery_generation: u64) -> Self {
         Self {
             cluster_id: shard.cluster(),
             index_id: shard.index(),
             shard: shard.shard(),
-            recovery_generation: INITIAL_RECOVERY_GENERATION,
+            recovery_generation,
             highest_epoch: None,
             grant: None,
         }
@@ -837,7 +853,7 @@ impl GrantAllocation {
     fn validate(&self) -> CatalogResult<()> {
         match (self.highest_epoch, self.grant) {
             (None, None) => {
-                if self.recovery_generation != INITIAL_RECOVERY_GENERATION {
+                if self.recovery_generation == 0 {
                     return Err(CatalogError::CorruptMetadata);
                 }
                 Ok(())
@@ -937,14 +953,37 @@ impl GrantAllocation {
 }
 
 // ---------------------------------------------------------------------------
-// Kind 8 — Initial recovery-control domain.
+// Kind 8 — Recovery-control domain.
 // ---------------------------------------------------------------------------
 
-/// The initial `NORMAL` recovery gate for one shard with no recovery operation.
+/// Parse one canonical recovery-operation pair: source plus checked successor.
+fn recovery_pair_target(pair: [u8; 16]) -> CatalogResult<u64> {
+    let mut source = [0u8; 8];
+    source.copy_from_slice(&pair[..8]);
+    let mut target = [0u8; 8];
+    target.copy_from_slice(&pair[8..]);
+    let source = u64::from_be_bytes(source);
+    let target = u64::from_be_bytes(target);
+    if source == 0 || target == 0 || source.checked_add(1) != Some(target) {
+        return Err(CatalogError::CorruptMetadata);
+    }
+    Ok(target)
+}
+
+fn recovery_pair_source(pair: [u8; 16]) -> u64 {
+    let mut source = [0u8; 8];
+    source.copy_from_slice(&pair[..8]);
+    u64::from_be_bytes(source)
+}
+
+/// The durable recovery gate for one shard.
 ///
-/// D04-H extends this same record; D04-P1 accepts only generation 1, phase
-/// `NORMAL` (1) and an absent operation, rejecting any other phase/presence
-/// value or trailing bytes.
+/// The exact generation-1 `NORMAL` record with no operation remains the
+/// byte-identical initial value. Operational records append the 16-byte
+/// `RecoveryOperationId` source/target pair: `FENCING` stores the source
+/// generation, while `RECONCILING`, `FINISHING` and a completed `NORMAL` store
+/// the checked successor target. No operation is ever present before the first
+/// privileged close of ordinary admission.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RecoveryControl {
     pub(crate) cluster_id: ClusterId,
@@ -952,7 +991,7 @@ pub(crate) struct RecoveryControl {
     pub(crate) shard: u32,
     pub(crate) effective_generation: u64,
     pub(crate) phase: u8,
-    pub(crate) operation_present: u8,
+    pub(crate) operation: Option<[u8; 16]>,
 }
 
 impl RecoveryControl {
@@ -963,29 +1002,95 @@ impl RecoveryControl {
             shard: shard.shard(),
             effective_generation: INITIAL_RECOVERY_GENERATION,
             phase: PHASE_NORMAL,
-            operation_present: OPERATION_ABSENT,
+            operation: None,
         }
     }
 
+    /// Build one operational phase record for the exact typed operation pair.
+    ///
+    /// `FENCING` keeps the source generation; all later phases advance the
+    /// record's effective generation to the checked successor target.
+    pub(crate) fn operational(
+        shard: LogicalShardId,
+        phase: u8,
+        operation: [u8; 16],
+    ) -> CatalogResult<Self> {
+        let target = recovery_pair_target(operation)?;
+        let effective_generation = if phase == PHASE_FENCING {
+            recovery_pair_source(operation)
+        } else {
+            target
+        };
+        let record = Self {
+            cluster_id: shard.cluster(),
+            index_id: shard.index(),
+            shard: shard.shard(),
+            effective_generation,
+            phase,
+            operation: Some(operation),
+        };
+        record.validate()?;
+        Ok(record)
+    }
+
+    /// The persisted operation-presence flag (`0` or `1`).
+    pub(crate) fn operation_present(&self) -> u8 {
+        if self.operation.is_some() {
+            OPERATION_PRESENT
+        } else {
+            OPERATION_ABSENT
+        }
+    }
+
+    /// The exact operation pair, when one is bound.
+    pub(crate) fn operation(&self) -> Option<[u8; 16]> {
+        self.operation
+    }
+
     fn validate(&self) -> CatalogResult<()> {
-        if self.effective_generation != INITIAL_RECOVERY_GENERATION
-            || self.phase != PHASE_NORMAL
-            || self.operation_present != OPERATION_ABSENT
-        {
+        if !matches!(
+            self.phase,
+            PHASE_NORMAL | PHASE_FENCING | PHASE_RECONCILING | PHASE_FINISHING
+        ) {
             return Err(CatalogError::CorruptMetadata);
+        }
+        match self.operation {
+            None => {
+                if self.effective_generation != INITIAL_RECOVERY_GENERATION
+                    || self.phase != PHASE_NORMAL
+                {
+                    return Err(CatalogError::CorruptMetadata);
+                }
+            }
+            Some(pair) => {
+                let target = recovery_pair_target(pair)?;
+                if self.effective_generation == 0 {
+                    return Err(CatalogError::CorruptMetadata);
+                }
+                if self.phase == PHASE_FENCING {
+                    if self.effective_generation != recovery_pair_source(pair) {
+                        return Err(CatalogError::CorruptMetadata);
+                    }
+                } else if self.effective_generation != target {
+                    return Err(CatalogError::CorruptMetadata);
+                }
+            }
         }
         Ok(())
     }
 
     pub(crate) fn encode(&self) -> CatalogResult<Vec<u8>> {
         self.validate()?;
-        let mut body = Writer::with_capacity(38);
+        let mut body = Writer::with_capacity(38 + if self.operation.is_some() { 16 } else { 0 });
         body.raw(self.cluster_id.as_bytes());
         body.u64(self.index_id.get());
         body.u32(self.shard);
         body.u64(self.effective_generation);
         body.u8(self.phase);
-        body.u8(self.operation_present);
+        body.u8(self.operation_present());
+        if let Some(operation) = self.operation {
+            body.raw(&operation);
+        }
         wrap(KIND_RECOVERY, &body.out)
     }
 
@@ -998,6 +1103,11 @@ impl RecoveryControl {
         let effective_generation = reader.u64()?;
         let phase = reader.u8()?;
         let operation_present = reader.u8()?;
+        let operation = match operation_present {
+            OPERATION_ABSENT => None,
+            OPERATION_PRESENT => Some(reader.array16()?),
+            _ => return Err(CatalogError::CorruptMetadata),
+        };
         reader.expect_end()?;
         let record = Self {
             cluster_id,
@@ -1005,7 +1115,7 @@ impl RecoveryControl {
             shard,
             effective_generation,
             phase,
-            operation_present,
+            operation,
         };
         record.validate()?;
         require_canonical(&record.encode()?, bytes)?;

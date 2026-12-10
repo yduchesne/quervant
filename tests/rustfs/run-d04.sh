@@ -39,6 +39,7 @@ readonly -a PUBLICATION_G2_LIB_TESTS=(
   publication_g2_real_r02_takeover_and_closed_gate_fence_the_single_cas
   publication_g2_real_r03_lost_acknowledgments_reconcile_against_root_observations
   publication_g2_real_r04_corrupt_candidate_is_rejected_before_any_cas
+  publication_g2_real_r05_recovery_generation_barrier_preserves_and_advances
 )
 readonly -a PUBLICATION_TESTS=(
   publication_initialization_creates_exact_authority_on_real_services

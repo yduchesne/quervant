@@ -52,6 +52,16 @@
 //! interprets a future recovery generation; D04-H owns recovery, D04-I
 //! activation and D14 retention/GC.
 //!
+//! D04-H adds the privileged recovery-generation barrier as
+//! `Coordinator::recover_generation`. A crate-issued `RecoveryAuthorization`
+//! for an already-authenticated `PublicationAuthority` principal plus the live
+//! Coordinator leader session can close ordinary admission, install the exact
+//! Begin barrier, verify the post-barrier committed generation through core,
+//! reset only the existing allocation domain, finish the barrier and reopen
+//! admission. Ordinary failover never advances recovery generation, and every
+//! uncertain acknowledgment remains `AmbiguousWrite` unless exact durable and
+//! ObjectStore state confirms application.
+//!
 //! Production publication caller issuance remains closed: D05 owns durable
 //! incarnation enrolment, so this build exposes no configured enrolment source,
 //! service wiring or public writer RPC. Node and recovery caller issuance are

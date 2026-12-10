@@ -195,6 +195,10 @@ fn recovery_key(index: IndexId, shard: u32) -> Vec<u8> {
     format!("/quervant/v1/publication/recovery/{index}/{shard:08x}").into_bytes()
 }
 
+fn grant_key(index: IndexId, shard: u32) -> Vec<u8> {
+    format!("/quervant/v1/publication/grants/{index}/{shard:08x}").into_bytes()
+}
+
 fn closed_gate_record(index: IndexId, shard: u32) -> Vec<u8> {
     let mut body = CID_BYTES.to_vec();
     body.extend_from_slice(&index.get().to_be_bytes());
@@ -637,6 +641,52 @@ impl RealRig {
 
     async fn restart_writer(&mut self) {
         reassign_writer(&mut self.node, &mut self.coord, &self.cluster).await;
+    }
+
+    fn pointer(&self) -> PublicationPointer {
+        let bytes = self.fixture.root_get(&self.pointer_path()).body;
+        PublicationPointer::decode(&bytes, self.shard()).expect("canonical pointer bytes")
+    }
+
+    fn authority() -> crate::control::RecoveryAuthorization {
+        let principal = Principal::new(
+            "publication-authority".to_owned(),
+            ServiceRole::PublicationAuthority,
+        );
+        crate::control::RecoveryAuthorization::issue(&principal).expect("authority role")
+    }
+
+    async fn recover(
+        &mut self,
+        operation: RecoveryOperationId,
+    ) -> Result<crate::control::RecoveryOutcome, ControlError> {
+        let authorization = Self::authority();
+        let verifier = self.verifier.clone();
+        self.coord
+            .recover_generation(
+                &authorization,
+                self.shard(),
+                operation,
+                &verifier,
+                Arc::clone(&self.store),
+            )
+            .await
+    }
+
+    async fn gate(&mut self) -> crate::catalog::codec::RecoveryControl {
+        let image = self.etcd_image().await;
+        let record = image
+            .get(&recovery_key(self.index, 0))
+            .expect("durable recovery gate");
+        crate::catalog::codec::RecoveryControl::decode(&record.value).expect("valid gate")
+    }
+
+    async fn allocation(&mut self) -> crate::catalog::codec::GrantAllocation {
+        let image = self.etcd_image().await;
+        let record = image
+            .get(&grant_key(self.index, 0))
+            .expect("durable allocation");
+        crate::catalog::codec::GrantAllocation::decode(&record.value).expect("valid allocation")
     }
 
     /// The exact manifest bytes of one prepared generation, read by root.
@@ -1524,5 +1574,192 @@ async fn publication_g2_real_r04_corrupt_candidate_is_rejected_before_any_cas() 
     assert_candidate_rejected(rig.publish(&caller, attempt).await);
     assert_eq!(rig.store.counts(), (0, 0, 0));
     assert_eq!(rig.fixture.root_get(&pointer_path).body, pointer_before);
+    rig.finish().await;
+}
+
+// ---------------------------------------------------------------------------
+// R5 — real recovery-generation barrier, allocation reset and new generation.
+// ---------------------------------------------------------------------------
+
+fn changed_etcd_keys(
+    before: &BTreeMap<Vec<u8>, RawRecord>,
+    after: &BTreeMap<Vec<u8>, RawRecord>,
+) -> Vec<Vec<u8>> {
+    let mut keys = Vec::new();
+    for key in before.keys().chain(after.keys()) {
+        if before.get(key) != after.get(key) && !keys.contains(key) {
+            keys.push(key.clone());
+        }
+    }
+    keys
+}
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn publication_g2_real_r05_recovery_generation_barrier_preserves_and_advances() {
+    let mut rig = real_rig("g2-real-r5").await;
+    let shard = rig.shard();
+    let pointer_path = rig.pointer_path();
+
+    // A real generation-one candidate is committed before the barrier.
+    let first = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let first_attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &first, 0xa1, 1);
+    let caller = rig.caller(1, 1);
+    assert_eq!(
+        rig.publish(&caller, first_attempt).await.unwrap(),
+        ReconcileOutcome::CommittedCurrent
+    );
+    let committed = rig.pointer().committed().expect("committed generation");
+    let pointer_before = rig.fixture.root_get(&pointer_path).body;
+    let etag_before = rig.fixture.root_etag(&pointer_path).expect("pointer ETag");
+    let etcd_before = rig.etcd_image().await;
+
+    // The first Begin CAS applies but its acknowledgment is lost.
+    rig.store
+        .uncertain_cas_applied
+        .store(true, Ordering::SeqCst);
+    let first_operation = RecoveryOperationId::from_source(recovery(1)).unwrap();
+    assert_eq!(
+        rig.recover(first_operation).await.unwrap(),
+        crate::control::RecoveryOutcome::Reopened
+    );
+
+    // Only the gate and the existing allocation record changed in etcd.
+    let etcd_after = rig.etcd_image().await;
+    let changed = changed_etcd_keys(&etcd_before, &etcd_after);
+    for key in &changed {
+        assert!(
+            *key == recovery_key(rig.index, 0) || *key == grant_key(rig.index, 0),
+            "recovery must not mutate an unrelated etcd key: {}",
+            String::from_utf8_lossy(key)
+        );
+    }
+    assert!(changed.contains(&recovery_key(rig.index, 0)));
+    assert!(changed.contains(&grant_key(rig.index, 0)));
+
+    let pointer = rig.pointer();
+    assert_eq!(pointer.recovery_generation(), recovery(2));
+    assert_eq!(pointer.state(), PointerState::Normal);
+    assert_eq!(pointer.recovery_operation(), Some(first_operation));
+    assert_eq!(pointer.owner(), None);
+    assert_eq!(pointer.committed(), Some(committed));
+    let pointer_after = rig.fixture.root_get(&pointer_path).body;
+    assert_ne!(pointer_after, pointer_before);
+    assert_ne!(
+        rig.fixture.root_etag(&pointer_path).as_deref(),
+        Some(etag_before.as_str())
+    );
+    let gate = rig.gate().await;
+    assert_eq!(gate.phase, crate::catalog::codec::PHASE_NORMAL);
+    assert_eq!(gate.effective_generation, 2);
+    assert_eq!(gate.operation(), Some(*first_operation.as_bytes()));
+    let allocation = rig.allocation().await;
+    assert_eq!(allocation.recovery_generation, 2);
+    assert!(allocation.is_empty());
+
+    // A new-generation grant starts at epoch one, installs and publishes the
+    // exact successor of the preserved committed descriptor.
+    let fresh = rig
+        .coord
+        .allocate_writer_grant(shard, rig.store.as_ref())
+        .await
+        .expect("new-generation grant");
+    assert_eq!(fresh.recovery_generation(), recovery(2));
+    assert_eq!(fresh.epoch().get(), 1);
+    let owner = InstalledOwner::new(
+        NodeId::new(1).unwrap(),
+        Incarnation::new(1).unwrap(),
+        epoch(1),
+        fresh.grant_id(),
+        recovery(2),
+    )
+    .unwrap();
+    assert_eq!(
+        rig.coord
+            .install_owner(shard, fresh.grant_id(), rig.store.as_ref())
+            .await
+            .expect("new-generation installation")
+            .owner(),
+        owner
+    );
+    let old_grant = GrantId::from_parts(recovery(1), epoch(1));
+    assert_eq!(
+        rig.coord
+            .install_owner(shard, old_grant, rig.store.as_ref())
+            .await
+            .unwrap_err(),
+        ControlError::StaleAssignment
+    );
+    let second = rig
+        .prepare(
+            RemoteBaseGeneration::Committed(first.candidate().clone()),
+            "b",
+            2,
+        )
+        .await;
+    let second_pointer = rig.pointer();
+    let second_attempt = PublishAttempt::new(
+        shard,
+        recovery(2),
+        fresh.grant_id(),
+        revision(second_pointer.revision().get()),
+        RemoteBaseGeneration::Committed(first.candidate().clone()),
+        second.candidate().clone(),
+        publication(0xb1),
+    )
+    .unwrap();
+    assert_eq!(
+        rig.publish(&caller, second_attempt).await.unwrap(),
+        ReconcileOutcome::CommittedCurrent
+    );
+    assert_eq!(rig.pointer().recovery_generation(), recovery(2));
+    let committed_second = rig.pointer().committed().expect("second commit");
+    assert_eq!(committed_second.generation().get(), 2);
+
+    // A successor leader resumes the same closed operation after a Begin
+    // acknowledgment is lost without application.
+    let second_operation = RecoveryOperationId::from_source(recovery(2)).unwrap();
+    rig.store
+        .uncertain_cas_not_applied
+        .store(true, Ordering::SeqCst);
+    assert_eq!(
+        rig.recover(second_operation).await.unwrap_err(),
+        ControlError::AmbiguousWrite
+    );
+    let closed_gate = rig.gate().await;
+    assert_eq!(closed_gate.phase, crate::catalog::codec::PHASE_FENCING);
+    assert_eq!(closed_gate.effective_generation, 2);
+    assert_eq!(closed_gate.operation(), Some(*second_operation.as_bytes()));
+    let closed_pointer = rig.pointer();
+    assert_eq!(closed_pointer.recovery_generation(), recovery(2));
+    assert_eq!(closed_pointer.state(), PointerState::Normal);
+    assert_eq!(closed_pointer.committed(), Some(committed_second));
+    assert_eq!(rig.allocation().await.recovery_generation, 2);
+
+    rig.coord = rig.acquire(3).await;
+    assert_eq!(
+        rig.coord
+            .allocate_writer_grant(shard, rig.store.as_ref())
+            .await
+            .unwrap_err(),
+        ControlError::InvalidAuthority,
+        "the closed gate rejects a successor's ordinary grant"
+    );
+    assert_eq!(
+        rig.recover(second_operation).await.unwrap(),
+        crate::control::RecoveryOutcome::Reopened
+    );
+    let final_pointer = rig.pointer();
+    assert_eq!(final_pointer.recovery_generation(), recovery(3));
+    assert_eq!(final_pointer.recovery_operation(), Some(second_operation));
+    assert_eq!(final_pointer.state(), PointerState::Normal);
+    assert_eq!(final_pointer.owner(), None);
+    assert_eq!(final_pointer.committed(), Some(committed_second));
+    let final_gate = rig.gate().await;
+    assert_eq!(final_gate.phase, crate::catalog::codec::PHASE_NORMAL);
+    assert_eq!(final_gate.effective_generation, 3);
+    let final_allocation = rig.allocation().await;
+    assert_eq!(final_allocation.recovery_generation, 3);
+    assert!(final_allocation.is_empty());
     rig.finish().await;
 }

@@ -22,8 +22,8 @@ use crate::catalog::{
 
 use super::backend::{
     Connector, ControlBackend, ControlCompare, ControlTxn, ControlWrite, GrantTxn, LeaseReply,
-    MAX_CONTROL_COMPARES, ProvisioningTxn, checked_kv_header, epoch_key, leader_key, live_key,
-    state_key, term_key, validate_lease_reply,
+    MAX_CONTROL_COMPARES, ProvisioningTxn, RecoveryTxn, checked_kv_header, epoch_key, leader_key,
+    live_key, state_key, term_key, validate_lease_reply,
 };
 use super::codec;
 use super::driver::{CoordinatorDriver, NodeDriver};
@@ -384,6 +384,7 @@ enum ScriptInvocation {
     Txn(ControlTxn),
     Provisioning(ProvisioningTxn),
     GrantTxn(GrantTxn),
+    RecoveryTxn(RecoveryTxn),
     Grant(i64),
     Renew(i64),
     AnyConnect,
@@ -404,6 +405,7 @@ impl ScriptInvocation {
                 | Self::Txn(_)
                 | Self::Provisioning(_)
                 | Self::GrantTxn(_)
+                | Self::RecoveryTxn(_)
                 | Self::Grant(_)
                 | Self::Renew(_)
         )
@@ -530,6 +532,7 @@ enum Call {
     Txn(ControlTxn),
     Provisioning(ProvisioningTxn),
     GrantTxn(GrantTxn),
+    RecoveryTxn(RecoveryTxn),
     Grant(i64),
     Renew(i64),
 }
@@ -539,6 +542,7 @@ enum TxnRoute {
     Control,
     Provisioning(ProvisioningTxn),
     Grant(GrantTxn),
+    Recovery(RecoveryTxn),
 }
 
 type Image = (i64, BTreeMap<Vec<u8>, KvPair>);
@@ -656,6 +660,10 @@ impl FakeBackend {
             TxnRoute::Grant(spec) => (
                 Call::GrantTxn(spec.clone()),
                 ScriptInvocation::GrantTxn(spec.clone()),
+            ),
+            TxnRoute::Recovery(spec) => (
+                Call::RecoveryTxn(spec.clone()),
+                ScriptInvocation::RecoveryTxn(spec.clone()),
             ),
         };
         Box::pin(async move {
@@ -798,6 +806,25 @@ impl ControlBackend for FakeBackend {
             writes: spec.writes.clone(),
         };
         self.run_txn(wire, TxnRoute::Grant(spec))
+    }
+
+    fn recovery_txn<'a>(
+        &'a mut self,
+        spec: RecoveryTxn,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<TxnReply, KvFailure>> + Send + 'a>>
+    {
+        if spec.validate().is_err() {
+            return Box::pin(async { Err(KvFailure::InvalidResponse) });
+        }
+        self.invocations
+            .lock()
+            .unwrap()
+            .push(ScriptInvocation::RecoveryTxn(spec.clone()));
+        let wire = ControlTxn {
+            compares: spec.compares.clone(),
+            writes: spec.writes.clone(),
+        };
+        self.run_txn(wire, TxnRoute::Recovery(spec))
     }
 
     fn grant_lease<'a>(
@@ -954,6 +981,13 @@ impl FakeConnector {
         self.calls()
             .iter()
             .filter(|call| matches!(call, Call::GrantTxn(_)))
+            .count()
+    }
+
+    fn recovery_txn_calls(&self) -> usize {
+        self.calls()
+            .iter()
+            .filter(|call| matches!(call, Call::RecoveryTxn(_)))
             .count()
     }
 

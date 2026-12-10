@@ -80,7 +80,8 @@ pub use types::{
     DEFAULT_POLICY, Diagnostic, FailureDomain, FinishOutcome, Incarnation, LeaderObservation,
     LeadershipTerm, ManagedIndexView, NodeCapacity, NodeId, NodeMode, NodeProfile, NodeStatus,
     NodeTick, NodeView, ObservedReader, OwnershipInstallation, PlacementPolicy, ReaderMode,
-    ReaderPlacementView, ReaderReport, ReportRequest, RoleMask, ShardPlacementView,
+    ReaderPlacementView, ReaderReport, RecoveryAuthorization, RecoveryOutcome, ReportRequest,
+    RoleMask, ShardPlacementView,
 };
 
 #[cfg(test)]
