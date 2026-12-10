@@ -517,6 +517,217 @@ class StandardWorkflowContractTests(unittest.TestCase):
                 self.assertNotEqual(rejected.returncode, 0)
                 self.assertIn("usage:", rejected.stderr)
 
+    def test_d04_core_preparation_smoke_routes_exact_case(self) -> None:
+        runner = ROOT / "tests" / "rustfs" / "run-d04.sh"
+        runner_source = runner.read_text(encoding="utf-8")
+        # The full run executes the D04-F core target and the affected
+        # standalone remote suite against the same already owned-or-supplied
+        # service.
+        self.assertIn(
+            'readonly CORE_PREPARATION_TARGET="d04_external_publication"',
+            runner_source,
+        )
+        self.assertIn('readonly STANDALONE_REMOTE_TARGET="pr13_remote"', runner_source)
+        self.assertIn(
+            'readonly CORE_SMOKE_FILTER="real::r01_verification_and_exact_reopen_on_real_services"',
+            runner_source,
+        )
+        # The exact filter must be the module-qualified test path; otherwise a
+        # smoke run silently executes zero tests.
+        self.assertIn('grep -Fxq "${name}: test"', runner_source)
+        self.assertIn('run_core_target "$CORE_PREPARATION_TARGET"', runner_source)
+        self.assertIn('run_core_target "$STANDALONE_REMOTE_TARGET"', runner_source)
+        self.assertIn("--core-preparation-smoke)", runner_source)
+        self.assertIn('--ignored --test-threads=1', runner_source)
+        core_target = (
+            ROOT / "crates" / "quervant-core" / "tests" / "d04_external_publication.rs"
+        ).read_text(encoding="utf-8")
+        self.assertIn(
+            'fn r01_verification_and_exact_reopen_on_real_services()', core_target
+        )
+        self.assertIn(
+            'fn r02_two_candidates_are_distinct_and_authority_untouched_on_real_services()',
+            core_target,
+        )
+        standalone = (
+            ROOT / "crates" / "quervant-core" / "tests" / "pr13_remote.rs"
+        ).read_text(encoding="utf-8")
+        self.assertIn("fn r01_cold_open_from_remote_after_workspace_delete()", standalone)
+
+        with tempfile.TemporaryDirectory() as scratch:
+            bin_dir = Path(scratch) / "bin"
+            bin_dir.mkdir()
+            curl = bin_dir / "curl"
+            curl.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            curl.chmod(0o755)
+            cargo = bin_dir / "cargo"
+            cargo.write_text(
+                "#!/usr/bin/env bash\n"
+                'printf "%s\\n" "$*" >> "$QA_CARGO_LOG"\n'
+                'if [[ "$*" == *" --list" ]]; then\n'
+                '  if [[ "${QA_LIST_MISSING:-0}" != "1" ]]; then\n'
+                "    echo 'real::r01_verification_and_exact_reopen_on_real_services: test'\n"
+                "  fi\n"
+                "  exit 0\n"
+                "fi\n"
+                'if [[ "${QA_FAIL_RUN:-0}" == "1" ]]; then exit 42; fi\n'
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            cargo.chmod(0o755)
+            base_env = os.environ.copy()
+            base_env.update({
+                "PATH": f"{bin_dir}{os.pathsep}{base_env.get('PATH', '')}",
+                "QUERVANT_RUSTFS_ENDPOINT": "http://127.0.0.1:9000",
+                "QUERVANT_RUSTFS_REGION": "us-east-1",
+                "QUERVANT_RUSTFS_BUCKET": "qa-disposable",
+                "QUERVANT_RUSTFS_ACCESS_KEY": "qa-root",
+                "QUERVANT_RUSTFS_SECRET_KEY": "qa-secret",
+            })
+            expected_run = (
+                "test --locked -p quervant-core --all-features --test "
+                "d04_external_publication -- --ignored --test-threads=1 --exact "
+                "real::r01_verification_and_exact_reopen_on_real_services"
+            )
+            expected_list = (
+                "test --locked -p quervant-core --all-features --test "
+                "d04_external_publication -- --list"
+            )
+
+            # The positive smoke discovers and runs exactly the named case.
+            log = Path(scratch) / "cargo-ok.log"
+            env = dict(base_env, QA_CARGO_LOG=str(log))
+            result = subprocess.run(
+                ["bash", str(runner), "--core-preparation-smoke"],
+                cwd=ROOT, env=env, capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                log.read_text(encoding="utf-8").splitlines(),
+                [expected_list, expected_run],
+            )
+            self.assertIn("D04-F core preparation smoke passed", result.stdout)
+
+            # A failed case never reports a passing smoke.
+            log = Path(scratch) / "cargo-fail.log"
+            env = dict(base_env, QA_CARGO_LOG=str(log), QA_FAIL_RUN="1")
+            result = subprocess.run(
+                ["bash", str(runner), "--core-preparation-smoke"],
+                cwd=ROOT, env=env, capture_output=True, text=True, timeout=60,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("core preparation smoke passed", result.stdout)
+
+            # A missing executable case is a failure, never a passing skip.
+            log = Path(scratch) / "cargo-missing.log"
+            env = dict(base_env, QA_CARGO_LOG=str(log), QA_LIST_MISSING="1")
+            result = subprocess.run(
+                ["bash", str(runner), "--core-preparation-smoke"],
+                cwd=ROOT, env=env, capture_output=True, text=True, timeout=60,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("is missing executable test", result.stderr)
+            self.assertNotIn("core preparation smoke passed", result.stdout)
+
+    def test_d04_standalone_counter_regression_routes_whole_target(self) -> None:
+        runner = ROOT / "tests" / "rustfs" / "run-d04.sh"
+        runner_source = runner.read_text(encoding="utf-8")
+        self.assertIn(
+            'readonly STANDALONE_COUNTER_TARGET="pr15g_b_rustfs"',
+            runner_source,
+        )
+        for name in (
+            "perf07e_rf01_real_rustfs_postings_detail_lifecycle",
+            "perf07f_rf01_real_rustfs_bounded_execution_lifecycle",
+            "perf07h_rf01_real_rustfs_sort_bound_lifecycle",
+        ):
+            self.assertIn(f"  {name}\n", runner_source)
+        self.assertIn("--standalone-counter-regression)", runner_source)
+        self.assertIn('for name in "${STANDALONE_COUNTER_TESTS[@]}"', runner_source)
+        self.assertIn('run_core_target "$STANDALONE_COUNTER_TARGET"', runner_source)
+        # The mode stays an explicit development entry point; the complete run
+        # and the hosted core-remote roster execute the target only once.
+        self.assertEqual(runner_source.count('run_core_target "$STANDALONE_COUNTER_TARGET"'), 1)
+
+        with tempfile.TemporaryDirectory() as scratch:
+            bin_dir = Path(scratch) / "bin"
+            bin_dir.mkdir()
+            curl = bin_dir / "curl"
+            curl.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            curl.chmod(0o755)
+            cargo = bin_dir / "cargo"
+            cargo.write_text(
+                "#!/usr/bin/env bash\n"
+                'printf "%s\\n" "$*" >> "$QA_CARGO_LOG"\n'
+                'if [[ "$*" == *" --list" ]]; then\n'
+                '  if [[ "${QA_LIST_MISSING:-0}" != "1" ]]; then\n'
+                "    printf '%s\\n' \\\n"
+                "      'perf07e_rf01_real_rustfs_postings_detail_lifecycle: test' \\\n"
+                "      'perf07f_rf01_real_rustfs_bounded_execution_lifecycle: test' \\\n"
+                "      'perf07h_rf01_real_rustfs_sort_bound_lifecycle: test'\n"
+                "  fi\n"
+                "  exit 0\n"
+                "fi\n"
+                'if [[ "${QA_FAIL_RUN:-0}" == "1" ]]; then exit 42; fi\n'
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            cargo.chmod(0o755)
+            base_env = os.environ.copy()
+            base_env.update({
+                "PATH": f"{bin_dir}{os.pathsep}{base_env.get('PATH', '')}",
+                "QUERVANT_RUSTFS_ENDPOINT": "http://127.0.0.1:9000",
+                "QUERVANT_RUSTFS_REGION": "us-east-1",
+                "QUERVANT_RUSTFS_BUCKET": "qa-disposable",
+                "QUERVANT_RUSTFS_ACCESS_KEY": "qa-root",
+                "QUERVANT_RUSTFS_SECRET_KEY": "qa-secret",
+            })
+            expected_list = (
+                "test --locked -p quervant-core --all-features --test "
+                "pr15g_b_rustfs -- --list"
+            )
+            expected_run = (
+                "test --locked -p quervant-core --all-features --test "
+                "pr15g_b_rustfs -- --ignored --test-threads=1"
+            )
+
+            # Discovery checks each named case, then the whole target runs once.
+            log = Path(scratch) / "cargo-ok.log"
+            env = dict(base_env, QA_CARGO_LOG=str(log))
+            result = subprocess.run(
+                ["bash", str(runner), "--standalone-counter-regression"],
+                cwd=ROOT, env=env, capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                log.read_text(encoding="utf-8").splitlines(),
+                [expected_list, expected_list, expected_list, expected_run],
+            )
+            self.assertIn(
+                "standalone transfer-counter regression passed", result.stdout
+            )
+
+            # A failed body never reports a passing regression.
+            log = Path(scratch) / "cargo-fail.log"
+            env = dict(base_env, QA_CARGO_LOG=str(log), QA_FAIL_RUN="1")
+            result = subprocess.run(
+                ["bash", str(runner), "--standalone-counter-regression"],
+                cwd=ROOT, env=env, capture_output=True, text=True, timeout=60,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("standalone transfer-counter regression passed", result.stdout)
+
+            # A missing discovered case is a failure, never a passing skip.
+            log = Path(scratch) / "cargo-missing.log"
+            env = dict(base_env, QA_CARGO_LOG=str(log), QA_LIST_MISSING="1")
+            result = subprocess.run(
+                ["bash", str(runner), "--standalone-counter-regression"],
+                cwd=ROOT, env=env, capture_output=True, text=True, timeout=60,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("is missing executable test", result.stderr)
+            self.assertNotIn("standalone transfer-counter regression passed", result.stdout)
+
     def test_d04_owned_fixture_startup_failure_is_credential_free(self) -> None:
         runner = ROOT / "tests" / "rustfs" / "run-d04.sh"
         with tempfile.TemporaryDirectory() as scratch:

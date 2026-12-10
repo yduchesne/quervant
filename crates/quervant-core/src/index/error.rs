@@ -80,6 +80,14 @@ pub enum IndexError {
         /// Bounded human-readable detail.
         detail: String,
     },
+    /// An external publication mode writer already holds one locally prepared
+    /// candidate that the caller has not confirmed or rejected yet.
+    ///
+    /// Every further mutation, preparation, refresh, reader or pin is refused
+    /// until [`crate::remote::ExternalPublicationWriter::confirm_publication`]
+    /// confirms exactly that candidate or the writer is closed and reopened
+    /// from a newly externally validated base.
+    PublicationPending,
     /// A configured resource bound would be exceeded.
     ResourceLimit {
         /// The configured limit.
@@ -169,6 +177,9 @@ impl fmt::Display for IndexError {
             Self::RecoveryRequired { detail } => {
                 write!(f, "index recovery required before further writes: {detail}")
             }
+            Self::PublicationPending => f.write_str(
+                "an unconfirmed publication candidate is pending; confirm it or reopen the writer",
+            ),
             Self::ResourceLimit { limit, requested } => write!(
                 f,
                 "index resource limit exceeded: limit {limit}, requested {requested}"
@@ -293,6 +304,7 @@ mod tests {
             IndexError::SchemaMismatch {
                 detail: "bad".to_owned(),
             },
+            IndexError::PublicationPending,
             IndexError::MutationRejected {
                 rejection: crate::contract::mutation::MutationRejection::InvalidBatch {
                     detail: "bad".to_owned(),
@@ -303,7 +315,7 @@ mod tests {
             let _ = error.to_string();
         }
         // Only wrapped source errors expose a source.
-        for error in errors.iter().take(23) {
+        for error in errors.iter().take(24) {
             assert!(error.source().is_none());
         }
         assert!(

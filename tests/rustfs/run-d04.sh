@@ -10,10 +10,16 @@
 # its own project/volume. Missing infrastructure or a failed test is a non-zero
 # failure, never a SKIP-success.
 #
+# The complete run additionally executes the D04-F core external-publication
+# preparation suite and the affected standalone remote suite against the same
+# service, serially.
+#
 # Usage:
 #   tests/rustfs/run-d04.sh                    complete D04 acceptance
 #   tests/rustfs/run-d04.sh --credential-smoke D04-B r01 only (development)
 #   tests/rustfs/run-d04.sh --credential-boundary-smoke D04-B R6 then R7
+#   tests/rustfs/run-d04.sh --core-preparation-smoke D04-F r01 only (development)
+#   tests/rustfs/run-d04.sh --standalone-counter-regression PERF-07-E/F/H totals only
 #   tests/rustfs/run-d04.sh --publication      D04-P2 etcd+RustFS authority initialization
 set -euo pipefail
 
@@ -38,6 +44,15 @@ readonly -a PUBLICATION_TESTS=(
   publication_owner_installation_lost_ack_is_reconciled_once_on_real_services
 )
 readonly CREDENTIAL_TARGET="d04_credentials_rustfs"
+readonly CORE_PREPARATION_TARGET="d04_external_publication"
+readonly STANDALONE_REMOTE_TARGET="pr13_remote"
+readonly STANDALONE_COUNTER_TARGET="pr15g_b_rustfs"
+readonly -a STANDALONE_COUNTER_TESTS=(
+  perf07e_rf01_real_rustfs_postings_detail_lifecycle
+  perf07f_rf01_real_rustfs_bounded_execution_lifecycle
+  perf07h_rf01_real_rustfs_sort_bound_lifecycle
+)
+readonly CORE_SMOKE_FILTER="real::r01_verification_and_exact_reopen_on_real_services"
 readonly SMOKE_FILTER="r01_authority_pointer_and_absence"
 readonly IAM_FILTER="r06_iam_administration_denied"
 readonly BYPASS_FILTER="r07_bypass_routes_denied"
@@ -49,7 +64,7 @@ fail() {
 }
 
 if [[ "$#" -gt 1 ]]; then
-  fail "usage: $0 [--credential-smoke|--credential-boundary-smoke|--publication]"
+  fail "usage: $0 [--credential-smoke|--credential-boundary-smoke|--core-preparation-smoke|--standalone-counter-regression|--publication]"
 fi
 case "${1:-}" in
   "")
@@ -61,11 +76,17 @@ case "${1:-}" in
   --credential-boundary-smoke)
     mode="credential-boundary-smoke"
     ;;
+  --core-preparation-smoke)
+    mode="core-preparation-smoke"
+    ;;
+  --standalone-counter-regression)
+    mode="standalone-counter-regression"
+    ;;
   --publication)
     mode="publication"
     ;;
   *)
-    fail "usage: $0 [--credential-smoke|--credential-boundary-smoke|--publication]"
+    fail "usage: $0 [--credential-smoke|--credential-boundary-smoke|--core-preparation-smoke|--standalone-counter-regression|--publication]"
     ;;
 esac
 
@@ -191,6 +212,29 @@ run_target() {
     --ignored --test-threads=1 "$@"
 }
 
+run_core_target() {
+  local target="$1"
+  shift
+  log "running core ${target} serially against ${QUERVANT_RUSTFS_ENDPOINT}"
+  cargo test --locked -p quervant-core --all-features --test "$target" -- \
+    --ignored --test-threads=1 "$@"
+}
+
+# Discover one exact core case; a missing runtime, build or test is a failure,
+# never a passing skip.
+require_core_case() {
+  local target="$1"
+  local name="$2"
+  local listing
+  log "verifying ${target} has executable test ${name}"
+  if ! listing="$(cargo test --locked -p quervant-core --all-features --test "$target" -- --list)"; then
+    fail "${target} discovery failed"
+  fi
+  if ! grep -Fxq "${name}: test" <<< "$listing"; then
+    fail "${target} is missing executable test ${name}"
+  fi
+}
+
 if [[ "$mode" == "publication" ]]; then
   # The combined owned-etcd + real-provider target polls a large orchestration
   # future; keep a bounded, explicit test-thread stack rather than relying on
@@ -234,10 +278,38 @@ if [[ "$mode" == "credential-boundary-smoke" ]]; then
   exit 0
 fi
 
+if [[ "$mode" == "core-preparation-smoke" ]]; then
+  require_core_case "$CORE_PREPARATION_TARGET" "$CORE_SMOKE_FILTER"
+  if ! run_core_target "$CORE_PREPARATION_TARGET" --exact "$CORE_SMOKE_FILTER"; then
+    fail "${CORE_PREPARATION_TARGET} ${CORE_SMOKE_FILTER} failed"
+  fi
+  log "D04-F core preparation smoke passed"
+  exit 0
+fi
+
+if [[ "$mode" == "standalone-counter-regression" ]]; then
+  # The whole ignored target runs once so the ordinary output shows every
+  # executing body, including the three exact cold-transfer totals.
+  for name in "${STANDALONE_COUNTER_TESTS[@]}"; do
+    require_core_case "$STANDALONE_COUNTER_TARGET" "$name"
+  done
+  if ! run_core_target "$STANDALONE_COUNTER_TARGET"; then
+    fail "${STANDALONE_COUNTER_TARGET} failed"
+  fi
+  log "PERF-07-E/F/H standalone transfer-counter regression passed"
+  exit 0
+fi
+
 if ! run_target "$CONDITIONAL_TARGET"; then
   fail "${CONDITIONAL_TARGET} failed"
 fi
 if ! run_target "$CREDENTIAL_TARGET"; then
   fail "${CREDENTIAL_TARGET} failed"
 fi
-log "D04 conditional-update and credential-isolation real-RustFS acceptance passed"
+if ! run_core_target "$CORE_PREPARATION_TARGET"; then
+  fail "${CORE_PREPARATION_TARGET} failed"
+fi
+if ! run_core_target "$STANDALONE_REMOTE_TARGET"; then
+  fail "${STANDALONE_REMOTE_TARGET} failed"
+fi
+log "D04 conditional-update, credential-isolation, core external-preparation and standalone remote real-RustFS acceptance passed"

@@ -44,7 +44,7 @@ mod amendment01;
 
 pub use current::{
     CURRENT_KEY, CURRENT_MAX_BYTES, CURRENT_VERSION, CurrentPointer, WRITER_LOCK_KEY,
-    manifest_key_for, segment_key_for_hex,
+    manifest_key_for, segment_key_for_hex, state_key_for_hex,
 };
 pub use error::{IndexError, IndexResult};
 pub use keyword_ordinals::{

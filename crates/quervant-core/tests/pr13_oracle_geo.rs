@@ -25,8 +25,9 @@ static DIRS: AtomicU64 = AtomicU64::new(0);
 fn temp_dir(name: &str) -> std::path::PathBuf {
     let n = DIRS.fetch_add(1, Ordering::SeqCst);
     std::env::temp_dir().join(format!(
-        "quervant-geo-oracle-{name}-{}-{n}",
-        std::process::id()
+        "quervant-geo-oracle-{name}-{}-{}-{n}",
+        std::process::id(),
+        run_id()
     ))
 }
 

@@ -347,42 +347,43 @@ impl TransferBudget {
     }
 }
 
-/// Partition `[0, length)` into disjoint contiguous chunks of `chunk_size`.
+/// Fixed-size state for partitioning `[0, length)` into contiguous byte ranges.
+struct RangeCursor {
+    length: u64,
+    chunk_size: u64,
+    offset: u64,
+}
+
+impl Iterator for RangeCursor {
+    type Item = ByteRange;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.offset == self.length {
+            return None;
+        }
+        let remaining = self.length - self.offset;
+        let take = remaining.min(self.chunk_size);
+        let range = ByteRange::new(self.offset, take);
+        self.offset += take;
+        Some(range)
+    }
+}
+
+/// Plan disjoint, contiguous chunks without allocating one record per chunk.
 ///
 /// The final chunk may be shorter. Empty input yields no ranges. Every range is
 /// non-zero, in-bounds and exactly covers the object with no gap or overlap.
-pub(crate) fn plan_ranges(length: u64, chunk_size: u64) -> IndexResult<Vec<ByteRange>> {
+fn plan_ranges(length: u64, chunk_size: u64) -> IndexResult<RangeCursor> {
     if chunk_size == 0 {
         return Err(IndexError::InvalidConfiguration {
             detail: "chunk_size must be nonzero".to_owned(),
         });
     }
-    if length == 0 {
-        return Ok(Vec::new());
-    }
-    let count = length.div_ceil(chunk_size);
-    let capacity = usize::try_from(count).map_err(|_| IndexError::ResourceLimit {
-        limit: u64::MAX,
-        requested: count,
-    })?;
-    let mut ranges = Vec::with_capacity(capacity);
-    let mut offset = 0u64;
-    while offset < length {
-        let remaining = length - offset;
-        let take = remaining.min(chunk_size);
-        if take == 0 {
-            return Err(IndexError::InvalidConfiguration {
-                detail: "zero-length chunk".to_owned(),
-            });
-        }
-        let end = offset.checked_add(take).ok_or(IndexError::ResourceLimit {
-            limit: u64::MAX,
-            requested: u64::MAX,
-        })?;
-        ranges.push(ByteRange::new(offset, take));
-        offset = end;
-    }
-    Ok(ranges)
+    Ok(RangeCursor {
+        length,
+        chunk_size,
+        offset: 0,
+    })
 }
 
 /// Deterministic capped exponential backoff: `100ms * 2^(r-1)`, capped at 2s.
@@ -596,22 +597,48 @@ mod tests {
 
     #[test]
     fn plan_ranges_exact_and_final_short_chunk() {
-        assert_eq!(plan_ranges(0, 8).unwrap(), Vec::new());
-        assert_eq!(plan_ranges(4, 8).unwrap(), vec![ByteRange::new(0, 4)]);
+        assert_eq!(plan_ranges(0, 8).unwrap().next(), None);
         assert_eq!(
-            plan_ranges(20, 8).unwrap(),
+            plan_ranges(4, 8).unwrap().collect::<Vec<_>>(),
+            vec![ByteRange::new(0, 4)]
+        );
+        assert_eq!(
+            plan_ranges(16, 8).unwrap().collect::<Vec<_>>(),
+            vec![ByteRange::new(0, 8), ByteRange::new(8, 8)]
+        );
+        assert_eq!(
+            plan_ranges(20, 8).unwrap().collect::<Vec<_>>(),
             vec![
                 ByteRange::new(0, 8),
                 ByteRange::new(8, 8),
                 ByteRange::new(16, 4),
             ]
         );
-        assert!(plan_ranges(20, 0).is_err());
+        assert!(matches!(
+            plan_ranges(20, 0),
+            Err(IndexError::InvalidConfiguration { detail }) if detail == "chunk_size must be nonzero"
+        ));
+    }
+
+    #[test]
+    fn plan_ranges_large_length_yields_a_bounded_prefix() {
+        let mut ranges = plan_ranges(u64::MAX, 1).unwrap();
+        assert_eq!(ranges.next(), Some(ByteRange::new(0, 1)));
+        assert_eq!(ranges.next(), Some(ByteRange::new(1, 1)));
+        assert_eq!(ranges.next(), Some(ByteRange::new(2, 1)));
+    }
+
+    #[test]
+    fn plan_ranges_ends_exactly_at_u64_max() {
+        let mut ranges = plan_ranges(u64::MAX, u64::MAX - 1).unwrap();
+        assert_eq!(ranges.next(), Some(ByteRange::new(0, u64::MAX - 1)));
+        assert_eq!(ranges.next(), Some(ByteRange::new(u64::MAX - 1, 1)));
+        assert_eq!(ranges.next(), None);
     }
 
     #[test]
     fn plan_ranges_are_gapless_and_nonoverlapping() {
-        let ranges = plan_ranges(1000, 7).unwrap();
+        let ranges = plan_ranges(1000, 7).unwrap().collect::<Vec<_>>();
         let mut expected = 0u64;
         for range in &ranges {
             assert_eq!(range.offset, expected);
@@ -683,6 +710,39 @@ mod tests {
         assert_eq!(stage.snapshot(), body);
         assert_eq!(budget.stats().range_requests(), 16);
         assert_eq!(budget.stats().whole_requests(), 0);
+    }
+
+    #[test]
+    fn one_byte_chunks_stage_exact_bytes_under_the_response_ceiling() {
+        let store = FakeObjectStore::immutable();
+        let key = key("seg/one-byte-chunks");
+        let body: Vec<u8> = (0..257).map(|i| ((i * 37 + 11) % 256) as u8).collect();
+        let descriptor = store.insert_raw(&key, &body);
+        let config = RemoteTransferConfig::default()
+            .with_range_threshold(1)
+            .with_chunk_size(1)
+            .with_max_aggregate_response_bytes(16)
+            .with_max_total_http_requests(4)
+            .with_max_concurrent_ranges(4)
+            .with_max_concurrent_segment_fills(4);
+        config.validate().unwrap();
+        let budget = budget(&config);
+        let stage = MemoryStage::default();
+        block_on(fetch_to_stage(
+            &store,
+            &key,
+            descriptor,
+            &config,
+            &budget,
+            &logical("seg/one-byte-chunks"),
+            &stage,
+        ))
+        .unwrap();
+        assert_eq!(stage.snapshot(), body);
+        assert_eq!(budget.stats().range_requests(), 257);
+        assert_eq!(budget.stats().whole_requests(), 0);
+        assert_eq!(store.get_calls(), 257);
+        assert!(budget.stats().peak_retained_bytes() <= 16);
     }
 
     #[test]
