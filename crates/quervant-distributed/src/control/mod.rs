@@ -1,9 +1,14 @@
-//! Trusted embedded Coordinator control plane (D03).
+//! Trusted embedded Coordinator control plane (D03) with the delivered D04
+//! provisioning, allocation, ownership and publication operations.
 //!
-//! Status: **metadata-only desired placement**. This module provides a bounded,
+//! Status: **durably authoritative desired placement**. D03 provides a bounded,
 //! single-authority control plane over real etcd: a durable leadership term and
 //! lease, per-node incarnations, one durable desired-state record written only
-//! through fenced CAS, and a deterministic sticky scheduler.
+//! through fenced CAS, and a deterministic sticky scheduler. Each D03
+//! desired-state mutation is exactly one guarded etcd transaction bound to the
+//! catalog meta, term, state, leader lease and node epoch/live observations it
+//! read. D04 adds distinct provisioning, grant-allocation, owner-installation
+//! and publication operations; there is no cross-store atomic transaction.
 //!
 //! D04-P1 adds the fenced metadata-only provisioning operations
 //! (`begin_provisioning`, `confirm_provisioning_shard`, `finish_provisioning`).
@@ -16,6 +21,10 @@
 //! `ConditionalObjectStore` before committing the existing guarded progress
 //! transaction. It performs at most one strict create and never overwrites,
 //! repairs or deletes an existing authority object.
+//!
+//! D04-D adds `allocate_writer_grant`, which commits the exact durable writer
+//! grant as one guarded etcd transaction. It allocates a grant only; it does not
+//! install an owner, publish, activate or report readiness.
 //!
 //! D04-E adds `install_owner`, the trusted operational owner installation. It
 //! admits the exact latest durable grant through a fresh pinned catalog/control
@@ -37,16 +46,22 @@
 //! Production caller issuance stays closed until D05 supplies durable
 //! incarnation enrolment, and no transport or RPC is added.
 //!
-//! It deliberately does **not** grant writers, publish shards, verify manifests,
-//! start or stop data-plane work, or provide any query-readiness API. Node
-//! membership and reported readiness are typed observations, not attested
-//! data-plane readiness. `D04-H`/`D05`/`D13`/`D14` own recovery barriers, true
-//! generation/manifest activation, operational APIs and retention/GC.
+//! The module can therefore allocate writer grants, independently verify
+//! candidate manifests through core, and publish generations. Publication's
+//! conditional ObjectStore pointer transition is a distinct D04 operation from
+//! the guarded etcd transactions above: the pointer transition is not atomic
+//! with any etcd mutation, and no cross-store atomic transaction is claimed.
+//! No public writer RPC, writer activation, query readiness, D04-H recovery
+//! barrier or D14 retention/GC is delivered here. Node membership and reported
+//! readiness are typed observations, not attested data-plane readiness.
+//! `D04-H`/`D05`/`D13`/`D14` own recovery barriers, true generation/manifest
+//! activation, operational APIs and retention/GC.
 //!
 //! All decisions are taken from one fresh linearizable D02 catalog anchor plus
-//! exact pinned reads; there are no watches or caches. Every mutation is one
-//! atomic transaction guarded by the exact catalog meta, term, state, leader
-//! lease and node epoch/live observations it read.
+//! exact pinned reads; there are no watches or caches. Every etcd mutation is
+//! one guarded etcd transaction bound to the exact catalog meta, term, state,
+//! leader lease and node epoch/live observations it read; ObjectStore pointer
+//! changes are conditional writes with their own exact-token guards.
 
 mod backend;
 mod codec;

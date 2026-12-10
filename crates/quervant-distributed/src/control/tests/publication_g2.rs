@@ -186,6 +186,7 @@ struct CountingStore {
     inner: Arc<FakeObjectStore>,
     reads: AtomicU64,
     gets: AtomicU64,
+    heads: AtomicU64,
     creates: AtomicU64,
     puts: AtomicU64,
     swaps: AtomicU64,
@@ -206,6 +207,7 @@ impl CountingStore {
             inner,
             reads: AtomicU64::new(0),
             gets: AtomicU64::new(0),
+            heads: AtomicU64::new(0),
             creates: AtomicU64::new(0),
             puts: AtomicU64::new(0),
             swaps: AtomicU64::new(0),
@@ -245,9 +247,18 @@ impl CountingStore {
         self.reads.load(Ordering::SeqCst)
     }
 
+    fn gets(&self) -> u64 {
+        self.gets.load(Ordering::SeqCst)
+    }
+
+    fn heads(&self) -> u64 {
+        self.heads.load(Ordering::SeqCst)
+    }
+
     fn reset(&self) {
         self.reads.store(0, Ordering::SeqCst);
         self.gets.store(0, Ordering::SeqCst);
+        self.heads.store(0, Ordering::SeqCst);
         self.creates.store(0, Ordering::SeqCst);
         self.puts.store(0, Ordering::SeqCst);
         self.swaps.store(0, Ordering::SeqCst);
@@ -342,6 +353,7 @@ impl ObjectStore for CountingStore {
     }
 
     async fn head(&self, key: &ObjectKey) -> Result<ObjectMetadata, ObjectStoreError> {
+        self.heads.fetch_add(1, Ordering::SeqCst);
         self.inner.head(key).await
     }
 
@@ -1106,6 +1118,123 @@ async fn publication_g2_t2_admission_rejects_every_counterexample_before_cas() {
         .is_err(),
         "an empty base admits only generation 1"
     );
+}
+
+// ---------------------------------------------------------------------------
+// T2 — a caller outside the admitted incarnation reads no authority metadata.
+// ---------------------------------------------------------------------------
+
+/// Require one denied publication attempt to perform no scoped ObjectStore I/O
+/// and leave both the pointer bytes and the complete etcd image unchanged.
+async fn assert_denied_without_authority_read(
+    rig: &mut Rig,
+    caller: &PublicationCaller,
+    attempt: PublishAttempt,
+    pointer_before: &[u8],
+    etcd_before: &(
+        i64,
+        std::collections::BTreeMap<Vec<u8>, crate::catalog::kv::KvPair>,
+    ),
+) {
+    rig.objects.reset();
+    let result = rig.publish(caller, attempt).await;
+    assert_not_admitted(result, AdmissionFailure::Incarnation);
+    assert_eq!(
+        rig.objects.versioned_reads(),
+        0,
+        "a denied caller reads no CURRENT"
+    );
+    assert_eq!(
+        rig.objects.gets(),
+        0,
+        "a denied caller reads no intent or history"
+    );
+    assert_eq!(rig.objects.heads(), 0, "a denied caller sends no HEAD");
+    assert!(
+        rig.objects.get_keys().is_empty(),
+        "a denied caller forwards no GET"
+    );
+    assert_eq!(
+        rig.objects.counts(),
+        (0, 0, 0),
+        "a denied caller writes nothing"
+    );
+    assert_eq!(
+        rig.objects.mutations(),
+        (0, 0, 0),
+        "a denied caller creates, replaces and deletes nothing"
+    );
+    assert_eq!(rig.pointer_bytes(), pointer_before, "CURRENT is unchanged");
+    assert_eq!(rig.etcd_image(), *etcd_before, "denial writes no etcd");
+}
+
+#[tokio::test]
+async fn publication_g2_t2_denied_callers_read_no_authority_metadata() {
+    let mut rig = Rig::ready("t2-denied-reads").await;
+    let (_first, _first_intent, second, _second_intent) = publish_two(&mut rig).await;
+    let history_key = rig.history_key_for(1);
+    let history_bytes = rig.object(&history_key).expect("generation-one history");
+    let successor = rig
+        .prepare(
+            RemoteBaseGeneration::Committed(second.candidate().clone()),
+            "c",
+            3,
+        )
+        .await;
+    let current = rig.pointer().revision().get();
+    assert_eq!(current, 4, "two publications advanced the pointer twice");
+    let attempt = rig.attempt_with(
+        grant(1),
+        current,
+        RemoteBaseGeneration::Committed(second.candidate().clone()),
+        &successor,
+        0xa4,
+    );
+    let pointer_before = rig.pointer_bytes();
+    let etcd_before = rig.etcd_image();
+
+    for caller in [node_caller(2, 1), node_caller(1, 9)] {
+        assert_denied_without_authority_read(
+            &mut rig,
+            &caller,
+            attempt.clone(),
+            &pointer_before,
+            &etcd_before,
+        )
+        .await;
+    }
+
+    // Malformed bound history must not surface before the caller is denied.
+    let mut corrupt = history_bytes.clone();
+    corrupt[24] ^= 0xff;
+    rig.seed_object(&history_key, &corrupt);
+    for caller in [node_caller(2, 1), node_caller(1, 9)] {
+        assert_denied_without_authority_read(
+            &mut rig,
+            &caller,
+            attempt.clone(),
+            &pointer_before,
+            &etcd_before,
+        )
+        .await;
+    }
+
+    // Adversarial control: the admitted caller does observe the corrupt history
+    // as a typed metadata error, proving the fixture is genuinely malformed.
+    rig.objects.reset();
+    let result = rig.publish(&default_caller(), attempt).await;
+    assert!(
+        matches!(
+            result,
+            Err(PublishError::Metadata(MetadataError::CorruptRecord))
+        ),
+        "the admitted caller encounters the corrupt predecessor history, got {result:?}"
+    );
+    assert_eq!(rig.pointer_bytes(), pointer_before, "no CAS was submitted");
+    assert_eq!(rig.etcd_image(), etcd_before, "no etcd write");
+    assert_eq!(rig.objects.counts(), (0, 0, 0));
+    assert_eq!(rig.objects.mutations(), (0, 0, 0));
+    rig.seed_object(&history_key, &history_bytes);
 }
 
 // ---------------------------------------------------------------------------

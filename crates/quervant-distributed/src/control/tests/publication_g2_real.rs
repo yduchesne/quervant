@@ -297,8 +297,10 @@ fn committed_owner_qpub(
 struct GuardedStore<S> {
     inner: S,
     creates: AtomicU64,
+    puts: AtomicU64,
     swaps: AtomicU64,
     deletes: AtomicU64,
+    heads: AtomicU64,
     uncertain_cas_applied: AtomicBool,
     uncertain_cas_not_applied: AtomicBool,
     fail_read_after_cas: AtomicBool,
@@ -318,8 +320,10 @@ impl<S> GuardedStore<S> {
         Self {
             inner,
             creates: AtomicU64::new(0),
+            puts: AtomicU64::new(0),
             swaps: AtomicU64::new(0),
             deletes: AtomicU64::new(0),
+            heads: AtomicU64::new(0),
             uncertain_cas_applied: AtomicBool::new(false),
             uncertain_cas_not_applied: AtomicBool::new(false),
             fail_read_after_cas: AtomicBool::new(false),
@@ -340,10 +344,20 @@ impl<S> GuardedStore<S> {
 
     fn reset(&self) {
         self.creates.store(0, Ordering::SeqCst);
+        self.puts.store(0, Ordering::SeqCst);
         self.swaps.store(0, Ordering::SeqCst);
         self.deletes.store(0, Ordering::SeqCst);
+        self.heads.store(0, Ordering::SeqCst);
         self.versioned_reads.store(0, Ordering::SeqCst);
         self.get_keys.lock().unwrap().clear();
+    }
+
+    fn heads(&self) -> u64 {
+        self.heads.load(Ordering::SeqCst)
+    }
+
+    fn puts(&self) -> u64 {
+        self.puts.load(Ordering::SeqCst)
     }
 
     fn get_keys(&self) -> Vec<String> {
@@ -380,6 +394,7 @@ impl<S: ObjectStore> ObjectStore for GuardedStore<S> {
         precondition: PutPrecondition,
         limits: &TransferLimits,
     ) -> Result<PutOutcome, ObjectStoreError> {
+        self.puts.fetch_add(1, Ordering::SeqCst);
         self.inner
             .put(key, expected, body, precondition, limits)
             .await
@@ -396,6 +411,7 @@ impl<S: ObjectStore> ObjectStore for GuardedStore<S> {
     }
 
     async fn head(&self, key: &ObjectKey) -> Result<ObjectMetadata, ObjectStoreError> {
+        self.heads.fetch_add(1, Ordering::SeqCst);
         self.inner.head(key).await
     }
 
@@ -1273,6 +1289,74 @@ async fn publication_g2_real_r03_lost_acknowledgments_reconcile_against_root_obs
         200,
         "the predecessor history is root-observable"
     );
+
+    // A caller outside the currently admitted node incarnation is denied by the
+    // fresh pre-read admission: no scoped ObjectStore read, HEAD or mutation is
+    // forwarded even when the otherwise valid generation-three attempt is
+    // structurally admissible and the pointer/history are intact.
+    let third = rig
+        .prepare(
+            RemoteBaseGeneration::Committed(second.candidate().clone()),
+            "c",
+            3,
+        )
+        .await;
+    let pointer_before = rig.fixture.root_get(&rig.pointer_path()).body;
+    let current = PublicationPointer::decode(&pointer_before, rig.shard())
+        .expect("the real pointer decodes")
+        .revision()
+        .get();
+    assert_eq!(current, 4, "two real publications advanced the pointer");
+    let denied_attempt = rig.attempt(
+        current,
+        RemoteBaseGeneration::Committed(second.candidate().clone()),
+        &third,
+        0xa3,
+        1,
+    );
+    let etag_before = rig
+        .fixture
+        .root_etag(&rig.pointer_path())
+        .expect("pointer ETag");
+    let etcd_before = rig.etcd_image().await;
+    let foreign = rig.caller(2, 1);
+    rig.store.reset();
+    let result = rig.publish(&foreign, denied_attempt).await;
+    assert!(
+        matches!(
+            result,
+            Err(PublishError::NotAdmitted(AdmissionFailure::Incarnation))
+        ),
+        "a foreign node incarnation is denied before authority metadata, got {result:?}"
+    );
+    assert!(
+        rig.store.get_keys().is_empty(),
+        "a denied caller forwards no scoped GET"
+    );
+    assert_eq!(
+        rig.store.versioned_reads(),
+        0,
+        "a denied caller reads no CURRENT or history"
+    );
+    assert_eq!(rig.store.heads(), 0, "a denied caller sends no HEAD");
+    assert_eq!(rig.store.puts(), 0, "a denied caller puts nothing");
+    assert_eq!(
+        rig.store.counts(),
+        (0, 0, 0),
+        "a denied caller mutates nothing"
+    );
+    assert_eq!(
+        rig.fixture.root_get(&rig.pointer_path()).body,
+        pointer_before,
+        "CURRENT is unchanged"
+    );
+    assert_eq!(
+        rig.fixture.root_etag(&rig.pointer_path()).as_deref(),
+        Some(etag_before.as_str()),
+        "the pointer ETag is unchanged"
+    );
+    assert_eq!(rig.etcd_image().await, etcd_before, "denial writes no etcd");
+
     assert_eq!(
         rig.coord
             .reconcile_publication(&caller, &first_intent, rig.store.as_ref())

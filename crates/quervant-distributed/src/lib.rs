@@ -7,18 +7,21 @@
 //!
 //! No distributed search execution is implemented here. The `catalog` module
 //! provides only a metadata-only etcd-backed index catalog (D02); the `control`
-//! module provides a trusted metadata-only Coordinator control plane (D03).
-//! Neither advertises shard readiness, physical placement or query capability.
+//! module provides the trusted D03 Coordinator desired-state control plane plus
+//! the delivered D04 provisioning, grant-allocation, owner-installation and
+//! fenced publication operations. None of these advertises shard readiness,
+//! physical placement or query capability.
 //!
 //! The `publication` module (D04-C) is a deterministic structural layer: typed
 //! shard-scoped identities, canonical ObjectStore key construction, the bounded
 //! QPUB v1 pointer codec and pure pointer transitions. D04-G1 adds the
 //! immutable QINT v1 intent and QHIS v1 history records, bounded strict
 //! create/confirm helpers, one coherent validated `CURRENT` observation,
-//! generation preservation and the read-only reconciliation engine. Neither
-//! layer advances `CURRENT`, performs a publication compare-and-swap, admits a
-//! caller, activates a writer or deletes anything; those remain D04-G2/H/I and
-//! D14 work.
+//! generation preservation and the read-only reconciliation engine. Those
+//! structural D04-C/D04-G1 layers never advance `CURRENT`, perform a publication
+//! compare-and-swap, admit a caller, activate a writer or delete anything; the
+//! fenced publication composition is delivered separately by D04-G2, while
+//! recovery/activation and retention remain D04-H/I and D14 work.
 //!
 //! D04-P1 adds only the fenced metadata initialization path: the catalog
 //! provisioning lifecycle and records, and Coordinator operations that confirm

@@ -2433,14 +2433,11 @@ impl<C: Connector> CoordinatorDriver<C> {
         let key = pointer_key(shard).map_err(map_publication)?;
         let limits = TransferLimits::new(POINTER_READ_LIMIT_BYTES);
 
-        // One coherent observation of the canonical `CURRENT`, including its
-        // committed intent and predecessor-history proof.
-        let observation = read_authority_observation(objects.as_ref(), shard, bound)
-            .await
-            .map_err(map_metadata)?;
-
         // Fresh pinned admission of the exact latest grant, desired writer,
-        // frozen catalog binding and generation-1 `NORMAL` gate.
+        // frozen catalog binding and generation-1 `NORMAL` gate. This control
+        // operation reads etcd and never mutates it or touches the ObjectStore,
+        // so a caller that is not the admitted node incarnation is rejected
+        // before any `CURRENT`, intent or history metadata is observed.
         let (mut store, snapshot) = self
             .prepare_admin(session, bound, Some(shard.index()), None)
             .await
@@ -2450,6 +2447,13 @@ impl<C: Connector> CoordinatorDriver<C> {
             .await
             .map_err(map_admission)?;
         let admission = publication_admission(&snapshot, &context, shard, attempt, caller)?;
+
+        // One coherent observation of the canonical `CURRENT`, including its
+        // committed intent and predecessor-history proof, after the caller has
+        // been admitted.
+        let observation = read_authority_observation(objects.as_ref(), shard, bound)
+            .await
+            .map_err(map_metadata)?;
 
         // The observed authority record must be exactly the admitted owner,
         // state, generation and request revision.
