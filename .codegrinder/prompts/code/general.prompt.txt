@@ -1,8 +1,6 @@
 <#
-# This prompt fragment is to make sure that the coding agent will not stop execution prematurely (it has been caught doing so in the past).
+## Applies to CODE and CODE_FIXUP. Keep ordinary implementation and test repairs in the same invocation.
 #>
+Follow the approved plan, allowed paths and decision matrix for {{PR_ID}}. Read docs/HIGH_PERFORMANCE_ENGINEERING_GUIDE.md. Implement the specified algorithm, representation, ownership, reuse, fallback and resource bounds. Add the planned deterministic tests of real behavior and work, including failure and cleanup. Preserve the same guarantees during fixups. Do not invent a design or weaken tests.
 
-Follow these guidelines:
-
-- Assume unlimited budget (time, tokens). Also, do not worry about the context window: automatic compaction is performed behind the scenes.
-- Do not abort execution, unless encountering a legitimate hard-stop. Upon stopping: assert the reason for the stop. If it is not ahard-stop reason, resume execution.
+Before handoff, inspect the resulting call chain for repeated work, copying, allocation, unnecessary serialization or I/O, unbounded tasks, lock contention and lost reservations. Correct in-scope defects. Run every mandatory local roadmap check on the final candidate. Diagnose failures, add meaningful coverage, repair and rerun until all pass. Continue through routine checkpoints without waiting for confirmation. Do not stop in anticipation of time, token or context limits. If a genuine hard stop or actual external limit prevents completion, give the exact reason and outstanding work. Do not start unplanned benchmarks or infer elapsed-time gains from work counts.

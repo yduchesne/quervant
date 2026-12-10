@@ -10,7 +10,8 @@ When a PR is planned or implemented under Codegrinder, its structured planning/r
 
 - Return the required structured plan using the exact top-level sections Scope, Steps, Tests, Decision Matrix and Stop Conditions; organize this guide's additional required material within those sections. Do not write a plan file directly or modify the checkout in a planning/review step.
 - Inspect the approved roadmap and referenced architecture on the actual base. Resolve design choices before authorizing the coding agent; block on a genuine unresolved architecture decision or scope conflict. The roadmap/status, approved architectural decisions and workflow configuration are maintainer-owned unless explicitly authorized; do not alter them to expand an agent's scope or pass a check.
-- Codegrinder owns workflow state, commits, pushes, PR creation, the listed roadmap Checks, independent review and merge coordination. Do not instruct the agent to perform or wait for an orchestrator-owned operation. Specify focused agent-owned verification and any required additional nonduplicative gates; assign the final roadmap Checks to the orchestrator. Do not require an equivalent full local matrix to run twice on the same unchanged candidate. A completed coding invocation hands back control normally when all agent-owned work is complete, even though orchestrator gates are pending.
+- CODE and CODE_FIXUP must run and pass every mandatory local roadmap Check on the final candidate before normal handoff. Specify prerequisites, focused tests and the same-invocation repair loop for ordinary build, lint, test and coverage failures. Codegrinder independently reruns all roadmap Checks in VERIFY and owns workflow state, commits, pushes, publication, hosted CI coordination, review and merge. Preserve both executions. Avoid additional equivalent campaigns on unchanged inputs.
+- Apply the [high-performance engineering guide](HIGH_PERFORMANCE_ENGINEERING_GUIDE.md) and section 3H below to initial and corrective plans, coding and independent review. Carry the applicable requirements into the plan itself.
 - Use ordinary executable test results, standard CI and substantive code review under the executable-testing rule below. Do not create qualification manifests, ledgers, test hashes, separate receipts, evidence-only commits or custom log validators. Ordinary product integrity metadata and Codegrinder's workflow persistence are distinct.
 
 This section governs the interpretation of later generic checkpoint, commit, handoff and completion instructions in Codegrinder mode; retain those instructions for separately authorized manual workflows.
@@ -438,6 +439,24 @@ The generated plan must encode these timing rules in the **opening execution con
 
 ---
 
+# 3H. Performance design assessment
+
+For each implementation plan, follow the [high-performance engineering guide](HIGH_PERFORMANCE_ENGINEERING_GUIDE.md). Keep the assessment proportional to the changed path. Identify any absence of runtime impact briefly. Test-only work must still specify the behavior it qualifies. Use the following placement within Codegrinder's existing five headings.
+
+| Heading | What the planner must settle |
+|---|---|
+| Scope | Trace the production call chain on the actual base. Name the workload, frequency, cost drivers and baseline behavior. Include an inexpensive or unaffected case and identify the applicable evidence levels. |
+| Steps | Specify the algorithm and representation, expected and worst-case work, data movement, peak retained resources and lifetimes. Identify avoidable traversals, allocations, copies and network calls. Specify reuse keys, owners, invalidation, synchronization, concurrency, queues, reservations, retries, cancellation and release where relevant. |
+| Tests | Define the fixture, actual observation point, expected work or bound and independent result oracle. Include a case that would expose unnecessary work, plus fallback, exhaustion or interruption where applicable. Name the test targets and commands that select them. Keep mandatory Checks deterministic. For approved timing objectives define the baseline, comparable workloads, controls, targets and regression limits under [BENCHMARKING.md](BENCHMARKING.md). |
+| Decision Matrix | Prescribe how eligibility, stale data, missing optional state, overload and failed checks affect execution. Specify fallback or safe rejection and the in-scope repair path. Never use a performance shortcut to waive required evidence. |
+| Stop Conditions | Identify indispensable unresolved choices such as an unapproved capacity limit, trust boundary or semantic trade-off. Resolve these before issuing a READY plan. |
+
+For example, a reader activation plan should state which assignment and generation can share an open, which fresh checks must still run, how replacement and draining overlap, and where tests count physical opens and simultaneous reservations. Replace vague instructions to “optimize” with the approved design and measurable expectations. Use approved limits or derive the assertion from fixture configuration. Avoid invented thresholds.
+
+During review, trace the actual implementation independently of the plan. Require fixes for demonstrated inefficiencies, broken bounds or absent required tests, including defects inherited from the design. Explain the affected operation and workload. In REPLAN, reconcile each finding with the previous guarantees and carry retained tests, new regression cases and mandatory checks into CODE_FIXUP. Use the same assessment for reviewer-proposed repairs. No separate performance report is required for ordinary implementation work.
+
+---
+
 # 4. Recommended document structure
 
 A detailed PR plan should normally contain the following sections.
@@ -448,6 +467,7 @@ Purpose
 Architectural invariants and invariant-to-test traceability
 Correctness risk, adversarial cases, cross-component impact, and oracle strategy
 Pre-implementation correctness gate
+Performance design assessment and applicable evidence levels (section 3H)
 Current-main facts
 In-progress status/evidence reconciliation (when applicable)
 Scope
@@ -815,7 +835,8 @@ Do not invent exact command names; inspect the repository's current CI and scrip
 - [ ] Local durability or remote RustFS recovery verified as applicable.
 - [ ] Cache eviction never deletes authoritative objects.
 - [ ] Query/segment correctness and negative cases tested.
-- [ ] No v0.2 distribution or v0.3 vector scope leakage.
+- [ ] No out-of-scope distribution or vector changes beyond the approved milestone.
+- [ ] Independently traced the complete execution path, checked peak resource ownership and verified deterministic work and regression assertions where required.
 - [ ] Benchmarks are correctness-gated and reproducible when applicable.
 - [ ] Required commands actually passed at their specified stage on the correct tested inputs; unresolved failures classified.
 - [ ] Routine checkpoints continued into the next authorized unfinished task; any incomplete handoff has an evidenced termination reason under §3F.
@@ -954,6 +975,7 @@ Copy this outline and fill in repository-verified details:
 Purpose and dominant invariant
 Invariant/test traceability; state, boundary, failure, and cross-component matrices
 Adversarial test and oracle strategy; pre-implementation correctness gate
+Performance design assessment, work bounds and regression cases (section 3H)
 Current-main facts and existing abstractions
 In-progress branch/evidence reconciliation (if applicable)
 In scope / explicitly out of scope
@@ -989,6 +1011,7 @@ Before delivering a detailed PR plan, verify:
 - [ ] For an in-progress/follow-up plan, the implementation branch and status report were reconciled with actual code/evidence.
 - [ ] Existing work is classified as DONE + VERIFIED, DONE NOT VERIFIED, PARTIAL, NOT STARTED, or BLOCKED where applicable.
 - [ ] The roadmap scope was reconciled with actual implementation.
+- [ ] Section 3H is covered, including the design, ownership, resource bounds and evidence appropriate to the change.
 - [ ] Existing abstractions are explicitly identified.
 - [ ] The PR has one dominant architectural concern.
 - [ ] Invariants are explicit, falsifiable, and traced to acceptance tests and evidence.

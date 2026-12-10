@@ -29,6 +29,12 @@ These instructions apply across the Quervant repository.
 - Do not silently conflate DNS/domain canonicalization with similarity matching. Preserve distinct domain identities.
 - Prefer descriptive tests that cover observable behavior and failure modes over implementation details.
 
+## Performance design and acceptance
+
+Apply the [High-performance engineering guide](docs/HIGH_PERFORMANCE_ENGINEERING_GUIDE.md) to every runtime change, including fixes. Planners must specify the cost of the complete path, ownership, bounds and regression cases. Implementers must preserve those choices and check the actual work before handoff. Reviewers must independently examine the resulting execution path, including design defects carried over from the plan.
+
+Use deterministic executable tests for performance-sensitive behavior, including cheap, fallback and failure cases. Remove proven redundant work while preserving safety and observable semantics. Require controlled measurements for timing or throughput claims and explicit performance targets. Keep routine CI deterministic and retain all existing QA gates.
+
 ## Dispatch and hot-path performance rules
 
 - Prefer concrete types and generic trait bounds (static dispatch) for CPU-bound per-posting, per-document, per-term, per-token and per-decoded-value operations when they enable inlining and measurable optimization.
