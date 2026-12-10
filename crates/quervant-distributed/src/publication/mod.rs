@@ -30,8 +30,8 @@ mod types;
 pub use keys::{history_key, intent_key, manifest_key, pointer_key, segment_key, state_key};
 pub use metadata::{
     AuthorityObservation, MetadataError, PublicationHistory, PublicationIntent, PublishAttempt,
-    ReconcileOutcome, create_or_confirm_history, create_or_confirm_intent,
-    preserve_current_history, read_authority_observation, reconcile_attempt,
+    ReconcileOutcome, create_or_confirm_intent, preserve_current_history,
+    read_authority_observation, reconcile_attempt,
 };
 pub use transition::Transition;
 pub use types::{

@@ -27,9 +27,9 @@ use quervant_distributed::control::{Incarnation, NodeId};
 use quervant_distributed::publication::{
     CommittedGeneration, CommittedGenerationId, GrantId, InstalledOwner, OwnerEpoch,
     PointerRevision, PublicationHistory, PublicationId, PublicationIntent, PublicationPointer,
-    PublishAttempt, ReconcileOutcome, RecoveryGeneration, Transition, create_or_confirm_history,
-    create_or_confirm_intent, history_key, intent_key, pointer_key, preserve_current_history,
-    read_authority_observation, reconcile_attempt,
+    PublishAttempt, ReconcileOutcome, RecoveryGeneration, Transition, create_or_confirm_intent,
+    history_key, intent_key, pointer_key, preserve_current_history, read_authority_observation,
+    reconcile_attempt,
 };
 use quervant_objectstore::{
     ByteRange, ConditionalObjectStore, ConditionalWriteError, ContentDescriptor, ObjectKey,
@@ -461,41 +461,92 @@ async fn metadata_real_r01_creates_exact_intent_and_history_on_real_services() {
         (intent_bytes.clone(), etag.clone())
     );
 
-    // The exact history record for the committed descriptor is created once.
+    // Test state setup (not G1 production publication): root seeds the exact
+    // canonical first-generation CURRENT for the committed intent.
+    root_put_pointer(
+        &fixture,
+        &pointer_with_commit(shard, intent.committed().unwrap()),
+    );
+    let current_path = fixture.layouts[0].full("authority/CURRENT");
+    let pointer_bytes = fixture.root_get(&current_path).body;
+    let seeded_etag = fixture.root_etag(&current_path).expect("pointer ETag");
+
+    // The exact history record for the committed descriptor is preserved once
+    // from a validated observation of this store's CURRENT.
     let history = PublicationHistory::new(shard, intent.committed().unwrap()).unwrap();
     let history_bytes = history.encode().unwrap();
     let history_key = history_key(shard, history.generation()).unwrap();
-    create_or_confirm_history(&store, &history, deadline())
+    let observation = read_authority_observation(&store, shard, deadline())
         .await
-        .expect("create history");
+        .expect("observe seeded CURRENT");
+    assert_eq!(
+        observation.pointer().committed(),
+        Some(intent.committed().unwrap())
+    );
+    let preserved = preserve_current_history(&store, &observation, deadline())
+        .await
+        .expect("preserve history")
+        .expect("committed generation");
+    assert_eq!(preserved, ContentDescriptor::of(&history_bytes));
     let (stored_history, history_etag) = root_exact(&fixture, &history_key);
     assert_eq!(stored_history, history_bytes);
-    create_or_confirm_history(&store, &history, deadline())
+    assert_current_unchanged(&fixture, &current_path, &pointer_bytes, &seeded_etag);
+
+    // Identical confirmation reads but never rewrites the record.
+    let observation = read_authority_observation(&store, shard, deadline())
+        .await
+        .expect("re-observe");
+    preserve_current_history(&store, &observation, deadline())
         .await
         .expect("confirm history");
     assert_eq!(
         root_exact(&fixture, &history_key),
         (history_bytes.clone(), history_etag.clone())
     );
+    assert_current_unchanged(&fixture, &current_path, &pointer_bytes, &seeded_etag);
 
-    // A different valid QHIS for the same shard and generation -- derived from
-    // the already constructed changed-owner, same-identity intent -- conflicts
-    // at the occupied generation key. Independent root observation proves the
-    // original record was neither overwritten nor otherwise altered.
-    let conflicting_history =
-        PublicationHistory::new(shard, conflicting.committed().unwrap()).unwrap();
+    // A different valid QHIS for the same shard and generation conflicts at the
+    // occupied generation key. The conflicting commit is created under its own
+    // distinct PublicationId, and fixture-only root writes switch CURRENT to it
+    // so preservation validates it and then conflicts at the occupied key.
+    let conflicting_history_intent = intent_for(
+        shard,
+        RemoteBaseGeneration::Empty,
+        1,
+        2,
+        b"real manifest 1",
+        0xa9,
+        owner(),
+    );
+    create_or_confirm_intent(&store, &conflicting_history_intent, deadline())
+        .await
+        .expect("create the distinct history intent");
+    let conflicting_committed = conflicting_history_intent.committed().unwrap();
+    let conflicting_history = PublicationHistory::new(shard, conflicting_committed).unwrap();
     assert_ne!(conflicting_history, history);
     assert_eq!(conflicting_history.generation(), history.generation());
+    root_put_pointer(&fixture, &pointer_with_commit(shard, conflicting_committed));
+    let switched_bytes = fixture.root_get(&current_path).body;
+    let switched_etag = fixture
+        .root_etag(&current_path)
+        .expect("switched pointer ETag");
+    let observation = read_authority_observation(&store, shard, deadline())
+        .await
+        .expect("observe the switched CURRENT");
+    assert_eq!(
+        observation.pointer().committed(),
+        Some(conflicting_committed)
+    );
     assert!(matches!(
-        create_or_confirm_history(&store, &conflicting_history, deadline()).await,
+        preserve_current_history(&store, &observation, deadline()).await,
         Err(quervant_distributed::publication::MetadataError::IdentityConflict)
     ));
     assert_eq!(
         root_exact(&fixture, &history_key),
-        (history_bytes, history_etag)
+        (history_bytes.clone(), history_etag.clone()),
+        "the first committed history record is never replaced"
     );
-
-    assert_eq!(fixture.root_get(&current_path).status, 404);
+    assert_current_unchanged(&fixture, &current_path, &switched_bytes, &switched_etag);
 }
 
 // ---------------------------------------------------------------------------
@@ -1041,23 +1092,29 @@ async fn metadata_real_r04_required_metadata_fails_closed_on_real_services() {
     create_or_confirm_intent(&store, &first, deadline())
         .await
         .expect("create first intent");
+    // Fixture root seeds the legal first-generation CURRENT; preservation then
+    // creates the first-generation QHIS from a validated observation.
+    root_put_pointer(&fixture, &pointer_with_commit(shard, first_committed));
+    let current_path = fixture.layouts[0].full("authority/CURRENT");
+    let observation = read_authority_observation(&store, shard, deadline())
+        .await
+        .expect("observe the seeded first generation");
+    assert_eq!(observation.pointer().committed(), Some(first_committed));
+    preserve_current_history(&store, &observation, deadline())
+        .await
+        .expect("preserve the first-generation QHIS")
+        .expect("committed first generation");
+    // Only then create the second intent and root-seed the generation-two
+    // pointer.
     create_or_confirm_intent(&store, &second, deadline())
         .await
         .expect("create second intent");
-    create_or_confirm_history(
-        &store,
-        &PublicationHistory::new(shard, first_committed).unwrap(),
-        deadline(),
-    )
-    .await
-    .expect("create first history");
     root_put_pointer(
         &fixture,
         &pointer_with_second(shard, first_committed, second_committed),
     );
-    let current_path = fixture.layouts[0].full("authority/CURRENT");
-    let pointer_bytes = fixture.root_get(&current_path).body;
-    let seeded_etag = fixture.root_etag(&current_path).expect("pointer ETag");
+    let mut pointer_bytes = fixture.root_get(&current_path).body;
+    let mut seeded_etag = fixture.root_etag(&current_path).expect("pointer ETag");
 
     let first_history_key = history_key(shard, first_committed.generation()).unwrap();
     let history_path = first_history_key.as_str();
@@ -1109,6 +1166,126 @@ async fn metadata_real_r04_required_metadata_fails_closed_on_real_services() {
     // Intact generation-two state: the exact first attempt is historical, the
     // absent-intent challenger reports the exact first-generation winner and
     // the exact second attempt is current.
+    r4_generation_two_intact(
+        &fixture,
+        &store,
+        shard,
+        &current_path,
+        &pointer_bytes,
+        &seeded_etag,
+        &first,
+        &second,
+        &challenger,
+        first_committed,
+    )
+    .await;
+
+    // I3 zero-gap owner-change counterexample: a distinct generation-two QINT is
+    // bound to owner epoch 2 but expects revision 3, while the generation-one
+    // predecessor QINT publishes at revision 3 under owner epoch 1. There is no
+    // revision left for the owner installation, so both G1 calls fail closed.
+    let zero_gap_second = intent_for(
+        shard,
+        RemoteBaseGeneration::Committed(
+            RemoteGeneration::new(1, first_committed.manifest()).unwrap(),
+        ),
+        2,
+        3,
+        b"real manifest 2",
+        0xaa,
+        owner_at(1, 1, 2),
+    );
+    let zero_gap_committed = zero_gap_second.committed().unwrap();
+    create_or_confirm_intent(&store, &zero_gap_second, deadline())
+        .await
+        .expect("create the zero-gap second intent");
+    let zero_gap_key = intent_key(
+        shard,
+        CommittedGenerationId::new(zero_gap_second.generation()).unwrap(),
+        zero_gap_second.publication_id(),
+    )
+    .unwrap();
+    let zero_gap_bytes = zero_gap_second.encode().unwrap();
+    let (stored_zero_gap, zero_gap_etag) = root_exact(&fixture, &zero_gap_key);
+    assert_eq!(stored_zero_gap, zero_gap_bytes);
+    // Fixture-only pure transitions: install owner epoch 2 at revision 2,
+    // publish the first descriptor under it at revision 3 and the zero-gap
+    // second descriptor at revision 4.
+    let epoch_two = owner_at(1, 1, 2);
+    let zero_gap_pointer = {
+        let pointer = changed(PublicationPointer::initial(shard).install_owner(
+            revision(1),
+            shard,
+            recovery(1),
+            epoch_two,
+        ));
+        let pointer = changed(pointer.publish_generation(
+            pointer.revision(),
+            shard,
+            recovery(1),
+            epoch_two,
+            None,
+            first_committed,
+        ));
+        changed(pointer.publish_generation(
+            pointer.revision(),
+            shard,
+            recovery(1),
+            epoch_two,
+            Some(first_committed),
+            zero_gap_committed,
+        ))
+    };
+    assert_eq!(zero_gap_pointer.revision().get(), 4);
+    assert_eq!(zero_gap_pointer.owner(), Some(epoch_two));
+    root_put_pointer(&fixture, &zero_gap_pointer);
+    let zero_gap_current_bytes = fixture.root_get(&current_path).body;
+    let zero_gap_current_etag = fixture
+        .root_etag(&current_path)
+        .expect("zero-gap CURRENT ETag");
+    assert_ne!(zero_gap_current_bytes, pointer_bytes);
+    let creates_before = store.creates();
+    let counts_before = store.counts();
+    assert!(matches!(
+        read_authority_observation(&store, shard, deadline()).await,
+        Err(quervant_distributed::publication::MetadataError::InconsistentAuthority)
+    ));
+    assert_current_unchanged(
+        &fixture,
+        &current_path,
+        &zero_gap_current_bytes,
+        &zero_gap_current_etag,
+    );
+    assert_eq!(
+        root_exact(&fixture, &zero_gap_key),
+        (zero_gap_bytes.clone(), zero_gap_etag.clone())
+    );
+    assert!(matches!(
+        reconcile_attempt(&store, &zero_gap_second, deadline()).await,
+        Err(quervant_distributed::publication::MetadataError::InconsistentAuthority)
+    ));
+    assert_eq!(store.creates(), creates_before, "no G1 strict create");
+    assert_eq!(store.counts(), counts_before, "no G1 put, CAS or delete");
+    assert_current_unchanged(
+        &fixture,
+        &current_path,
+        &zero_gap_current_bytes,
+        &zero_gap_current_etag,
+    );
+    assert_eq!(
+        root_exact(&fixture, &zero_gap_key),
+        (zero_gap_bytes, zero_gap_etag)
+    );
+    // Root-restore the original generation-two pointer (fixture setup) and
+    // recheck the intact current/historical results.
+    root_put_pointer(
+        &fixture,
+        &pointer_with_second(shard, first_committed, second_committed),
+    );
+    pointer_bytes = fixture.root_get(&current_path).body;
+    seeded_etag = fixture
+        .root_etag(&current_path)
+        .expect("restored generation-two pointer ETag");
     r4_generation_two_intact(
         &fixture,
         &store,

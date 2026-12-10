@@ -27,8 +27,8 @@ use crate::control::{Incarnation, NodeId};
 use super::keys::{history_key, intent_key, pointer_key};
 use super::metadata::{
     AuthorityObservation, MetadataError, PublicationHistory, PublicationIntent, PublishAttempt,
-    ReconcileOutcome, create_or_confirm_history, create_or_confirm_intent,
-    preserve_current_history, read_authority_observation, reconcile_attempt,
+    ReconcileOutcome, create_or_confirm_intent, preserve_current_history,
+    read_authority_observation, reconcile_attempt,
 };
 use super::transition::Transition;
 use super::types::{
@@ -1332,41 +1332,72 @@ async fn metadata_t3_corrupt_stored_intent_fails_closed() {
 }
 
 #[tokio::test]
-async fn metadata_t3_history_create_confirm_and_conflict() {
+async fn metadata_t3_history_is_preserved_only_from_a_validated_observation() {
+    // I1: the only history write path is preservation from a validated
+    // observation of the target store's current committed generation. There is
+    // no public helper that persists a caller-built `PublicationHistory`.
     let shard = shard();
     let intent = Request::new(shard, 1, 0x35).intent();
     let committed = intent.committed().unwrap();
     let history = history_for(shard, committed);
     let expected_bytes = history.encode().unwrap();
     let store = Arc::new(conditional_store());
+    seed_pointer(&store, shard, &pointer_for(shard, &[committed]));
+    seed_object(&store, &intent_key_for(&intent), &intent.encode().unwrap());
     let guarded = GuardedStore::new(store.clone());
-    let returned = create_or_confirm_history(&guarded, &history, deadline())
+    let observation = read_authority_observation(&guarded, shard, deadline())
+        .await
+        .expect("observed committed CURRENT");
+    let returned = preserve_current_history(&guarded, &observation, deadline())
         .await
         .expect("create history");
-    assert_eq!(returned, descriptor(&expected_bytes));
+    assert_eq!(returned, Some(descriptor(&expected_bytes)));
     assert_eq!(
         store.object(&history_key_for(shard, committed)).unwrap(),
         expected_bytes
     );
     // Idempotent confirmation of the exact same generation record.
-    let again = create_or_confirm_history(&guarded, &history, deadline())
+    let again = preserve_current_history(&guarded, &observation, deadline())
         .await
         .expect("confirm history");
-    assert_eq!(again, descriptor(&expected_bytes));
+    assert_eq!(again, Some(descriptor(&expected_bytes)));
     assert_eq!(guarded.counts().creates, 2);
-    assert_eq!(guarded.counts().gets, 2);
+    assert_eq!(guarded.counts().puts, 0);
+    assert_eq!(guarded.counts().swaps, 0);
+    assert_eq!(guarded.counts().deletes, 0);
 
-    // A different valid record for the same generation is a conflict.
+    // A different valid record for the same generation is a conflict. The
+    // distinct `PublicationId` gets its own canonical QINT and a fixture-only
+    // `CURRENT` switch to the resulting committed descriptor.
     let other_intent = Request::new(shard, 1, 0x36).intent();
-    let other = history_for(shard, other_intent.committed().unwrap());
+    let other_committed = other_intent.committed().unwrap();
+    assert_ne!(other_committed, committed);
+    seed_object(
+        &store,
+        &intent_key_for(&other_intent),
+        &other_intent.encode().unwrap(),
+    );
+    seed_pointer(&store, shard, &pointer_for(shard, &[other_committed]));
+    let other_observation = read_authority_observation(&guarded, shard, deadline())
+        .await
+        .expect("observed the switched CURRENT");
     assert!(matches!(
-        create_or_confirm_history(&guarded, &other, deadline()).await,
+        preserve_current_history(&guarded, &other_observation, deadline()).await,
         Err(MetadataError::IdentityConflict)
     ));
     assert_eq!(
         store.object(&history_key_for(shard, committed)).unwrap(),
         expected_bytes,
         "the first committed history record is never replaced"
+    );
+    assert_eq!(guarded.counts().creates, 3);
+    assert_eq!(guarded.counts().puts, 0);
+    assert_eq!(guarded.counts().swaps, 0);
+    assert_eq!(guarded.counts().deletes, 0);
+    assert_eq!(
+        store.object(&pointer_key_for(shard)).unwrap(),
+        pointer_for(shard, &[other_committed]).encode().unwrap(),
+        "no preservation path writes CURRENT"
     );
 }
 
@@ -1582,6 +1613,7 @@ async fn metadata_t5_initial_current_preserves_nothing() {
     assert_eq!(guarded.counts().puts, 0);
     assert_eq!(guarded.counts().swaps, 0);
     assert_eq!(guarded.counts().deletes, 0);
+    // The empty-observation path returns before any additional target read.
     assert_eq!(guarded.counts().versioned_reads, 1);
     assert_eq!(
         store.object(&pointer_key_for(shard)).unwrap(),
@@ -1617,6 +1649,10 @@ async fn metadata_t5_confirmed_commit_preserves_one_identical_history_record() {
     assert_eq!(guarded.counts().puts, 0);
     assert_eq!(guarded.counts().swaps, 0);
     assert_eq!(guarded.counts().deletes, 0);
+    // One observation of the input plus the fresh target-store observation, then
+    // the single strict create and its exact confirmation read.
+    assert_eq!(guarded.counts().versioned_reads, 2);
+    assert_eq!(guarded.counts().gets, 3);
 
     // An owner transition that preserves the committed descriptor preserves
     // exactly the same QHIS bytes.
@@ -1682,6 +1718,213 @@ async fn metadata_t5_staged_candidate_cannot_be_preserved() {
         store.object(&history_key_for(shard, intent.committed().unwrap())),
         None
     );
+}
+
+/// Assert that preserving an observation of another store through `target`
+/// fails with the expected typed error, creates no QHIS record, leaves the
+/// target `CURRENT` bytes unchanged and submits no guarded mutation.
+async fn assert_preservation_rejected(
+    target: &Arc<FakeObjectStore>,
+    observation: &AuthorityObservation,
+    shard: LogicalShardId,
+    committed: CommittedGeneration,
+    expected: fn(&MetadataError) -> bool,
+) -> MetadataError {
+    let pointer_bytes = target.object(&pointer_key_for(shard));
+    let history_key = history_key_for(shard, committed);
+    let guarded = GuardedStore::new(target.clone());
+    let error = preserve_current_history(&guarded, observation, deadline())
+        .await
+        .expect_err("foreign preservation must fail closed");
+    assert!(expected(&error), "unexpected preservation error: {error:?}");
+    assert_eq!(target.object(&history_key), None, "no QHIS is created");
+    assert_eq!(
+        target.object(&pointer_key_for(shard)),
+        pointer_bytes,
+        "preservation never writes CURRENT"
+    );
+    let counts = guarded.counts();
+    assert_eq!(counts.creates, 0);
+    assert_eq!(counts.puts, 0);
+    assert_eq!(counts.swaps, 0);
+    assert_eq!(counts.deletes, 0);
+    error
+}
+
+#[tokio::test]
+async fn metadata_t5_cross_store_observation_never_creates_history() {
+    // I2: a QHIS create requires a fresh bounded observation of the *target*
+    // store that validates the same complete committed generation.
+    let shard = shard();
+    let intent = Request::new(shard, 1, 0xa0).intent();
+    let committed = intent.committed().unwrap();
+    let intent_bytes = intent.encode().unwrap();
+    let history_bytes = history_for(shard, committed).encode().unwrap();
+    let history_key = history_key_for(shard, committed);
+
+    let source = Arc::new(conditional_store());
+    seed_pointer(source.as_ref(), shard, &pointer_for(shard, &[committed]));
+    seed_object(source.as_ref(), &intent_key_for(&intent), &intent_bytes);
+    let observation = read_authority_observation(&source, shard, deadline())
+        .await
+        .expect("validated source observation");
+    assert_eq!(observation.pointer().committed(), Some(committed));
+    assert_eq!(observation.shard(), shard);
+
+    // A valid empty target CURRENT is not matching authority.
+    let empty = Arc::new(conditional_store());
+    seed_pointer(empty.as_ref(), shard, &PublicationPointer::initial(shard));
+    assert_preservation_rejected(&empty, &observation, shard, committed, |error| {
+        matches!(error, MetadataError::InconsistentAuthority)
+    })
+    .await;
+
+    // A different, fully validated committed generation is not matching
+    // authority either, even though the target store itself is consistent.
+    let different = Request::new(shard, 1, 0xa1).intent();
+    let different_committed = different.committed().unwrap();
+    assert_ne!(different_committed, committed);
+    let other = Arc::new(conditional_store());
+    seed_pointer(
+        other.as_ref(),
+        shard,
+        &pointer_for(shard, &[different_committed]),
+    );
+    seed_object(
+        other.as_ref(),
+        &intent_key_for(&different),
+        &different.encode().unwrap(),
+    );
+    assert_preservation_rejected(&other, &observation, shard, committed, |error| {
+        matches!(error, MetadataError::InconsistentAuthority)
+    })
+    .await;
+
+    // Missing and corrupt target CURRENT propagate their typed read errors.
+    let absent = Arc::new(conditional_store());
+    assert_preservation_rejected(&absent, &observation, shard, committed, |error| {
+        matches!(error, MetadataError::MissingAuthority)
+    })
+    .await;
+    let corrupt = Arc::new(conditional_store());
+    seed_object(
+        corrupt.as_ref(),
+        &pointer_key_for(shard),
+        b"not a qpub record",
+    );
+    assert_preservation_rejected(&corrupt, &observation, shard, committed, |error| {
+        matches!(error, MetadataError::CorruptRecord)
+    })
+    .await;
+
+    // A target CURRENT that names the same commit but lacks its immutable QINT
+    // (or holds a corrupt one) fails during the fresh validation.
+    let missing_intent = Arc::new(conditional_store());
+    seed_pointer(
+        missing_intent.as_ref(),
+        shard,
+        &pointer_for(shard, &[committed]),
+    );
+    assert_preservation_rejected(&missing_intent, &observation, shard, committed, |error| {
+        matches!(error, MetadataError::MissingMetadata)
+    })
+    .await;
+    let corrupt_intent = Arc::new(conditional_store());
+    seed_pointer(
+        corrupt_intent.as_ref(),
+        shard,
+        &pointer_for(shard, &[committed]),
+    );
+    seed_object(
+        corrupt_intent.as_ref(),
+        &intent_key_for(&intent),
+        b"bad qint",
+    );
+    assert_preservation_rejected(&corrupt_intent, &observation, shard, committed, |error| {
+        matches!(error, MetadataError::CorruptRecord)
+    })
+    .await;
+
+    // An injected target read interrupt is propagated, never confirmed.
+    let interrupted = Arc::new(conditional_store());
+    seed_pointer(
+        interrupted.as_ref(),
+        shard,
+        &pointer_for(shard, &[committed]),
+    );
+    seed_object(
+        interrupted.as_ref(),
+        &intent_key_for(&intent),
+        &intent_bytes,
+    );
+    let pointer_bytes = interrupted.object(&pointer_key_for(shard));
+    let guarded = GuardedStore::new(interrupted.clone());
+    guarded.fail_get_at(1, FakeGet::Interrupt);
+    assert!(matches!(
+        preserve_current_history(&guarded, &observation, deadline()).await,
+        Err(MetadataError::Unavailable(_))
+    ));
+    assert_eq!(interrupted.object(&history_key), None);
+    assert_eq!(interrupted.object(&pointer_key_for(shard)), pointer_bytes);
+    let counts = guarded.counts();
+    assert_eq!(counts.creates, 0);
+    assert_eq!(counts.puts, 0);
+    assert_eq!(counts.swaps, 0);
+    assert_eq!(counts.deletes, 0);
+
+    // An already exhausted absolute deadline performs no target read or create.
+    let expired_store = Arc::new(conditional_store());
+    seed_pointer(
+        expired_store.as_ref(),
+        shard,
+        &pointer_for(shard, &[committed]),
+    );
+    seed_object(
+        expired_store.as_ref(),
+        &intent_key_for(&intent),
+        &intent_bytes,
+    );
+    let pointer_bytes = expired_store.object(&pointer_key_for(shard));
+    let guarded = GuardedStore::new(expired_store.clone());
+    assert!(matches!(
+        preserve_current_history(&guarded, &observation, expired()).await,
+        Err(MetadataError::Deadline)
+    ));
+    assert_eq!(
+        guarded.counts(),
+        Counts {
+            gets: 0,
+            versioned_reads: 0,
+            creates: 0,
+            puts: 0,
+            swaps: 0,
+            deletes: 0,
+        }
+    );
+    assert_eq!(expired_store.object(&history_key), None);
+    assert_eq!(expired_store.object(&pointer_key_for(shard)), pointer_bytes);
+
+    // Same-store preservation and a later legal owner or recovery pointer that
+    // retains the exact committed generation succeed.
+    for pointer in [
+        pointer_for(shard, &[committed]),
+        pointer_with_higher_owner(shard, &[committed]),
+        pointer_after_recovery(shard, &[committed]),
+    ] {
+        let target = Arc::new(conditional_store());
+        seed_pointer(target.as_ref(), shard, &pointer);
+        seed_object(target.as_ref(), &intent_key_for(&intent), &intent_bytes);
+        let target_observation = read_authority_observation(&target, shard, deadline())
+            .await
+            .expect("valid target observation");
+        let preserved = preserve_current_history(&target, &target_observation, deadline())
+            .await
+            .expect("same-store preservation succeeds");
+        assert_eq!(preserved, Some(descriptor(&history_bytes)));
+        assert_eq!(target.object(&history_key), Some(history_bytes.clone()));
+        assert_eq!(target.put_calls(), 0);
+        assert_eq!(target.delete_calls(), 0);
+    }
 }
 
 async fn observation_error(
@@ -2110,6 +2353,188 @@ async fn metadata_t6_later_same_recovery_revision_requires_a_strictly_higher_own
     assert_eq!(guarded.counts().deletes, 0);
 }
 
+/// Build a structurally valid pointer image with the supplied revision,
+/// recovery generation, state and optional owner. The owner's grant is bound to
+/// the pointer recovery generation, and the recovery operation targets exactly
+/// that generation.
+fn pointer_with_recovery_shape(
+    shard: LogicalShardId,
+    committed: CommittedGeneration,
+    revision_value: u64,
+    recovery_value: u64,
+    state: PointerState,
+    owner: Option<InstalledOwner>,
+) -> PublicationPointer {
+    let operation = RecoveryOperationId::from_source(recovery(recovery_value - 1))
+        .expect("recovery operation for the target generation");
+    PublicationPointer::from_parts(
+        shard,
+        revision(revision_value),
+        recovery(recovery_value),
+        state,
+        Some(operation),
+        owner,
+        Some(committed),
+    )
+    .expect("structurally valid recovery image")
+}
+
+/// Observe one structurally valid recovery image of a generation-one commit and
+/// assert the Step 6 floor decision. Positive images preserve exactly one
+/// history record through the same store.
+async fn assert_recovery_floor(
+    intent: &PublicationIntent,
+    pointer: &PublicationPointer,
+    accepted: bool,
+) {
+    let shard = intent.shard();
+    let committed = intent.committed().unwrap();
+    let intent_bytes = intent.encode().unwrap();
+    let history_key = history_key_for(shard, committed);
+    let store = Arc::new(conditional_store());
+    seed_pointer(store.as_ref(), shard, pointer);
+    seed_object(store.as_ref(), &intent_key_for(intent), &intent_bytes);
+    let guarded = GuardedStore::new(store.clone());
+    let result = read_authority_observation(&guarded, shard, deadline()).await;
+    if accepted {
+        let observation = result.expect("the exact transition floor confirms");
+        let preserved = preserve_current_history(&guarded, &observation, deadline())
+            .await
+            .expect("preserve the accepted recovery image");
+        assert_eq!(
+            preserved,
+            Some(descriptor(&history_for(shard, committed).encode().unwrap()))
+        );
+        assert_eq!(
+            store.object(&history_key),
+            Some(history_for(shard, committed).encode().unwrap())
+        );
+        return;
+    }
+    assert!(
+        matches!(result, Err(MetadataError::InconsistentAuthority)),
+        "the short recovery floor must fail closed: {result:?}"
+    );
+    assert_eq!(store.object(&history_key), None, "no QHIS is created");
+    let counts = guarded.counts();
+    assert_eq!(counts.creates, 0);
+    assert_eq!(counts.puts, 0);
+    assert_eq!(counts.swaps, 0);
+    assert_eq!(counts.deletes, 0);
+    assert_eq!(
+        store.object(&pointer_key_for(shard)).unwrap(),
+        pointer.encode().unwrap(),
+        "no failed proof writes CURRENT"
+    );
+}
+
+#[tokio::test]
+async fn metadata_t6_later_recovery_revision_floor_is_checked() {
+    // I3: a preserved commit observed under a later recovery generation must
+    // contain every begin/finish barrier pair and the state-dependent owner
+    // installation. The intent publishes at revision 3.
+    let shard = shard();
+    let intent = Request::new(shard, 1, 0xd0).intent();
+    let committed = intent.committed().unwrap();
+    assert_eq!(intent.expected_revision().checked_next().unwrap().get(), 3);
+
+    // One crossed recovery generation: minima 4 (Recovering), 5 (Normal with no
+    // owner) and 6 (Normal with an installed owner).
+    let cases = [
+        (4, PointerState::Recovering, None, true),
+        (4, PointerState::Normal, None, false),
+        (5, PointerState::Normal, None, true),
+        (5, PointerState::Normal, Some(owner_at(1, 1, 1, 2)), false),
+        (6, PointerState::Normal, Some(owner_at(1, 1, 1, 2)), true),
+    ];
+    for (revision_value, state, owner, accepted) in cases {
+        let pointer =
+            pointer_with_recovery_shape(shard, committed, revision_value, 2, state, owner);
+        assert_recovery_floor(&intent, &pointer, accepted).await;
+    }
+    // The same figure one revision early is Recovering at the publication
+    // revision and is rejected by the exact-revision recovery mismatch.
+    let early = pointer_with_recovery_shape(shard, committed, 3, 2, PointerState::Recovering, None);
+    assert_recovery_floor(&intent, &early, false).await;
+
+    // Two crossed recovery generations isolate the Recovering floor: the
+    // minimum is 6, so a Recovering image at revision 5 is provably short by one
+    // complete barrier pair plus the missing begin transition.
+    let two_barriers_recovering =
+        pointer_with_recovery_shape(shard, committed, 6, 3, PointerState::Recovering, None);
+    assert_recovery_floor(&intent, &two_barriers_recovering, true).await;
+    let two_barriers_short =
+        pointer_with_recovery_shape(shard, committed, 5, 3, PointerState::Recovering, None);
+    assert_recovery_floor(&intent, &two_barriers_short, false).await;
+    // Two-barrier Normal minima are 7 without an owner and 8 with one.
+    let two_barriers_normal =
+        pointer_with_recovery_shape(shard, committed, 7, 3, PointerState::Normal, None);
+    assert_recovery_floor(&intent, &two_barriers_normal, true).await;
+    let two_barriers_normal_short =
+        pointer_with_recovery_shape(shard, committed, 6, 3, PointerState::Normal, None);
+    assert_recovery_floor(&intent, &two_barriers_normal_short, false).await;
+    let two_barriers_owner = pointer_with_recovery_shape(
+        shard,
+        committed,
+        8,
+        3,
+        PointerState::Normal,
+        Some(owner_at(1, 1, 1, 3)),
+    );
+    assert_recovery_floor(&intent, &two_barriers_owner, true).await;
+    let two_barriers_owner_short = pointer_with_recovery_shape(
+        shard,
+        committed,
+        7,
+        3,
+        PointerState::Normal,
+        Some(owner_at(1, 1, 1, 3)),
+    );
+    assert_recovery_floor(&intent, &two_barriers_owner_short, false).await;
+}
+
+#[tokio::test]
+async fn metadata_t6_later_recovery_floor_uses_checked_arithmetic() {
+    // A huge but structurally valid recovery generation makes the barrier
+    // multiplication/addition overflow. The proof fails closed instead of
+    // wrapping.
+    let shard = shard();
+    let intent = Request::new(shard, 1, 0xd1).expected(u64::MAX - 2).intent();
+    let committed = intent.committed().unwrap();
+    assert_eq!(
+        intent.expected_revision().checked_next().unwrap().get(),
+        u64::MAX - 1
+    );
+    let recovery_value = (1u64 << 63) - 1;
+    let pointer = pointer_with_recovery_shape(
+        shard,
+        committed,
+        u64::MAX,
+        recovery_value,
+        PointerState::Normal,
+        None,
+    );
+    assert_eq!(pointer.recovery_generation().get(), recovery_value);
+    let store = Arc::new(conditional_store());
+    seed_pointer(store.as_ref(), shard, &pointer);
+    seed_object(
+        store.as_ref(),
+        &intent_key_for(&intent),
+        &intent.encode().unwrap(),
+    );
+    let guarded = GuardedStore::new(store.clone());
+    assert!(matches!(
+        read_authority_observation(&guarded, shard, deadline()).await,
+        Err(MetadataError::InconsistentAuthority)
+    ));
+    assert_eq!(store.object(&history_key_for(shard, committed)), None);
+    let counts = guarded.counts();
+    assert_eq!(counts.creates, 0);
+    assert_eq!(counts.puts, 0);
+    assert_eq!(counts.swaps, 0);
+    assert_eq!(counts.deletes, 0);
+}
+
 // ---------------------------------------------------------------------------
 // T7/T8/T9 — read-only reconciliation.
 // ---------------------------------------------------------------------------
@@ -2507,6 +2932,535 @@ async fn metadata_t8_current_generation_two_requires_an_intact_predecessor() {
         RequiredMetadataError::Inconsistent,
     )
     .await;
+}
+
+#[tokio::test]
+async fn metadata_t8_zero_gap_owner_change_is_rejected() {
+    // I3 zero-gap counterexample: the generation-one QINT publishes at revision
+    // 3 under owner epoch 1, while the generation-two QINT is bound to owner
+    // epoch 2 but expects revision 3. There is no revision left for the owner
+    // installation the transition requires.
+    let shard = shard();
+    let first = Request::new(shard, 1, 0xe0).intent();
+    let first_committed = first.committed().unwrap();
+    assert_eq!(first.expected_revision().checked_next().unwrap().get(), 3);
+    let second = Request::new(shard, 2, 0xe1)
+        .base(RemoteBaseGeneration::Committed(
+            RemoteGeneration::new(1, first_committed.manifest()).unwrap(),
+        ))
+        .epoch(2)
+        .expected(3)
+        .intent();
+    let second_committed = second.committed().unwrap();
+    assert_eq!(second.expected_revision().checked_next().unwrap().get(), 4);
+    let epoch_two = owner_at(1, 1, 2, 1);
+
+    // Current generation-two image whose current QINT matches its installed
+    // owner: install epoch 2 at revision 2, publish generation one at revision
+    // 3 and generation two at revision 4.
+    let pointer = pointer_for_owner(shard, epoch_two, &[first_committed, second_committed]);
+    assert_eq!(pointer.revision().get(), 4);
+    assert_eq!(pointer.owner(), Some(epoch_two));
+    assert_eq!(pointer.committed(), Some(second_committed));
+    let store = Arc::new(conditional_store());
+    seed_pointer(store.as_ref(), shard, &pointer);
+    seed_object(
+        store.as_ref(),
+        &intent_key_for(&first),
+        &first.encode().unwrap(),
+    );
+    seed_object(
+        store.as_ref(),
+        &intent_key_for(&second),
+        &second.encode().unwrap(),
+    );
+    seed_object(
+        store.as_ref(),
+        &history_key_for(shard, first_committed),
+        &history_for(shard, first_committed).encode().unwrap(),
+    );
+    assert_current_commit_predecessor_rejected(
+        &store,
+        shard,
+        &second,
+        RequiredMetadataError::Inconsistent,
+    )
+    .await;
+
+    // Historical variant: a structurally valid generation-three image whose
+    // current proof only checks its own immediate predecessor. The
+    // generation-two historical proof still reaches the short predecessor floor.
+    let third = Request::new(shard, 3, 0xe2)
+        .base(RemoteBaseGeneration::Committed(
+            RemoteGeneration::new(2, second_committed.manifest()).unwrap(),
+        ))
+        .epoch(2)
+        .expected(4)
+        .intent();
+    let third_committed = third.committed().unwrap();
+    let pointer = pointer_for_owner(
+        shard,
+        epoch_two,
+        &[first_committed, second_committed, third_committed],
+    );
+    assert_eq!(pointer.revision().get(), 5);
+    let store = Arc::new(conditional_store());
+    seed_pointer(store.as_ref(), shard, &pointer);
+    for intent in [&first, &second, &third] {
+        seed_object(
+            store.as_ref(),
+            &intent_key_for(intent),
+            &intent.encode().unwrap(),
+        );
+    }
+    for committed in [first_committed, second_committed] {
+        seed_object(
+            store.as_ref(),
+            &history_key_for(shard, committed),
+            &history_for(shard, committed).encode().unwrap(),
+        );
+    }
+    let observation = read_authority_observation(&store, shard, deadline())
+        .await
+        .expect("the legal third generation observes");
+    assert_eq!(observation.pointer().committed(), Some(third_committed));
+    let pointer_bytes = store.object(&pointer_key_for(shard)).unwrap();
+    let guarded = GuardedStore::new(store.clone());
+    assert!(matches!(
+        reconcile_attempt(&guarded, &second, deadline()).await,
+        Err(MetadataError::InconsistentAuthority)
+    ));
+    let counts = guarded.counts();
+    assert_eq!(counts.creates, 0);
+    assert_eq!(counts.puts, 0);
+    assert_eq!(counts.swaps, 0);
+    assert_eq!(counts.deletes, 0);
+    assert_eq!(
+        store.object(&history_key_for(shard, third_committed)),
+        None,
+        "no QHIS is created for the third generation"
+    );
+    assert_eq!(
+        store.object(&pointer_key_for(shard)).unwrap(),
+        pointer_bytes
+    );
+}
+
+#[tokio::test]
+async fn metadata_t8_owner_change_boundary_installs_before_publishing() {
+    let shard = shard();
+    let first = Request::new(shard, 1, 0xe3).intent();
+    let first_committed = first.committed().unwrap();
+    assert_eq!(first.expected_revision().checked_next().unwrap().get(), 3);
+    // The successor owner is installed at revision 4, so admitting it at
+    // revision 4 and publishing at revision 5 is exactly the floor.
+    let second = Request::new(shard, 2, 0xe4)
+        .base(RemoteBaseGeneration::Committed(
+            RemoteGeneration::new(1, first_committed.manifest()).unwrap(),
+        ))
+        .epoch(2)
+        .expected(4)
+        .intent();
+    let second_committed = second.committed().unwrap();
+    let epoch_two = owner_at(1, 1, 2, 1);
+    let pointer = changed(
+        pointer_for(shard, &[first_committed])
+            .install_owner(revision(3), shard, recovery(1), epoch_two)
+            .unwrap(),
+    );
+    let pointer = changed(
+        pointer
+            .publish_generation(
+                pointer.revision(),
+                shard,
+                recovery(1),
+                epoch_two,
+                Some(first_committed),
+                second_committed,
+            )
+            .unwrap(),
+    );
+    assert_eq!(pointer.revision().get(), 5);
+    assert_eq!(pointer.owner(), Some(epoch_two));
+
+    let store = Arc::new(conditional_store());
+    seed_pointer(store.as_ref(), shard, &pointer);
+    seed_object(
+        store.as_ref(),
+        &intent_key_for(&first),
+        &first.encode().unwrap(),
+    );
+    seed_object(
+        store.as_ref(),
+        &intent_key_for(&second),
+        &second.encode().unwrap(),
+    );
+    seed_object(
+        store.as_ref(),
+        &history_key_for(shard, first_committed),
+        &history_for(shard, first_committed).encode().unwrap(),
+    );
+    let observation = read_authority_observation(&store, shard, deadline())
+        .await
+        .expect("the exact owner-installation boundary confirms");
+    assert_eq!(observation.pointer().committed(), Some(second_committed));
+    let second_history = history_for(shard, second_committed);
+    assert_eq!(
+        preserve_current_history(&store, &observation, deadline())
+            .await
+            .unwrap(),
+        Some(descriptor(&second_history.encode().unwrap()))
+    );
+    assert_eq!(
+        reconcile_attempt(&store, &second, deadline())
+            .await
+            .unwrap(),
+        ReconcileOutcome::CommittedCurrent
+    );
+
+    // The legal third-generation variant keeps confirming both the historical
+    // second and first generations.
+    let third = Request::new(shard, 3, 0xe5)
+        .base(RemoteBaseGeneration::Committed(
+            RemoteGeneration::new(2, second_committed.manifest()).unwrap(),
+        ))
+        .epoch(2)
+        .expected(5)
+        .intent();
+    let third_committed = third.committed().unwrap();
+    let pointer = changed(
+        pointer
+            .publish_generation(
+                pointer.revision(),
+                shard,
+                recovery(1),
+                epoch_two,
+                Some(second_committed),
+                third_committed,
+            )
+            .unwrap(),
+    );
+    assert_eq!(pointer.revision().get(), 6);
+    seed_pointer(store.as_ref(), shard, &pointer);
+    seed_object(
+        store.as_ref(),
+        &intent_key_for(&third),
+        &third.encode().unwrap(),
+    );
+    assert_eq!(
+        reconcile_attempt(&store, &first, deadline()).await.unwrap(),
+        ReconcileOutcome::CommittedHistorical
+    );
+    assert_eq!(
+        reconcile_attempt(&store, &second, deadline())
+            .await
+            .unwrap(),
+        ReconcileOutcome::CommittedHistorical
+    );
+    assert_eq!(
+        reconcile_attempt(&store, &third, deadline()).await.unwrap(),
+        ReconcileOutcome::CommittedCurrent
+    );
+    assert_eq!(store.put_calls(), 0);
+    assert_eq!(store.delete_calls(), 0);
+}
+
+#[tokio::test]
+async fn metadata_t8_historical_revision_distance_floor_is_checked() {
+    // The winner published at revision 4, two further generations exist and
+    // CURRENT is structurally valid at revision 5. The historical proof must
+    // still account for both intervening generation publications.
+    let shard = shard();
+    let winner = Request::new(shard, 1, 0xe6).expected(3).intent();
+    let winner_committed = winner.committed().unwrap();
+    assert_eq!(winner.expected_revision().checked_next().unwrap().get(), 4);
+    let second = next_generation_intent(shard, 2, winner_committed, 0xe7);
+    let second_committed = second.committed().unwrap();
+    assert_eq!(second.expected_revision().get(), 3);
+    let third = next_generation_intent(shard, 3, second_committed, 0xe8);
+    let third_committed = third.committed().unwrap();
+    assert_eq!(third.expected_revision().get(), 4);
+    // A structurally valid revision-5 generation-three image.
+    let pointer = PublicationPointer::from_parts(
+        shard,
+        revision(5),
+        recovery(1),
+        PointerState::Normal,
+        None,
+        Some(owner()),
+        Some(third_committed),
+    )
+    .expect("structurally valid revision-5 generation-three image");
+    let store = Arc::new(conditional_store());
+    seed_pointer(store.as_ref(), shard, &pointer);
+    for intent in [&winner, &second, &third] {
+        seed_object(
+            store.as_ref(),
+            &intent_key_for(intent),
+            &intent.encode().unwrap(),
+        );
+    }
+    for committed in [winner_committed, second_committed] {
+        seed_object(
+            store.as_ref(),
+            &history_key_for(shard, committed),
+            &history_for(shard, committed).encode().unwrap(),
+        );
+    }
+    read_authority_observation(&store, shard, deadline())
+        .await
+        .expect("the current third generation observes");
+    let pointer_bytes = store.object(&pointer_key_for(shard)).unwrap();
+    let guarded = GuardedStore::new(store.clone());
+    assert!(matches!(
+        reconcile_attempt(&guarded, &winner, deadline()).await,
+        Err(MetadataError::InconsistentAuthority)
+    ));
+    let counts = guarded.counts();
+    assert_eq!(counts.creates, 0);
+    assert_eq!(counts.puts, 0);
+    assert_eq!(counts.swaps, 0);
+    assert_eq!(counts.deletes, 0);
+    assert_eq!(
+        store.object(&pointer_key_for(shard)).unwrap(),
+        pointer_bytes
+    );
+}
+
+#[tokio::test]
+async fn metadata_t8_historical_later_recovery_floor_is_checked() {
+    let shard = shard();
+
+    // Positive control: the winner published at revision 3, one later
+    // generation and one recovery barrier pair with an installed owner reach
+    // exactly revision 7.
+    let winner = Request::new(shard, 1, 0xe9).intent();
+    let winner_committed = winner.committed().unwrap();
+    let second = Request::new(shard, 2, 0xea)
+        .base(RemoteBaseGeneration::Committed(
+            RemoteGeneration::new(1, winner_committed.manifest()).unwrap(),
+        ))
+        .recovery(2)
+        .expected(6)
+        .intent();
+    let second_committed = second.committed().unwrap();
+    let pointer = pointer_with_recovery_shape(
+        shard,
+        second_committed,
+        7,
+        2,
+        PointerState::Normal,
+        Some(owner_at(1, 1, 1, 2)),
+    );
+    let store = Arc::new(conditional_store());
+    seed_pointer(store.as_ref(), shard, &pointer);
+    for intent in [&winner, &second] {
+        seed_object(
+            store.as_ref(),
+            &intent_key_for(intent),
+            &intent.encode().unwrap(),
+        );
+    }
+    seed_object(
+        store.as_ref(),
+        &history_key_for(shard, winner_committed),
+        &history_for(shard, winner_committed).encode().unwrap(),
+    );
+    read_authority_observation(&store, shard, deadline())
+        .await
+        .expect("the exact later-recovery historical minimum observes");
+    assert_eq!(
+        reconcile_attempt(&store, &winner, deadline())
+            .await
+            .unwrap(),
+        ReconcileOutcome::CommittedHistorical
+    );
+
+    // Counterexample: the winner published at revision 4 and two generations
+    // plus one recovery barrier pair exist, but CURRENT is a structurally valid
+    // revision-8 generation-three Normal-with-owner image. The historical proof
+    // needs revision 9.
+    let winner = Request::new(shard, 1, 0xeb).expected(3).intent();
+    let winner_committed = winner.committed().unwrap();
+    let second = next_generation_intent(shard, 2, winner_committed, 0xec);
+    let second_committed = second.committed().unwrap();
+    let third = Request::new(shard, 3, 0xed)
+        .base(RemoteBaseGeneration::Committed(
+            RemoteGeneration::new(2, second_committed.manifest()).unwrap(),
+        ))
+        .recovery(2)
+        .expected(7)
+        .intent();
+    let third_committed = third.committed().unwrap();
+    let pointer = pointer_with_recovery_shape(
+        shard,
+        third_committed,
+        8,
+        2,
+        PointerState::Normal,
+        Some(owner_at(1, 1, 1, 2)),
+    );
+    let store = Arc::new(conditional_store());
+    seed_pointer(store.as_ref(), shard, &pointer);
+    for intent in [&winner, &second, &third] {
+        seed_object(
+            store.as_ref(),
+            &intent_key_for(intent),
+            &intent.encode().unwrap(),
+        );
+    }
+    for committed in [winner_committed, second_committed] {
+        seed_object(
+            store.as_ref(),
+            &history_key_for(shard, committed),
+            &history_for(shard, committed).encode().unwrap(),
+        );
+    }
+    read_authority_observation(&store, shard, deadline())
+        .await
+        .expect("the structurally valid generation-three image observes");
+    let pointer_bytes = store.object(&pointer_key_for(shard)).unwrap();
+    let guarded = GuardedStore::new(store.clone());
+    assert!(matches!(
+        reconcile_attempt(&guarded, &winner, deadline()).await,
+        Err(MetadataError::InconsistentAuthority)
+    ));
+    let counts = guarded.counts();
+    assert_eq!(counts.creates, 0);
+    assert_eq!(counts.puts, 0);
+    assert_eq!(counts.swaps, 0);
+    assert_eq!(counts.deletes, 0);
+    assert_eq!(
+        store.object(&pointer_key_for(shard)).unwrap(),
+        pointer_bytes
+    );
+}
+
+#[tokio::test]
+async fn metadata_t8_predecessor_floor_uses_checked_arithmetic() {
+    // The generation-one predecessor publishes at the maximum legal revision,
+    // so the one-recovery-barrier floor cannot be represented.
+    let shard = shard();
+    let first = Request::new(shard, 1, 0xee).expected(u64::MAX - 1).intent();
+    let first_committed = first.committed().unwrap();
+    assert_eq!(
+        first.expected_revision().checked_next().unwrap().get(),
+        u64::MAX
+    );
+    let second = Request::new(shard, 2, 0xef)
+        .base(RemoteBaseGeneration::Committed(
+            RemoteGeneration::new(1, first_committed.manifest()).unwrap(),
+        ))
+        .recovery(2)
+        .expected(u64::MAX - 1)
+        .intent();
+    let second_committed = second.committed().unwrap();
+    let pointer = PublicationPointer::from_parts(
+        shard,
+        revision(u64::MAX),
+        recovery(2),
+        PointerState::Normal,
+        Some(RecoveryOperationId::from_source(recovery(1)).unwrap()),
+        Some(owner_at(1, 1, 1, 2)),
+        Some(second_committed),
+    )
+    .expect("structurally valid maximum-revision image");
+    let store = Arc::new(conditional_store());
+    seed_pointer(store.as_ref(), shard, &pointer);
+    for intent in [&first, &second] {
+        seed_object(
+            store.as_ref(),
+            &intent_key_for(intent),
+            &intent.encode().unwrap(),
+        );
+    }
+    seed_object(
+        store.as_ref(),
+        &history_key_for(shard, first_committed),
+        &history_for(shard, first_committed).encode().unwrap(),
+    );
+    let guarded = GuardedStore::new(store.clone());
+    assert!(matches!(
+        read_authority_observation(&guarded, shard, deadline()).await,
+        Err(MetadataError::InconsistentAuthority)
+    ));
+    assert_eq!(
+        store.object(&history_key_for(shard, second_committed)),
+        None
+    );
+    let counts = guarded.counts();
+    assert_eq!(counts.creates, 0);
+    assert_eq!(counts.puts, 0);
+    assert_eq!(counts.swaps, 0);
+    assert_eq!(counts.deletes, 0);
+}
+
+#[tokio::test]
+async fn metadata_t8_historical_floor_uses_checked_arithmetic() {
+    // The generation distance from the historical winner to CURRENT is huge but
+    // structurally valid. `published + generation_distance` overflows, so the
+    // historical proof must fail closed rather than wrap.
+    let shard = shard();
+    let far_generation = 1u64 << 63;
+    let first = Request::new(shard, 1, 0xf0).expected(1u64 << 63).intent();
+    let first_committed = first.committed().unwrap();
+    assert_eq!(
+        first.expected_revision().checked_next().unwrap().get(),
+        far_generation + 1
+    );
+    let predecessor = Request::new(shard, far_generation - 1, 0xf1)
+        .base(RemoteBaseGeneration::Committed(
+            RemoteGeneration::new(far_generation - 2, descriptor(b"manifest-far-base")).unwrap(),
+        ))
+        .expected(u64::MAX - 2)
+        .intent();
+    let predecessor_committed = predecessor.committed().unwrap();
+    let current = Request::new(shard, far_generation, 0xf2)
+        .base(RemoteBaseGeneration::Committed(
+            RemoteGeneration::new(far_generation - 1, predecessor_committed.manifest()).unwrap(),
+        ))
+        .expected(u64::MAX - 1)
+        .intent();
+    let current_committed = current.committed().unwrap();
+    let pointer = PublicationPointer::from_parts(
+        shard,
+        revision(u64::MAX),
+        recovery(1),
+        PointerState::Normal,
+        None,
+        Some(owner()),
+        Some(current_committed),
+    )
+    .expect("structurally valid far-generation image");
+    let store = Arc::new(conditional_store());
+    seed_pointer(store.as_ref(), shard, &pointer);
+    for intent in [&first, &predecessor, &current] {
+        seed_object(
+            store.as_ref(),
+            &intent_key_for(intent),
+            &intent.encode().unwrap(),
+        );
+    }
+    for committed in [first_committed, predecessor_committed] {
+        seed_object(
+            store.as_ref(),
+            &history_key_for(shard, committed),
+            &history_for(shard, committed).encode().unwrap(),
+        );
+    }
+    read_authority_observation(&store, shard, deadline())
+        .await
+        .expect("the far generation observes");
+    let guarded = GuardedStore::new(store.clone());
+    assert!(matches!(
+        reconcile_attempt(&guarded, &first, deadline()).await,
+        Err(MetadataError::InconsistentAuthority)
+    ));
+    let counts = guarded.counts();
+    assert_eq!(counts.creates, 0);
+    assert_eq!(counts.puts, 0);
+    assert_eq!(counts.swaps, 0);
+    assert_eq!(counts.deletes, 0);
 }
 
 #[tokio::test]

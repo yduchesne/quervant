@@ -693,11 +693,15 @@ pub async fn create_or_confirm_intent<S: ConditionalObjectStore>(
 
 /// Create or confirm one immutable generation-indexed history record.
 ///
-/// The same single-create/single-confirm rule as [`create_or_confirm_intent`]
+/// This helper is deliberately private to the module: generation history is
+/// only ever preserved from a validated observation of the target store's
+/// current committed generation through [`preserve_current_history`]. A caller
+/// cannot construct a [`PublicationHistory`] value and create it directly. The
+/// same single-create/single-confirm rule as [`create_or_confirm_intent`]
 /// applies. A concurrent later publication cannot change an existing record for
 /// an earlier generation; a different valid record for the same generation is
 /// an identity conflict.
-pub async fn create_or_confirm_history<S: ConditionalObjectStore>(
+async fn create_or_confirm_history<S: ConditionalObjectStore>(
     store: &S,
     history: &PublicationHistory,
     deadline: Instant,
@@ -798,13 +802,13 @@ async fn read_bound_intent<S: ConditionalObjectStore>(
 /// and performs no read, while every later generation requires its exact
 /// generation-indexed QHIS and the bound canonical QINT under the predecessor's
 /// publication identity. The successor's committed base must name that
-/// predecessor generation/manifest exactly, and the predecessor's checked
-/// publication revision, recovery generation and (within one recovery
-/// generation) owner order must not exceed the successor's. Missing records are
-/// `MissingMetadata`, malformed records are `CorruptRecord` and valid but
-/// contradictory identities, bases or chronology are
-/// `InconsistentAuthority`. No earlier generation is traversed, no storage is
-/// listed and nothing is created or mutated.
+/// predecessor generation/manifest exactly, and the successor's expected
+/// revision must be able to contain every transition that separates the
+/// predecessor's checked publication revision from the successor's publication
+/// compare-and-swap. Missing records are `MissingMetadata`, malformed records
+/// are `CorruptRecord` and valid but contradictory identities, bases or
+/// chronology are `InconsistentAuthority`. No earlier generation is traversed,
+/// no storage is listed and nothing is created or mutated.
 async fn verify_predecessor_intent<S: ConditionalObjectStore>(
     store: &S,
     shard: LogicalShardId,
@@ -836,25 +840,53 @@ async fn verify_predecessor_intent<S: ConditionalObjectStore>(
             }
         }
     }
-    let predecessor_revision = predecessor
+    // Each changed pointer transition advances the revision exactly once: the
+    // predecessor's publication compare-and-swap lands at `published`, and the
+    // successor's publication compare-and-swap expects `expected`. Every
+    // transition that the successor's complete owner/recovery relationship
+    // requires must fit between them.
+    let published = predecessor
         .expected_revision()
         .checked_next()
-        .map_err(|_| MetadataError::InconsistentAuthority)?;
-    if predecessor_revision.get() > successor.expected_revision().get() {
-        return Err(MetadataError::InconsistentAuthority);
-    }
-    if predecessor.recovery_generation().get() > successor.recovery_generation().get() {
-        return Err(MetadataError::InconsistentAuthority);
-    }
-    if predecessor.recovery_generation() == successor.recovery_generation() {
+        .map_err(|_| MetadataError::InconsistentAuthority)?
+        .get();
+    let expected = successor.expected_revision().get();
+    // A recovery generation regression is structurally impossible.
+    let barrier_count = successor
+        .recovery_generation()
+        .get()
+        .checked_sub(predecessor.recovery_generation().get())
+        .ok_or(MetadataError::InconsistentAuthority)?;
+    let required = if barrier_count == 0 {
+        // Within one recovery generation only an unchanged or strictly higher
+        // complete owner is reachable. A higher owner epoch needs one owner
+        // installation revision before the successor publication.
         if predecessor.owner().epoch().get() > successor.owner().epoch().get() {
             return Err(MetadataError::InconsistentAuthority);
         }
-        if predecessor.owner().epoch() == successor.owner().epoch()
-            && predecessor.owner() != successor.owner()
-        {
-            return Err(MetadataError::InconsistentAuthority);
+        if predecessor.owner().epoch() == successor.owner().epoch() {
+            if predecessor.owner() != successor.owner() {
+                return Err(MetadataError::InconsistentAuthority);
+            }
+            published
+        } else {
+            published
+                .checked_add(1)
+                .ok_or(MetadataError::InconsistentAuthority)?
         }
+    } else {
+        // Every crossed recovery generation needs its begin and finish barrier
+        // plus one owner installation before the successor publication.
+        let barrier_revisions = barrier_count
+            .checked_mul(2)
+            .ok_or(MetadataError::InconsistentAuthority)?;
+        published
+            .checked_add(barrier_revisions)
+            .and_then(|minimum| minimum.checked_add(1))
+            .ok_or(MetadataError::InconsistentAuthority)?
+    };
+    if expected < required {
+        return Err(MetadataError::InconsistentAuthority);
     }
     Ok(())
 }
@@ -908,6 +940,38 @@ async fn verify_committed_intent<S: ConditionalObjectStore>(
         if owner.epoch().get() <= intent.owner().epoch().get() {
             return Err(MetadataError::InconsistentAuthority);
         }
+    } else {
+        // A later recovery generation preserves the committed descriptor while
+        // every crossed generation requires a begin/finish barrier pair. The
+        // observed revision must therefore contain all of those transitions and
+        // the state-dependent owner installation that follows them.
+        let barrier_count = pointer
+            .recovery_generation()
+            .get()
+            .checked_sub(intent.recovery_generation().get())
+            .ok_or(MetadataError::InconsistentAuthority)?;
+        let barrier_revisions = barrier_count
+            .checked_mul(2)
+            .ok_or(MetadataError::InconsistentAuthority)?;
+        let completed = next
+            .get()
+            .checked_add(barrier_revisions)
+            .ok_or(MetadataError::InconsistentAuthority)?;
+        let minimum = match (pointer.state(), pointer.owner()) {
+            (PointerState::Recovering, None) => completed
+                .checked_sub(1)
+                .ok_or(MetadataError::InconsistentAuthority)?,
+            (PointerState::Normal, None) => completed,
+            (PointerState::Normal, Some(_)) => completed
+                .checked_add(1)
+                .ok_or(MetadataError::InconsistentAuthority)?,
+            (PointerState::Recovering, Some(_)) => {
+                return Err(MetadataError::InconsistentAuthority);
+            }
+        };
+        if pointer.revision().get() < minimum {
+            return Err(MetadataError::InconsistentAuthority);
+        }
     }
     // A later recovery generation is the only remaining explanation: the
     // recovery barrier may reset state and owner while preserving the exact
@@ -919,11 +983,21 @@ async fn verify_committed_intent<S: ConditionalObjectStore>(
 /// Preserve the confirmed committed descriptor of one validated observation.
 ///
 /// Returns `None` with zero writes when the observation has no committed
-/// generation. Otherwise the exact generation-indexed QHIS v1 record is created
-/// or confirmed through the single-create rule. The input type can only be
-/// produced by [`read_authority_observation`], so a prepared candidate or an
-/// arbitrary decoded pointer cannot be preserved. No `CURRENT` read, mutation,
-/// CAS or delete is performed here.
+/// generation. Otherwise the supplied target store is first re-observed with a
+/// fresh bounded [`read_authority_observation`]: the store receiving the record
+/// must currently hold the same complete committed generation (generation,
+/// manifest, publication identity and intent descriptor) as the input
+/// observation. A valid empty or different target `CURRENT` is
+/// `InconsistentAuthority` and every typed target-read failure is propagated
+/// unchanged, so an observation obtained from another store, a staged candidate
+/// or an arbitrary decoded pointer can never create history. Only then is the
+/// exact generation-indexed QHIS v1 record created or confirmed through the
+/// single-create rule.
+///
+/// The fresh observation performs the same bounded pointer and immutable-record
+/// reads as any other observation, so preservation costs one extra coherent
+/// `CURRENT` read plus its required metadata reads before the single strict
+/// create. No `CURRENT` mutation, CAS or delete is performed here.
 pub async fn preserve_current_history<S: ConditionalObjectStore>(
     store: &S,
     observation: &AuthorityObservation,
@@ -936,6 +1010,20 @@ pub async fn preserve_current_history<S: ConditionalObjectStore>(
         return Err(MetadataError::InconsistentAuthority);
     };
     if verified.committed != committed {
+        return Err(MetadataError::InconsistentAuthority);
+    }
+    // Re-observe the supplied target store before any create. This is the only
+    // proof that the store receiving the immutable history record currently
+    // holds the same complete commit; provider tokens are per-store and are
+    // deliberately not compared.
+    let target = read_authority_observation(store, observation.shard, deadline).await?;
+    let Some(target_committed) = target.pointer.committed() else {
+        return Err(MetadataError::InconsistentAuthority);
+    };
+    let Some(target_verified) = target.verified.as_ref() else {
+        return Err(MetadataError::InconsistentAuthority);
+    };
+    if target_verified.committed != target_committed || target_committed != committed {
         return Err(MetadataError::InconsistentAuthority);
     }
     let history = PublicationHistory::new(observation.shard, committed)?;
@@ -987,6 +1075,16 @@ async fn read_required_history<S: ConditionalObjectStore>(
     Ok(history)
 }
 
+/// Prove one historical winning commit against the current pointer.
+///
+/// The winner's exact generation-indexed QHIS is already bound by the caller;
+/// this reads the canonical QINT for that committed descriptor. The winning
+/// publication must be strictly earlier than the observed revision and cannot
+/// belong to a later recovery generation than the observed pointer. The
+/// observed revision must additionally contain every intervening generation
+/// publication, every crossed recovery barrier pair and any owner installation
+/// that the current state implies. The proof stays one-hop: no intervening
+/// intent is read and no generation history is traversed.
 async fn verify_winner_intent<S: ConditionalObjectStore>(
     store: &S,
     shard: LogicalShardId,
@@ -1009,6 +1107,77 @@ async fn verify_winner_intent<S: ConditionalObjectStore>(
         return Err(MetadataError::InconsistentAuthority);
     }
     if intent.recovery_generation().get() > pointer.recovery_generation().get() {
+        return Err(MetadataError::InconsistentAuthority);
+    }
+    // Every generation between the winner and the observed commit is exactly
+    // one publication transition, so the observed revision must be at least
+    // the winner's publication revision plus those advances.
+    let current = pointer
+        .committed()
+        .ok_or(MetadataError::InconsistentAuthority)?;
+    let generation_distance = current
+        .generation()
+        .get()
+        .checked_sub(winner.generation().get())
+        .ok_or(MetadataError::InconsistentAuthority)?;
+    if generation_distance == 0 {
+        return Err(MetadataError::InconsistentAuthority);
+    }
+    let published = next
+        .get()
+        .checked_add(generation_distance)
+        .ok_or(MetadataError::InconsistentAuthority)?;
+    let barrier_count = pointer
+        .recovery_generation()
+        .get()
+        .checked_sub(intent.recovery_generation().get())
+        .ok_or(MetadataError::InconsistentAuthority)?;
+    let minimum = if barrier_count == 0 {
+        // Within one recovery generation the observed pointer stays `Normal`
+        // with an installed owner whose epoch is the winner's or higher. A
+        // higher epoch requires one additional owner installation revision.
+        if pointer.state() != PointerState::Normal {
+            return Err(MetadataError::InconsistentAuthority);
+        }
+        let Some(owner) = pointer.owner() else {
+            return Err(MetadataError::InconsistentAuthority);
+        };
+        if owner.epoch().get() < intent.owner().epoch().get() {
+            return Err(MetadataError::InconsistentAuthority);
+        }
+        if owner.epoch() == intent.owner().epoch() {
+            if owner != intent.owner() {
+                return Err(MetadataError::InconsistentAuthority);
+            }
+            published
+        } else {
+            published
+                .checked_add(1)
+                .ok_or(MetadataError::InconsistentAuthority)?
+        }
+    } else {
+        // Each crossed recovery generation needs its begin and finish barrier;
+        // the owner installation that follows depends on the observed state.
+        let barrier_revisions = barrier_count
+            .checked_mul(2)
+            .ok_or(MetadataError::InconsistentAuthority)?;
+        let completed = published
+            .checked_add(barrier_revisions)
+            .ok_or(MetadataError::InconsistentAuthority)?;
+        match (pointer.state(), pointer.owner()) {
+            (PointerState::Recovering, None) => completed
+                .checked_sub(1)
+                .ok_or(MetadataError::InconsistentAuthority)?,
+            (PointerState::Normal, None) => completed,
+            (PointerState::Normal, Some(_)) => completed
+                .checked_add(1)
+                .ok_or(MetadataError::InconsistentAuthority)?,
+            (PointerState::Recovering, Some(_)) => {
+                return Err(MetadataError::InconsistentAuthority);
+            }
+        }
+    };
+    if pointer.revision().get() < minimum {
         return Err(MetadataError::InconsistentAuthority);
     }
     // A historical winner above generation one additionally proves its own
