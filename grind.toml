@@ -4,7 +4,7 @@
 # Absolute paths are used directly regardless of the config file location.
 # Optional [plan.guide] is exclusive; -g/--guide overrides it. Otherwise use prompt-root lookup.
 [plan.roadmap]
-path = "docs/distributed/D04-PUBLICATION-AUTHORITY-ROADMAP.md"
+path = "docs/distributed/D05-SEARCH-NODE-ROADMAP.md"
 
 [plan.guide]
 path = "docs/DETAILED_PR_PLAN_AUTHORING_GUIDE.md"
