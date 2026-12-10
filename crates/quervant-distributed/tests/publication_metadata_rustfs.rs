@@ -560,6 +560,15 @@ async fn metadata_real_r03_preserves_and_reconciles_seeded_states_on_real_servic
     create_or_confirm_intent(&store, &first, deadline())
         .await
         .expect("scoped authority creates the first intent");
+    let first_key = intent_key(
+        shard,
+        CommittedGenerationId::new(1).unwrap(),
+        first.publication_id(),
+    )
+    .unwrap();
+    let first_bytes = first.encode().unwrap();
+    let (stored_first, first_etag) = root_exact(&fixture, &first_key);
+    assert_eq!(stored_first, first_bytes);
 
     // Test state setup (not G1 production publication): root seeds the exact
     // canonical CURRENT successor.
@@ -628,7 +637,86 @@ async fn metadata_real_r03_preserves_and_reconciles_seeded_states_on_real_servic
             fixture.root_get(&current_path).body,
             fixture.root_etag(&current_path)
         ),
-        (pointer_bytes.clone(), Some(restored_etag))
+        (pointer_bytes.clone(), Some(restored_etag.clone()))
+    );
+
+    // A current-generation challenger with the same shard, empty base, expected
+    // revision, owner, generation and manifest bytes but a distinct publication
+    // identity has no stored intent record and loses to the exact winner.
+    let challenger = intent_for(
+        shard,
+        RemoteBaseGeneration::Empty,
+        1,
+        2,
+        b"real manifest 1",
+        0xb1,
+        owner(),
+    );
+    assert_eq!(challenger.shard(), first.shard());
+    assert_eq!(challenger.base(), first.base());
+    assert_eq!(challenger.expected_revision(), first.expected_revision());
+    assert_eq!(challenger.owner(), first.owner());
+    assert_eq!(challenger.generation(), first.generation());
+    assert_eq!(
+        challenger.candidate().manifest(),
+        first.candidate().manifest()
+    );
+    assert_ne!(challenger.publication_id(), first.publication_id());
+    assert_ne!(challenger.committed().unwrap(), first_committed);
+    let challenger_key = intent_key(
+        shard,
+        CommittedGenerationId::new(1).unwrap(),
+        challenger.publication_id(),
+    )
+    .unwrap();
+    assert_eq!(fixture.root_get(challenger_key.as_str()).status, 404);
+    assert_eq!(
+        reconcile_attempt(&store, &challenger, deadline())
+            .await
+            .unwrap(),
+        ReconcileOutcome::Conflict {
+            winner: first_committed
+        }
+    );
+    assert_current_unchanged(&fixture, &current_path, &pointer_bytes, &restored_etag);
+    assert_eq!(
+        root_exact(&fixture, &first_key),
+        (first_bytes.clone(), first_etag.clone())
+    );
+
+    // A competing current-generation attempt under the same scoped identity but
+    // a different valid installed owner (different node/incarnation, epoch 1)
+    // collides with the immutable original intent bytes.
+    let changed_owner = intent_for(
+        shard,
+        RemoteBaseGeneration::Empty,
+        1,
+        2,
+        b"real manifest 1",
+        0xa1,
+        owner_at(3, 3, 1),
+    );
+    assert_ne!(changed_owner.owner(), first.owner());
+    let changed_owner_key = intent_key(
+        shard,
+        CommittedGenerationId::new(1).unwrap(),
+        changed_owner.publication_id(),
+    )
+    .unwrap();
+    assert_eq!(changed_owner_key, first_key, "same scoped identity");
+    assert_ne!(
+        changed_owner.encode().unwrap(),
+        first_bytes,
+        "changed owner changes the complete canonical bytes"
+    );
+    assert!(matches!(
+        reconcile_attempt(&store, &changed_owner, deadline()).await,
+        Err(quervant_distributed::publication::MetadataError::IdentityConflict)
+    ));
+    assert_current_unchanged(&fixture, &current_path, &pointer_bytes, &restored_etag);
+    assert_eq!(
+        root_exact(&fixture, &first_key),
+        (first_bytes.clone(), first_etag.clone())
     );
 
     // Test state setup: root seeds the exact successor generation.

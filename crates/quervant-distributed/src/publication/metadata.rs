@@ -34,7 +34,7 @@ use crate::catalog::LogicalShardId;
 use super::keys::{history_key, intent_key, pointer_key};
 use super::types::{
     CommittedGeneration, CommittedGenerationId, GrantId, InstalledOwner, PointerRevision,
-    PublicationError, PublicationId, PublicationPointer, RecoveryGeneration,
+    PointerState, PublicationError, PublicationId, PublicationPointer, RecoveryGeneration,
 };
 
 /// The approved hard bound for one metadata record and one metadata transfer.
@@ -718,8 +718,11 @@ pub async fn create_or_confirm_history<S: ConditionalObjectStore>(
 /// committed generation is present, its exact generation/publication intent
 /// record is read, decoded and checked against the committed descriptor, the
 /// request successor/owner relationships, the observed revision and the
-/// observed recovery generation. Any mismatch fails closed with no
-/// confirmed-commit proof.
+/// observed recovery generation. A commit whose checked publication revision
+/// equals the observed revision must also observe `Normal` with the intent's
+/// recovery generation and complete installed owner; a later observed revision
+/// may have been advanced by a preserved-descriptor owner installation or
+/// recovery barrier. Any mismatch fails closed with no confirmed-commit proof.
 pub async fn read_authority_observation<S: ConditionalObjectStore>(
     store: &S,
     shard: LogicalShardId,
@@ -787,6 +790,22 @@ async fn verify_committed_intent<S: ConditionalObjectStore>(
         return Err(MetadataError::InconsistentAuthority);
     }
     if intent.recovery_generation().get() > pointer.recovery_generation().get() {
+        return Err(MetadataError::InconsistentAuthority);
+    }
+    // The publication compare-and-swap advances `CURRENT` by exactly one
+    // revision and preserves the `Normal` state, the recovery generation and
+    // the installed owner. So when the intent's checked publication revision is
+    // exactly the observed revision, this commit is the last transition and the
+    // observed state, recovery generation and complete installed owner must be
+    // precisely the bound intent's. A later revision (`next < CURRENT`) may
+    // instead be explained by a legal intervening owner installation or
+    // recovery barrier that preserved the committed descriptor, so no equality
+    // rule applies there.
+    if next.get() == pointer.revision().get()
+        && (pointer.state() != PointerState::Normal
+            || pointer.recovery_generation() != intent.recovery_generation()
+            || pointer.owner() != Some(intent.owner()))
+    {
         return Err(MetadataError::InconsistentAuthority);
     }
     Ok(VerifiedCommit { committed, intent })
