@@ -263,11 +263,22 @@ and owned cleanup.
 The deterministic model is branch-local: each explored branch replays its own
 durable `QPUB`, gate and allocation bytes into a private MVCC model and qualified
 fake object store and drives the real grant, installation and read-only
-reconciliation operations. Its R4 counterpart keeps an applied lost-
-acknowledgment attempt unresolved across a successor publication and only then
-confirms it from the exact QHIS; the real R4 case now reproduces that ordering
-with the provider fault switches, root-observed bytes/ETags, both readers and an
-unchanged etcd image.
+reconciliation operations. Leadership has an operational effect: the model
+expires the observed fake leader lease, elects a successor coordinator at a
+higher term and requires the superseded coordinator's still-valid grant
+operation to return the exact typed `NotLeader` with unchanged authority and
+zero grant/provider mutation, after which the successor replays the durable
+grant. A withheld installation acknowledgment records the intended successor
+and resolves only through that branch's real versioned authority read; it never
+marks a takeover on an unchanged owner replay and is never inferred from a later
+owner. `BeginRecovery` continues from an already-durable matching `FENCING` gate
+without rewriting it, and a required historical QHIS that is missing or corrupt
+is a fail-closed `MissingMetadata`/`CorruptRecord` classification that leaves
+the applied attempt outstanding until the exact proof is restored. Its R4
+counterpart keeps an applied lost-acknowledgment attempt unresolved across a
+successor publication and only then confirms it from the exact QHIS; the real R4
+case now reproduces that ordering with the provider fault switches,
+root-observed bytes/ETags, both readers and an unchanged etcd image.
 
 This evidence qualifies the pinned single-instance RustFS configuration and
 exercised etcd topology only. The deterministic model is a bounded supplement,

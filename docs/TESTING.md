@@ -1080,21 +1080,51 @@ identities, at most two committed generations, at most two recovery
 generations, at most two owner epochs per generation, traces of at most eight
 transitions and a fixed event order. States are deduplicated by the complete
 canonical state: pointer bytes, durable allocation and gate bytes, desired
-writer and leader state, exact QINT/QHIS identities, outstanding attempts per
-writer identity, acknowledgments and confirmation state. The model asserts
-I2–I6, revision/generation monotonicity and committed-descriptor preservation
-after every explored step, wraps both event execution and post-step assertions
-in shortest-trace/state diagnostics, and still requires effect and non-effect
+writer and leader state, any withheld installation acknowledgment, the exact
+QINT/QHIS identities, outstanding attempts per writer identity,
+acknowledgments and confirmation state. The model asserts I2–I6,
+revision/generation monotonicity and committed-descriptor preservation after
+every explored step, wraps both event execution and post-step assertions in
+shortest-trace/state diagnostics, and still requires effect and non-effect
 assertions for rejected or withheld events.
+
+Leadership is exercised rather than counted. A branch at the successor leader
+replays its own election of Coordinator 1, expires that exact observed fake
+lease with the shared MVCC `Model::expire`, and elects Coordinator 2 at a
+higher term over the same connector. Failover requires a live exact grant
+replay first, then the superseded Coordinator 1 submits the same valid grant
+operation and must return the typed `ControlError::NotLeader` with no grant
+transaction, unchanged `QPUB` bytes and provider token, unchanged allocation
+and gate bytes and versions, and an unchanged raw etcd image; the successor
+then replays the durable grant with no transaction and can allocate the
+restarted writer's new grant. An unchanged owner replay is a separate witness:
+it submits zero CAS, advances no revision or provider token, and never marks a
+takeover or lost installation acknowledgment. A changed installation while a
+publication is outstanding, after a committed publication, or with a withheld
+acknowledgment is marked only when the installed owner actually differs, one
+CAS was submitted and exactly one revision advanced. The withheld
+acknowledgment records the exact grant, intended owner and complete successor
+pointer; a bounded observation performs the real versioned authority read and
+resolves it only when the observed complete pointer is that successor, with
+zero writes and unchanged pointer, gate and allocation. A later different owner
+leaves it pending instead of inferring historical installation.
 
 Positive controls reach both legal CAS serialization orders, a current and a
 historical confirmation, a completed recovery, a re-verified already-confirmed
 attempt, and a lost-acknowledgment generation-one attempt that stays pending
-across a successor's publication and then confirms from the exact QHIS.
-Negative controls reach a durably `FENCING` gate with an unchanged `NORMAL`
-pointer that rejects the owning allocation and installation operations with
-typed `InvalidAuthority` (each paired with an identical `NORMAL`-gate success),
-a recovering pointer that rejects installation and publication with
+across a successor's publication and then confirms from the exact QHIS. A
+focused four-event trace also continues from the durable `FENCING`
+interruption point: `BeginRecovery` accepts an already-durable matching
+gate without rewriting its bytes or the allocation, advances exactly one
+pointer revision, clears the owner and retains the exact operation before
+`VerifyPostBarrier` and `FinishRecovery` reopen admission and reset the target
+domain; a direct `Begin` from `NORMAL` remains valid and produces the identical
+successor. Negative controls reach a durably `FENCING` gate with an unchanged
+`NORMAL` pointer that rejects the owning allocation and installation
+operations with typed `InvalidAuthority` (each paired with an identical
+`NORMAL`-gate success), a foreign `FENCING` operation identity that cannot
+begin recovery (`OperationMismatch` with unchanged pointer and gate), a
+recovering pointer that rejects installation and publication with
 `InvalidState`, an actually allocated generation-one high-epoch grant that
 reaches `RecoveryMismatch`, a wrong owner (`OwnerMismatch`), a mismatched
 finish (`RecoveryMismatch`), and withheld installation/publication that would
@@ -1104,9 +1134,16 @@ QINT/QHIS records, requires zero writes and byte-identical authority, and
 compares the typed outcome with the independently derived durable fact: only
 an exact current or historical result confirms, an unresolved attempt stays
 outstanding and unconfirmed, and a different winner or fenced token is a
-definitive nonconfirmation. A test-local deliberately wrong verdict must trip
-the no-false-confirmation boundary; production code and protected evidence are
-not modified for it.
+definitive nonconfirmation. A required later-generation history whose
+canonical image is missing returns `MissingMetadata` and a corrupt-magic image
+returns `CorruptRecord`; both are fail-closed `ProofUnavailable` facts that
+leave the applied attempt outstanding, unconfirmed and not definitively
+rejected, and restoring the exact QHIS then confirms it historically without a
+reconciliation write. The no-false-confirmation control injects a test-local
+wrong `CommittedCurrent` verdict into the same comparison-and-update function
+the explored events use and requires rejection before any confirmation,
+outstanding removal or witness change; production code and protected evidence
+are not modified for it.
 
 Routing:
 
