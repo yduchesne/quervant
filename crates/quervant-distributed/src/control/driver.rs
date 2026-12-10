@@ -415,6 +415,53 @@ fn normal_recovery_gate(
     Ok(operation)
 }
 
+/// Validate the read-only allocation/owner relation of one completed operation.
+///
+/// CR-2 keeps the exact latest completed operation inspectable until a later
+/// operation supersedes it, including after ordinary target-generation
+/// grant/installation/publication activity. A completed observation therefore
+/// accepts an empty target allocation with no owner, a populated allocation
+/// with no owner, or a populated allocation whose installed owner is
+/// consistent with it. Any populated latest grant is decoded through the same
+/// checked rule as ordinary allocation; an installed owner may never exceed the
+/// high-water mark, and at the exact high-water epoch it must describe the same
+/// node, incarnation and grant. A later allocated but uninstalled epoch is
+/// legal. Current desired-writer eligibility is deliberately not required: this
+/// is a read-only observation, not an admission.
+fn completed_allocation_owner(
+    shard: LogicalShardId,
+    generation: RecoveryGeneration,
+    allocation: &GrantAllocation,
+    owner: Option<InstalledOwner>,
+) -> ControlResult<()> {
+    let high = allocation_high_epoch(allocation)?;
+    let latest = match (high, allocation.grant.as_ref()) {
+        (Some(high), Some(record)) => Some(stored_writer_grant(shard, generation, high, record)?),
+        (None, None) => None,
+        _ => return Err(ControlError::CorruptMetadata),
+    };
+    let Some(owner) = owner else {
+        return Ok(());
+    };
+    let Some(high) = high else {
+        return Err(ControlError::InvalidAuthority);
+    };
+    let Some(latest) = latest else {
+        return Err(ControlError::InvalidAuthority);
+    };
+    if owner.epoch().get() > high.get() {
+        return Err(ControlError::InvalidAuthority);
+    }
+    if owner.epoch() == high
+        && (owner.node_id() != latest.node_id()
+            || owner.incarnation() != latest.incarnation()
+            || owner.grant_id() != latest.grant_id())
+    {
+        return Err(ControlError::InvalidAuthority);
+    }
+    Ok(())
+}
+
 /// Convert one unconfirmed phase transaction into its closed error.
 ///
 /// A verified compare-false is a definite conflict. Failures that provably
@@ -2600,22 +2647,41 @@ impl<C: Connector> CoordinatorDriver<C> {
                         .map_err(|_| ControlError::CorruptMetadata)?;
                     if let Some(current) = current {
                         if current == operation {
+                            // CR-2: the exact latest completed operation is
+                            // inspectable read-only until superseded, including
+                            // after ordinary target-generation activity. The
+                            // gate, allocation generation and pointer must all
+                            // still bind this operation's target generation;
+                            // any installed owner must agree with the persisted
+                            // high-water/latest-grant relation.
+                            let target = operation.target();
+                            let gate_operation = normal_recovery_gate(
+                                shard,
+                                target,
+                                &context.allocation,
+                                &context.recovery,
+                            )?;
+                            if gate_operation != Some(operation) {
+                                return Err(ControlError::InvalidAuthority);
+                            }
                             let observed =
                                 read_authority_observation(objects.as_ref(), shard, bound)
                                     .await
                                     .map_err(map_recovery_metadata)?;
                             let pointer = observed.pointer();
-                            if pointer.state() == PointerState::Normal
-                                && pointer.recovery_generation() == operation.target()
-                                && pointer.recovery_operation() == Some(operation)
-                                && pointer.owner().is_none()
-                                && context.allocation.recovery_generation
-                                    == operation.target().get()
-                                && context.allocation.is_empty()
+                            if pointer.state() != PointerState::Normal
+                                || pointer.recovery_generation() != target
+                                || pointer.recovery_operation() != Some(operation)
                             {
-                                return Ok(RecoveryOutcome::AlreadyComplete);
+                                return Err(ControlError::InvalidAuthority);
                             }
-                            return Err(ControlError::InvalidAuthority);
+                            completed_allocation_owner(
+                                shard,
+                                target,
+                                &context.allocation,
+                                pointer.owner(),
+                            )?;
+                            return Ok(RecoveryOutcome::AlreadyComplete);
                         }
                         if operation.source() != current.target()
                             || operation.source().get() != context.recovery.effective_generation

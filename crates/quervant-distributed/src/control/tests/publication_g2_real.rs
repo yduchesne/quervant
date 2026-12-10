@@ -1763,3 +1763,976 @@ async fn publication_g2_real_r05_recovery_generation_barrier_preserves_and_advan
     assert!(final_allocation.is_empty());
     rig.finish().await;
 }
+
+// ---------------------------------------------------------------------------
+// R6 — a real publication CAS serializes before the recovery Begin CAS.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn publication_g2_real_r06_publication_before_begin_preserves_the_winner() {
+    let mut rig = real_rig("g2-real-r6").await;
+    let shard = rig.shard();
+    let operation = RecoveryOperationId::from_source(recovery(1)).unwrap();
+    let prepared = rig.prepare(RemoteBaseGeneration::Empty, "r6", 1).await;
+    let attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &prepared, 0xa1, 1);
+    let caller = rig.caller(1, 1);
+    let verifier = rig.verifier.clone();
+
+    // Park the admitted publication immediately before its provider CAS.
+    let (publication_arrived, publication_release) = rig.store.arm_pre_cas();
+    let mut publication =
+        Box::pin(
+            rig.coord
+                .publish_generation(&caller, attempt, &verifier, Arc::clone(&rig.store)),
+        );
+    tokio::select! {
+        result = &mut publication => panic!("publication completed before its CAS: {result:?}"),
+        arrived = publication_arrived => arrived.expect("publication pre-CAS arrival"),
+    }
+
+    // An elected successor closes admission and parks at the Begin CAS.
+    let mut successor = acquire(&mut rig.cluster, 2).await;
+    let (begin_arrived, begin_release) = rig.store.arm_pre_cas();
+    let authorization = RealRig::authority();
+    let mut recovery_run = Box::pin(successor.recover_generation(
+        &authorization,
+        shard,
+        operation,
+        &verifier,
+        Arc::clone(&rig.store),
+    ));
+    tokio::select! {
+        result = &mut recovery_run => panic!("recovery completed before Begin: {result:?}"),
+        arrived = begin_arrived => arrived.expect("Begin pre-CAS arrival"),
+    }
+    let closed = rig
+        .cluster
+        .root()
+        .snapshot(b"/quervant/v1/")
+        .await
+        .records
+        .get(&recovery_key(rig.index, 0))
+        .map(|record| crate::catalog::codec::RecoveryControl::decode(&record.value).unwrap())
+        .expect("durable FENCING gate");
+    assert_eq!(closed.phase, crate::catalog::codec::PHASE_FENCING);
+
+    // The already-admitted publication applies before the stale Begin CAS.
+    publication_release
+        .send(())
+        .expect("release publication CAS");
+    assert_eq!(
+        publication.await.expect("publication outcome"),
+        ReconcileOutcome::CommittedCurrent
+    );
+    begin_release.send(()).expect("release Begin CAS");
+    assert_eq!(recovery_run.await.unwrap_err(), ControlError::Conflict);
+    let winner = rig
+        .pointer()
+        .committed()
+        .expect("winning committed descriptor");
+
+    // A fresh invocation installs the barrier over the winning descriptor and
+    // preserves it through reconciliation.
+    rig.coord = successor;
+    assert_eq!(
+        rig.recover(operation).await.unwrap(),
+        crate::control::RecoveryOutcome::Reopened
+    );
+    assert_eq!(rig.pointer().committed(), Some(winner));
+    assert_eq!(rig.pointer().recovery_generation(), recovery(2));
+    assert_eq!(rig.pointer().recovery_operation(), Some(operation));
+    assert_eq!(rig.pointer().owner(), None);
+    rig.finish().await;
+}
+
+// ---------------------------------------------------------------------------
+// R7 — post-barrier dependency/metadata faults block reset and resume.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn publication_g2_real_r07_post_barrier_faults_never_reset_and_resume() {
+    #[derive(Clone, Copy, Debug)]
+    enum Fault {
+        MissingManifest,
+        CorruptQint,
+        MissingQhis,
+    }
+    let mut rig = real_rig("g2-real-r7").await;
+    let shard = rig.shard();
+    let first = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let first_attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &first, 0xa1, 1);
+    let caller = rig.caller(1, 1);
+    assert_eq!(
+        rig.publish(&caller, first_attempt).await.unwrap(),
+        ReconcileOutcome::CommittedCurrent
+    );
+    let second = rig
+        .prepare(
+            RemoteBaseGeneration::Committed(first.candidate().clone()),
+            "b",
+            2,
+        )
+        .await;
+    let second_attempt = rig.attempt(
+        3,
+        RemoteBaseGeneration::Committed(first.candidate().clone()),
+        &second,
+        0xa2,
+        1,
+    );
+    assert_eq!(
+        rig.publish(&caller, second_attempt).await.unwrap(),
+        ReconcileOutcome::CommittedCurrent
+    );
+    let committed = rig.pointer().committed().expect("committed generation");
+    assert_eq!(committed.generation().get(), 2);
+
+    for (index, fault) in [
+        Fault::MissingManifest,
+        Fault::CorruptQint,
+        Fault::MissingQhis,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let operation = RecoveryOperationId::from_source(recovery(1 + index as u64)).unwrap();
+        let source_allocation = rig.allocation().await;
+        let (path, corrupt) = match fault {
+            Fault::MissingManifest => (
+                rig.layout().full(&rig.relative(
+                    &manifest_key(shard, committed.generation(), committed.manifest()).unwrap(),
+                )),
+                false,
+            ),
+            Fault::CorruptQint => (
+                rig.layout().full(&rig.relative(
+                    &intent_key(shard, committed.generation(), committed.publication_id()).unwrap(),
+                )),
+                true,
+            ),
+            Fault::MissingQhis => (
+                rig.layout()
+                    .full(&rig.relative(&history_key(shard, generation(1)).unwrap())),
+                false,
+            ),
+        };
+        let original = rig.fixture.root_get(&path).body;
+
+        let (arrived, release) = rig.store.arm_pre_cas();
+        let authorization = RealRig::authority();
+        let verifier = rig.verifier.clone();
+        let mut park = Box::pin(rig.coord.recover_generation(
+            &authorization,
+            shard,
+            operation,
+            &verifier,
+            Arc::clone(&rig.store),
+        ));
+        tokio::select! {
+            result = &mut park => panic!("recovery completed before Begin: {result:?}"),
+            arrived = arrived => arrived.expect("Begin pre-CAS arrival"),
+        }
+        if corrupt {
+            assert_eq!(
+                rig.fixture.root_put(&path, b"corrupted-metadata").status,
+                200
+            );
+        } else {
+            assert_eq!(rig.fixture.root_delete(&path).status, 204);
+        }
+        release.send(()).expect("release Begin CAS");
+        let result = park.await;
+        assert!(
+            result.is_err(),
+            "{fault:?} must block reconciliation, got {result:?}"
+        );
+
+        let records = rig.cluster.root().snapshot(b"/quervant/v1/").await.records;
+        let gate = records
+            .get(&recovery_key(rig.index, 0))
+            .map(|record| crate::catalog::codec::RecoveryControl::decode(&record.value).unwrap())
+            .expect("durable gate");
+        assert_eq!(
+            gate.phase,
+            crate::catalog::codec::PHASE_FENCING,
+            "{fault:?} never resets the gate"
+        );
+        let allocation = records
+            .get(&grant_key(rig.index, 0))
+            .map(|record| crate::catalog::codec::GrantAllocation::decode(&record.value).unwrap())
+            .expect("durable allocation");
+        assert_eq!(
+            allocation.recovery_generation, source_allocation.recovery_generation,
+            "{fault:?} never resets the allocation domain"
+        );
+        assert_eq!(allocation, source_allocation);
+
+        assert_eq!(rig.fixture.root_put(&path, &original).status, 200);
+        rig.coord = rig.acquire(2 + index as u64).await;
+        assert_eq!(
+            rig.recover(operation).await.unwrap(),
+            crate::control::RecoveryOutcome::Reopened,
+            "{fault:?} resumes after restoration"
+        );
+        assert_eq!(rig.pointer().committed(), Some(committed));
+        assert_eq!(
+            rig.pointer().recovery_generation(),
+            recovery(2 + index as u64)
+        );
+        assert!(rig.allocation().await.is_empty());
+    }
+    rig.finish().await;
+}
+
+// ---------------------------------------------------------------------------
+// R8 — every closed phase refuses ordinary grant/install/publish and resumes.
+// ---------------------------------------------------------------------------
+
+/// A test-only connector that can pause, withhold or alter the acknowledgment
+/// of exactly one `RecoveryKind::Reconcile` transaction while forwarding every
+/// other read, lease and transaction to the real etcd backend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReconcileFault {
+    None,
+    BeforeSubmit,
+    AckAfterApply,
+    PauseAfterApply,
+}
+
+type FaultPause = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
+#[derive(Clone)]
+struct ReconcileFaultConnector {
+    inner: Arc<crate::control::etcd::EtcdFactory>,
+    fault: Arc<Mutex<ReconcileFault>>,
+    pause: Arc<Mutex<Option<FaultPause>>>,
+    reconciles: Arc<AtomicU64>,
+}
+
+impl ReconcileFaultConnector {
+    fn new(endpoints: crate::control::ControlEndpoints) -> Self {
+        Self {
+            inner: Arc::new(crate::control::etcd::EtcdFactory::new(endpoints)),
+            fault: Arc::new(Mutex::new(ReconcileFault::None)),
+            pause: Arc::new(Mutex::new(None)),
+            reconciles: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn set_fault(&self, fault: ReconcileFault) {
+        *self.fault.lock().unwrap() = fault;
+    }
+
+    fn arm_pause(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (arrived, arrived_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *self.pause.lock().unwrap() = Some((arrived, release_rx));
+        (arrived_rx, release_tx)
+    }
+
+    fn reconciles(&self) -> u64 {
+        self.reconciles.load(Ordering::SeqCst)
+    }
+}
+
+struct ReconcileFaultBackend {
+    inner: crate::control::etcd::EtcdControlBackend,
+    fault: Arc<Mutex<ReconcileFault>>,
+    pause: Arc<Mutex<Option<FaultPause>>>,
+    reconciles: Arc<AtomicU64>,
+}
+
+impl quervant_distributed::catalog::kv::Kv for ReconcileFaultBackend {
+    fn range<'a>(
+        &'a mut self,
+        spec: quervant_distributed::catalog::kv::RangeSpec,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        quervant_distributed::catalog::kv::RangeReply,
+                        quervant_distributed::catalog::kv::KvFailure,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        self.inner.range(spec)
+    }
+
+    fn txn<'a>(
+        &'a mut self,
+        spec: quervant_distributed::catalog::kv::TxnSpec,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        quervant_distributed::catalog::kv::TxnReply,
+                        quervant_distributed::catalog::kv::KvFailure,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        self.inner.txn(spec)
+    }
+}
+
+impl crate::control::backend::ControlBackend for ReconcileFaultBackend {
+    fn control_txn<'a>(
+        &'a mut self,
+        spec: crate::control::backend::ControlTxn,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        quervant_distributed::catalog::kv::TxnReply,
+                        quervant_distributed::catalog::kv::KvFailure,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        self.inner.control_txn(spec)
+    }
+
+    fn provisioning_txn<'a>(
+        &'a mut self,
+        spec: crate::control::backend::ProvisioningTxn,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        quervant_distributed::catalog::kv::TxnReply,
+                        quervant_distributed::catalog::kv::KvFailure,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        self.inner.provisioning_txn(spec)
+    }
+
+    fn grant_txn<'a>(
+        &'a mut self,
+        spec: crate::control::backend::GrantTxn,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        quervant_distributed::catalog::kv::TxnReply,
+                        quervant_distributed::catalog::kv::KvFailure,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        self.inner.grant_txn(spec)
+    }
+
+    fn recovery_txn<'a>(
+        &'a mut self,
+        spec: crate::control::backend::RecoveryTxn,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        quervant_distributed::catalog::kv::TxnReply,
+                        quervant_distributed::catalog::kv::KvFailure,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        let fault = *self.fault.lock().unwrap();
+        let is_reconcile = spec.kind == crate::control::backend::RecoveryKind::Reconcile;
+        if is_reconcile {
+            self.reconciles.fetch_add(1, Ordering::SeqCst);
+        }
+        Box::pin(async move {
+            if !is_reconcile {
+                return self.inner.recovery_txn(spec).await;
+            }
+            match fault {
+                ReconcileFault::None => self.inner.recovery_txn(spec).await,
+                ReconcileFault::BeforeSubmit => {
+                    Err(quervant_distributed::catalog::kv::KvFailure::Unavailable)
+                }
+                ReconcileFault::AckAfterApply => {
+                    let _reply = self.inner.recovery_txn(spec).await?;
+                    Err(quervant_distributed::catalog::kv::KvFailure::Unavailable)
+                }
+                ReconcileFault::PauseAfterApply => {
+                    let reply = self.inner.recovery_txn(spec).await?;
+                    let pause = self.pause.lock().unwrap().take();
+                    if let Some((arrived, release)) = pause {
+                        let _ = arrived.send(());
+                        let _ = tokio::time::timeout(Duration::from_secs(60), release).await;
+                    }
+                    Ok(reply)
+                }
+            }
+        })
+    }
+
+    fn grant_lease<'a>(
+        &'a mut self,
+        ttl: i64,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = crate::control::ControlResult<crate::control::backend::LeaseReply>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        self.inner.grant_lease(ttl)
+    }
+
+    fn renew_lease<'a>(
+        &'a mut self,
+        id: i64,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = crate::control::ControlResult<crate::control::backend::LeaseReply>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        self.inner.renew_lease(id)
+    }
+}
+
+impl crate::control::backend::Connector for ReconcileFaultConnector {
+    type Backend = ReconcileFaultBackend;
+
+    fn endpoint_count(&self) -> usize {
+        crate::control::backend::Connector::endpoint_count(&*self.inner)
+    }
+
+    fn cluster_id(&self) -> quervant_distributed::catalog::ClusterId {
+        crate::control::backend::Connector::cluster_id(&*self.inner)
+    }
+
+    fn native(&self) -> u64 {
+        crate::control::backend::Connector::native(&*self.inner)
+    }
+
+    fn connect<'a>(
+        &'a self,
+        index: usize,
+        deadline: tokio::time::Instant,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = crate::control::ControlResult<Self::Backend>>
+                + Send
+                + 'a,
+        >,
+    > {
+        let inner = crate::control::backend::Connector::connect(&*self.inner, index, deadline);
+        let fault = self.fault.clone();
+        let pause = self.pause.clone();
+        let reconciles = self.reconciles.clone();
+        Box::pin(async move {
+            Ok(ReconcileFaultBackend {
+                inner: inner.await?,
+                fault,
+                pause,
+                reconciles,
+            })
+        })
+    }
+}
+
+async fn acquire_fault_driver(
+    rig: &mut RealRig,
+    connector: ReconcileFaultConnector,
+    id: u64,
+) -> crate::control::driver::CoordinatorDriver<ReconcileFaultConnector> {
+    revoke_leader(&mut rig.cluster).await;
+    let mut driver = crate::control::driver::CoordinatorDriver::new(
+        connector,
+        crate::control::CoordinatorId::new(id).unwrap(),
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "fault driver election"
+        );
+        match driver.tick().await {
+            Ok(CoordinatorTick::Acquired { .. }) => return driver,
+            Ok(
+                CoordinatorTick::Standby
+                | CoordinatorTick::Stable { .. }
+                | CoordinatorTick::Changed { .. },
+            )
+            | Err(ControlError::Conflict | ControlError::Unavailable | ControlError::Deadline) => {}
+            Err(error) => panic!("unexpected fault-driver election failure: {error:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Assert every ordinary admission refuses while the durable gate is closed.
+async fn assert_closed_gate_refusals(rig: &mut RealRig, successor: &mut Coordinator, tag: &str) {
+    let shard = rig.shard();
+    let pointer = rig.pointer();
+    let etcd_before = rig.etcd_image().await;
+    let pointer_bytes = rig.fixture.root_get(&rig.pointer_path()).body;
+    let prepared = rig.prepare(RemoteBaseGeneration::Empty, tag, 1).await;
+    let attempt = PublishAttempt::new(
+        shard,
+        pointer.recovery_generation(),
+        GrantId::from_parts(pointer.recovery_generation(), epoch(1)),
+        revision(pointer.revision().get()),
+        RemoteBaseGeneration::Empty,
+        prepared.candidate().clone(),
+        publication(0xe1),
+    )
+    .unwrap();
+    rig.store.reset();
+    assert_eq!(
+        successor
+            .allocate_writer_grant(shard, rig.store.as_ref())
+            .await
+            .unwrap_err(),
+        ControlError::InvalidAuthority
+    );
+    assert_eq!(
+        successor
+            .install_owner(
+                shard,
+                GrantId::from_parts(pointer.recovery_generation(), epoch(1)),
+                rig.store.as_ref(),
+            )
+            .await
+            .unwrap_err(),
+        ControlError::InvalidAuthority
+    );
+    let caller = rig.caller(1, 1);
+    let result = successor
+        .publish_generation(
+            &caller,
+            attempt,
+            &rig.verifier.clone(),
+            Arc::clone(&rig.store),
+        )
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(PublishError::NotAdmitted(
+                AdmissionFailure::Gate
+                    | AdmissionFailure::Grant
+                    | AdmissionFailure::Assignment
+                    | AdmissionFailure::Incarnation
+            ))
+        ),
+        "{tag}: closed gate never admits publication, got {result:?}"
+    );
+    assert_eq!(rig.store.counts(), (0, 0, 0), "{tag}: no provider mutation");
+    assert_eq!(
+        rig.fixture.root_get(&rig.pointer_path()).body,
+        pointer_bytes,
+        "{tag}: pointer is unchanged"
+    );
+    assert_eq!(rig.etcd_image().await, etcd_before, "{tag}: no etcd write");
+}
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn publication_g2_real_r08_closed_phases_refuse_and_resume() {
+    let mut rig = real_rig("g2-real-r8").await;
+    let shard = rig.shard();
+    let first = RecoveryOperationId::from_source(recovery(1)).unwrap();
+
+    // FENCING: withhold the Begin CAS so the durable gate stays closed.
+    rig.store
+        .uncertain_cas_not_applied
+        .store(true, Ordering::SeqCst);
+    assert_eq!(
+        rig.recover(first).await.unwrap_err(),
+        ControlError::AmbiguousWrite
+    );
+    rig.store
+        .uncertain_cas_not_applied
+        .store(false, Ordering::SeqCst);
+    assert_eq!(rig.gate().await.phase, crate::catalog::codec::PHASE_FENCING);
+    assert_eq!(rig.pointer().state(), PointerState::Normal);
+    let mut successor = rig.acquire(2).await;
+    assert_closed_gate_refusals(&mut rig, &mut successor, "fencing").await;
+    // A different bound operation is a definitive conflict.
+    let other = RecoveryOperationId::from_source(recovery(2)).unwrap();
+    let etcd_before = rig.etcd_image().await;
+    assert_eq!(
+        successor
+            .recover_generation(
+                &RealRig::authority(),
+                shard,
+                other,
+                &rig.verifier.clone(),
+                Arc::clone(&rig.store),
+            )
+            .await
+            .unwrap_err(),
+        ControlError::OperationConflict
+    );
+    assert_eq!(rig.etcd_image().await, etcd_before);
+    // A stale controller never writes.
+    let stale = rig
+        .coord
+        .recover_generation(
+            &RealRig::authority(),
+            shard,
+            first,
+            &rig.verifier.clone(),
+            Arc::clone(&rig.store),
+        )
+        .await;
+    assert!(matches!(
+        stale,
+        Err(ControlError::NotLeader | ControlError::LeaseLost)
+    ));
+    assert_eq!(rig.etcd_image().await, etcd_before);
+    rig.coord = successor;
+    assert_eq!(
+        rig.recover(first).await.unwrap(),
+        crate::control::RecoveryOutcome::Reopened
+    );
+
+    // FINISHING: stop the first invocation after its real Begin barrier, then
+    // pause the successor at the Finish CAS.
+    let second = RecoveryOperationId::from_source(recovery(2)).unwrap();
+    let authorization = RealRig::authority();
+    let verifier = rig.verifier.clone();
+    let mut begin_coord = rig.acquire(3).await;
+    rig.store.fail_read_after_cas.store(true, Ordering::SeqCst);
+    assert_eq!(
+        begin_coord
+            .recover_generation(
+                &authorization,
+                shard,
+                second,
+                &verifier,
+                Arc::clone(&rig.store),
+            )
+            .await
+            .unwrap_err(),
+        ControlError::AmbiguousWrite
+    );
+    let records = rig.cluster.root().snapshot(b"/quervant/v1/").await.records;
+    let fencing = records
+        .get(&recovery_key(rig.index, 0))
+        .map(|record| crate::catalog::codec::RecoveryControl::decode(&record.value).unwrap())
+        .expect("FENCING gate");
+    assert_eq!(fencing.phase, crate::catalog::codec::PHASE_FENCING);
+    let mut recovery_coord = rig.acquire(4).await;
+    let (arrived, release) = rig.store.arm_pre_cas();
+    let mut parked = Box::pin(recovery_coord.recover_generation(
+        &authorization,
+        shard,
+        second,
+        &verifier,
+        Arc::clone(&rig.store),
+    ));
+    tokio::select! {
+        result = &mut parked => panic!("recovery completed before the Finish CAS: {result:?}"),
+        arrived = arrived => arrived.expect("Finish pre-CAS arrival"),
+    }
+    let records = rig.cluster.root().snapshot(b"/quervant/v1/").await.records;
+    let finishing = records
+        .get(&recovery_key(rig.index, 0))
+        .map(|record| crate::catalog::codec::RecoveryControl::decode(&record.value).unwrap())
+        .expect("FINISHING gate");
+    assert_eq!(finishing.phase, crate::catalog::codec::PHASE_FINISHING);
+    let mut successor = acquire(&mut rig.cluster, 5).await;
+    assert_closed_gate_refusals(&mut rig, &mut successor, "finishing").await;
+    drop(parked);
+    drop(release);
+    rig.coord = successor;
+    assert_eq!(
+        rig.recover(second).await.unwrap(),
+        crate::control::RecoveryOutcome::Reopened
+    );
+
+    // RECONCILING: pause immediately after the real Reconcile transaction.
+    let third = RecoveryOperationId::from_source(recovery(3)).unwrap();
+    let connector = ReconcileFaultConnector::new(rig.cluster.endpoints(&rig.cluster.pki.coord_a));
+    connector.set_fault(ReconcileFault::PauseAfterApply);
+    let (arrived, release) = connector.arm_pause();
+    let mut wrapped = acquire_fault_driver(&mut rig, connector.clone(), 6).await;
+    let mut parked = Box::pin(wrapped.recover_generation(
+        &authorization,
+        shard,
+        third,
+        &verifier,
+        Arc::clone(&rig.store),
+    ));
+    tokio::select! {
+        result = &mut parked => panic!("recovery completed before reconciliation pause: {result:?}"),
+        arrived = arrived => arrived.expect("Reconcile pause arrival"),
+    }
+    assert_eq!(connector.reconciles(), 1);
+    let records = rig.cluster.root().snapshot(b"/quervant/v1/").await.records;
+    let gate_record = records
+        .get(&recovery_key(rig.index, 0))
+        .expect("RECONCILING gate");
+    let gate = crate::catalog::codec::RecoveryControl::decode(&gate_record.value).unwrap();
+    assert_eq!(gate.phase, crate::catalog::codec::PHASE_RECONCILING);
+    let allocation_record = records
+        .get(&grant_key(rig.index, 0))
+        .expect("reset allocation");
+    let allocation =
+        crate::catalog::codec::GrantAllocation::decode(&allocation_record.value).unwrap();
+    assert_eq!(allocation.recovery_generation, 4);
+    assert!(allocation.is_empty());
+    assert_eq!(
+        gate_record.mod_revision, allocation_record.mod_revision,
+        "the gate and allocation reset commit in one etcd revision"
+    );
+    let mut successor = acquire(&mut rig.cluster, 7).await;
+    assert_closed_gate_refusals(&mut rig, &mut successor, "reconciling").await;
+    drop(parked);
+    drop(release);
+    connector.set_fault(ReconcileFault::None);
+    rig.coord = successor;
+    assert_eq!(
+        rig.recover(third).await.unwrap(),
+        crate::control::RecoveryOutcome::Reopened
+    );
+    rig.finish().await;
+}
+
+// ---------------------------------------------------------------------------
+// R9 — Begin and Finish CAS acknowledgments lost before/after apply.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn publication_g2_real_r09_begin_and_finish_acknowledgment_loss() {
+    // Begin applied, acknowledgment lost, same invocation reconciles.
+    let mut rig = real_rig("g2-real-r9a").await;
+    let shard = rig.shard();
+    let operation = RecoveryOperationId::from_source(recovery(1)).unwrap();
+    rig.store
+        .uncertain_cas_applied
+        .store(true, Ordering::SeqCst);
+    assert_eq!(
+        rig.recover(operation).await.unwrap(),
+        crate::control::RecoveryOutcome::Reopened
+    );
+    assert_eq!(rig.pointer().recovery_generation(), recovery(2));
+    assert_eq!(
+        rig.pointer().state(),
+        quervant_distributed::publication::PointerState::Normal
+    );
+    rig.finish().await;
+
+    // Begin withheld, successor resumes the closed gate.
+    let mut rig = real_rig("g2-real-r9b").await;
+    let _ = shard;
+    let operation = RecoveryOperationId::from_source(recovery(1)).unwrap();
+    rig.store
+        .uncertain_cas_not_applied
+        .store(true, Ordering::SeqCst);
+    assert_eq!(
+        rig.recover(operation).await.unwrap_err(),
+        ControlError::AmbiguousWrite
+    );
+    rig.store
+        .uncertain_cas_not_applied
+        .store(false, Ordering::SeqCst);
+    assert_eq!(rig.pointer().state(), PointerState::Normal);
+    rig.coord = rig.acquire(2).await;
+    assert_eq!(
+        rig.recover(operation).await.unwrap(),
+        crate::control::RecoveryOutcome::Reopened
+    );
+    rig.finish().await;
+
+    // Finish applied, acknowledgment lost: pause at Finish, then report unknown.
+    let mut rig = real_rig("g2-real-r9c").await;
+    let shard = rig.shard();
+    let operation = RecoveryOperationId::from_source(recovery(1)).unwrap();
+    rig.store.fail_read_after_cas.store(true, Ordering::SeqCst);
+    assert_eq!(
+        rig.recover(operation).await.unwrap_err(),
+        ControlError::AmbiguousWrite
+    );
+    assert_eq!(rig.pointer().state(), PointerState::Recovering);
+    rig.coord = rig.acquire(2).await;
+    let (arrived, release) = rig.store.arm_pre_cas();
+    let authorization = RealRig::authority();
+    let verifier = rig.verifier.clone();
+    let mut parked = Box::pin(rig.coord.recover_generation(
+        &authorization,
+        shard,
+        operation,
+        &verifier,
+        Arc::clone(&rig.store),
+    ));
+    tokio::select! {
+        result = &mut parked => panic!("recovery completed before the Finish CAS: {result:?}"),
+        arrived = arrived => arrived.expect("Finish pre-CAS arrival"),
+    }
+    rig.store
+        .uncertain_cas_applied
+        .store(true, Ordering::SeqCst);
+    release.send(()).expect("release Finish CAS");
+    assert_eq!(
+        parked.await.unwrap(),
+        crate::control::RecoveryOutcome::Reopened
+    );
+    assert_eq!(
+        rig.pointer().state(),
+        quervant_distributed::publication::PointerState::Normal
+    );
+    assert_eq!(rig.pointer().recovery_generation(), recovery(2));
+    let _ = shard;
+    rig.finish().await;
+
+    // Finish withheld: ambiguous, the gate stays FINISHING, successor resumes.
+    let mut rig = real_rig("g2-real-r9d").await;
+    let shard = rig.shard();
+    let operation = RecoveryOperationId::from_source(recovery(1)).unwrap();
+    rig.store.fail_read_after_cas.store(true, Ordering::SeqCst);
+    assert_eq!(
+        rig.recover(operation).await.unwrap_err(),
+        ControlError::AmbiguousWrite
+    );
+    rig.coord = rig.acquire(2).await;
+    let (arrived, release) = rig.store.arm_pre_cas();
+    let authorization = RealRig::authority();
+    let verifier = rig.verifier.clone();
+    let mut parked = Box::pin(rig.coord.recover_generation(
+        &authorization,
+        shard,
+        operation,
+        &verifier,
+        Arc::clone(&rig.store),
+    ));
+    tokio::select! {
+        result = &mut parked => panic!("recovery completed before the Finish CAS: {result:?}"),
+        arrived = arrived => arrived.expect("Finish pre-CAS arrival"),
+    }
+    rig.store
+        .uncertain_cas_not_applied
+        .store(true, Ordering::SeqCst);
+    release.send(()).expect("release Finish CAS");
+    assert_eq!(parked.await.unwrap_err(), ControlError::AmbiguousWrite);
+    assert_eq!(
+        rig.gate().await.phase,
+        crate::catalog::codec::PHASE_FINISHING
+    );
+    assert_eq!(rig.pointer().state(), PointerState::Recovering);
+    rig.store
+        .uncertain_cas_not_applied
+        .store(false, Ordering::SeqCst);
+    rig.coord = rig.acquire(3).await;
+    assert_eq!(
+        rig.recover(operation).await.unwrap(),
+        crate::control::RecoveryOutcome::Reopened
+    );
+    rig.finish().await;
+}
+
+// ---------------------------------------------------------------------------
+// R10 — Reconcile etcd acknowledgment lost after apply and withheld.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn publication_g2_real_r10_reconcile_acknowledgment_loss() {
+    // Applied then lost: the fresh confirmation resumes the same invocation.
+    let mut rig = real_rig("g2-real-r10a").await;
+    let shard = rig.shard();
+    let operation = RecoveryOperationId::from_source(recovery(1)).unwrap();
+    let connector = ReconcileFaultConnector::new(rig.cluster.endpoints(&rig.cluster.pki.coord_a));
+    connector.set_fault(ReconcileFault::AckAfterApply);
+    let mut coord = acquire_fault_driver(&mut rig, connector.clone(), 2).await;
+    let authorization = RealRig::authority();
+    let verifier = rig.verifier.clone();
+    assert_eq!(
+        coord
+            .recover_generation(
+                &authorization,
+                shard,
+                operation,
+                &verifier,
+                Arc::clone(&rig.store),
+            )
+            .await
+            .unwrap(),
+        crate::control::RecoveryOutcome::Reopened
+    );
+    assert_eq!(connector.reconciles(), 1);
+    assert_eq!(rig.pointer().recovery_generation(), recovery(2));
+    let gate = rig.gate().await;
+    assert_eq!(gate.phase, crate::catalog::codec::PHASE_NORMAL);
+    assert_eq!(gate.effective_generation, 2);
+    let allocation = rig.allocation().await;
+    assert_eq!(allocation.recovery_generation, 2);
+    assert!(allocation.is_empty());
+    rig.finish().await;
+
+    // Withheld before submission: no etcd call, FENCING/source retained and a
+    // successor resumes the same operation.
+    let mut rig = real_rig("g2-real-r10b").await;
+    let shard = rig.shard();
+    let operation = RecoveryOperationId::from_source(recovery(1)).unwrap();
+    let source_allocation = rig.allocation().await;
+    let connector = ReconcileFaultConnector::new(rig.cluster.endpoints(&rig.cluster.pki.coord_a));
+    connector.set_fault(ReconcileFault::BeforeSubmit);
+    let mut coord = acquire_fault_driver(&mut rig, connector.clone(), 2).await;
+    let authorization = RealRig::authority();
+    let verifier = rig.verifier.clone();
+    assert_eq!(
+        coord
+            .recover_generation(
+                &authorization,
+                shard,
+                operation,
+                &verifier,
+                Arc::clone(&rig.store),
+            )
+            .await
+            .unwrap_err(),
+        ControlError::AmbiguousWrite
+    );
+    let records = rig.cluster.root().snapshot(b"/quervant/v1/").await.records;
+    let gate = records
+        .get(&recovery_key(rig.index, 0))
+        .map(|record| crate::catalog::codec::RecoveryControl::decode(&record.value).unwrap())
+        .expect("durable gate");
+    assert_eq!(gate.phase, crate::catalog::codec::PHASE_FENCING);
+    assert_eq!(gate.effective_generation, 1);
+    let allocation = records
+        .get(&grant_key(rig.index, 0))
+        .map(|record| crate::catalog::codec::GrantAllocation::decode(&record.value).unwrap())
+        .expect("durable allocation");
+    assert_eq!(allocation, source_allocation);
+    let pointer = rig.pointer();
+    assert_eq!(pointer.state(), PointerState::Recovering);
+    assert_eq!(pointer.recovery_generation(), recovery(2));
+    let _ = coord;
+    connector.set_fault(ReconcileFault::None);
+    rig.coord = rig.acquire(3).await;
+    assert_eq!(
+        rig.recover(operation).await.unwrap(),
+        crate::control::RecoveryOutcome::Reopened
+    );
+    assert!(rig.allocation().await.is_empty());
+    rig.finish().await;
+}

@@ -22,8 +22,8 @@ use crate::catalog::{
 
 use super::backend::{
     Connector, ControlBackend, ControlCompare, ControlTxn, ControlWrite, GrantTxn, LeaseReply,
-    MAX_CONTROL_COMPARES, ProvisioningTxn, RecoveryTxn, checked_kv_header, epoch_key, leader_key,
-    live_key, state_key, term_key, validate_lease_reply,
+    MAX_CONTROL_COMPARES, ProvisioningTxn, RecoveryKind, RecoveryTxn, checked_kv_header, epoch_key,
+    leader_key, live_key, state_key, term_key, validate_lease_reply,
 };
 use super::codec;
 use super::driver::{CoordinatorDriver, NodeDriver};
@@ -385,6 +385,7 @@ enum ScriptInvocation {
     Provisioning(ProvisioningTxn),
     GrantTxn(GrantTxn),
     RecoveryTxn(RecoveryTxn),
+    RecoveryTxnKind(RecoveryKind),
     Grant(i64),
     Renew(i64),
     AnyConnect,
@@ -420,6 +421,9 @@ impl ScriptInvocation {
             | (Self::AnyGrantTxn, Self::GrantTxn(_))
             | (Self::AnyGrant, Self::Grant(_))
             | (Self::AnyRenew, Self::Renew(_)) => true,
+            (Self::RecoveryTxnKind(expected), Self::RecoveryTxn(actual)) => {
+                *expected == actual.kind
+            }
             (expected, actual) => expected == actual,
         }
     }
