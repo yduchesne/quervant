@@ -24,11 +24,22 @@
 //! observed ownership only: it never writes etcd, publishes a generation,
 //! enters or completes recovery, activates a writer or provides readiness.
 //!
+//! D04-G2 adds `publish_generation`, `reconcile_publication` and the trusted
+//! `recover_publication` path. Publication requires the local leader proof, a
+//! sealed publication caller (`publication::PublicationCaller`), fresh pinned
+//! admission of the exact latest grant and generation-1 `NORMAL` gate,
+//! independent core candidate verification, preserve-before-advance history,
+//! one immutable intent and at most one exact-token compare-and-swap on the
+//! originally observed `CURRENT` token. Every submitted outcome is decided only
+//! by the D04-G1 read-only oracle; reconciliation takes no write admission.
+//! Production caller issuance stays closed until D05 supplies durable
+//! incarnation enrolment, and no transport or RPC is added.
+//!
 //! It deliberately does **not** grant writers, publish shards, verify manifests,
 //! start or stop data-plane work, or provide any query-readiness API. Node
 //! membership and reported readiness are typed observations, not attested
-//! data-plane readiness. `D04`/`D05`/`D13`/`D14` own publication, true
-//! generation/manifest activation, operational APIs and recovery.
+//! data-plane readiness. `D04-H`/`D05`/`D13`/`D14` own recovery barriers, true
+//! generation/manifest activation, operational APIs and retention/GC.
 //!
 //! All decisions are taken from one fresh linearizable D02 catalog anchor plus
 //! exact pinned reads; there are no watches or caches. Every mutation is one

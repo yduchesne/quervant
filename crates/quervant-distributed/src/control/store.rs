@@ -11,6 +11,7 @@ use crate::catalog::store::{AllocationContext, Catalog, ControlCatalogGuard, Pro
 pub(crate) use crate::catalog::store::{BeginDecision, FinishDecision, ProgressDecision};
 use crate::catalog::{
     ClusterId, EntryVersion, IndexId, IndexMetadata, LogicalShardId, ProvisioningOperationId,
+    SchemaDescriptor, SchemaVersion,
 };
 
 use super::backend::{
@@ -1063,6 +1064,34 @@ impl<B: ControlBackend> Store<B> {
             .control_allocation_context(deadline, &snapshot.guard, shard)
             .await
             .map_err(map_allocation_catalog)
+    }
+
+    /// Read the exact catalog schema descriptor at the snapshot's pinned anchor.
+    ///
+    /// The descriptor is read at the same catalog revision that admitted the
+    /// caller, so a concurrent schema change is detected instead of silently
+    /// accepting a different frozen schema version/hash.
+    pub(crate) async fn pinned_schema(
+        &mut self,
+        deadline: tokio::time::Instant,
+        snapshot: &Snapshot,
+        index: IndexId,
+        version: SchemaVersion,
+    ) -> ControlResult<SchemaDescriptor> {
+        let cluster = self.cluster_id;
+        let native = self.native;
+        let mut catalog = Catalog::new(&mut self.backend, cluster, native);
+        match tokio::time::timeout_at(
+            deadline,
+            catalog.get_schema(&snapshot.guard.view, index, version),
+        )
+        .await
+        {
+            Err(_elapsed) => Err(ControlError::Deadline),
+            Ok(Ok(Some(descriptor))) => Ok(descriptor),
+            Ok(Ok(None)) => Err(ControlError::MissingAuthority),
+            Ok(Err(error)) => Err(map_provisioning_catalog(error)),
+        }
     }
 
     /// Submit one admitted grant transaction under the absolute budget.

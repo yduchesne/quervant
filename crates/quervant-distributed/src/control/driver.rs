@@ -5,19 +5,26 @@
 //! retried blindly and a later tick always reconciles from fresh persisted
 //! state.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::time::Instant;
 
+use quervant_core::remote::RemoteBaseGeneration;
+
 use crate::catalog::codec::{GrantAllocation, GrantRecord, RecoveryControl};
 use crate::catalog::store::{AllocationContext, grant_key};
 use crate::catalog::{
-    EntryVersion, IndexId, LogicalShardId, OperationId, ProvisioningOperationId, RoutingTopology,
-    SchemaVersion,
+    EntryVersion, IndexId, IndexLifecycle, LogicalShardId, OperationId, ProvisioningOperationId,
+    RoutingTopology, SchemaVersion,
 };
 use crate::publication::{
-    GrantId, InstalledOwner, OwnerEpoch, PointerState, PublicationError, PublicationPointer,
-    RecoveryGeneration, Transition, WriterGrant, pointer_key,
+    AdmissionFailure, CallerError, GrantId, InstalledOwner, OwnerEpoch, PointerState,
+    PublicationCaller, PublicationError, PublicationIntent, PublicationPointer,
+    PublicationVerifier, PublishAttempt, PublishError, ReconcileOutcome, RecoveryGeneration,
+    Transition, WriterGrant, checked_successor, create_or_confirm_intent, map_metadata,
+    map_publication, map_submitted_metadata, pointer_key, preserve_current_history,
+    read_authority_observation, reconcile_attempt, verify_candidate,
 };
 use quervant_objectstore::{
     ConditionalObjectStore, ConditionalWriteError, ContentDescriptor, ObjectKey, ObjectStore,
@@ -430,6 +437,142 @@ fn map_installation_confirmation(error: ControlError) -> ControlError {
         | ControlError::InvalidLifecycle => error,
         _ => ControlError::AmbiguousWrite,
     }
+}
+
+/// Map one control-plane failure of publication admission.
+///
+/// A local leader/lease failure is `NotLeader`; a missing or corrupt durable
+/// grant, assignment or gate record is a definitive refusal; transport,
+/// snapshot and deadline failures stay typed and never become a rejection of
+/// an already submitted publication.
+fn map_admission(error: ControlError) -> PublishError {
+    match error {
+        ControlError::NotLeader | ControlError::LeaseLost | ControlError::LeaseUncertain => {
+            PublishError::NotAdmitted(AdmissionFailure::NotLeader)
+        }
+        ControlError::MissingAuthority | ControlError::CorruptMetadata => {
+            PublishError::NotAdmitted(AdmissionFailure::Grant)
+        }
+        ControlError::StaleAssignment => PublishError::NotAdmitted(AdmissionFailure::Assignment),
+        ControlError::InvalidLifecycle | ControlError::NotFound => {
+            PublishError::NotAdmitted(AdmissionFailure::NotProvisioned)
+        }
+        ControlError::InvalidAuthority => PublishError::NotAdmitted(AdmissionFailure::Gate),
+        ControlError::InvalidInput => PublishError::NotAdmitted(AdmissionFailure::Authority),
+        ControlError::Deadline => PublishError::Deadline,
+        ControlError::Unavailable | ControlError::SnapshotExpired => PublishError::Unavailable,
+        _ => PublishError::Unavailable,
+    }
+}
+
+/// Map one provider failure observed before any submission.
+fn map_store_failure(error: ObjectStoreError) -> PublishError {
+    match error {
+        ObjectStoreError::Timeout | ObjectStoreError::Cancelled => PublishError::Deadline,
+        _ => PublishError::Unavailable,
+    }
+}
+
+/// Whether one publication failure is a decision rather than a lost handle.
+///
+/// Semantic rejections and structural metadata evidence keep the local leader
+/// proof; an unknown, transport or local-leadership failure abandons it.
+fn publication_keeps_leader(error: &PublishError) -> bool {
+    match error {
+        PublishError::NotAuthorized(_) | PublishError::Candidate(_) => true,
+        PublishError::NotAdmitted(reason) => *reason != AdmissionFailure::NotLeader,
+        PublishError::Metadata(_) => true,
+        PublishError::Deadline | PublishError::Unavailable | PublishError::OutcomeUnknown => false,
+    }
+}
+
+/// Emit one bounded, low-cardinality publication boundary event.
+fn emit_publication(outcome: Option<ReconcileOutcome>) {
+    match outcome {
+        Some(ReconcileOutcome::CommittedCurrent) => tracing::info!(
+            target: TELEMETRY_TARGET,
+            event_kind = "publication",
+            outcome = "committed_current"
+        ),
+        Some(ReconcileOutcome::CommittedHistorical) => tracing::info!(
+            target: TELEMETRY_TARGET,
+            event_kind = "publication",
+            outcome = "committed_historical"
+        ),
+        Some(ReconcileOutcome::Conflict { .. }) => tracing::warn!(
+            target: TELEMETRY_TARGET,
+            event_kind = "publication",
+            outcome = "conflict"
+        ),
+        Some(ReconcileOutcome::Rejected) => tracing::warn!(
+            target: TELEMETRY_TARGET,
+            event_kind = "publication",
+            outcome = "fenced"
+        ),
+        Some(ReconcileOutcome::OutcomeUnknown) => tracing::warn!(
+            target: TELEMETRY_TARGET,
+            event_kind = "publication",
+            outcome = "unknown"
+        ),
+        None => tracing::warn!(
+            target: TELEMETRY_TARGET,
+            event_kind = "publication",
+            outcome = "rejected"
+        ),
+    }
+}
+
+/// The trusted, admitted publication facts of one invocation.
+struct PublicationAdmission {
+    owner: InstalledOwner,
+    schema_version: SchemaVersion,
+    schema_sha: [u8; 32],
+    routing: RoutingTopology,
+}
+
+/// Admit the exact publication request against one fresh pinned anchor.
+///
+/// Every existing D04-E installed-owner check is reused: the exact latest
+/// durable grant, the current desired writer/incarnation/assignment revision,
+/// the frozen schema/routing binding and the unleased generation-1 `NORMAL`
+/// recovery gate. Publication additionally requires the `Provisioned` catalog
+/// lifecycle and a sealed caller that is exactly the admitted node incarnation;
+/// possessing a node id, incarnation or grant id is never authorization.
+fn publication_admission(
+    snapshot: &Snapshot,
+    context: &AllocationContext,
+    shard: LogicalShardId,
+    attempt: &PublishAttempt,
+    caller: &PublicationCaller,
+) -> Result<PublicationAdmission, PublishError> {
+    let owner = installation_owner(
+        snapshot,
+        context,
+        shard,
+        attempt.grant_id(),
+        attempt.recovery_generation(),
+    )
+    .map_err(map_admission)?;
+    // `catalog_current` admits every placement lifecycle; publication only
+    // proceeds from the completed `Provisioned` lifecycle.
+    let Some(entry) = snapshot.catalog_entry(shard.index()) else {
+        return Err(PublishError::NotAdmitted(AdmissionFailure::NotProvisioned));
+    };
+    if entry.lifecycle() != IndexLifecycle::Provisioned {
+        return Err(PublishError::NotAdmitted(AdmissionFailure::NotProvisioned));
+    }
+    let Some((node, incarnation)) = caller.node_identity() else {
+        return Err(PublishError::NotAuthorized(CallerError::NotANode));
+    };
+    if node != owner.node_id() || incarnation != owner.incarnation() {
+        return Err(PublishError::NotAdmitted(AdmissionFailure::Incarnation));
+    }
+    Ok(PublicationAdmission {
+        owner,
+        schema_version: context.binding.schema_version,
+        schema_sha: context.binding.schema_sha,
+        routing: context.binding.routing,
+    })
 }
 
 /// One bounded versioned read of the canonical authority pointer.
@@ -2228,6 +2371,316 @@ impl<C: Connector> CoordinatorDriver<C> {
         .await
     }
 
+    // -- authorized generation publication (D04-G2) ------------------------
+
+    /// Publish the exact prepared successor of one shard's current generation.
+    ///
+    /// The operation requires this Coordinator handle to hold the current
+    /// leadership term and lease. It admits the sealed caller against a fresh
+    /// pinned catalog/control anchor, the latest durable grant and the exact
+    /// desired writer, independently re-materializes the candidate generation
+    /// through core verification, preserves the predecessor history when a
+    /// committed base exists, creates or confirms the immutable intent and then
+    /// submits **at most one** exact-token compare-and-swap on the originally
+    /// observed `CURRENT` token. Every submitted outcome -- including a
+    /// provider-confirmed `Ok(())` -- is followed by one bounded read-only D04-G1
+    /// reconciliation, and only its exact proof reports a committed outcome.
+    ///
+    /// The operation never rebases, refreshes a token, repeats the swap, deletes
+    /// or claims an object, writes etcd, activates a writer or interprets a
+    /// future recovery generation.
+    pub async fn publish_generation<S: ConditionalObjectStore + 'static>(
+        &mut self,
+        caller: &PublicationCaller,
+        attempt: PublishAttempt,
+        verifier: &PublicationVerifier,
+        objects: Arc<S>,
+    ) -> Result<ReconcileOutcome, PublishError> {
+        let deadline = operation_deadline().map_err(|_| PublishError::Deadline)?;
+        let Some(session) = self.session.take() else {
+            return Err(PublishError::NotAdmitted(AdmissionFailure::NotLeader));
+        };
+        let result = self
+            .publish_generation_inner(&session, caller, &attempt, verifier, &objects, deadline)
+            .await;
+        self.finish_publication_typed(session, deadline, result)
+            .await
+    }
+
+    async fn publish_generation_inner<S: ConditionalObjectStore + 'static>(
+        &self,
+        session: &CoordinatorSession,
+        caller: &PublicationCaller,
+        attempt: &PublishAttempt,
+        verifier: &PublicationVerifier,
+        objects: &Arc<S>,
+        deadline: Instant,
+    ) -> Result<ReconcileOutcome, PublishError> {
+        let bound = bounded(deadline, session.valid_until);
+        if Instant::now() >= session.valid_until {
+            return Err(PublishError::NotAdmitted(AdmissionFailure::NotLeader));
+        }
+        // The recovery form is a read-only historical context; it can never
+        // submit a publication. Reject it before any provider or catalog I/O.
+        if caller.is_recovery() {
+            return Err(PublishError::NotAuthorized(CallerError::NotANode));
+        }
+        // An unqualified adapter is rejected before any provider I/O.
+        if !objects.capabilities().conditional_versioned_update {
+            return Err(PublishError::Unavailable);
+        }
+        let shard = attempt.shard();
+        let key = pointer_key(shard).map_err(map_publication)?;
+        let limits = TransferLimits::new(POINTER_READ_LIMIT_BYTES);
+
+        // One coherent observation of the canonical `CURRENT`, including its
+        // committed intent and predecessor-history proof.
+        let observation = read_authority_observation(objects.as_ref(), shard, bound)
+            .await
+            .map_err(map_metadata)?;
+
+        // Fresh pinned admission of the exact latest grant, desired writer,
+        // frozen catalog binding and generation-1 `NORMAL` gate.
+        let (mut store, snapshot) = self
+            .prepare_admin(session, bound, Some(shard.index()), None)
+            .await
+            .map_err(map_admission)?;
+        let context = store
+            .allocation_context(bound, &snapshot, shard)
+            .await
+            .map_err(map_admission)?;
+        let admission = publication_admission(&snapshot, &context, shard, attempt, caller)?;
+
+        // The observed authority record must be exactly the admitted owner,
+        // state, generation and request revision.
+        let pointer = observation.pointer();
+        if pointer.state() != PointerState::Normal
+            || pointer.recovery_generation() != attempt.recovery_generation()
+        {
+            return Err(PublishError::NotAdmitted(AdmissionFailure::Gate));
+        }
+        if pointer.owner() != Some(admission.owner) {
+            return Err(PublishError::NotAdmitted(AdmissionFailure::Authority));
+        }
+        let intent =
+            PublicationIntent::new(attempt.clone(), admission.owner).map_err(map_metadata)?;
+        let target = intent.committed().map_err(map_metadata)?;
+
+        // An already committed target is never re-submitted. The frozen D04-G1
+        // oracle alone decides whether the exact candidate is current or
+        // historical; a different winner or a fenced token is reported as such.
+        if let Some(current) = pointer.committed()
+            && current.generation().get() >= attempt.generation()
+        {
+            return reconcile_attempt(objects.as_ref(), &intent, bound)
+                .await
+                .map_err(map_metadata);
+        }
+
+        // The request revision and the complete committed base must be exactly
+        // the observed ones, and the candidate must be their checked successor.
+        if pointer.revision() != attempt.expected_revision() {
+            return Err(PublishError::NotAdmitted(AdmissionFailure::Authority));
+        }
+        match (pointer.committed(), attempt.base()) {
+            (None, RemoteBaseGeneration::Empty) => {}
+            (Some(current), RemoteBaseGeneration::Committed(base)) => {
+                if base.generation() != current.generation().get()
+                    || base.manifest() != current.manifest()
+                {
+                    return Err(PublishError::NotAdmitted(AdmissionFailure::Authority));
+                }
+            }
+            _ => return Err(PublishError::NotAdmitted(AdmissionFailure::Authority)),
+        }
+
+        // The frozen schema version/hash of the admitted binding must be the
+        // pinned catalog descriptor; the candidate is verified against exactly
+        // that core schema on the canonical shard data prefix.
+        let descriptor = store
+            .pinned_schema(bound, &snapshot, shard.index(), admission.schema_version)
+            .await
+            .map_err(map_admission)?;
+        if descriptor.sha() != &admission.schema_sha || descriptor.is_empty() {
+            return Err(PublishError::NotAdmitted(AdmissionFailure::NotProvisioned));
+        }
+        let schema = descriptor
+            .to_schema()
+            .map_err(|_| PublishError::NotAdmitted(AdmissionFailure::NotProvisioned))?;
+        verify_candidate(
+            verifier,
+            Arc::clone(objects),
+            shard,
+            schema,
+            attempt.candidate().clone(),
+        )
+        .await?;
+
+        // A committed predecessor is confirmed exactly before any intent write.
+        if matches!(attempt.base(), RemoteBaseGeneration::Committed(_)) {
+            let preserved = preserve_current_history(objects.as_ref(), &observation, bound)
+                .await
+                .map_err(map_metadata)?;
+            if preserved.is_none() {
+                return Err(PublishError::NotAdmitted(AdmissionFailure::Authority));
+            }
+        }
+
+        let intent_descriptor = create_or_confirm_intent(objects.as_ref(), &intent, bound)
+            .await
+            .map_err(map_metadata)?;
+        if target.intent() != intent_descriptor {
+            return Err(PublishError::NotAdmitted(AdmissionFailure::Authority));
+        }
+
+        // Repeat fresh pinned admission of the same caller, grant, assignment,
+        // frozen binding and normal gate immediately before submission.
+        let (mut confirm_store, confirm_snapshot) = self
+            .prepare_admin(session, bound, Some(shard.index()), None)
+            .await
+            .map_err(map_admission)?;
+        let confirm_context = confirm_store
+            .allocation_context(bound, &confirm_snapshot, shard)
+            .await
+            .map_err(map_admission)?;
+        let confirmed =
+            publication_admission(&confirm_snapshot, &confirm_context, shard, attempt, caller)?;
+        if confirmed.owner != admission.owner
+            || confirmed.schema_version != admission.schema_version
+            || confirmed.schema_sha != admission.schema_sha
+            || confirmed.routing != admission.routing
+        {
+            return Err(PublishError::NotAdmitted(AdmissionFailure::Authority));
+        }
+
+        let successor = checked_successor(
+            pointer
+                .publish_generation(
+                    attempt.expected_revision(),
+                    shard,
+                    attempt.recovery_generation(),
+                    admission.owner,
+                    pointer.committed(),
+                    target,
+                )
+                .map_err(map_publication)?,
+        )?;
+        let bytes = successor.encode().map_err(map_publication)?;
+        let descriptor = ContentDescriptor::of(&bytes);
+
+        // Re-check the local bounded leader/lease proof and the absolute
+        // deadline immediately before the single submission.
+        let submit_bound = bounded(deadline, session.valid_until);
+        if Instant::now() >= session.valid_until {
+            return Err(PublishError::NotAdmitted(AdmissionFailure::NotLeader));
+        }
+        if Instant::now() >= submit_bound {
+            return Err(PublishError::Deadline);
+        }
+        // From this point on the request may already have reached the provider.
+        let attempted = await_before(
+            submit_bound,
+            objects.compare_and_swap(&key, observation.version(), &descriptor, &bytes, &limits),
+        )
+        .await;
+        match attempted {
+            Ok(Ok(())) => {}
+            Ok(Err(ConditionalWriteError::Conflict)) => {}
+            // A definitive preapplication rejection was never applied.
+            Ok(Err(ConditionalWriteError::Rejected(error))) => {
+                return Err(map_store_failure(error));
+            }
+            // A timed-out, cancelled or lost response may already have applied.
+            Ok(Err(ConditionalWriteError::OutcomeUnknown(_))) | Err(_) => {}
+        }
+
+        // Every submitted outcome, including a provider `Ok(())`, is decided
+        // only by one bounded read-only reconciliation under the remaining
+        // bound. A late or failed proof is never a definite rejection.
+        reconcile_attempt(
+            objects.as_ref(),
+            &intent,
+            bounded(deadline, session.valid_until),
+        )
+        .await
+        .map_err(map_submitted_metadata)
+    }
+
+    /// Reconcile one complete original intent without any write admission.
+    ///
+    /// The sealed caller must be the original intent's own node/incarnation, or
+    /// the trusted Coordinator/Authority recovery form. No latest grant, current
+    /// owner, present writer eligibility or leadership is consulted, and no
+    /// compare-and-swap, metadata create, activation or arbitrary history read
+    /// is performed.
+    pub async fn reconcile_publication<S: ConditionalObjectStore>(
+        &self,
+        caller: &PublicationCaller,
+        intent: &PublicationIntent,
+        objects: &S,
+    ) -> Result<ReconcileOutcome, PublishError> {
+        let deadline = operation_deadline().map_err(|_| PublishError::Deadline)?;
+        if !objects.capabilities().conditional_versioned_update {
+            return Err(PublishError::Unavailable);
+        }
+        if let Some((node, incarnation)) = caller.node_identity()
+            && (node != intent.owner().node_id() || incarnation != intent.owner().incarnation())
+        {
+            return Err(PublishError::NotAuthorized(CallerError::NotEnrolled));
+        }
+        reconcile_attempt(objects, intent, deadline)
+            .await
+            .map_err(map_metadata)
+    }
+
+    /// Trusted Coordinator/Authority recovery reconciliation of one intent.
+    ///
+    /// This mints the sealed recovery caller inside the trusted control-plane
+    /// path. It never submits, grants, activates or writes anything.
+    pub async fn recover_publication<S: ConditionalObjectStore>(
+        &self,
+        intent: &PublicationIntent,
+        objects: &S,
+    ) -> Result<ReconcileOutcome, PublishError> {
+        let caller = PublicationCaller::recovery();
+        self.reconcile_publication(&caller, intent, objects).await
+    }
+
+    /// Complete one submitted publication invocation.
+    ///
+    /// A proven committed outcome observed inside the bound retains the local
+    /// leader proof; an expired bound or an unknown/transport failure abandons
+    /// it, because a late proof must never assert continuing admission. Purely
+    /// semantic rejections keep the session: they are decisions, not evidence
+    /// that leadership was lost.
+    async fn finish_publication_typed(
+        &mut self,
+        session: CoordinatorSession,
+        deadline: Instant,
+        result: Result<ReconcileOutcome, PublishError>,
+    ) -> Result<ReconcileOutcome, PublishError> {
+        let bound = bounded(deadline, session.valid_until);
+        match result {
+            Ok(outcome) => {
+                emit_publication(Some(outcome));
+                if Instant::now() < bound {
+                    self.session = Some(session);
+                }
+                Ok(outcome)
+            }
+            Err(error) => {
+                emit_publication(None);
+                if publication_keeps_leader(&error) && Instant::now() < bound {
+                    self.session = Some(session);
+                } else {
+                    emit_lost(ControlError::NotLeader);
+                    self.rotate();
+                }
+                Err(error)
+            }
+        }
+    }
+
     /// Explicitly resign the current leadership.
     pub async fn resign(&mut self) -> ControlResult<ChangeOutcome> {
         let deadline = operation_deadline()?;
@@ -3092,6 +3545,57 @@ impl Coordinator {
         objects: &S,
     ) -> ControlResult<OwnershipInstallation> {
         self.driver.install_owner(shard, grant_id, objects).await
+    }
+
+    /// Publish the exact prepared successor of one shard's current generation.
+    ///
+    /// The trusted Coordinator/Authority path accepts only a sealed
+    /// [`PublicationCaller`], admits it against a fresh pinned catalog/control
+    /// anchor and the exact latest durable grant, independently verifies the
+    /// candidate generation through core, confirms or creates the immutable
+    /// intent (and predecessor history) and submits at most one exact-token
+    /// compare-and-swap. Every submitted outcome is decided only by one bounded
+    /// read-only D04-G1 reconciliation. It never rebases, retries, deletes,
+    /// claims, writes etcd or activates a writer.
+    pub async fn publish_generation<S: ConditionalObjectStore + 'static>(
+        &mut self,
+        caller: &PublicationCaller,
+        attempt: PublishAttempt,
+        verifier: &PublicationVerifier,
+        objects: Arc<S>,
+    ) -> Result<ReconcileOutcome, PublishError> {
+        self.driver
+            .publish_generation(caller, attempt, verifier, objects)
+            .await
+    }
+
+    /// Reconcile one complete original intent without any write admission.
+    ///
+    /// The sealed caller must be the original intent's own node/incarnation, or
+    /// the trusted recovery form. No latest grant, current owner, present
+    /// writer eligibility or leadership is consulted, and nothing is written.
+    pub async fn reconcile_publication<S: ConditionalObjectStore>(
+        &self,
+        caller: &PublicationCaller,
+        intent: &PublicationIntent,
+        objects: &S,
+    ) -> Result<ReconcileOutcome, PublishError> {
+        self.driver
+            .reconcile_publication(caller, intent, objects)
+            .await
+    }
+
+    /// Trusted Coordinator/Authority recovery reconciliation of one intent.
+    ///
+    /// This mints the sealed recovery caller inside the trusted control-plane
+    /// path. It is read-only: it never publishes, grants a writer, reactivates an
+    /// incarnation, writes metadata or returns arbitrary history.
+    pub async fn recover_publication<S: ConditionalObjectStore>(
+        &self,
+        intent: &PublicationIntent,
+        objects: &S,
+    ) -> Result<ReconcileOutcome, PublishError> {
+        self.driver.recover_publication(intent, objects).await
     }
 
     /// Resign leadership.

@@ -37,8 +37,25 @@
 //! publishes a generation, enters recovery, activates a writer or reports
 //! readiness; the result is an observation of ownership, not an activation
 //! token.
+//!
+//! D04-G2 adds only the fenced operational publisher: a sealed publication
+//! caller context, trusted candidate verification through core, admission
+//! against a fresh pinned catalog/control anchor, at most one exact-token
+//! compare-and-swap on the originally observed `CURRENT` token and a separate
+//! authorized read-only reconciliation. Every submitted outcome is decided only
+//! by the D04-G1 oracle. It never deletes, claims, rebases, refreshes a token,
+//! writes etcd, activates a writer or interprets a future recovery generation;
+//! D04-H owns recovery, D04-I activation and D14 retention/GC.
+//!
+//! Production publication caller issuance remains closed: D05 owns durable
+//! incarnation enrolment, so this build exposes the pure enrolment seam but no
+//! configured enrolment source, service wiring or public writer RPC.
 
 #![forbid(unsafe_code)]
+
+// The crate's own real-service acceptance cases reuse the existing `tests/`
+// fixture modules by `#[path]`, and those modules address the crate by name.
+extern crate self as quervant_distributed;
 
 pub mod catalog;
 pub mod control;

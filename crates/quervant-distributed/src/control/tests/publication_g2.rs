@@ -1,0 +1,1907 @@
+//! D04-G2 fenced generation publication acceptance (T1–T8).
+//!
+//! These tests drive the real Coordinator driver over the independent in-memory
+//! MVCC control model and a forwarding, fault-injecting `FakeObjectStore` that
+//! carries both the immutable publication metadata and a **real** core prepared
+//! generation produced by [`ExternalPublicationWriter`]. Every expected pointer,
+//! intent and history byte value is assembled from the documented field layout
+//! or from the D04-G1/G2 public helpers; no production branching logic is
+//! duplicated in a fake.
+//!
+//! The `CountingStore` wrapper only counts, pauses, corrupts or withholds an
+//! acknowledgment around the real call. It never fakes metadata, codecs or
+//! verification, and it never decides that a publication happened.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use quervant_core::analysis::AnalyzerRegistry;
+use quervant_core::contract::document::{Document, DocumentKey, FieldValues};
+use quervant_core::contract::value::FieldValue;
+use quervant_core::index::IndexLimits;
+use quervant_core::remote::{
+    ExternalPublicationWriter, PreparationOutcome, PreparedGeneration, RemoteBaseGeneration,
+    RemoteConfig, RemoteGeneration,
+};
+use quervant_objectstore::{
+    ByteRange, ConditionalObjectStore, ConditionalWriteError, ContentDescriptor, FakeObjectStore,
+    ObjectKey, ObjectMetadata, ObjectStore, ObjectStoreCapabilities, ObjectStoreError,
+    ObjectVersion, PutOutcome, PutPrecondition, TransferLimits, VersionedObject,
+};
+
+use super::*;
+use crate::catalog::{EntryVersion, OperationId, ProvisioningOperationId};
+use crate::catalog::{LogicalShardId, RoutingTopology};
+use crate::publication::{
+    AdmissionFailure, CommittedGeneration, CommittedGenerationId, GrantId, InstalledOwner,
+    MetadataError, NodeEnrollment, OwnerEpoch, PointerRevision, PublicationCaller,
+    PublicationError, PublicationHistory, PublicationId, PublicationIntent, PublicationPointer,
+    PublicationVerifier, PublishAttempt, PublishError, ReconcileOutcome, RecoveryGeneration,
+    Transition, canonical_data_prefix, history_key, intent_key, pointer_key,
+};
+use crate::service::{Principal, ServiceRole};
+
+// ---------------------------------------------------------------------------
+// Identities and pure helpers.
+// ---------------------------------------------------------------------------
+
+const PROVISION: u8 = 0x71;
+const FINISH: u8 = 0x72;
+
+fn shard() -> LogicalShardId {
+    RoutingTopology::new(1)
+        .unwrap()
+        .shard(cid(), id1(), 0)
+        .unwrap()
+}
+
+fn revision(value: u64) -> PointerRevision {
+    PointerRevision::new(value).unwrap()
+}
+
+fn recovery(value: u64) -> RecoveryGeneration {
+    RecoveryGeneration::new(value).unwrap()
+}
+
+fn epoch(value: u64) -> OwnerEpoch {
+    OwnerEpoch::new(value).unwrap()
+}
+
+fn generation(value: u64) -> CommittedGenerationId {
+    CommittedGenerationId::new(value).unwrap()
+}
+
+fn publication(byte: u8) -> PublicationId {
+    PublicationId::from_bytes([byte; 16]).unwrap()
+}
+
+fn grant(owner_epoch: u64) -> GrantId {
+    GrantId::from_parts(recovery(1), epoch(owner_epoch))
+}
+
+fn owner_at(node: u64, incarnation: u64, owner_epoch: u64) -> InstalledOwner {
+    InstalledOwner::new(
+        NodeId::new(node).unwrap(),
+        Incarnation::new(incarnation).unwrap(),
+        epoch(owner_epoch),
+        grant(owner_epoch),
+        recovery(1),
+    )
+    .unwrap()
+}
+
+fn remote_generation(value: u64, manifest: &[u8]) -> RemoteGeneration {
+    RemoteGeneration::new(value, ContentDescriptor::of(manifest)).unwrap()
+}
+
+fn committed_at(generation_value: u64, publication_id: PublicationId) -> CommittedGeneration {
+    CommittedGeneration::new(
+        generation(generation_value),
+        ContentDescriptor::of(format!("seeded-manifest-{generation_value}").as_bytes()),
+        publication_id,
+        ContentDescriptor::of(format!("seeded-intent-{generation_value}").as_bytes()),
+    )
+    .unwrap()
+}
+
+fn changed(result: Result<Transition, PublicationError>) -> PublicationPointer {
+    match result.expect("expected a changed transition") {
+        Transition::Changed(pointer) => pointer,
+        Transition::Unchanged => panic!("expected a changed transition"),
+    }
+}
+
+fn pointer_with_owner(owner: InstalledOwner) -> PublicationPointer {
+    let shard = shard();
+    let pointer = PublicationPointer::initial(shard);
+    changed(pointer.install_owner(pointer.revision(), shard, recovery(1), owner))
+}
+
+fn node_caller(node: u64, incarnation: u64) -> PublicationCaller {
+    let principal = Principal::new(format!("writer-{node}"), ServiceRole::SearchNode);
+    let enrollment = NodeEnrollment::new(
+        format!("writer-{node}"),
+        NodeId::new(node).unwrap(),
+        Incarnation::new(incarnation).unwrap(),
+    )
+    .unwrap();
+    PublicationCaller::node(&principal, &enrollment).unwrap()
+}
+
+fn default_caller() -> PublicationCaller {
+    node_caller(1, 1)
+}
+
+fn temp_workspace(name: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    std::env::temp_dir().join(format!("quervant-g2-{}-{name}-{nanos}", std::process::id()))
+}
+
+fn document(key: &str, value: i64) -> Document {
+    let mut document = Document::new(DocumentKey::new(key).unwrap());
+    document
+        .insert("n", FieldValues::Single(FieldValue::I64(value)))
+        .unwrap();
+    document
+}
+
+// ---------------------------------------------------------------------------
+// A precise, counting and fault-injecting forwarding store.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum CreateMode {
+    #[default]
+    Normal,
+    /// The real create is applied, then the acknowledgment is replaced by an
+    /// unknown outcome.
+    UnknownAfterApply,
+    /// No create is forwarded and the outcome is unknown.
+    UnknownNoApply,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum CasMode {
+    #[default]
+    Normal,
+    /// The real compare-and-swap is applied, then the acknowledgment is replaced
+    /// by an unknown outcome.
+    UnknownAfterApply,
+    /// No compare-and-swap is forwarded and the outcome is unknown.
+    UnknownNoApply,
+}
+
+struct Pause {
+    arrived: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+}
+
+/// Counters and one-shot faults around a real `FakeObjectStore`.
+struct CountingStore {
+    inner: Arc<FakeObjectStore>,
+    reads: AtomicU64,
+    gets: AtomicU64,
+    creates: AtomicU64,
+    puts: AtomicU64,
+    swaps: AtomicU64,
+    deletes: AtomicU64,
+    fail_next_read: AtomicBool,
+    fail_read_after_cas: AtomicBool,
+    fail_next_get: AtomicBool,
+    create_mode: Mutex<CreateMode>,
+    cas_mode: Mutex<CasMode>,
+    pre_create: Mutex<Option<Pause>>,
+    pre_cas: Mutex<Option<Pause>>,
+}
+
+impl CountingStore {
+    fn new(inner: Arc<FakeObjectStore>) -> Self {
+        Self {
+            inner,
+            reads: AtomicU64::new(0),
+            gets: AtomicU64::new(0),
+            creates: AtomicU64::new(0),
+            puts: AtomicU64::new(0),
+            swaps: AtomicU64::new(0),
+            deletes: AtomicU64::new(0),
+            fail_next_read: AtomicBool::new(false),
+            fail_read_after_cas: AtomicBool::new(false),
+            fail_next_get: AtomicBool::new(false),
+            create_mode: Mutex::new(CreateMode::Normal),
+            cas_mode: Mutex::new(CasMode::Normal),
+            pre_create: Mutex::new(None),
+            pre_cas: Mutex::new(None),
+        }
+    }
+
+    fn counts(&self) -> (u64, u64, u64) {
+        (
+            self.creates.load(Ordering::SeqCst),
+            self.swaps.load(Ordering::SeqCst),
+            self.deletes.load(Ordering::SeqCst),
+        )
+    }
+
+    fn mutations(&self) -> (u64, u64, u64) {
+        (
+            self.puts.load(Ordering::SeqCst),
+            self.swaps.load(Ordering::SeqCst),
+            self.deletes.load(Ordering::SeqCst),
+        )
+    }
+
+    fn reset(&self) {
+        self.reads.store(0, Ordering::SeqCst);
+        self.gets.store(0, Ordering::SeqCst);
+        self.creates.store(0, Ordering::SeqCst);
+        self.puts.store(0, Ordering::SeqCst);
+        self.swaps.store(0, Ordering::SeqCst);
+        self.deletes.store(0, Ordering::SeqCst);
+    }
+
+    fn arm_pre_create(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        armed(&self.pre_create)
+    }
+
+    fn arm_pre_cas(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        armed(&self.pre_cas)
+    }
+
+    fn set_create_mode(&self, mode: CreateMode) {
+        *self.create_mode.lock().unwrap() = mode;
+    }
+
+    fn set_cas_mode(&self, mode: CasMode) {
+        *self.cas_mode.lock().unwrap() = mode;
+    }
+
+    fn fail_read_after_next_cas(&self) {
+        self.fail_read_after_cas.store(true, Ordering::SeqCst);
+    }
+}
+
+fn armed(
+    slot: &Mutex<Option<Pause>>,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (arrived, arrived_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release) = tokio::sync::oneshot::channel();
+    *slot.lock().unwrap() = Some(Pause { arrived, release });
+    (arrived_rx, release_tx)
+}
+
+async fn hold(slot: &Mutex<Option<Pause>>) {
+    let pause = slot.lock().unwrap().take();
+    if let Some(pause) = pause {
+        let _ = pause.arrived.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(10), pause.release).await;
+    }
+}
+
+impl ObjectStore for CountingStore {
+    fn capabilities(&self) -> ObjectStoreCapabilities {
+        self.inner.capabilities()
+    }
+
+    async fn put(
+        &self,
+        key: &ObjectKey,
+        expected: &ContentDescriptor,
+        body: &[u8],
+        precondition: PutPrecondition,
+        limits: &TransferLimits,
+    ) -> Result<PutOutcome, ObjectStoreError> {
+        self.puts.fetch_add(1, Ordering::SeqCst);
+        self.inner
+            .put(key, expected, body, precondition, limits)
+            .await
+    }
+
+    async fn get(
+        &self,
+        key: &ObjectKey,
+        range: Option<ByteRange>,
+        limits: &TransferLimits,
+    ) -> Result<Vec<u8>, ObjectStoreError> {
+        if self.fail_next_get.swap(false, Ordering::SeqCst) {
+            return Err(ObjectStoreError::Backend {
+                detail: "injected metadata read failure".to_owned(),
+            });
+        }
+        self.gets.fetch_add(1, Ordering::SeqCst);
+        self.inner.get(key, range, limits).await
+    }
+
+    async fn head(&self, key: &ObjectKey) -> Result<ObjectMetadata, ObjectStoreError> {
+        self.inner.head(key).await
+    }
+
+    async fn delete(&self, key: &ObjectKey) -> Result<(), ObjectStoreError> {
+        self.deletes.fetch_add(1, Ordering::SeqCst);
+        self.inner.delete(key).await
+    }
+}
+
+impl ConditionalObjectStore for CountingStore {
+    async fn read_versioned(
+        &self,
+        key: &ObjectKey,
+        limits: &TransferLimits,
+    ) -> Result<VersionedObject, ObjectStoreError> {
+        if self.fail_next_read.swap(false, Ordering::SeqCst) {
+            return Err(ObjectStoreError::Backend {
+                detail: "injected authority read failure".to_owned(),
+            });
+        }
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.read_versioned(key, limits).await
+    }
+
+    async fn create_if_absent(
+        &self,
+        key: &ObjectKey,
+        content: &ContentDescriptor,
+        body: &[u8],
+        limits: &TransferLimits,
+    ) -> Result<(), ConditionalWriteError> {
+        hold(&self.pre_create).await;
+        let mode = *self.create_mode.lock().unwrap();
+        if mode == CreateMode::UnknownNoApply {
+            return Err(ConditionalWriteError::OutcomeUnknown(
+                ObjectStoreError::Timeout,
+            ));
+        }
+        self.creates.fetch_add(1, Ordering::SeqCst);
+        let result = self
+            .inner
+            .create_if_absent(key, content, body, limits)
+            .await;
+        if result.is_ok() && mode == CreateMode::UnknownAfterApply {
+            return Err(ConditionalWriteError::OutcomeUnknown(
+                ObjectStoreError::Timeout,
+            ));
+        }
+        result
+    }
+
+    async fn compare_and_swap(
+        &self,
+        key: &ObjectKey,
+        expected_version: &ObjectVersion,
+        content: &ContentDescriptor,
+        body: &[u8],
+        limits: &TransferLimits,
+    ) -> Result<(), ConditionalWriteError> {
+        hold(&self.pre_cas).await;
+        let mode = *self.cas_mode.lock().unwrap();
+        self.swaps.fetch_add(1, Ordering::SeqCst);
+        if mode == CasMode::UnknownNoApply {
+            return Err(ConditionalWriteError::OutcomeUnknown(
+                ObjectStoreError::Timeout,
+            ));
+        }
+        let result = self
+            .inner
+            .compare_and_swap(key, expected_version, content, body, limits)
+            .await;
+        if self.fail_read_after_cas.swap(false, Ordering::SeqCst) {
+            self.fail_next_read.store(true, Ordering::SeqCst);
+        }
+        if result.is_ok() && mode == CasMode::UnknownAfterApply {
+            return Err(ConditionalWriteError::OutcomeUnknown(
+                ObjectStoreError::Timeout,
+            ));
+        }
+        result
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Real service-free publication rig.
+// ---------------------------------------------------------------------------
+
+struct Rig {
+    model: Arc<Mutex<Model>>,
+    connector: FakeConnector,
+    coord: CoordinatorDriver<FakeConnector>,
+    node: NodeDriver<FakeConnector>,
+    raw: Arc<FakeObjectStore>,
+    objects: Arc<CountingStore>,
+    seed: CatalogSeed,
+    verifier: PublicationVerifier,
+    workspaces: Vec<PathBuf>,
+}
+
+impl Rig {
+    /// One fully provisioned shard with an allocated and installed owner.
+    async fn ready(name: &str) -> Self {
+        let (model, seed) = model_with_catalog(1);
+        let connector = FakeConnector::new(model.clone());
+        bootstrap(&connector).await;
+        let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+        assert!(matches!(
+            coord.tick().await.unwrap(),
+            CoordinatorTick::Acquired { .. }
+        ));
+        assert_eq!(
+            coord
+                .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+                .await
+                .unwrap(),
+            ChangeOutcome::Changed
+        );
+        assert_eq!(
+            coord.manage_index(id1(), policy_one()).await.unwrap(),
+            ChangeOutcome::Changed
+        );
+        let mut node = NodeDriver::new(
+            connector.clone(),
+            NodeId::new(1).unwrap(),
+            advert(RoleMask::BOTH),
+        );
+        node.tick().await.unwrap();
+        for _ in 0..8 {
+            if matches!(coord.tick().await.unwrap(), CoordinatorTick::Changed { .. }) {
+                break;
+            }
+        }
+
+        let shard = shard();
+        let raw = Arc::new(FakeObjectStore::new(
+            ObjectStoreCapabilities::IMMUTABLE_BASELINE.with_conditional_versioned_update(true),
+        ));
+        let key = pointer_key(shard).unwrap();
+        raw.insert_raw(&key, &PublicationPointer::initial(shard).encode().unwrap());
+        let objects = Arc::new(CountingStore::new(Arc::clone(&raw)));
+
+        let operation = provisioning_op(PROVISION);
+        assert_eq!(
+            coord
+                .begin_provisioning(id1(), entry(1), operation)
+                .await
+                .unwrap(),
+            BeginOutcome::Admitted
+        );
+        assert_eq!(
+            coord
+                .confirm_provisioning_shard(id1(), operation, 0, objects.as_ref())
+                .await
+                .unwrap(),
+            ConfirmOutcome::Confirmed
+        );
+        assert_eq!(
+            coord
+                .finish_provisioning(id1(), operation, op(FINISH), objects.as_ref())
+                .await
+                .unwrap(),
+            FinishOutcome::Provisioned
+        );
+        let allocated = coord
+            .allocate_writer_grant(shard, objects.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(allocated.grant_id(), grant(1));
+        let installed = coord
+            .install_owner(shard, allocated.grant_id(), objects.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(installed.owner(), owner_at(1, 1, 1));
+
+        let rig = Self {
+            model,
+            connector,
+            coord,
+            node,
+            raw,
+            objects,
+            seed,
+            verifier: PublicationVerifier::new(temp_workspace(name)),
+            workspaces: Vec::new(),
+        };
+        rig.objects.reset();
+        let _ = rig.etcd_image();
+        rig
+    }
+
+    fn etcd_image(
+        &self,
+    ) -> (
+        i64,
+        std::collections::BTreeMap<Vec<u8>, crate::catalog::kv::KvPair>,
+    ) {
+        model_image(&self.model.lock().unwrap())
+    }
+
+    fn pointer_bytes(&self) -> Vec<u8> {
+        self.raw
+            .object(&pointer_key(shard()).unwrap())
+            .expect("canonical pointer")
+    }
+
+    fn pointer(&self) -> PublicationPointer {
+        PublicationPointer::decode(&self.pointer_bytes(), shard()).unwrap()
+    }
+
+    fn seed_pointer(&self, pointer: &PublicationPointer) {
+        let key = pointer_key(shard()).unwrap();
+        self.raw.insert_raw(&key, &pointer.encode().unwrap());
+    }
+
+    fn object(&self, key: &ObjectKey) -> Option<Vec<u8>> {
+        self.raw.object(key)
+    }
+
+    fn seed_object(&self, key: &ObjectKey, bytes: &[u8]) {
+        self.raw.insert_raw(key, bytes);
+    }
+
+    async fn remove_object(&self, key: &ObjectKey) {
+        self.raw.delete(key).await.unwrap();
+    }
+
+    fn seed_model(&self, key: &[u8], bytes: &[u8]) {
+        let at = self.model.lock().unwrap().revision + 1;
+        self.model
+            .lock()
+            .unwrap()
+            .put_at(at, key.to_vec(), bytes.to_vec(), 0);
+    }
+
+    fn delete_model(&self, key: &[u8]) {
+        let at = self.model.lock().unwrap().revision + 1;
+        self.model.lock().unwrap().delete_at(at, key);
+    }
+
+    fn model_value(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.model
+            .lock()
+            .unwrap()
+            .current(key)
+            .map(|version| version.value.clone())
+    }
+
+    fn attempt(
+        &self,
+        expected_revision: u64,
+        base: RemoteBaseGeneration,
+        candidate: &PreparedGeneration,
+    ) -> PublishAttempt {
+        self.attempt_with(
+            grant(1),
+            expected_revision,
+            base,
+            candidate,
+            0xa1 + candidate.candidate().generation() as u8,
+        )
+    }
+
+    fn attempt_with(
+        &self,
+        grant_id: GrantId,
+        expected_revision: u64,
+        base: RemoteBaseGeneration,
+        candidate: &PreparedGeneration,
+        publication_byte: u8,
+    ) -> PublishAttempt {
+        PublishAttempt::new(
+            shard(),
+            grant_id.recovery_generation(),
+            grant_id,
+            revision(expected_revision),
+            base,
+            candidate.candidate().clone(),
+            publication(publication_byte),
+        )
+        .unwrap()
+    }
+
+    fn intent(&self, attempt: &PublishAttempt, owner: InstalledOwner) -> PublicationIntent {
+        PublicationIntent::new(attempt.clone(), owner).unwrap()
+    }
+
+    fn intent_key_for(&self, intent: &PublicationIntent) -> ObjectKey {
+        intent_key(
+            shard(),
+            generation(intent.generation()),
+            intent.publication_id(),
+        )
+        .unwrap()
+    }
+
+    fn history_key_for(&self, value: u64) -> ObjectKey {
+        history_key(shard(), generation(value)).unwrap()
+    }
+
+    /// Prepare one real core candidate on the rig's own store.
+    async fn prepare(
+        &mut self,
+        base: RemoteBaseGeneration,
+        key: &str,
+        value: i64,
+    ) -> PreparedGeneration {
+        let workspace = temp_workspace(&format!("writer-{key}"));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let config = RemoteConfig::new(canonical_data_prefix(shard()).unwrap(), &workspace);
+        let mut writer = ExternalPublicationWriter::open_from_base(
+            Arc::clone(&self.raw),
+            config,
+            simple_schema(),
+            AnalyzerRegistry::builtin(),
+            IndexLimits::default(),
+            base,
+        )
+        .await
+        .expect("open external writer");
+        writer.insert(document(key, value)).expect("insert");
+        let prepared = match writer.prepare_commit().await.expect("prepare commit") {
+            PreparationOutcome::Prepared(prepared) => prepared,
+            PreparationOutcome::NoChange => panic!("preparation must advance"),
+        };
+        writer.close().expect("close writer");
+        self.workspaces.push(workspace);
+        prepared
+    }
+
+    /// Publish one prepared candidate through the trusted path.
+    async fn publish(
+        &mut self,
+        caller: &PublicationCaller,
+        attempt: PublishAttempt,
+    ) -> Result<ReconcileOutcome, PublishError> {
+        let verifier = self.verifier.clone();
+        self.coord
+            .publish_generation(caller, attempt, &verifier, Arc::clone(&self.objects))
+            .await
+    }
+
+    /// Provision generation one through the checked path.
+    /// Restart the writer incarnation and let the Coordinator reassign it.
+    async fn restart_writer(&mut self) {
+        reassign_writer(&mut self.node, &mut self.coord, &self.connector).await;
+    }
+
+    /// Abandon the local proof, expire only the leader lease and re-elect.
+    async fn elect(&mut self, id: u64) {
+        expire_leader(&self.model);
+        let mut fresh =
+            CoordinatorDriver::new(self.connector.clone(), CoordinatorId::new(id).unwrap());
+        for _ in 0..20 {
+            if matches!(fresh.tick().await, Ok(CoordinatorTick::Acquired { .. })) {
+                self.coord = fresh;
+                return;
+            }
+        }
+        panic!("successor coordinator did not acquire leadership");
+    }
+}
+
+fn expire_leader(model: &Mutex<Model>) {
+    let lease = model
+        .lock()
+        .unwrap()
+        .current(&leader_key())
+        .map(|version| version.lease);
+    if let Some(lease) = lease {
+        model.lock().unwrap().expire(lease);
+    }
+}
+
+async fn reassign_writer(
+    node: &mut NodeDriver<FakeConnector>,
+    coord: &mut CoordinatorDriver<FakeConnector>,
+    connector: &FakeConnector,
+) {
+    node.leave().await.unwrap();
+    node.tick().await.unwrap();
+    for _ in 0..40 {
+        let _ = coord.tick().await;
+        let view = read_view(connector).await;
+        if view.managed()[0].shards()[0]
+            .writer()
+            .is_some_and(|writer| writer.incarnation().get() == 2)
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("writer reassignment after restart");
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        for workspace in &self.workspaces {
+            let _ = std::fs::remove_dir_all(workspace);
+        }
+        let _ = std::fs::remove_dir_all(self.verifier.workspace_root());
+    }
+}
+
+fn entry(version: u64) -> EntryVersion {
+    EntryVersion::new(version).unwrap()
+}
+
+fn op(byte: u8) -> OperationId {
+    OperationId::from_bytes([byte; 16]).unwrap()
+}
+
+fn provisioning_op(byte: u8) -> ProvisioningOperationId {
+    ProvisioningOperationId::new(op(byte))
+}
+
+/// The exact bytes of the canonical initial `NORMAL` generation-1 gate.
+fn grant_key_for() -> Vec<u8> {
+    crate::catalog::store::grant_key(shard())
+}
+
+fn index_key_for() -> Vec<u8> {
+    format!("/quervant/v1/catalog/indexes/{:016x}", id1().get()).into_bytes()
+}
+
+/// One byte of a seeded QCAT index record, located by the documented layout.
+fn index_lifecycle_offset() -> usize {
+    let bytes = index_key_for();
+    let _ = bytes;
+    // QCAT frame: magic(4) version(2) kind(1) flags(1) len(4) = 12, then
+    // cluster(16), index(8), name length(1), name bytes, lifecycle(1).
+    12 + 16 + 8 + 1 + "alpha".len()
+}
+
+fn reseal_qcat(mut frame: Vec<u8>) -> Vec<u8> {
+    let body = frame.len() - 32;
+    let mut hasher = sha2::Sha256::new();
+    use sha2::Digest;
+    hasher.update(b"quervant-catalog-record-v1\0");
+    hasher.update(&frame[..body]);
+    frame.truncate(body);
+    frame.extend_from_slice(&hasher.finalize());
+    frame
+}
+
+fn assert_not_admitted(result: Result<ReconcileOutcome, PublishError>, expected: AdmissionFailure) {
+    match result {
+        Err(PublishError::NotAdmitted(reason)) => assert_eq!(reason, expected),
+        other => panic!("expected NotAdmitted({expected:?}), got {other:?}"),
+    }
+}
+
+fn assert_not_authorized(
+    result: Result<ReconcileOutcome, PublishError>,
+    expected: crate::publication::CallerError,
+) {
+    match result {
+        Err(PublishError::NotAuthorized(reason)) => assert_eq!(reason, expected),
+        other => panic!("expected NotAuthorized({expected:?}), got {other:?}"),
+    }
+}
+
+/// Assemble one populated kind-7 grant record field by field.
+#[allow(clippy::too_many_arguments)]
+fn populated_grant(
+    generation_value: u64,
+    highest_epoch: u64,
+    grant_id: [u8; 16],
+    node: u64,
+    incarnation: u64,
+    assignment_revision: u64,
+    schema_version: u64,
+    schema_sha: [u8; 32],
+    shard_count: u32,
+) -> Vec<u8> {
+    let shard = shard();
+    let mut body = shard.cluster().as_bytes().to_vec();
+    body.extend_from_slice(&shard.index().get().to_be_bytes());
+    body.extend_from_slice(&shard.shard().to_be_bytes());
+    body.extend_from_slice(&generation_value.to_be_bytes());
+    body.push(3);
+    body.extend_from_slice(&highest_epoch.to_be_bytes());
+    body.extend_from_slice(&grant_id);
+    body.extend_from_slice(&node.to_be_bytes());
+    body.extend_from_slice(&incarnation.to_be_bytes());
+    body.extend_from_slice(&assignment_revision.to_be_bytes());
+    body.extend_from_slice(&schema_version.to_be_bytes());
+    body.extend_from_slice(&schema_sha);
+    body.extend_from_slice(&shard_count.to_be_bytes());
+    body.extend_from_slice(&1u16.to_be_bytes());
+    body.extend_from_slice(&1u64.to_be_bytes());
+    qcat(7, &body)
+}
+
+fn seed_index_lifecycle(rig: &Rig, tag: u8) {
+    let key = index_key_for();
+    let mut bytes = rig.model_value(&key).expect("seeded index record");
+    bytes[index_lifecycle_offset()] = tag;
+    let bytes = reseal_qcat(bytes);
+    rig.seed_model(&key, &bytes);
+}
+
+/// The canonical manifest key of one prepared candidate.
+fn candidate_manifest_key(candidate: &RemoteGeneration) -> ObjectKey {
+    crate::publication::manifest_key(
+        shard(),
+        generation(candidate.generation()),
+        candidate.manifest(),
+    )
+    .unwrap()
+}
+
+/// Reject one attempt before any create, mutation or etcd write.
+async fn assert_rejected(rig: &mut Rig, attempt: PublishAttempt, expected: AdmissionFailure) {
+    let etcd_before = rig.etcd_image();
+    rig.objects.reset();
+    let caller = default_caller();
+    let result = rig.publish(&caller, attempt).await;
+    assert_not_admitted(result, expected);
+    assert_eq!(
+        rig.objects.counts(),
+        (0, 0, 0),
+        "rejection submits no create and no CAS"
+    );
+    assert_eq!(
+        rig.objects.mutations(),
+        (0, 0, 0),
+        "rejection creates, replaces and deletes nothing"
+    );
+    assert_eq!(rig.etcd_image(), etcd_before, "rejection writes no etcd");
+}
+
+// ---------------------------------------------------------------------------
+// T1 — only a verified, enrolled node incarnation may publish.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn publication_g2_t1_unverified_callers_are_rejected_before_any_write() {
+    let mut rig = Rig::ready("t1").await;
+    let prepared = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &prepared);
+    let etcd_before = rig.etcd_image();
+
+    // The trusted recovery form is a read-only historical context.
+    rig.objects.reset();
+    assert_not_authorized(
+        rig.publish(&PublicationCaller::recovery(), attempt.clone())
+            .await,
+        crate::publication::CallerError::NotANode,
+    );
+    assert_eq!(rig.objects.counts(), (0, 0, 0));
+    assert_eq!(rig.etcd_image(), etcd_before, "no control read or write");
+
+    // A different node incarnation is not the admitted writer.
+    assert_not_admitted(
+        rig.publish(&node_caller(2, 1), attempt.clone()).await,
+        AdmissionFailure::Incarnation,
+    );
+    assert_not_admitted(
+        rig.publish(&node_caller(1, 9), attempt.clone()).await,
+        AdmissionFailure::Incarnation,
+    );
+    assert_eq!(rig.objects.counts(), (0, 0, 0));
+    assert_eq!(rig.etcd_image(), etcd_before, "no etcd write");
+
+    // The exact admitted node incarnation is authorized and commits.
+    let outcome = rig.publish(&default_caller(), attempt).await.unwrap();
+    assert_eq!(outcome, ReconcileOutcome::CommittedCurrent);
+}
+
+// ---------------------------------------------------------------------------
+// T2 — admission, gate and pointer agreement precede any CAS.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn publication_g2_t2_admission_rejects_every_counterexample_before_cas() {
+    // Valid first generation through the full checked path.
+    let mut valid = Rig::ready("t2-valid").await;
+    let prepared = valid.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let attempt = valid.attempt(2, RemoteBaseGeneration::Empty, &prepared);
+    assert_eq!(
+        valid.publish(&default_caller(), attempt).await.unwrap(),
+        ReconcileOutcome::CommittedCurrent
+    );
+
+    // Missing durable allocation record.
+    let mut rig = Rig::ready("t2-missing-grant").await;
+    let prepared = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &prepared);
+    rig.delete_model(&grant_key_for());
+    assert_rejected(&mut rig, attempt, AdmissionFailure::Grant).await;
+
+    // A mismatched allocation/normal-gate generation is a closed gate.
+    let mut rig = Rig::ready("t2-gate").await;
+    let prepared = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let schema_sha = rig.seed.sha;
+    rig.seed_model(
+        &grant_key_for(),
+        &populated_grant(
+            2,
+            1,
+            {
+                let mut id = [0u8; 16];
+                id[..8].copy_from_slice(&2u64.to_be_bytes());
+                id[8..].copy_from_slice(&1u64.to_be_bytes());
+                id
+            },
+            1,
+            1,
+            1,
+            rig.seed.schema_version,
+            schema_sha,
+            1,
+        ),
+    );
+    let gate_attempt = PublishAttempt::new(
+        shard(),
+        recovery(2),
+        GrantId::from_parts(recovery(2), epoch(1)),
+        revision(2),
+        RemoteBaseGeneration::Empty,
+        prepared.candidate().clone(),
+        publication(0xb1),
+    )
+    .unwrap();
+    assert_rejected(&mut rig, gate_attempt, AdmissionFailure::Gate).await;
+
+    // Non-Provisioned catalog lifecycle.
+    let mut rig = Rig::ready("t2-lifecycle").await;
+    let prepared = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &prepared);
+    seed_index_lifecycle(&rig, 4);
+    assert_rejected(&mut rig, attempt.clone(), AdmissionFailure::NotProvisioned).await;
+    // A semantic rejection is a decision: the local leader proof is retained.
+    assert_not_admitted(
+        rig.publish(&default_caller(), attempt).await,
+        AdmissionFailure::NotProvisioned,
+    );
+
+    // An adapter that does not advertise conditional versioned updates is
+    // rejected before any provider I/O or control read.
+    let unqualified = Arc::new(CountingStore::new(Arc::new(FakeObjectStore::immutable())));
+    let etcd_before = rig.etcd_image();
+    let attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &prepared);
+    let result = rig
+        .coord
+        .publish_generation(
+            &default_caller(),
+            attempt,
+            &rig.verifier.clone(),
+            Arc::clone(&unqualified),
+        )
+        .await;
+    assert!(matches!(result, Err(PublishError::Unavailable)));
+    assert_eq!(unqualified.counts(), (0, 0, 0));
+    assert_eq!(rig.etcd_image(), etcd_before);
+
+    // Stale grant and stale incarnation after a real takeover.
+    let mut rig = Rig::ready("t2-stale-grant").await;
+    let prepared = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &prepared);
+    rig.restart_writer().await;
+    let successor = rig
+        .coord
+        .allocate_writer_grant(shard(), rig.objects.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(successor.epoch().get(), 2);
+    assert_rejected(&mut rig, attempt.clone(), AdmissionFailure::Assignment).await;
+    let stale_caller = node_caller(1, 1);
+    rig.objects.reset();
+    let etcd_before = rig.etcd_image();
+    let fresh_attempt = rig.attempt_with(
+        successor.grant_id(),
+        2,
+        RemoteBaseGeneration::Empty,
+        &prepared,
+        0xc1,
+    );
+    assert_not_admitted(
+        rig.publish(&stale_caller, fresh_attempt).await,
+        AdmissionFailure::Incarnation,
+    );
+    assert_eq!(rig.objects.counts(), (0, 0, 0));
+    assert_eq!(rig.etcd_image(), etcd_before);
+
+    // Owner mismatch with the observed pointer.
+    let mut rig = Rig::ready("t2-owner").await;
+    let prepared = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &prepared);
+    rig.seed_pointer(&pointer_with_owner(owner_at(1, 1, 2)));
+    assert_rejected(&mut rig, attempt, AdmissionFailure::Authority).await;
+
+    // Request revision and complete committed base mismatch.
+    let mut rig = Rig::ready("t2-revision").await;
+    let prepared = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let attempt = rig.attempt(3, RemoteBaseGeneration::Empty, &prepared);
+    assert_rejected(&mut rig, attempt, AdmissionFailure::Authority).await;
+    let mut rig = Rig::ready("t2-base").await;
+    let attempt = PublishAttempt::new(
+        shard(),
+        recovery(1),
+        grant(1),
+        revision(2),
+        RemoteBaseGeneration::Committed(remote_generation(1, b"seeded base")),
+        remote_generation(2, b"seeded candidate"),
+        publication(0xe1),
+    )
+    .unwrap();
+    assert_rejected(&mut rig, attempt, AdmissionFailure::Authority).await;
+
+    // Stale leader: the durable lease is gone and no leader proof remains.
+    let mut rig = Rig::ready("t2-leader").await;
+    let prepared = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &prepared);
+    let lease = rig
+        .model
+        .lock()
+        .unwrap()
+        .current(&leader_key())
+        .map(|version| version.lease);
+    if let Some(lease) = lease {
+        rig.model.lock().unwrap().expire(lease);
+    }
+    assert_rejected(&mut rig, attempt.clone(), AdmissionFailure::NotLeader).await;
+    // A lost local leader proof is abandoned, never silently reused.
+    assert_not_admitted(
+        rig.publish(&default_caller(), attempt).await,
+        AdmissionFailure::NotLeader,
+    );
+
+    // Zero and overflow successors can never even be constructed.
+    assert_eq!(
+        RemoteGeneration::new(0, ContentDescriptor::of(b"m"))
+            .unwrap_err()
+            .to_string(),
+        "invalid remote index configuration: remote generation must be >= 1"
+    );
+    let max_base = RemoteGeneration::new(u64::MAX, ContentDescriptor::of(b"m")).unwrap();
+    assert!(
+        PublishAttempt::new(
+            shard(),
+            recovery(1),
+            grant(1),
+            revision(2),
+            RemoteBaseGeneration::Committed(max_base),
+            RemoteGeneration::new(u64::MAX, ContentDescriptor::of(b"n")).unwrap(),
+            publication(0xd1),
+        )
+        .is_err(),
+        "a generation-u64::MAX successor overflows"
+    );
+    assert!(
+        PublishAttempt::new(
+            shard(),
+            recovery(1),
+            grant(1),
+            revision(2),
+            RemoteBaseGeneration::Empty,
+            RemoteGeneration::new(2, ContentDescriptor::of(b"n")).unwrap(),
+            publication(0xd2),
+        )
+        .is_err(),
+        "an empty base admits only generation 1"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// T3 — a stale token never overwrites a takeover and never rebases.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn publication_g2_t3_stale_token_never_overwrites_a_takeover() {
+    let mut rig = Rig::ready("t3").await;
+    let prepared = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &prepared);
+    let caller = default_caller();
+    let etcd_before = rig.etcd_image();
+    let bytes_before = rig.pointer_bytes();
+
+    let (arrived, release) = rig.objects.arm_pre_cas();
+    let objects = Arc::clone(&rig.objects);
+    let verifier = rig.verifier.clone();
+    let mut parked = Box::pin(
+        rig.coord
+            .publish_generation(&caller, attempt, &verifier, objects),
+    );
+    tokio::select! {
+        result = &mut parked => panic!("completed before its pre-CAS boundary: {result:?}"),
+        arrived = arrived => arrived.expect("pre-CAS arrival"),
+    }
+    assert_eq!(rig.objects.counts().1, 0, "a parked call forwards no CAS");
+    assert_eq!(
+        rig.raw
+            .object(&pointer_key(shard()).unwrap())
+            .expect("pointer"),
+        bytes_before,
+        "no pointer write yet"
+    );
+
+    // A real takeover: successor leadership, a restarted writer incarnation and
+    // a higher durable grant installed by an independent Coordinator handle.
+    expire_leader(&rig.model);
+    let mut successor =
+        CoordinatorDriver::new(rig.connector.clone(), CoordinatorId::new(2).unwrap());
+    let mut acquired = false;
+    for _ in 0..20 {
+        if matches!(successor.tick().await, Ok(CoordinatorTick::Acquired { .. })) {
+            acquired = true;
+            break;
+        }
+    }
+    assert!(acquired, "successor leadership");
+    reassign_writer(&mut rig.node, &mut successor, &rig.connector).await;
+    let fresh = successor
+        .allocate_writer_grant(shard(), rig.objects.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(fresh.epoch().get(), 2);
+    assert_eq!(fresh.incarnation().get(), 2);
+    let installed = successor
+        .install_owner(shard(), fresh.grant_id(), rig.objects.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(installed.owner(), owner_at(1, 2, 2));
+    let takeover_bytes = rig
+        .raw
+        .object(&pointer_key(shard()).unwrap())
+        .expect("takeover pointer");
+    assert_ne!(
+        takeover_bytes, bytes_before,
+        "the takeover replaced the pointer"
+    );
+    let etcd_before_release = model_image(&rig.model.lock().unwrap());
+
+    // Releasing the parked exact-token CAS can only conflict with the takeover.
+    rig.objects.reset();
+    release.send(()).expect("release the parked CAS");
+    let outcome = parked
+        .await
+        .expect("a fenced request is a definite rejection");
+    assert_eq!(outcome, ReconcileOutcome::Rejected);
+    assert_eq!(
+        rig.objects.counts(),
+        (0, 1, 0),
+        "only the parked invocation's single exact-token CAS is forwarded"
+    );
+    assert_eq!(
+        rig.pointer_bytes(),
+        takeover_bytes,
+        "the takeover is not overwritten"
+    );
+    assert_eq!(
+        rig.pointer().owner(),
+        Some(owner_at(1, 2, 2)),
+        "no implicit rebase or owner rollback"
+    );
+    assert_eq!(rig.pointer().committed(), None);
+    assert_eq!(
+        rig.etcd_image(),
+        etcd_before_release,
+        "the fenced publication writes no etcd"
+    );
+    assert_eq!(
+        rig.objects.counts().1,
+        1,
+        "the invocation never retried the CAS"
+    );
+    let _ = etcd_before;
+}
+
+// ---------------------------------------------------------------------------
+// T4 — independent candidate verification precedes metadata and CAS.
+// ---------------------------------------------------------------------------
+
+fn full_object_key(relative: &str) -> ObjectKey {
+    canonical_data_prefix(shard())
+        .unwrap()
+        .object_key(relative)
+        .unwrap()
+}
+
+/// Assert the last publication failed candidate verification without any write.
+async fn assert_candidate_rejected(rig: &mut Rig, attempt: PublishAttempt) {
+    let etcd_before = rig.etcd_image();
+    let bytes_before = rig.pointer_bytes();
+    rig.objects.reset();
+    let result = rig.publish(&default_caller(), attempt).await;
+    assert!(
+        matches!(result, Err(PublishError::Candidate(_))),
+        "expected a candidate verification failure, got {result:?}"
+    );
+    assert_eq!(rig.objects.counts(), (0, 0, 0));
+    assert_eq!(rig.objects.mutations(), (0, 0, 0));
+    assert_eq!(rig.pointer_bytes(), bytes_before);
+    assert_eq!(rig.etcd_image(), etcd_before);
+}
+
+#[tokio::test]
+async fn publication_g2_t4_candidate_verification_precedes_metadata_and_cas() {
+    use quervant_core::segment::{Manifest, SegmentLimits};
+
+    let mut rig = Rig::ready("t4").await;
+    let prepared = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &prepared);
+    let manifest_key = candidate_manifest_key(prepared.candidate());
+    let manifest_bytes = rig.object(&manifest_key).expect("uploaded manifest");
+    let manifest = Manifest::decode(&manifest_bytes, &SegmentLimits::default()).expect("manifest");
+    assert_eq!(manifest.segments.len(), 1, "one real segment");
+
+    // Missing segment dependency.
+    let segment_key = full_object_key(&manifest.segments[0].object_key);
+    let segment_bytes = rig.object(&segment_key).expect("uploaded segment");
+    rig.remove_object(&segment_key).await;
+    assert_candidate_rejected(&mut rig, attempt.clone()).await;
+    rig.seed_object(&segment_key, &segment_bytes);
+
+    // Corrupt manifest bytes under the exact canonical key.
+    let mut corrupt = manifest_bytes.clone();
+    let middle = corrupt.len() / 2;
+    corrupt[middle] ^= 0xff;
+    rig.seed_object(&manifest_key, &corrupt);
+    assert_candidate_rejected(&mut rig, attempt.clone()).await;
+
+    // Correct bytes stored under a non-canonical (generation-only) path.
+    rig.remove_object(&manifest_key).await;
+    let decoy = full_object_key(&format!(
+        "index/manifests/g-{:016x}.manifest",
+        prepared.candidate().generation()
+    ));
+    rig.seed_object(&decoy, &manifest_bytes);
+    assert_candidate_rejected(&mut rig, attempt.clone()).await;
+
+    // Restore the exact canonical object and prove the same request commits.
+    rig.remove_object(&decoy).await;
+    rig.seed_object(&manifest_key, &manifest_bytes);
+    let outcome = rig.publish(&default_caller(), attempt).await.unwrap();
+    assert_eq!(outcome, ReconcileOutcome::CommittedCurrent);
+}
+
+#[tokio::test]
+async fn publication_g2_t4_verified_schema_and_bounds_are_trust_supplied() {
+    // Wrong schema: the prepared candidate does not match the frozen catalog
+    // descriptor, so it is rejected before any authority metadata is written.
+    let mut rig = Rig::ready("t4-schema").await;
+    let workspace = temp_workspace("t4-schema-writer");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let config = RemoteConfig::new(canonical_data_prefix(shard()).unwrap(), &workspace);
+    let other_schema = quervant_core::contract::schema::Schema::new(
+        vec![quervant_core::contract::schema::FieldDefinition::new(
+            "m",
+            quervant_core::contract::value::FieldType::I64,
+            quervant_core::contract::document::Cardinality::Single,
+            quervant_core::contract::schema::FieldOptions::new(false, true, false),
+        )],
+        None,
+    )
+    .unwrap();
+    let mut writer = ExternalPublicationWriter::open_from_base(
+        Arc::clone(&rig.raw),
+        config,
+        other_schema,
+        AnalyzerRegistry::builtin(),
+        IndexLimits::default(),
+        RemoteBaseGeneration::Empty,
+    )
+    .await
+    .unwrap();
+    let mut doc = Document::new(DocumentKey::new("m").unwrap());
+    doc.insert("m", FieldValues::Single(FieldValue::I64(7)))
+        .unwrap();
+    writer.insert(doc).unwrap();
+    let prepared = match writer.prepare_commit().await.unwrap() {
+        PreparationOutcome::Prepared(prepared) => prepared,
+        PreparationOutcome::NoChange => panic!("preparation must advance"),
+    };
+    writer.close().unwrap();
+    let attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &prepared);
+    assert_candidate_rejected(&mut rig, attempt).await;
+    let _ = std::fs::remove_dir_all(&workspace);
+
+    // Exact-at-limit manifest bound verifies; one byte less is rejected before
+    // any authority metadata or CAS.
+    let mut rig = Rig::ready("t4-limit").await;
+    let prepared = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let length = prepared.candidate().manifest().length;
+    let exact = PublicationVerifier::new(temp_workspace("t4-limit-exact"))
+        .with_limits(IndexLimits::default().with_max_manifest_bytes(length));
+    let attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &prepared);
+    let exact_result = rig
+        .coord
+        .publish_generation(&default_caller(), attempt, &exact, Arc::clone(&rig.objects))
+        .await;
+    assert_eq!(exact_result.unwrap(), ReconcileOutcome::CommittedCurrent);
+    let _ = std::fs::remove_dir_all(exact.workspace_root());
+
+    let mut rig = Rig::ready("t4-over-limit").await;
+    let prepared = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let length = prepared.candidate().manifest().length;
+    assert!(length > 1);
+    rig.verifier = PublicationVerifier::new(temp_workspace("t4-over-limit-verifier"))
+        .with_limits(IndexLimits::default().with_max_manifest_bytes(length - 1));
+    let attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &prepared);
+    assert_candidate_rejected(&mut rig, attempt).await;
+}
+
+// ---------------------------------------------------------------------------
+// T5 — predecessor history and intent precede the single CAS.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn publication_g2_t5_history_and_intent_precede_the_single_cas() {
+    let mut rig = Rig::ready("t5").await;
+    let first = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let first_attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &first);
+    let first_intent = rig.intent(&first_attempt, owner_at(1, 1, 1));
+    rig.objects.reset();
+    assert_eq!(
+        rig.publish(&default_caller(), first_attempt.clone())
+            .await
+            .unwrap(),
+        ReconcileOutcome::CommittedCurrent
+    );
+    let first_intent_key = rig.intent_key_for(&first_intent);
+    assert_eq!(
+        rig.object(&first_intent_key).as_deref(),
+        Some(first_intent.encode().unwrap().as_slice()),
+        "the immutable QINT record is exactly the admitted request"
+    );
+    assert!(
+        rig.object(&rig.history_key_for(1)).is_none(),
+        "generation one creates no predecessor history"
+    );
+    assert_eq!(
+        rig.objects.counts(),
+        (1, 1, 0),
+        "one intent create, one CAS"
+    );
+    assert_eq!(
+        rig.pointer().committed(),
+        Some(first_intent.committed().unwrap())
+    );
+
+    // The successor confirms the exact predecessor history before its intent and
+    // CAS: the immutable generation-one record is created first and never
+    // replaced.
+    let second = rig
+        .prepare(
+            RemoteBaseGeneration::Committed(first.candidate().clone()),
+            "b",
+            2,
+        )
+        .await;
+    let second_attempt = rig.attempt(
+        3,
+        RemoteBaseGeneration::Committed(first.candidate().clone()),
+        &second,
+    );
+    let second_intent = rig.intent(&second_attempt, owner_at(1, 1, 1));
+    rig.objects.reset();
+    assert_eq!(
+        rig.publish(&default_caller(), second_attempt.clone())
+            .await
+            .unwrap(),
+        ReconcileOutcome::CommittedCurrent
+    );
+    let history = PublicationHistory::new(shard(), first_intent.committed().unwrap()).unwrap();
+    assert_eq!(
+        rig.object(&rig.history_key_for(1)).as_deref(),
+        Some(history.encode().unwrap().as_slice()),
+        "the exact QHIS v1 predecessor record is preserved"
+    );
+    assert_eq!(
+        rig.object(&rig.intent_key_for(&second_intent)).as_deref(),
+        Some(second_intent.encode().unwrap().as_slice())
+    );
+    assert_eq!(
+        rig.objects.counts(),
+        (2, 1, 0),
+        "one history create, one intent create, one CAS"
+    );
+    assert_eq!(
+        rig.pointer().committed(),
+        Some(second_intent.committed().unwrap())
+    );
+
+    // A conflicting predecessor record blocks the successor before any CAS.
+    let mut rig = Rig::ready("t5-conflict").await;
+    let first = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let first_attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &first);
+    let first_intent = rig.intent(&first_attempt, owner_at(1, 1, 1));
+    rig.publish(&default_caller(), first_attempt).await.unwrap();
+    let conflicting = PublicationHistory::new(shard(), committed_at(1, publication(0xfe))).unwrap();
+    rig.seed_object(&rig.history_key_for(1), &conflicting.encode().unwrap());
+    let second = rig
+        .prepare(
+            RemoteBaseGeneration::Committed(first.candidate().clone()),
+            "b",
+            2,
+        )
+        .await;
+    let second_attempt = rig.attempt(
+        3,
+        RemoteBaseGeneration::Committed(first.candidate().clone()),
+        &second,
+    );
+    let second_intent = rig.intent(&second_attempt, owner_at(1, 1, 1));
+    let bytes_before = rig.pointer_bytes();
+    rig.objects.reset();
+    let result = rig.publish(&default_caller(), second_attempt).await;
+    assert!(
+        matches!(
+            result,
+            Err(PublishError::Metadata(MetadataError::IdentityConflict))
+        ),
+        "conflicting history blocks the successor, got {result:?}"
+    );
+    assert_eq!(
+        rig.objects.counts(),
+        (1, 0, 0),
+        "the exact strict create conflicted and no CAS was submitted"
+    );
+    assert_eq!(rig.objects.mutations(), (0, 0, 0));
+    assert_eq!(rig.pointer_bytes(), bytes_before);
+    assert!(rig.object(&rig.intent_key_for(&second_intent)).is_none());
+    let _ = first_intent;
+
+    // An uncertain history create that did not apply blocks the CAS.
+    let mut rig = Rig::ready("t5-uncertain").await;
+    let first = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let first_attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &first);
+    rig.publish(&default_caller(), first_attempt).await.unwrap();
+    let second = rig
+        .prepare(
+            RemoteBaseGeneration::Committed(first.candidate().clone()),
+            "b",
+            2,
+        )
+        .await;
+    let second_attempt = rig.attempt(
+        3,
+        RemoteBaseGeneration::Committed(first.candidate().clone()),
+        &second,
+    );
+    rig.objects.reset();
+    rig.objects.set_create_mode(CreateMode::UnknownNoApply);
+    let result = rig.publish(&default_caller(), second_attempt).await;
+    assert!(
+        matches!(result, Err(PublishError::OutcomeUnknown)),
+        "an unconfirmed history create is never a durable acknowledgment, got {result:?}"
+    );
+    assert_eq!(rig.objects.counts(), (0, 0, 0));
+    assert_eq!(rig.objects.counts().1, 0, "no CAS is submitted");
+
+    // A conflicting intent under the same key blocks the CAS.
+    let mut rig = Rig::ready("t5-intent").await;
+    let first = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let first_attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &first);
+    rig.publish(&default_caller(), first_attempt).await.unwrap();
+    let second = rig
+        .prepare(
+            RemoteBaseGeneration::Committed(first.candidate().clone()),
+            "b",
+            2,
+        )
+        .await;
+    let second_attempt = rig.attempt(
+        3,
+        RemoteBaseGeneration::Committed(first.candidate().clone()),
+        &second,
+    );
+    // Same generation and publication identity, different complete bytes.
+    let decoy_attempt = PublishAttempt::new(
+        shard(),
+        recovery(1),
+        grant(1),
+        revision(3),
+        RemoteBaseGeneration::Committed(first.candidate().clone()),
+        remote_generation(2, b"decoy candidate manifest"),
+        publication(0xa3),
+    )
+    .unwrap();
+    let decoy_intent = rig.intent(&decoy_attempt, owner_at(1, 1, 1));
+    assert_eq!(
+        decoy_intent.publication_id(),
+        rig.intent(&second_attempt, owner_at(1, 1, 1))
+            .publication_id()
+    );
+    rig.seed_object(
+        &rig.intent_key_for(&decoy_intent),
+        &decoy_intent.encode().unwrap(),
+    );
+    rig.objects.reset();
+    let bytes_before = rig.pointer_bytes();
+    let result = rig.publish(&default_caller(), second_attempt).await;
+    assert!(
+        matches!(
+            result,
+            Err(PublishError::Metadata(MetadataError::IdentityConflict))
+        ),
+        "a different valid intent under the same key blocks the CAS, got {result:?}"
+    );
+    assert_eq!(
+        rig.objects.counts(),
+        (2, 0, 0),
+        "the predecessor history create succeeded, the intent create conflicted and no CAS was submitted"
+    );
+    assert_eq!(rig.pointer_bytes(), bytes_before);
+}
+
+#[tokio::test]
+async fn publication_g2_t5_cancellation_never_yields_a_durable_acknowledgment() {
+    // Cancelled before the immutable intent create: nothing is durable.
+    let mut rig = Rig::ready("t5-cancel-create").await;
+    let prepared = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &prepared);
+    let bytes_before = rig.pointer_bytes();
+    let (arrived, release) = rig.objects.arm_pre_create();
+    let objects = Arc::clone(&rig.objects);
+    let verifier = rig.verifier.clone();
+    let caller = default_caller();
+    let mut parked =
+        Box::pin(
+            rig.coord
+                .publish_generation(&caller, attempt.clone(), &verifier, objects),
+        );
+    tokio::select! {
+        result = &mut parked => panic!("completed before the create boundary: {result:?}"),
+        arrived = arrived => arrived.expect("pre-create arrival"),
+    }
+    drop(parked);
+    let _ = release.send(());
+    assert_eq!(rig.objects.counts(), (0, 0, 0));
+    assert_eq!(rig.pointer_bytes(), bytes_before);
+
+    // Cancelled after the intent create but before the CAS: the pointer never
+    // advances, so no durable acknowledgment exists.
+    let mut rig = Rig::ready("t5-cancel-cas").await;
+    let prepared = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &prepared);
+    let bytes_before = rig.pointer_bytes();
+    let (arrived, release) = rig.objects.arm_pre_cas();
+    let objects = Arc::clone(&rig.objects);
+    let verifier = rig.verifier.clone();
+    let caller = default_caller();
+    let mut parked = Box::pin(
+        rig.coord
+            .publish_generation(&caller, attempt, &verifier, objects),
+    );
+    tokio::select! {
+        result = &mut parked => panic!("completed before the CAS boundary: {result:?}"),
+        arrived = arrived => arrived.expect("pre-CAS arrival"),
+    }
+    drop(parked);
+    let _ = release.send(());
+    assert_eq!(rig.objects.counts().1, 0, "no CAS was submitted");
+    assert_eq!(rig.pointer_bytes(), bytes_before);
+    assert_eq!(rig.pointer().committed(), None);
+}
+
+// ---------------------------------------------------------------------------
+// T6 — every submitted outcome is decided by the reconciliation oracle.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn publication_g2_t6_submitted_outcomes_follow_the_reconciliation_oracle() {
+    // Applied provider write with a lost acknowledgment.
+    let mut rig = Rig::ready("t6-applied").await;
+    let prepared = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &prepared);
+    let intent = rig.intent(&attempt, owner_at(1, 1, 1));
+    rig.objects.set_cas_mode(CasMode::UnknownAfterApply);
+    assert_eq!(
+        rig.publish(&default_caller(), attempt.clone())
+            .await
+            .unwrap(),
+        ReconcileOutcome::CommittedCurrent,
+        "an exact read-only proof turns a lost acknowledgment into a commit"
+    );
+    assert_eq!(
+        rig.objects.counts(),
+        (1, 1, 0),
+        "exactly one intent and one CAS"
+    );
+    assert_eq!(rig.pointer().committed(), Some(intent.committed().unwrap()));
+
+    // Unknown without application: the unchanged original revision stays unknown.
+    let mut rig = Rig::ready("t6-unknown").await;
+    let prepared = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &prepared);
+    rig.objects.set_cas_mode(CasMode::UnknownNoApply);
+    assert_eq!(
+        rig.publish(&default_caller(), attempt).await.unwrap(),
+        ReconcileOutcome::OutcomeUnknown
+    );
+    assert_eq!(rig.objects.counts().1, 1, "exactly one submission");
+    assert_eq!(
+        rig.pointer().revision().get(),
+        2,
+        "the pointer is unchanged"
+    );
+    assert_eq!(rig.pointer().committed(), None);
+
+    // An unreadable post-submission reconciliation is never a rejection.
+    let mut rig = Rig::ready("t6-unreadable").await;
+    let prepared = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &prepared);
+    let intent = rig.intent(&attempt, owner_at(1, 1, 1));
+    rig.objects.fail_read_after_next_cas();
+    let result = rig.publish(&default_caller(), attempt).await;
+    assert!(
+        matches!(result, Err(PublishError::OutcomeUnknown)),
+        "an unreadable confirmation is unknown, got {result:?}"
+    );
+    assert_eq!(rig.objects.counts().1, 1);
+    assert_eq!(
+        rig.pointer().committed(),
+        Some(intent.committed().unwrap()),
+        "the applied CAS is observed independently"
+    );
+
+    // A definite semantic conflict follows the oracle: a different publication
+    // won the target generation and no new CAS is submitted.
+    let mut rig = Rig::ready("t6-conflict").await;
+    let prepared = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let first_attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &prepared);
+    let first_intent = rig.intent(&first_attempt, owner_at(1, 1, 1));
+    rig.publish(&default_caller(), first_attempt).await.unwrap();
+    let rival_attempt = rig.attempt_with(grant(1), 2, RemoteBaseGeneration::Empty, &prepared, 0xbf);
+    rig.objects.reset();
+    let outcome = rig.publish(&default_caller(), rival_attempt).await.unwrap();
+    assert_eq!(
+        outcome,
+        ReconcileOutcome::Conflict {
+            winner: first_intent.committed().unwrap()
+        }
+    );
+    assert_eq!(
+        rig.objects.counts(),
+        (0, 0, 0),
+        "no metadata write and no CAS"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// T7 — later generations prove the exact original through required history.
+// ---------------------------------------------------------------------------
+
+/// Publish generation one and then generation two through the checked path.
+async fn publish_two(
+    rig: &mut Rig,
+) -> (
+    PreparedGeneration,
+    PublicationIntent,
+    PreparedGeneration,
+    PublicationIntent,
+) {
+    let first = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let first_attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &first);
+    let first_intent = rig.intent(&first_attempt, owner_at(1, 1, 1));
+    assert_eq!(
+        rig.publish(&default_caller(), first_attempt).await.unwrap(),
+        ReconcileOutcome::CommittedCurrent
+    );
+    let second = rig
+        .prepare(
+            RemoteBaseGeneration::Committed(first.candidate().clone()),
+            "b",
+            2,
+        )
+        .await;
+    let second_attempt = rig.attempt(
+        3,
+        RemoteBaseGeneration::Committed(first.candidate().clone()),
+        &second,
+    );
+    let second_intent = rig.intent(&second_attempt, owner_at(1, 1, 1));
+    assert_eq!(
+        rig.publish(&default_caller(), second_attempt)
+            .await
+            .unwrap(),
+        ReconcileOutcome::CommittedCurrent
+    );
+    (first, first_intent, second, second_intent)
+}
+
+#[tokio::test]
+async fn publication_g2_t7_later_generations_prove_the_exact_original() {
+    let mut rig = Rig::ready("t7").await;
+    let (first, _first_intent, second, second_intent) = publish_two(&mut rig).await;
+    assert_eq!(
+        rig.pointer().committed(),
+        Some(second_intent.committed().unwrap())
+    );
+
+    // Re-submitting the original generation-one attempt is proven historical
+    // and performs no metadata write or CAS.
+    let original = rig.attempt(2, RemoteBaseGeneration::Empty, &first);
+    rig.objects.reset();
+    assert_eq!(
+        rig.publish(&default_caller(), original.clone())
+            .await
+            .unwrap(),
+        ReconcileOutcome::CommittedHistorical
+    );
+    assert_eq!(
+        rig.objects.counts(),
+        (0, 0, 0),
+        "history proof writes nothing"
+    );
+
+    // Missing history is an error, never a committed outcome.
+    let history_key = rig.history_key_for(1);
+    let history_bytes = rig.object(&history_key).expect("generation-one history");
+    rig.remove_object(&history_key).await;
+    let result = rig.publish(&default_caller(), original.clone()).await;
+    assert!(
+        matches!(
+            result,
+            Err(PublishError::Metadata(MetadataError::MissingMetadata))
+        ),
+        "missing history is an error, got {result:?}"
+    );
+
+    // Corrupt history is an error, never a committed outcome.
+    let mut corrupt = history_bytes.clone();
+    corrupt[24] ^= 0xff;
+    rig.seed_object(&history_key, &corrupt);
+    let result = rig.publish(&default_caller(), original.clone()).await;
+    assert!(
+        matches!(result, Err(PublishError::Metadata(_))),
+        "corrupt history is an error, got {result:?}"
+    );
+    rig.seed_object(&history_key, &history_bytes);
+
+    // A complete QPUB that merely claims a higher generation is insufficient:
+    // its bound intent is absent, so no committed outcome is reported.
+    let fabricated = committed_at(3, publication(0x99));
+    let pointer = changed(rig.pointer().publish_generation(
+        rig.pointer().revision(),
+        shard(),
+        recovery(1),
+        owner_at(1, 1, 1),
+        Some(second_intent.committed().unwrap()),
+        fabricated,
+    ));
+    rig.seed_pointer(&pointer);
+    let result = rig.publish(&default_caller(), original).await;
+    assert!(
+        matches!(result, Err(PublishError::Metadata(_))),
+        "a higher generation descriptor alone never proves publication, got {result:?}"
+    );
+    assert_eq!(
+        rig.pointer().committed(),
+        Some(fabricated),
+        "the fabricated image is only test state"
+    );
+    let _ = second;
+}
+
+// ---------------------------------------------------------------------------
+// T8 — reconciliation is authorized, read-only and never regains admission.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn publication_g2_t8_reconciliation_is_authorized_and_read_only() {
+    let mut rig = Rig::ready("t8").await;
+    let first = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let first_attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &first);
+    let first_intent = rig.intent(&first_attempt, owner_at(1, 1, 1));
+    rig.publish(&default_caller(), first_attempt).await.unwrap();
+
+    // Real takeover: a successor leader, a restarted writer incarnation and a
+    // higher durable grant installed by the trusted path.
+    rig.elect(2).await;
+    rig.restart_writer().await;
+    let successor = rig
+        .coord
+        .allocate_writer_grant(shard(), rig.objects.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(successor.incarnation().get(), 2);
+    rig.coord
+        .install_owner(shard(), successor.grant_id(), rig.objects.as_ref())
+        .await
+        .unwrap();
+
+    // Generation two is published by the new incarnation, so generation one is
+    // now historical.
+    let second = rig
+        .prepare(
+            RemoteBaseGeneration::Committed(first.candidate().clone()),
+            "b",
+            2,
+        )
+        .await;
+    let expected = rig.pointer().revision().get();
+    let second_attempt = rig.attempt_with(
+        successor.grant_id(),
+        expected,
+        RemoteBaseGeneration::Committed(first.candidate().clone()),
+        &second,
+        0xa3,
+    );
+    assert_eq!(
+        rig.publish(&node_caller(1, 2), second_attempt)
+            .await
+            .unwrap(),
+        ReconcileOutcome::CommittedCurrent
+    );
+
+    let pointer_before = rig.pointer_bytes();
+    let etcd_before = rig.etcd_image();
+    rig.objects.reset();
+
+    // The stale original incarnation reconciles its own authenticated intent.
+    let stale = node_caller(1, 1);
+    assert_eq!(
+        rig.coord
+            .reconcile_publication(&stale, &first_intent, rig.objects.as_ref())
+            .await
+            .unwrap(),
+        ReconcileOutcome::CommittedHistorical
+    );
+
+    // A different node can never read it.
+    assert_not_authorized(
+        rig.coord
+            .reconcile_publication(&node_caller(2, 9), &first_intent, rig.objects.as_ref())
+            .await,
+        crate::publication::CallerError::NotEnrolled,
+    );
+
+    // The trusted Coordinator/Authority recovery form can.
+    assert_eq!(
+        rig.coord
+            .recover_publication(&first_intent, rig.objects.as_ref())
+            .await
+            .unwrap(),
+        ReconcileOutcome::CommittedHistorical
+    );
+
+    // Reconciliation and recovery are read-only and never regain admission.
+    assert_eq!(rig.objects.counts(), (0, 0, 0));
+    assert_eq!(rig.objects.mutations(), (0, 0, 0));
+    assert_eq!(rig.pointer_bytes(), pointer_before);
+    assert_eq!(rig.etcd_image(), etcd_before);
+
+    // Authorized reconciliation of inaccessible history is a typed error, not a
+    // committed outcome and not a write.
+    rig.remove_object(&rig.history_key_for(1)).await;
+    let result = rig
+        .coord
+        .reconcile_publication(&stale, &first_intent, rig.objects.as_ref())
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(PublishError::Metadata(MetadataError::MissingMetadata))
+        ),
+        "inaccessible history is a typed error, got {result:?}"
+    );
+    let result = rig
+        .coord
+        .recover_publication(&first_intent, rig.objects.as_ref())
+        .await;
+    assert!(matches!(result, Err(PublishError::Metadata(_))));
+    assert_not_authorized(
+        rig.coord
+            .reconcile_publication(&node_caller(2, 9), &first_intent, rig.objects.as_ref())
+            .await,
+        crate::publication::CallerError::NotEnrolled,
+    );
+    assert_eq!(rig.objects.mutations(), (0, 0, 0));
+    assert_eq!(rig.pointer_bytes(), pointer_before);
+}

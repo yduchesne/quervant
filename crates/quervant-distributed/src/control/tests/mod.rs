@@ -2639,3 +2639,10 @@ mod transactions;
 
 mod allocation;
 mod provisioning;
+
+// ===========================================================================
+// D04-G2 — fenced generation publication acceptance.
+// ===========================================================================
+
+mod publication_g2;
+mod publication_g2_real;
