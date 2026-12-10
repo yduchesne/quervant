@@ -67,7 +67,7 @@ Every later row is conditional on its named roadmap predecessors. The right colu
 
 ## Acceptance transfer and execution
 
-Original positions are one-based within each item's Acceptance section. Each cell is the destination of the original bullet verbatim, using `item.position`. Additional assertions qualify the earlier interfaces independently. Every part inherits its parent's complete ordered Checks and Allowed Paths. A single runtime item cannot relax inherited tests or broaden scope to implement a successor.
+Original positions are one-based within each item's Acceptance section. Each cell is the destination of the original bullet verbatim, using `item.position`. Additional assertions qualify the earlier interfaces independently. Every part inherits its parent's complete ordered Checks. The common Allowed Paths below cover every previously permitted path. A single runtime item cannot relax inherited tests or implement a successor.
 
 | Original | 1 | 2 | 3 | 4 | 5 | Checks per part |
 |---|---|---|---|---|---|---:|
@@ -82,3 +82,11 @@ Original positions are one-based within each item's Acceptance section. Each cel
 | I | I.1 | I.2 | I.3 | I.4 | I.5 | 8 |
 
 All original IDs retain their relative order. Each new part follows and depends on the previous one. Outside dependencies on a divided item now point to its final part. There is no change to the base branch, timeout, auto merge mode, required `rust` check, fixture policy or coverage floor. Repeating mandatory commands per independently merged change increases the number of checks across the series. The extra runs buy separate review and rollback boundaries. No D05 item was marked complete or launched by this review.
+
+## File access across the series
+
+All 16 items use the same directory patterns for the workspace crates, tests, benchmark harnesses and fixtures, automation scripts, GitHub workflows and local actions. They also allow the workspace manifests, build configuration, root setup and cleanup scripts, testing and QA guides and numbered distributed specifications. This covers unit tests inside source modules, shared helpers and new files as the implementation evolves. Codegrinder checks changed paths against each item's list.
+
+Narrow a directory only when the approved contract explicitly excludes it. For example, a requirement to leave Core untouched would warrant listing the other crate roots individually. No D05 contract excludes the entire Core tree. Keeping Core standalone constrains its dependencies. D05-I explicitly limits changes to integration tests, fixtures, test registration and runners, which can live alongside production code.
+
+The goal and acceptance criteria still govern each change. Preserve the pinned toolchain, historical results, QA thresholds and required CI checks. The roadmap, D05 decision record, planning instructions and Codegrinder configuration remain under maintainer control.

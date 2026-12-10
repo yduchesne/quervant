@@ -20,9 +20,9 @@ PENDING
 ### Goal
 Implement the trusted Coordinator's local enrolment, denial and lookup boundary with QENR v1, dedicated fenced transactions and least-privilege RBAC. Use real D01 authentication and D03 epoch/live evidence. Keep transport and activation closed. Extend the existing etcd runner and its CI selection for every new enrolment case. Protect D05 inputs at the first shared service boundary.
 
-Apply docs/distributed/D05-SEARCH-NODE-ARCHITECTURE.md, docs/distributed/D04-PUBLICATION-AUTHORITY.md, docs/HIGH_PERFORMANCE_ENGINEERING_GUIDE.md and the planning and QA guides against fresh main. Proceed only after the design and selection PR merges. Stop on an unresolved contract, prerequisite or scope conflict. Preserve D04 safety and standalone Core. Keep architecture, roadmap and configuration operator-owned.
+Apply docs/distributed/D05-SEARCH-NODE-ARCHITECTURE.md, docs/distributed/D04-PUBLICATION-AUTHORITY.md, docs/HIGH_PERFORMANCE_ENGINEERING_GUIDE.md and the planning and QA guides against fresh main. Proceed only after the design and selection PR merges. Preserve D04 safety and standalone Core. Keep architectural decisions, roadmaps and Codegrinder configuration operator-owned. In PLAN and REPLAN, include an AUTO-RESOLVE rule for necessary edits in any allowed file within this goal, even if absent from the initial file map. Apply the QA policy to every affected crate and runner.
 
-Own the tests and runner selection here. Specify the performance design and deterministic assertions, including negative controls. Preserve them through fixes and review. Pass all mandatory commands before normal handoff. Codegrinder independently verifies and owns publication, review, hosted CI and merge.
+Own the tests and runner selection here. Specify the performance design and deterministic assertions, including negative controls. Preserve them through fixes and review. Repair in-scope failures and rerun checks until all mandatory commands pass. Escalate only an evidenced blocker that prevents safe progress under the approved contract. Codegrinder independently verifies and owns publication, review, hosted CI and merge.
 
 ### Dependencies
 - none
@@ -37,21 +37,22 @@ Own the tests and runner selection here. Specify the performance design and dete
 - Narrow the D01-only RPC classifier exception so shared D05 service, transport, executable, build, dependency, proto and test edits select FULL even in isolation. Cover classification and runner selection in tests/qa. Preserve the single required rust aggregate and avoid duplicate jobs.
 
 ### Allowed Paths
-- crates/quervant-distributed/src/**
-- crates/quervant-distributed/tests/**
-- crates/quervant-distributed/Cargo.toml
-- crates/quervant-distributed/build.rs
-- crates/quervant-distributed/proto/**
+- crates/**
+- tests/**
+- benchmarks/**
+- scripts/**
+- .github/workflows/**
+- .github/actions/**
+- Cargo.toml
 - Cargo.lock
-- tests/etcd/**
-- tests/rustfs/**
-- tests/distributed/**
-- tests/qa/**
-- .github/workflows/ci.yml
+- .cargo/config.toml
+- rust-toolchain.toml
+- install.sh
+- disk-cleanup.sh
+- disk-cleanup-schedule.sh
 - docs/TESTING.md
 - docs/QA_EXECUTION_POLICY.md
-- docs/distributed/09-SERVICE-PROTOCOLS.md
-- docs/distributed/04-AVAILABILITY-OPERATIONS.md
+- docs/distributed/[0-9][0-9]-*.md
 
 ### Checks
 - cargo fmt --all -- --check
@@ -70,9 +71,9 @@ PENDING
 ### Goal
 Implement the bounded D05 roster, D03 profile mapping and checked candidate eligibility calculation. Keep it a pure admission policy over validated inputs. No new store writes, task supervisor or physical opens. D05-D2 will compose this policy with the live scheduler.
 
-Apply docs/distributed/D05-SEARCH-NODE-ARCHITECTURE.md, docs/distributed/D04-PUBLICATION-AUTHORITY.md, docs/HIGH_PERFORMANCE_ENGINEERING_GUIDE.md and the planning and QA guides against fresh main. Proceed only after the design and selection PR merges. Stop on an unresolved contract, prerequisite or scope conflict. Preserve D04 safety and standalone Core. Keep architecture, roadmap and configuration operator-owned.
+Apply docs/distributed/D05-SEARCH-NODE-ARCHITECTURE.md, docs/distributed/D04-PUBLICATION-AUTHORITY.md, docs/HIGH_PERFORMANCE_ENGINEERING_GUIDE.md and the planning and QA guides against fresh main. Proceed only after the design and selection PR merges. Preserve D04 safety and standalone Core. Keep architectural decisions, roadmaps and Codegrinder configuration operator-owned. In PLAN and REPLAN, include an AUTO-RESOLVE rule for necessary edits in any allowed file within this goal, even if absent from the initial file map. Apply the QA policy to every affected crate and runner.
 
-Own the tests and runner selection here. Specify the performance design and deterministic assertions, including negative controls. Preserve them through fixes and review. Pass all mandatory commands before normal handoff. Codegrinder independently verifies and owns publication, review, hosted CI and merge.
+Own the tests and runner selection here. Specify the performance design and deterministic assertions, including negative controls. Preserve them through fixes and review. Repair in-scope failures and rerun checks until all mandatory commands pass. Escalate only an evidenced blocker that prevents safe progress under the approved contract. Codegrinder independently verifies and owns publication, review, hosted CI and merge.
 
 ### Dependencies
 - D05-A
@@ -83,15 +84,22 @@ Own the tests and runner selection here. Specify the performance design and dete
 - Use native table and boundary tests for the default and maximum profiles, writer-only capacity, exhaustion on each dimension, one-over-limit, aggregate sums, degraded placement and unchanged input determinism. Compare computed eligibility against independently calculated examples.
 
 ### Allowed Paths
-- crates/quervant-distributed/src/**
-- crates/quervant-distributed/tests/**
-- crates/quervant-distributed/Cargo.toml
-- crates/quervant-distributed/build.rs
-- crates/quervant-distributed/proto/**
+- crates/**
+- tests/**
+- benchmarks/**
+- scripts/**
+- .github/workflows/**
+- .github/actions/**
+- Cargo.toml
 - Cargo.lock
-- docs/distributed/01-TOPOLOGY-PLACEMENT.md
-- docs/distributed/04-AVAILABILITY-OPERATIONS.md
+- .cargo/config.toml
+- rust-toolchain.toml
+- install.sh
+- disk-cleanup.sh
+- disk-cleanup-schedule.sh
 - docs/TESTING.md
+- docs/QA_EXECUTION_POLICY.md
+- docs/distributed/[0-9][0-9]-*.md
 
 ### Checks
 - cargo fmt --all -- --check
@@ -108,9 +116,9 @@ PENDING
 ### Goal
 Build the transport-neutral task and reservation owner on the D05-B limits. Enforce queue and transfer bounds in Distributed with controlled clocks and a scoped store wrapper. Model handle lifetimes without real reader or writer activation, production RPC or new durable state.
 
-Apply docs/distributed/D05-SEARCH-NODE-ARCHITECTURE.md, docs/distributed/D04-PUBLICATION-AUTHORITY.md, docs/HIGH_PERFORMANCE_ENGINEERING_GUIDE.md and the planning and QA guides against fresh main. Proceed only after the design and selection PR merges. Stop on an unresolved contract, prerequisite or scope conflict. Preserve D04 safety and standalone Core. Keep architecture, roadmap and configuration operator-owned.
+Apply docs/distributed/D05-SEARCH-NODE-ARCHITECTURE.md, docs/distributed/D04-PUBLICATION-AUTHORITY.md, docs/HIGH_PERFORMANCE_ENGINEERING_GUIDE.md and the planning and QA guides against fresh main. Proceed only after the design and selection PR merges. Preserve D04 safety and standalone Core. Keep architectural decisions, roadmaps and Codegrinder configuration operator-owned. In PLAN and REPLAN, include an AUTO-RESOLVE rule for necessary edits in any allowed file within this goal, even if absent from the initial file map. Apply the QA policy to every affected crate and runner.
 
-Own the tests and runner selection here. Specify the performance design and deterministic assertions, including negative controls. Preserve them through fixes and review. Pass all mandatory commands before normal handoff. Codegrinder independently verifies and owns publication, review, hosted CI and merge.
+Own the tests and runner selection here. Specify the performance design and deterministic assertions, including negative controls. Preserve them through fixes and review. Repair in-scope failures and rerun checks until all mandatory commands pass. Escalate only an evidenced blocker that prevents safe progress under the approved contract. Codegrinder independently verifies and owns publication, review, hosted CI and merge.
 
 ### Dependencies
 - D05-B
@@ -124,15 +132,22 @@ Own the tests and runner selection here. Specify the performance design and dete
 - Exercise the actual wrapper with a bounded test store. Verify peak simultaneous calls, byte charging before dispatch, no refund on failed attempts, finite token waits, queue-independent revocation and monotone local operation identities. Verify a cancelled task still holding a resource cannot donate capacity.
 
 ### Allowed Paths
-- crates/quervant-distributed/src/**
-- crates/quervant-distributed/tests/**
-- crates/quervant-distributed/Cargo.toml
-- crates/quervant-distributed/build.rs
-- crates/quervant-distributed/proto/**
+- crates/**
+- tests/**
+- benchmarks/**
+- scripts/**
+- .github/workflows/**
+- .github/actions/**
+- Cargo.toml
 - Cargo.lock
-- docs/distributed/01-TOPOLOGY-PLACEMENT.md
-- docs/distributed/04-AVAILABILITY-OPERATIONS.md
+- .cargo/config.toml
+- rust-toolchain.toml
+- install.sh
+- disk-cleanup.sh
+- disk-cleanup-schedule.sh
 - docs/TESTING.md
+- docs/QA_EXECUTION_POLICY.md
+- docs/distributed/[0-9][0-9]-*.md
 
 ### Checks
 - cargo fmt --all -- --check
@@ -149,9 +164,9 @@ PENDING
 ### Goal
 Use the reserved slot, scoped QPUB reads and ExternalGenerationReader::open_exact to establish the exact local reader or verified Empty identity. Expose only a local typed observation and pin/drain boundary. D05-D owns control reports. No remote reclamation, writer dependency or distributed query execution.
 
-Apply docs/distributed/D05-SEARCH-NODE-ARCHITECTURE.md, docs/distributed/D04-PUBLICATION-AUTHORITY.md, docs/HIGH_PERFORMANCE_ENGINEERING_GUIDE.md and the planning and QA guides against fresh main. Proceed only after the design and selection PR merges. Stop on an unresolved contract, prerequisite or scope conflict. Preserve D04 safety and standalone Core. Keep architecture, roadmap and configuration operator-owned.
+Apply docs/distributed/D05-SEARCH-NODE-ARCHITECTURE.md, docs/distributed/D04-PUBLICATION-AUTHORITY.md, docs/HIGH_PERFORMANCE_ENGINEERING_GUIDE.md and the planning and QA guides against fresh main. Proceed only after the design and selection PR merges. Preserve D04 safety and standalone Core. Keep architectural decisions, roadmaps and Codegrinder configuration operator-owned. In PLAN and REPLAN, include an AUTO-RESOLVE rule for necessary edits in any allowed file within this goal, even if absent from the initial file map. Apply the QA policy to every affected crate and runner.
 
-Own the tests and runner selection here. Specify the performance design and deterministic assertions, including negative controls. Preserve them through fixes and review. Pass all mandatory commands before normal handoff. Codegrinder independently verifies and owns publication, review, hosted CI and merge.
+Own the tests and runner selection here. Specify the performance design and deterministic assertions, including negative controls. Preserve them through fixes and review. Repair in-scope failures and rerun checks until all mandatory commands pass. Escalate only an evidenced blocker that prevents safe progress under the approved contract. Codegrinder independently verifies and owns publication, review, hosted CI and merge.
 
 ### Dependencies
 - D05-B2
@@ -166,21 +181,22 @@ Own the tests and runner selection here. Specify the performance design and dete
 - Exercise owner-only pointer changes, equal-generation divergence, a closed recovery gate, lost enrolment and the Empty-to-first-commit transition. Verify physical data and exact pinned snapshots through the real combined runner.
 
 ### Allowed Paths
-- crates/quervant-distributed/src/**
-- crates/quervant-distributed/tests/**
-- crates/quervant-distributed/Cargo.toml
-- crates/quervant-distributed/build.rs
-- crates/quervant-distributed/proto/**
+- crates/**
+- tests/**
+- benchmarks/**
+- scripts/**
+- .github/workflows/**
+- .github/actions/**
+- Cargo.toml
 - Cargo.lock
-- tests/etcd/**
-- tests/rustfs/**
-- tests/distributed/**
-- tests/qa/**
-- .github/workflows/ci.yml
+- .cargo/config.toml
+- rust-toolchain.toml
+- install.sh
+- disk-cleanup.sh
+- disk-cleanup-schedule.sh
 - docs/TESTING.md
 - docs/QA_EXECUTION_POLICY.md
-- docs/distributed/01-TOPOLOGY-PLACEMENT.md
-- docs/distributed/04-AVAILABILITY-OPERATIONS.md
+- docs/distributed/[0-9][0-9]-*.md
 
 ### Checks
 - cargo fmt --all -- --check
@@ -199,9 +215,9 @@ PENDING
 ### Goal
 Implement phase 4 in the live report codec, typed observations and lifecycle-to-NodeAgent reporting. Preserve the existing encoded phases. Keep production rollout disabled until guarded placement and the D05 hosts are integrated. This item cannot authorize retirement from a report.
 
-Apply docs/distributed/D05-SEARCH-NODE-ARCHITECTURE.md, docs/distributed/D04-PUBLICATION-AUTHORITY.md, docs/HIGH_PERFORMANCE_ENGINEERING_GUIDE.md and the planning and QA guides against fresh main. Proceed only after the design and selection PR merges. Stop on an unresolved contract, prerequisite or scope conflict. Preserve D04 safety and standalone Core. Keep architecture, roadmap and configuration operator-owned.
+Apply docs/distributed/D05-SEARCH-NODE-ARCHITECTURE.md, docs/distributed/D04-PUBLICATION-AUTHORITY.md, docs/HIGH_PERFORMANCE_ENGINEERING_GUIDE.md and the planning and QA guides against fresh main. Proceed only after the design and selection PR merges. Preserve D04 safety and standalone Core. Keep architectural decisions, roadmaps and Codegrinder configuration operator-owned. In PLAN and REPLAN, include an AUTO-RESOLVE rule for necessary edits in any allowed file within this goal, even if absent from the initial file map. Apply the QA policy to every affected crate and runner.
 
-Own the tests and runner selection here. Specify the performance design and deterministic assertions, including negative controls. Preserve them through fixes and review. Pass all mandatory commands before normal handoff. Codegrinder independently verifies and owns publication, review, hosted CI and merge.
+Own the tests and runner selection here. Specify the performance design and deterministic assertions, including negative controls. Preserve them through fixes and review. Repair in-scope failures and rerun checks until all mandatory commands pass. Escalate only an evidenced blocker that prevents safe progress under the approved contract. Codegrinder independently verifies and owns publication, review, hosted CI and merge.
 
 ### Dependencies
 - D05-C
@@ -213,21 +229,22 @@ Own the tests and runner selection here. Specify the performance design and dete
 - With native and real etcd plus RustFS cases compare the actual reader, CURRENT and recorded observation across replay, pointer change, stale assignment, lease loss and first publication. Assert no unnecessary live-record write or report sequence increment. Select these cases in the standard runners.
 
 ### Allowed Paths
-- crates/quervant-distributed/src/**
-- crates/quervant-distributed/tests/**
-- crates/quervant-distributed/Cargo.toml
-- crates/quervant-distributed/build.rs
-- crates/quervant-distributed/proto/**
+- crates/**
+- tests/**
+- benchmarks/**
+- scripts/**
+- .github/workflows/**
+- .github/actions/**
+- Cargo.toml
 - Cargo.lock
-- tests/etcd/**
-- tests/rustfs/**
-- tests/distributed/**
-- tests/qa/**
-- .github/workflows/ci.yml
+- .cargo/config.toml
+- rust-toolchain.toml
+- install.sh
+- disk-cleanup.sh
+- disk-cleanup-schedule.sh
 - docs/TESTING.md
 - docs/QA_EXECUTION_POLICY.md
-- docs/distributed/01-TOPOLOGY-PLACEMENT.md
-- docs/distributed/04-AVAILABILITY-OPERATIONS.md
+- docs/distributed/[0-9][0-9]-*.md
 
 ### Checks
 - cargo fmt --all -- --check
@@ -247,9 +264,9 @@ PENDING
 ### Goal
 Connect the D05-B placement policy and D05-D reports to the fenced Coordinator. Gather fresh physical reader evidence via the application probe before each relevant desired write. Use real in-process owners for this interface. G adds its transport. No wire API, grant installation or catalog transition.
 
-Apply docs/distributed/D05-SEARCH-NODE-ARCHITECTURE.md, docs/distributed/D04-PUBLICATION-AUTHORITY.md, docs/HIGH_PERFORMANCE_ENGINEERING_GUIDE.md and the planning and QA guides against fresh main. Proceed only after the design and selection PR merges. Stop on an unresolved contract, prerequisite or scope conflict. Preserve D04 safety and standalone Core. Keep architecture, roadmap and configuration operator-owned.
+Apply docs/distributed/D05-SEARCH-NODE-ARCHITECTURE.md, docs/distributed/D04-PUBLICATION-AUTHORITY.md, docs/HIGH_PERFORMANCE_ENGINEERING_GUIDE.md and the planning and QA guides against fresh main. Proceed only after the design and selection PR merges. Preserve D04 safety and standalone Core. Keep architectural decisions, roadmaps and Codegrinder configuration operator-owned. In PLAN and REPLAN, include an AUTO-RESOLVE rule for necessary edits in any allowed file within this goal, even if absent from the initial file map. Apply the QA policy to every affected crate and runner.
 
-Own the tests and runner selection here. Specify the performance design and deterministic assertions, including negative controls. Preserve them through fixes and review. Pass all mandatory commands before normal handoff. Codegrinder independently verifies and owns publication, review, hosted CI and merge.
+Own the tests and runner selection here. Specify the performance design and deterministic assertions, including negative controls. Preserve them through fixes and review. Repair in-scope failures and rerun checks until all mandatory commands pass. Escalate only an evidenced blocker that prevents safe progress under the approved contract. Codegrinder independently verifies and owns publication, review, hosted CI and merge.
 
 ### Dependencies
 - D05-D
@@ -263,21 +280,22 @@ Own the tests and runner selection here. Specify the performance design and dete
 - Cover target one and two, wrong domain, matching reports without a handle, revocation races, Empty replacement and stale success after leadership loss. Inspect actual placements, pins and reservations under real services.
 
 ### Allowed Paths
-- crates/quervant-distributed/src/**
-- crates/quervant-distributed/tests/**
-- crates/quervant-distributed/Cargo.toml
-- crates/quervant-distributed/build.rs
-- crates/quervant-distributed/proto/**
+- crates/**
+- tests/**
+- benchmarks/**
+- scripts/**
+- .github/workflows/**
+- .github/actions/**
+- Cargo.toml
 - Cargo.lock
-- tests/etcd/**
-- tests/rustfs/**
-- tests/distributed/**
-- tests/qa/**
-- .github/workflows/ci.yml
+- .cargo/config.toml
+- rust-toolchain.toml
+- install.sh
+- disk-cleanup.sh
+- disk-cleanup-schedule.sh
 - docs/TESTING.md
 - docs/QA_EXECUTION_POLICY.md
-- docs/distributed/01-TOPOLOGY-PLACEMENT.md
-- docs/distributed/04-AVAILABILITY-OPERATIONS.md
+- docs/distributed/[0-9][0-9]-*.md
 
 ### Checks
 - cargo fmt --all -- --check
@@ -297,9 +315,9 @@ PENDING
 ### Goal
 Define the narrow publication and historical reconciliation application operations over D04. Verify D01-authenticated contexts and D05-A bindings through the sealed issuer. Qualify the actual Coordinator paths using service-level native tests and real providers. No listener or writer lifecycle. E and E2 use real D04 fixture grants and prepared candidates until F and F2 compose the node writer.
 
-Apply docs/distributed/D05-SEARCH-NODE-ARCHITECTURE.md, docs/distributed/D04-PUBLICATION-AUTHORITY.md, docs/HIGH_PERFORMANCE_ENGINEERING_GUIDE.md and the planning and QA guides against fresh main. Proceed only after the design and selection PR merges. Stop on an unresolved contract, prerequisite or scope conflict. Preserve D04 safety and standalone Core. Keep architecture, roadmap and configuration operator-owned.
+Apply docs/distributed/D05-SEARCH-NODE-ARCHITECTURE.md, docs/distributed/D04-PUBLICATION-AUTHORITY.md, docs/HIGH_PERFORMANCE_ENGINEERING_GUIDE.md and the planning and QA guides against fresh main. Proceed only after the design and selection PR merges. Preserve D04 safety and standalone Core. Keep architectural decisions, roadmaps and Codegrinder configuration operator-owned. In PLAN and REPLAN, include an AUTO-RESOLVE rule for necessary edits in any allowed file within this goal, even if absent from the initial file map. Apply the QA policy to every affected crate and runner.
 
-Own the tests and runner selection here. Specify the performance design and deterministic assertions, including negative controls. Preserve them through fixes and review. Pass all mandatory commands before normal handoff. Codegrinder independently verifies and owns publication, review, hosted CI and merge.
+Own the tests and runner selection here. Specify the performance design and deterministic assertions, including negative controls. Preserve them through fixes and review. Repair in-scope failures and rerun checks until all mandatory commands pass. Escalate only an evidenced blocker that prevents safe progress under the approved contract. Codegrinder independently verifies and owns publication, review, hosted CI and merge.
 
 ### Dependencies
 - D05-A
@@ -312,21 +330,22 @@ Own the tests and runner selection here. Specify the performance design and dete
 - Use actual D01 authentication and exercise the sealed service over authenticated etcd and scoped RustFS through the combined runner. Reject wrong intent, stale or revoked caller, wrong target and unauthorized history. Verify positive publication and exact historical confirmation after a takeover. Keep recovery administration private.
 
 ### Allowed Paths
-- crates/quervant-distributed/src/**
-- crates/quervant-distributed/tests/**
-- crates/quervant-distributed/Cargo.toml
-- crates/quervant-distributed/build.rs
-- crates/quervant-distributed/proto/**
+- crates/**
+- tests/**
+- benchmarks/**
+- scripts/**
+- .github/workflows/**
+- .github/actions/**
+- Cargo.toml
 - Cargo.lock
-- tests/etcd/**
-- tests/rustfs/**
-- tests/distributed/**
-- tests/qa/**
-- .github/workflows/ci.yml
+- .cargo/config.toml
+- rust-toolchain.toml
+- install.sh
+- disk-cleanup.sh
+- disk-cleanup-schedule.sh
 - docs/TESTING.md
 - docs/QA_EXECUTION_POLICY.md
-- docs/distributed/09-SERVICE-PROTOCOLS.md
-- docs/distributed/06-SAFETY-PROTOCOLS.md
+- docs/distributed/[0-9][0-9]-*.md
 
 ### Checks
 - cargo fmt --all -- --check
@@ -345,9 +364,9 @@ PENDING
 ### Goal
 Bind only the D05-E service to the versioned Tonic/Prost Authority endpoint with capabilities 3 and 4. Implement bounded client and server admission, exact correlation and typed uncertain outcomes. Use child-process test launchers around real endpoints before G2 composes the hosts.
 
-Apply docs/distributed/D05-SEARCH-NODE-ARCHITECTURE.md, docs/distributed/D04-PUBLICATION-AUTHORITY.md, docs/HIGH_PERFORMANCE_ENGINEERING_GUIDE.md and the planning and QA guides against fresh main. Proceed only after the design and selection PR merges. Stop on an unresolved contract, prerequisite or scope conflict. Preserve D04 safety and standalone Core. Keep architecture, roadmap and configuration operator-owned.
+Apply docs/distributed/D05-SEARCH-NODE-ARCHITECTURE.md, docs/distributed/D04-PUBLICATION-AUTHORITY.md, docs/HIGH_PERFORMANCE_ENGINEERING_GUIDE.md and the planning and QA guides against fresh main. Proceed only after the design and selection PR merges. Preserve D04 safety and standalone Core. Keep architectural decisions, roadmaps and Codegrinder configuration operator-owned. In PLAN and REPLAN, include an AUTO-RESOLVE rule for necessary edits in any allowed file within this goal, even if absent from the initial file map. Apply the QA policy to every affected crate and runner.
 
-Own the tests and runner selection here. Specify the performance design and deterministic assertions, including negative controls. Preserve them through fixes and review. Pass all mandatory commands before normal handoff. Codegrinder independently verifies and owns publication, review, hosted CI and merge.
+Own the tests and runner selection here. Specify the performance design and deterministic assertions, including negative controls. Preserve them through fixes and review. Repair in-scope failures and rerun checks until all mandatory commands pass. Escalate only an evidenced blocker that prevents safe progress under the approved contract. Codegrinder independently verifies and owns publication, review, hosted CI and merge.
 
 ### Dependencies
 - D05-E
@@ -359,21 +378,22 @@ Own the tests and runner selection here. Specify the performance design and dete
 - Revoke a peer after a successful call and reject its next call on the same channel. Verify TLS peer binding in both directions, cancellation after possible submission, missing or mismatched replies, stale-channel rejection and D01 capability isolation. Assert actual persisted effects through E, with no arbitrary history, credentials, pointer replacement or recovery interface.
 
 ### Allowed Paths
-- crates/quervant-distributed/src/**
-- crates/quervant-distributed/tests/**
-- crates/quervant-distributed/Cargo.toml
-- crates/quervant-distributed/build.rs
-- crates/quervant-distributed/proto/**
+- crates/**
+- tests/**
+- benchmarks/**
+- scripts/**
+- .github/workflows/**
+- .github/actions/**
+- Cargo.toml
 - Cargo.lock
-- tests/etcd/**
-- tests/rustfs/**
-- tests/distributed/**
-- tests/qa/**
-- .github/workflows/ci.yml
+- .cargo/config.toml
+- rust-toolchain.toml
+- install.sh
+- disk-cleanup.sh
+- disk-cleanup-schedule.sh
 - docs/TESTING.md
 - docs/QA_EXECUTION_POLICY.md
-- docs/distributed/09-SERVICE-PROTOCOLS.md
-- docs/distributed/06-SAFETY-PROTOCOLS.md
+- docs/distributed/[0-9][0-9]-*.md
 
 ### Checks
 - cargo fmt --all -- --check
@@ -392,9 +412,9 @@ PENDING
 ### Goal
 Implement the local private writer owner and D05-mode grant and installation guards. Reuse D04 allocation, owner installation and ExternalPublicationWriter::open_from_base. Establish exactly when a writer is usable and how it stops. Leave publication, private mutation and handoff composition to F2.
 
-Apply docs/distributed/D05-SEARCH-NODE-ARCHITECTURE.md, docs/distributed/D04-PUBLICATION-AUTHORITY.md, docs/HIGH_PERFORMANCE_ENGINEERING_GUIDE.md and the planning and QA guides against fresh main. Proceed only after the design and selection PR merges. Stop on an unresolved contract, prerequisite or scope conflict. Preserve D04 safety and standalone Core. Keep architecture, roadmap and configuration operator-owned.
+Apply docs/distributed/D05-SEARCH-NODE-ARCHITECTURE.md, docs/distributed/D04-PUBLICATION-AUTHORITY.md, docs/HIGH_PERFORMANCE_ENGINEERING_GUIDE.md and the planning and QA guides against fresh main. Proceed only after the design and selection PR merges. Preserve D04 safety and standalone Core. Keep architectural decisions, roadmaps and Codegrinder configuration operator-owned. In PLAN and REPLAN, include an AUTO-RESOLVE rule for necessary edits in any allowed file within this goal, even if absent from the initial file map. Apply the QA policy to every affected crate and runner.
 
-Own the tests and runner selection here. Specify the performance design and deterministic assertions, including negative controls. Preserve them through fixes and review. Pass all mandatory commands before normal handoff. Codegrinder independently verifies and owns publication, review, hosted CI and merge.
+Own the tests and runner selection here. Specify the performance design and deterministic assertions, including negative controls. Preserve them through fixes and review. Repair in-scope failures and rerun checks until all mandatory commands pass. Escalate only an evidenced blocker that prevents safe progress under the approved contract. Codegrinder independently verifies and owns publication, review, hosted CI and merge.
 
 ### Dependencies
 - D05-B2
@@ -406,22 +426,22 @@ Own the tests and runner selection here. Specify the performance design and dete
 - Test cold opens on Empty and real committed data, restored mutation state, grant-only and installation-only refusal, stale grant after bootstrap, recovery barrier, cancellation and reservation cleanup with native races and real etcd/RustFS. Reconcile an unchanged healthy owner without reopening or uploading. Register all cases in the combined runner.
 
 ### Allowed Paths
-- crates/quervant-distributed/src/**
-- crates/quervant-distributed/tests/**
-- crates/quervant-distributed/Cargo.toml
-- crates/quervant-distributed/build.rs
-- crates/quervant-distributed/proto/**
+- crates/**
+- tests/**
+- benchmarks/**
+- scripts/**
+- .github/workflows/**
+- .github/actions/**
+- Cargo.toml
 - Cargo.lock
-- tests/etcd/**
-- tests/rustfs/**
-- tests/distributed/**
-- tests/qa/**
-- .github/workflows/ci.yml
+- .cargo/config.toml
+- rust-toolchain.toml
+- install.sh
+- disk-cleanup.sh
+- disk-cleanup-schedule.sh
 - docs/TESTING.md
 - docs/QA_EXECUTION_POLICY.md
-- docs/distributed/02-INGESTION.md
-- docs/distributed/04-AVAILABILITY-OPERATIONS.md
-- docs/distributed/06-SAFETY-PROTOCOLS.md
+- docs/distributed/[0-9][0-9]-*.md
 
 ### Checks
 - cargo fmt --all -- --check
@@ -440,9 +460,9 @@ PENDING
 ### Goal
 Compose D05-F with E2 and D04 using one private shard-local operation, including a fresh PublicationId for a changed candidate. Exercise the actual publication client, drain, takeover and authorized reconciliation. Leave client acknowledgments, routed mutation and public APIs to D06.
 
-Apply docs/distributed/D05-SEARCH-NODE-ARCHITECTURE.md, docs/distributed/D04-PUBLICATION-AUTHORITY.md, docs/HIGH_PERFORMANCE_ENGINEERING_GUIDE.md and the planning and QA guides against fresh main. Proceed only after the design and selection PR merges. Stop on an unresolved contract, prerequisite or scope conflict. Preserve D04 safety and standalone Core. Keep architecture, roadmap and configuration operator-owned.
+Apply docs/distributed/D05-SEARCH-NODE-ARCHITECTURE.md, docs/distributed/D04-PUBLICATION-AUTHORITY.md, docs/HIGH_PERFORMANCE_ENGINEERING_GUIDE.md and the planning and QA guides against fresh main. Proceed only after the design and selection PR merges. Preserve D04 safety and standalone Core. Keep architectural decisions, roadmaps and Codegrinder configuration operator-owned. In PLAN and REPLAN, include an AUTO-RESOLVE rule for necessary edits in any allowed file within this goal, even if absent from the initial file map. Apply the QA policy to every affected crate and runner.
 
-Own the tests and runner selection here. Specify the performance design and deterministic assertions, including negative controls. Preserve them through fixes and review. Pass all mandatory commands before normal handoff. Codegrinder independently verifies and owns publication, review, hosted CI and merge.
+Own the tests and runner selection here. Specify the performance design and deterministic assertions, including negative controls. Preserve them through fixes and review. Repair in-scope failures and rerun checks until all mandatory commands pass. Escalate only an evidenced blocker that prevents safe progress under the approved contract. Codegrinder independently verifies and owns publication, review, hosted CI and merge.
 
 ### Dependencies
 - D05-F
@@ -455,22 +475,22 @@ Own the tests and runner selection here. Specify the performance design and dete
 - Verify NoChange does not publish. Exercise the one-changed-candidate workspace limit and confirmed reopen on subsequent changed work. Test a timeout on each side of submission and an earlier publication winning before successor installation. Historical success cannot enable current writing.
 
 ### Allowed Paths
-- crates/quervant-distributed/src/**
-- crates/quervant-distributed/tests/**
-- crates/quervant-distributed/Cargo.toml
-- crates/quervant-distributed/build.rs
-- crates/quervant-distributed/proto/**
+- crates/**
+- tests/**
+- benchmarks/**
+- scripts/**
+- .github/workflows/**
+- .github/actions/**
+- Cargo.toml
 - Cargo.lock
-- tests/etcd/**
-- tests/rustfs/**
-- tests/distributed/**
-- tests/qa/**
-- .github/workflows/ci.yml
+- .cargo/config.toml
+- rust-toolchain.toml
+- install.sh
+- disk-cleanup.sh
+- disk-cleanup-schedule.sh
 - docs/TESTING.md
 - docs/QA_EXECUTION_POLICY.md
-- docs/distributed/02-INGESTION.md
-- docs/distributed/04-AVAILABILITY-OPERATIONS.md
-- docs/distributed/06-SAFETY-PROTOCOLS.md
+- docs/distributed/[0-9][0-9]-*.md
 
 ### Checks
 - cargo fmt --all -- --check
@@ -489,9 +509,9 @@ PENDING
 ### Goal
 Bind the read-only local probe to the separate capability-5 Search Node endpoint and Coordinator client. Use actual reader and writer owners, including D05-D2 replacement. Exercise real sockets and processes using narrow launchers. No deployment supervisor or catalog transition.
 
-Apply docs/distributed/D05-SEARCH-NODE-ARCHITECTURE.md, docs/distributed/D04-PUBLICATION-AUTHORITY.md, docs/HIGH_PERFORMANCE_ENGINEERING_GUIDE.md and the planning and QA guides against fresh main. Proceed only after the design and selection PR merges. Stop on an unresolved contract, prerequisite or scope conflict. Preserve D04 safety and standalone Core. Keep architecture, roadmap and configuration operator-owned.
+Apply docs/distributed/D05-SEARCH-NODE-ARCHITECTURE.md, docs/distributed/D04-PUBLICATION-AUTHORITY.md, docs/HIGH_PERFORMANCE_ENGINEERING_GUIDE.md and the planning and QA guides against fresh main. Proceed only after the design and selection PR merges. Preserve D04 safety and standalone Core. Keep architectural decisions, roadmaps and Codegrinder configuration operator-owned. In PLAN and REPLAN, include an AUTO-RESOLVE rule for necessary edits in any allowed file within this goal, even if absent from the initial file map. Apply the QA policy to every affected crate and runner.
 
-Own the tests and runner selection here. Specify the performance design and deterministic assertions, including negative controls. Preserve them through fixes and review. Pass all mandatory commands before normal handoff. Codegrinder independently verifies and owns publication, review, hosted CI and merge.
+Own the tests and runner selection here. Specify the performance design and deterministic assertions, including negative controls. Preserve them through fixes and review. Repair in-scope failures and rerun checks until all mandatory commands pass. Escalate only an evidenced blocker that prevents safe progress under the approved contract. Codegrinder independently verifies and owns publication, review, hosted CI and merge.
 
 ### Dependencies
 - D05-D2
@@ -503,22 +523,22 @@ Own the tests and runner selection here. Specify the performance design and dete
 - Run positive and negative real cross-process mTLS observations with authenticated etcd and RustFS. Compare replies with actual local owners and independently read authoritative state. Preserve D04 provider isolation and register the cases in the standard combined runner.
 
 ### Allowed Paths
-- crates/quervant-distributed/src/**
-- crates/quervant-distributed/tests/**
-- crates/quervant-distributed/Cargo.toml
-- crates/quervant-distributed/build.rs
-- crates/quervant-distributed/proto/**
+- crates/**
+- tests/**
+- benchmarks/**
+- scripts/**
+- .github/workflows/**
+- .github/actions/**
+- Cargo.toml
 - Cargo.lock
-- tests/etcd/**
-- tests/rustfs/**
-- tests/distributed/**
-- tests/qa/**
-- .github/workflows/ci.yml
+- .cargo/config.toml
+- rust-toolchain.toml
+- install.sh
+- disk-cleanup.sh
+- disk-cleanup-schedule.sh
 - docs/TESTING.md
 - docs/QA_EXECUTION_POLICY.md
-- docs/distributed/01-TOPOLOGY-PLACEMENT.md
-- docs/distributed/04-AVAILABILITY-OPERATIONS.md
-- docs/distributed/09-SERVICE-PROTOCOLS.md
+- docs/distributed/[0-9][0-9]-*.md
 
 ### Checks
 - cargo fmt --all -- --check
@@ -537,9 +557,9 @@ PENDING
 ### Goal
 Compose two production host entry points with typed configuration, the pinned scoped adapter and the qualified lifecycle and RPC implementations. Own the host supervisor, workspace lock, D03 membership, launch, cancellation and recovery. Use separate real processes. No public mutation/query APIs or general D13 administration.
 
-Apply docs/distributed/D05-SEARCH-NODE-ARCHITECTURE.md, docs/distributed/D04-PUBLICATION-AUTHORITY.md, docs/HIGH_PERFORMANCE_ENGINEERING_GUIDE.md and the planning and QA guides against fresh main. Proceed only after the design and selection PR merges. Stop on an unresolved contract, prerequisite or scope conflict. Preserve D04 safety and standalone Core. Keep architecture, roadmap and configuration operator-owned.
+Apply docs/distributed/D05-SEARCH-NODE-ARCHITECTURE.md, docs/distributed/D04-PUBLICATION-AUTHORITY.md, docs/HIGH_PERFORMANCE_ENGINEERING_GUIDE.md and the planning and QA guides against fresh main. Proceed only after the design and selection PR merges. Preserve D04 safety and standalone Core. Keep architectural decisions, roadmaps and Codegrinder configuration operator-owned. In PLAN and REPLAN, include an AUTO-RESOLVE rule for necessary edits in any allowed file within this goal, even if absent from the initial file map. Apply the QA policy to every affected crate and runner.
 
-Own the tests and runner selection here. Specify the performance design and deterministic assertions, including negative controls. Preserve them through fixes and review. Pass all mandatory commands before normal handoff. Codegrinder independently verifies and owns publication, review, hosted CI and merge.
+Own the tests and runner selection here. Specify the performance design and deterministic assertions, including negative controls. Preserve them through fixes and review. Repair in-scope failures and rerun checks until all mandatory commands pass. Escalate only an evidenced blocker that prevents safe progress under the approved contract. Codegrinder independently verifies and owns publication, review, hosted CI and merge.
 
 ### Dependencies
 - D05-G
@@ -553,22 +573,22 @@ Own the tests and runner selection here. Specify the performance design and dete
 - Prove no silent re-registration after proof loss, simultaneous root contention refuses registration, replacement requires a fresh principal, and pre-enrolment permits no activation. Show independent lease maintenance during slow bootstrap, no overlapping legacy scheduler and no inherited privileged fixture secrets. Provide owned process and barrier helpers for H2 and I.
 
 ### Allowed Paths
-- crates/quervant-distributed/src/**
-- crates/quervant-distributed/tests/**
-- crates/quervant-distributed/Cargo.toml
-- crates/quervant-distributed/build.rs
-- crates/quervant-distributed/proto/**
+- crates/**
+- tests/**
+- benchmarks/**
+- scripts/**
+- .github/workflows/**
+- .github/actions/**
+- Cargo.toml
 - Cargo.lock
-- tests/etcd/**
-- tests/rustfs/**
-- tests/distributed/**
-- tests/qa/**
-- .github/workflows/ci.yml
+- .cargo/config.toml
+- rust-toolchain.toml
+- install.sh
+- disk-cleanup.sh
+- disk-cleanup-schedule.sh
 - docs/TESTING.md
 - docs/QA_EXECUTION_POLICY.md
-- docs/distributed/01-TOPOLOGY-PLACEMENT.md
-- docs/distributed/04-AVAILABILITY-OPERATIONS.md
-- docs/distributed/09-SERVICE-PROTOCOLS.md
+- docs/distributed/[0-9][0-9]-*.md
 
 ### Checks
 - cargo fmt --all -- --check
@@ -587,9 +607,9 @@ PENDING
 ### Goal
 Introduce the Active lifecycle and Activate receipt codecs and prepare all existing consumers for the coordinated upgrade. Qualify Active using deliberately seeded test fixtures. No production transition, readiness decision or new operational privilege is exposed here.
 
-Apply docs/distributed/D05-SEARCH-NODE-ARCHITECTURE.md, docs/distributed/D04-PUBLICATION-AUTHORITY.md, docs/HIGH_PERFORMANCE_ENGINEERING_GUIDE.md and the planning and QA guides against fresh main. Proceed only after the design and selection PR merges. Stop on an unresolved contract, prerequisite or scope conflict. Preserve D04 safety and standalone Core. Keep architecture, roadmap and configuration operator-owned.
+Apply docs/distributed/D05-SEARCH-NODE-ARCHITECTURE.md, docs/distributed/D04-PUBLICATION-AUTHORITY.md, docs/HIGH_PERFORMANCE_ENGINEERING_GUIDE.md and the planning and QA guides against fresh main. Proceed only after the design and selection PR merges. Preserve D04 safety and standalone Core. Keep architectural decisions, roadmaps and Codegrinder configuration operator-owned. In PLAN and REPLAN, include an AUTO-RESOLVE rule for necessary edits in any allowed file within this goal, even if absent from the initial file map. Apply the QA policy to every affected crate and runner.
 
-Own the tests and runner selection here. Specify the performance design and deterministic assertions, including negative controls. Preserve them through fixes and review. Pass all mandatory commands before normal handoff. Codegrinder independently verifies and owns publication, review, hosted CI and merge.
+Own the tests and runner selection here. Specify the performance design and deterministic assertions, including negative controls. Preserve them through fixes and review. Repair in-scope failures and rerun checks until all mandatory commands pass. Escalate only an evidenced blocker that prevents safe progress under the approved contract. Codegrinder independently verifies and owns publication, review, hosted CI and merge.
 
 ### Dependencies
 - D05-G2
@@ -600,23 +620,22 @@ Own the tests and runner selection here. Specify the performance design and dete
 - Use native tests and controlled real etcd/RustFS fixtures for Provisioned and seeded Active. Exercise placement, grant, install, writer transfer, publication, historical outcomes, recovery barriers, incompatible records and unchanged refusal on missing domains. Run all D04 regressions and new cases.
 
 ### Allowed Paths
-- crates/quervant-distributed/src/**
-- crates/quervant-distributed/tests/**
-- crates/quervant-distributed/Cargo.toml
-- crates/quervant-distributed/build.rs
-- crates/quervant-distributed/proto/**
+- crates/**
+- tests/**
+- benchmarks/**
+- scripts/**
+- .github/workflows/**
+- .github/actions/**
+- Cargo.toml
 - Cargo.lock
-- tests/etcd/**
-- tests/rustfs/**
-- tests/distributed/**
-- tests/qa/**
-- .github/workflows/ci.yml
+- .cargo/config.toml
+- rust-toolchain.toml
+- install.sh
+- disk-cleanup.sh
+- disk-cleanup-schedule.sh
 - docs/TESTING.md
 - docs/QA_EXECUTION_POLICY.md
-- docs/distributed/01-TOPOLOGY-PLACEMENT.md
-- docs/distributed/04-AVAILABILITY-OPERATIONS.md
-- docs/distributed/06-SAFETY-PROTOCOLS.md
-- docs/distributed/09-SERVICE-PROTOCOLS.md
+- docs/distributed/[0-9][0-9]-*.md
 
 ### Checks
 - cargo fmt --all -- --check
@@ -636,9 +655,9 @@ PENDING
 ### Goal
 Assemble and validate the private one-operation readiness evidence for the exact index and provisioning operation, including real G probes from G2 hosts. Bound the work, preserve D03 scheduling and D04 fencing, and expose no transition or reusable authorization.
 
-Apply docs/distributed/D05-SEARCH-NODE-ARCHITECTURE.md, docs/distributed/D04-PUBLICATION-AUTHORITY.md, docs/HIGH_PERFORMANCE_ENGINEERING_GUIDE.md and the planning and QA guides against fresh main. Proceed only after the design and selection PR merges. Stop on an unresolved contract, prerequisite or scope conflict. Preserve D04 safety and standalone Core. Keep architecture, roadmap and configuration operator-owned.
+Apply docs/distributed/D05-SEARCH-NODE-ARCHITECTURE.md, docs/distributed/D04-PUBLICATION-AUTHORITY.md, docs/HIGH_PERFORMANCE_ENGINEERING_GUIDE.md and the planning and QA guides against fresh main. Proceed only after the design and selection PR merges. Preserve D04 safety and standalone Core. Keep architectural decisions, roadmaps and Codegrinder configuration operator-owned. In PLAN and REPLAN, include an AUTO-RESOLVE rule for necessary edits in any allowed file within this goal, even if absent from the initial file map. Apply the QA policy to every affected crate and runner.
 
-Own the tests and runner selection here. Specify the performance design and deterministic assertions, including negative controls. Preserve them through fixes and review. Pass all mandatory commands before normal handoff. Codegrinder independently verifies and owns publication, review, hosted CI and merge.
+Own the tests and runner selection here. Specify the performance design and deterministic assertions, including negative controls. Preserve them through fixes and review. Repair in-scope failures and rerun checks until all mandatory commands pass. Escalate only an evidenced blocker that prevents safe progress under the approved contract. Codegrinder independently verifies and owns publication, review, hosted CI and merge.
 
 ### Dependencies
 - D05-H
@@ -649,23 +668,22 @@ Own the tests and runner selection here. Specify the performance design and dete
 - Use native maximum-cardinality and one-over tests plus real multi-shard authenticated etcd, RustFS and host probes. Assert bounded reads, complete physical observation and no metadata mutation by the evaluator. Preserve the D04 suites.
 
 ### Allowed Paths
-- crates/quervant-distributed/src/**
-- crates/quervant-distributed/tests/**
-- crates/quervant-distributed/Cargo.toml
-- crates/quervant-distributed/build.rs
-- crates/quervant-distributed/proto/**
+- crates/**
+- tests/**
+- benchmarks/**
+- scripts/**
+- .github/workflows/**
+- .github/actions/**
+- Cargo.toml
 - Cargo.lock
-- tests/etcd/**
-- tests/rustfs/**
-- tests/distributed/**
-- tests/qa/**
-- .github/workflows/ci.yml
+- .cargo/config.toml
+- rust-toolchain.toml
+- install.sh
+- disk-cleanup.sh
+- disk-cleanup-schedule.sh
 - docs/TESTING.md
 - docs/QA_EXECUTION_POLICY.md
-- docs/distributed/01-TOPOLOGY-PLACEMENT.md
-- docs/distributed/04-AVAILABILITY-OPERATIONS.md
-- docs/distributed/06-SAFETY-PROTOCOLS.md
-- docs/distributed/09-SERVICE-PROTOCOLS.md
+- docs/distributed/[0-9][0-9]-*.md
 
 ### Checks
 - cargo fmt --all -- --check
@@ -685,9 +703,9 @@ PENDING
 ### Goal
 Consume H2 evidence exactly once in the typed fenced activation transaction. Implement replay, ambiguity and failover reconciliation. Preserve D04 behavior on actual transitioned indexes. No lifecycle rollback, deletion or cross-store atomicity claim.
 
-Apply docs/distributed/D05-SEARCH-NODE-ARCHITECTURE.md, docs/distributed/D04-PUBLICATION-AUTHORITY.md, docs/HIGH_PERFORMANCE_ENGINEERING_GUIDE.md and the planning and QA guides against fresh main. Proceed only after the design and selection PR merges. Stop on an unresolved contract, prerequisite or scope conflict. Preserve D04 safety and standalone Core. Keep architecture, roadmap and configuration operator-owned.
+Apply docs/distributed/D05-SEARCH-NODE-ARCHITECTURE.md, docs/distributed/D04-PUBLICATION-AUTHORITY.md, docs/HIGH_PERFORMANCE_ENGINEERING_GUIDE.md and the planning and QA guides against fresh main. Proceed only after the design and selection PR merges. Preserve D04 safety and standalone Core. Keep architectural decisions, roadmaps and Codegrinder configuration operator-owned. In PLAN and REPLAN, include an AUTO-RESOLVE rule for necessary edits in any allowed file within this goal, even if absent from the initial file map. Apply the QA policy to every affected crate and runner.
 
-Own the tests and runner selection here. Specify the performance design and deterministic assertions, including negative controls. Preserve them through fixes and review. Pass all mandatory commands before normal handoff. Codegrinder independently verifies and owns publication, review, hosted CI and merge.
+Own the tests and runner selection here. Specify the performance design and deterministic assertions, including negative controls. Preserve them through fixes and review. Repair in-scope failures and rerun checks until all mandatory commands pass. Escalate only an evidenced blocker that prevents safe progress under the approved contract. Codegrinder independently verifies and owns publication, review, hosted CI and merge.
 
 ### Dependencies
 - D05-H2
@@ -700,23 +718,22 @@ Own the tests and runner selection here. Specify the performance design and dete
 - Prove exact compare set and atomic three-write effect. Test both canonical range guards on real etcd with first and last shard changes, unrelated prefixes, revocation and stale lease. Test the 128-shard guard shape, lost reply replay, changed operation input, no-op under a different ID, and no retry on the same evidence.
 
 ### Allowed Paths
-- crates/quervant-distributed/src/**
-- crates/quervant-distributed/tests/**
-- crates/quervant-distributed/Cargo.toml
-- crates/quervant-distributed/build.rs
-- crates/quervant-distributed/proto/**
+- crates/**
+- tests/**
+- benchmarks/**
+- scripts/**
+- .github/workflows/**
+- .github/actions/**
+- Cargo.toml
 - Cargo.lock
-- tests/etcd/**
-- tests/rustfs/**
-- tests/distributed/**
-- tests/qa/**
-- .github/workflows/ci.yml
+- .cargo/config.toml
+- rust-toolchain.toml
+- install.sh
+- disk-cleanup.sh
+- disk-cleanup-schedule.sh
 - docs/TESTING.md
 - docs/QA_EXECUTION_POLICY.md
-- docs/distributed/01-TOPOLOGY-PLACEMENT.md
-- docs/distributed/04-AVAILABILITY-OPERATIONS.md
-- docs/distributed/06-SAFETY-PROTOCOLS.md
-- docs/distributed/09-SERVICE-PROTOCOLS.md
+- docs/distributed/[0-9][0-9]-*.md
 
 ### Checks
 - cargo fmt --all -- --check
@@ -734,11 +751,11 @@ Own the tests and runner selection here. Specify the performance design and dete
 PENDING
 
 ### Goal
-Compose the merged contracts using the G2 process harness and existing real-service runners. Only test, fixture, registration and runner edits are authorized, including in allowed module files. Stop on a production defect needing separate correction. No timing campaign or new service behavior.
+Compose the merged contracts using the G2 process harness and existing real-service runners. This qualification item permits tests, fixtures, test registration and runner changes across the workspace, including tests colocated in any source module. Preserve production behavior. A production contract defect requires a separately reviewed correction. No timing campaign or new service behavior.
 
-Apply docs/distributed/D05-SEARCH-NODE-ARCHITECTURE.md, docs/distributed/D04-PUBLICATION-AUTHORITY.md, docs/HIGH_PERFORMANCE_ENGINEERING_GUIDE.md and the planning and QA guides against fresh main. Proceed only after the design and selection PR merges. Stop on an unresolved contract, prerequisite or scope conflict. Preserve D04 safety and standalone Core. Keep architecture, roadmap and configuration operator-owned.
+Apply docs/distributed/D05-SEARCH-NODE-ARCHITECTURE.md, docs/distributed/D04-PUBLICATION-AUTHORITY.md, docs/HIGH_PERFORMANCE_ENGINEERING_GUIDE.md and the planning and QA guides against fresh main. Proceed only after the design and selection PR merges. Preserve D04 safety and standalone Core. Keep architectural decisions, roadmaps and Codegrinder configuration operator-owned. In PLAN and REPLAN, include an AUTO-RESOLVE rule for necessary edits in any allowed file within this goal, even if absent from the initial file map. Apply the QA policy to every affected crate and runner.
 
-Own the tests and runner selection here. Specify the performance design and deterministic assertions, including negative controls. Preserve them through fixes and review. Pass all mandatory commands before normal handoff. Codegrinder independently verifies and owns publication, review, hosted CI and merge.
+Own the tests and runner selection here. Specify the performance design and deterministic assertions, including negative controls. Preserve them through fixes and review. Repair in-scope failures and rerun checks until all mandatory commands pass. Escalate only an evidenced blocker that prevents safe progress under the approved contract. Codegrinder independently verifies and owns publication, review, hosted CI and merge.
 
 ### Dependencies
 - D05-H3
@@ -751,18 +768,22 @@ Own the tests and runner selection here. Specify the performance design and dete
 - Use existing component observations and independently inspect real service effects during cold activation, stable replay, pinned replacement under resource pressure, ambiguity and restart. Check aggregate concurrent peaks against fixture limits, no repeated stable materialization, no duplicate publication and release after drain. Use deterministic events and native assertions, without elapsed-time pass criteria or production changes.
 
 ### Allowed Paths
-- crates/quervant-distributed/tests/**
-- crates/quervant-distributed/src/**/tests/**
-- crates/quervant-distributed/src/**/tests.rs
-- crates/quervant-distributed/src/search_node/mod.rs
-- crates/quervant-distributed/src/control/mod.rs
-- tests/etcd/**
-- tests/rustfs/**
-- tests/distributed/**
-- tests/qa/**
-- .github/workflows/ci.yml
+- crates/**
+- tests/**
+- benchmarks/**
+- scripts/**
+- .github/workflows/**
+- .github/actions/**
+- Cargo.toml
+- Cargo.lock
+- .cargo/config.toml
+- rust-toolchain.toml
+- install.sh
+- disk-cleanup.sh
+- disk-cleanup-schedule.sh
 - docs/TESTING.md
 - docs/QA_EXECUTION_POLICY.md
+- docs/distributed/[0-9][0-9]-*.md
 
 ### Checks
 - cargo fmt --all -- --check
