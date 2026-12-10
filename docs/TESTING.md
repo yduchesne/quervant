@@ -822,7 +822,7 @@ Real-boundary acceptance is `crates/quervant-distributed/tests/publication_etcd_
 bash tests/distributed/run-publication.sh
 ```
 
-The wrapper requires no arguments, Rust/Cargo 1.98.1 and Linux x86_64, installs the pinned official etcd v3.6.17 fixture into an owned temporary directory, exports `QUERVANT_D02_REAL_ETCD=1` and `QUERVANT_D03_REAL_ETCD=1`, resolves the pinned vendored `protoc` after `cargo fetch --locked`, and invokes `bash tests/rustfs/run-d04.sh --publication`. The RustFS runner retains its complete five-variable external-service contract (or its owned digest-pinned compose project), authenticated readiness, owned cleanup and existing modes. `--publication` runs the native target serially and propagates failure; a missing binary, partial environment, zero executable result or failed Cargo run is non-zero, never SKIP-success.
+The no-argument form is the mandatory combined entry point, and requires Rust/Cargo 1.98.1 and Linux x86_64. It installs the pinned official etcd v3.6.17 fixture into an owned temporary directory, exports `QUERVANT_D02_REAL_ETCD=1` and `QUERVANT_D03_REAL_ETCD=1`, resolves the pinned vendored `protoc` after `cargo fetch --locked`, and invokes `bash tests/rustfs/run-d04.sh --publication`. The optional `--integration-smoke` form uses the same service/toolchain checks and invokes `--publication-smoke`, which discovers every D04-I case and executes only R2. The RustFS runner retains its complete five-variable external-service contract (or its owned digest-pinned compose project), authenticated readiness, owned cleanup and existing modes. `--publication` runs the native target serially and propagates failure; a missing binary, partial environment, zero executable result or failed Cargo run is non-zero, never SKIP-success.
 
 The target reuses the D04-B test-only policy builder and signed `Http` helper by module path. It creates fresh owned bucket/user/policy names and secrets with OS randomness, combines the Authority policy statements for the exact catalog cluster/index and one or two shard ordinals, verifies the attachment, and proves a positive scoped read/create. Root credentials are fixture-only for provisioning, independent QPUB/ETag and raw-etcd observations, deliberate missing/corrupt state and owned cleanup. The production operation receives only a bucket-root `S3ObjectStore` with `conditional_versioned_update` explicitly qualified; the canonical key is absolute and no shard prefix is applied. A forwarding wrapper counts versioned reads, ordinary gets, puts, strict creates, CAS and deletes and can hold, park or alter an acknowledgment only around the real call. Its one-shot pre-create pause signals arrival and waits for a bounded release before forwarding, so a parked call is never counted as a provider submission.
 
@@ -979,3 +979,226 @@ The combined runner installs pinned etcd 3.6.17, resolves and checks the pinned 
 D04-G2 is not writer activation and not recovery. Local success qualifies the pinned single-instance RustFS fixture and the exercised deterministic fault switches only. It does not establish arbitrary S3 providers, multi-node RustFS, out-of-band pointer rollback resistance, compromised Authority credentials, D05 enrolment/activation, D04-H recovery barriers/state transitions or D14 retention/GC; a modelled `Recovering` pointer is test state, not a new recovery operation. The retain-all protection mode keeps every remote object, intent and history record. The affected-package coverage command remains `cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85`.
 
 D04-G1 is metadata-only. Local success qualifies the pinned single-instance RustFS fixture and the exercised two- and three-generation states only. It does not establish arbitrary S3 providers, multi-node RustFS, out-of-band pointer rollback resistance, compromised Authority credentials, authenticated G2 admission, independently verified D04-F dependencies, the one publication compare-and-swap, writer activation, recovery-gate evolution or destructive D14 retention/GC. The retain-all protection mode keeps every remote object, intent and history record. The affected-package coverage command remains `cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85`.
+
+## D04-I cross-component publication correctness
+
+D04-I qualifies the already delivered publication path across component
+boundaries. It adds test fixtures, integration scenarios, bounded deterministic
+model exploration and runner routing only; it changes no production publication
+semantics, activation, enrollment, ingestion, retention, restore or provider
+support.
+
+The test-only `PublicationFixture` now provisions separate scoped Authority,
+Writer and Reader identities from the existing D04-B `policy_document` and
+signed `Http` helper. Each policy attachment is independently verified before a
+denial is interpreted. A positive Writer create/read on the immutable data
+prefix is required, and the same Writer must fail to create
+`authority/CURRENT`. A positive Reader read of committed data is required, and
+the same Reader must fail to create immutable data. After real initialization
+the fixture also proves the occupied-pointer case it previously did not: with
+the identity policy re-verified and the Writer data path still working, one
+signed raw Writer `PUT` to `authority/CURRENT` carries the live quoted
+`If-Match` token and distinct bytes and must be denied directly by the provider
+(403 `AccessDenied`) with unchanged root bytes and ETag. A root conditional
+replacement of a separate disposable object with the same header shape must
+succeed, so a signing or header fault cannot satisfy the denial. That probe runs
+after `real_rig_with` installs an owner for the integrated R2–R6 cases and after
+R1 initializes shard zero's pointer; it never root-replaces `CURRENT`. Root
+credentials remain fixture-only for provisioning, independent observations,
+deliberate fault setup and owned cleanup. The integrated `RealRig` constructor
+uses one indexed-and-stored `body` text field with the `standard_folded`
+analyzer. Preparation uses the scoped Writer store, publication uses the scoped
+Authority store, and a fresh `ExternalGenerationReader` opens the selected
+committed generation through the scoped Reader store in empty per-reader
+workspaces. Existing numeric-schema
+R–cases and their behavior are retained.
+
+Crate-internal `publication_i_real_` cases run only through the combined runner.
+Each independently assembles expected QPUB/QINT/QHIS bytes and ETags from fixed
+test identities, actual prepared manifest bytes and the established RustCrypto
+`sha2` library; a matching upload or digest alone is never a durability oracle.
+
+- R1/I1: from unprovisioned state, interrupt provisioning after shard zero's
+  pointer/allocation/gate initialization, resume with a successor Coordinator,
+  and finish only after both shards have their exact initial QPUB, explicit
+  empty allocation and `NORMAL` generation-one gate. No grant or committed
+  document exists before Finish, and Finish does not rewrite shard zero's
+  confirmed bytes or ETag.
+- R2/I2: Writer A publishes `alpha`; A prepares a second candidate; Writer B is
+  installed from a newly allocated higher-epoch grant and reopens the exact
+  committed generation. A's stale incarnation and stale grant are refused before
+  provider mutation, B publishes `beta`, the complete generation-one descriptor
+  is preserved, and old/fresh readers see exactly `alpha` and `alpha,beta`.
+- R3/I3: two distinct real successors are prepared from one base, the forwarded
+  CAS is parked at the one-shot boundary, and both legal orderings (owner change
+  before the old CAS, and competing publication at the same base) are exercised.
+  Exactly one candidate wins, candidate keys and loser data remain distinct and
+  unchanged, the loser never submits a refreshed second CAS, and a fresh reader
+  sees only the winner.
+- R4/I4: one forwarded CAS applies while both its acknowledgment and the
+  single post-CAS proof read fail, so the call returns `Err(OutcomeUnknown)`
+  rather than a premature confirmation. Independent root reads prove the exact
+  generation-one QINT and QPUB and a changed pointer ETag with no predecessor
+  QHIS. A successor Coordinator then publishes generation two from that exact
+  base; both intents, the first QHIS, the second QPUB, changing ETags, one
+  winner and the old/fresh readers (`alpha`; `alpha,beta`; absent `gamma`) are
+  asserted. Only afterwards is the original persisted intent reconciled, and
+  only as `CommittedHistorical`, with byte-identical QPUB/QINT/QHIS, an
+  unchanged pointer ETag, zero reconciliation mutations and an unchanged raw
+  etcd image. A nonapplied unknown submission, a wrong-owner caller, missing
+  history and corrupt history remain exercised. Expected QINT/QHIS/QPUB bytes
+  are always assembled independently, and no false confirmation occurs.
+- R5/I5: a durable recovery operation is interrupted around the cross-store
+  boundary, Coordinator leadership is lost and a successor is elected. Failover
+  may change only `/quervant/v1/control/` records; the recovery gate, allocation,
+  pointer revision and committed documents remain exact, and the successor
+  resumes the same operation identity to one logical completion. The successor
+  additionally receives the *earlier* valid operation while the later
+  operation's `FENCING` gate is durable: the production gate comparison returns
+  typed `OperationConflict` with zero forwarded provider CAS, no other provider
+  mutation, byte/ETag-identical root `QPUB`, and byte/version-identical gate and
+  allocation records and unchanged etcd image, after which the successor still
+  resumes the matching operation. That is the durable-gate guard; the pure
+  `PublicationPointer` operation guard is a separate control.
+- R6/I6: the recovery barrier is exercised with the publication CAS both before
+  and after the Begin barrier. Ordinary grant/install/publication is refused
+  while closed, a lost Begin acknowledgment reopens only after post-barrier core
+  verification and allocation reset, a stale high-epoch old-generation grant is
+  refused, and a valid new-generation writer publishes the checked successor.
+  Exact document sets are asserted after each barrier; sleeps are never the
+  outcome oracle.
+
+The bounded deterministic `publication_i_model_` suite is branch-local. Every
+explored branch replays its own durable bytes from one of two captured base
+catalogs (desired writer incarnation one and two) into a private
+`FakeConnector`/MVCC model, elects its own coordinator, and seeds the exact
+`QPUB`, durable recovery gate and grant allocation of that branch. No branch
+borrows a grant, a pointer or mutable control state from another branch. The
+suite drives the real `CoordinatorDriver::allocate_writer_grant` and
+`CoordinatorDriver::install_owner` operations and the actual four
+`PublicationPointer` transitions. `Allocate` decodes the durable `grant_key`
+record and compares recovery generation, epoch, grant identity, writer node,
+incarnation, assignment revision, frozen schema/routing binding and MVCC
+version; a new grant advances the allocation exactly once with one grant
+transaction, and an exact replay returns the same record with no transaction
+and no version change. A real writer restart must change the desired
+incarnation before the next grant carries it. It explores one shard, two writer
+identities, at most two committed generations, at most two recovery
+generations, at most two owner epochs per generation, traces of at most eight
+transitions and a fixed event order. States are deduplicated by the complete
+canonical state: pointer bytes, durable allocation and gate bytes, desired
+writer and leader state, every unresolved withheld installation acknowledgment
+as a bounded collection keyed by exact successor revision, the exact
+QINT/QHIS identities, outstanding attempts per writer identity,
+acknowledgments and confirmation state. The model asserts I2–I6,
+revision/generation monotonicity and committed-descriptor preservation after
+every explored step, wraps both event execution and post-step assertions in
+shortest-trace/state diagnostics, and still requires effect and non-effect
+assertions for rejected or withheld events.
+
+Leadership is exercised rather than counted. A branch at the successor leader
+replays its own election of Coordinator 1, expires that exact observed fake
+lease with the shared MVCC `Model::expire`, and elects Coordinator 2 at a
+higher term over the same connector. Failover requires a live exact grant
+replay first, then the superseded Coordinator 1 submits the same valid grant
+operation and must return the typed `ControlError::NotLeader` with no grant
+transaction, unchanged `QPUB` bytes and provider token, unchanged allocation
+and gate bytes and versions, and an unchanged raw etcd image; the successor
+then replays the durable grant with no transaction and can allocate the
+restarted writer's new grant. An unchanged owner replay is a separate witness:
+it submits zero CAS, advances no revision or provider token, and never marks a
+takeover or lost installation acknowledgment. A changed installation while a
+publication is outstanding, after a committed publication, or with a withheld
+acknowledgment is marked only when the installed owner actually differs, one
+CAS was submitted and exactly one revision advanced. The withheld
+acknowledgment records the exact grant, intended owner and complete successor
+pointer in a bounded collection keyed by that successor pointer revision: a
+second changed-owner lost acknowledgment is an independent record and never
+overwrites the first unresolved one. A bounded observation performs exactly one
+real versioned authority read and removes only its unique exact match, so an
+earlier pending installation survives a later owner's observation and an
+unmatched observation resolves nothing, with zero writes and unchanged pointer,
+gate and allocation on either path. A later different owner is therefore never
+treated as a historical installation receipt.
+
+Positive controls reach both legal CAS serialization orders, a current and a
+historical confirmation, a completed recovery, a re-verified already-confirmed
+attempt, and a lost-acknowledgment generation-one attempt that stays pending
+across a successor's publication and then confirms from the exact QHIS. A
+focused four-event trace also continues from the durable `FENCING`
+interruption point: `BeginRecovery` accepts an already-durable matching
+gate without rewriting its bytes or the allocation, advances exactly one
+pointer revision, clears the owner and retains the exact operation before
+`VerifyPostBarrier` and `FinishRecovery` reopen admission and reset the target
+domain; a direct `Begin` from `NORMAL` remains valid and produces the identical
+successor. Negative controls reach a durably `FENCING` gate with an unchanged
+`NORMAL` pointer that rejects the owning allocation and installation
+operations with typed `InvalidAuthority` (each paired with an identical
+`NORMAL`-gate success), the pure `PublicationPointer` operation guard rejecting
+a foreign operation identity while the durable gate still names the correct one
+(`OperationMismatch` with unchanged pointer and gate; the durable-gate comparison
+itself is exercised by real R5), a
+recovering pointer that rejects installation and publication with
+`InvalidState`, an actually allocated generation-one high-epoch grant that
+reaches `RecoveryMismatch`, a wrong owner (`OwnerMismatch`), a mismatched
+finish (`RecoveryMismatch`), and withheld installation/publication that would
+have been `Changed` but mutate nothing. Reconciliation invokes the production
+read-only `reconcile_attempt` over a branch store seeded with the canonical
+QINT/QHIS records, requires zero writes and byte-identical authority, and
+compares the typed outcome with the independently derived durable fact: only
+an exact current or historical result confirms, an unresolved attempt stays
+outstanding and unconfirmed, and a different winner or fenced token is a
+definitive nonconfirmation. A required later-generation history whose
+canonical image is missing returns `MissingMetadata` and a corrupt-magic image
+returns `CorruptRecord`; both are fail-closed `ProofUnavailable` facts that
+leave that same applied attempt outstanding, unconfirmed and not definitively
+rejected. Restoration is performed *from each returned faulted successor*: on a
+clone of each, clearing only the disposable proof fault must expose bytes equal
+to the canonical generation-one QHIS encoding with the same attempt still
+pending immediately before the transition, and reconciliation then yields
+`CommittedHistorical`, removes only that exact outstanding attempt, records
+exactly one new confirmation, no unconfirmed entry and no store write. Retaining
+either fault keeps its original typed error and the pending attempt, and a
+pristine-predecessor shortcut or lost pending state fails a visible
+pre-transition assertion. The single reconciliation update boundary classifies
+the complete typed result, including the exact conflict winner, before *any*
+canonical state or witness change, and the explored `Reconcile` event performs
+no collection mutation beforehand. The no-false-confirmation control injects a
+test-local wrong `CommittedCurrent` verdict and a `Conflict` naming a descriptor
+other than the independently stored winner into that same boundary and requires
+rejection before any confirmation, outstanding removal, nonconfirmation or
+witness change, while actual unknown, current, historical, conflict and
+rejected outcomes retain their distinct effects; production code and protected
+evidence are not modified for it.
+
+Routing:
+
+```sh
+# Mandatory combined runner: inherited publication/recovery plus D04-I R1–R6.
+bash tests/distributed/run-publication.sh
+
+# Optional incremental real-boundary feedback: only D04-I R2.
+bash tests/distributed/run-publication.sh --integration-smoke
+
+# Focused in-crate model suite.
+cargo fetch --locked
+PROTOC="$(python3 tests/etcd/protoc-path.py)"; export PROTOC
+cargo test --locked -p quervant-distributed --lib publication_i_model_ -- --test-threads=1
+```
+
+The combined runner retains Rust/Cargo 1.98.1, Linux x86_64, the pinned etcd
+3.6.17 owned fixture, the pinned vendored `libprotoc 31.1`, the all-or-none
+five-variable `QUERVANT_RUSTFS_*` contract (or the owned digest-pinned compose
+project), fail-closed discovery of every named case, serial execution, owned
+cleanup and non-zero propagation. The full run executes the existing D04-P2/D/E
+target, the D04-G2 lib cases and then the D04-I lib cases; the smoke mode verifies
+every named D04-I case is discoverable and runs only the exact R2 test. The
+existing `rustfs` CI job still invokes the combined runner once for FULL; no new
+job, PR-branch push trigger or required-status change is introduced.
+
+Limits: the real cases qualify the pinned single-instance RustFS fixture and the
+exercised three-member etcd topology only. The deterministic model supplements
+those checks; it is not a proof about arbitrary S3 providers, multi-node RustFS,
+out-of-band rollback, D05 activation or D14 retention/GC/restore. Those residual
+risks retain their existing owners and gates. D04 is not marked complete by this
+work.

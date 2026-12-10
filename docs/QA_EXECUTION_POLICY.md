@@ -21,7 +21,7 @@ The job roster and order are exactly:
 | `scope` | Always | Classifier, deterministic QA tests, whitespace and documentation-link checks |
 | `workspace` | `RPC`, `BENCHMARK`, `FULL` | Broad workspace tests, Clippy, docs and coverage |
 | `etcd-catalog` | `RPC`, `FULL` | Real authenticated etcd v3.6.17 D02 single-member catalog acceptance, D03 three-member coordinator acceptance, D04-P1 three-member provisioning acceptance and D04-D writer-grant allocation acceptance (`tests/etcd/run.sh`; four serial native-Rust suites with independent fixture assertions and Cargo exit status) |
-| `rustfs` | `FULL` only | Existing real-RustFS acceptance roster plus the D04-P2/D04-D/D04-E combined owned-etcd + RustFS runner covering publication initialization, cross-store grant allocation and operational owner installation (`tests/distributed/run-publication.sh`) |
+| `rustfs` | `FULL` only | Existing real-RustFS acceptance roster plus the D04-P2/D04-D/D04-E combined owned-etcd + RustFS runner covering publication initialization, cross-store grant allocation, operational owner installation and the D04-I cross-component publication cases (`tests/distributed/run-publication.sh`) |
 | `benchmark-adapter-contract` | `BENCHMARK`, `FULL` | Existing adapter unit tests and Lucene compile |
 | `python-benchmark-framework` | `BENCHMARK`, `FULL` | Existing Python benchmark suite, once under coverage |
 | `rust` | Always evaluated | Required aggregator; no product test commands |
@@ -104,7 +104,7 @@ The `workspace` and `etcd-catalog` jobs each resolve the pinned vendored `protoc
 | Same-profile JSON export (no tests re-run) | `cargo llvm-cov report --workspace --locked --json --summary-only --output-path "$RUNNER_TEMP/quervant-coverage.json"` |
 | Distributed floor from that export | `python3 tests/qa/check_coverage.py --root "$PWD" --report "$RUNNER_TEMP/quervant-coverage.json" --package quervant-distributed` |
 | Real etcd catalog, coordinator, provisioning and grant-allocation integration | `bash tests/etcd/run.sh` (pinned official etcd v3.6.17; D02 single-member mTLS + RBAC, then D03 authenticated three-member scenarios, then D04-P1 three-member provisioning acceptance, then D04-D writer-grant allocation; all four serial suites use native fixture assertions and Cargo exit status) |
-| Combined D04-P2 authority initialization, D04-D cross-store grant allocation and D04-E owner installation | `bash tests/distributed/run-publication.sh` (owned three-member etcd plus the existing owned-or-external pinned RustFS contract; one serial native-Rust `publication_etcd_rustfs` target covering initialization, cross-store grant allocation and owner installation) |
+| Combined D04-P2 authority initialization, D04-D cross-store grant allocation, D04-E owner installation and D04-I cross-component publication | `bash tests/distributed/run-publication.sh` (owned three-member etcd plus the existing owned-or-external pinned RustFS contract; serial `publication_etcd_rustfs`, D04-G2 and D04-I lib targets) |
 
 `cargo llvm-cov report` only reads existing profiles; build-only flags such as `--all-features` are invalid for it and are not passed. The coverage tool's normal file exclusions are retained; this policy adds no exclusion regex. `check_coverage.py` uses integer LLVM line counts, rejects zero denominators, duplicate or untracked package files, sibling prefixes and traversal, and requires covered `src/` rows. It aggregates Distributed by covered/total lines, not by averaging file percentages.
 
@@ -217,3 +217,78 @@ PRE-D04-TEST replaces the D02/D03 log-validation gates with direct Rust assertio
 Full standard CI runs on a frozen release candidate and whenever owning safety plans require it (especially D04/D14/D15). D15 also requires real multi-node etcd/RustFS, correctness and failure matrices. The weekly schedule is regression surveillance, not release acceptance or a waiver. Explicit full comparative correctness, controlled real AWS and qualified performance evidence remain separately required where prescribed. Preserve all existing floors, provider qualification, adversarial oracles and historical results. No dependency or product behavior change is implied.
 
 D04 and later plans must extend the router and applicable test suites before a new catalog, etcd, publication, writer, reader, query or stream boundary becomes executable; the RPC path exception belongs to the initial D01 boundary, not to future distributed work. Likewise, inspect real dependencies before allowing any skip when a docs or benchmark path becomes an executable input.
+
+## D04-I cross-component publication qualification
+
+D04-I qualifies the delivered publication path across the Authority, Writer,
+Reader, Coordinator, etcd and RustFS boundaries. It adds test fixtures,
+integrated real-boundary cases, bounded deterministic model exploration and
+runner routing only; it changes no publication/recovery semantics, activation,
+enrollment, ingestion, retention, restore or provider support.
+
+| Evidence | Command |
+|---|---|
+| In-crate branch-local deterministic I2–I6 exploration, real allocation/installation/reconciliation operations, positive/negative guard controls and no-false-confirmation control | `cargo test --locked -p quervant-distributed --lib publication_i_model_ -- --test-threads=1` |
+| Real etcd + pinned RustFS D04-I R1–R6 plus inherited D04-P2/D/E and D04-G2 cases | `bash tests/distributed/run-publication.sh` |
+| Optional D04-I R2 incremental real-boundary smoke through the same service/toolchain setup | `bash tests/distributed/run-publication.sh --integration-smoke` |
+| Affected-package coverage | `cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85` |
+
+The combined runner remains the single `rustfs` FULL invocation and keeps its
+pinned etcd 3.6.17, Rust/Cargo 1.98.1, Linux x86_64, pinned vendored
+`libprotoc 31.1`, all-or-none five-variable `QUERVANT_RUSTFS_*` (or owned
+digest-pinned compose) contract, fail-closed named-case discovery, serial
+execution, owned cleanup and non-zero failure propagation. The no-argument form
+executes the inherited publication/recovery targets and then the D04-I
+`publication_i_real_` cases. `--integration-smoke` verifies discovery of every
+named D04-I case and executes only the exact R2 case. `tests/qa/test_workflow.py`
+asserts both selections, argument rejection, missing-case failure and non-zero
+Cargo propagation while preserving every prior target. No CI trigger, job or
+required status is added.
+
+The real fixture now provisions separately scoped Authority, Writer and Reader
+identities, verifies each policy attachment before interpreting a denial, proves
+Writer create/read on immutable data and denial on `authority/CURRENT`, and
+proves Reader committed-data reads and denial on writes. After real
+initialization it additionally proves the occupied-pointer authorization case:
+with the policy attachment and Writer data path re-verified, a signed raw Writer
+`PUT` to the initialized `authority/CURRENT` with the live quoted `If-Match`
+token must be denied directly (403 `AccessDenied`) with unchanged root bytes and
+ETag, while a root conditional replacement of a separate disposable object with
+the same header shape succeeds. Integrated cases use one indexed-and-stored text
+field, prepare through the scoped Writer, publish through the scoped Authority,
+and independently materialize through the scoped Reader. Root credentials remain
+fixture-only for provisioning, independent observation, deliberate fault setup
+and owned cleanup.
+
+The deterministic model is branch-local: each explored branch replays its own
+durable `QPUB`, gate and allocation bytes into a private MVCC model and qualified
+fake object store and drives the real grant, installation and read-only
+reconciliation operations. Leadership has an operational effect: the model
+expires the observed fake leader lease, elects a successor coordinator at a
+higher term and requires the superseded coordinator's still-valid grant
+operation to return the exact typed `NotLeader` with unchanged authority and
+zero grant/provider mutation, after which the successor replays the durable
+grant. Multiple withheld installation acknowledgments are kept as independent
+records keyed by their exact successor revision; each resolves only through its
+own real versioned authority read, so a second changed-owner lost
+acknowledgment never overwrites the first and a later owner never resolves an
+earlier installation. `BeginRecovery` continues from an already-durable
+matching `FENCING` gate without rewriting it; the pure pointer operation guard
+and the production durable-gate comparison are exercised as separate controls,
+the latter in real R5 with a typed `OperationConflict`, zero forwarded CAS and
+unchanged `QPUB`/gate/allocation bytes and versions. A required historical QHIS
+that is missing or corrupt is a fail-closed `MissingMetadata`/`CorruptRecord`
+classification that leaves the same applied attempt outstanding, and restoring
+the exact proof in each returned faulted successor then reconciles that attempt
+historically. Reconciliation classifies the complete typed result, including
+the exact conflict winner, before any state or witness update. Its R4
+counterpart keeps an applied lost-acknowledgment attempt unresolved across a
+successor publication and only then confirms it from the exact QHIS; the real R4
+case now reproduces that ordering with the provider fault switches,
+root-observed bytes/ETags, both readers and an unchanged etcd image.
+
+This evidence qualifies the pinned single-instance RustFS configuration and
+exercised etcd topology only. The deterministic model is a bounded supplement,
+not a proof about arbitrary S3 providers, multi-node RustFS, out-of-band
+rollback, D05 activation or D14 retention/GC/restore. Those residual risks keep
+their existing owners and gates, and D04 is not marked complete.

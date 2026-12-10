@@ -1263,6 +1263,19 @@ async fn publication_g2_t2_denied_callers_read_no_authority_metadata() {
         &successor,
         0xa4,
     );
+    // This case qualifies caller denial, not leader-lease expiry. One real
+    // active tick refreshes the local bounded leader proof so a slow or
+    // contended instrumented run cannot turn the intended caller rejection
+    // into a lease-expiry `NotLeader`. The independent baselines are taken
+    // after the refresh, and every denial assertion below is unchanged.
+    let renewed = rig.coord.tick().await.expect("the fixture leader renews");
+    assert!(
+        matches!(
+            renewed,
+            CoordinatorTick::Stable { .. } | CoordinatorTick::Changed { .. }
+        ),
+        "a live leader renewal is neither a standby nor a fresh election: {renewed:?}"
+    );
     let pointer_before = rig.pointer_bytes();
     let etcd_before = rig.etcd_image();
 

@@ -8,12 +8,28 @@
 # cluster. A missing prerequisite, partial environment or failed Cargo result is
 # a non-zero failure, never a SKIP-success.
 #
-# Usage: tests/distributed/run-publication.sh  (no arguments)
+# Usage:
+#   tests/distributed/run-publication.sh
+#   tests/distributed/run-publication.sh --integration-smoke
+#
+# The no-argument form is the mandatory combined runner. The optional
+# `--integration-smoke` form uses the same owned-service and toolchain setup but
+# selects only the D04-I R2 real-boundary case.
 set -euo pipefail
 
-if [ "$#" -ne 0 ]; then
-  printf 'run-publication.sh takes no arguments\n' >&2
+if [ "$#" -gt 1 ]; then
+  printf 'usage: run-publication.sh [--integration-smoke]\n' >&2
   exit 2
+fi
+mode="full"
+if [ "$#" -eq 1 ]; then
+  case "$1" in
+    --integration-smoke) mode="integration-smoke" ;;
+    *)
+      printf 'usage: run-publication.sh [--integration-smoke]\n' >&2
+      exit 2
+      ;;
+  esac
 fi
 
 case "$(rustc --version)" in
@@ -85,7 +101,11 @@ export RUST_MIN_STACK="${RUST_MIN_STACK:-33554432}"
 echo "== etcd version =="
 "$etcd_bin" --version
 
-echo "== D04-P2 publication initialization (owned etcd + RustFS) =="
-bash tests/rustfs/run-d04.sh --publication
-
-echo "D04-P2 combined publication acceptance passed"
+echo "== D04-P2/D04-I publication initialization (owned etcd + RustFS) =="
+if [ "$mode" = "integration-smoke" ]; then
+  bash tests/rustfs/run-d04.sh --publication-smoke
+  echo "D04-I integration smoke passed"
+else
+  bash tests/rustfs/run-d04.sh --publication
+  echo "D04-P2/D04-I combined publication acceptance passed"
+fi
