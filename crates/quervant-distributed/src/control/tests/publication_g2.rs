@@ -3760,78 +3760,125 @@ async fn post_barrier_fault_case(name: &str, fault: PostBarrierFault) {
     );
     let committed = rig.pointer().committed().expect("committed generation");
     assert_eq!(committed.generation().get(), 2);
-    let (key, corrupt) = match fault {
-        PostBarrierFault::MissingManifest | PostBarrierFault::CorruptManifest => (
+    let (key, corrupt, expected) = match fault {
+        PostBarrierFault::MissingManifest => (
             crate::publication::manifest_key(shard, committed.generation(), committed.manifest())
                 .unwrap(),
-            matches!(fault, PostBarrierFault::CorruptManifest),
+            false,
+            ControlError::InvalidAuthority,
         ),
-        PostBarrierFault::MissingIntent | PostBarrierFault::CorruptIntent => (
+        PostBarrierFault::CorruptManifest => (
+            crate::publication::manifest_key(shard, committed.generation(), committed.manifest())
+                .unwrap(),
+            true,
+            ControlError::InvalidAuthority,
+        ),
+        PostBarrierFault::MissingIntent => (
             intent_key(shard, committed.generation(), committed.publication_id()).unwrap(),
-            matches!(fault, PostBarrierFault::CorruptIntent),
+            false,
+            ControlError::MissingAuthority,
         ),
-        PostBarrierFault::MissingHistory | PostBarrierFault::CorruptHistory => (
+        PostBarrierFault::CorruptIntent => (
+            intent_key(shard, committed.generation(), committed.publication_id()).unwrap(),
+            true,
+            ControlError::InvalidAuthority,
+        ),
+        PostBarrierFault::MissingHistory => (
             history_key(shard, generation(1)).unwrap(),
-            matches!(fault, PostBarrierFault::CorruptHistory),
+            false,
+            ControlError::MissingAuthority,
+        ),
+        PostBarrierFault::CorruptHistory => (
+            history_key(shard, generation(1)).unwrap(),
+            true,
+            ControlError::InvalidAuthority,
         ),
     };
     let original = rig
         .object(&key)
         .expect("dependency exists before the barrier");
 
-    let (arrived, release) = rig.objects.arm_pre_cas();
-    let authorization = Rig::authority();
-    let verifier = rig.verifier.clone();
-    let objects = Arc::clone(&rig.objects);
-    let raw = Arc::clone(&rig.raw);
-    let model = Arc::clone(&rig.model);
-    let recovery_key = rig.recovery_key();
-    let mut parked = Box::pin(rig.coord.recover_generation(
-        &authorization,
-        shard,
-        operation,
-        &verifier,
-        Arc::clone(&objects),
-    ));
-    tokio::select! {
-        result = &mut parked => panic!("completed before the Begin CAS boundary: {result:?}"),
-        arrived = arrived => arrived.expect("pre-Begin-CAS arrival"),
-    }
-    // The matching Begin barrier is applied only after the fault is injected,
-    // so every negative reaches post-barrier verification.
-    if corrupt {
-        raw.insert_raw(&key, b"corrupted-dependency");
-    } else {
-        raw.delete(&key).await.unwrap();
-    }
-    release.send(()).expect("release Begin CAS");
-    let result = parked.await;
-    assert!(
-        result.is_err(),
-        "{fault:?} must block reconciliation, got {result:?}"
-    );
-    let closed = model
-        .lock()
-        .unwrap()
-        .current(&recovery_key)
-        .map(|record| crate::catalog::codec::RecoveryControl::decode(&record.value).unwrap())
-        .expect("durable FENCING gate");
+    // Phase one: apply exactly one Begin barrier against intact dependencies and
+    // lose only its immediate confirmation. A failure before the barrier can no
+    // longer masquerade as post-barrier acceptance because the raw pointer and
+    // etcd state are observed independently afterwards.
+    rig.objects.reset();
+    rig.objects.fail_read_after_next_cas();
     assert_eq!(
-        closed.phase,
-        crate::catalog::codec::PHASE_FENCING,
-        "{fault:?} never resets the gate"
+        rig.recover(operation).await.unwrap_err(),
+        ControlError::AmbiguousWrite,
+        "{fault:?} first applies Begin and then loses its confirmation"
     );
     assert_eq!(
-        rig.allocation().unwrap().recovery_generation,
+        rig.objects.counts().1,
         1,
-        "{fault:?} never resets the allocation domain"
+        "{fault:?} forwards exactly one Begin CAS"
     );
-    assert_eq!(rig.pointer().state(), PointerState::Recovering);
-    assert_eq!(rig.pointer().recovery_generation(), recovery(2));
+    let recovering = rig.pointer();
+    assert_eq!(recovering.state(), PointerState::Recovering);
+    assert_eq!(recovering.recovery_generation(), recovery(2));
+    assert_eq!(recovering.recovery_operation(), Some(operation));
+    assert_eq!(recovering.owner(), None);
+    assert_eq!(recovering.committed(), Some(committed));
+    let recovering_bytes = rig.pointer_bytes();
+    let closed = rig.gate().expect("durable FENCING gate");
+    assert_eq!(closed.phase, crate::catalog::codec::PHASE_FENCING);
+    assert_eq!(closed.operation(), Some(*operation.as_bytes()));
+    let source_allocation = rig.allocation().expect("source allocation");
+    assert_eq!(source_allocation.recovery_generation, 1);
+    assert!(!source_allocation.is_empty());
+
+    // A successor observes the closed gate. The raw etcd image and provider
+    // counters are baselines for proving the fault path writes nothing.
+    rig.elect(2).await;
+    let image = rig.etcd_image();
+    let txns = rig.connector.recovery_txn_calls();
+    rig.objects.reset();
+
+    if corrupt {
+        rig.seed_object(&key, b"corrupted-dependency");
+    } else {
+        rig.remove_object(&key).await;
+    }
+    assert_eq!(
+        rig.recover(operation).await.unwrap_err(),
+        expected,
+        "{fault:?} must fail at the post-barrier dependency read"
+    );
+    assert!(
+        rig.objects
+            .get_keys()
+            .iter()
+            .any(|read| read == key.as_str()),
+        "{fault:?} must read the exact targeted dependency {}",
+        key.as_str()
+    );
+    assert_eq!(
+        rig.etcd_image(),
+        image,
+        "{fault:?} must not write the durable gate or allocation"
+    );
+    assert_eq!(
+        rig.connector.recovery_txn_calls(),
+        txns,
+        "{fault:?} submits no Reconcile, Finishing or Reopen transaction"
+    );
+    assert_eq!(
+        rig.objects.mutations(),
+        (0, 0, 0),
+        "{fault:?} mutates no provider object"
+    );
+    assert_eq!(
+        rig.pointer_bytes(),
+        recovering_bytes,
+        "{fault:?} leaves the RECOVERING pointer byte-identical"
+    );
+    let gate = rig.gate().expect("FENCING gate");
+    assert_eq!(gate.phase, crate::catalog::codec::PHASE_FENCING);
+    assert_eq!(rig.allocation(), Some(source_allocation));
 
     // Restoring the exact dependency lets the same operation resume.
     rig.seed_object(&key, &original);
-    rig.elect(2).await;
     assert_eq!(
         rig.recover(operation).await.unwrap(),
         crate::control::RecoveryOutcome::Reopened,
@@ -3854,6 +3901,144 @@ async fn recovery_h20_post_barrier_dependency_faults_never_reset_and_resume() {
         ("rec-h20f", PostBarrierFault::CorruptHistory),
     ] {
         post_barrier_fault_case(name, fault).await;
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ReconcilingPointerFault {
+    Missing,
+    Corrupt,
+    Normal,
+    WrongGeneration,
+}
+
+async fn reconciling_pointer_fault_case(name: &str, fault: ReconcilingPointerFault) {
+    let shard = shard();
+    let operation = recovery_pair_operation(1);
+    let pointer_key = pointer_key(shard).expect("canonical pointer key");
+    let mut rig = Rig::ready(name).await;
+    seed_recovery_phase(
+        &rig,
+        operation,
+        crate::catalog::codec::PHASE_RECONCILING,
+        PointerState::Recovering,
+    );
+    let authority_bytes = rig.pointer_bytes();
+    let target_allocation = rig.allocation().expect("empty target allocation");
+    let image = rig.etcd_image();
+    let txns = rig.connector.recovery_txn_calls();
+    rig.objects.reset();
+
+    let expected = match fault {
+        ReconcilingPointerFault::Missing => ControlError::MissingAuthority,
+        ReconcilingPointerFault::Corrupt
+        | ReconcilingPointerFault::Normal
+        | ReconcilingPointerFault::WrongGeneration => ControlError::InvalidAuthority,
+    };
+    let observed_pointer = match fault {
+        ReconcilingPointerFault::Missing => {
+            rig.remove_object(&pointer_key).await;
+            None
+        }
+        ReconcilingPointerFault::Corrupt => {
+            let bytes = b"corrupted-authority".to_vec();
+            rig.seed_object(&pointer_key, &bytes);
+            Some(bytes)
+        }
+        ReconcilingPointerFault::Normal => {
+            let pointer = rig.pointer();
+            rig.seed_pointer(&changed(pointer.finish_recovery(
+                pointer.revision(),
+                shard,
+                operation,
+            )));
+            Some(rig.pointer_bytes())
+        }
+        ReconcilingPointerFault::WrongGeneration => {
+            let pointer = rig.pointer();
+            let finished = changed(pointer.finish_recovery(pointer.revision(), shard, operation));
+            let other = recovery_pair_operation(2);
+            let wrong =
+                changed(finished.begin_recovery(finished.revision(), shard, recovery(2), other));
+            rig.seed_pointer(&wrong);
+            Some(rig.pointer_bytes())
+        }
+    };
+
+    assert_eq!(
+        rig.recover(operation).await.unwrap_err(),
+        expected,
+        "{fault:?} must refuse before the Finishing transaction"
+    );
+    assert_eq!(
+        rig.object(&pointer_key),
+        observed_pointer,
+        "{fault:?} leaves the observed pointer byte-identical"
+    );
+    assert_eq!(
+        rig.etcd_image(),
+        image,
+        "{fault:?} must not write the RECONCILING gate or target allocation"
+    );
+    assert_eq!(
+        rig.connector.recovery_txn_calls(),
+        txns,
+        "{fault:?} submits no Finishing transaction"
+    );
+    assert_eq!(
+        rig.objects.mutations(),
+        (0, 0, 0),
+        "{fault:?} mutates no provider object"
+    );
+    let gate = rig.gate().expect("durable RECONCILING gate");
+    assert_eq!(gate.phase, crate::catalog::codec::PHASE_RECONCILING);
+    assert_eq!(gate.operation(), Some(*operation.as_bytes()));
+    assert_eq!(rig.allocation(), Some(target_allocation));
+
+    // Restoring the exact authoritative RECOVERING QPUB lets a successor
+    // resume the same operation from the untouched RECONCILING gate.
+    rig.seed_object(&pointer_key, &authority_bytes);
+    rig.elect(2).await;
+    assert_eq!(
+        rig.recover(operation).await.unwrap(),
+        crate::control::RecoveryOutcome::Reopened,
+        "{fault:?} resumes after restoring the exact pointer"
+    );
+    assert_eq!(
+        rig.gate().unwrap().phase,
+        crate::catalog::codec::PHASE_NORMAL
+    );
+    assert_eq!(rig.pointer().recovery_generation(), recovery(2));
+    assert!(rig.allocation().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn recovery_h22_reconciling_requires_exact_recovering_authority_before_finishing() {
+    // Positive control: the matching RECOVERING QPUB advances.
+    let operation = recovery_pair_operation(1);
+    let mut rig = Rig::ready("rec-h22-control").await;
+    seed_recovery_phase(
+        &rig,
+        operation,
+        crate::catalog::codec::PHASE_RECONCILING,
+        PointerState::Recovering,
+    );
+    assert_eq!(
+        rig.recover(operation).await.unwrap(),
+        crate::control::RecoveryOutcome::Reopened
+    );
+    assert_eq!(
+        rig.gate().unwrap().phase,
+        crate::catalog::codec::PHASE_NORMAL
+    );
+
+    for (name, fault) in [
+        ("rec-h22a", ReconcilingPointerFault::Missing),
+        ("rec-h22b", ReconcilingPointerFault::Corrupt),
+        ("rec-h22c", ReconcilingPointerFault::Normal),
+        ("rec-h22d", ReconcilingPointerFault::WrongGeneration),
+    ] {
+        reconciling_pointer_fault_case(name, fault).await;
     }
 }
 

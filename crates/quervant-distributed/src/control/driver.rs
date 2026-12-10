@@ -2925,6 +2925,23 @@ impl<C: Connector> CoordinatorDriver<C> {
                     {
                         return Err(ControlError::InvalidAuthority);
                     }
+                    // Recovery ordering step 4: the authoritative RECOVERING
+                    // barrier must still bind this exact operation before the
+                    // FINISHING phase is recorded. The etcd gate and allocation
+                    // alone cannot establish ObjectStore state, so no Finishing
+                    // transaction is submitted on a missing, corrupt or
+                    // differently bound pointer.
+                    let observed = read_authority_observation(objects.as_ref(), shard, bound)
+                        .await
+                        .map_err(map_recovery_metadata)?;
+                    let pointer = observed.pointer();
+                    if pointer.state() != PointerState::Recovering
+                        || pointer.recovery_generation() != operation.target()
+                        || pointer.recovery_operation() != Some(operation)
+                        || pointer.owner().is_some()
+                    {
+                        return Err(ControlError::InvalidAuthority);
+                    }
                     let finishing =
                         RecoveryControl::operational(shard, PHASE_FINISHING, *operation.as_bytes())
                             .map_err(map_recovery_encode)?;
