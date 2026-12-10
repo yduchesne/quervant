@@ -871,7 +871,7 @@ async fn g5_generation_and_owner_consistency_is_enforced() {
     assert_eq!(fixture.revision(), revision);
     assert_eq!(fixture.grant_transactions(), 0);
 
-    // A future pointer generation is not admissible before D04-H.
+    // A closed `RECOVERING` pointer is inadmissible for ordinary allocation.
     let mut fixture = Fixture::ready(1).await;
     let shard = fixture.shard(0);
     let operation = RecoveryOperationId::from_source(RecoveryGeneration::new(1).unwrap()).unwrap();
@@ -1375,7 +1375,8 @@ fn next_owner_pointer(
     ))
 }
 
-/// One pointer in the generation-1 `RECOVERING` state.
+/// One generation-2 `RECOVERING` pointer produced by beginning recovery from
+/// the initial generation-1 pointer.
 fn recovering_pointer(shard: LogicalShardId) -> PublicationPointer {
     let operation = RecoveryOperationId::from_source(generation_one()).unwrap();
     changed(PublicationPointer::initial(shard).begin_recovery(
@@ -1964,7 +1965,7 @@ async fn installation_t4_invalid_authority_and_gates_never_write() {
         .put_at(at, gate, raw_recovery(fixture.shard(0), 2, 1, 0), 0);
     assert_installation_rejects(&mut fixture, grant_id, ControlError::CorruptMetadata).await;
 
-    // A closed recovery-barrier pointer is inadmissible before D04-H.
+    // A closed `RECOVERING` pointer is inadmissible for ordinary installation.
     let mut fixture = Fixture::ready(1).await;
     let shard = fixture.shard(0);
     let operation = RecoveryOperationId::from_source(generation_one()).unwrap();
@@ -1983,7 +1984,8 @@ async fn installation_t4_invalid_authority_and_gates_never_write() {
     fixture.seed_pointer_bytes(0, &closed);
     assert_installation_rejects(&mut fixture, grant_id, ControlError::InvalidAuthority).await;
 
-    // A future recovery generation is rejected until D04-H arrives.
+    // A generation-2 NORMAL pointer paired with the initial generation-1
+    // allocation and gate cannot pass current admission.
     let mut fixture = Fixture::ready(1).await;
     let shard = fixture.shard(0);
     let operation = RecoveryOperationId::from_source(generation_one()).unwrap();

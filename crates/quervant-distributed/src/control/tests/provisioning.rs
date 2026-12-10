@@ -899,6 +899,58 @@ async fn confirm_rejects_corrupt_or_confirmed_domains_without_repair() {
 }
 
 #[tokio::test]
+async fn confirm_rejects_operational_gate_and_later_empty_allocation_before_confirmation() {
+    let mut fixture = Fixture::new(2).await;
+    let operation = provisioning_op(0x67);
+    fixture.begin(operation).await.unwrap();
+    fixture.seed_all_pointers();
+    let shard = logical_shard(2, 0);
+    let mut pair = [0u8; 16];
+    pair[..8].copy_from_slice(&1u64.to_be_bytes());
+    pair[8..].copy_from_slice(&2u64.to_be_bytes());
+    let gate = crate::catalog::codec::RecoveryControl::operational(
+        shard,
+        crate::catalog::codec::PHASE_FENCING,
+        pair,
+    )
+    .unwrap();
+    let at = fixture.revision() + 1;
+    fixture
+        .model
+        .lock()
+        .unwrap()
+        .put_at(at, recovery_key(shard), raw_recovery(&gate), 0);
+    let revision = fixture.revision();
+    assert_eq!(
+        fixture.confirm(operation, 0).await.unwrap_err(),
+        ControlError::CorruptMetadata,
+        "provisioning never accepts a closed operational gate"
+    );
+    assert_eq!(fixture.revision(), revision);
+    fixture.reacquire().await;
+
+    // Restore a fresh fixture for the later-generation empty allocation shape.
+    let mut fixture = Fixture::new(2).await;
+    let operation = provisioning_op(0x68);
+    fixture.begin(operation).await.unwrap();
+    fixture.seed_all_pointers();
+    let empty = crate::catalog::codec::GrantAllocation::empty(shard, 2);
+    let at = fixture.revision() + 1;
+    fixture
+        .model
+        .lock()
+        .unwrap()
+        .put_at(at, grant_key(shard), raw_grant(&empty), 0);
+    let revision = fixture.revision();
+    assert_eq!(
+        fixture.confirm(operation, 0).await.unwrap_err(),
+        ControlError::CorruptMetadata,
+        "provisioning never creates a later-generation allocation reset"
+    );
+    assert_eq!(fixture.revision(), revision);
+}
+
+#[tokio::test]
 async fn confirm_with_a_set_bit_and_lost_domain_is_corruption() {
     let mut fixture = Fixture::new(1).await;
     let operation = provisioning_op(0x66);
@@ -1363,7 +1415,10 @@ fn raw_recovery(record: &crate::catalog::codec::RecoveryControl) -> Vec<u8> {
     body.extend_from_slice(&record.shard.to_be_bytes());
     body.extend_from_slice(&record.effective_generation.to_be_bytes());
     body.push(record.phase);
-    body.push(record.operation_present);
+    body.push(record.operation_present());
+    if let Some(operation) = record.operation() {
+        body.extend_from_slice(&operation);
+    }
     qcat_bytes(8, &body)
 }
 

@@ -16,7 +16,7 @@ use crate::catalog::{
 
 use super::backend::{
     CATALOG_META_KEY, CONTROL_PREFIX, ControlBackend, ControlCompare, ControlTxn, ControlWrite,
-    GrantTxn, ProvisioningKind, ProvisioningTxn, epoch_key, leader_key, live_key,
+    GrantTxn, ProvisioningKind, ProvisioningTxn, RecoveryTxn, epoch_key, leader_key, live_key,
     map_range_failure, state_key, term_key,
 };
 use super::codec;
@@ -1104,6 +1104,41 @@ impl<B: ControlBackend> Store<B> {
         spec.validate()?;
         crate::control::backend::check_deadline(deadline)?;
         let future = self.backend.grant_txn(spec);
+        let outcome = tokio::time::timeout_at(deadline, future).await;
+        let reply: TxnReply = match outcome {
+            Err(_elapsed) => return Err(ControlError::AmbiguousWrite),
+            Ok(Err(_failure)) => return Err(ControlError::AmbiguousWrite),
+            Ok(Ok(reply)) => reply,
+        };
+        if crate::control::backend::check_deadline(deadline).is_err()
+            || reply.native_cluster_id == 0
+            || reply.native_cluster_id != self.native
+            || reply.revision <= 0
+            || reply.revision < read_r
+        {
+            return Err(ControlError::AmbiguousWrite);
+        }
+        if !reply.succeeded {
+            return Ok(CommitOutcome::Conflict);
+        }
+        if reply.revision == read_r {
+            return Err(ControlError::AmbiguousWrite);
+        }
+        Ok(CommitOutcome::Committed {
+            revision: reply.revision,
+        })
+    }
+
+    /// Submit one admitted recovery-phase transaction under the absolute budget.
+    pub(crate) async fn submit_recovery(
+        &mut self,
+        deadline: tokio::time::Instant,
+        spec: RecoveryTxn,
+        read_r: i64,
+    ) -> ControlResult<CommitOutcome> {
+        spec.validate()?;
+        crate::control::backend::check_deadline(deadline)?;
+        let future = self.backend.recovery_txn(spec);
         let outcome = tokio::time::timeout_at(deadline, future).await;
         let reply: TxnReply = match outcome {
             Err(_elapsed) => return Err(ControlError::AmbiguousWrite),

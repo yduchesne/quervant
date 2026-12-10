@@ -9,11 +9,16 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
+use crate::catalog::codec::{
+    GrantAllocation, INITIAL_RECOVERY_GENERATION, PHASE_FENCING, PHASE_FINISHING, PHASE_NORMAL,
+    PHASE_RECONCILING, RecoveryControl,
+};
 use crate::catalog::kv::{
     CompareSpec, Kv, KvFailure, MAX_KEY_BYTES, MAX_TXN_BYTES, MAX_VALUE_BYTES, RangeReply,
     RangeSpec, TxnReply, TxnSpec, WriteSpec,
 };
 use crate::catalog::{IndexId, IndexName, LogicalShardId, OperationId, ProvisioningOperationId};
+use crate::publication::RecoveryOperationId;
 
 use super::types::{ControlError, ControlResult};
 
@@ -35,6 +40,10 @@ pub(crate) const MAX_PROVISIONING_WRITES: usize = 3;
 pub(crate) const MAX_GRANT_COMPARES: usize = 32;
 /// Maximum writes in one writer-grant allocation transaction.
 pub(crate) const MAX_GRANT_WRITES: usize = 1;
+/// Maximum compares in one recovery-phase transaction.
+pub(crate) const MAX_RECOVERY_COMPARES: usize = 32;
+/// Maximum writes in one recovery-phase transaction (gate plus optional reset).
+pub(crate) const MAX_RECOVERY_WRITES: usize = 2;
 
 /// The fixed control namespace prefix.
 pub(crate) const CONTROL_PREFIX: &[u8] = b"/quervant/v1/control/";
@@ -780,6 +789,505 @@ impl GrantTxn {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Recovery-phase transaction route (D04-H).
+// ---------------------------------------------------------------------------
+
+/// One admitted recovery-phase transition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecoveryKind {
+    /// Close ordinary admission: write the `FENCING` gate only.
+    Close,
+    /// Confirm the barrier and reset the existing allocation domain atomically.
+    Reconcile,
+    /// Record that the target allocation has been confirmed: gate only.
+    Finishing,
+    /// Reopen ordinary admission after the exact `NORMAL` pointer: gate only.
+    Reopen,
+}
+
+impl RecoveryKind {
+    fn writes(self) -> usize {
+        match self {
+            Self::Close | Self::Finishing | Self::Reopen => 1,
+            Self::Reconcile => 2,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecoveryKey {
+    Meta,
+    Term,
+    State,
+    Leader,
+    Provisioning,
+    Grant,
+    Recovery,
+}
+
+fn classify_recovery_key(key: &[u8], shard: LogicalShardId) -> ControlResult<RecoveryKey> {
+    if let Ok(kind) = classify_control_key(key) {
+        return Ok(match kind {
+            ControlKeyKind::ExternalMeta => RecoveryKey::Meta,
+            ControlKeyKind::Term => RecoveryKey::Term,
+            ControlKeyKind::State => RecoveryKey::State,
+            ControlKeyKind::Leader => RecoveryKey::Leader,
+            ControlKeyKind::Epoch | ControlKeyKind::Live => {
+                return Err(ControlError::CorruptMetadata);
+            }
+        });
+    }
+    if key == crate::catalog::store::provisioning_key(shard.index()) {
+        return Ok(RecoveryKey::Provisioning);
+    }
+    if key == crate::catalog::store::grant_key(shard) {
+        return Ok(RecoveryKey::Grant);
+    }
+    if key == crate::catalog::store::recovery_key(shard) {
+        return Ok(RecoveryKey::Recovery);
+    }
+    Err(ControlError::CorruptMetadata)
+}
+
+/// One recovery-phase transaction over exactly one shard's canonical keys.
+///
+/// The route admits only the gate write, or the gate plus the existing
+/// allocation reset for `Reconcile`. Both domains and the pinned catalog,
+/// provisioning progress and term/state/leader lease must be compared by exact
+/// value and modification revision. No delete, unrelated key, absent-key
+/// recreation or lease-bound write is reachable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RecoveryTxn {
+    pub(crate) kind: RecoveryKind,
+    pub(crate) shard: LogicalShardId,
+    pub(crate) compares: Vec<ControlCompare>,
+    pub(crate) writes: Vec<ControlWrite>,
+}
+
+impl RecoveryTxn {
+    pub(crate) fn validate(&self) -> ControlResult<()> {
+        if self.compares.is_empty() || self.compares.len() > MAX_RECOVERY_COMPARES {
+            return Err(ControlError::CorruptMetadata);
+        }
+        if self.writes.len() != self.kind.writes() || self.writes.len() > MAX_RECOVERY_WRITES {
+            return Err(ControlError::CorruptMetadata);
+        }
+        let mut total = 0usize;
+        let mut seen_compares: Vec<(u8, Vec<u8>)> = Vec::with_capacity(self.compares.len());
+        let mut classes: Vec<RecoveryKey> = Vec::with_capacity(self.compares.len());
+        for compare in &self.compares {
+            let key = compare.key();
+            if key.is_empty() || key.len() > MAX_KEY_BYTES {
+                return Err(ControlError::CorruptMetadata);
+            }
+            total = total
+                .checked_add(key.len())
+                .ok_or(ControlError::CorruptMetadata)?;
+            let kind = classify_recovery_key(key, self.shard)?;
+            match compare {
+                ControlCompare::VersionEq(_, expected) => {
+                    if *expected < 0 {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                }
+                ControlCompare::ModRevisionEq(_, expected) => {
+                    if *expected <= 0 {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                }
+                ControlCompare::ValueEq(_, value) => {
+                    if value.is_empty() || value.len() > MAX_VALUE_BYTES {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                    total = total
+                        .checked_add(value.len())
+                        .ok_or(ControlError::CorruptMetadata)?;
+                }
+                ControlCompare::LeaseEq(_, expected) => {
+                    if *expected <= 0 || !matches!(kind, RecoveryKey::Leader) {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                }
+                ControlCompare::PrefixVersionZero(_) => {
+                    return Err(ControlError::CorruptMetadata);
+                }
+            }
+            let identity = (compare.kind_tag(), key.to_vec());
+            if seen_compares.contains(&identity) {
+                return Err(ControlError::CorruptMetadata);
+            }
+            seen_compares.push(identity);
+            classes.push(kind);
+        }
+        // Both domains and every pin must be explicitly observed, never inferred
+        // from an absence or a stale revision.
+        for wanted in [
+            RecoveryKey::Meta,
+            RecoveryKey::Term,
+            RecoveryKey::State,
+            RecoveryKey::Leader,
+            RecoveryKey::Provisioning,
+            RecoveryKey::Grant,
+            RecoveryKey::Recovery,
+        ] {
+            if !classes.contains(&wanted) {
+                return Err(ControlError::CorruptMetadata);
+            }
+        }
+        // Every pin has one exact compare shape; an absent-key substitute or a
+        // duplicate of a different kind is corruption, not a weaker guard.
+        for wanted in [
+            RecoveryKey::Meta,
+            RecoveryKey::Term,
+            RecoveryKey::State,
+            RecoveryKey::Provisioning,
+        ] {
+            if compared_value(&self.compares, &classes, wanted)?.is_none() {
+                return Err(ControlError::CorruptMetadata);
+            }
+        }
+        validate_leader_guard(&self.compares, &classes)?;
+        let source_allocation_bytes = compared_value(&self.compares, &classes, RecoveryKey::Grant)?
+            .ok_or(ControlError::CorruptMetadata)?;
+        let source_gate_bytes = compared_value(&self.compares, &classes, RecoveryKey::Recovery)?
+            .ok_or(ControlError::CorruptMetadata)?;
+        let source_allocation = GrantAllocation::decode(source_allocation_bytes)
+            .map_err(|_| ControlError::CorruptMetadata)?;
+        let source_gate = RecoveryControl::decode(source_gate_bytes)
+            .map_err(|_| ControlError::CorruptMetadata)?;
+        ensure_allocation_shard(self.shard, &source_allocation)?;
+        ensure_gate_shard(self.shard, &source_gate)?;
+
+        let gate = crate::catalog::store::recovery_key(self.shard);
+        let allocation = crate::catalog::store::grant_key(self.shard);
+        let mut wrote_gate = false;
+        let mut wrote_allocation = false;
+        let mut written_gate: Option<RecoveryControl> = None;
+        let mut written_allocation: Option<GrantAllocation> = None;
+        for write in &self.writes {
+            let key = write.key();
+            if key.is_empty() || key.len() > MAX_KEY_BYTES {
+                return Err(ControlError::CorruptMetadata);
+            }
+            let kind = classify_recovery_key(key, self.shard)?;
+            total = total
+                .checked_add(key.len())
+                .ok_or(ControlError::CorruptMetadata)?;
+            match write {
+                ControlWrite::Put { value, lease, .. } => {
+                    if lease.is_some() || value.is_empty() || value.len() > MAX_VALUE_BYTES {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                    total = total
+                        .checked_add(value.len())
+                        .ok_or(ControlError::CorruptMetadata)?;
+                    if *key == gate {
+                        written_gate = Some(
+                            RecoveryControl::decode(value)
+                                .map_err(|_| ControlError::CorruptMetadata)?,
+                        );
+                    } else if *key == allocation {
+                        written_allocation = Some(
+                            GrantAllocation::decode(value)
+                                .map_err(|_| ControlError::CorruptMetadata)?,
+                        );
+                    }
+                }
+                ControlWrite::DeleteExact(_) => return Err(ControlError::CorruptMetadata),
+            }
+            if *key == gate {
+                if wrote_gate {
+                    return Err(ControlError::CorruptMetadata);
+                }
+                wrote_gate = true;
+                if kind != RecoveryKey::Recovery {
+                    return Err(ControlError::CorruptMetadata);
+                }
+            } else if *key == allocation {
+                if wrote_allocation || self.kind != RecoveryKind::Reconcile {
+                    return Err(ControlError::CorruptMetadata);
+                }
+                wrote_allocation = true;
+                if kind != RecoveryKey::Grant {
+                    return Err(ControlError::CorruptMetadata);
+                }
+            } else {
+                return Err(ControlError::CorruptMetadata);
+            }
+        }
+        if !wrote_gate
+            || (self.kind == RecoveryKind::Reconcile && !wrote_allocation)
+            || (self.kind != RecoveryKind::Reconcile && wrote_allocation)
+        {
+            return Err(ControlError::CorruptMetadata);
+        }
+        if total > MAX_TXN_BYTES {
+            return Err(ControlError::CorruptMetadata);
+        }
+        let written_gate = written_gate.ok_or(ControlError::CorruptMetadata)?;
+        ensure_gate_shard(self.shard, &written_gate)?;
+        if let Some(written_allocation) = &written_allocation {
+            ensure_allocation_shard(self.shard, written_allocation)?;
+        }
+        validate_recovery_transition(
+            self.kind,
+            &source_gate,
+            &source_allocation,
+            &written_gate,
+            written_allocation.as_ref(),
+        )
+    }
+
+    /// The exact wire comparisons/writes (used by both backends).
+    pub(crate) fn parts(&self) -> (&[ControlCompare], &[ControlWrite]) {
+        (&self.compares, &self.writes)
+    }
+}
+
+/// Return the single compared value for one key class.
+///
+/// Every key class in a recovery transaction must be guarded by exactly one
+/// `ValueEq` and one positive `ModRevisionEq`; any other compare on that key,
+/// including an absent-key `VersionEq` substitute, is corruption.
+fn compared_value<'a>(
+    compares: &'a [ControlCompare],
+    classes: &[RecoveryKey],
+    wanted: RecoveryKey,
+) -> ControlResult<Option<&'a [u8]>> {
+    let mut value: Option<&'a [u8]> = None;
+    let mut revision_seen = false;
+    for (index, compare) in compares.iter().enumerate() {
+        if classes[index] != wanted {
+            continue;
+        }
+        match compare {
+            ControlCompare::ValueEq(_, bytes) => {
+                if value.replace(bytes).is_some() {
+                    return Err(ControlError::CorruptMetadata);
+                }
+            }
+            ControlCompare::ModRevisionEq(..) => {
+                if revision_seen {
+                    return Err(ControlError::CorruptMetadata);
+                }
+                revision_seen = true;
+            }
+            _ => return Err(ControlError::CorruptMetadata),
+        }
+    }
+    if !revision_seen {
+        return Err(ControlError::CorruptMetadata);
+    }
+    Ok(value)
+}
+
+/// Require the exact leader guard shape: either the absent-key compare or the
+/// present leader value/revision/lease triple.
+fn validate_leader_guard(
+    compares: &[ControlCompare],
+    classes: &[RecoveryKey],
+) -> ControlResult<()> {
+    let mut value_seen = false;
+    let mut revision_seen = false;
+    let mut lease_seen = false;
+    let mut absent_seen = false;
+    for (index, compare) in compares.iter().enumerate() {
+        if classes[index] != RecoveryKey::Leader {
+            continue;
+        }
+        match compare {
+            ControlCompare::VersionEq(_, 0) => {
+                if absent_seen {
+                    return Err(ControlError::CorruptMetadata);
+                }
+                absent_seen = true;
+            }
+            ControlCompare::VersionEq(..) => return Err(ControlError::CorruptMetadata),
+            ControlCompare::ModRevisionEq(..) => {
+                if revision_seen {
+                    return Err(ControlError::CorruptMetadata);
+                }
+                revision_seen = true;
+            }
+            ControlCompare::ValueEq(..) => {
+                if value_seen {
+                    return Err(ControlError::CorruptMetadata);
+                }
+                value_seen = true;
+            }
+            ControlCompare::LeaseEq(..) => {
+                if lease_seen {
+                    return Err(ControlError::CorruptMetadata);
+                }
+                lease_seen = true;
+            }
+            ControlCompare::PrefixVersionZero(_) => {
+                return Err(ControlError::CorruptMetadata);
+            }
+        }
+    }
+    let absent = absent_seen && !value_seen && !revision_seen && !lease_seen;
+    let present = !absent_seen && value_seen && revision_seen && lease_seen;
+    if absent || present {
+        Ok(())
+    } else {
+        Err(ControlError::CorruptMetadata)
+    }
+}
+
+fn ensure_gate_shard(shard: LogicalShardId, gate: &RecoveryControl) -> ControlResult<()> {
+    if gate.cluster_id == shard.cluster()
+        && gate.index_id == shard.index()
+        && gate.shard == shard.shard()
+    {
+        Ok(())
+    } else {
+        Err(ControlError::CorruptMetadata)
+    }
+}
+
+fn ensure_allocation_shard(
+    shard: LogicalShardId,
+    allocation: &GrantAllocation,
+) -> ControlResult<()> {
+    if allocation.cluster_id == shard.cluster()
+        && allocation.index_id == shard.index()
+        && allocation.shard == shard.shard()
+    {
+        Ok(())
+    } else {
+        Err(ControlError::CorruptMetadata)
+    }
+}
+
+/// Decode one bound operation pair from a canonical gate record.
+fn recovery_pair(gate: &RecoveryControl) -> ControlResult<RecoveryOperationId> {
+    gate.operation()
+        .and_then(|bytes| RecoveryOperationId::from_bytes(bytes).ok())
+        .ok_or(ControlError::CorruptMetadata)
+}
+
+/// Enforce exactly the four authorized recovery transitions before submission.
+///
+/// The compared gate/allocation pair and the proposed writes must agree on one
+/// checked source/target pair and one phase step. A phase skip or reversal, a
+/// different target, a populated reset, a foreign pair or a source/target
+/// generation disagreement is corruption at this boundary.
+fn validate_recovery_transition(
+    kind: RecoveryKind,
+    source_gate: &RecoveryControl,
+    source_allocation: &GrantAllocation,
+    written_gate: &RecoveryControl,
+    written_allocation: Option<&GrantAllocation>,
+) -> ControlResult<()> {
+    match kind {
+        RecoveryKind::Close => {
+            if source_gate.phase != PHASE_NORMAL || source_gate.effective_generation == 0 {
+                return Err(ControlError::CorruptMetadata);
+            }
+            let source = source_gate.effective_generation;
+            match source_gate.operation() {
+                None => {
+                    if source != INITIAL_RECOVERY_GENERATION {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                }
+                Some(_) => {
+                    let previous = recovery_pair(source_gate)?;
+                    if source == INITIAL_RECOVERY_GENERATION || previous.target().get() != source {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                }
+            }
+            if source_allocation.recovery_generation != source {
+                return Err(ControlError::CorruptMetadata);
+            }
+            let operation = recovery_pair(written_gate)?;
+            if written_gate.phase != PHASE_FENCING
+                || written_gate.effective_generation != source
+                || operation.source().get() != source
+            {
+                return Err(ControlError::CorruptMetadata);
+            }
+            if written_allocation.is_some() {
+                return Err(ControlError::CorruptMetadata);
+            }
+            Ok(())
+        }
+        RecoveryKind::Reconcile => {
+            if source_gate.phase != PHASE_FENCING {
+                return Err(ControlError::CorruptMetadata);
+            }
+            let operation = recovery_pair(source_gate)?;
+            let source = operation.source().get();
+            let target = operation.target().get();
+            if source_gate.effective_generation != source
+                || source_allocation.recovery_generation != source
+            {
+                return Err(ControlError::CorruptMetadata);
+            }
+            if written_gate.operation() != source_gate.operation()
+                || written_gate.phase != PHASE_RECONCILING
+                || written_gate.effective_generation != target
+            {
+                return Err(ControlError::CorruptMetadata);
+            }
+            let written_allocation = written_allocation.ok_or(ControlError::CorruptMetadata)?;
+            if written_allocation.recovery_generation != target || !written_allocation.is_empty() {
+                return Err(ControlError::CorruptMetadata);
+            }
+            Ok(())
+        }
+        RecoveryKind::Finishing => {
+            if source_gate.phase != PHASE_RECONCILING {
+                return Err(ControlError::CorruptMetadata);
+            }
+            let operation = recovery_pair(source_gate)?;
+            let target = operation.target().get();
+            if source_gate.effective_generation != target
+                || source_allocation.recovery_generation != target
+                || !source_allocation.is_empty()
+            {
+                return Err(ControlError::CorruptMetadata);
+            }
+            if written_gate.operation() != source_gate.operation()
+                || written_gate.phase != PHASE_FINISHING
+                || written_gate.effective_generation != target
+            {
+                return Err(ControlError::CorruptMetadata);
+            }
+            if written_allocation.is_some() {
+                return Err(ControlError::CorruptMetadata);
+            }
+            Ok(())
+        }
+        RecoveryKind::Reopen => {
+            if source_gate.phase != PHASE_FINISHING {
+                return Err(ControlError::CorruptMetadata);
+            }
+            let operation = recovery_pair(source_gate)?;
+            let target = operation.target().get();
+            if source_gate.effective_generation != target
+                || source_allocation.recovery_generation != target
+                || !source_allocation.is_empty()
+            {
+                return Err(ControlError::CorruptMetadata);
+            }
+            if written_gate.operation() != source_gate.operation()
+                || written_gate.phase != PHASE_NORMAL
+                || written_gate.effective_generation != target
+            {
+                return Err(ControlError::CorruptMetadata);
+            }
+            if written_allocation.is_some() {
+                return Err(ControlError::CorruptMetadata);
+            }
+            Ok(())
+        }
+    }
+}
+
 impl From<CompareSpec> for ControlCompare {
     fn from(spec: CompareSpec) -> Self {
         match spec {
@@ -877,6 +1385,13 @@ pub(crate) trait ControlBackend: Kv + Send {
     fn grant_txn<'a>(
         &'a mut self,
         spec: GrantTxn,
+    ) -> Pin<Box<dyn Future<Output = Result<TxnReply, KvFailure>> + Send + 'a>>;
+
+    /// Submit one admitted recovery-phase transaction over the gate and, only
+    /// for reconciliation, the existing allocation record.
+    fn recovery_txn<'a>(
+        &'a mut self,
+        spec: RecoveryTxn,
     ) -> Pin<Box<dyn Future<Output = Result<TxnReply, KvFailure>> + Send + 'a>>;
 
     fn grant_lease<'a>(

@@ -27,6 +27,14 @@
 //! activates a writer; D04-H owns recovery, D04-I activation and D14
 //! retention/GC.
 //!
+//! D04-H composes these structural primitives with the privileged control
+//! plane: it closes ordinary admission, installs the exact recovery barrier,
+//! verifies the post-barrier committed generation through core, resets the
+//! existing allocation domain, finishes the barrier and reopens admission. It
+//! never reconstructs a pointer from etcd, deletes a record, repairs missing
+//! metadata or activates a writer; D14 still owns controlled restore and
+//! retention.
+//!
 //! The QPUB and metadata checksums protect persisted product metadata; they are
 //! not test certification and do not establish provider behavior, historical
 //! provenance or IAM enforcement.

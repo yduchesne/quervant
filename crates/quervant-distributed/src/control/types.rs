@@ -10,6 +10,7 @@ use std::fmt;
 
 use crate::catalog::{IndexId, LogicalShardId, RoutingTopology, SchemaVersion};
 use crate::publication::{InstalledOwner, PointerRevision};
+use crate::service::{Principal, ServiceRole};
 
 /// Result alias for control operations.
 pub type ControlResult<T> = Result<T, ControlError>;
@@ -107,6 +108,45 @@ impl fmt::Display for ControlError {
 }
 
 impl std::error::Error for ControlError {}
+
+/// The positive terminal outcomes of one privileged recovery invocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecoveryOutcome {
+    /// Ordinary admission was reopened under the target generation.
+    Reopened,
+    /// The exact requested operation was already completed and bound.
+    AlreadyComplete,
+}
+
+/// Sealed proof that an already-authenticated `PublicationAuthority` principal
+/// requested this recovery operation.
+///
+/// The value has a private field and no public constructor, `Default`,
+/// deserializer or conversion from request bytes. Crate-internal issuance
+/// accepts only a [`Principal`] whose role is
+/// [`ServiceRole::PublicationAuthority`]; a node, an ordinary publication
+/// caller or an unauthenticated request can never mint one. Possessing this
+/// value is necessary but not sufficient: the recovery operation also requires
+/// the current Coordinator leader session and the exact durable operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecoveryAuthorization {
+    issued: (),
+}
+
+impl RecoveryAuthorization {
+    /// Issue recovery authorization from one already-authenticated principal.
+    ///
+    /// The role check is the complete authorization rule for this primitive;
+    /// D01 owns principal authentication and no RPC or admin endpoint exposes
+    /// this issuance.
+    #[allow(dead_code)]
+    pub(crate) fn issue(principal: &Principal) -> ControlResult<Self> {
+        if principal.role() != ServiceRole::PublicationAuthority {
+            return Err(ControlError::PermissionDenied);
+        }
+        Ok(Self { issued: () })
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Numeric identities.
