@@ -193,6 +193,7 @@ struct CountingStore {
     fail_next_read: AtomicBool,
     fail_read_after_cas: AtomicBool,
     fail_next_get: AtomicBool,
+    get_keys: Mutex<Vec<String>>,
     create_mode: Mutex<CreateMode>,
     cas_mode: Mutex<CasMode>,
     pre_create: Mutex<Option<Pause>>,
@@ -212,6 +213,7 @@ impl CountingStore {
             fail_next_read: AtomicBool::new(false),
             fail_read_after_cas: AtomicBool::new(false),
             fail_next_get: AtomicBool::new(false),
+            get_keys: Mutex::new(Vec::new()),
             create_mode: Mutex::new(CreateMode::Normal),
             cas_mode: Mutex::new(CasMode::Normal),
             pre_create: Mutex::new(None),
@@ -235,6 +237,14 @@ impl CountingStore {
         )
     }
 
+    fn get_keys(&self) -> Vec<String> {
+        self.get_keys.lock().unwrap().clone()
+    }
+
+    fn versioned_reads(&self) -> u64 {
+        self.reads.load(Ordering::SeqCst)
+    }
+
     fn reset(&self) {
         self.reads.store(0, Ordering::SeqCst);
         self.gets.store(0, Ordering::SeqCst);
@@ -242,6 +252,7 @@ impl CountingStore {
         self.puts.store(0, Ordering::SeqCst);
         self.swaps.store(0, Ordering::SeqCst);
         self.deletes.store(0, Ordering::SeqCst);
+        self.get_keys.lock().unwrap().clear();
     }
 
     fn arm_pre_create(
@@ -325,6 +336,7 @@ impl ObjectStore for CountingStore {
                 detail: "injected metadata read failure".to_owned(),
             });
         }
+        self.get_keys.lock().unwrap().push(key.as_str().to_owned());
         self.gets.fetch_add(1, Ordering::SeqCst);
         self.inner.get(key, range, limits).await
     }
@@ -1651,13 +1663,20 @@ async fn publication_g2_t6_submitted_outcomes_follow_the_reconciliation_oracle()
     );
 
     // A definite semantic conflict follows the oracle: a different publication
-    // won the target generation and no new CAS is submitted.
+    // won the target generation and no new CAS is submitted. The rival's exact
+    // QINT is staged as a previously uncertain intent first, so the persisted
+    // intent precondition admits the historical confirmation path.
     let mut rig = Rig::ready("t6-conflict").await;
     let prepared = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
     let first_attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &prepared);
     let first_intent = rig.intent(&first_attempt, owner_at(1, 1, 1));
     rig.publish(&default_caller(), first_attempt).await.unwrap();
     let rival_attempt = rig.attempt_with(grant(1), 2, RemoteBaseGeneration::Empty, &prepared, 0xbf);
+    let rival_intent = rig.intent(&rival_attempt, owner_at(1, 1, 1));
+    rig.seed_object(
+        &rig.intent_key_for(&rival_intent),
+        &rival_intent.encode().unwrap(),
+    );
     rig.objects.reset();
     let outcome = rig.publish(&default_caller(), rival_attempt).await.unwrap();
     assert_eq!(
@@ -1671,6 +1690,25 @@ async fn publication_g2_t6_submitted_outcomes_follow_the_reconciliation_oracle()
         (0, 0, 0),
         "no metadata write and no CAS"
     );
+
+    // An unpersisted rival attempt under an already committed generation is an
+    // unknown outcome: absence of the exact persisted QINT never discloses a
+    // winner or submits a CAS.
+    let unpersisted_attempt =
+        rig.attempt_with(grant(1), 2, RemoteBaseGeneration::Empty, &prepared, 0xc0);
+    rig.objects.reset();
+    let bytes_before = rig.pointer_bytes();
+    let outcome = rig
+        .publish(&default_caller(), unpersisted_attempt)
+        .await
+        .unwrap();
+    assert_eq!(outcome, ReconcileOutcome::OutcomeUnknown);
+    assert_eq!(
+        rig.objects.counts(),
+        (0, 0, 0),
+        "no metadata write, no CAS and no delete"
+    );
+    assert_eq!(rig.pointer_bytes(), bytes_before);
 }
 
 // ---------------------------------------------------------------------------
@@ -1872,6 +1910,145 @@ async fn publication_g2_t8_reconciliation_is_authorized_and_read_only() {
     );
 
     // Reconciliation and recovery are read-only and never regain admission.
+    assert_eq!(rig.objects.counts(), (0, 0, 0));
+    assert_eq!(rig.objects.mutations(), (0, 0, 0));
+    assert_eq!(rig.pointer_bytes(), pointer_before);
+    assert_eq!(rig.etcd_image(), etcd_before);
+
+    // An absent exact persisted QINT after a later generation is unknown, with
+    // one scoped QINT GET and no CURRENT/history read, winner or write.
+    let absent_attempt = rig.attempt_with(grant(1), 3, RemoteBaseGeneration::Empty, &first, 0xc1);
+    let absent_intent = rig.intent(&absent_attempt, owner_at(1, 1, 1));
+    let absent_key = rig.intent_key_for(&absent_intent);
+    assert!(rig.object(&absent_key).is_none());
+    rig.objects.reset();
+    assert_eq!(
+        rig.coord
+            .reconcile_publication(&stale, &absent_intent, rig.objects.as_ref())
+            .await
+            .unwrap(),
+        ReconcileOutcome::OutcomeUnknown
+    );
+    assert_eq!(
+        rig.objects.get_keys(),
+        vec![absent_key.as_str().to_owned()],
+        "only the scoped QINT key is read"
+    );
+    assert_eq!(rig.objects.versioned_reads(), 0, "no CURRENT read");
+    assert_eq!(rig.objects.counts(), (0, 0, 0));
+    assert_eq!(rig.objects.mutations(), (0, 0, 0));
+    assert_eq!(rig.pointer_bytes(), pointer_before);
+    assert_eq!(rig.etcd_image(), etcd_before);
+
+    // A same-key persisted QINT owned by another node is unauthorized before
+    // any other persisted field is compared, with no winner and no write.
+    let foreign_attempt = rig.attempt_with(grant(1), 3, RemoteBaseGeneration::Empty, &first, 0xc2);
+    let foreign_supplied = rig.intent(&foreign_attempt, owner_at(1, 1, 1));
+    let foreign_persisted = rig.intent(&foreign_attempt, owner_at(2, 1, 1));
+    let foreign_key = rig.intent_key_for(&foreign_supplied);
+    assert_eq!(foreign_key, rig.intent_key_for(&foreign_persisted));
+    rig.seed_object(&foreign_key, &foreign_persisted.encode().unwrap());
+    rig.objects.reset();
+    assert_not_authorized(
+        rig.coord
+            .reconcile_publication(&stale, &foreign_supplied, rig.objects.as_ref())
+            .await,
+        crate::publication::CallerError::NotEnrolled,
+    );
+    assert_eq!(
+        rig.objects.get_keys(),
+        vec![foreign_key.as_str().to_owned()],
+        "only the scoped QINT key is read"
+    );
+    assert_eq!(rig.objects.versioned_reads(), 0, "no CURRENT read");
+    assert_eq!(rig.objects.counts(), (0, 0, 0));
+    assert_eq!(rig.objects.mutations(), (0, 0, 0));
+    assert_eq!(rig.pointer_bytes(), pointer_before);
+    assert_eq!(rig.etcd_image(), etcd_before);
+
+    // A same-key persisted QINT with the same owner but different complete
+    // request bytes is an identity conflict, with no winner and no write.
+    let different_supplied_attempt =
+        rig.attempt_with(grant(1), 3, RemoteBaseGeneration::Empty, &first, 0xc3);
+    let different_supplied = rig.intent(&different_supplied_attempt, owner_at(1, 1, 1));
+    let different_persisted_attempt =
+        rig.attempt_with(grant(1), 4, RemoteBaseGeneration::Empty, &first, 0xc3);
+    let different_persisted = rig.intent(&different_persisted_attempt, owner_at(1, 1, 1));
+    let different_key = rig.intent_key_for(&different_supplied);
+    assert_eq!(different_key, rig.intent_key_for(&different_persisted));
+    assert_ne!(different_supplied, different_persisted);
+    rig.seed_object(&different_key, &different_persisted.encode().unwrap());
+    rig.objects.reset();
+    let result = rig
+        .coord
+        .reconcile_publication(&stale, &different_supplied, rig.objects.as_ref())
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(PublishError::Metadata(MetadataError::IdentityConflict))
+        ),
+        "a different complete persisted intent is an identity conflict, got {result:?}"
+    );
+    assert_eq!(
+        rig.objects.get_keys(),
+        vec![different_key.as_str().to_owned()],
+        "only the scoped QINT key is read"
+    );
+    assert_eq!(rig.objects.versioned_reads(), 0, "no CURRENT read");
+    assert_eq!(rig.objects.counts(), (0, 0, 0));
+    assert_eq!(rig.objects.mutations(), (0, 0, 0));
+    assert_eq!(rig.pointer_bytes(), pointer_before);
+    assert_eq!(rig.etcd_image(), etcd_before);
+
+    // A corrupt persisted QINT is a typed error, never a confirmation.
+    let corrupt_attempt = rig.attempt_with(grant(1), 3, RemoteBaseGeneration::Empty, &first, 0xc4);
+    let corrupt_intent = rig.intent(&corrupt_attempt, owner_at(1, 1, 1));
+    let corrupt_key = rig.intent_key_for(&corrupt_intent);
+    rig.seed_object(&corrupt_key, b"not-a-canonical-qint");
+    rig.objects.reset();
+    let result = rig
+        .coord
+        .reconcile_publication(&stale, &corrupt_intent, rig.objects.as_ref())
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(PublishError::Metadata(MetadataError::CorruptRecord))
+        ),
+        "corrupt persisted QINT is a typed error, got {result:?}"
+    );
+    assert_eq!(
+        rig.objects.get_keys(),
+        vec![corrupt_key.as_str().to_owned()],
+        "only the scoped QINT key is read"
+    );
+    assert_eq!(rig.objects.versioned_reads(), 0, "no CURRENT read");
+    assert_eq!(rig.objects.counts(), (0, 0, 0));
+    assert_eq!(rig.objects.mutations(), (0, 0, 0));
+    assert_eq!(rig.pointer_bytes(), pointer_before);
+    assert_eq!(rig.etcd_image(), etcd_before);
+
+    // An unavailable persisted QINT retains its typed provider error and never
+    // reads CURRENT/history or writes anything.
+    let unavailable_attempt =
+        rig.attempt_with(grant(1), 3, RemoteBaseGeneration::Empty, &first, 0xc5);
+    let unavailable_intent = rig.intent(&unavailable_attempt, owner_at(1, 1, 1));
+    rig.objects.reset();
+    rig.objects.fail_next_get.store(true, Ordering::SeqCst);
+    let result = rig
+        .coord
+        .reconcile_publication(&stale, &unavailable_intent, rig.objects.as_ref())
+        .await;
+    assert!(
+        matches!(result, Err(PublishError::Unavailable)),
+        "an unavailable persisted QINT is a typed error, got {result:?}"
+    );
+    assert!(
+        rig.objects.get_keys().is_empty(),
+        "the injected failure returns before forwarding any GET"
+    );
+    assert_eq!(rig.objects.versioned_reads(), 0, "no CURRENT read");
     assert_eq!(rig.objects.counts(), (0, 0, 0));
     assert_eq!(rig.objects.mutations(), (0, 0, 0));
     assert_eq!(rig.pointer_bytes(), pointer_before);

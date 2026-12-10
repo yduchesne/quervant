@@ -42,14 +42,17 @@
 //! caller context, trusted candidate verification through core, admission
 //! against a fresh pinned catalog/control anchor, at most one exact-token
 //! compare-and-swap on the originally observed `CURRENT` token and a separate
-//! authorized read-only reconciliation. Every submitted outcome is decided only
-//! by the D04-G1 oracle. It never deletes, claims, rebases, refreshes a token,
-//! writes etcd, activates a writer or interprets a future recovery generation;
-//! D04-H owns recovery, D04-I activation and D14 retention/GC.
+//! authorized read-only reconciliation that requires the exact canonical
+//! persisted intent and its actual owner before any outcome access. Every
+//! submitted outcome is decided only by the D04-G1 oracle. It never deletes,
+//! claims, rebases, refreshes a token, writes etcd, activates a writer or
+//! interprets a future recovery generation; D04-H owns recovery, D04-I
+//! activation and D14 retention/GC.
 //!
 //! Production publication caller issuance remains closed: D05 owns durable
-//! incarnation enrolment, so this build exposes the pure enrolment seam but no
-//! configured enrolment source, service wiring or public writer RPC.
+//! incarnation enrolment, so this build exposes no configured enrolment source,
+//! service wiring or public writer RPC. Node and recovery caller issuance are
+//! crate-internal; external API consumers cannot mint either form.
 
 #![forbid(unsafe_code)]
 

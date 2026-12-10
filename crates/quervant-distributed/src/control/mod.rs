@@ -25,13 +25,15 @@
 //! enters or completes recovery, activates a writer or provides readiness.
 //!
 //! D04-G2 adds `publish_generation`, `reconcile_publication` and the trusted
-//! `recover_publication` path. Publication requires the local leader proof, a
-//! sealed publication caller (`publication::PublicationCaller`), fresh pinned
+//! crate-internal `recover_publication` path. Publication requires the local
+//! leader proof, a sealed publication caller (`publication::PublicationCaller`)
+//! whose node/recovery forms are minted only inside this crate, fresh pinned
 //! admission of the exact latest grant and generation-1 `NORMAL` gate,
 //! independent core candidate verification, preserve-before-advance history,
 //! one immutable intent and at most one exact-token compare-and-swap on the
 //! originally observed `CURRENT` token. Every submitted outcome is decided only
-//! by the D04-G1 read-only oracle; reconciliation takes no write admission.
+//! by the D04-G1 read-only oracle; reconciliation takes no write admission and
+//! first requires the exact canonical persisted QINT and its actual owner.
 //! Production caller issuance stays closed until D05 supplies durable
 //! incarnation enrolment, and no transport or RPC is added.
 //!

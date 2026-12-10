@@ -19,9 +19,12 @@
 //!
 //! Production node issuance remains **closed**: D05 owns durable incarnation
 //! enrolment, so this build exposes no configured enrolment source and no
-//! service/RPC wiring. [`NodeEnrollment`] and [`PublicationCaller::node`] are the
-//! pure, reusable seam D05 will feed; crate-internal tests construct the same
-//! values directly.
+//! service/RPC wiring. `NodeEnrollment::new` and `PublicationCaller::node` are
+//! crate-internal seams D05 will feed; external API consumers cannot mint a
+//! caller from a principal and an arbitrary node/incarnation binding. The
+//! recovery form is likewise issued only by the crate's trusted control path,
+//! and only after the exact persisted intent and its actual owner have been
+//! verified.
 
 use std::fmt;
 
@@ -65,6 +68,32 @@ impl std::error::Error for CallerError {}
 /// usable together with a previously authenticated [`Principal`]. It carries no
 /// credential, token or certificate material and is never derived from a
 /// request.
+///
+/// # External construction is closed
+///
+/// The binding can only be built inside this crate. D05 owns the durable
+/// enrolment source that will supply trusted bindings; an external API
+/// consumer cannot pair an authenticated principal with an arbitrary node or
+/// incarnation.
+///
+/// ```compile_fail
+/// use quervant_distributed::control::{Incarnation, NodeId};
+/// use quervant_distributed::publication::NodeEnrollment;
+///
+/// fn bind_arbitrary_node(node: NodeId, incarnation: Incarnation) -> NodeEnrollment {
+///     NodeEnrollment::new("writer-1", node, incarnation).unwrap()
+/// }
+/// ```
+///
+/// The type itself remains publicly readable:
+///
+/// ```
+/// use quervant_distributed::publication::NodeEnrollment;
+///
+/// fn enrolled_node(enrollment: &NodeEnrollment) -> (Option<&str>, quervant_distributed::control::NodeId) {
+///     (Some(enrollment.principal_id()), enrollment.node())
+/// }
+/// ```
 #[derive(Clone, PartialEq, Eq)]
 pub struct NodeEnrollment {
     principal_id: String,
@@ -80,7 +109,10 @@ impl NodeEnrollment {
     /// Returns [`CallerError::InvalidEnrollment`] when the principal identifier is
     /// empty, longer than [`MAX_ENROLLED_PRINCIPAL_BYTES`] or contains a byte
     /// outside the D01 `[A-Za-z0-9_.-]` set.
-    pub fn new(
+    // Crate-internal issuance seam reserved for the trusted D05 enrolment
+    // source; external API consumers cannot call it.
+    #[allow(dead_code)]
+    pub(crate) fn new(
         principal_id: impl Into<String>,
         node: NodeId,
         incarnation: Incarnation,
@@ -132,6 +164,9 @@ impl fmt::Debug for NodeEnrollment {
     }
 }
 
+// Both variants are constructed by crate-internal issuance only; the module
+// still uses this internal enum in builds that do not compile the tests.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CallerKind {
     Node {
@@ -147,6 +182,31 @@ enum CallerKind {
 /// object key or deadline. Constructing one performs no I/O and grants nothing
 /// on its own: admission still compares it with the latest durable grant, the
 /// current desired writer and the observed authority record.
+///
+/// # External construction is closed
+///
+/// Both forms are crate-internal. An external API consumer cannot mint a node
+/// caller, even from a valid [`Principal`] and [`NodeEnrollment`], because the
+/// node binding would otherwise be arbitrary:
+///
+/// ```compile_fail
+/// use quervant_distributed::publication::{NodeEnrollment, PublicationCaller};
+/// use quervant_distributed::service::Principal;
+///
+/// fn bind_caller(principal: &Principal, enrollment: &NodeEnrollment) -> PublicationCaller {
+///     PublicationCaller::node(principal, enrollment).unwrap()
+/// }
+/// ```
+///
+/// The sealed value remains publicly usable for the authorized operations:
+///
+/// ```
+/// use quervant_distributed::publication::PublicationCaller;
+///
+/// fn is_recovery(caller: &PublicationCaller) -> bool {
+///     caller.is_recovery()
+/// }
+/// ```
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct PublicationCaller {
     kind: CallerKind,
@@ -163,7 +223,13 @@ impl PublicationCaller {
     /// # Errors
     ///
     /// Returns [`CallerError::WrongRole`] or [`CallerError::NotEnrolled`].
-    pub fn node(principal: &Principal, enrollment: &NodeEnrollment) -> Result<Self, CallerError> {
+    // Crate-internal issuance seam reserved for the trusted D05 enrolment
+    // source; external API consumers cannot call it.
+    #[allow(dead_code)]
+    pub(crate) fn node(
+        principal: &Principal,
+        enrollment: &NodeEnrollment,
+    ) -> Result<Self, CallerError> {
         if principal.role() != ServiceRole::SearchNode {
             return Err(CallerError::WrongRole);
         }
@@ -184,6 +250,8 @@ impl PublicationCaller {
     /// control-plane path (`Coordinator::recover_publication`). This form can
     /// read one exact historical intent, never submit a publication and never
     /// regain write admission.
+    // Crate-internal trusted recovery issuance; the public API cannot call it.
+    #[allow(dead_code)]
     pub(crate) fn recovery() -> Self {
         Self {
             kind: CallerKind::Recovery,

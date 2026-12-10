@@ -303,6 +303,8 @@ struct GuardedStore<S> {
     uncertain_cas_not_applied: AtomicBool,
     fail_read_after_cas: AtomicBool,
     fail_next_read: AtomicBool,
+    versioned_reads: AtomicU64,
+    get_keys: Mutex<Vec<String>>,
     pre_cas: Mutex<Option<Pause>>,
 }
 
@@ -322,6 +324,8 @@ impl<S> GuardedStore<S> {
             uncertain_cas_not_applied: AtomicBool::new(false),
             fail_read_after_cas: AtomicBool::new(false),
             fail_next_read: AtomicBool::new(false),
+            versioned_reads: AtomicU64::new(0),
+            get_keys: Mutex::new(Vec::new()),
             pre_cas: Mutex::new(None),
         }
     }
@@ -338,6 +342,16 @@ impl<S> GuardedStore<S> {
         self.creates.store(0, Ordering::SeqCst);
         self.swaps.store(0, Ordering::SeqCst);
         self.deletes.store(0, Ordering::SeqCst);
+        self.versioned_reads.store(0, Ordering::SeqCst);
+        self.get_keys.lock().unwrap().clear();
+    }
+
+    fn get_keys(&self) -> Vec<String> {
+        self.get_keys.lock().unwrap().clone()
+    }
+
+    fn versioned_reads(&self) -> u64 {
+        self.versioned_reads.load(Ordering::SeqCst)
     }
 
     fn arm_pre_cas(
@@ -377,6 +391,7 @@ impl<S: ObjectStore> ObjectStore for GuardedStore<S> {
         range: Option<ByteRange>,
         limits: &TransferLimits,
     ) -> Result<Vec<u8>, ObjectStoreError> {
+        self.get_keys.lock().unwrap().push(key.as_str().to_owned());
         self.inner.get(key, range, limits).await
     }
 
@@ -401,6 +416,7 @@ impl<S: ConditionalObjectStore> ConditionalObjectStore for GuardedStore<S> {
                 detail: "injected reconciliation read failure".to_owned(),
             });
         }
+        self.versioned_reads.fetch_add(1, Ordering::SeqCst);
         self.inner.read_versioned(key, limits).await
     }
 
@@ -1280,6 +1296,65 @@ async fn publication_g2_real_r03_lost_acknowledgments_reconcile_against_root_obs
             .unwrap(),
         ReconcileOutcome::CommittedHistorical
     );
+
+    // After the real later generation, a same-node intent with a distinct
+    // publication identity whose exact QINT is absent from root is unknown: no
+    // winner, only the scoped exact QINT GET, no CURRENT/history read, no scoped
+    // mutation and unchanged root-observed pointer/etcd state.
+    let absent_attempt = rig.attempt(
+        3,
+        RemoteBaseGeneration::Committed(first.candidate().clone()),
+        &second,
+        0xcf,
+        1,
+    );
+    let absent_intent = rig.intent(&absent_attempt, 1, 1, 1);
+    let absent_path = rig.intent_path(&absent_intent);
+    assert_eq!(
+        rig.fixture.root_get(&absent_path).status,
+        404,
+        "root confirms the distinct publication intent is absent"
+    );
+    let absent_key = intent_key(
+        rig.shard(),
+        generation(absent_intent.generation()),
+        absent_intent.publication_id(),
+    )
+    .unwrap();
+    let pointer_before = rig.fixture.root_get(&rig.pointer_path()).body;
+    let etag_before = rig
+        .fixture
+        .root_etag(&rig.pointer_path())
+        .expect("pointer ETag");
+    let etcd_before = rig.etcd_image().await;
+    rig.store.reset();
+    assert_eq!(
+        rig.coord
+            .reconcile_publication(&caller, &absent_intent, rig.store.as_ref())
+            .await
+            .unwrap(),
+        ReconcileOutcome::OutcomeUnknown
+    );
+    assert_eq!(
+        rig.store.get_keys(),
+        vec![absent_key.as_str().to_owned()],
+        "only the scoped exact QINT key is read"
+    );
+    assert_eq!(
+        rig.store.versioned_reads(),
+        0,
+        "no CURRENT or history versioned read"
+    );
+    assert_eq!(rig.store.counts(), (0, 0, 0), "no scoped mutation");
+    assert_eq!(
+        rig.fixture.root_get(&rig.pointer_path()).body,
+        pointer_before
+    );
+    assert_eq!(
+        rig.fixture.root_etag(&rig.pointer_path()).as_deref(),
+        Some(etag_before.as_str())
+    );
+    assert_eq!(rig.etcd_image().await, etcd_before, "no etcd write");
 
     // Root deletes the predecessor history: authorized reconciliation is a
     // typed error and a foreign node is still unauthorized.

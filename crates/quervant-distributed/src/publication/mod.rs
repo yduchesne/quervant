@@ -17,11 +17,14 @@
 //! admission/recovery), D04-I (activation) and D14 (retention/GC).
 //!
 //! D04-G2 adds only the fenced operational publisher: a sealed publication
-//! caller context, the trusted candidate verifier, admission against a fresh
-//! pinned catalog/control anchor, at most one exact-token compare-and-swap on
-//! the originally observed `CURRENT` token and the separate authorized
-//! read-only reconciliation. It never deletes, claims, rebases, refreshes a
-//! token or activates a writer; D04-H owns recovery, D04-I activation and D14
+//! caller context whose node and recovery forms are minted exclusively inside
+//! this crate, the trusted candidate verifier, admission against a fresh pinned
+//! catalog/control anchor, at most one exact-token compare-and-swap on the
+//! originally observed `CURRENT` token and the separate authorized read-only
+//! reconciliation. Historical confirmation requires the exact canonical
+//! persisted QINT and, for a node caller, its actual owner before any G1
+//! outcome access. It never deletes, claims, rebases, refreshes a token or
+//! activates a writer; D04-H owns recovery, D04-I activation and D14
 //! retention/GC.
 //!
 //! The QPUB and metadata checksums protect persisted product metadata; they are
@@ -39,6 +42,7 @@ mod types;
 
 pub use caller::{CallerError, MAX_ENROLLED_PRINCIPAL_BYTES, NodeEnrollment, PublicationCaller};
 pub use keys::{history_key, intent_key, manifest_key, pointer_key, segment_key, state_key};
+pub(crate) use metadata::read_persisted_intent;
 pub use metadata::{
     AuthorityObservation, MetadataError, PublicationHistory, PublicationIntent, PublishAttempt,
     ReconcileOutcome, create_or_confirm_intent, preserve_current_history,

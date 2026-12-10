@@ -19,12 +19,12 @@ use crate::catalog::{
     RoutingTopology, SchemaVersion,
 };
 use crate::publication::{
-    AdmissionFailure, CallerError, GrantId, InstalledOwner, OwnerEpoch, PointerState,
-    PublicationCaller, PublicationError, PublicationIntent, PublicationPointer,
+    AdmissionFailure, CallerError, GrantId, InstalledOwner, MetadataError, OwnerEpoch,
+    PointerState, PublicationCaller, PublicationError, PublicationIntent, PublicationPointer,
     PublicationVerifier, PublishAttempt, PublishError, ReconcileOutcome, RecoveryGeneration,
     Transition, WriterGrant, checked_successor, create_or_confirm_intent, map_metadata,
     map_publication, map_submitted_metadata, pointer_key, preserve_current_history,
-    read_authority_observation, reconcile_attempt, verify_candidate,
+    read_authority_observation, read_persisted_intent, reconcile_attempt, verify_candidate,
 };
 use quervant_objectstore::{
     ConditionalObjectStore, ConditionalWriteError, ContentDescriptor, ObjectKey, ObjectStore,
@@ -2469,9 +2469,15 @@ impl<C: Connector> CoordinatorDriver<C> {
         // An already committed target is never re-submitted. The frozen D04-G1
         // oracle alone decides whether the exact candidate is current or
         // historical; a different winner or a fenced token is reported as such.
+        // The shortcut still requires the exact canonical persisted QINT under
+        // the supplied identity and owner before any historical outcome is
+        // disclosed, so an unpersisted rival attempt can never be confirmed.
         if let Some(current) = pointer.committed()
             && current.generation().get() >= attempt.generation()
         {
+            if !Self::authorize_persisted_intent(caller, &intent, objects.as_ref(), bound).await? {
+                return Ok(ReconcileOutcome::OutcomeUnknown);
+            }
             return reconcile_attempt(objects.as_ref(), &intent, bound)
                 .await
                 .map_err(map_metadata);
@@ -2606,13 +2612,59 @@ impl<C: Connector> CoordinatorDriver<C> {
         .map_err(map_submitted_metadata)
     }
 
+    /// Apply the shared persisted-intent authorization precondition.
+    ///
+    /// A node caller must match the supplied intent's owner node/incarnation
+    /// before any provider I/O. After the capability and deadline checks, one
+    /// bounded exact-key QINT read derives the canonical key internally. An
+    /// absent record returns `Ok(false)` (unknown outcome); a persisted owner
+    /// that differs from the sealed node caller is `NotAuthorized`; and a valid
+    /// record with the same owner but different complete bytes is an identity
+    /// conflict. Only an exact canonical match returns `Ok(true)`, allowing the
+    /// caller to invoke the G1 oracle. No `CURRENT`/history access, create,
+    /// compare-and-swap, admission or activation occurs here.
+    async fn authorize_persisted_intent<S: ConditionalObjectStore>(
+        caller: &PublicationCaller,
+        intent: &PublicationIntent,
+        objects: &S,
+        deadline: Instant,
+    ) -> Result<bool, PublishError> {
+        if let Some((node, incarnation)) = caller.node_identity()
+            && (node != intent.owner().node_id() || incarnation != intent.owner().incarnation())
+        {
+            return Err(PublishError::NotAuthorized(CallerError::NotEnrolled));
+        }
+        let Some(persisted) = read_persisted_intent(objects, intent, deadline)
+            .await
+            .map_err(map_metadata)?
+        else {
+            return Ok(false);
+        };
+        if let Some((node, incarnation)) = caller.node_identity()
+            && (node != persisted.owner().node_id()
+                || incarnation != persisted.owner().incarnation())
+        {
+            return Err(PublishError::NotAuthorized(CallerError::NotEnrolled));
+        }
+        if persisted != *intent {
+            return Err(PublishError::Metadata(MetadataError::IdentityConflict));
+        }
+        Ok(true)
+    }
+
     /// Reconcile one complete original intent without any write admission.
     ///
     /// The sealed caller must be the original intent's own node/incarnation, or
-    /// the trusted Coordinator/Authority recovery form. No latest grant, current
-    /// owner, present writer eligibility or leadership is consulted, and no
-    /// compare-and-swap, metadata create, activation or arbitrary history read
-    /// is performed.
+    /// the trusted Coordinator/Authority recovery form. Before any `CURRENT` or
+    /// history access, the exact canonical QINT under the supplied intent's
+    /// scoped key is read and must be canonical and complete-equal to the
+    /// supplied intent. The persisted owner must match a node caller. Absence
+    /// yields [`ReconcileOutcome::OutcomeUnknown`] with no winning descriptor;
+    /// a foreign persisted owner is `NotAuthorized`; different valid bytes are
+    /// `IdentityConflict`; malformed or unavailable records retain their typed
+    /// errors. No latest grant, current owner, present writer eligibility or
+    /// leadership is consulted, and no compare-and-swap, metadata create,
+    /// activation or arbitrary history read is performed.
     pub async fn reconcile_publication<S: ConditionalObjectStore>(
         &self,
         caller: &PublicationCaller,
@@ -2623,10 +2675,8 @@ impl<C: Connector> CoordinatorDriver<C> {
         if !objects.capabilities().conditional_versioned_update {
             return Err(PublishError::Unavailable);
         }
-        if let Some((node, incarnation)) = caller.node_identity()
-            && (node != intent.owner().node_id() || incarnation != intent.owner().incarnation())
-        {
-            return Err(PublishError::NotAuthorized(CallerError::NotEnrolled));
+        if !Self::authorize_persisted_intent(caller, intent, objects, deadline).await? {
+            return Ok(ReconcileOutcome::OutcomeUnknown);
         }
         reconcile_attempt(objects, intent, deadline)
             .await
@@ -2635,9 +2685,14 @@ impl<C: Connector> CoordinatorDriver<C> {
 
     /// Trusted Coordinator/Authority recovery reconciliation of one intent.
     ///
-    /// This mints the sealed recovery caller inside the trusted control-plane
-    /// path. It never submits, grants, activates or writes anything.
-    pub async fn recover_publication<S: ConditionalObjectStore>(
+    /// Deliberately crate-internal: this mints the sealed recovery caller only
+    /// inside the trusted control-plane path, after the exact persisted QINT
+    /// precondition. External API consumers cannot mint a recovery context. It
+    /// never submits, grants, activates or writes anything.
+    // Reserved for the trusted D04-H recovery transition; no production caller
+    // exists yet, and the public API cannot invoke it.
+    #[allow(dead_code)]
+    pub(crate) async fn recover_publication<S: ConditionalObjectStore>(
         &self,
         intent: &PublicationIntent,
         objects: &S,
@@ -3417,6 +3472,45 @@ impl ControlReader {
 }
 
 /// A Coordinator control-plane handle.
+///
+/// Publication and reconciliation operations remain trusted control-plane
+/// entry points. Caller and recovery issuance are crate-internal: an external
+/// API consumer cannot mint a caller from a principal plus an arbitrary node
+/// binding, and cannot invoke the privileged recovery reconciliation.
+///
+/// ```compile_fail
+/// use quervant_distributed::control::Coordinator;
+/// use quervant_distributed::publication::{PublicationIntent, PublishError, ReconcileOutcome};
+/// use quervant_objectstore::ConditionalObjectStore;
+///
+/// async fn recover<S: ConditionalObjectStore>(
+///     coordinator: &Coordinator,
+///     intent: &PublicationIntent,
+///     store: &S,
+/// ) -> Result<ReconcileOutcome, PublishError> {
+///     coordinator.recover_publication(intent, store).await
+/// }
+/// ```
+///
+/// The public authorized reconciliation operation remains available with a
+/// legitimately issued caller context:
+///
+/// ```
+/// use quervant_distributed::control::Coordinator;
+/// use quervant_distributed::publication::{
+///     PublicationCaller, PublicationIntent, PublishError, ReconcileOutcome,
+/// };
+/// use quervant_objectstore::ConditionalObjectStore;
+///
+/// async fn reconcile<S: ConditionalObjectStore>(
+///     coordinator: &Coordinator,
+///     caller: &PublicationCaller,
+///     intent: &PublicationIntent,
+///     store: &S,
+/// ) -> Result<ReconcileOutcome, PublishError> {
+///     coordinator.reconcile_publication(caller, intent, store).await
+/// }
+/// ```
 pub struct Coordinator {
     driver: CoordinatorDriver<EtcdFactory>,
 }
@@ -3572,8 +3666,14 @@ impl Coordinator {
     /// Reconcile one complete original intent without any write admission.
     ///
     /// The sealed caller must be the original intent's own node/incarnation, or
-    /// the trusted recovery form. No latest grant, current owner, present
-    /// writer eligibility or leadership is consulted, and nothing is written.
+    /// the trusted recovery form. Before any `CURRENT` or history access, the
+    /// exact canonical persisted QINT under the supplied identity must exist and
+    /// equal the supplied intent, and a node caller must match the persisted
+    /// owner. Absence is an unknown outcome, a foreign persisted owner is
+    /// unauthorized, different valid bytes are an identity conflict, and
+    /// malformed or unavailable records are typed errors. No latest grant,
+    /// current owner, present writer eligibility or leadership is consulted, and
+    /// nothing is written.
     pub async fn reconcile_publication<S: ConditionalObjectStore>(
         &self,
         caller: &PublicationCaller,
@@ -3587,10 +3687,14 @@ impl Coordinator {
 
     /// Trusted Coordinator/Authority recovery reconciliation of one intent.
     ///
-    /// This mints the sealed recovery caller inside the trusted control-plane
-    /// path. It is read-only: it never publishes, grants a writer, reactivates an
-    /// incarnation, writes metadata or returns arbitrary history.
-    pub async fn recover_publication<S: ConditionalObjectStore>(
+    /// Deliberately crate-internal: this mints the sealed recovery caller inside
+    /// the trusted control-plane path, after the exact persisted QINT
+    /// precondition. It is read-only: it never publishes, grants a writer,
+    /// reactivates an incarnation, writes metadata or returns arbitrary history.
+    // Reserved for the trusted D04-H recovery transition; no production caller
+    // exists yet, and the public API cannot invoke it.
+    #[allow(dead_code)]
+    pub(crate) async fn recover_publication<S: ConditionalObjectStore>(
         &self,
         intent: &PublicationIntent,
         objects: &S,
