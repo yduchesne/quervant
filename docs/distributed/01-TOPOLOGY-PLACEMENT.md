@@ -39,7 +39,7 @@ Separate desired assignment (etcd), installed writer authority (ObjectStore), an
 
 - Assignment is revisioned and includes node incarnation.
 - BOOTSTRAPPING obtains authoritative manifest and immutable objects from ObjectStore; verify digest and complete materialization.
-- READY is scoped to exact `(generation, manifest_digest)`; stale reports from prior incarnation/revision cannot establish readiness.
+- Committed READY requires the exact generation and manifest digest and the [D05 physical identity checks](D05-SEARCH-NODE-ARCHITECTURE.md#reader-lifecycle-and-placement). A separately verified Empty capability can satisfy initial placement without a manifest. Reports alone, including stale incarnation or assignment observations, cannot establish either identity.
 - New replica activates before old reader drains whenever feasible; existing in-flight snapshot pins must finish or expire safely.
 - No peer-to-peer mutable segment migration; local cache is disposable.
 - Default desired reader count: two placements when capacity permits, subject to explicit hard anti-affinity and degraded-mode policy.

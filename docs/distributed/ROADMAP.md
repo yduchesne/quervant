@@ -39,7 +39,7 @@ D03–D07 ─ D13 recovery/operations; D04–D07 ─ D14 retention/GC/DR
 D01–D14 ─ D15 end-to-end release qualification
 ```
 
-The completed [D04 sub-PR roadmap](D04-PUBLICATION-AUTHORITY-ROADMAP.md) retains the twelve sequential implementation PRs in Codegrinder format v2; the repository's grind.toml still selects it by default. D04-ARCH was merged before execution. Do not switch to D05 until its architecture and executable roadmap have been approved. The graph denotes **functional prerequisites**, not a mandate for a purely sequential coding schedule. D04 publication/safety, D13 recovery and D14 retention protection need design/qualification work **from the earliest cluster stages**; never defer safety design to the last two PRs. D08 and D09 can develop concurrently after D07 contracts stabilize.
+The completed [D04 sub-PR roadmap](D04-PUBLICATION-AUTHORITY-ROADMAP.md) retains all twelve merged items. [grind.toml](../../grind.toml) selects the [D05 implementation roadmap](D05-SEARCH-NODE-ROADMAP.md), revision `d05-v3`. The [architecture](D05-SEARCH-NODE-ARCHITECTURE.md) resolves the D04 handoff decisions and the [assessment](D05-ROADMAP-ASSESSMENT.md) explains the sixteen execution units. The graph denotes **functional prerequisites**, not a mandate for a purely sequential coding schedule. D04 publication/safety, D13 recovery and D14 retention protection need design/qualification work **from the earliest cluster stages**; never defer safety design to the last two PRs. D08 and D09 can develop concurrently after D07 contracts stabilize.
 
 ## Implementation work packages and acceptance gates
 
@@ -117,7 +117,7 @@ Native graph QGS-001–008 and ontology QOS-001–004 remain distinct standalone
 | PRE-D04-TEST | DONE — merged, required CI passed | Behavior-oriented Rust suites and direct fixture assertions; no qualification ledger or receipts. |
 | D04-ARCH | DONE — merged, final hosted CI passed; documentation only | [PR #153](https://github.com/yduchesne/quervant/pull/153); [architecture](D04-PUBLICATION-AUTHORITY.md), CR-1 through CR-3, and the [Codegrinder format-v2 roadmap](D04-PUBLICATION-AUTHORITY-ROADMAP.md). |
 | D04 | DONE — twelve implementation PRs merged; final hosted Rust CI passed for each | [D04 closeout](D04-CLOSEOUT.md): sole publication authority, fenced ownership, provisioning, generation preparation/verification, historical reconciliation, recovery-generation barriers and bounded real-service integration. No production Search Node activation/enrolment, destructive GC or complete disaster recovery. |
-| D05 | PLANNED — next architecture/decomposition assessment | [D05 handoff](D04-CLOSEOUT.md#d05-planning-handoff) identifies reusable APIs, missing lifecycle/activation boundaries and proposed review units. No executable D05 roadmap or runtime implementation is authorized by this closeout. |
+| D05 | PLANNED — selected for implementation | [D05-ARCH](https://github.com/yduchesne/quervant/pull/171) introduced the design. The [execution roadmap](D05-SEARCH-NODE-ROADMAP.md) begins with D05-A. No Search Node runtime acceptance is claimed. |
 | D06 | PLANNED | No runtime implementation or acceptance evidence claimed by this documentation PR |
 | D07 | PLANNED | No runtime implementation or acceptance evidence claimed by this documentation PR |
 | D08 | PLANNED | No runtime implementation or acceptance evidence claimed by this documentation PR |
