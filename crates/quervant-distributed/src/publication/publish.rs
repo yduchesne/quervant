@@ -52,8 +52,8 @@ pub enum AdmissionFailure {
     Grant,
     /// The sealed caller is not the admitted node/incarnation.
     Incarnation,
-    /// The generation-1 `NORMAL` recovery gate or generation binding is closed,
-    /// missing or mismatched.
+    /// The `NORMAL` recovery gate or generation binding is closed, missing or
+    /// mismatched.
     Gate,
     /// The observed authority pointer does not match the request revision,
     /// owner, recovery generation, committed base or candidate successor.
@@ -68,7 +68,7 @@ impl fmt::Display for AdmissionFailure {
             Self::Assignment => "writer assignment no longer matches the admitted grant",
             Self::Grant => "latest durable writer grant is missing or inconsistent",
             Self::Incarnation => "sealed caller is not the admitted node incarnation",
-            Self::Gate => "generation-1 normal recovery gate is closed or mismatched",
+            Self::Gate => "normal recovery gate is closed or mismatched",
             Self::Authority => "observed publication authority contradicts the request",
         })
     }

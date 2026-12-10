@@ -37,8 +37,9 @@
 //! crate-internal `recover_publication` path. Publication requires the local
 //! leader proof, a sealed publication caller (`publication::PublicationCaller`)
 //! whose node/recovery forms are minted only inside this crate, fresh pinned
-//! admission of the exact latest grant and generation-1 `NORMAL` gate,
-//! independent core candidate verification, preserve-before-advance history,
+//! admission of the exact latest grant and the matching unleased `NORMAL` gate
+//! at the requested recovery generation, independent core candidate
+//! verification, preserve-before-advance history,
 //! one immutable intent and at most one exact-token compare-and-swap on the
 //! originally observed `CURRENT` token. Every submitted outcome is decided only
 //! by the D04-G1 read-only oracle; reconciliation takes no write admission and
@@ -46,16 +47,25 @@
 //! Production caller issuance stays closed until D05 supplies durable
 //! incarnation enrolment, and no transport or RPC is added.
 //!
+//! D04-H adds `recover_generation`, the privileged per-shard recovery barrier.
+//! It closes ordinary admission, installs the exact Begin barrier, verifies the
+//! post-barrier committed generation through core, resets only the existing
+//! allocation domain, finishes the barrier and reopens admission through a
+//! fenced etcd transaction. Generation 1 is only the initial provisioned gate;
+//! after reopening, ordinary grant allocation, owner installation and
+//! publication admit the matching unleased `NORMAL` gate, current pointer
+//! generation and allocation generation.
+//!
 //! The module can therefore allocate writer grants, independently verify
 //! candidate manifests through core, and publish generations. Publication's
 //! conditional ObjectStore pointer transition is a distinct D04 operation from
 //! the guarded etcd transactions above: the pointer transition is not atomic
 //! with any etcd mutation, and no cross-store atomic transaction is claimed.
-//! No public writer RPC, writer activation, query readiness, D04-H recovery
-//! barrier or D14 retention/GC is delivered here. Node membership and reported
-//! readiness are typed observations, not attested data-plane readiness.
-//! `D04-H`/`D05`/`D13`/`D14` own recovery barriers, true generation/manifest
-//! activation, operational APIs and retention/GC.
+//! No public writer RPC, writer activation or query readiness is delivered
+//! here, and D14 retention/restore remains undelivered. Node membership and
+//! reported readiness are typed observations, not attested data-plane
+//! readiness. `D05`/`D13`/`D14` own true generation/manifest activation,
+//! operational APIs and retention/restore.
 //!
 //! All decisions are taken from one fresh linearizable D02 catalog anchor plus
 //! exact pinned reads; there are no watches or caches. Every etcd mutation is

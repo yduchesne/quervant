@@ -223,7 +223,7 @@ fn publication_g2_u5_failure_taxonomy_is_typed_and_closed() {
     assert!(std::error::Error::source(&PublishError::OutcomeUnknown).is_none());
     assert_eq!(
         PublishError::NotAdmitted(AdmissionFailure::Gate).to_string(),
-        "publication not admitted: generation-1 normal recovery gate is closed or mismatched"
+        "publication not admitted: normal recovery gate is closed or mismatched"
     );
     assert_eq!(
         PublishError::Deadline.to_string(),

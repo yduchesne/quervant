@@ -731,8 +731,9 @@ struct PublicationAdmission {
 ///
 /// Every existing D04-E installed-owner check is reused: the exact latest
 /// durable grant, the current desired writer/incarnation/assignment revision,
-/// the frozen schema/routing binding and the unleased generation-1 `NORMAL`
-/// recovery gate. Publication additionally requires the `Provisioned` catalog
+/// the frozen schema/routing binding and the matching unleased `NORMAL`
+/// recovery gate at the requested pointer and allocation generation.
+/// Publication additionally requires the `Provisioned` catalog
 /// lifecycle and a sealed caller that is exactly the admitted node incarnation;
 /// possessing a node id, incarnation or grant id is never authorization.
 fn publication_admission(
@@ -806,8 +807,9 @@ async fn read_authority_pointer<S: ConditionalObjectStore>(
 /// the pinned catalog allocation context. The request's `grant_id` selects the
 /// durable record; possessing the identity is never authorization. A record
 /// that is not the exact latest grant, or that no longer matches the current
-/// desired writer, frozen schema/routing binding or generation-1 `NORMAL`
-/// recovery gate, fails before any provider submission.
+/// desired writer, frozen schema/routing binding or the matching unleased
+/// `NORMAL` recovery gate at the pointer and allocation generation, fails
+/// before any provider submission.
 fn installation_owner(
     snapshot: &Snapshot,
     context: &AllocationContext,
@@ -2301,9 +2303,10 @@ impl<C: Connector> CoordinatorDriver<C> {
     /// qualified `ConditionalObjectStore`, takes a fresh pinned catalog/control
     /// anchor, and admits only the exact latest durable grant for the current
     /// desired writer, incarnation, assignment revision and frozen schema/
-    /// routing binding under the unleased generation-1 `NORMAL` gate. It then
-    /// submits at most one exact-token compare-and-swap on the originally
-    /// observed storage token. Any submitted outcome -- a provider-confirmed
+    /// routing binding under the matching unleased `NORMAL` gate at the current
+    /// pointer and allocation generation. It then submits at most one
+    /// exact-token compare-and-swap on the originally observed storage token.
+    /// Any submitted outcome -- a provider-confirmed
     /// `Ok(())`, a conflict or an unknown result -- permits only one bounded
     /// read-only reconciliation; a later explicit invocation starts again from
     /// a fresh token. A submitted success whose absolute deadline or local
@@ -3233,10 +3236,11 @@ impl<C: Connector> CoordinatorDriver<C> {
         let limits = TransferLimits::new(POINTER_READ_LIMIT_BYTES);
 
         // Fresh pinned admission of the exact latest grant, desired writer,
-        // frozen catalog binding and generation-1 `NORMAL` gate. This control
-        // operation reads etcd and never mutates it or touches the ObjectStore,
-        // so a caller that is not the admitted node incarnation is rejected
-        // before any `CURRENT`, intent or history metadata is observed.
+        // frozen catalog binding and matching `NORMAL` gate at the requested
+        // recovery generation. This control operation reads etcd and never
+        // mutates it or touches the ObjectStore, so a caller that is not the
+        // admitted node incarnation is rejected before any `CURRENT`, intent or
+        // history metadata is observed.
         let (mut store, snapshot) = self
             .prepare_admin(session, bound, Some(shard.index()), None)
             .await
