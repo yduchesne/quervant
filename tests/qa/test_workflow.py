@@ -629,6 +629,200 @@ class StandardWorkflowContractTests(unittest.TestCase):
             self.assertIn("is missing executable test", result.stderr)
             self.assertNotIn("core preparation smoke passed", result.stdout)
 
+    def _metadata_runner_env(self, scratch: Path, base_env: dict) -> dict:
+        """Isolated toolchain stubs for the D04-G1 runner contract."""
+        bin_dir = scratch / "bin"
+        bin_dir.mkdir()
+        real_python = subprocess.run(
+            ["python3", "-c", "import sys; print(sys.executable)"],
+            capture_output=True, text=True, timeout=30,
+        ).stdout.strip()
+        protoc = bin_dir / "protoc"
+        protoc.write_text(
+            "#!/usr/bin/env bash\n"
+            'if [[ "${1:-}" == "--version" ]]; then printf \'libprotoc 31.1\\n\'; exit 0; fi\n'
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        protoc.chmod(0o755)
+        python = bin_dir / "python3"
+        python.write_text(
+            "#!/usr/bin/env bash\n"
+            'if [[ "${1:-}" == "tests/etcd/protoc-path.py" ]]; then\n'
+            '  printf \'%s\\n\' "$QA_PROTOC_PATH"\n'
+            "  exit 0\n"
+            "fi\n"
+            f'exec "{real_python}" "$@"\n',
+            encoding="utf-8",
+        )
+        python.chmod(0o755)
+        curl = bin_dir / "curl"
+        curl.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        curl.chmod(0o755)
+        cargo = bin_dir / "cargo"
+        cargo.write_text(
+            "#!/usr/bin/env bash\n"
+            'printf "%s\\n" "$*" >> "$QA_CARGO_LOG"\n'
+            'if [[ "$*" == *" --list" ]]; then\n'
+            '  if [[ "${QA_LIST_MISSING:-0}" != "1" ]]; then\n'
+            "    printf '%s\\n' \\\n"
+            "      'metadata_real_r01_creates_exact_intent_and_history_on_real_services: test' \\\n"
+            "      'metadata_real_r02_lost_create_acknowledgment_is_confirmed_on_real_services: test' \\\n"
+            "      'metadata_real_r03_preserves_and_reconciles_seeded_states_on_real_services: test' \\\n"
+            "      'metadata_real_r04_required_metadata_fails_closed_on_real_services: test'\n"
+            "  fi\n"
+            "  exit 0\n"
+            "fi\n"
+            'if [[ "${QA_FAIL_RUN:-0}" == "1" && "$*" == *"publication_metadata_rustfs"* ]]; then exit 42; fi\n'
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        cargo.chmod(0o755)
+        env = base_env.copy()
+        env.update({
+            "PATH": f"{bin_dir}{os.pathsep}{base_env.get('PATH', '')}",
+            "QA_PROTOC_PATH": str(protoc),
+            "QUERVANT_RUSTFS_ENDPOINT": "http://127.0.0.1:9000",
+            "QUERVANT_RUSTFS_REGION": "us-east-1",
+            "QUERVANT_RUSTFS_BUCKET": "qa-disposable",
+            "QUERVANT_RUSTFS_ACCESS_KEY": "qa-root",
+            "QUERVANT_RUSTFS_SECRET_KEY": "qa-secret",
+        })
+        return env
+
+    def test_d04_metadata_runner_discovers_and_smokes_exact_cases(self) -> None:
+        runner = ROOT / "tests" / "rustfs" / "run-d04.sh"
+        runner_source = runner.read_text(encoding="utf-8")
+        self.assertIn('readonly METADATA_TARGET="publication_metadata_rustfs"', runner_source)
+        self.assertIn('readonly -a METADATA_TESTS=(', runner_source)
+        self.assertIn('readonly METADATA_SMOKE_FILTER="metadata_real_r01_', runner_source)
+        self.assertIn("--metadata-smoke)", runner_source)
+        self.assertIn('for name in "${METADATA_TESTS[@]}"', runner_source)
+        self.assertIn("require_distributed_case", runner_source)
+        self.assertIn("is missing executable test", runner_source)
+        self.assertIn("python3 tests/etcd/protoc-path.py", runner_source)
+        self.assertIn('"libprotoc 31.1"', runner_source)
+        self.assertIn('--ignored --test-threads=1', runner_source)
+        # The complete run executes the whole target once with no filter.
+        self.assertEqual(
+            runner_source.count('run_distributed_target "$METADATA_TARGET"; then'),
+            1,
+        )
+        self.assertEqual(
+            runner_source.count('run_distributed_target "$METADATA_TARGET" --exact'),
+            1,
+        )
+        names = (
+            "metadata_real_r01_creates_exact_intent_and_history_on_real_services",
+            "metadata_real_r02_lost_create_acknowledgment_is_confirmed_on_real_services",
+            "metadata_real_r03_preserves_and_reconciles_seeded_states_on_real_services",
+            "metadata_real_r04_required_metadata_fails_closed_on_real_services",
+        )
+        source = (
+            ROOT / "crates" / "quervant-distributed" / "tests" / "publication_metadata_rustfs.rs"
+        ).read_text(encoding="utf-8")
+        for name in names:
+            self.assertIn(f"  {name}\n", runner_source)
+            self.assertIn(name, source)
+            self.assertRegex(
+                source,
+                rf'(?m)^#\[ignore = "requires a running pinned RustFS instance; run tests/rustfs/run-d04.sh"\]\nasync fn {name}\(\)',
+            )
+
+        # No new CI job or trigger is introduced by the metadata target.
+        workflow = text()
+        self.assertEqual(job_names(workflow), list(JOB_ORDER))
+        self.assertNotIn("publication_metadata_rustfs", workflow)
+        self.assertEqual(workflow.count("workflow_dispatch:"), 1)
+        self.assertEqual(workflow.count("pull_request:"), 1)
+        self.assertEqual(workflow.count("run-d04.sh"), 1)
+
+        with tempfile.TemporaryDirectory() as raw_scratch:
+            scratch = Path(raw_scratch)
+            env = self._metadata_runner_env(scratch, os.environ.copy())
+            list_call = (
+                "test --locked -p quervant-distributed --all-features --test "
+                "publication_metadata_rustfs -- --list"
+            )
+            smoke_call = (
+                "test --locked -p quervant-distributed --all-features --test "
+                "publication_metadata_rustfs -- --ignored --test-threads=1 --exact "
+                "metadata_real_r01_creates_exact_intent_and_history_on_real_services"
+            )
+            log = scratch / "cargo-smoke.log"
+            env["QA_CARGO_LOG"] = str(log)
+            result = subprocess.run(
+                ["bash", str(runner), "--metadata-smoke"],
+                cwd=ROOT, env=env, capture_output=True, text=True, timeout=120,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                log.read_text(encoding="utf-8").splitlines(),
+                ["fetch --locked", list_call, smoke_call],
+            )
+            self.assertIn("D04-G1 publication metadata smoke passed", result.stdout)
+
+            # A failed Cargo result is a failure, never a passing smoke.
+            log = scratch / "cargo-fail.log"
+            env["QA_CARGO_LOG"] = str(log)
+            env["QA_FAIL_RUN"] = "1"
+            result = subprocess.run(
+                ["bash", str(runner), "--metadata-smoke"],
+                cwd=ROOT, env=env, capture_output=True, text=True, timeout=120,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("metadata smoke passed", result.stdout)
+
+            # A missing executable case is a failure and never runs the target.
+            log = scratch / "cargo-missing.log"
+            env["QA_CARGO_LOG"] = str(log)
+            env["QA_FAIL_RUN"] = "0"
+            env["QA_LIST_MISSING"] = "1"
+            result = subprocess.run(
+                ["bash", str(runner), "--metadata-smoke"],
+                cwd=ROOT, env=env, capture_output=True, text=True, timeout=120,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("is missing executable test", result.stderr)
+            self.assertNotIn("metadata smoke passed", result.stdout)
+            self.assertEqual(
+                log.read_text(encoding="utf-8").splitlines(),
+                ["fetch --locked", list_call],
+            )
+
+    def test_d04_metadata_full_run_executes_each_named_case_once(self) -> None:
+        runner = ROOT / "tests" / "rustfs" / "run-d04.sh"
+        names = (
+            "metadata_real_r01_creates_exact_intent_and_history_on_real_services",
+            "metadata_real_r02_lost_create_acknowledgment_is_confirmed_on_real_services",
+            "metadata_real_r03_preserves_and_reconciles_seeded_states_on_real_services",
+            "metadata_real_r04_required_metadata_fails_closed_on_real_services",
+        )
+        with tempfile.TemporaryDirectory() as raw_scratch:
+            scratch = Path(raw_scratch)
+            env = self._metadata_runner_env(scratch, os.environ.copy())
+            log = scratch / "cargo-full.log"
+            env["QA_CARGO_LOG"] = str(log)
+            result = subprocess.run(
+                ["bash", str(runner)],
+                cwd=ROOT, env=env, capture_output=True, text=True, timeout=180,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            calls = log.read_text(encoding="utf-8").splitlines()
+        metadata_calls = [call for call in calls if "publication_metadata_rustfs" in call]
+        listings = [call for call in metadata_calls if call.endswith("--list")]
+        executions = [call for call in metadata_calls if " --list" not in call]
+        self.assertEqual(len(listings), len(names), metadata_calls)
+        self.assertEqual(
+            executions,
+            [
+                "test --locked -p quervant-distributed --all-features --test "
+                "publication_metadata_rustfs -- --ignored --test-threads=1"
+            ],
+            "the full runner executes the whole G1 target exactly once",
+        )
+        self.assertIn("publication-metadata", result.stdout)
+
     def test_d04_standalone_counter_regression_routes_whole_target(self) -> None:
         runner = ROOT / "tests" / "rustfs" / "run-d04.sh"
         runner_source = runner.read_text(encoding="utf-8")

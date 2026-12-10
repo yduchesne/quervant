@@ -893,3 +893,53 @@ bash tests/rustfs/run-d04.sh --standalone-counter-regression
 It does not add an automatic CI trigger; the hosted `rustfs` job already executes that target once in its separate core-remote step.
 
 D04-F does not implement operational distributed publication: authority `CURRENT`, publication intent/history, admission, CAS, historical reconciliation, Search Node activation, distributed mutation admission or destructive GC remain D04-G/D05/D06/D14 work. Local confirmation is not a durable acknowledgment.
+
+## D04-G1 durable publication metadata
+
+D04-G1 adds the immutable QINT v1 publication-intent and QHIS v1 generation-history records, bounded strict create/confirm helpers, one bounded coherent `CURRENT` observation with validated committed-intent proof, generation preservation and a read-only reconciliation engine. The public surface is `quervant_distributed::publication::{PublishAttempt, PublicationIntent, PublicationHistory, MetadataError, AuthorityObservation, ReconcileOutcome, create_or_confirm_intent, create_or_confirm_history, read_authority_observation, preserve_current_history, reconcile_attempt}`, re-exported from `publication/mod.rs`.
+
+`PublishAttempt` binds the exact shard, recovery generation, grant, expected pointer revision, remote base, candidate generation/manifest and publication identity; `PublicationIntent` adds the actual installed owner and is the only value that derives the exact committed `CommittedGeneration` (its intent descriptor is the SHA-256 descriptor of the exact QINT bytes). The scoped identity is `(shard, candidate generation, PublicationId)`; the same identity with different complete bytes is `IdentityConflict`, never a replacement. QINT is exactly 206 bytes for an empty base and 255 for a committed base; QHIS is exactly 174 bytes. Both use the audited RustCrypto `sha2` crate, reject inputs above the approved 512-byte cap before parsing and require exact length, canonical tags and a domain-separated checksum. Constructing these values performs no admission, no authentication and no durable publication.
+
+`create_or_confirm_intent` and `create_or_confirm_history` derive the canonical key and descriptor internally, require `conditional_versioned_update` before I/O, submit at most one `create_if_absent` with `TransferLimits::new(512)` and then perform one bounded exact-key read. An applied, conflicting or unknown create confirms only when those bytes are the identical canonical record; different valid bytes under the same scoped key are an identity conflict; corrupt or oversized bytes fail closed; an unknown outcome without a readable object remains unknown. The helpers never put, compare-and-swap, delete, list or retry implicitly, and a deadline exhausted before submission submits nothing while a deadline after possible submission remains unknown.
+
+`read_authority_observation` performs one bounded `read_versioned` of `pointer_key(shard)` and returns the decoded QPUB plus that read's `ObjectVersion`. When a committed generation is present it reads the exact generation/publication intent key, checks the 512-byte bound, canonical QINT decode, exact intention descriptor, derived committed equality, `expected_revision + 1 <= observed revision`, and `intent.recovery_generation <= pointer.recovery_generation`; a later owner installation or recovery barrier that preserves the descriptor is legal, and any mismatch returns no confirmed-commit proof. `AuthorityObservation` has private fields, no public constructor and read-only `shard`/`pointer`/`version` accessors. `preserve_current_history` returns `None` with zero writes when `CURRENT` has no committed generation, otherwise creates or confirms the exact generation-indexed QHIS record. No G1 path reads or writes `CURRENT` inside preservation.
+
+`reconcile_attempt` is a trusted read-only primitive, not an authorized node endpoint. It observes `CURRENT`, reads the original intent key (absent is admissible; a valid different record is `IdentityConflict`) and then applies this fixed outcome table:
+
+| observed generation | revision vs. original | target record | outcome |
+|---|---|---|---|
+| below (including empty) | greater | exact or absent staged intent/manifest ignored | `Rejected` |
+| below (including empty) | equal | exact or absent staged intent/manifest ignored | `OutcomeUnknown` |
+| below (including empty) | lower | exact or absent staged intent/manifest ignored | `InconsistentAuthority` |
+| equal | any | exact current committed + bound intent | `CommittedCurrent` |
+| equal | any | different valid winner + bound intent | `Conflict { winner }` |
+| above | any | exact QHIS + bound intent | `CommittedHistorical` |
+| above | any | different valid QHIS + bound intent | `Conflict { winner }` |
+| above | any | missing/corrupt history or intent | error (never success/rejection) |
+
+Before the table, a valid original-intent record under the same scoped key with different complete bytes is `IdentityConflict` in every row, and corrupt or oversized required bytes are an error. A recovery-generation or owner-epoch regression is `InconsistentAuthority`. Intent-only and staged-manifest states never confirm and never change the revision-fencing rule. Missing `CURRENT` is `MissingAuthority`; missing required intent/history is `MissingMetadata`; corrupt bytes are `CorruptRecord`; a malformed contradictory image is `InconsistentAuthority`. Every call is read-only: no history creation, `CURRENT` mutation, compare-and-swap, grant check, admission, activation or deletion.
+
+Deterministic native acceptance:
+
+- `crates/quervant-distributed/src/publication/metadata_tests.rs` covers T1 (independent golden field assembly, empty/committed base, exact lengths, maximum legal numerics), T2 (invalid successors/grants/owners plus every prefix truncation, trailing byte, changed magic/version/reserved/base tag/algorithm/zero fields, checksum corruption, wrong shard and 513-byte input, with no storage I/O for rejected input), T3 (absent create, identical confirmation, different valid same-key record, corrupt stored record, unqualified store), T4 (before-write rejection, applied-then-lost acknowledgment, unknown/absent, unknown/unreadable, applied-but-absent and conflict-but-absent inconsistency, expired deadline before submission, cancellation before and after possible submission), T5 (initial `CURRENT` preserves nothing, owner/recovery transitions preserve one identical QHIS, staged candidate cannot enter preservation), T6 (missing/corrupt intent, foreign shard, changed pointer bytes, descriptor/derivation/revision/recovery mismatches), T7 (exact current and later historical positives; identical manifest under another publication ID and same scoped identity with changed owner do not confirm), T8 (different winner conflict, missing/corrupt history and winner intent, history binding) and T9 (equal revision unknown, greater revision rejected, lower-revision and owner/recovery regression inconsistency, empty-generation states, later conflict signals do not retroactively confirm). A forwarding guard store counts every get/versioned read/create/put/swap/delete and parks one-shot pre/post-create boundaries; assertions use stored bytes and provider call counts independently of the production branching code.
+- `crates/quervant-distributed/tests/publication_contract.rs` exercises the same public surface with real `FakeObjectStore` state and asserts exact canonical bytes, `CommittedCurrent`/`CommittedHistorical` outcomes, identity conflicts and byte-for-byte unchanged `CURRENT` with no put or delete.
+
+Run with Rust 1.98.1 and the pinned vendored `protoc`:
+
+```sh
+cargo fetch --locked
+PROTOC="$(python3 tests/etcd/protoc-path.py)"; export PROTOC
+cargo test --locked -p quervant-distributed --all-features --lib metadata_
+cargo test --locked -p quervant-distributed --all-features --test publication_contract
+```
+
+Real-boundary acceptance lives in `crates/quervant-distributed/tests/publication_metadata_rustfs.rs` and is selected only through the D04 runner. It reuses the existing `tests/support/publication.rs` owned bucket plus scoped Authority `S3ObjectStore` fixture; root credentials are test-only for provisioning, QPUB/history seeding, deliberate corruption and independent bytes/ETag reads. Seeded `CURRENT` values are test state setup built with the existing pure transitions; G1 never writes `CURRENT`.
+
+```sh
+bash tests/rustfs/run-d04.sh --metadata-smoke   # D04-G1 R1 only (development)
+bash tests/rustfs/run-d04.sh                    # complete D04 acceptance
+```
+
+R1 creates the exact QINT and QHIS records through the scoped Authority, verifies root bytes and ETag, confirms an identical record without changing the ETag and rejects different content without overwriting. R2 forwards a real strict create through a counting wrapper that suppresses the acknowledgment and requires confirmation from the exact stored bytes, then shows an unknown outcome without a provider submission never confirms and leaves no object. R3 seeds exact `CURRENT` states with root, preserves the predecessor, preserves the identical record across an owner transition, reconciles exact current and later historical attempts and verifies the `CURRENT` bytes/ETag are unchanged across every G1 call. R4 deliberately corrupts and deletes required history, deletes the current committed intent, and writes a different valid record under the same scoped identity; each required case fails closed with no G1 put/CAS/delete and unchanged `CURRENT`. The runner resolves and checks the pinned vendored `protoc` (`libprotoc 31.1`) before the Distributed target, verifies every named case is discoverable, runs the whole target serially exactly once in the complete run and treats a missing case or failed Cargo result as non-zero. `tests/qa/test_workflow.py` asserts this discovery/execution contract and that no new CI job or trigger appears.
+
+D04-G1 is metadata-only. Local success qualifies the pinned single-instance RustFS fixture and the exercised two-generation states only. It does not establish arbitrary S3 providers, multi-node RustFS, out-of-band pointer rollback resistance, compromised Authority credentials, authenticated G2 admission, independently verified D04-F dependencies, the one publication compare-and-swap, writer activation, recovery-gate evolution or destructive D14 retention/GC. The retain-all protection mode keeps every remote object, intent and history record. The affected-package coverage command remains `cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85`.

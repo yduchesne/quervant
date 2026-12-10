@@ -1,26 +1,38 @@
 //! D04-C structural publication authority: typed identities, canonical keys,
-//! the QPUB v1 pointer codec and pure pointer transitions.
+//! the QPUB v1 pointer codec and pure pointer transitions, plus the D04-G1
+//! durable metadata records and bounded helpers.
 //!
-//! This module is deliberately deterministic and I/O-free. It constructs
+//! The D04-C layer is deliberately deterministic and I/O-free. It constructs
 //! proposed pointer values and canonical ObjectStore keys only. It does not
 //! read or write an ObjectStore, contact etcd, perform RPC, hold credentials,
 //! allocate grants, verify manifests, CAS the authority pointer, publish
 //! history, activate a writer, run retention/GC or prove durable recovery.
-//! Those operational responsibilities remain with D04-P1/P2 (initialization),
-//! D04-D (grants), D04-E (owner-installation CAS and bounded reconciliation),
-//! D04-G2/H (generation publication and recovery) and D04-F/G1 (candidate
-//! preparation and history).
 //!
-//! The QPUB checksum protects persisted product metadata; it is not test
-//! certification and does not establish provider behavior, historical
+//! D04-G1 adds the immutable QINT v1 intent and QHIS v1 history records, the
+//! bounded strict create/confirm helpers, one bounded coherent authority
+//! observation with validated committed-intent proof, generation preservation
+//! and the read-only reconciliation engine. It never advances `CURRENT`, never
+//! performs a compare-and-swap, never admits a caller and never deletes a
+//! record. Those operational responsibilities remain with D04-G2/H (publication
+//! admission/recovery), D04-I (activation) and D14 (retention/GC).
+//!
+//! The QPUB and metadata checksums protect persisted product metadata; they are
+//! not test certification and do not establish provider behavior, historical
 //! provenance or IAM enforcement.
 
 mod codec;
 mod keys;
+mod metadata;
+mod metadata_codec;
 mod transition;
 mod types;
 
 pub use keys::{history_key, intent_key, manifest_key, pointer_key, segment_key, state_key};
+pub use metadata::{
+    AuthorityObservation, MetadataError, PublicationHistory, PublicationIntent, PublishAttempt,
+    ReconcileOutcome, create_or_confirm_history, create_or_confirm_intent,
+    preserve_current_history, read_authority_observation, reconcile_attempt,
+};
 pub use transition::Transition;
 pub use types::{
     CommittedGeneration, CommittedGenerationId, GrantId, InstalledOwner, OwnerEpoch,
@@ -28,5 +40,7 @@ pub use types::{
     PublicationResult, RecoveryGeneration, RecoveryOperationId, WriterGrant,
 };
 
+#[cfg(test)]
+mod metadata_tests;
 #[cfg(test)]
 mod tests;
