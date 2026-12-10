@@ -111,8 +111,8 @@ fn intent_for(
 ) -> PublicationIntent {
     let attempt = PublishAttempt::new(
         shard,
-        recovery(1),
-        GrantId::from_parts(recovery(1), epoch(1)),
+        owner.grant_id().recovery_generation(),
+        owner.grant_id(),
         revision(expected_revision),
         base,
         RemoteGeneration::new(generation, ContentDescriptor::of(manifest)).unwrap(),
@@ -159,18 +159,25 @@ fn pointer_with_commit(
     shard: LogicalShardId,
     committed: CommittedGeneration,
 ) -> PublicationPointer {
-    let owner = owner();
+    pointer_with_commit_under(shard, committed, owner())
+}
+
+fn pointer_with_commit_under(
+    shard: LogicalShardId,
+    committed: CommittedGeneration,
+    published_owner: InstalledOwner,
+) -> PublicationPointer {
     let pointer = changed(PublicationPointer::initial(shard).install_owner(
         revision(1),
         shard,
         recovery(1),
-        owner,
+        published_owner,
     ));
     changed(pointer.publish_generation(
         pointer.revision(),
         shard,
         recovery(1),
-        owner,
+        published_owner,
         None,
         committed,
     ))
@@ -189,6 +196,23 @@ fn pointer_with_second(
         owner(),
         Some(first),
         second,
+    ))
+}
+
+fn pointer_with_third(
+    shard: LogicalShardId,
+    first: CommittedGeneration,
+    second: CommittedGeneration,
+    third: CommittedGeneration,
+) -> PublicationPointer {
+    let second_pointer = pointer_with_second(shard, first, second);
+    changed(second_pointer.publish_generation(
+        second_pointer.revision(),
+        shard,
+        recovery(1),
+        owner(),
+        Some(second),
+        third,
     ))
 }
 
@@ -719,6 +743,97 @@ async fn metadata_real_r03_preserves_and_reconciles_seeded_states_on_real_servic
         (first_bytes.clone(), first_etag.clone())
     );
 
+    // I1 counterexample: a later same-recovery owner installation cannot restore
+    // exactly the intent's owner epoch. The bound epoch-2 QINT is published at
+    // revision 3 under epoch 1 and then epoch 2 is installed at revision 4, so
+    // the later owner equals the intent owner but could not have owned the
+    // publication. Both G1 calls must fail closed and leave CURRENT and the
+    // new QINT byte/ETag identical.
+    let restored_owner_intent = intent_for(
+        shard,
+        RemoteBaseGeneration::Empty,
+        1,
+        2,
+        b"real manifest 1",
+        0xa6,
+        owner_at(1, 1, 2),
+    );
+    let restored_owner_committed = restored_owner_intent.committed().unwrap();
+    create_or_confirm_intent(&store, &restored_owner_intent, deadline())
+        .await
+        .expect("scoped authority creates the bound epoch-2 intent");
+    let restored_owner_key = intent_key(
+        shard,
+        CommittedGenerationId::new(1).unwrap(),
+        restored_owner_intent.publication_id(),
+    )
+    .unwrap();
+    let restored_owner_bytes = restored_owner_intent.encode().unwrap();
+    let (stored_bound, bound_etag) = root_exact(&fixture, &restored_owner_key);
+    assert_eq!(stored_bound, restored_owner_bytes);
+    let counterexample = {
+        let pointer = pointer_with_commit_under(shard, restored_owner_committed, owner());
+        changed(pointer.install_owner(pointer.revision(), shard, recovery(1), owner_at(1, 1, 2)))
+    };
+    assert_eq!(counterexample.revision().get(), 4);
+    assert_eq!(counterexample.recovery_generation(), recovery(1));
+    assert_eq!(counterexample.owner(), Some(restored_owner_intent.owner()));
+    assert_eq!(counterexample.committed(), Some(restored_owner_committed));
+    assert_eq!(
+        restored_owner_intent
+            .expected_revision()
+            .checked_next()
+            .unwrap()
+            .get(),
+        3,
+        "the checked publication revision is earlier than CURRENT"
+    );
+    root_put_pointer(&fixture, &counterexample);
+    let counterexample_bytes = fixture.root_get(&current_path).body;
+    let counterexample_etag = fixture
+        .root_etag(&current_path)
+        .expect("counterexample ETag");
+    assert_ne!(counterexample_bytes, pointer_bytes);
+
+    let creates_before = store.creates();
+    let counts_before = store.counts();
+    assert!(matches!(
+        read_authority_observation(&store, shard, deadline()).await,
+        Err(quervant_distributed::publication::MetadataError::InconsistentAuthority)
+    ));
+    assert_current_unchanged(
+        &fixture,
+        &current_path,
+        &counterexample_bytes,
+        &counterexample_etag,
+    );
+    assert_eq!(
+        root_exact(&fixture, &restored_owner_key),
+        (restored_owner_bytes.clone(), bound_etag.clone())
+    );
+    assert!(matches!(
+        reconcile_attempt(&store, &restored_owner_intent, deadline()).await,
+        Err(quervant_distributed::publication::MetadataError::InconsistentAuthority)
+    ));
+    assert_eq!(store.creates(), creates_before, "no G1 strict create");
+    assert_eq!(store.counts(), counts_before, "no G1 put, CAS or delete");
+    assert_current_unchanged(
+        &fixture,
+        &current_path,
+        &counterexample_bytes,
+        &counterexample_etag,
+    );
+    assert_eq!(
+        root_exact(&fixture, &restored_owner_key),
+        (restored_owner_bytes, bound_etag)
+    );
+
+    // Root-restore the exact first-generation pointer before the successor
+    // phase. The restore is fixture-only state setup.
+    let restored = fixture.root_put(&current_path, &pointer_bytes);
+    assert_eq!(restored.status, 200, "root restore after I1 counterexample");
+    assert_eq!(fixture.root_get(&current_path).body, pointer_bytes);
+
     // Test state setup: root seeds the exact successor generation.
     let second = second_intent(shard, first_committed);
     create_or_confirm_intent(&store, &second, deadline())
@@ -765,6 +880,153 @@ async fn metadata_real_r03_preserves_and_reconciles_seeded_states_on_real_servic
 // R4 — missing/corrupt required metadata and changed identity fail closed.
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
+async fn r4_generation_two_intact(
+    fixture: &PublicationFixture,
+    store: &GuardedRealStore,
+    shard: LogicalShardId,
+    current_path: &str,
+    pointer_bytes: &[u8],
+    pointer_etag: &str,
+    first: &PublicationIntent,
+    second: &PublicationIntent,
+    first_challenger: &PublicationIntent,
+    first_committed: CommittedGeneration,
+) {
+    let observation = read_authority_observation(store, shard, deadline())
+        .await
+        .expect("the intact second generation observes");
+    assert_eq!(
+        observation.pointer().committed(),
+        Some(second.committed().unwrap())
+    );
+    assert_eq!(
+        reconcile_attempt(store, first, deadline()).await.unwrap(),
+        ReconcileOutcome::CommittedHistorical
+    );
+    assert_eq!(
+        reconcile_attempt(store, first_challenger, deadline())
+            .await
+            .unwrap(),
+        ReconcileOutcome::Conflict {
+            winner: first_committed
+        }
+    );
+    assert_eq!(
+        reconcile_attempt(store, second, deadline()).await.unwrap(),
+        ReconcileOutcome::CommittedCurrent
+    );
+    assert_current_unchanged(fixture, current_path, pointer_bytes, pointer_etag);
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn r4_generation_three_intact(
+    fixture: &PublicationFixture,
+    store: &GuardedRealStore,
+    shard: LogicalShardId,
+    current_path: &str,
+    pointer_bytes: &[u8],
+    pointer_etag: &str,
+    first: &PublicationIntent,
+    second: &PublicationIntent,
+    third: &PublicationIntent,
+    first_challenger: &PublicationIntent,
+    second_challenger: &PublicationIntent,
+    first_committed: CommittedGeneration,
+    second_committed: CommittedGeneration,
+) {
+    let observation = read_authority_observation(store, shard, deadline())
+        .await
+        .expect("the intact third generation observes");
+    assert_eq!(
+        observation.pointer().committed(),
+        Some(third.committed().unwrap())
+    );
+    assert_eq!(
+        reconcile_attempt(store, first, deadline()).await.unwrap(),
+        ReconcileOutcome::CommittedHistorical
+    );
+    assert_eq!(
+        reconcile_attempt(store, first_challenger, deadline())
+            .await
+            .unwrap(),
+        ReconcileOutcome::Conflict {
+            winner: first_committed
+        }
+    );
+    assert_eq!(
+        reconcile_attempt(store, second, deadline()).await.unwrap(),
+        ReconcileOutcome::CommittedHistorical
+    );
+    assert_eq!(
+        reconcile_attempt(store, second_challenger, deadline())
+            .await
+            .unwrap(),
+        ReconcileOutcome::Conflict {
+            winner: second_committed
+        }
+    );
+    assert_eq!(
+        reconcile_attempt(store, third, deadline()).await.unwrap(),
+        ReconcileOutcome::CommittedCurrent
+    );
+    assert_current_unchanged(fixture, current_path, pointer_bytes, pointer_etag);
+}
+
+async fn r4_assert_reconcile_error(
+    store: &GuardedRealStore,
+    attempts: &[&PublicationIntent],
+    missing: bool,
+) {
+    for attempt in attempts {
+        let result = reconcile_attempt(store, attempt, deadline()).await;
+        if missing {
+            assert!(
+                matches!(
+                    result,
+                    Err(quervant_distributed::publication::MetadataError::MissingMetadata)
+                ),
+                "generation {} must fail MissingMetadata, got {result:?}",
+                attempt.generation()
+            );
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Err(quervant_distributed::publication::MetadataError::CorruptRecord)
+                ),
+                "generation {} must fail CorruptRecord, got {result:?}",
+                attempt.generation()
+            );
+        }
+    }
+}
+
+async fn r4_assert_observation_error(
+    store: &GuardedRealStore,
+    shard: LogicalShardId,
+    missing: bool,
+) {
+    let result = read_authority_observation(store, shard, deadline()).await;
+    if missing {
+        assert!(
+            matches!(
+                result,
+                Err(quervant_distributed::publication::MetadataError::MissingMetadata)
+            ),
+            "observation must fail MissingMetadata, got {result:?}"
+        );
+    } else {
+        assert!(
+            matches!(
+                result,
+                Err(quervant_distributed::publication::MetadataError::CorruptRecord)
+            ),
+            "observation must fail CorruptRecord, got {result:?}"
+        );
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires a running pinned RustFS instance; run tests/rustfs/run-d04.sh"]
 async fn metadata_real_r04_required_metadata_fails_closed_on_real_services() {
@@ -797,8 +1059,8 @@ async fn metadata_real_r04_required_metadata_fails_closed_on_real_services() {
     let pointer_bytes = fixture.root_get(&current_path).body;
     let seeded_etag = fixture.root_etag(&current_path).expect("pointer ETag");
 
-    let history_key = history_key(shard, first_committed.generation()).unwrap();
-    let history_path = history_key.as_str();
+    let first_history_key = history_key(shard, first_committed.generation()).unwrap();
+    let history_path = first_history_key.as_str();
     let history_bytes = PublicationHistory::new(shard, first_committed)
         .unwrap()
         .encode()
@@ -844,112 +1106,160 @@ async fn metadata_real_r04_required_metadata_fails_closed_on_real_services() {
     .unwrap();
     assert_eq!(fixture.root_get(challenger_key.as_str()).status, 404);
 
-    // Intact state: the exact first attempt is historical and the challenger
-    // reports the exact first-generation winner.
-    assert_eq!(
-        reconcile_attempt(&store, &first, deadline()).await.unwrap(),
-        ReconcileOutcome::CommittedHistorical
-    );
-    assert_eq!(
-        reconcile_attempt(&store, &challenger, deadline())
-            .await
-            .unwrap(),
-        ReconcileOutcome::Conflict {
-            winner: first_committed
-        }
-    );
-    assert_current_unchanged(&fixture, &current_path, &pointer_bytes, &seeded_etag);
+    // Intact generation-two state: the exact first attempt is historical, the
+    // absent-intent challenger reports the exact first-generation winner and
+    // the exact second attempt is current.
+    r4_generation_two_intact(
+        &fixture,
+        &store,
+        shard,
+        &current_path,
+        &pointer_bytes,
+        &seeded_etag,
+        &first,
+        &second,
+        &challenger,
+        first_committed,
+    )
+    .await;
 
-    // A corrupted required history record fails closed.
+    // A corrupted generation-one QHIS fails both the generation-two observation
+    // and its reconciliation before any proof.
     assert_eq!(
         fixture.root_put(history_path, b"corrupt history").status,
         200
     );
-    assert!(matches!(
-        reconcile_attempt(&store, &first, deadline()).await,
-        Err(quervant_distributed::publication::MetadataError::CorruptRecord)
-    ));
+    r4_assert_observation_error(&store, shard, false).await;
+    r4_assert_reconcile_error(&store, &[&second], false).await;
     assert_current_unchanged(&fixture, &current_path, &pointer_bytes, &seeded_etag);
+    assert_eq!(fixture.root_put(history_path, &history_bytes).status, 200);
+    r4_generation_two_intact(
+        &fixture,
+        &store,
+        shard,
+        &current_path,
+        &pointer_bytes,
+        &seeded_etag,
+        &first,
+        &second,
+        &challenger,
+        first_committed,
+    )
+    .await;
 
-    // A missing required history record fails closed.
+    // A missing generation-one QHIS fails the same two paths.
     assert!(matches!(
         fixture.root_delete(history_path).status,
         200 | 204
     ));
-    assert!(matches!(
-        reconcile_attempt(&store, &first, deadline()).await,
-        Err(quervant_distributed::publication::MetadataError::MissingMetadata)
-    ));
+    r4_assert_observation_error(&store, shard, true).await;
+    r4_assert_reconcile_error(&store, &[&second], true).await;
     assert_current_unchanged(&fixture, &current_path, &pointer_bytes, &seeded_etag);
-
-    // Restoring the exact history record makes both intact outcomes return.
     assert_eq!(fixture.root_put(history_path, &history_bytes).status, 200);
     assert_eq!(fixture.root_get(history_path).body, history_bytes);
-    assert_eq!(
-        reconcile_attempt(&store, &first, deadline()).await.unwrap(),
-        ReconcileOutcome::CommittedHistorical
-    );
-    assert_eq!(
-        reconcile_attempt(&store, &challenger, deadline())
-            .await
-            .unwrap(),
-        ReconcileOutcome::Conflict {
-            winner: first_committed
-        }
-    );
-    assert_current_unchanged(&fixture, &current_path, &pointer_bytes, &seeded_etag);
+    r4_generation_two_intact(
+        &fixture,
+        &store,
+        shard,
+        &current_path,
+        &pointer_bytes,
+        &seeded_etag,
+        &first,
+        &second,
+        &challenger,
+        first_committed,
+    )
+    .await;
 
-    // A missing historical winner intent fails closed for the challenger whose
-    // absent original intent cannot mask the required winner-intent read.
+    // A missing bound generation-one QINT fails the generation-two observation
+    // and reconciliation.
     assert!(matches!(fixture.root_delete(first_path).status, 200 | 204));
-    assert!(matches!(
-        reconcile_attempt(&store, &challenger, deadline()).await,
-        Err(quervant_distributed::publication::MetadataError::MissingMetadata)
-    ));
+    r4_assert_observation_error(&store, shard, true).await;
+    r4_assert_reconcile_error(&store, &[&second], true).await;
     assert_current_unchanged(&fixture, &current_path, &pointer_bytes, &seeded_etag);
-
-    // Root restores the exact saved winner-intent bytes and both intact
-    // outcomes return.
     assert_eq!(fixture.root_put(first_path, &first_bytes).status, 200);
-    assert_eq!(fixture.root_get(first_path).body, first_bytes.clone());
-    assert_eq!(
-        reconcile_attempt(&store, &first, deadline()).await.unwrap(),
-        ReconcileOutcome::CommittedHistorical
-    );
-    assert_eq!(
-        reconcile_attempt(&store, &challenger, deadline())
-            .await
-            .unwrap(),
-        ReconcileOutcome::Conflict {
-            winner: first_committed
-        }
-    );
-    assert_current_unchanged(&fixture, &current_path, &pointer_bytes, &seeded_etag);
+    assert_eq!(fixture.root_get(first_path).body, first_bytes);
+    r4_generation_two_intact(
+        &fixture,
+        &store,
+        shard,
+        &current_path,
+        &pointer_bytes,
+        &seeded_etag,
+        &first,
+        &second,
+        &challenger,
+        first_committed,
+    )
+    .await;
 
-    // A corrupt historical winner intent fails closed for the challenger.
+    // A corrupt bound generation-one QINT fails the same two paths.
     assert_eq!(fixture.root_put(first_path, b"corrupt intent").status, 200);
+    r4_assert_observation_error(&store, shard, false).await;
+    r4_assert_reconcile_error(&store, &[&second], false).await;
+    assert_current_unchanged(&fixture, &current_path, &pointer_bytes, &seeded_etag);
+    assert_eq!(fixture.root_put(first_path, &first_bytes).status, 200);
+    assert_eq!(fixture.root_get(first_path).body, first_bytes);
+    r4_generation_two_intact(
+        &fixture,
+        &store,
+        shard,
+        &current_path,
+        &pointer_bytes,
+        &seeded_etag,
+        &first,
+        &second,
+        &challenger,
+        first_committed,
+    )
+    .await;
+
+    // A different valid generation-one QHIS/QINT pair whose manifest does not
+    // name the exact generation-two base is inconsistent, not missing.
+    let alternative = intent_for(
+        shard,
+        RemoteBaseGeneration::Empty,
+        1,
+        2,
+        b"alternate manifest",
+        0xa5,
+        owner(),
+    );
+    create_or_confirm_intent(&store, &alternative, deadline())
+        .await
+        .expect("scoped authority creates the alternative first intent");
+    let alternative_history =
+        PublicationHistory::new(shard, alternative.committed().unwrap()).unwrap();
+    assert_eq!(
+        fixture
+            .root_put(history_path, &alternative_history.encode().unwrap())
+            .status,
+        200
+    );
     assert!(matches!(
-        reconcile_attempt(&store, &challenger, deadline()).await,
-        Err(quervant_distributed::publication::MetadataError::CorruptRecord)
+        read_authority_observation(&store, shard, deadline()).await,
+        Err(quervant_distributed::publication::MetadataError::InconsistentAuthority)
+    ));
+    assert!(matches!(
+        reconcile_attempt(&store, &second, deadline()).await,
+        Err(quervant_distributed::publication::MetadataError::InconsistentAuthority)
     ));
     assert_current_unchanged(&fixture, &current_path, &pointer_bytes, &seeded_etag);
-
-    // Root restores the exact bytes and the intact outcomes return again.
-    assert_eq!(fixture.root_put(first_path, &first_bytes).status, 200);
-    assert_eq!(fixture.root_get(first_path).body, first_bytes.clone());
-    assert_eq!(
-        reconcile_attempt(&store, &first, deadline()).await.unwrap(),
-        ReconcileOutcome::CommittedHistorical
-    );
-    assert_eq!(
-        reconcile_attempt(&store, &challenger, deadline())
-            .await
-            .unwrap(),
-        ReconcileOutcome::Conflict {
-            winner: first_committed
-        }
-    );
-    assert_current_unchanged(&fixture, &current_path, &pointer_bytes, &seeded_etag);
+    assert_eq!(fixture.root_put(history_path, &history_bytes).status, 200);
+    assert_eq!(fixture.root_get(history_path).body, history_bytes);
+    r4_generation_two_intact(
+        &fixture,
+        &store,
+        shard,
+        &current_path,
+        &pointer_bytes,
+        &seeded_etag,
+        &first,
+        &second,
+        &challenger,
+        first_committed,
+    )
+    .await;
 
     // A corrupt current committed intent fails both the coherent observation
     // and reconciliation before any proof.
@@ -968,17 +1278,19 @@ async fn metadata_real_r04_required_metadata_fails_closed_on_real_services() {
     // second current attempts confirm again.
     assert_eq!(fixture.root_put(second_path, &second_bytes).status, 200);
     assert_eq!(fixture.root_get(second_path).body, second_bytes.clone());
-    assert_eq!(
-        reconcile_attempt(&store, &first, deadline()).await.unwrap(),
-        ReconcileOutcome::CommittedHistorical
-    );
-    assert_eq!(
-        reconcile_attempt(&store, &second, deadline())
-            .await
-            .unwrap(),
-        ReconcileOutcome::CommittedCurrent
-    );
-    assert_current_unchanged(&fixture, &current_path, &pointer_bytes, &seeded_etag);
+    r4_generation_two_intact(
+        &fixture,
+        &store,
+        shard,
+        &current_path,
+        &pointer_bytes,
+        &seeded_etag,
+        &first,
+        &second,
+        &challenger,
+        first_committed,
+    )
+    .await;
 
     // A missing current committed intent fails closed before any proof.
     assert!(matches!(fixture.root_delete(second_path).status, 200 | 204));
@@ -989,7 +1301,19 @@ async fn metadata_real_r04_required_metadata_fails_closed_on_real_services() {
     assert_current_unchanged(&fixture, &current_path, &pointer_bytes, &seeded_etag);
     assert_eq!(fixture.root_put(second_path, &second_bytes).status, 200);
     assert_eq!(fixture.root_get(second_path).body, second_bytes);
-    assert_current_unchanged(&fixture, &current_path, &pointer_bytes, &seeded_etag);
+    r4_generation_two_intact(
+        &fixture,
+        &store,
+        shard,
+        &current_path,
+        &pointer_bytes,
+        &seeded_etag,
+        &first,
+        &second,
+        &challenger,
+        first_committed,
+    )
+    .await;
 
     // The same scoped identity with different complete content conflicts and
     // never rewrites the stored exact record.
@@ -1009,7 +1333,260 @@ async fn metadata_real_r04_required_metadata_fails_closed_on_real_services() {
     assert_eq!(fixture.root_get(first_path).body, first_bytes);
     assert_current_unchanged(&fixture, &current_path, &pointer_bytes, &seeded_etag);
 
+    // Phase B: after an intact second-generation observation, preserve its QHIS,
+    // create the legal third-generation intent and root-seed the third-generation
+    // CURRENT. Generation-two historical proof now additionally requires the
+    // generation-one predecessor QHIS/QINT.
+    let observation = read_authority_observation(&store, shard, deadline())
+        .await
+        .expect("the intact second generation observes before preservation");
+    assert_eq!(observation.pointer().committed(), Some(second_committed));
+    let second_history = PublicationHistory::new(shard, second_committed).unwrap();
+    let second_history_bytes = second_history.encode().unwrap();
+    let second_history_key = history_key(shard, second_committed.generation()).unwrap();
+    assert_eq!(
+        preserve_current_history(&store, &observation, deadline())
+            .await
+            .expect("preserve the second-generation QHIS")
+            .expect("committed second generation"),
+        ContentDescriptor::of(&second_history_bytes)
+    );
+    let (stored_second_history, second_history_etag) = root_exact(&fixture, &second_history_key);
+    assert_eq!(stored_second_history, second_history_bytes);
+
+    let third = intent_for(
+        shard,
+        RemoteBaseGeneration::Committed(
+            RemoteGeneration::new(2, second_committed.manifest()).unwrap(),
+        ),
+        3,
+        4,
+        b"real manifest 3",
+        0xa7,
+        owner(),
+    );
+    let third_committed = third.committed().unwrap();
+    create_or_confirm_intent(&store, &third, deadline())
+        .await
+        .expect("create third intent");
+    root_put_pointer(
+        &fixture,
+        &pointer_with_third(shard, first_committed, second_committed, third_committed),
+    );
+    let third_pointer_bytes = fixture.root_get(&current_path).body;
+    let third_pointer_etag = fixture
+        .root_etag(&current_path)
+        .expect("third pointer ETag");
+    assert_ne!(third_pointer_bytes, pointer_bytes);
+
+    // An absent-intent second-generation challenger exercises the historical
+    // generation-two winner path instead of the original-intent read.
+    let second_challenger = intent_for(
+        shard,
+        RemoteBaseGeneration::Committed(
+            RemoteGeneration::new(1, first_committed.manifest()).unwrap(),
+        ),
+        2,
+        3,
+        b"real manifest 2",
+        0xa8,
+        owner(),
+    );
+    assert_eq!(second_challenger.generation(), second.generation());
+    assert_ne!(second_challenger.publication_id(), second.publication_id());
+    assert_ne!(second_challenger.committed().unwrap(), second_committed);
+    let second_challenger_key = intent_key(
+        shard,
+        CommittedGenerationId::new(second_challenger.generation()).unwrap(),
+        second_challenger.publication_id(),
+    )
+    .unwrap();
+    assert_eq!(fixture.root_get(second_challenger_key.as_str()).status, 404);
+
+    // Intact three-generation state: both historical branches and the current
+    // attempt confirm.
+    r4_generation_three_intact(
+        &fixture,
+        &store,
+        shard,
+        &current_path,
+        &third_pointer_bytes,
+        &third_pointer_etag,
+        &first,
+        &second,
+        &third,
+        &challenger,
+        &second_challenger,
+        first_committed,
+        second_committed,
+    )
+    .await;
+
+    // Missing generation-one QHIS fails the generation-one absent-intent
+    // challenger and the generation-two historical proof, while the
+    // generation-three observation and current attempt stay valid.
+    assert!(matches!(
+        fixture.root_delete(history_path).status,
+        200 | 204
+    ));
+    r4_assert_reconcile_error(&store, &[&challenger, &second_challenger], true).await;
+    r4_assert_reconcile_error(&store, &[&second], true).await;
+    assert_current_unchanged(
+        &fixture,
+        &current_path,
+        &third_pointer_bytes,
+        &third_pointer_etag,
+    );
+    assert_eq!(
+        read_authority_observation(&store, shard, deadline())
+            .await
+            .expect("the third generation still observes")
+            .pointer()
+            .committed(),
+        Some(third_committed)
+    );
+    assert_eq!(
+        reconcile_attempt(&store, &third, deadline()).await.unwrap(),
+        ReconcileOutcome::CommittedCurrent
+    );
+    assert_eq!(fixture.root_put(history_path, &history_bytes).status, 200);
+    r4_generation_three_intact(
+        &fixture,
+        &store,
+        shard,
+        &current_path,
+        &third_pointer_bytes,
+        &third_pointer_etag,
+        &first,
+        &second,
+        &third,
+        &challenger,
+        &second_challenger,
+        first_committed,
+        second_committed,
+    )
+    .await;
+
+    // Corrupt generation-one QHIS has the same closed outcome.
+    assert_eq!(
+        fixture.root_put(history_path, b"corrupt history").status,
+        200
+    );
+    r4_assert_reconcile_error(&store, &[&challenger, &second_challenger, &second], false).await;
+    assert_current_unchanged(
+        &fixture,
+        &current_path,
+        &third_pointer_bytes,
+        &third_pointer_etag,
+    );
+    assert_eq!(
+        read_authority_observation(&store, shard, deadline())
+            .await
+            .expect("the third generation still observes")
+            .pointer()
+            .committed(),
+        Some(third_committed)
+    );
+    assert_eq!(fixture.root_put(history_path, &history_bytes).status, 200);
+    r4_generation_three_intact(
+        &fixture,
+        &store,
+        shard,
+        &current_path,
+        &third_pointer_bytes,
+        &third_pointer_etag,
+        &first,
+        &second,
+        &third,
+        &challenger,
+        &second_challenger,
+        first_committed,
+        second_committed,
+    )
+    .await;
+
+    // Missing generation-one bound QINT fails the same historical branches and
+    // leaves the generation-three observation valid.
+    assert!(matches!(fixture.root_delete(first_path).status, 200 | 204));
+    r4_assert_reconcile_error(&store, &[&challenger, &second_challenger, &second], true).await;
+    assert_current_unchanged(
+        &fixture,
+        &current_path,
+        &third_pointer_bytes,
+        &third_pointer_etag,
+    );
+    assert_eq!(
+        read_authority_observation(&store, shard, deadline())
+            .await
+            .expect("the third generation still observes")
+            .pointer()
+            .committed(),
+        Some(third_committed)
+    );
+    assert_eq!(fixture.root_put(first_path, &first_bytes).status, 200);
+    r4_generation_three_intact(
+        &fixture,
+        &store,
+        shard,
+        &current_path,
+        &third_pointer_bytes,
+        &third_pointer_etag,
+        &first,
+        &second,
+        &third,
+        &challenger,
+        &second_challenger,
+        first_committed,
+        second_committed,
+    )
+    .await;
+
+    // Corrupt generation-one bound QINT has the same closed outcome.
+    assert_eq!(fixture.root_put(first_path, b"corrupt intent").status, 200);
+    r4_assert_reconcile_error(&store, &[&challenger, &second_challenger, &second], false).await;
+    assert_current_unchanged(
+        &fixture,
+        &current_path,
+        &third_pointer_bytes,
+        &third_pointer_etag,
+    );
+    assert_eq!(
+        read_authority_observation(&store, shard, deadline())
+            .await
+            .expect("the third generation still observes")
+            .pointer()
+            .committed(),
+        Some(third_committed)
+    );
+    assert_eq!(fixture.root_put(first_path, &first_bytes).status, 200);
+    r4_generation_three_intact(
+        &fixture,
+        &store,
+        shard,
+        &current_path,
+        &third_pointer_bytes,
+        &third_pointer_etag,
+        &first,
+        &second,
+        &third,
+        &challenger,
+        &second_challenger,
+        first_committed,
+        second_committed,
+    )
+    .await;
+
     // No G1 path performed an ordinary put, a CAS or a delete on CURRENT.
     assert_eq!(store.counts(), (0, 0, 0));
-    assert_current_unchanged(&fixture, &current_path, &pointer_bytes, &seeded_etag);
+    assert_current_unchanged(
+        &fixture,
+        &current_path,
+        &third_pointer_bytes,
+        &third_pointer_etag,
+    );
+    // The preserved second-generation QHIS was never rewritten.
+    assert_eq!(
+        root_exact(&fixture, &second_history_key),
+        (second_history_bytes, second_history_etag)
+    );
 }

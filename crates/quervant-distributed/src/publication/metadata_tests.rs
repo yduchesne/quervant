@@ -436,6 +436,115 @@ fn pointer_with_committed_higher_owner(
     )
 }
 
+/// Publish `committed` under `published_owner` at revision 3 and then install
+/// `later_owner` at revision 4, preserving the committed descriptor. The
+/// resulting later same-recovery revision is structurally reachable; whether it
+/// is historically consistent depends only on the owner relationship to the
+/// bound intent.
+fn pointer_with_published_and_later_owner(
+    shard: LogicalShardId,
+    committed: CommittedGeneration,
+    published_owner: InstalledOwner,
+    later_owner: InstalledOwner,
+) -> PublicationPointer {
+    let pointer = changed(
+        PublicationPointer::initial(shard)
+            .install_owner(revision(1), shard, recovery(1), published_owner)
+            .unwrap(),
+    );
+    let pointer = changed(
+        pointer
+            .publish_generation(
+                pointer.revision(),
+                shard,
+                recovery(1),
+                published_owner,
+                None,
+                committed,
+            )
+            .unwrap(),
+    );
+    changed(
+        pointer
+            .install_owner(pointer.revision(), shard, recovery(1), later_owner)
+            .unwrap(),
+    )
+}
+
+/// Build a legal chain of `generations` publication intents, each publishing the
+/// exact successor of the previous generation under one normal owner.
+fn legal_chain(
+    shard: LogicalShardId,
+    generations: u64,
+    first_publication_byte: u8,
+) -> Vec<PublicationIntent> {
+    let mut intents: Vec<PublicationIntent> = Vec::new();
+    for generation_value in 1..=generations {
+        let base = match intents.last() {
+            None => RemoteBaseGeneration::Empty,
+            Some(previous) => {
+                let committed = previous.committed().expect("previous commit");
+                RemoteBaseGeneration::Committed(
+                    RemoteGeneration::new(committed.generation().get(), committed.manifest())
+                        .expect("successor base"),
+                )
+            }
+        };
+        intents.push(
+            Request::new(
+                shard,
+                generation_value,
+                first_publication_byte.wrapping_add((generation_value - 1) as u8),
+            )
+            .base(base)
+            .expected(generation_value + 1)
+            .intent(),
+        );
+    }
+    intents
+}
+
+fn chain_commits(intents: &[PublicationIntent]) -> Vec<CommittedGeneration> {
+    intents
+        .iter()
+        .map(|intent| intent.committed().expect("valid commit"))
+        .collect()
+}
+
+/// Build the legal successor intent for `generation_value` whose exact base is
+/// the supplied committed predecessor.
+fn next_generation_intent(
+    shard: LogicalShardId,
+    generation_value: u64,
+    base: CommittedGeneration,
+    publication_byte: u8,
+) -> PublicationIntent {
+    Request::new(shard, generation_value, publication_byte)
+        .base(RemoteBaseGeneration::Committed(
+            RemoteGeneration::new(base.generation().get(), base.manifest())
+                .expect("successor base"),
+        ))
+        .expected(generation_value + 1)
+        .intent()
+}
+
+fn seed_intents(store: &FakeObjectStore, intents: &[PublicationIntent]) {
+    for intent in intents {
+        seed_object(store, &intent_key_for(intent), &intent.encode().unwrap());
+    }
+}
+
+fn seed_histories(store: &FakeObjectStore, shard: LogicalShardId, intents: &[PublicationIntent]) {
+    for intent in intents {
+        let committed = intent.committed().expect("valid commit");
+        seed_object(
+            store,
+            &history_key_for(shard, committed),
+            &history_for(shard, committed).encode().unwrap(),
+        );
+    }
+}
+
 /// A structurally valid revision-3 `Normal` recovery-generation-2 image with
 /// no installed owner and the bound recovery operation. The pure transitions
 /// cannot reach this shape for a preserved commit, so it is an intentionally
@@ -1710,12 +1819,12 @@ async fn metadata_t6_observation_rejects_intent_binding_mismatches() {
     assert!(matches!(error, MetadataError::InconsistentAuthority));
 }
 
-/// Assert that one structurally valid but historically contradictory
-/// same-revision `CURRENT` neither confirms the bound commit nor yields a
-/// preservation input. Both the observation and the reconciliation engine must
-/// fail closed with `InconsistentAuthority`, no QHIS record may exist afterwards
-/// and no guarded create/put/CAS/delete may be submitted.
-async fn assert_same_revision_contradiction_rejected(
+/// Assert that one structurally valid but historically contradictory `CURRENT`
+/// neither confirms the bound commit nor yields a preservation input. Both the
+/// observation and the reconciliation engine must fail closed with
+/// `InconsistentAuthority`, no QHIS record may exist afterwards and no guarded
+/// create/put/CAS/delete may be submitted.
+async fn assert_contradictory_current_rejected(
     intent: &PublicationIntent,
     pointer: &PublicationPointer,
 ) {
@@ -1794,7 +1903,7 @@ async fn metadata_t6_same_revision_current_must_match_the_bound_owner() {
         Some(intent.owner()),
         "the same committed descriptor carries a different installed owner"
     );
-    assert_same_revision_contradiction_rejected(&intent, &pointer).await;
+    assert_contradictory_current_rejected(&intent, &pointer).await;
 }
 
 #[tokio::test]
@@ -1809,7 +1918,7 @@ async fn metadata_t6_same_revision_current_must_match_the_bound_recovery_generat
     assert_eq!(pointer.owner(), None);
     assert_eq!(pointer.committed(), Some(committed));
     assert_eq!(intent.recovery_generation(), recovery(1));
-    assert_same_revision_contradiction_rejected(&intent, &pointer).await;
+    assert_contradictory_current_rejected(&intent, &pointer).await;
 }
 
 #[tokio::test]
@@ -1829,7 +1938,7 @@ async fn metadata_t6_same_revision_current_must_be_normal() {
     assert_eq!(pointer.state(), PointerState::Recovering);
     assert_eq!(pointer.recovery_generation(), recovery(2));
     assert_eq!(pointer.owner(), None);
-    assert_same_revision_contradiction_rejected(&intent, &pointer).await;
+    assert_contradictory_current_rejected(&intent, &pointer).await;
 }
 
 #[tokio::test]
@@ -1884,6 +1993,121 @@ async fn metadata_t6_same_revision_legal_recovery_publication_confirms() {
             .unwrap(),
         ReconcileOutcome::CommittedCurrent
     );
+}
+
+// ---------------------------------------------------------------------------
+// T6/I1 — a later same-recovery revision must install a strictly higher owner.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn metadata_t6_later_same_recovery_revision_requires_a_strictly_higher_owner() {
+    let shard = shard();
+
+    // The publication is bound to owner epoch 2 but was published under epoch 1,
+    // and a later same-recovery installation restored exactly the bound epoch-2
+    // owner. The pointer revision is later than the checked publication
+    // revision, the recovery generation is unchanged and the owner is present,
+    // so only the strict epoch increase rejects this image.
+    let unchanged = Request::new(shard, 1, 0x6c).epoch(2).intent();
+    let committed = unchanged.committed().unwrap();
+    let pointer =
+        pointer_with_published_and_later_owner(shard, committed, owner(), owner_at(1, 1, 2, 1));
+    assert_eq!(pointer.revision().get(), 4);
+    assert_eq!(pointer.committed(), Some(committed));
+    assert_eq!(
+        pointer.recovery_generation(),
+        unchanged.recovery_generation()
+    );
+    assert_eq!(pointer.owner(), Some(unchanged.owner()));
+    assert_eq!(
+        unchanged.expected_revision().checked_next().unwrap().get(),
+        3
+    );
+    assert_contradictory_current_rejected(&unchanged, &pointer).await;
+
+    // A later same-recovery owner with a lower epoch than the bound intent.
+    let lower = Request::new(shard, 1, 0x6d).epoch(3).intent();
+    let pointer = pointer_with_published_and_later_owner(
+        shard,
+        lower.committed().unwrap(),
+        owner(),
+        owner_at(2, 2, 2, 1),
+    );
+    assert_eq!(pointer.revision().get(), 4);
+    assert!(pointer.owner().unwrap().epoch().get() < lower.owner().epoch().get());
+    assert_contradictory_current_rejected(&lower, &pointer).await;
+
+    // A later same-recovery owner at the same epoch but a different complete
+    // node/incarnation identity.
+    let different = Request::new(shard, 1, 0x6e).epoch(2).intent();
+    let pointer = pointer_with_published_and_later_owner(
+        shard,
+        different.committed().unwrap(),
+        owner(),
+        owner_at(2, 2, 2, 1),
+    );
+    assert_eq!(pointer.revision().get(), 4);
+    assert_eq!(pointer.owner().unwrap().epoch(), different.owner().epoch());
+    assert_ne!(pointer.owner(), Some(different.owner()));
+    assert_contradictory_current_rejected(&different, &pointer).await;
+
+    // An absent owner at a later revision in the same recovery generation. The
+    // pure transitions cannot reach a generation-one committed/ownerless
+    // `Normal` image, so the structurally validated constructor supplies it.
+    let ownerless = Request::new(shard, 1, 0x6f).recovery(2).intent();
+    let committed = ownerless.committed().unwrap();
+    let pointer = PublicationPointer::from_parts(
+        shard,
+        revision(4),
+        recovery(2),
+        PointerState::Normal,
+        Some(RecoveryOperationId::from_source(recovery(1)).unwrap()),
+        None,
+        Some(committed),
+    )
+    .expect("structurally valid ownerless recovery-2 image");
+    assert_eq!(pointer.revision().get(), 4);
+    assert_eq!(
+        pointer.recovery_generation(),
+        ownerless.recovery_generation()
+    );
+    assert_eq!(pointer.owner(), None);
+    assert_contradictory_current_rejected(&ownerless, &pointer).await;
+
+    // Positive control: a strictly higher later same-recovery owner confirms.
+    let legal = Request::new(shard, 1, 0x70).intent();
+    let legal_committed = legal.committed().unwrap();
+    let pointer = pointer_with_published_and_later_owner(
+        shard,
+        legal_committed,
+        owner(),
+        owner_at(2, 2, 2, 1),
+    );
+    assert_eq!(pointer.revision().get(), 4);
+    assert!(pointer.owner().unwrap().epoch().get() > legal.owner().epoch().get());
+    let store = Arc::new(conditional_store());
+    seed_pointer(store.as_ref(), shard, &pointer);
+    seed_object(
+        store.as_ref(),
+        &intent_key_for(&legal),
+        &legal.encode().unwrap(),
+    );
+    let guarded = GuardedStore::new(store.clone());
+    let observation = read_authority_observation(&guarded, shard, deadline())
+        .await
+        .expect("a strictly higher later owner confirms");
+    assert_eq!(observation.pointer(), &pointer);
+    let expected_bytes = history_for(shard, legal_committed).encode().unwrap();
+    assert_eq!(
+        preserve_current_history(&guarded, &observation, deadline())
+            .await
+            .expect("preserve the legal higher-owner publication"),
+        Some(descriptor(&expected_bytes))
+    );
+    assert_eq!(guarded.counts().creates, 1);
+    assert_eq!(guarded.counts().puts, 0);
+    assert_eq!(guarded.counts().swaps, 0);
+    assert_eq!(guarded.counts().deletes, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -2017,6 +2241,426 @@ async fn metadata_t7_later_generation_confirms_only_through_its_history_record()
     assert_eq!(guarded.counts().deletes, 0);
 }
 
+// ---------------------------------------------------------------------------
+// I3 — current and historical commits above generation one prove their exact
+// immediate predecessor QHIS, bound QINT, base and chronology.
+// ---------------------------------------------------------------------------
+
+fn seed_generation_two_state(
+    shard: LogicalShardId,
+    predecessor_committed: CommittedGeneration,
+    predecessor: &PublicationIntent,
+    second: &PublicationIntent,
+) -> Arc<FakeObjectStore> {
+    let pointer = pointer_for(shard, &[predecessor_committed, second.committed().unwrap()]);
+    let store = Arc::new(conditional_store());
+    seed_pointer(store.as_ref(), shard, &pointer);
+    seed_object(
+        store.as_ref(),
+        &intent_key_for(predecessor),
+        &predecessor.encode().unwrap(),
+    );
+    seed_object(
+        store.as_ref(),
+        &intent_key_for(second),
+        &second.encode().unwrap(),
+    );
+    seed_object(
+        store.as_ref(),
+        &history_key_for(shard, predecessor_committed),
+        &history_for(shard, predecessor_committed).encode().unwrap(),
+    );
+    store
+}
+
+fn seed_legal_chain(shard: LogicalShardId, intents: &[PublicationIntent]) -> Arc<FakeObjectStore> {
+    let pointer = pointer_for(shard, &chain_commits(intents));
+    let store = Arc::new(conditional_store());
+    seed_pointer(store.as_ref(), shard, &pointer);
+    seed_intents(store.as_ref(), intents);
+    seed_histories(store.as_ref(), shard, intents);
+    store
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RequiredMetadataError {
+    Missing,
+    Corrupt,
+    Inconsistent,
+}
+
+impl RequiredMetadataError {
+    fn matches(self, error: &MetadataError) -> bool {
+        match self {
+            Self::Missing => matches!(error, MetadataError::MissingMetadata),
+            Self::Corrupt => matches!(error, MetadataError::CorruptRecord),
+            Self::Inconsistent => matches!(error, MetadataError::InconsistentAuthority),
+        }
+    }
+}
+
+/// Assert one generation-two current commit with contradictory predecessor
+/// proof yields no confirmed observation, no committed/conflict reconciliation
+/// outcome, no new QHIS record, zero guarded writes and byte-identical
+/// `CURRENT`.
+async fn assert_current_commit_predecessor_rejected(
+    store: &Arc<FakeObjectStore>,
+    shard: LogicalShardId,
+    second: &PublicationIntent,
+    expected: RequiredMetadataError,
+) {
+    let pointer_bytes = store
+        .object(&pointer_key_for(shard))
+        .expect("seeded CURRENT");
+    let second_history = history_key_for(shard, second.committed().unwrap());
+    assert_eq!(store.object(&second_history), None, "no QHIS is created");
+
+    let guarded = GuardedStore::new(store.clone());
+    let error = read_authority_observation(&guarded, shard, deadline())
+        .await
+        .expect_err("a contradictory predecessor cannot confirm CURRENT");
+    assert!(
+        expected.matches(&error),
+        "unexpected observation outcome: {error:?}"
+    );
+    let counts = guarded.counts();
+    assert_eq!(counts.creates, 0);
+    assert_eq!(counts.puts, 0);
+    assert_eq!(counts.swaps, 0);
+    assert_eq!(counts.deletes, 0);
+    assert_eq!(store.object(&second_history), None);
+    assert_eq!(
+        store.object(&pointer_key_for(shard)).unwrap(),
+        pointer_bytes,
+        "no path writes CURRENT"
+    );
+
+    let guarded = GuardedStore::new(store.clone());
+    let error = reconcile_attempt(&guarded, second, deadline())
+        .await
+        .expect_err("reconciliation cannot confirm through a contradictory predecessor");
+    assert!(
+        expected.matches(&error),
+        "unexpected reconciliation outcome: {error:?}"
+    );
+    let counts = guarded.counts();
+    assert_eq!(counts.creates, 0);
+    assert_eq!(counts.puts, 0);
+    assert_eq!(counts.swaps, 0);
+    assert_eq!(counts.deletes, 0);
+    assert_eq!(store.object(&second_history), None);
+    assert_eq!(
+        store.object(&pointer_key_for(shard)).unwrap(),
+        pointer_bytes
+    );
+}
+
+#[tokio::test]
+async fn metadata_t8_current_generation_two_requires_an_intact_predecessor() {
+    let shard = shard();
+    let first = Request::new(shard, 1, 0xb0).intent();
+    let first_committed = first.committed().unwrap();
+    let second = next_generation_intent(shard, 2, first_committed, 0xb1);
+    let second_committed = second.committed().unwrap();
+
+    // Positive control: the intact exact base confirms current and historical.
+    let store = seed_generation_two_state(shard, first_committed, &first, &second);
+    let observation = read_authority_observation(&store, shard, deadline())
+        .await
+        .expect("an intact predecessor confirms");
+    assert_eq!(observation.pointer().committed(), Some(second_committed));
+    assert_eq!(
+        reconcile_attempt(&store, &second, deadline())
+            .await
+            .unwrap(),
+        ReconcileOutcome::CommittedCurrent
+    );
+    assert_eq!(
+        reconcile_attempt(&store, &first, deadline()).await.unwrap(),
+        ReconcileOutcome::CommittedHistorical
+    );
+    assert_eq!(store.put_calls(), 0);
+    assert_eq!(store.delete_calls(), 0);
+
+    // Missing predecessor QHIS.
+    let store = seed_generation_two_state(shard, first_committed, &first, &second);
+    store
+        .delete(&history_key_for(shard, first_committed))
+        .await
+        .unwrap();
+    assert_current_commit_predecessor_rejected(
+        &store,
+        shard,
+        &second,
+        RequiredMetadataError::Missing,
+    )
+    .await;
+
+    // Corrupt predecessor QHIS.
+    let store = seed_generation_two_state(shard, first_committed, &first, &second);
+    seed_object(
+        store.as_ref(),
+        &history_key_for(shard, first_committed),
+        b"bad history",
+    );
+    assert_current_commit_predecessor_rejected(
+        &store,
+        shard,
+        &second,
+        RequiredMetadataError::Corrupt,
+    )
+    .await;
+
+    // Missing bound predecessor QINT.
+    let store = seed_generation_two_state(shard, first_committed, &first, &second);
+    store.delete(&intent_key_for(&first)).await.unwrap();
+    assert_current_commit_predecessor_rejected(
+        &store,
+        shard,
+        &second,
+        RequiredMetadataError::Missing,
+    )
+    .await;
+
+    // Corrupt bound predecessor QINT.
+    let store = seed_generation_two_state(shard, first_committed, &first, &second);
+    seed_object(store.as_ref(), &intent_key_for(&first), b"bad intent");
+    assert_current_commit_predecessor_rejected(
+        &store,
+        shard,
+        &second,
+        RequiredMetadataError::Corrupt,
+    )
+    .await;
+
+    // A valid alternative QHIS/QINT pair whose manifest does not match the
+    // successor's exact committed base.
+    let alternative = Request::new(shard, 1, 0xb2)
+        .manifest(b"alternate manifest")
+        .intent();
+    let alternative_committed = alternative.committed().unwrap();
+    let store = seed_generation_two_state(shard, alternative_committed, &alternative, &second);
+    assert_current_commit_predecessor_rejected(
+        &store,
+        shard,
+        &second,
+        RequiredMetadataError::Inconsistent,
+    )
+    .await;
+
+    // A predecessor whose checked publication revision is after the successor's
+    // expected revision.
+    let late = Request::new(shard, 1, 0xb3).expected(5).intent();
+    let late_committed = late.committed().unwrap();
+    let second_late = next_generation_intent(shard, 2, late_committed, 0xb4);
+    let store = seed_generation_two_state(shard, late_committed, &late, &second_late);
+    assert_current_commit_predecessor_rejected(
+        &store,
+        shard,
+        &second_late,
+        RequiredMetadataError::Inconsistent,
+    )
+    .await;
+
+    // A predecessor from a later recovery generation than the successor.
+    let recovered = Request::new(shard, 1, 0xb5).recovery(2).intent();
+    let recovered_committed = recovered.committed().unwrap();
+    let second_recovered = next_generation_intent(shard, 2, recovered_committed, 0xb6);
+    let store =
+        seed_generation_two_state(shard, recovered_committed, &recovered, &second_recovered);
+    assert_current_commit_predecessor_rejected(
+        &store,
+        shard,
+        &second_recovered,
+        RequiredMetadataError::Inconsistent,
+    )
+    .await;
+
+    // A same-recovery predecessor owner with a higher epoch than the successor.
+    let higher = Request::new(shard, 1, 0xb7).epoch(2).intent();
+    let higher_committed = higher.committed().unwrap();
+    let second_higher = next_generation_intent(shard, 2, higher_committed, 0xb8);
+    let store = seed_generation_two_state(shard, higher_committed, &higher, &second_higher);
+    assert_current_commit_predecessor_rejected(
+        &store,
+        shard,
+        &second_higher,
+        RequiredMetadataError::Inconsistent,
+    )
+    .await;
+
+    // A same-recovery predecessor owner at the successor's epoch but a
+    // different complete identity.
+    let conflicting = Request::new(shard, 1, 0xb9).owner(2, 2).intent();
+    let conflicting_committed = conflicting.committed().unwrap();
+    let second_conflicting = next_generation_intent(shard, 2, conflicting_committed, 0xba);
+    let store = seed_generation_two_state(
+        shard,
+        conflicting_committed,
+        &conflicting,
+        &second_conflicting,
+    );
+    assert_current_commit_predecessor_rejected(
+        &store,
+        shard,
+        &second_conflicting,
+        RequiredMetadataError::Inconsistent,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn metadata_t8_historical_generation_two_requires_generation_one_proof() {
+    let shard = shard();
+    let intents = legal_chain(shard, 3, 0xc0);
+    let first = intents[0].clone();
+    let second = intents[1].clone();
+    let third = intents[2].clone();
+    let first_committed = first.committed().unwrap();
+    let second_committed = second.committed().unwrap();
+    let third_committed = third.committed().unwrap();
+    let challenger = Request::new(shard, 2, 0xc5)
+        .base(RemoteBaseGeneration::Committed(
+            RemoteGeneration::new(1, first_committed.manifest()).unwrap(),
+        ))
+        .expected(3)
+        .intent();
+    assert_eq!(challenger.generation(), second.generation());
+    assert_ne!(challenger.publication_id(), second.publication_id());
+    assert_ne!(challenger.committed().unwrap(), second_committed);
+
+    // Positive control: the legal three-generation chain observes and confirms
+    // both the current third and the historical second generation.
+    let store = seed_legal_chain(shard, &intents);
+    let observation = read_authority_observation(&store, shard, deadline())
+        .await
+        .expect("the legal third generation observes");
+    assert_eq!(observation.pointer().committed(), Some(third_committed));
+    assert_eq!(
+        reconcile_attempt(&store, &second, deadline())
+            .await
+            .unwrap(),
+        ReconcileOutcome::CommittedHistorical
+    );
+    assert_eq!(
+        reconcile_attempt(&store, &challenger, deadline())
+            .await
+            .unwrap(),
+        ReconcileOutcome::Conflict {
+            winner: second_committed
+        }
+    );
+    assert_eq!(
+        reconcile_attempt(&store, &third, deadline()).await.unwrap(),
+        ReconcileOutcome::CommittedCurrent
+    );
+
+    // Break the generation-one QHIS: both generation-two historical branches
+    // fail closed, while the generation-three current observation remains valid
+    // because its own immediate predecessor is the intact second generation.
+    let store = seed_legal_chain(shard, &intents);
+    let pointer_bytes = store.object(&pointer_key_for(shard)).unwrap();
+    store
+        .delete(&history_key_for(shard, first_committed))
+        .await
+        .unwrap();
+    for attempt in [&second, &challenger] {
+        let guarded = GuardedStore::new(store.clone());
+        let error = reconcile_attempt(&guarded, attempt, deadline())
+            .await
+            .expect_err("a missing generation-one QHIS cannot confirm generation two");
+        assert!(
+            matches!(error, MetadataError::MissingMetadata),
+            "unexpected outcome: {error:?}"
+        );
+        let counts = guarded.counts();
+        assert_eq!(counts.creates, 0);
+        assert_eq!(counts.puts, 0);
+        assert_eq!(counts.swaps, 0);
+        assert_eq!(counts.deletes, 0);
+        assert_eq!(
+            store.object(&pointer_key_for(shard)).unwrap(),
+            pointer_bytes
+        );
+    }
+    assert_eq!(
+        read_authority_observation(&store, shard, deadline())
+            .await
+            .expect("the legal third generation still observes")
+            .pointer()
+            .committed(),
+        Some(third_committed)
+    );
+    assert_eq!(
+        reconcile_attempt(&store, &third, deadline()).await.unwrap(),
+        ReconcileOutcome::CommittedCurrent
+    );
+
+    // Break the generation-one bound QINT instead: the same historical branches
+    // fail closed and the generation-three current proof is unaffected.
+    let store = seed_legal_chain(shard, &intents);
+    let pointer_bytes = store.object(&pointer_key_for(shard)).unwrap();
+    store.delete(&intent_key_for(&first)).await.unwrap();
+    for attempt in [&second, &challenger] {
+        let guarded = GuardedStore::new(store.clone());
+        let error = reconcile_attempt(&guarded, attempt, deadline())
+            .await
+            .expect_err("a missing generation-one QINT cannot confirm generation two");
+        assert!(
+            matches!(error, MetadataError::MissingMetadata),
+            "unexpected outcome: {error:?}"
+        );
+        let counts = guarded.counts();
+        assert_eq!(counts.creates, 0);
+        assert_eq!(counts.puts, 0);
+        assert_eq!(counts.swaps, 0);
+        assert_eq!(counts.deletes, 0);
+        assert_eq!(
+            store.object(&pointer_key_for(shard)).unwrap(),
+            pointer_bytes
+        );
+    }
+    assert_eq!(
+        reconcile_attempt(&store, &third, deadline()).await.unwrap(),
+        ReconcileOutcome::CommittedCurrent
+    );
+
+    // A corrupt generation-one QHIS and a corrupt generation-one QINT are
+    // respectively `CorruptRecord` for both historical branches.
+    let store = seed_legal_chain(shard, &intents);
+    store
+        .delete(&history_key_for(shard, first_committed))
+        .await
+        .unwrap();
+    seed_object(
+        store.as_ref(),
+        &history_key_for(shard, first_committed),
+        b"bad history",
+    );
+    for attempt in [&second, &challenger] {
+        assert!(matches!(
+            reconcile_attempt(&store, attempt, deadline()).await,
+            Err(MetadataError::CorruptRecord)
+        ));
+    }
+    let store = seed_legal_chain(shard, &intents);
+    seed_object(store.as_ref(), &intent_key_for(&first), b"bad intent");
+    for attempt in [&second, &challenger] {
+        assert!(matches!(
+            reconcile_attempt(&store, attempt, deadline()).await,
+            Err(MetadataError::CorruptRecord)
+        ));
+    }
+    assert_eq!(store.put_calls(), 0);
+    assert_eq!(store.delete_calls(), 0);
+    // The original chain still has byte-identical CURRENT after the corruption
+    // cases; only fixture setup wrote it.
+    assert_eq!(
+        store.object(&pointer_key_for(shard)).unwrap(),
+        pointer_bytes
+    );
+}
+
 #[tokio::test]
 async fn metadata_t8_different_history_winner_conflicts() {
     let shard = shard();
@@ -2051,23 +2695,27 @@ async fn metadata_t8_different_history_winner_conflicts() {
     );
 }
 
-/// Build the legal two-generation fixture used by the historical chronology
-/// regressions: `CURRENT` revision 4 under recovery generation 1, an exact
-/// first-generation QHIS whose winner is the supplied intent, its canonical
-/// QINT and a legal current second-generation intent.
+/// Build the legal three-generation fixture used by the historical chronology
+/// regressions: `CURRENT` revision 5 under recovery generation 1, an exact
+/// first-generation QHIS whose winner is the supplied impossible intent, its
+/// canonical QINT, and legal second- and third-generation intents/history. The
+/// intact second generation is the immediate predecessor of the current third,
+/// so the current observation stays valid and the impossible first generation
+/// is exercised only through the historical winner verifier.
 fn impossible_chronology_state(
     winner: &PublicationIntent,
 ) -> (Arc<FakeObjectStore>, CommittedGeneration) {
     let shard = winner.shard();
     let winner_committed = winner.committed().unwrap();
-    let second = Request::new(shard, 2, 0x8a)
-        .base(RemoteBaseGeneration::Committed(
-            RemoteGeneration::new(1, winner_committed.manifest()).unwrap(),
-        ))
-        .expected(3)
-        .intent();
-    let pointer = pointer_for(shard, &[winner_committed, second.committed().unwrap()]);
-    assert_eq!(pointer.revision().get(), 4, "CURRENT revision 4 fixture");
+    let second = next_generation_intent(shard, 2, winner_committed, 0x8a);
+    let second_committed = second.committed().unwrap();
+    let third = next_generation_intent(shard, 3, second_committed, 0x8f);
+    let third_committed = third.committed().unwrap();
+    let pointer = pointer_for(
+        shard,
+        &[winner_committed, second_committed, third_committed],
+    );
+    assert_eq!(pointer.revision().get(), 5, "CURRENT revision 5 fixture");
     assert_eq!(
         pointer.recovery_generation().get(),
         1,
@@ -2079,13 +2727,27 @@ fn impossible_chronology_state(
     let history_bytes = history.encode().unwrap();
     assert_eq!(history_bytes, oracle_history_bytes(&history));
     let store = Arc::new(conditional_store());
-    seed_pointer(&store, shard, &pointer);
-    seed_object(&store, &intent_key_for(&second), &second.encode().unwrap());
-    seed_object(&store, &intent_key_for(winner), &winner_bytes);
+    seed_pointer(store.as_ref(), shard, &pointer);
     seed_object(
-        &store,
+        store.as_ref(),
+        &intent_key_for(&second),
+        &second.encode().unwrap(),
+    );
+    seed_object(
+        store.as_ref(),
+        &intent_key_for(&third),
+        &third.encode().unwrap(),
+    );
+    seed_object(store.as_ref(), &intent_key_for(winner), &winner_bytes);
+    seed_object(
+        store.as_ref(),
         &history_key_for(shard, winner_committed),
         &history_bytes,
+    );
+    seed_object(
+        store.as_ref(),
+        &history_key_for(shard, second_committed),
+        &history_for(shard, second_committed).encode().unwrap(),
     );
     (store, winner_committed)
 }
@@ -2093,7 +2755,10 @@ fn impossible_chronology_state(
 /// Reconcile both the exact winning attempt and an absent-intent challenger
 /// with a different publication identity for the same target generation. The
 /// impossible chronology must fail closed before either historical outcome and
-/// without any production mutation.
+/// without any production mutation, while the legal current third generation is
+/// independently observable. This ensures the new current-generation
+/// predecessor read is not mistaken for execution of the historical winner
+/// verifier.
 async fn assert_impossible_winner_chronology(
     winner: &PublicationIntent,
     challenger: &PublicationIntent,
@@ -2109,9 +2774,10 @@ async fn assert_impossible_winner_chronology(
         pointer
             .committed()
             .map(|current| current.generation().get()),
-        Some(2),
-        "CURRENT selects the legal second generation"
+        Some(3),
+        "CURRENT selects the legal third generation"
     );
+    assert_eq!(pointer.revision().get(), 5);
     assert_eq!(
         PublicationHistory::decode(
             &store
@@ -2122,6 +2788,18 @@ async fn assert_impossible_winner_chronology(
         .unwrap()
         .committed(),
         winner_committed
+    );
+    // The current third generation has an intact second-generation predecessor,
+    // so an observation failure cannot explain the errors below.
+    let observation = read_authority_observation(&store, shard, deadline())
+        .await
+        .expect("the legal third generation observes");
+    assert_eq!(
+        observation
+            .pointer()
+            .committed()
+            .map(|current| current.generation().get()),
+        Some(3)
     );
     // The challenger has no stored intent record, so its reconciliation can
     // only fail through the historical winner-intent read.
@@ -2154,16 +2832,16 @@ async fn metadata_t8_impossible_historical_chronology_fails_closed() {
     let challenger = Request::new(shard, 1, 0x8b).intent();
 
     // A canonical QINT/QHIS pair whose checked publication revision equals the
-    // observed CURRENT revision. A later generation exists, so this winner
-    // cannot have been committed strictly before CURRENT.
-    let equal_revision = Request::new(shard, 1, 0x8c).expected(3).intent();
+    // observed CURRENT revision. A third generation exists, so this first
+    // generation winner cannot have been committed strictly before CURRENT.
+    let equal_revision = Request::new(shard, 1, 0x8c).expected(4).intent();
     assert_eq!(
         equal_revision
             .expected_revision()
             .checked_next()
             .unwrap()
             .get(),
-        4,
+        5,
         "the winner's checked publication revision equals CURRENT"
     );
     assert_impossible_winner_chronology(&equal_revision, &challenger).await;
@@ -2193,22 +2871,40 @@ async fn historical_state_error(
 ) -> MetadataError {
     let shard = attempt.shard();
     let target_committed = target.committed().unwrap();
-    let second = Request::new(shard, 2, 0x7a)
-        .base(RemoteBaseGeneration::Committed(remote_generation(
-            1,
-            b"manifest-1",
-        )))
-        .expected(3)
-        .intent();
-    let pointer = pointer_for(shard, &[target_committed, second.committed().unwrap()]);
+    let second = next_generation_intent(shard, 2, target_committed, 0x7a);
+    let second_committed = second.committed().unwrap();
+    let third = next_generation_intent(shard, 3, second_committed, 0x8f);
+    let third_committed = third.committed().unwrap();
+    let pointer = pointer_for(
+        shard,
+        &[target_committed, second_committed, third_committed],
+    );
     let store = Arc::new(conditional_store());
-    seed_pointer(&store, shard, &pointer);
-    seed_object(&store, &intent_key_for(&second), &second.encode().unwrap());
-    seed_object(&store, &intent_key_for(target), &target.encode().unwrap());
+    seed_pointer(store.as_ref(), shard, &pointer);
     seed_object(
-        &store,
+        store.as_ref(),
+        &intent_key_for(&second),
+        &second.encode().unwrap(),
+    );
+    seed_object(
+        store.as_ref(),
+        &intent_key_for(&third),
+        &third.encode().unwrap(),
+    );
+    seed_object(
+        store.as_ref(),
+        &intent_key_for(target),
+        &target.encode().unwrap(),
+    );
+    seed_object(
+        store.as_ref(),
         &history_key_for(shard, target_committed),
         &history_for(shard, target_committed).encode().unwrap(),
+    );
+    seed_object(
+        store.as_ref(),
+        &history_key_for(shard, second_committed),
+        &history_for(shard, second_committed).encode().unwrap(),
     );
     match mutation {
         HistoryMutation::DeleteHistory => {
@@ -2278,28 +2974,63 @@ async fn metadata_t8_history_winner_intent_must_bind_the_winner_descriptor() {
     let winner = Request::new(shard, 1, 0x7d).intent();
     let winner_committed = winner.committed().unwrap();
     let attempt = Request::new(shard, 1, 0x7e).intent();
-    let second = Request::new(shard, 2, 0x7f)
-        .base(RemoteBaseGeneration::Committed(remote_generation(
-            1,
-            b"manifest-1",
-        )))
-        .expected(3)
-        .intent();
-    let pointer = pointer_for(shard, &[winner_committed, second.committed().unwrap()]);
+    let second = next_generation_intent(shard, 2, winner_committed, 0x7f);
+    let second_committed = second.committed().unwrap();
+    let third = next_generation_intent(shard, 3, second_committed, 0x80);
+    let third_committed = third.committed().unwrap();
+    let pointer = pointer_for(
+        shard,
+        &[winner_committed, second_committed, third_committed],
+    );
+    let pointer_bytes = pointer.encode().unwrap();
     let store = Arc::new(conditional_store());
-    seed_pointer(&store, shard, &pointer);
-    seed_object(&store, &intent_key_for(&second), &second.encode().unwrap());
+    seed_pointer(store.as_ref(), shard, &pointer);
     seed_object(
-        &store,
+        store.as_ref(),
+        &intent_key_for(&second),
+        &second.encode().unwrap(),
+    );
+    seed_object(
+        store.as_ref(),
+        &intent_key_for(&third),
+        &third.encode().unwrap(),
+    );
+    seed_object(
+        store.as_ref(),
         &history_key_for(shard, winner_committed),
         &history_for(shard, winner_committed).encode().unwrap(),
     );
-    let foreign = Request::new(shard, 1, 0x80).intent();
-    seed_object(&store, &intent_key_for(&winner), &foreign.encode().unwrap());
+    seed_object(
+        store.as_ref(),
+        &history_key_for(shard, second_committed),
+        &history_for(shard, second_committed).encode().unwrap(),
+    );
+    // The current third generation observes because its immediate predecessor is
+    // the intact second generation; the foreign record only corrupts the
+    // historical winner-intent binding for the first generation.
+    read_authority_observation(&store, shard, deadline())
+        .await
+        .expect("the legal third generation observes");
+    let foreign = Request::new(shard, 1, 0x81).intent();
+    seed_object(
+        store.as_ref(),
+        &intent_key_for(&winner),
+        &foreign.encode().unwrap(),
+    );
+    let guarded = GuardedStore::new(store.clone());
     assert!(matches!(
-        reconcile_attempt(&store, &attempt, deadline()).await,
+        reconcile_attempt(&guarded, &attempt, deadline()).await,
         Err(MetadataError::InconsistentAuthority)
     ));
+    let counts = guarded.counts();
+    assert_eq!(counts.creates, 0);
+    assert_eq!(counts.puts, 0);
+    assert_eq!(counts.swaps, 0);
+    assert_eq!(counts.deletes, 0);
+    assert_eq!(
+        store.object(&pointer_key_for(shard)).unwrap(),
+        pointer_bytes
+    );
 }
 
 #[tokio::test]
@@ -2762,7 +3493,11 @@ async fn metadata_reconcile_maps_optional_and_required_read_failures() {
         Err(MetadataError::Deadline)
     ));
 
-    // A required history read interrupt is an unavailable authority failure.
+    // A required history read interrupt in the historical path is an
+    // unavailable authority failure. Read order: current intent (1), the
+    // current commit's predecessor history (2) and bound QINT (3), the original
+    // intent (4), the target history in the historical branch (5), and the
+    // winning intent (6).
     let pointer = pointer_for(shard, &[first_committed, second.committed().unwrap()]);
     let store = Arc::new(conditional_store());
     seed_pointer(&store, shard, &pointer);
@@ -2773,11 +3508,27 @@ async fn metadata_reconcile_maps_optional_and_required_read_failures() {
         &history_key_for(shard, first_committed),
         &history_for(shard, first_committed).encode().unwrap(),
     );
-    let guarded = GuardedStore::new(store);
-    // Reads: current intent (1), original intent (2), history (3).
-    guarded.fail_get_at(3, FakeGet::Interrupt);
+    let guarded = GuardedStore::new(store.clone());
+    guarded.fail_get_at(5, FakeGet::Interrupt);
     assert!(matches!(
         reconcile_attempt(&guarded, &first, deadline()).await,
+        Err(MetadataError::Unavailable(_))
+    ));
+    assert_eq!(
+        store.object(&pointer_key_for(shard)).unwrap(),
+        pointer.encode().unwrap()
+    );
+    assert_eq!(guarded.counts().creates, 0);
+    assert_eq!(guarded.counts().puts, 0);
+    assert_eq!(guarded.counts().swaps, 0);
+    assert_eq!(guarded.counts().deletes, 0);
+
+    // The new current-commit predecessor history read maps an interrupt to the
+    // same unavailable authority failure.
+    let guarded = GuardedStore::new(store.clone());
+    guarded.fail_get_at(2, FakeGet::Interrupt);
+    assert!(matches!(
+        read_authority_observation(&guarded, shard, deadline()).await,
         Err(MetadataError::Unavailable(_))
     ));
 }
