@@ -1,6 +1,6 @@
 # Distributed architecture — v0.2 design register
 
-**Status:** approved architectural direction; implementation and protocol qualification pending. These documents specify the intended distributed system, not shipped functionality. The standalone `quervant-core` remains usable without etcd, cluster services, or distributed dependencies.
+**Status:** approved architectural direction; D01–D04 foundations are merged, including the bounded D04 publication-authority implementation and qualification. D05–D15 remain future work. These documents define the intended system and its safety requirements; implementation claims are limited to explicitly recorded completed work packages. The standalone `quervant-core` remains usable without etcd, cluster services, or distributed dependencies.
 
 ## Documents and authority
 
@@ -15,7 +15,7 @@
 9. [09 — DS-001 service interfaces and presentation protocols](09-SERVICE-PROTOCOLS.md): common application services; Tonic/gRPC internal RPC; Axum/HTTP JSON, NDJSON and native gRPC client streaming.
 10. [10 — XJ-001 cross-index query foundation](10-CROSS-INDEX-FOUNDATION.md): stable IndexId, schema/index-set catalog, typed union query IR, pinned multi-index vectors and exact multi-index semantics.
 
-**Implementation roadmap:** [D01–D15 — distributed v0.2 work packages](ROADMAP.md). **D04-ARCH (working draft):** [Publication Authority architecture](D04-PUBLICATION-AUTHORITY.md) and [D04 implementation roadmap](D04-PUBLICATION-AUTHORITY-ROADMAP.md) reconcile FP-002 before any D04 implementation. They do not yet amend the approved safety contracts or certify provider behavior. **Cross-subsystem coordination:** [Distributed / Graph / Ontology integration roadmap](../INTEGRATION_ROADMAP.md), which defines shared contract and safety gates for later graph/ontology consumers. Work-package IDs are planning labels; this documentation does not claim implementation.
+**Implementation roadmap:** [D01–D15 — distributed v0.2 work packages](ROADMAP.md). **D04 (DONE):** [Publication Authority architecture](D04-PUBLICATION-AUTHORITY.md) and the [completed D04 implementation roadmap](D04-PUBLICATION-AUTHORITY-ROADMAP.md) record the approved FP-002 design and its twelve merged implementation PRs. The [D04 closeout and D05 handoff](D04-CLOSEOUT.md) describe the delivered boundaries and bounded provider qualification; they do not establish universal provider behavior, complete GC/DR safety or v0.2 release acceptance. **Cross-subsystem coordination:** [Distributed / Graph / Ontology integration roadmap](../INTEGRATION_ROADMAP.md), which defines shared contract and safety gates for later graph/ontology consumers. Work-package IDs are stable planning labels, not GitHub PR numbers; see the roadmap and closeout for implementation status and evidence.
 
 These files are the **normative distributed design register**. [../ARCHITECTURE.md](../ARCHITECTURE.md) is the cross-release overview; [../ROADMAP.md](../ROADMAP.md) owns release boundaries. Existing core storage, query and mutation contracts remain authoritative for shard-local behavior. Where a prior distributed overview differs, this register supersedes it. Do not modify core behavior to satisfy distributed orchestration without an explicit compatibility decision.
 
