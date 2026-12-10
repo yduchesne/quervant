@@ -15,7 +15,7 @@ D04-ARCH is an external documentation prerequisite; merge it before running this
 ## D04-A: ObjectStore conditional-update contract
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 Implement the approved provider-neutral ConditionalObjectStore extension and exact-token API in quervant-objectstore, preserving the existing immutable ObjectStore and standalone behavior. D04-ARCH must already be approved and merged; inspect the current architecture and provider baseline. Own the first fail-closed D04 real-RustFS runner and hosted test selection.
@@ -59,7 +59,7 @@ Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative 
 ## D04-B: Storage credential isolation
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 Qualify actual provider-enforced Administrator, Authority, Writer and Reader boundaries. Use the approved canonical authority/data namespaces, including Authority-only immutable intent and history metadata. Direct writer upload is create-only; no trusted promotion fallback without a new architectural decision.
@@ -102,7 +102,7 @@ Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative 
 ## D04-C: Publication pointer and state machine
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 Implement the approved pure Rust publication module, typed identities, canonical shard keys and bounded QPUB v1 pointer codec. Include committed publication and intent descriptors, deterministic shard-scoped RecoveryOperationId and GrantId, and the approved recovery semantics. Settle exact codec/API details in the plan; no operational I/O or activation.
@@ -138,7 +138,7 @@ Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative 
 ## D04-P1: Catalog provisioning lifecycle
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 Extend D02 catalog and D03 managed-placement admission with irreversible Provisioning/Provisioned states and bounded durable per-index provisioning progress. Define the canonical initial allocation and recovery-control records and keys; typed leader-fenced begin/progress/finish metadata operations, including their atomic initial-domain/progress update. No ObjectStore writes, grant issuance, operational recovery or activation.
@@ -186,7 +186,7 @@ Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative 
 ## D04-P2: Durable shard authority initialization
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 Compose D04-P1 admission, initial allocation/recovery records and progress with D04-A/B/C strict conditional creation of initial shard authority pointers. Deliver a reusable fail-closed combined etcd/RustFS test runner at tests/distributed/run-publication.sh and applicable hosted real-service integration. No grants or data publication.
@@ -234,7 +234,7 @@ Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative 
 ## D04-D: Durable writer grant allocation
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 Extend the Coordinator with the approved per-shard durable allocation record, deterministic shard-scoped grant identity, exact desired assignment and schema/routing binding. Reuse D03 pinned reads and fenced transactions. Extend the explicit durable allocation record established in D04-P1/P2; reuse the initial NORMAL recovery gate. No pointer writes.
@@ -291,7 +291,7 @@ Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative 
 ## D04-E: Writer ownership installation
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 Implement the trusted Coordinator-only install_owner operation through Publication Authority. Validate exact latest grant, matching explicit NORMAL recovery gate and current leadership/placement from a fresh pinned snapshot; one exact-token CAS per invocation; bounded read-only reconciliation. No generation publication or writer activation.
@@ -344,7 +344,7 @@ Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative 
 ## D04-F: Core publication preparation
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 Implement the distinct cluster-neutral ExternalPublicationWriter, exact base/candidate descriptors, shared immutable preparation/verification/materialization and generation-plus-digest remote manifest addressing. Preserve standalone writer and existing local/binary formats. No cluster dependencies in core; no external-mode remote pointer mutation.
@@ -400,7 +400,7 @@ Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative 
 ## D04-G1: Durable publication metadata
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 Implement immutable Authority-only intent/history records, canonical codecs and keys, exact create/confirm and read-only historical reconciliation. Preserve-before-advance helpers must accept only validated authoritative committed observations. No CURRENT advancement.
@@ -451,7 +451,7 @@ Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative 
 ## D04-G2: Fenced generation publication
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 Compose approved publication request and transport-independent trusted node/incarnation context, exact grant/owner/recovery/revision/base admission, independent verification, history preservation, durable intent and retain-all protection with one exact-token CAS per invocation. Expose separate authorized read-only reconcile_publication using D04-G1 outcome logic. No public writer traffic before D04-H/I and D05.
@@ -508,7 +508,7 @@ Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative 
 ## D04-H: Recovery-generation barriers
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 Extend the provisioned durable per-shard recovery gate with privileged closed operational phases and exact deterministic source/target operation binding; verify all ordinary grant/installation/publication paths enforce the gate and matching generation. Implement BeginRecovery, post-barrier verification, authorized allocation-domain reset, FinishRecovery and fenced admission reopening. No full disaster recovery or node activation.
@@ -562,7 +562,7 @@ Read docs/distributed/D04-PUBLICATION-AUTHORITY.md and the applicable normative 
 ## D04-I: Cross-component correctness
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 Exercise completed D04 components with a reusable integrated Rust fixture, real authenticated three-member etcd and pinned scoped RustFS, actual core writers, and bounded deterministic Rust state exploration. This is an integration PR, not unfinished component implementation or full Search Node deployment.
