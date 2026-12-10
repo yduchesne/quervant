@@ -1963,6 +1963,71 @@ async fn publication_g2_real_r05_recovery_generation_barrier_preserves_and_advan
         ControlError::InvalidAuthority,
         "the closed gate rejects a successor's ordinary grant"
     );
+
+    // CR-2: the authorized successor must deny an earlier valid recovery
+    // operation through the production durable FENCING gate comparison, not
+    // through the pure pointer operation guard, and must leave every
+    // authoritative record untouched. Snapshot after the legitimate election so
+    // the only permitted difference is none at all.
+    let denied_pointer = rig.fixture.root_get(&pointer_path).body;
+    let denied_etag = rig.fixture.root_etag(&pointer_path).expect("pointer ETag");
+    let denied_etcd = rig.etcd_image().await;
+    let denied_gate = denied_etcd
+        .get(&recovery_key(rig.index, 0))
+        .expect("durable recovery gate")
+        .clone();
+    let denied_allocation = denied_etcd
+        .get(&grant_key(rig.index, 0))
+        .expect("durable allocation")
+        .clone();
+    rig.store.reset();
+    assert_eq!(
+        rig.recover(first_operation).await.unwrap_err(),
+        ControlError::OperationConflict,
+        "the durable FENCING gate rejects a different authorized operation"
+    );
+    assert_eq!(
+        rig.store.counts(),
+        (0, 0, 0),
+        "the denied recovery operation submits no provider create, CAS or delete"
+    );
+    assert_eq!(
+        rig.store.puts(),
+        0,
+        "the denied recovery operation writes no provider object"
+    );
+    let after_denial = rig.etcd_image().await;
+    let changed = changed_etcd_keys(&denied_etcd, &after_denial);
+    assert!(
+        changed.is_empty(),
+        "the denied recovery operation writes no etcd record: {:?}",
+        changed
+            .iter()
+            .map(|key| String::from_utf8_lossy(key).into_owned())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        after_denial.get(&recovery_key(rig.index, 0)),
+        Some(&denied_gate),
+        "the denied recovery operation keeps the exact gate bytes and MVCC version"
+    );
+    assert_eq!(
+        after_denial.get(&grant_key(rig.index, 0)),
+        Some(&denied_allocation),
+        "the denied recovery operation keeps the exact allocation bytes and MVCC version"
+    );
+    assert_eq!(
+        rig.fixture.root_get(&pointer_path).body,
+        denied_pointer,
+        "the denied recovery operation keeps the root QPUB bytes"
+    );
+    assert_eq!(
+        rig.fixture.root_etag(&pointer_path).as_deref(),
+        Some(denied_etag.as_str()),
+        "the denied recovery operation keeps the root QPUB ETag"
+    );
+    // The typed denial must leave the successor able to resume the operation
+    // its durable gate actually names.
     assert_eq!(
         rig.recover(second_operation).await.unwrap(),
         crate::control::RecoveryOutcome::Reopened

@@ -268,13 +268,20 @@ expires the observed fake leader lease, elects a successor coordinator at a
 higher term and requires the superseded coordinator's still-valid grant
 operation to return the exact typed `NotLeader` with unchanged authority and
 zero grant/provider mutation, after which the successor replays the durable
-grant. A withheld installation acknowledgment records the intended successor
-and resolves only through that branch's real versioned authority read; it never
-marks a takeover on an unchanged owner replay and is never inferred from a later
-owner. `BeginRecovery` continues from an already-durable matching `FENCING` gate
-without rewriting it, and a required historical QHIS that is missing or corrupt
-is a fail-closed `MissingMetadata`/`CorruptRecord` classification that leaves
-the applied attempt outstanding until the exact proof is restored. Its R4
+grant. Multiple withheld installation acknowledgments are kept as independent
+records keyed by their exact successor revision; each resolves only through its
+own real versioned authority read, so a second changed-owner lost
+acknowledgment never overwrites the first and a later owner never resolves an
+earlier installation. `BeginRecovery` continues from an already-durable
+matching `FENCING` gate without rewriting it; the pure pointer operation guard
+and the production durable-gate comparison are exercised as separate controls,
+the latter in real R5 with a typed `OperationConflict`, zero forwarded CAS and
+unchanged `QPUB`/gate/allocation bytes and versions. A required historical QHIS
+that is missing or corrupt is a fail-closed `MissingMetadata`/`CorruptRecord`
+classification that leaves the same applied attempt outstanding, and restoring
+the exact proof in each returned faulted successor then reconciles that attempt
+historically. Reconciliation classifies the complete typed result, including
+the exact conflict winner, before any state or witness update. Its R4
 counterpart keeps an applied lost-acknowledgment attempt unresolved across a
 successor publication and only then confirms it from the exact QHIS; the real R4
 case now reproduces that ordering with the provider fault switches,

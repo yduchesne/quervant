@@ -467,16 +467,28 @@ struct Metadata {
     histories: BTreeMap<u64, PublicationHistory>,
 }
 
-/// A test-only installation whose applied successor has not yet been observed
-/// through the branch store. The operational acknowledgment was withheld, so the
-/// model keeps the exact intended successor pending instead of inferring
-/// delivery from the returned operation.
+/// One test-only installation whose applied successor has not yet been
+/// observed through the branch store. The operational acknowledgment was
+/// withheld, so the model keeps the exact intended successor pending instead of
+/// inferring delivery from the returned operation.
+///
+/// Each withheld acknowledgment is an independent durable fact: a later changed
+/// installation is a *different* successor and never a receipt for an earlier
+/// one, so the model retains one entry per exact successor pointer revision.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PendingInstall {
     grant: WriterGrant,
     owner: InstalledOwner,
     pointer_bytes: Vec<u8>,
     revision: PointerRevision,
+}
+
+impl PendingInstall {
+    /// Whether one real versioned pointer observation is exactly this pending
+    /// installation's applied successor.
+    fn matches(&self, revision: PointerRevision, pointer_bytes: &[u8]) -> bool {
+        self.revision == revision && self.pointer_bytes == pointer_bytes
+    }
 }
 
 /// The disposable proof image of one generation's canonical QHIS.
@@ -511,7 +523,11 @@ struct ModelState {
     leader: u64,
     attempt_count: u8,
     barrier_owner: Option<InstalledOwner>,
-    pending_install: Option<PendingInstall>,
+    /// Every unresolved withheld installation acknowledgment, keyed by the
+    /// exact successor pointer revision. Two recovery generations with at most
+    /// two epochs each admit at most four changed installations, so the bound is
+    /// asserted rather than truncated and no entry is ever overwritten.
+    pending_install: BTreeMap<u64, PendingInstall>,
     proof_fault: Option<ProofFault>,
 }
 
@@ -538,7 +554,7 @@ impl ModelState {
             leader: 1,
             attempt_count: 0,
             barrier_owner: None,
-            pending_install: None,
+            pending_install: BTreeMap::new(),
             proof_fault: None,
         }
     }
@@ -607,7 +623,7 @@ enum Event {
     BeginRecovery,
     VerifyPostBarrier,
     FinishRecovery,
-    WrongRecoveryGate,
+    PureOperationMismatch,
     Reconcile,
     ReconcileEarlier,
     ClosedAllocate,
@@ -634,7 +650,7 @@ impl Event {
         Event::BeginRecovery,
         Event::VerifyPostBarrier,
         Event::FinishRecovery,
-        Event::WrongRecoveryGate,
+        Event::PureOperationMismatch,
         Event::Reconcile,
         Event::ReconcileEarlier,
         Event::ClosedAllocate,
@@ -653,10 +669,11 @@ struct Reached {
     install_replay: bool,
     install_observed: bool,
     install_observation_mismatch: bool,
+    multiple_pending_installs: bool,
     historical: bool,
     completed_recovery: bool,
     fenced_begin: bool,
-    mismatched_recovery_gate: bool,
+    pure_operation_guard: bool,
     leader_failover: bool,
     leader_two_allocation: bool,
     stale_grant: bool,
@@ -864,6 +881,14 @@ fn classify_reconcile(
 }
 
 /// Apply one actual reconciliation result to the tracked state.
+///
+/// This is the single complete update boundary: the produced result is fully
+/// classified -- including the exact conflict winner -- before *any* canonical
+/// state or witness changes. A rejected verdict therefore removes no
+/// outstanding attempt, records no confirmation or nonconfirmation and sets no
+/// reached flag. Only a definitive outcome (exact current/historical, conflict
+/// or rejection) resolves the matching outstanding attempt; an unresolved or
+/// proof-unavailable result keeps it pending.
 fn apply_reconcile(
     state: &mut ModelState,
     attempt: &Attempt,
@@ -871,7 +896,20 @@ fn apply_reconcile(
     reached: &mut Reached,
     record: bool,
 ) {
-    match classify_reconcile(state, attempt, result) {
+    let effect = classify_reconcile(state, attempt, result);
+    let definitive = matches!(
+        effect,
+        ReconcileEffect::ConfirmedCurrent
+            | ReconcileEffect::ConfirmedHistorical
+            | ReconcileEffect::Conflict(_)
+            | ReconcileEffect::Rejected
+    );
+    if record && definitive && state.outstanding.get(&attempt.grant_id()) == Some(attempt) {
+        // Remove only this exact resolved attempt; a same-grant later candidate
+        // and every unrelated outstanding attempt stay outstanding.
+        state.outstanding.remove(&attempt.grant_id());
+    }
+    match effect {
         ReconcileEffect::ConfirmedCurrent => {
             reached.reconcile_current = true;
             confirm_attempt(state, attempt, record);
@@ -1040,8 +1078,14 @@ fn check_state(previous: Option<&ModelState>, state: &ModelState, event: Event, 
     );
     // A withheld installation acknowledgment stays pending until the branch
     // store exposes exactly the intended successor, and a later successor never
-    // retroactively confirms it.
-    if let Some(pending) = &state.pending_install {
+    // retroactively confirms it. Every entry is independently checked: one
+    // exact successor per exercised revision.
+    for (key, pending) in &state.pending_install {
+        assert_eq!(
+            *key,
+            pending.revision.get(),
+            "a pending installation is keyed by its exact successor revision"
+        );
         assert_eq!(
             pending.owner,
             owner_for(&pending.grant),
@@ -1074,6 +1118,10 @@ fn check_state(previous: Option<&ModelState>, state: &ModelState, event: Event, 
             );
         }
     }
+    assert!(
+        state.pending_install.len() <= 4,
+        "the two-generation/two-epoch model admits at most four withheld installations"
+    );
     // A proof fault only hides an intact canonical historical descriptor for a
     // generation a later pointer requires.
     if let Some(fault) = state.proof_fault {
@@ -1321,24 +1369,59 @@ fn check_state(previous: Option<&ModelState>, state: &ModelState, event: Event, 
         assert_eq!(previous.gate_bytes, state.gate_bytes);
         assert_eq!(previous.allocation_bytes, state.allocation_bytes);
         assert!(
-            previous.pending_install.is_some(),
+            !previous.pending_install.is_empty(),
             "an observation resolves an outstanding pending installation"
         );
-        assert!(
-            state.pending_install.is_none(),
-            "a matching versioned observation resolves the pending acknowledgment"
+        // Exactly one real observation removes exactly its unique matching
+        // successor and preserves every mismatched pending installation.
+        assert_eq!(
+            state.pending_install.len() + 1,
+            previous.pending_install.len(),
+            "an observation resolves exactly its one matching successor"
+        );
+        let mut removed = Vec::new();
+        for (key, pending) in &previous.pending_install {
+            match state.pending_install.get(key) {
+                Some(retained) => assert_eq!(
+                    retained, pending,
+                    "an observation never rewrites an unresolved pending installation"
+                ),
+                None => removed.push(*key),
+            }
+        }
+        assert_eq!(
+            removed,
+            vec![state.pointer.revision().get()],
+            "the resolved entry is the successor the durable pointer names"
         );
     }
     if event == Event::InstallLostAck
         && let Some(previous) = previous
     {
-        assert!(
-            state.pending_install.is_some(),
-            "a withheld installation acknowledgment remains pending"
-        );
         assert_ne!(
             state.pointer, previous.pointer,
             "a lost installation acknowledgment applied a changed successor"
+        );
+        assert_eq!(
+            state.pending_install.len(),
+            previous.pending_install.len() + 1,
+            "a withheld installation acknowledgment adds exactly one pending record"
+        );
+        for (key, pending) in &previous.pending_install {
+            assert_eq!(
+                state.pending_install.get(key),
+                Some(pending),
+                "a second lost installation acknowledgment never replaces an unresolved one"
+            );
+        }
+        let recorded = state
+            .pending_install
+            .get(&state.pointer.revision().get())
+            .expect("a withheld installation acknowledgment records its exact successor");
+        assert_eq!(
+            recorded.pointer_bytes,
+            state.pointer.encode().expect("canonical pointer bytes"),
+            "the pending record is the exact durable successor"
         );
     }
     if event == Event::FinishRecovery {
@@ -1846,12 +1929,27 @@ async fn next_state(
                 }
                 if event == Event::InstallLostAck {
                     reached.lost_ack = true;
-                    next.pending_install = Some(PendingInstall {
-                        grant,
-                        owner: installed.owner(),
-                        pointer_bytes: pointer.encode().expect("canonical pointer bytes"),
-                        revision: pointer.revision(),
-                    });
+                    let key = pointer.revision().get();
+                    let replaced = next.pending_install.insert(
+                        key,
+                        PendingInstall {
+                            grant,
+                            owner: installed.owner(),
+                            pointer_bytes: pointer.encode().expect("canonical pointer bytes"),
+                            revision: pointer.revision(),
+                        },
+                    );
+                    assert!(
+                        replaced.is_none(),
+                        "a lost acknowledgment never overwrites an unresolved installation"
+                    );
+                    assert!(
+                        next.pending_install.len() <= 4,
+                        "the two-generation/two-epoch model admits at most four withheld installations"
+                    );
+                    if next.pending_install.len() > 1 {
+                        reached.multiple_pending_installs = true;
+                    }
                 }
             } else {
                 reached.install_replay = true;
@@ -1869,14 +1967,21 @@ async fn next_state(
                 );
                 if event == Event::InstallLostAck {
                     // An exact replay replaces nothing, so there is no applied
-                    // installation whose acknowledgment could be withheld.
+                    // installation whose acknowledgment could be withheld and
+                    // no lost-ack record is created.
+                    assert_eq!(
+                        next.pending_install, state.pending_install,
+                        "an exact owner replay creates no lost-ack installation record"
+                    );
                     return None;
                 }
             }
             Some(next)
         }
         Event::ObserveInstall => {
-            let pending = state.pending_install.clone()?;
+            if state.pending_install.is_empty() {
+                return None;
+            }
             let branch = Branch::open(
                 world,
                 &state.pointer,
@@ -1934,29 +2039,59 @@ async fn next_state(
                 observed.bytes,
                 "the observed pointer round-trips byte-for-byte"
             );
-            assert!(
-                observed_pointer.revision().get() >= pending.revision.get(),
-                "the durable pointer never precedes a pending installation"
-            );
-            if observed_pointer.revision() == pending.revision
-                && observed.bytes == pending.pointer_bytes
-            {
-                assert_eq!(
-                    observed_pointer.owner(),
-                    Some(pending.owner),
-                    "the resolved observation names the intended owner"
+            // Compare the one real observation against every exact pending
+            // successor. Revisions are unique, so at most one entry matches.
+            let mut matches = Vec::new();
+            for (key, pending) in &state.pending_install {
+                assert!(
+                    observed_pointer.revision().get() >= pending.revision.get(),
+                    "the durable pointer never precedes a pending installation"
                 );
-                next.pending_install = None;
-                reached.install_observed = true;
-                Some(next)
-            } else {
-                assert_ne!(
-                    observed.bytes, pending.pointer_bytes,
-                    "a mismatched observation never confirms the pending installation"
+                if pending.matches(observed_pointer.revision(), &observed.bytes) {
+                    matches.push(*key);
+                } else {
+                    assert_ne!(
+                        observed.bytes, pending.pointer_bytes,
+                        "a mismatched observation never confirms a pending installation"
+                    );
+                }
+            }
+            assert!(
+                matches.len() <= 1,
+                "at most one pending installation can name the observed revision"
+            );
+            let Some(matched) = matches.first() else {
+                // No pending successor matches this authoritative observation:
+                // the earlier record stays pending because a later owner is not
+                // a historical installation receipt.
+                assert_eq!(
+                    next.pending_install, state.pending_install,
+                    "an unmatched observation resolves no pending installation"
                 );
                 reached.install_observation_mismatch = true;
-                None
-            }
+                return None;
+            };
+            let pending = state
+                .pending_install
+                .get(matched)
+                .expect("the matched pending installation");
+            assert_eq!(
+                observed_pointer.owner(),
+                Some(pending.owner),
+                "the resolved observation names the intended owner"
+            );
+            assert_eq!(
+                next.pending_install.remove(matched),
+                Some(pending.clone()),
+                "exactly the observed successor stops being pending"
+            );
+            assert_eq!(
+                next.pending_install.len() + 1,
+                state.pending_install.len(),
+                "one observation resolves exactly one pending installation"
+            );
+            reached.install_observed = true;
+            Some(next)
         }
         Event::PublishApplied | Event::PublishLostAck | Event::PublishNotApplied => {
             if closed {
@@ -2319,7 +2454,12 @@ async fn next_state(
             }
             Some(next)
         }
-        Event::WrongRecoveryGate => {
+        Event::PureOperationMismatch => {
+            // The pure `PublicationPointer` operation guard, kept under an
+            // accurate name: the durable gate already names the correct
+            // operation, so only the pointer's source/target-pair binding can
+            // reject the call. The durable-gate comparison itself is exercised
+            // through the authorized successor recovery call in real R5.
             if state.gate_phase != PHASE_FENCING || state.pointer.state() != PointerState::Normal {
                 return None;
             }
@@ -2338,11 +2478,11 @@ async fn next_state(
             let error = state
                 .pointer
                 .begin_recovery(state.pointer.revision(), shard, source, foreign)
-                .expect_err("a foreign gate identity never begins recovery");
+                .expect_err("a foreign operation identity never begins recovery");
             assert_eq!(
                 error,
                 PublicationError::OperationMismatch,
-                "the mismatched durable gate reaches the operation guard"
+                "the pure pointer operation guard reports OperationMismatch"
             );
             assert_eq!(
                 state.pointer.encode().expect("canonical pointer bytes"),
@@ -2354,7 +2494,7 @@ async fn next_state(
                 "a rejected Begin leaves the durable gate unchanged"
             );
             assert_eq!(state.pointer.state(), PointerState::Normal);
-            reached.mismatched_recovery_gate = true;
+            reached.pure_operation_guard = true;
             None
         }
         Event::VerifyPostBarrier => {
@@ -2405,18 +2545,9 @@ async fn next_state(
                 .clone();
             let result = run_reconcile(state, &attempt.intent).await;
             let facts = state_facts(state, &attempt);
-            // Only an outcome the engine actually established resolves the
-            // attempt; an unavailable historical proof leaves it pending.
-            let established = matches!(
-                (&facts, &result),
-                (Facts::Current, Ok(ReconcileOutcome::CommittedCurrent))
-                    | (Facts::Historical, Ok(ReconcileOutcome::CommittedHistorical))
-                    | (Facts::Conflict, Ok(ReconcileOutcome::Conflict { .. }))
-                    | (Facts::Rejected, Ok(ReconcileOutcome::Rejected))
-            );
-            if established {
-                next.outstanding.remove(&attempt.grant_id());
-            }
+            // The shared boundary validates the complete result and then
+            // performs every permitted update itself; the event performs no
+            // collection mutation beforehand.
             apply_reconcile(&mut next, &attempt, &result, reached, true);
             // An unresolved or proof-unavailable attempt stays outstanding,
             // unconfirmed and never definitively rejected.
@@ -2432,6 +2563,11 @@ async fn next_state(
                 assert!(
                     !next.unconfirmed.contains(&attempt),
                     "a pending attempt is never a definitive nonconfirmation"
+                );
+            } else {
+                assert!(
+                    !next.outstanding.contains_key(&attempt.grant_id()),
+                    "a definitively resolved attempt stops being outstanding"
                 );
             }
             Some(next)
@@ -2913,10 +3049,11 @@ fn merge_reached(into: &mut Reached, from: &Reached) {
     into.install_replay |= from.install_replay;
     into.install_observed |= from.install_observed;
     into.install_observation_mismatch |= from.install_observation_mismatch;
+    into.multiple_pending_installs |= from.multiple_pending_installs;
     into.historical |= from.historical;
     into.completed_recovery |= from.completed_recovery;
     into.fenced_begin |= from.fenced_begin;
-    into.mismatched_recovery_gate |= from.mismatched_recovery_gate;
+    into.pure_operation_guard |= from.pure_operation_guard;
     into.leader_failover |= from.leader_failover;
     into.leader_two_allocation |= from.leader_two_allocation;
     into.stale_grant |= from.stale_grant;
@@ -2991,6 +3128,10 @@ async fn publication_i_model_m1_explores_bounded_state_and_reaches_controls() {
         "negative control: a later different owner never confirms a pending installation"
     );
     assert!(
+        reached.multiple_pending_installs,
+        "positive control: two changed-owner lost acknowledgments stay independently pending"
+    );
+    assert!(
         reached.leader_failover,
         "positive control: a real fake lease expiry, successor election and typed \
          stale-leader denial"
@@ -3004,8 +3145,9 @@ async fn publication_i_model_m1_explores_bounded_state_and_reaches_controls() {
         "positive control: Begin resumes from the durable FENCING interruption point"
     );
     assert!(
-        reached.mismatched_recovery_gate,
-        "negative control: a foreign FENCING gate cannot begin recovery"
+        reached.pure_operation_guard,
+        "negative control: the pure pointer operation guard rejects a foreign operation \
+         identity while the durable gate already names the correct one"
     );
     assert!(
         reached.historical,
@@ -3154,6 +3296,100 @@ async fn publication_i_model_m2_no_false_confirmation_verdict_trips() {
         rejected_state.unconfirmed.is_empty(),
         "a rejected verdict is not a definitive nonconfirmation"
     );
+
+    // A conflict result must name the independently stored winner. Any other
+    // descriptor is a false verdict and the same complete boundary rejects it
+    // before the outstanding attempt is removed, a nonconfirmation recorded or a
+    // witness flag set.
+    let competitor = attempt_for(&state, owner, 0xa3, Ack::Applied);
+    let mut conflicting = state.clone();
+    hold_intent(&mut conflicting, &competitor);
+    conflicting.pointer = changed(conflicting.pointer.publish_generation(
+        conflicting.pointer.revision(),
+        shard,
+        recovery(1),
+        owner,
+        None,
+        competitor.target(),
+    ));
+    let stored_winner = conflicting
+        .pointer
+        .committed()
+        .expect("the competing committed descriptor");
+    assert_ne!(stored_winner, attempt.target());
+    assert_eq!(
+        state_facts(&conflicting, &attempt),
+        Facts::Conflict,
+        "the withheld attempt lost to a different committed descriptor"
+    );
+
+    // Positive control: the actual engine result passes the same boundary and is
+    // applied as the exact stored winner.
+    let actual_conflict = run_reconcile(&conflicting, &attempt.intent).await;
+    assert_eq!(observed_verdict(&actual_conflict), Verdict::Conflict);
+    assert!(
+        matches!(
+            &actual_conflict,
+            Ok(ReconcileOutcome::Conflict { winner }) if *winner == stored_winner
+        ),
+        "the engine reports the exact stored winner"
+    );
+    let mut actual_updated = conflicting.clone();
+    let mut actual_reached = Reached::default();
+    apply_reconcile(
+        &mut actual_updated,
+        &attempt,
+        &actual_conflict,
+        &mut actual_reached,
+        true,
+    );
+    assert!(actual_reached.reconcile_conflict);
+    assert_eq!(
+        actual_updated.unconfirmed,
+        vec![attempt.clone()],
+        "an exact conflict is the only nonconfirmation recorded"
+    );
+    assert!(
+        !actual_updated.outstanding.contains_key(&attempt.grant_id()),
+        "an exact conflict resolves the matching outstanding attempt"
+    );
+    assert!(actual_updated.confirmed.is_empty());
+
+    // Negative control: a conflict claiming the withheld attempt itself won.
+    let mut false_winner_state = conflicting.clone();
+    let mut false_winner_reached = Reached::default();
+    let rejected_conflict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        apply_reconcile(
+            &mut false_winner_state,
+            &attempt,
+            &Ok(ReconcileOutcome::Conflict {
+                winner: attempt.target(),
+            }),
+            &mut false_winner_reached,
+            true,
+        );
+    }));
+    assert!(
+        rejected_conflict.is_err(),
+        "a conflict naming any other winner must be rejected by the shared boundary"
+    );
+    assert_eq!(
+        false_winner_state, conflicting,
+        "a rejected conflict changes no canonical state"
+    );
+    assert_eq!(
+        false_winner_reached,
+        Reached::default(),
+        "a rejected conflict removes nothing, records no nonconfirmation and sets no witness"
+    );
+    assert!(
+        false_winner_state
+            .outstanding
+            .contains_key(&attempt.grant_id()),
+        "a rejected conflict leaves the withheld attempt outstanding"
+    );
+    assert!(false_winner_state.unconfirmed.is_empty());
+    assert!(false_winner_state.confirmed.is_empty());
 
     // Valid controls run through the same update function: exact current and
     // exact historical confirm, while the actual unknown outcome stays
@@ -3332,14 +3568,17 @@ async fn publication_i_model_m3_fencing_predecessor_resumes_recovery() {
     assert_eq!(direct.pointer, begun.pointer);
     assert_eq!(direct.gate_bytes, begun.gate_bytes);
 
-    // A foreign durable gate identity is rejected before Begin.
+    // The pure `PublicationPointer` operation guard independently rejects a
+    // foreign operation identity while the durable gate still names the correct
+    // one. The production durable-gate comparison is a different guard and is
+    // exercised by the authorized successor recovery call in real R5.
     let mut mismatch = Reached::default();
     assert!(
-        next_state(&world, &fenced, Event::WrongRecoveryGate, &mut mismatch)
+        next_state(&world, &fenced, Event::PureOperationMismatch, &mut mismatch)
             .await
             .is_none()
     );
-    assert!(mismatch.mismatched_recovery_gate);
+    assert!(mismatch.pure_operation_guard);
 
     // The durably FENCING gate still denies ordinary allocation.
     let mut closed = Reached::default();
@@ -3486,7 +3725,7 @@ async fn publication_i_model_m4_unavailable_history_proof_fails_closed() {
     );
 
     // A missing disposable proof image fails closed with the production
-    // metadata error and leaves the attempt outstanding.
+    // metadata error and leaves the same applied attempt outstanding.
     let mut missing = state.clone();
     missing.proof_fault = Some(ProofFault {
         generation: 1,
@@ -3499,18 +3738,34 @@ async fn publication_i_model_m4_unavailable_history_proof_fails_closed() {
         .expect("unavailable historical proof retains the pending attempt");
     check_state(Some(&missing), &missing_next, Event::Reconcile, &trace);
     assert!(step.reconcile_unavailable, "missing proof is fail-closed");
+    assert!(!step.historical && !step.reconcile_current);
+    assert!(!step.reconcile_conflict && !step.reconcile_rejected);
     assert_eq!(
         missing_next.outstanding, missing.outstanding,
         "the applied attempt stays pending, not rejected"
+    );
+    assert_eq!(
+        missing_next.outstanding.get(&attempt.grant_id()),
+        Some(&attempt),
+        "the exact generation-one attempt survives the missing-proof successor"
     );
     assert_eq!(
         missing_next.confirmed, missing.confirmed,
         "an unavailable proof records no new confirmation"
     );
     assert!(!missing_next.confirmed.contains(&attempt));
-    assert!(missing_next.unconfirmed.is_empty());
+    assert_eq!(
+        missing_next.unconfirmed, missing.unconfirmed,
+        "an unavailable proof is never a definitive nonconfirmation"
+    );
     assert_eq!(missing_next.pointer, missing.pointer, "QPUB unchanged");
     assert_eq!(missing_next.metadata, missing.metadata);
+    assert_eq!(missing_next.gate_bytes, missing.gate_bytes);
+    assert_eq!(missing_next.allocation_bytes, missing.allocation_bytes);
+    assert_eq!(
+        missing_next.proof_fault, missing.proof_fault,
+        "the missing image is the only difference from the unfaulted successor"
+    );
     let missing_result = run_reconcile(&missing, &attempt.intent).await;
     assert!(
         matches!(missing_result, Err(MetadataError::MissingMetadata)),
@@ -3538,41 +3793,326 @@ async fn publication_i_model_m4_unavailable_history_proof_fails_closed() {
         .expect("a corrupt historical proof retains the pending attempt");
     check_state(Some(&corrupt), &corrupt_next, Event::Reconcile, &trace);
     assert!(step.reconcile_unavailable, "corrupt proof is fail-closed");
+    assert!(!step.historical && !step.reconcile_current);
+    assert!(!step.reconcile_conflict && !step.reconcile_rejected);
     assert_eq!(corrupt_next.outstanding, corrupt.outstanding);
+    assert_eq!(
+        corrupt_next.outstanding.get(&attempt.grant_id()),
+        Some(&attempt),
+        "the exact generation-one attempt survives the corrupt-proof successor"
+    );
     assert_eq!(
         corrupt_next.confirmed, corrupt.confirmed,
         "a corrupt proof records no new confirmation"
     );
     assert!(!corrupt_next.confirmed.contains(&attempt));
-    assert!(corrupt_next.unconfirmed.is_empty());
+    assert_eq!(corrupt_next.unconfirmed, corrupt.unconfirmed);
     assert_eq!(corrupt_next.pointer, corrupt.pointer);
     assert_eq!(corrupt_next.metadata, corrupt.metadata);
+    assert_eq!(corrupt_next.gate_bytes, corrupt.gate_bytes);
+    assert_eq!(corrupt_next.allocation_bytes, corrupt.allocation_bytes);
+    assert_eq!(
+        corrupt_next.proof_fault, corrupt.proof_fault,
+        "the corrupt image is the only difference from the unfaulted successor"
+    );
     let corrupt_result = run_reconcile(&corrupt, &attempt.intent).await;
     assert!(
         matches!(corrupt_result, Err(MetadataError::CorruptRecord)),
         "a corrupt required history is the exact CorruptRecord error"
     );
 
-    // Restoring the exact QHIS confirms the same attempt from history without a
-    // reconciliation write and without a rejection.
+    // Restoring the exact QHIS must be done *from each returned faulted
+    // successor*, never from a pristine predecessor: the same applied attempt
+    // must survive the fault and then reconcile historically.
+    restore_faulted_successor(&world, &missing_next, &attempt, ProofKind::Missing, &trace).await;
+    restore_faulted_successor(&world, &corrupt_next, &attempt, ProofKind::Corrupt, &trace).await;
+}
+
+/// Clear only the disposable proof fault on one returned faulted successor,
+/// require the restored store to expose the exact canonical `QHIS`, and
+/// reconcile the *same* pending attempt from it.
+async fn restore_faulted_successor(
+    world: &AllocationWorld,
+    faulted: &ModelState,
+    attempt: &Attempt,
+    kind: ProofKind,
+    trace: &[Event],
+) {
+    let shard = faulted.pointer.shard();
+    let history_key_one = history_key(shard, generation(1)).expect("canonical history key");
+    assert_eq!(
+        faulted.proof_fault,
+        Some(ProofFault {
+            generation: 1,
+            kind
+        }),
+        "the returned successor is the one whose proof still faults"
+    );
+    assert_eq!(
+        faulted.outstanding.get(&attempt.grant_id()),
+        Some(attempt),
+        "the same applied attempt is pending in the returned faulted successor"
+    );
+    // Keeping the fault retains its original typed error on this exact successor.
+    let still_faulted = run_reconcile(faulted, &attempt.intent).await;
+    assert!(
+        matches!(
+            (&kind, &still_faulted),
+            (ProofKind::Missing, Err(MetadataError::MissingMetadata))
+                | (ProofKind::Corrupt, Err(MetadataError::CorruptRecord))
+        ),
+        "the retained {kind:?} fault keeps its exact typed error: {still_faulted:?}"
+    );
+
+    let mut restored_state = faulted.clone();
+    restored_state.proof_fault = None;
+    let canonical = faulted
+        .metadata
+        .histories
+        .get(&1)
+        .expect("the canonical generation-one ledger survives the fault")
+        .encode()
+        .expect("canonical history bytes");
+    assert_eq!(
+        branch_store(&restored_state)
+            .object(&history_key_one)
+            .as_deref(),
+        Some(canonical.as_slice()),
+        "clearing only the fault restores the exact canonical QHIS"
+    );
+    assert_eq!(
+        restored_state.outstanding.get(&attempt.grant_id()),
+        Some(attempt),
+        "the same attempt is outstanding immediately before the restored transition"
+    );
+
     let mut step = Reached::default();
-    let restored = next_state(&world, &state, Event::Reconcile, &mut step)
+    let restored = next_state(world, &restored_state, Event::Reconcile, &mut step)
         .await
-        .expect("restored exact history confirms the attempt");
-    check_state(Some(&state), &restored, Event::Reconcile, &trace);
+        .expect("the exact restored history reconciles the same attempt");
+    check_state(Some(&restored_state), &restored, Event::Reconcile, trace);
     assert!(step.historical, "restored exact history confirms");
-    assert!(step.delayed_pending_historical);
     assert!(
-        restored.confirmed.contains(&attempt),
-        "the restored attempt is a recorded confirmation"
+        step.delayed_pending_historical,
+        "a generation-one lost-ack attempt confirms from exact history after a later commit"
+    );
+    assert!(!step.reconcile_unavailable && !step.reconcile_current);
+    assert!(!step.reconcile_conflict && !step.reconcile_rejected);
+    let mut expected_outstanding = restored_state.outstanding.clone();
+    expected_outstanding.remove(&attempt.grant_id());
+    assert_eq!(
+        restored.outstanding, expected_outstanding,
+        "only the exact reconciled attempt leaves the outstanding collection"
+    );
+    assert_eq!(
+        restored.confirmed.len(),
+        restored_state.confirmed.len() + 1,
+        "restoration records exactly one confirmation"
+    );
+    assert_eq!(
+        restored.confirmed.last(),
+        Some(attempt),
+        "the restored attempt is the recorded confirmation"
+    );
+    assert_eq!(
+        restored
+            .confirmed
+            .iter()
+            .filter(|confirmed| *confirmed == attempt)
+            .count(),
+        1,
+        "the restored attempt is confirmed exactly once"
+    );
+    assert_eq!(
+        restored.unconfirmed, restored_state.unconfirmed,
+        "a historical confirmation is never a definitive nonconfirmation"
+    );
+    assert_eq!(restored.pointer, restored_state.pointer, "QPUB unchanged");
+    assert_eq!(restored.metadata, restored_state.metadata);
+    assert_eq!(restored.gate_bytes, restored_state.gate_bytes);
+    assert_eq!(restored.allocation_bytes, restored_state.allocation_bytes);
+    assert_eq!(restored.proof_fault, None);
+}
+
+/// Two changed-owner lost installation acknowledgments remain independent exact
+/// successors until each one is observed, and a later owner never resolves an
+/// earlier unresolved installation.
+#[tokio::test]
+async fn publication_i_model_m5_lost_install_acknowledgments_stay_independent() {
+    let world = AllocationWorld::ready().await;
+    let shard = world.shard;
+    let events = [
+        Event::Allocate,
+        Event::InstallLostAck,
+        Event::RestartWriter,
+        Event::Allocate,
+        Event::InstallLostAck,
+    ];
+    let mut state = ModelState::initial(shard);
+    let mut trace = Vec::new();
+    let mut after_first_lost_ack = None;
+    for event in events {
+        assert!(
+            trace.len() < 6,
+            "the two-lost-acknowledgment trace is within the exploration bound"
+        );
+        let mut step = Reached::default();
+        let next = next_state(&world, &state, event, &mut step)
+            .await
+            .unwrap_or_else(|| panic!("the fixture event {event:?} has no successor"));
+        if event == Event::InstallLostAck {
+            assert!(
+                step.lost_ack,
+                "each withheld changed installation is a lost acknowledgment"
+            );
+        }
+        trace.push(event);
+        check_state(Some(&state), &next, event, &trace);
+        state = next;
+        if trace.len() == 2 {
+            after_first_lost_ack = Some(state.clone());
+        }
+    }
+    assert_eq!(
+        trace,
+        vec![
+            Event::Allocate,
+            Event::InstallLostAck,
+            Event::RestartWriter,
+            Event::Allocate,
+            Event::InstallLostAck
+        ],
+        "the five-event trace is exactly the two changed-owner lost acknowledgments"
+    );
+    let after_first = after_first_lost_ack.expect("the first lost acknowledgment state");
+    let first_key = after_first.pointer.revision().get();
+    let second_key = state.pointer.revision().get();
+    assert_eq!(
+        second_key,
+        first_key + 1,
+        "each changed installation advances the pointer exactly one revision"
+    );
+    assert_eq!(
+        state.pending_install.len(),
+        2,
+        "a second lost acknowledgment must not overwrite the first unresolved one"
+    );
+    let first = state
+        .pending_install
+        .get(&first_key)
+        .expect("the first withheld installation remains pending")
+        .clone();
+    let second = state
+        .pending_install
+        .get(&second_key)
+        .expect("the second withheld installation is a distinct record")
+        .clone();
+    assert_eq!(first.revision, after_first.pointer.revision());
+    assert_eq!(second.revision, state.pointer.revision());
+    assert_eq!(
+        after_first
+            .pending_install
+            .get(&first_key)
+            .map(|pending| pending.pointer_bytes.clone()),
+        Some(first.pointer_bytes.clone()),
+        "the first record is unchanged after the second lost acknowledgment"
+    );
+    assert_ne!(
+        first.pointer_bytes, second.pointer_bytes,
+        "the two pending records are different exact successors"
+    );
+    assert_ne!(first.owner, second.owner);
+    assert_ne!(first.grant.grant_id(), second.grant.grant_id());
+    assert_eq!(
+        Some(&second),
+        state.pending_install.get(&state.pointer.revision().get()),
+        "the current successor is the later pending record"
+    );
+
+    // An exact owner replay submits no CAS and creates no lost-ack record.
+    let mut replay = Reached::default();
+    assert!(
+        next_state(&world, &state, Event::InstallLostAck, &mut replay)
+            .await
+            .is_none(),
+        "an exact owner replay produces no successor state"
+    );
+    assert!(replay.install_replay, "the replay is an exact owner replay");
+    assert!(
+        !replay.lost_ack,
+        "an exact owner replay is never a lost installation acknowledgment"
+    );
+    assert_eq!(
+        state.pending_install.len(),
+        2,
+        "an exact owner replay creates no lost-ack record"
+    );
+
+    // One real versioned observation resolves only the successor the durable
+    // pointer currently names; the earlier record stays pending.
+    let mut step = Reached::default();
+    let observed = next_state(&world, &state, Event::ObserveInstall, &mut step)
+        .await
+        .expect("the durable successor is observable");
+    check_state(Some(&state), &observed, Event::ObserveInstall, &trace);
+    assert!(step.install_observed);
+    assert!(
+        !step.install_observation_mismatch,
+        "an exact observation is not a mismatch"
+    );
+    assert_eq!(observed.pending_install.len(), 1);
+    assert_eq!(
+        observed.pending_install.get(&first_key),
+        Some(&first),
+        "the earlier withheld installation stays pending after a later owner is observed"
     );
     assert!(
-        !restored.outstanding.contains_key(&attempt.grant_id()),
-        "an exactly confirmed attempt is resolved, never rejected"
+        !observed.pending_install.contains_key(&second_key),
+        "the observed successor stops being pending"
     );
-    assert!(!restored.unconfirmed.contains(&attempt));
-    assert_eq!(restored.pointer, state.pointer, "QPUB unchanged");
-    assert_eq!(restored.metadata, state.metadata);
-    assert_eq!(restored.gate_bytes, state.gate_bytes);
-    assert_eq!(restored.allocation_bytes, state.allocation_bytes);
+    assert_eq!(
+        observed.pointer, state.pointer,
+        "observation rewrites no CURRENT"
+    );
+
+    // A further observation still cannot resolve the earlier installation: the
+    // current pointer is a later owner, not a historical installation receipt.
+    let mut step = Reached::default();
+    assert!(
+        next_state(&world, &observed, Event::ObserveInstall, &mut step)
+            .await
+            .is_none(),
+        "an unmatched observation resolves nothing"
+    );
+    assert!(step.install_observation_mismatch);
+    assert!(!step.install_observed);
+    assert_eq!(
+        observed.pending_install.get(&first_key),
+        Some(&first),
+        "an unmatched observation keeps the earlier record pending"
+    );
+
+    // Independent branch: the first successor is observable on its own, so the
+    // retained entry is resolvable rather than an inert record.
+    assert_eq!(after_first.pending_install.len(), 1);
+    assert_eq!(after_first.pending_install.get(&first_key), Some(&first));
+    let mut step = Reached::default();
+    let first_observed = next_state(&world, &after_first, Event::ObserveInstall, &mut step)
+        .await
+        .expect("the first successor is observable in its own branch");
+    check_state(
+        Some(&after_first),
+        &first_observed,
+        Event::ObserveInstall,
+        &trace,
+    );
+    assert!(step.install_observed);
+    assert!(
+        first_observed.pending_install.is_empty(),
+        "the exact first successor observation resolves only that record"
+    );
+    assert_eq!(
+        first_observed.pointer, after_first.pointer,
+        "resolving the first installation rewrites no CURRENT"
+    );
 }

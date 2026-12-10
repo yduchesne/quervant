@@ -1052,7 +1052,14 @@ test identities, actual prepared manifest bytes and the established RustCrypto
   boundary, Coordinator leadership is lost and a successor is elected. Failover
   may change only `/quervant/v1/control/` records; the recovery gate, allocation,
   pointer revision and committed documents remain exact, and the successor
-  resumes the same operation identity to one logical completion.
+  resumes the same operation identity to one logical completion. The successor
+  additionally receives the *earlier* valid operation while the later
+  operation's `FENCING` gate is durable: the production gate comparison returns
+  typed `OperationConflict` with zero forwarded provider CAS, no other provider
+  mutation, byte/ETag-identical root `QPUB`, and byte/version-identical gate and
+  allocation records and unchanged etcd image, after which the successor still
+  resumes the matching operation. That is the durable-gate guard; the pure
+  `PublicationPointer` operation guard is a separate control.
 - R6/I6: the recovery barrier is exercised with the publication CAS both before
   and after the Begin barrier. Ordinary grant/install/publication is refused
   while closed, a lost Begin acknowledgment reopens only after post-barrier core
@@ -1080,7 +1087,8 @@ identities, at most two committed generations, at most two recovery
 generations, at most two owner epochs per generation, traces of at most eight
 transitions and a fixed event order. States are deduplicated by the complete
 canonical state: pointer bytes, durable allocation and gate bytes, desired
-writer and leader state, any withheld installation acknowledgment, the exact
+writer and leader state, every unresolved withheld installation acknowledgment
+as a bounded collection keyed by exact successor revision, the exact
 QINT/QHIS identities, outstanding attempts per writer identity,
 acknowledgments and confirmation state. The model asserts I2–I6,
 revision/generation monotonicity and committed-descriptor preservation after
@@ -1104,10 +1112,14 @@ publication is outstanding, after a committed publication, or with a withheld
 acknowledgment is marked only when the installed owner actually differs, one
 CAS was submitted and exactly one revision advanced. The withheld
 acknowledgment records the exact grant, intended owner and complete successor
-pointer; a bounded observation performs the real versioned authority read and
-resolves it only when the observed complete pointer is that successor, with
-zero writes and unchanged pointer, gate and allocation. A later different owner
-leaves it pending instead of inferring historical installation.
+pointer in a bounded collection keyed by that successor pointer revision: a
+second changed-owner lost acknowledgment is an independent record and never
+overwrites the first unresolved one. A bounded observation performs exactly one
+real versioned authority read and removes only its unique exact match, so an
+earlier pending installation survives a later owner's observation and an
+unmatched observation resolves nothing, with zero writes and unchanged pointer,
+gate and allocation on either path. A later different owner is therefore never
+treated as a historical installation receipt.
 
 Positive controls reach both legal CAS serialization orders, a current and a
 historical confirmation, a completed recovery, a re-verified already-confirmed
@@ -1122,8 +1134,10 @@ domain; a direct `Begin` from `NORMAL` remains valid and produces the identical
 successor. Negative controls reach a durably `FENCING` gate with an unchanged
 `NORMAL` pointer that rejects the owning allocation and installation
 operations with typed `InvalidAuthority` (each paired with an identical
-`NORMAL`-gate success), a foreign `FENCING` operation identity that cannot
-begin recovery (`OperationMismatch` with unchanged pointer and gate), a
+`NORMAL`-gate success), the pure `PublicationPointer` operation guard rejecting
+a foreign operation identity while the durable gate still names the correct one
+(`OperationMismatch` with unchanged pointer and gate; the durable-gate comparison
+itself is exercised by real R5), a
 recovering pointer that rejects installation and publication with
 `InvalidState`, an actually allocated generation-one high-epoch grant that
 reaches `RecoveryMismatch`, a wrong owner (`OwnerMismatch`), a mismatched
@@ -1137,13 +1151,25 @@ outstanding and unconfirmed, and a different winner or fenced token is a
 definitive nonconfirmation. A required later-generation history whose
 canonical image is missing returns `MissingMetadata` and a corrupt-magic image
 returns `CorruptRecord`; both are fail-closed `ProofUnavailable` facts that
-leave the applied attempt outstanding, unconfirmed and not definitively
-rejected, and restoring the exact QHIS then confirms it historically without a
-reconciliation write. The no-false-confirmation control injects a test-local
-wrong `CommittedCurrent` verdict into the same comparison-and-update function
-the explored events use and requires rejection before any confirmation,
-outstanding removal or witness change; production code and protected evidence
-are not modified for it.
+leave that same applied attempt outstanding, unconfirmed and not definitively
+rejected. Restoration is performed *from each returned faulted successor*: on a
+clone of each, clearing only the disposable proof fault must expose bytes equal
+to the canonical generation-one QHIS encoding with the same attempt still
+pending immediately before the transition, and reconciliation then yields
+`CommittedHistorical`, removes only that exact outstanding attempt, records
+exactly one new confirmation, no unconfirmed entry and no store write. Retaining
+either fault keeps its original typed error and the pending attempt, and a
+pristine-predecessor shortcut or lost pending state fails a visible
+pre-transition assertion. The single reconciliation update boundary classifies
+the complete typed result, including the exact conflict winner, before *any*
+canonical state or witness change, and the explored `Reconcile` event performs
+no collection mutation beforehand. The no-false-confirmation control injects a
+test-local wrong `CommittedCurrent` verdict and a `Conflict` naming a descriptor
+other than the independently stored winner into that same boundary and requires
+rejection before any confirmation, outstanding removal, nonconfirmation or
+witness change, while actual unknown, current, historical, conflict and
+rejected outcomes retain their distinct effects; production code and protected
+evidence are not modified for it.
 
 Routing:
 
