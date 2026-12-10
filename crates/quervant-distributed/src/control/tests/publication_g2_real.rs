@@ -1131,6 +1131,11 @@ async fn real_rig_with(label: &str, schema: Schema) -> RealRig {
         .expect("install owner");
     assert_eq!(installed.owner(), rig.owner(1, 1, 1));
     assert_eq!(installed.revision().get(), 2);
+    // The integrated fixture always proves the scoped Writer may not replace
+    // the occupied authoritative pointer.
+    rig.fixture
+        .assert_writer_cannot_replace_occupied_current(0)
+        .await;
     rig.store.reset();
     rig
 }
@@ -3343,6 +3348,11 @@ async fn publication_i_real_r01_initial_domains_precede_grants() {
         "shard zero has the exact initial QPUB"
     );
     let pointer0_etag = pointer0.etag();
+    // Only shard zero exists here: the occupied-pointer Writer denial is proven
+    // against its real initialized CURRENT before the resume.
+    rig.fixture
+        .assert_writer_cannot_replace_occupied_current(0)
+        .await;
     assert_ne!(
         rig.fixture.root_get(&pointer1_path).status,
         200,
@@ -3866,8 +3876,14 @@ async fn publication_i_real_r04_ambiguous_submission_reconciles_exact_history() 
     let mut rig = integrated_real_rig("i-real-r4a").await;
     let shard = rig.shard();
     let pointer_path = rig.pointer_path();
+    let history_path = rig.history_path(1);
+    let initial_etag = rig
+        .fixture
+        .root_etag(&pointer_path)
+        .expect("initial pointer ETag");
 
-    // The first CAS applies but its acknowledgment is lost.
+    // The first CAS applies but both its acknowledgment and the single
+    // post-CAS proof read fail, so the publisher cannot resolve the outcome.
     let first = rig
         .prepare_text(RemoteBaseGeneration::Empty, "alpha", "alpha")
         .await;
@@ -3876,13 +3892,24 @@ async fn publication_i_real_r04_ambiguous_submission_reconciles_exact_history() 
     rig.store
         .uncertain_cas_applied
         .store(true, Ordering::SeqCst);
+    rig.store.fail_read_after_cas.store(true, Ordering::SeqCst);
     let caller = rig.caller(1, 1);
-    assert_eq!(
-        rig.publish(&caller, first_attempt.clone()).await.unwrap(),
-        ReconcileOutcome::CommittedCurrent,
-        "an applied CAS is confirmed even with a lost acknowledgment"
+    assert!(
+        matches!(
+            rig.publish(&caller, first_attempt.clone()).await,
+            Err(PublishError::OutcomeUnknown)
+        ),
+        "a lost acknowledgment plus a failed proof read leaves the applied outcome unknown"
     );
-    assert_eq!(rig.store.counts().1, 1, "exactly one CAS");
+    assert_eq!(
+        rig.store.counts().1,
+        1,
+        "exactly one forwarded CAS carries the ambiguous submission"
+    );
+
+    // Independent root proof: the exact QINT and generation-one QPUB exist, the
+    // pointer token changed, and no predecessor history exists yet. The applied
+    // attempt itself is deliberately not treated as resolved.
     let first_intent_bytes = rig.fixture.root_get(&rig.intent_path(&first_intent)).body;
     assert_eq!(
         first_intent_bytes,
@@ -3899,9 +3926,26 @@ async fn publication_i_real_r04_ambiguous_submission_reconciles_exact_history() 
         *first_intent.publication_id().as_bytes(),
         &first_intent_bytes,
     );
-    assert_eq!(rig.fixture.root_get(&pointer_path).body, expected_first);
+    let committed_first = rig.fixture.root_get(&pointer_path);
+    assert_eq!(
+        committed_first.body, expected_first,
+        "the applied generation is the exact QPUB"
+    );
+    let first_etag = committed_first.etag().expect("first committed ETag");
+    assert_ne!(
+        first_etag, initial_etag,
+        "the ambiguous submission changed the pointer token"
+    );
+    assert_ne!(
+        rig.fixture.root_get(&history_path).status,
+        200,
+        "generation one writes no predecessor history"
+    );
 
-    // A later generation commits normally.
+    // The unknown outcome drops the local Coordinator session, so a successor
+    // is elected and publishes generation two from the exact first base.
+    let successor = rig.acquire(2).await;
+    rig.coord = successor;
     let second = rig
         .prepare_text(
             RemoteBaseGeneration::Committed(first.candidate().clone()),
@@ -3919,9 +3963,15 @@ async fn publication_i_real_r04_ambiguous_submission_reconciles_exact_history() 
     let second_intent = rig.intent(&second_attempt, 1, 1, 1);
     assert_eq!(
         rig.publish(&caller, second_attempt.clone()).await.unwrap(),
-        ReconcileOutcome::CommittedCurrent
+        ReconcileOutcome::CommittedCurrent,
+        "the successor publishes the exact successor generation"
     );
+    assert_eq!(rig.store.counts().1, 2, "one CAS per generation");
     let second_intent_bytes = rig.fixture.root_get(&rig.intent_path(&second_intent)).body;
+    assert_eq!(
+        second_intent_bytes,
+        second_intent.encode().expect("canonical intent bytes")
+    );
     let expected_second = committed_owner_qpub(
         shard,
         4,
@@ -3933,16 +3983,47 @@ async fn publication_i_real_r04_ambiguous_submission_reconciles_exact_history() 
         *second_intent.publication_id().as_bytes(),
         &second_intent_bytes,
     );
-    assert_eq!(rig.fixture.root_get(&pointer_path).body, expected_second);
-
-    // The exact predecessor QHIS is preserved and independently assembled.
+    let committed_second = rig.fixture.root_get(&pointer_path);
+    assert_eq!(
+        committed_second.body, expected_second,
+        "the successor generation is the exact QPUB"
+    );
+    let second_etag = committed_second.etag().expect("second committed ETag");
+    assert_ne!(
+        second_etag, first_etag,
+        "the second publication changed the pointer ETag again"
+    );
     let history = PublicationHistory::new(shard, first_intent.committed().unwrap()).unwrap();
     let history_bytes = history.encode().expect("canonical history bytes");
-    let history_path = rig.history_path(1);
-    assert_eq!(rig.fixture.root_get(&history_path).body, history_bytes);
+    assert_eq!(
+        rig.fixture.root_get(&history_path).body,
+        history_bytes,
+        "the exact predecessor QHIS is preserved"
+    );
+    assert_eq!(
+        rig.pointer().committed(),
+        Some(second_intent.committed().unwrap()),
+        "exactly one committed winner exists"
+    );
 
-    // The original exact intent reconciles historically after the later
-    // generation, without mutating any pointer or metadata.
+    // Both committed generations stay readable and expose their exact document
+    // sets; the successor generation never leaks an absent term.
+    let old_reader = rig
+        .open_reader(&remote_of(first_intent.committed().unwrap()))
+        .await;
+    assert_match_all(&rig, &old_reader, &["alpha"]);
+    assert_term_hits(&rig, &old_reader, "alpha", &["alpha"]);
+    assert_term_hits(&rig, &old_reader, "beta", &[]);
+    let fresh_reader = rig
+        .open_reader(&remote_of(second_intent.committed().unwrap()))
+        .await;
+    assert_match_all(&rig, &fresh_reader, &["alpha", "beta"]);
+    assert_term_hits(&rig, &fresh_reader, "alpha", &["alpha"]);
+    assert_term_hits(&rig, &fresh_reader, "beta", &["beta"]);
+    assert_term_hits(&rig, &fresh_reader, "gamma", &[]);
+
+    // Only now is the original applied attempt resolved, and only through its
+    // exact persisted intent and the exact generation-one history record.
     let bytes_before = rig.fixture.root_get(&pointer_path).body;
     let etag_before = rig.fixture.root_etag(&pointer_path);
     let image_before = rig.etcd_image().await;
@@ -3952,7 +4033,8 @@ async fn publication_i_real_r04_ambiguous_submission_reconciles_exact_history() 
             .reconcile_publication(&caller, &first_intent, rig.store.as_ref())
             .await
             .unwrap(),
-        ReconcileOutcome::CommittedHistorical
+        ReconcileOutcome::CommittedHistorical,
+        "the delayed historical proof resolves the unknown applied attempt"
     );
     assert_eq!(
         rig.store.counts(),
@@ -3962,6 +4044,14 @@ async fn publication_i_real_r04_ambiguous_submission_reconciles_exact_history() 
     assert_eq!(rig.fixture.root_get(&pointer_path).body, bytes_before);
     assert_eq!(rig.fixture.root_etag(&pointer_path), etag_before);
     assert_eq!(rig.fixture.root_get(&history_path).body, history_bytes);
+    assert_eq!(
+        rig.fixture.root_get(&rig.intent_path(&first_intent)).body,
+        first_intent_bytes
+    );
+    assert_eq!(
+        rig.fixture.root_get(&rig.intent_path(&second_intent)).body,
+        second_intent_bytes
+    );
     assert_eq!(
         rig.etcd_image().await,
         image_before,

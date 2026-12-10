@@ -994,13 +994,23 @@ signed `Http` helper. Each policy attachment is independently verified before a
 denial is interpreted. A positive Writer create/read on the immutable data
 prefix is required, and the same Writer must fail to create
 `authority/CURRENT`. A positive Reader read of committed data is required, and
-the same Reader must fail to create immutable data. Root credentials remain
-fixture-only for provisioning, independent observations, deliberate fault setup
-and owned cleanup. The integrated `RealRig` constructor uses one indexed-and-
-stored `body` text field with the `standard_folded` analyzer. Preparation uses
-the scoped Writer store, publication uses the scoped Authority store, and a
-fresh `ExternalGenerationReader` opens the selected committed generation through
-the scoped Reader store in empty per-reader workspaces. Existing numeric-schema
+the same Reader must fail to create immutable data. After real initialization
+the fixture also proves the occupied-pointer case it previously did not: with
+the identity policy re-verified and the Writer data path still working, one
+signed raw Writer `PUT` to `authority/CURRENT` carries the live quoted
+`If-Match` token and distinct bytes and must be denied directly by the provider
+(403 `AccessDenied`) with unchanged root bytes and ETag. A root conditional
+replacement of a separate disposable object with the same header shape must
+succeed, so a signing or header fault cannot satisfy the denial. That probe runs
+after `real_rig_with` installs an owner for the integrated R2–R6 cases and after
+R1 initializes shard zero's pointer; it never root-replaces `CURRENT`. Root
+credentials remain fixture-only for provisioning, independent observations,
+deliberate fault setup and owned cleanup. The integrated `RealRig` constructor
+uses one indexed-and-stored `body` text field with the `standard_folded`
+analyzer. Preparation uses the scoped Writer store, publication uses the scoped
+Authority store, and a fresh `ExternalGenerationReader` opens the selected
+committed generation through the scoped Reader store in empty per-reader
+workspaces. Existing numeric-schema
 R–cases and their behavior are retained.
 
 Crate-internal `publication_i_real_` cases run only through the combined runner.
@@ -1025,12 +1035,19 @@ test identities, actual prepared manifest bytes and the established RustCrypto
   Exactly one candidate wins, candidate keys and loser data remain distinct and
   unchanged, the loser never submits a refreshed second CAS, and a fresh reader
   sees only the winner.
-- R4/I4: an applied CAS with a lost acknowledgment is confirmed, a later
-  generation commits, and the original exact intent reconciles historically
-  through the preserved QHIS. A nonapplied unknown submission, a wrong-owner
-  caller, missing history and corrupt history are exercised. Expected QINT/QHIS/
-  QPUB bytes are asserted, no false confirmation occurs, and reconciliation
-  mutates no pointer, metadata or etcd record.
+- R4/I4: one forwarded CAS applies while both its acknowledgment and the
+  single post-CAS proof read fail, so the call returns `Err(OutcomeUnknown)`
+  rather than a premature confirmation. Independent root reads prove the exact
+  generation-one QINT and QPUB and a changed pointer ETag with no predecessor
+  QHIS. A successor Coordinator then publishes generation two from that exact
+  base; both intents, the first QHIS, the second QPUB, changing ETags, one
+  winner and the old/fresh readers (`alpha`; `alpha,beta`; absent `gamma`) are
+  asserted. Only afterwards is the original persisted intent reconciled, and
+  only as `CommittedHistorical`, with byte-identical QPUB/QINT/QHIS, an
+  unchanged pointer ETag, zero reconciliation mutations and an unchanged raw
+  etcd image. A nonapplied unknown submission, a wrong-owner caller, missing
+  history and corrupt history remain exercised. Expected QINT/QHIS/QPUB bytes
+  are always assembled independently, and no false confirmation occurs.
 - R5/I5: a durable recovery operation is interrupted around the cross-store
   boundary, Coordinator leadership is lost and a successor is elected. Failover
   may change only `/quervant/v1/control/` records; the recovery gate, allocation,
@@ -1044,22 +1061,52 @@ test identities, actual prepared manifest bytes and the established RustCrypto
   Exact document sets are asserted after each barrier; sleeps are never the
   outcome oracle.
 
-The bounded deterministic `publication_i_model_` suite uses the existing
-`FakeConnector`/independent MVCC model and real
-`CoordinatorDriver::allocate_writer_grant` results for grant/replay events, and
-the actual four `PublicationPointer` transitions for pointer events. It explores
-one shard, two writer identities, at most two committed generations, at most two
-recovery generations, at most two owner epochs per generation, traces of at most
-eight transitions and a fixed event order. States are deduplicated by pointer
-bytes, allocation record, gate phase/operation, outstanding/confirmed attempts,
-acknowledgment state, verification flag, writer incarnation and leadership. The
-model asserts I2–I6 after every explored step and prints the shortest failing
-event trace and state on failure. Positive controls reach both legal CAS
-serialization orders, a historical confirmation and a completed recovery.
-Negative controls reach a stale grant, wrong owner, lost/nonapplied
-acknowledgment, closed gate and mismatched recovery operation. A test-local
-deliberately wrong acknowledgment verdict must trip the no-false-confirmation
-assertion; production code and protected evidence are not modified for it.
+The bounded deterministic `publication_i_model_` suite is branch-local. Every
+explored branch replays its own durable bytes from one of two captured base
+catalogs (desired writer incarnation one and two) into a private
+`FakeConnector`/MVCC model, elects its own coordinator, and seeds the exact
+`QPUB`, durable recovery gate and grant allocation of that branch. No branch
+borrows a grant, a pointer or mutable control state from another branch. The
+suite drives the real `CoordinatorDriver::allocate_writer_grant` and
+`CoordinatorDriver::install_owner` operations and the actual four
+`PublicationPointer` transitions. `Allocate` decodes the durable `grant_key`
+record and compares recovery generation, epoch, grant identity, writer node,
+incarnation, assignment revision, frozen schema/routing binding and MVCC
+version; a new grant advances the allocation exactly once with one grant
+transaction, and an exact replay returns the same record with no transaction
+and no version change. A real writer restart must change the desired
+incarnation before the next grant carries it. It explores one shard, two writer
+identities, at most two committed generations, at most two recovery
+generations, at most two owner epochs per generation, traces of at most eight
+transitions and a fixed event order. States are deduplicated by the complete
+canonical state: pointer bytes, durable allocation and gate bytes, desired
+writer and leader state, exact QINT/QHIS identities, outstanding attempts per
+writer identity, acknowledgments and confirmation state. The model asserts
+I2–I6, revision/generation monotonicity and committed-descriptor preservation
+after every explored step, wraps both event execution and post-step assertions
+in shortest-trace/state diagnostics, and still requires effect and non-effect
+assertions for rejected or withheld events.
+
+Positive controls reach both legal CAS serialization orders, a current and a
+historical confirmation, a completed recovery, a re-verified already-confirmed
+attempt, and a lost-acknowledgment generation-one attempt that stays pending
+across a successor's publication and then confirms from the exact QHIS.
+Negative controls reach a durably `FENCING` gate with an unchanged `NORMAL`
+pointer that rejects the owning allocation and installation operations with
+typed `InvalidAuthority` (each paired with an identical `NORMAL`-gate success),
+a recovering pointer that rejects installation and publication with
+`InvalidState`, an actually allocated generation-one high-epoch grant that
+reaches `RecoveryMismatch`, a wrong owner (`OwnerMismatch`), a mismatched
+finish (`RecoveryMismatch`), and withheld installation/publication that would
+have been `Changed` but mutate nothing. Reconciliation invokes the production
+read-only `reconcile_attempt` over a branch store seeded with the canonical
+QINT/QHIS records, requires zero writes and byte-identical authority, and
+compares the typed outcome with the independently derived durable fact: only
+an exact current or historical result confirms, an unresolved attempt stays
+outstanding and unconfirmed, and a different winner or fenced token is a
+definitive nonconfirmation. A test-local deliberately wrong verdict must trip
+the no-false-confirmation boundary; production code and protected evidence are
+not modified for it.
 
 Routing:
 

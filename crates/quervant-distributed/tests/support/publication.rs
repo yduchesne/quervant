@@ -421,6 +421,137 @@ impl PublicationFixture {
         fixture
     }
 
+    /// Prove the scoped Writer identity cannot replace an occupied
+    /// `authority/CURRENT` with the exact conditional request shape.
+    ///
+    /// The check runs only after the fixture has created a real pointer. It
+    /// first proves the identity policy is still attached and the Writer's
+    /// immutable-data create/read path still works, then observes the occupied
+    /// pointer by root and by the scoped Writer. One signed raw Writer `PUT`
+    /// carries the live quoted `If-Match` token and distinct bytes: only the
+    /// provider authorization policy can reject that request. A root
+    /// conditional replacement of a separate disposable object proves the
+    /// request shape is well formed, so a signing or header fault cannot
+    /// satisfy the denial.
+    pub async fn assert_writer_cannot_replace_occupied_current(&self, shard: usize) {
+        assert!(shard < self.layouts.len(), "covered shard");
+        let limits = TransferLimits::new(1024);
+
+        // The attachment and the existing Writer immutable-data path must still
+        // be intact before any denial is interpreted.
+        let users = self.http.admin(&self.root, "GET", "list-users", &[], None);
+        assert_status(&users, 200, "root attachment verification");
+        let users: Value = serde_json::from_slice(&users.body).expect("list-users JSON");
+        let writer_record = users
+            .get(self.writer.access.as_str())
+            .expect("the scoped writer user exists");
+        assert_eq!(
+            writer_record.get("status").and_then(Value::as_str),
+            Some("enabled"),
+            "the scoped writer identity is enabled"
+        );
+        assert!(
+            writer_record
+                .get("policyName")
+                .and_then(Value::as_str)
+                .is_some(),
+            "the scoped writer identity policy is attached"
+        );
+        let writer_probe =
+            ObjectKey::parse(self.layouts[shard].full("data/index/segments/probe.seg"))
+                .expect("writer probe key");
+        assert_eq!(
+            self.writer_store(shard)
+                .get(&writer_probe, None, &limits)
+                .await
+                .expect("scoped writer read"),
+            b"d04-i scoped writer probe".as_slice(),
+            "the Writer immutable-data path is unchanged"
+        );
+
+        // The occupied authoritative pointer and its live token.
+        let pointer_relative = self.layouts[shard].rel_current();
+        let pointer_full = self.layouts[shard].full(&pointer_relative);
+        let pointer = ObjectKey::parse(pointer_full.clone()).expect("pointer key");
+        let occupied = self.root_get(&pointer_full);
+        assert_status(&occupied, 200, "occupied CURRENT observation");
+        let occupied_bytes = occupied.body.clone();
+        let occupied_etag = occupied.etag().expect("the occupied CURRENT has an ETag");
+        assert_eq!(
+            self.writer_store(shard)
+                .get(&pointer, None, &limits)
+                .await
+                .expect("scoped writer CURRENT read"),
+            occupied_bytes,
+            "the scoped Writer observes the same authoritative bytes"
+        );
+
+        // One signed raw Writer replacement using the live quoted token.
+        let replacement = b"d04-i writer must not replace occupied CURRENT";
+        let denied = self.http.request(
+            &self.writer,
+            "PUT",
+            &format!("/{}/{}", self.bucket, encode_key(&pointer_full)),
+            &[("If-Match", format!("\"{occupied_etag}\""))],
+            Some(replacement),
+        );
+        let observed_bytes = self.root_get(&pointer_full);
+        let observed_etag = self.root_etag(&pointer_full);
+        assert_eq!(
+            denied.status,
+            403,
+            "an occupied CURRENT Writer replacement returned {}: {}",
+            denied.status,
+            denied.body_text()
+        );
+        assert_eq!(
+            denied.error_code().as_deref(),
+            Some("AccessDenied"),
+            "the provider directly denied the Writer replacement"
+        );
+        assert_eq!(
+            observed_bytes.body, occupied_bytes,
+            "the denied Writer replacement changed the authoritative bytes"
+        );
+        assert_eq!(
+            observed_etag,
+            Some(occupied_etag),
+            "the denied Writer replacement changed the authoritative ETag"
+        );
+
+        // Request-shape control on a separate disposable object: the same exact
+        // conditional header shape is accepted for root, so malformed signing
+        // or a header fault cannot explain the denial above.
+        let control_relative = format!(
+            "data/index/state/if-match-{}.probe",
+            random_hex::<8>("if-match probe")
+        );
+        let control_full = self.layouts[shard].full(&control_relative);
+        let created = self.root_put(&control_full, b"d04-i if-match shape probe");
+        assert_status(&created, 200, "root control object creation");
+        let control_etag = self
+            .root_etag(&control_full)
+            .expect("root control object ETag");
+        let replaced = self.http.request(
+            &self.root,
+            "PUT",
+            &format!("/{}/{}", self.bucket, encode_key(&control_full)),
+            &[("If-Match", format!("\"{control_etag}\""))],
+            Some(b"d04-i if-match shape probe replaced"),
+        );
+        assert_status(&replaced, 200, "root conditional replacement control");
+        assert_eq!(
+            self.root_get(&control_full).body,
+            b"d04-i if-match shape probe replaced",
+            "the request-shape control replaced its own disposable object"
+        );
+        assert_ne!(
+            self.root_etag(&control_full),
+            Some(control_etag),
+            "the request-shape control changed its own ETag"
+        );
+    }
+
     /// A production `S3ObjectStore` scoped to one covered shard and explicitly
     /// qualified for conditional versioned updates.
     #[must_use]

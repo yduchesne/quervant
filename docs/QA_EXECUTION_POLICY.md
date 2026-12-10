@@ -228,7 +228,7 @@ enrollment, ingestion, retention, restore or provider support.
 
 | Evidence | Command |
 |---|---|
-| In-crate deterministic I2–I6 exploration, positive/negative controls and no-false-confirmation control | `cargo test --locked -p quervant-distributed --lib publication_i_model_ -- --test-threads=1` |
+| In-crate branch-local deterministic I2–I6 exploration, real allocation/installation/reconciliation operations, positive/negative guard controls and no-false-confirmation control | `cargo test --locked -p quervant-distributed --lib publication_i_model_ -- --test-threads=1` |
 | Real etcd + pinned RustFS D04-I R1–R6 plus inherited D04-P2/D/E and D04-G2 cases | `bash tests/distributed/run-publication.sh` |
 | Optional D04-I R2 incremental real-boundary smoke through the same service/toolchain setup | `bash tests/distributed/run-publication.sh --integration-smoke` |
 | Affected-package coverage | `cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85` |
@@ -248,11 +248,26 @@ required status is added.
 The real fixture now provisions separately scoped Authority, Writer and Reader
 identities, verifies each policy attachment before interpreting a denial, proves
 Writer create/read on immutable data and denial on `authority/CURRENT`, and
-proves Reader committed-data reads and denial on writes. Integrated cases use
-one indexed-and-stored text field, prepare through the scoped Writer, publish
-through the scoped Authority, and independently materialize through the scoped
-Reader. Root credentials remain fixture-only for provisioning, independent
-observation, deliberate fault setup and owned cleanup.
+proves Reader committed-data reads and denial on writes. After real
+initialization it additionally proves the occupied-pointer authorization case:
+with the policy attachment and Writer data path re-verified, a signed raw Writer
+`PUT` to the initialized `authority/CURRENT` with the live quoted `If-Match`
+token must be denied directly (403 `AccessDenied`) with unchanged root bytes and
+ETag, while a root conditional replacement of a separate disposable object with
+the same header shape succeeds. Integrated cases use one indexed-and-stored text
+field, prepare through the scoped Writer, publish through the scoped Authority,
+and independently materialize through the scoped Reader. Root credentials remain
+fixture-only for provisioning, independent observation, deliberate fault setup
+and owned cleanup.
+
+The deterministic model is branch-local: each explored branch replays its own
+durable `QPUB`, gate and allocation bytes into a private MVCC model and qualified
+fake object store and drives the real grant, installation and read-only
+reconciliation operations. Its R4 counterpart keeps an applied lost-
+acknowledgment attempt unresolved across a successor publication and only then
+confirms it from the exact QHIS; the real R4 case now reproduces that ordering
+with the provider fault switches, root-observed bytes/ETags, both readers and an
+unchanged etcd image.
 
 This evidence qualifies the pinned single-instance RustFS configuration and
 exercised etcd topology only. The deterministic model is a bounded supplement,
