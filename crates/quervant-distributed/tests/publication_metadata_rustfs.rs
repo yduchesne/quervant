@@ -216,6 +216,16 @@ fn root_exact(fixture: &PublicationFixture, key: &ObjectKey) -> (Vec<u8>, String
     (response.body, etag)
 }
 
+/// Independent root check that a G1 call left the exact `CURRENT` bytes and
+/// ETag unchanged.
+fn assert_current_unchanged(fixture: &PublicationFixture, path: &str, bytes: &[u8], etag: &str) {
+    assert_eq!(
+        (fixture.root_get(path).body, fixture.root_etag(path)),
+        (bytes.to_vec(), Some(etag.to_owned())),
+        "G1 never writes CURRENT"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // A real-store forwarding wrapper that counts mutations, loses one
 // acknowledgment, or claims an unknown outcome without forwarding.
@@ -439,6 +449,23 @@ async fn metadata_real_r01_creates_exact_intent_and_history_on_real_services() {
     create_or_confirm_history(&store, &history, deadline())
         .await
         .expect("confirm history");
+    assert_eq!(
+        root_exact(&fixture, &history_key),
+        (history_bytes.clone(), history_etag.clone())
+    );
+
+    // A different valid QHIS for the same shard and generation -- derived from
+    // the already constructed changed-owner, same-identity intent -- conflicts
+    // at the occupied generation key. Independent root observation proves the
+    // original record was neither overwritten nor otherwise altered.
+    let conflicting_history =
+        PublicationHistory::new(shard, conflicting.committed().unwrap()).unwrap();
+    assert_ne!(conflicting_history, history);
+    assert_eq!(conflicting_history.generation(), history.generation());
+    assert!(matches!(
+        create_or_confirm_history(&store, &conflicting_history, deadline()).await,
+        Err(quervant_distributed::publication::MetadataError::IdentityConflict)
+    ));
     assert_eq!(
         root_exact(&fixture, &history_key),
         (history_bytes, history_etag)
@@ -688,6 +715,62 @@ async fn metadata_real_r04_required_metadata_fails_closed_on_real_services() {
         .unwrap()
         .encode()
         .unwrap();
+    let first_key = intent_key(
+        shard,
+        CommittedGenerationId::new(first.generation()).unwrap(),
+        first.publication_id(),
+    )
+    .unwrap();
+    let first_path = first_key.as_str();
+    let first_bytes = first.encode().unwrap();
+    let second_key = intent_key(
+        shard,
+        CommittedGenerationId::new(second.generation()).unwrap(),
+        second.publication_id(),
+    )
+    .unwrap();
+    let second_path = second_key.as_str();
+    let second_bytes = second.encode().unwrap();
+
+    // A first-generation challenger with a different publication identity has
+    // no stored intent record, so a failure below can only come from the
+    // mandatory historical winner-intent read, never from the original-intent
+    // read that a corrupt first intent would trip first.
+    let challenger = intent_for(
+        shard,
+        RemoteBaseGeneration::Empty,
+        1,
+        2,
+        b"real manifest 1",
+        0xa4,
+        owner(),
+    );
+    assert_eq!(challenger.generation(), first.generation());
+    assert_ne!(challenger.publication_id(), first.publication_id());
+    assert_ne!(challenger.committed().unwrap(), first_committed);
+    let challenger_key = intent_key(
+        shard,
+        CommittedGenerationId::new(challenger.generation()).unwrap(),
+        challenger.publication_id(),
+    )
+    .unwrap();
+    assert_eq!(fixture.root_get(challenger_key.as_str()).status, 404);
+
+    // Intact state: the exact first attempt is historical and the challenger
+    // reports the exact first-generation winner.
+    assert_eq!(
+        reconcile_attempt(&store, &first, deadline()).await.unwrap(),
+        ReconcileOutcome::CommittedHistorical
+    );
+    assert_eq!(
+        reconcile_attempt(&store, &challenger, deadline())
+            .await
+            .unwrap(),
+        ReconcileOutcome::Conflict {
+            winner: first_committed
+        }
+    );
+    assert_current_unchanged(&fixture, &current_path, &pointer_bytes, &seeded_etag);
 
     // A corrupted required history record fails closed.
     assert_eq!(
@@ -698,6 +781,7 @@ async fn metadata_real_r04_required_metadata_fails_closed_on_real_services() {
         reconcile_attempt(&store, &first, deadline()).await,
         Err(quervant_distributed::publication::MetadataError::CorruptRecord)
     ));
+    assert_current_unchanged(&fixture, &current_path, &pointer_bytes, &seeded_etag);
 
     // A missing required history record fails closed.
     assert!(matches!(
@@ -708,30 +792,116 @@ async fn metadata_real_r04_required_metadata_fails_closed_on_real_services() {
         reconcile_attempt(&store, &first, deadline()).await,
         Err(quervant_distributed::publication::MetadataError::MissingMetadata)
     ));
+    assert_current_unchanged(&fixture, &current_path, &pointer_bytes, &seeded_etag);
 
-    // Restoring the exact history record makes the same attempt historically
-    // confirmable again.
+    // Restoring the exact history record makes both intact outcomes return.
     assert_eq!(fixture.root_put(history_path, &history_bytes).status, 200);
+    assert_eq!(fixture.root_get(history_path).body, history_bytes);
     assert_eq!(
         reconcile_attempt(&store, &first, deadline()).await.unwrap(),
         ReconcileOutcome::CommittedHistorical
     );
+    assert_eq!(
+        reconcile_attempt(&store, &challenger, deadline())
+            .await
+            .unwrap(),
+        ReconcileOutcome::Conflict {
+            winner: first_committed
+        }
+    );
+    assert_current_unchanged(&fixture, &current_path, &pointer_bytes, &seeded_etag);
+
+    // A missing historical winner intent fails closed for the challenger whose
+    // absent original intent cannot mask the required winner-intent read.
+    assert!(matches!(fixture.root_delete(first_path).status, 200 | 204));
+    assert!(matches!(
+        reconcile_attempt(&store, &challenger, deadline()).await,
+        Err(quervant_distributed::publication::MetadataError::MissingMetadata)
+    ));
+    assert_current_unchanged(&fixture, &current_path, &pointer_bytes, &seeded_etag);
+
+    // Root restores the exact saved winner-intent bytes and both intact
+    // outcomes return.
+    assert_eq!(fixture.root_put(first_path, &first_bytes).status, 200);
+    assert_eq!(fixture.root_get(first_path).body, first_bytes.clone());
+    assert_eq!(
+        reconcile_attempt(&store, &first, deadline()).await.unwrap(),
+        ReconcileOutcome::CommittedHistorical
+    );
+    assert_eq!(
+        reconcile_attempt(&store, &challenger, deadline())
+            .await
+            .unwrap(),
+        ReconcileOutcome::Conflict {
+            winner: first_committed
+        }
+    );
+    assert_current_unchanged(&fixture, &current_path, &pointer_bytes, &seeded_etag);
+
+    // A corrupt historical winner intent fails closed for the challenger.
+    assert_eq!(fixture.root_put(first_path, b"corrupt intent").status, 200);
+    assert!(matches!(
+        reconcile_attempt(&store, &challenger, deadline()).await,
+        Err(quervant_distributed::publication::MetadataError::CorruptRecord)
+    ));
+    assert_current_unchanged(&fixture, &current_path, &pointer_bytes, &seeded_etag);
+
+    // Root restores the exact bytes and the intact outcomes return again.
+    assert_eq!(fixture.root_put(first_path, &first_bytes).status, 200);
+    assert_eq!(fixture.root_get(first_path).body, first_bytes.clone());
+    assert_eq!(
+        reconcile_attempt(&store, &first, deadline()).await.unwrap(),
+        ReconcileOutcome::CommittedHistorical
+    );
+    assert_eq!(
+        reconcile_attempt(&store, &challenger, deadline())
+            .await
+            .unwrap(),
+        ReconcileOutcome::Conflict {
+            winner: first_committed
+        }
+    );
+    assert_current_unchanged(&fixture, &current_path, &pointer_bytes, &seeded_etag);
+
+    // A corrupt current committed intent fails both the coherent observation
+    // and reconciliation before any proof.
+    assert_eq!(fixture.root_put(second_path, b"corrupt intent").status, 200);
+    assert!(matches!(
+        read_authority_observation(&store, shard, deadline()).await,
+        Err(quervant_distributed::publication::MetadataError::CorruptRecord)
+    ));
+    assert!(matches!(
+        reconcile_attempt(&store, &second, deadline()).await,
+        Err(quervant_distributed::publication::MetadataError::CorruptRecord)
+    ));
+    assert_current_unchanged(&fixture, &current_path, &pointer_bytes, &seeded_etag);
+
+    // Root restores the exact current intent bytes; the first historical and
+    // second current attempts confirm again.
+    assert_eq!(fixture.root_put(second_path, &second_bytes).status, 200);
+    assert_eq!(fixture.root_get(second_path).body, second_bytes.clone());
+    assert_eq!(
+        reconcile_attempt(&store, &first, deadline()).await.unwrap(),
+        ReconcileOutcome::CommittedHistorical
+    );
+    assert_eq!(
+        reconcile_attempt(&store, &second, deadline())
+            .await
+            .unwrap(),
+        ReconcileOutcome::CommittedCurrent
+    );
+    assert_current_unchanged(&fixture, &current_path, &pointer_bytes, &seeded_etag);
 
     // A missing current committed intent fails closed before any proof.
-    let second_key = intent_key(
-        shard,
-        CommittedGenerationId::new(second.generation()).unwrap(),
-        second.publication_id(),
-    )
-    .unwrap();
-    let second_path = second_key.as_str();
-    let second_bytes = second.encode().unwrap();
     assert!(matches!(fixture.root_delete(second_path).status, 200 | 204));
     assert!(matches!(
         reconcile_attempt(&store, &second, deadline()).await,
         Err(quervant_distributed::publication::MetadataError::MissingMetadata)
     ));
+    assert_current_unchanged(&fixture, &current_path, &pointer_bytes, &seeded_etag);
     assert_eq!(fixture.root_put(second_path, &second_bytes).status, 200);
+    assert_eq!(fixture.root_get(second_path).body, second_bytes);
+    assert_current_unchanged(&fixture, &current_path, &pointer_bytes, &seeded_etag);
 
     // The same scoped identity with different complete content conflicts and
     // never rewrites the stored exact record.
@@ -748,22 +918,10 @@ async fn metadata_real_r04_required_metadata_fails_closed_on_real_services() {
         create_or_confirm_intent(&store, &conflicting, deadline()).await,
         Err(quervant_distributed::publication::MetadataError::IdentityConflict)
     ));
-    let first_key = intent_key(
-        shard,
-        CommittedGenerationId::new(first.generation()).unwrap(),
-        first.publication_id(),
-    )
-    .unwrap();
-    let first_path = first_key.as_str();
-    assert_eq!(fixture.root_get(first_path).body, first.encode().unwrap());
+    assert_eq!(fixture.root_get(first_path).body, first_bytes);
+    assert_current_unchanged(&fixture, &current_path, &pointer_bytes, &seeded_etag);
 
     // No G1 path performed an ordinary put, a CAS or a delete on CURRENT.
     assert_eq!(store.counts(), (0, 0, 0));
-    assert_eq!(
-        (
-            fixture.root_get(&current_path).body,
-            fixture.root_etag(&current_path)
-        ),
-        (pointer_bytes, Some(seeded_etag))
-    );
+    assert_current_unchanged(&fixture, &current_path, &pointer_bytes, &seeded_etag);
 }

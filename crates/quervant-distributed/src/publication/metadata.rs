@@ -866,6 +866,7 @@ async fn read_required_history<S: ConditionalObjectStore>(
 async fn verify_winner_intent<S: ConditionalObjectStore>(
     store: &S,
     shard: LogicalShardId,
+    pointer: &PublicationPointer,
     winner: CommittedGeneration,
     deadline: Instant,
 ) -> Result<(), MetadataError> {
@@ -882,6 +883,22 @@ async fn verify_winner_intent<S: ConditionalObjectStore>(
         return Err(MetadataError::InconsistentAuthority);
     }
     if intent.committed()? != winner {
+        return Err(MetadataError::InconsistentAuthority);
+    }
+    // The winning publication must have been committed strictly before the
+    // observed pointer revision. A later generation can only exist after the
+    // winner's compare-and-swap, a repeat at or above the observed revision
+    // cannot be an earlier commitment, and an overflowing successor is not a
+    // legal publication revision. The recovery generation is monotonic, so a
+    // later winner recovery than the observed pointer is likewise impossible.
+    let next = intent
+        .expected_revision()
+        .checked_next()
+        .map_err(|_| MetadataError::InconsistentAuthority)?;
+    if next.get() >= pointer.revision().get() {
+        return Err(MetadataError::InconsistentAuthority);
+    }
+    if intent.recovery_generation().get() > pointer.recovery_generation().get() {
         return Err(MetadataError::InconsistentAuthority);
     }
     Ok(())
@@ -973,7 +990,7 @@ pub async fn reconcile_attempt<S: ConditionalObjectStore>(
         let history =
             read_required_history(store, intent.shard(), target.generation(), deadline).await?;
         let winner = history.committed();
-        verify_winner_intent(store, intent.shard(), winner, deadline).await?;
+        verify_winner_intent(store, intent.shard(), &pointer, winner, deadline).await?;
         if winner == target {
             Ok(ReconcileOutcome::CommittedHistorical)
         } else {

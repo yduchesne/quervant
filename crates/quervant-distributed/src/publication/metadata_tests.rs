@@ -1793,6 +1793,133 @@ async fn metadata_t8_different_history_winner_conflicts() {
     );
 }
 
+/// Build the legal two-generation fixture used by the historical chronology
+/// regressions: `CURRENT` revision 4 under recovery generation 1, an exact
+/// first-generation QHIS whose winner is the supplied intent, its canonical
+/// QINT and a legal current second-generation intent.
+fn impossible_chronology_state(
+    winner: &PublicationIntent,
+) -> (Arc<FakeObjectStore>, CommittedGeneration) {
+    let shard = winner.shard();
+    let winner_committed = winner.committed().unwrap();
+    let second = Request::new(shard, 2, 0x8a)
+        .base(RemoteBaseGeneration::Committed(
+            RemoteGeneration::new(1, winner_committed.manifest()).unwrap(),
+        ))
+        .expected(3)
+        .intent();
+    let pointer = pointer_for(shard, &[winner_committed, second.committed().unwrap()]);
+    assert_eq!(pointer.revision().get(), 4, "CURRENT revision 4 fixture");
+    assert_eq!(
+        pointer.recovery_generation().get(),
+        1,
+        "CURRENT recovery generation 1 fixture"
+    );
+    let winner_bytes = winner.encode().unwrap();
+    assert_eq!(winner_bytes, oracle_intent_bytes(winner));
+    let history = history_for(shard, winner_committed);
+    let history_bytes = history.encode().unwrap();
+    assert_eq!(history_bytes, oracle_history_bytes(&history));
+    let store = Arc::new(conditional_store());
+    seed_pointer(&store, shard, &pointer);
+    seed_object(&store, &intent_key_for(&second), &second.encode().unwrap());
+    seed_object(&store, &intent_key_for(winner), &winner_bytes);
+    seed_object(
+        &store,
+        &history_key_for(shard, winner_committed),
+        &history_bytes,
+    );
+    (store, winner_committed)
+}
+
+/// Reconcile both the exact winning attempt and an absent-intent challenger
+/// with a different publication identity for the same target generation. The
+/// impossible chronology must fail closed before either historical outcome and
+/// without any production mutation.
+async fn assert_impossible_winner_chronology(
+    winner: &PublicationIntent,
+    challenger: &PublicationIntent,
+) {
+    let shard = winner.shard();
+    assert_eq!(challenger.shard(), shard);
+    assert_eq!(challenger.generation(), winner.generation());
+    assert_ne!(challenger.publication_id(), winner.publication_id());
+    let (store, winner_committed) = impossible_chronology_state(winner);
+    let pointer_bytes = store.object(&pointer_key_for(shard)).unwrap();
+    let pointer = PublicationPointer::decode(&pointer_bytes, shard).unwrap();
+    assert_eq!(
+        pointer
+            .committed()
+            .map(|current| current.generation().get()),
+        Some(2),
+        "CURRENT selects the legal second generation"
+    );
+    assert_eq!(
+        PublicationHistory::decode(
+            &store
+                .object(&history_key_for(shard, winner_committed))
+                .unwrap(),
+            shard,
+        )
+        .unwrap()
+        .committed(),
+        winner_committed
+    );
+    // The challenger has no stored intent record, so its reconciliation can
+    // only fail through the historical winner-intent read.
+    assert_eq!(store.object(&intent_key_for(challenger)), None);
+    for attempt in [winner, challenger] {
+        let guarded = GuardedStore::new(store.clone());
+        let error = reconcile_attempt(&guarded, attempt, deadline())
+            .await
+            .expect_err("an impossible historical chronology cannot confirm");
+        assert!(
+            matches!(error, MetadataError::InconsistentAuthority),
+            "unexpected outcome: {error:?}"
+        );
+        let counts = guarded.counts();
+        assert_eq!(counts.creates, 0);
+        assert_eq!(counts.puts, 0);
+        assert_eq!(counts.swaps, 0);
+        assert_eq!(counts.deletes, 0);
+        assert_eq!(
+            store.object(&pointer_key_for(shard)).unwrap(),
+            pointer_bytes,
+            "reconciliation never writes CURRENT"
+        );
+    }
+}
+
+#[tokio::test]
+async fn metadata_t8_impossible_historical_chronology_fails_closed() {
+    let shard = shard();
+    let challenger = Request::new(shard, 1, 0x8b).intent();
+
+    // A canonical QINT/QHIS pair whose checked publication revision equals the
+    // observed CURRENT revision. A later generation exists, so this winner
+    // cannot have been committed strictly before CURRENT.
+    let equal_revision = Request::new(shard, 1, 0x8c).expected(3).intent();
+    assert_eq!(
+        equal_revision
+            .expected_revision()
+            .checked_next()
+            .unwrap()
+            .get(),
+        4,
+        "the winner's checked publication revision equals CURRENT"
+    );
+    assert_impossible_winner_chronology(&equal_revision, &challenger).await;
+
+    // A canonical winner whose recovery generation is later than CURRENT's.
+    let later_recovery = Request::new(shard, 1, 0x8d).recovery(2).intent();
+    assert_eq!(later_recovery.recovery_generation().get(), 2);
+    assert_impossible_winner_chronology(&later_recovery, &challenger).await;
+
+    // A checked revision overflow is not a legal publication revision.
+    let overflow = Request::new(shard, 1, 0x8e).expected(u64::MAX).intent();
+    assert_impossible_winner_chronology(&overflow, &challenger).await;
+}
+
 enum HistoryMutation {
     DeleteHistory,
     CorruptHistory,
