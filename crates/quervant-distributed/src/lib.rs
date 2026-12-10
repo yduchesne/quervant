@@ -12,9 +12,13 @@
 //!
 //! The `publication` module (D04-C) is a deterministic structural layer: typed
 //! shard-scoped identities, canonical ObjectStore key construction, the bounded
-//! QPUB v1 pointer codec and pure pointer transitions. It performs no
-//! ObjectStore, etcd, network or credential I/O and asserts no durable
-//! publication, provider CAS, authorization or activation.
+//! QPUB v1 pointer codec and pure pointer transitions. D04-G1 adds the
+//! immutable QINT v1 intent and QHIS v1 history records, bounded strict
+//! create/confirm helpers, one coherent validated `CURRENT` observation,
+//! generation preservation and the read-only reconciliation engine. Neither
+//! layer advances `CURRENT`, performs a publication compare-and-swap, admits a
+//! caller, activates a writer or deletes anything; those remain D04-G2/H/I and
+//! D14 work.
 //!
 //! D04-P1 adds only the fenced metadata initialization path: the catalog
 //! provisioning lifecycle and records, and Coordinator operations that confirm

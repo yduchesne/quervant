@@ -327,3 +327,288 @@ fn public_contract_ownership_installation_result_is_exported() {
     let revision: fn(&OwnershipInstallation) -> PointerRevision = OwnershipInstallation::revision;
     let _ = (owner, revision);
 }
+
+// ---------------------------------------------------------------------------
+// D04-G1 durable metadata public surface.
+// ---------------------------------------------------------------------------
+
+mod metadata_contract {
+    use super::*;
+    use quervant_core::remote::{RemoteBaseGeneration, RemoteGeneration};
+    use quervant_distributed::publication::{
+        AuthorityObservation, MetadataError, PublicationHistory, PublicationIntent, PublishAttempt,
+        ReconcileOutcome, create_or_confirm_intent, preserve_current_history,
+        read_authority_observation, reconcile_attempt,
+    };
+    use quervant_objectstore::{ContentDescriptor, FakeObjectStore, ObjectStoreCapabilities};
+    use tokio::time::Instant;
+
+    fn publication_id(byte: u8) -> PublicationId {
+        PublicationId::from_bytes([byte; 16]).unwrap()
+    }
+
+    fn generation(value: u64) -> CommittedGenerationId {
+        CommittedGenerationId::new(value).unwrap()
+    }
+
+    fn attempt(shard: quervant_distributed::catalog::LogicalShardId) -> PublishAttempt {
+        PublishAttempt::new(
+            shard,
+            RecoveryGeneration::new(1).unwrap(),
+            GrantId::from_parts(
+                RecoveryGeneration::new(1).unwrap(),
+                OwnerEpoch::new(1).unwrap(),
+            ),
+            PointerRevision::new(2).unwrap(),
+            RemoteBaseGeneration::Empty,
+            RemoteGeneration::new(1, ContentDescriptor::of(b"public manifest")).unwrap(),
+            publication_id(0x91),
+        )
+        .unwrap()
+    }
+
+    fn intent(shard: quervant_distributed::catalog::LogicalShardId) -> PublicationIntent {
+        PublicationIntent::new(attempt(shard), owner()).unwrap()
+    }
+
+    fn conditional() -> FakeObjectStore {
+        FakeObjectStore::new(
+            ObjectStoreCapabilities::IMMUTABLE_BASELINE.with_conditional_versioned_update(true),
+        )
+    }
+
+    fn deadline() -> Instant {
+        Instant::now() + std::time::Duration::from_secs(5)
+    }
+
+    fn seed_pointer(
+        store: &FakeObjectStore,
+        shard: quervant_distributed::catalog::LogicalShardId,
+        pointer: PublicationPointer,
+    ) {
+        store.insert_raw(&pointer_key(shard).unwrap(), &pointer.encode().unwrap());
+    }
+
+    fn current_pointer(
+        shard: quervant_distributed::catalog::LogicalShardId,
+        committed: CommittedGeneration,
+    ) -> PublicationPointer {
+        let owner = owner();
+        let pointer = changed(PublicationPointer::initial(shard).install_owner(
+            PointerRevision::new(1).unwrap(),
+            shard,
+            RecoveryGeneration::new(1).unwrap(),
+            owner,
+        ));
+        changed(pointer.publish_generation(
+            pointer.revision(),
+            shard,
+            RecoveryGeneration::new(1).unwrap(),
+            owner,
+            None,
+            committed,
+        ))
+    }
+
+    #[test]
+    fn public_metadata_records_round_trip_and_expose_canonical_identity() {
+        let shard = shard();
+        let intent = intent(shard);
+        let encoded = intent.encode().unwrap();
+        assert_eq!(encoded.len(), 206);
+        assert_eq!(PublicationIntent::decode(&encoded, shard).unwrap(), intent);
+        assert_eq!(intent.shard(), shard);
+        assert_eq!(intent.generation(), 1);
+        assert_eq!(intent.publication_id(), publication_id(0x91));
+        assert_eq!(intent.expected_revision(), PointerRevision::new(2).unwrap());
+        assert_eq!(intent.owner(), owner());
+        assert_eq!(intent.base(), &RemoteBaseGeneration::Empty);
+        let committed = intent.committed().unwrap();
+        assert_eq!(committed.generation().get(), 1);
+        assert_eq!(committed.manifest(), intent.candidate().manifest());
+        assert_eq!(committed.publication_id(), intent.publication_id());
+        assert_eq!(
+            committed.intent(),
+            ContentDescriptor::of(&encoded),
+            "the committed intent descriptor is exactly the QINT bytes"
+        );
+
+        let history = PublicationHistory::new(shard, committed).unwrap();
+        let encoded = history.encode().unwrap();
+        assert_eq!(encoded.len(), 174);
+        assert_eq!(history.generation(), committed.generation());
+        assert_eq!(history.committed(), committed);
+        assert_eq!(
+            PublicationHistory::decode(&encoded, shard).unwrap(),
+            history
+        );
+        assert!(
+            intent_key(shard, committed.generation(), committed.publication_id())
+                .unwrap()
+                .as_str()
+                .contains(
+                    "/authority/intents/g-0000000000000001-91919191919191919191919191919191.intent"
+                )
+        );
+        assert!(
+            history_key(shard, committed.generation())
+                .unwrap()
+                .as_str()
+                .contains("/authority/history/g-0000000000000001.commit")
+        );
+    }
+
+    #[tokio::test]
+    async fn public_metadata_helpers_create_observe_preserve_and_reconcile() {
+        let shard = shard();
+        let intent = intent(shard);
+        let intent_bytes = intent.encode().unwrap();
+        let committed = intent.committed().unwrap();
+        let store = conditional();
+        let created = create_or_confirm_intent(&store, &intent, deadline())
+            .await
+            .unwrap();
+        assert_eq!(created, ContentDescriptor::of(&intent_bytes));
+        assert_eq!(
+            store.object(&intent_key(shard, generation(1), publication_id(0x91)).unwrap()),
+            Some(intent_bytes.clone())
+        );
+        // A second exact creation confirms the same bytes without rewriting.
+        let confirmed = create_or_confirm_intent(&store, &intent, deadline())
+            .await
+            .unwrap();
+        assert_eq!(confirmed, created);
+
+        seed_pointer(&store, shard, current_pointer(shard, committed));
+        let observation: AuthorityObservation =
+            read_authority_observation(&store, shard, deadline())
+                .await
+                .unwrap();
+        assert_eq!(observation.shard(), shard);
+        assert_eq!(observation.pointer().committed(), Some(committed));
+        let _ = observation.version();
+        let preserved = preserve_current_history(&store, &observation, deadline())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            preserved,
+            ContentDescriptor::of(
+                &PublicationHistory::new(shard, committed)
+                    .unwrap()
+                    .encode()
+                    .unwrap()
+            )
+        );
+        let history_object = store
+            .object(&history_key(shard, generation(1)).unwrap())
+            .expect("history record");
+        assert_eq!(
+            PublicationHistory::decode(&history_object, shard).unwrap(),
+            PublicationHistory::new(shard, committed).unwrap()
+        );
+        assert_eq!(
+            reconcile_attempt(&store, &intent, deadline())
+                .await
+                .unwrap(),
+            ReconcileOutcome::CommittedCurrent
+        );
+        assert_eq!(store.put_calls(), 0);
+        assert_eq!(store.delete_calls(), 0);
+
+        // A conflicting same-scope record is never overwritten.
+        let conflicting = PublicationIntent::new(
+            attempt(shard),
+            InstalledOwner::new(
+                NodeId::new(2).unwrap(),
+                Incarnation::new(2).unwrap(),
+                OwnerEpoch::new(1).unwrap(),
+                GrantId::from_parts(
+                    RecoveryGeneration::new(1).unwrap(),
+                    OwnerEpoch::new(1).unwrap(),
+                ),
+                RecoveryGeneration::new(1).unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let key = intent_key(shard, generation(1), publication_id(0x91)).unwrap();
+        assert!(matches!(
+            create_or_confirm_intent(&store, &conflicting, deadline()).await,
+            Err(MetadataError::IdentityConflict)
+        ));
+        assert_eq!(store.object(&key), Some(intent_bytes));
+    }
+
+    #[tokio::test]
+    async fn public_metadata_reconciliation_is_read_only_for_later_generations() {
+        let shard = shard();
+        let first = intent(shard);
+        let first_committed = first.committed().unwrap();
+        let second = PublicationIntent::new(
+            PublishAttempt::new(
+                shard,
+                RecoveryGeneration::new(1).unwrap(),
+                GrantId::from_parts(
+                    RecoveryGeneration::new(1).unwrap(),
+                    OwnerEpoch::new(1).unwrap(),
+                ),
+                PointerRevision::new(3).unwrap(),
+                RemoteBaseGeneration::Committed(
+                    RemoteGeneration::new(1, ContentDescriptor::of(b"public manifest")).unwrap(),
+                ),
+                RemoteGeneration::new(2, ContentDescriptor::of(b"second manifest")).unwrap(),
+                publication_id(0x92),
+            )
+            .unwrap(),
+            owner(),
+        )
+        .unwrap();
+        let second_committed = second.committed().unwrap();
+        let store = conditional();
+        store.insert_raw(
+            &intent_key(shard, generation(1), publication_id(0x91)).unwrap(),
+            &first.encode().unwrap(),
+        );
+        store.insert_raw(
+            &intent_key(shard, generation(2), publication_id(0x92)).unwrap(),
+            &second.encode().unwrap(),
+        );
+        store.insert_raw(
+            &history_key(shard, generation(1)).unwrap(),
+            &PublicationHistory::new(shard, first_committed)
+                .unwrap()
+                .encode()
+                .unwrap(),
+        );
+        let pointer = changed(current_pointer(shard, first_committed).publish_generation(
+            PointerRevision::new(3).unwrap(),
+            shard,
+            RecoveryGeneration::new(1).unwrap(),
+            owner(),
+            Some(first_committed),
+            second_committed,
+        ));
+        seed_pointer(&store, shard, pointer);
+        let before = store
+            .object(&pointer_key(shard).unwrap())
+            .expect("pointer bytes");
+        assert_eq!(
+            reconcile_attempt(&store, &first, deadline()).await.unwrap(),
+            ReconcileOutcome::CommittedHistorical
+        );
+        assert_eq!(
+            reconcile_attempt(&store, &second, deadline())
+                .await
+                .unwrap(),
+            ReconcileOutcome::CommittedCurrent
+        );
+        assert_eq!(
+            store.object(&pointer_key(shard).unwrap()),
+            Some(before),
+            "reconciliation never writes CURRENT"
+        );
+        assert_eq!(store.put_calls(), 0);
+        assert_eq!(store.delete_calls(), 0);
+    }
+}

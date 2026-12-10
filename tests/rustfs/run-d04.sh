@@ -11,14 +11,17 @@
 # failure, never a SKIP-success.
 #
 # The complete run additionally executes the D04-F core external-publication
-# preparation suite and the affected standalone remote suite against the same
-# service, serially.
+# preparation suite, the D04-G1 durable publication metadata suite and the
+# affected standalone remote suite against the same service, serially. Before a
+# Distributed target the pinned vendored protoc is resolved and checked, so a
+# missing or mismatched toolchain is a non-zero failure.
 #
 # Usage:
 #   tests/rustfs/run-d04.sh                    complete D04 acceptance
 #   tests/rustfs/run-d04.sh --credential-smoke D04-B r01 only (development)
 #   tests/rustfs/run-d04.sh --credential-boundary-smoke D04-B R6 then R7
 #   tests/rustfs/run-d04.sh --core-preparation-smoke D04-F r01 only (development)
+#   tests/rustfs/run-d04.sh --metadata-smoke   D04-G1 R1 only (development)
 #   tests/rustfs/run-d04.sh --standalone-counter-regression PERF-07-E/F/H totals only
 #   tests/rustfs/run-d04.sh --publication      D04-P2 etcd+RustFS authority initialization
 set -euo pipefail
@@ -44,6 +47,13 @@ readonly -a PUBLICATION_TESTS=(
   publication_owner_installation_lost_ack_is_reconciled_once_on_real_services
 )
 readonly CREDENTIAL_TARGET="d04_credentials_rustfs"
+readonly METADATA_TARGET="publication_metadata_rustfs"
+readonly -a METADATA_TESTS=(
+  metadata_real_r01_creates_exact_intent_and_history_on_real_services
+  metadata_real_r02_lost_create_acknowledgment_is_confirmed_on_real_services
+  metadata_real_r03_preserves_and_reconciles_seeded_states_on_real_services
+  metadata_real_r04_required_metadata_fails_closed_on_real_services
+)
 readonly CORE_PREPARATION_TARGET="d04_external_publication"
 readonly STANDALONE_REMOTE_TARGET="pr13_remote"
 readonly STANDALONE_COUNTER_TARGET="pr15g_b_rustfs"
@@ -53,6 +63,7 @@ readonly -a STANDALONE_COUNTER_TESTS=(
   perf07h_rf01_real_rustfs_sort_bound_lifecycle
 )
 readonly CORE_SMOKE_FILTER="real::r01_verification_and_exact_reopen_on_real_services"
+readonly METADATA_SMOKE_FILTER="metadata_real_r01_creates_exact_intent_and_history_on_real_services"
 readonly SMOKE_FILTER="r01_authority_pointer_and_absence"
 readonly IAM_FILTER="r06_iam_administration_denied"
 readonly BYPASS_FILTER="r07_bypass_routes_denied"
@@ -64,7 +75,7 @@ fail() {
 }
 
 if [[ "$#" -gt 1 ]]; then
-  fail "usage: $0 [--credential-smoke|--credential-boundary-smoke|--core-preparation-smoke|--standalone-counter-regression|--publication]"
+  fail "usage: $0 [--credential-smoke|--credential-boundary-smoke|--core-preparation-smoke|--metadata-smoke|--standalone-counter-regression|--publication]"
 fi
 case "${1:-}" in
   "")
@@ -79,6 +90,9 @@ case "${1:-}" in
   --core-preparation-smoke)
     mode="core-preparation-smoke"
     ;;
+  --metadata-smoke)
+    mode="metadata-smoke"
+    ;;
   --standalone-counter-regression)
     mode="standalone-counter-regression"
     ;;
@@ -86,7 +100,7 @@ case "${1:-}" in
     mode="publication"
     ;;
   *)
-    fail "usage: $0 [--credential-smoke|--credential-boundary-smoke|--core-preparation-smoke|--standalone-counter-regression|--publication]"
+    fail "usage: $0 [--credential-smoke|--credential-boundary-smoke|--core-preparation-smoke|--metadata-smoke|--standalone-counter-regression|--publication]"
     ;;
 esac
 
@@ -235,6 +249,51 @@ require_core_case() {
   fi
 }
 
+run_distributed_target() {
+  local target="$1"
+  shift
+  # The real-provider metadata future is large; keep an explicit bounded stack
+  # instead of relying on the harness default. This is a harness resource bound.
+  export RUST_MIN_STACK="${RUST_MIN_STACK:-33554432}"
+  log "running distributed ${target} serially against ${QUERVANT_RUSTFS_ENDPOINT}"
+  cargo test --locked -p quervant-distributed --all-features --test "$target" -- \
+    --ignored --test-threads=1 "$@"
+}
+
+# Discover one exact Distributed case; a missing runtime, build or test is a
+# failure, never a passing skip.
+require_distributed_case() {
+  local target="$1"
+  local name="$2"
+  local listing
+  log "verifying ${target} has executable test ${name}"
+  if ! listing="$(cargo test --locked -p quervant-distributed --all-features --test "$target" -- --list)"; then
+    fail "${target} discovery failed"
+  fi
+  if ! grep -Fxq "${name}: test" <<< "$listing"; then
+    fail "${target} is missing executable test ${name}"
+  fi
+}
+
+# Resolve and check the pinned vendored protoc before a Distributed target.
+require_pinned_protoc() {
+  local resolved
+  log "resolving and checking the pinned vendored protoc"
+  if ! cargo fetch --locked >/dev/null 2>&1; then
+    fail "cargo fetch --locked failed while resolving the pinned vendored protoc"
+  fi
+  if ! resolved="$(python3 tests/etcd/protoc-path.py)"; then
+    fail "could not resolve the pinned vendored protoc"
+  fi
+  if [[ -n "${PROTOC:-}" ]] && [[ "$(realpath "$PROTOC")" != "$(realpath "$resolved")" ]]; then
+    fail "ambient PROTOC is not the pinned vendored binary"
+  fi
+  export PROTOC="$resolved"
+  if [[ "$("$PROTOC" --version)" != "libprotoc 31.1" ]]; then
+    fail "unexpected pinned protoc version"
+  fi
+}
+
 if [[ "$mode" == "publication" ]]; then
   # The combined owned-etcd + real-provider target polls a large orchestration
   # future; keep a bounded, explicit test-thread stack rather than relying on
@@ -287,6 +346,16 @@ if [[ "$mode" == "core-preparation-smoke" ]]; then
   exit 0
 fi
 
+if [[ "$mode" == "metadata-smoke" ]]; then
+  require_pinned_protoc
+  require_distributed_case "$METADATA_TARGET" "$METADATA_SMOKE_FILTER"
+  if ! run_distributed_target "$METADATA_TARGET" --exact "$METADATA_SMOKE_FILTER"; then
+    fail "${METADATA_TARGET} ${METADATA_SMOKE_FILTER} failed"
+  fi
+  log "D04-G1 publication metadata smoke passed"
+  exit 0
+fi
+
 if [[ "$mode" == "standalone-counter-regression" ]]; then
   # The whole ignored target runs once so the ordinary output shows every
   # executing body, including the three exact cold-transfer totals.
@@ -309,7 +378,14 @@ fi
 if ! run_core_target "$CORE_PREPARATION_TARGET"; then
   fail "${CORE_PREPARATION_TARGET} failed"
 fi
+require_pinned_protoc
+for name in "${METADATA_TESTS[@]}"; do
+  require_distributed_case "$METADATA_TARGET" "$name"
+done
+if ! run_distributed_target "$METADATA_TARGET"; then
+  fail "${METADATA_TARGET} failed"
+fi
 if ! run_core_target "$STANDALONE_REMOTE_TARGET"; then
   fail "${STANDALONE_REMOTE_TARGET} failed"
 fi
-log "D04 conditional-update, credential-isolation, core external-preparation and standalone remote real-RustFS acceptance passed"
+log "D04 conditional-update, credential-isolation, core external-preparation, publication-metadata and standalone remote real-RustFS acceptance passed"
