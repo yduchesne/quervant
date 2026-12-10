@@ -446,8 +446,31 @@ class StandardWorkflowContractTests(unittest.TestCase):
             '--test "$PUBLICATION_TARGET"',
             rustfs_runner,
         )
+        # D04-G2 real cases are selected from the crate-internal lib target; the
+        # sealed caller cannot be minted from an external test crate.
+        self.assertIn('readonly -a PUBLICATION_G2_LIB_TESTS=(', rustfs_runner)
+        self.assertIn("--lib -- --list", rustfs_runner)
+        self.assertIn("--ignored --test-threads=1 publication_g2_real_", rustfs_runner)
+        g2_source = (
+            ROOT
+            / "crates"
+            / "quervant-distributed"
+            / "src"
+            / "control"
+            / "tests"
+            / "publication_g2_real.rs"
+        ).read_text(encoding="utf-8")
+        g2_tests = (
+            "publication_g2_real_r01_publishes_two_generations_on_real_services",
+            "publication_g2_real_r02_takeover_and_closed_gate_fence_the_single_cas",
+            "publication_g2_real_r03_lost_acknowledgments_reconcile_against_root_observations",
+            "publication_g2_real_r04_corrupt_candidate_is_rejected_before_any_cas",
+        )
+        for name in g2_tests:
+            self.assertIn(name, rustfs_runner)
+            self.assertIn(name, g2_source)
         self.assertIn(
-            "D04-P2/D04-D/D04-E publication authority acceptance passed",
+            "D04-P2/D04-D/D04-E/D04-G2 publication authority acceptance passed",
             rustfs_runner,
         )
         checked = subprocess.run(

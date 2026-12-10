@@ -1055,6 +1055,37 @@ async fn read_optional_record<S: ConditionalObjectStore>(
     }
 }
 
+/// Read the exact persisted QINT for one supplied intent.
+///
+/// The canonical key is derived internally from the intent's shard, checked
+/// committed generation and publication identity; no caller-supplied key,
+/// pointer or provider token is accepted. One bounded exact-key read uses the
+/// approved 512-byte transfer limit and absolute deadline. An exact-key
+/// `NotFound` is `None`; malformed, oversized, unsupported, deadline and
+/// provider failures propagate as their existing [`MetadataError`] variants.
+/// A decoded record must re-encode to exactly the stored bytes, so a provider
+/// substitution or non-canonical image is `CorruptRecord` rather than a
+/// confirmed persisted intent. This helper performs no create, list,
+/// `CURRENT`/history read or retry.
+pub(crate) async fn read_persisted_intent<S: ConditionalObjectStore>(
+    store: &S,
+    intent: &PublicationIntent,
+    deadline: Instant,
+) -> Result<Option<PublicationIntent>, MetadataError> {
+    let generation =
+        CommittedGenerationId::new(intent.generation()).map_err(|_| MetadataError::InvalidInput)?;
+    let key = intent_key(intent.shard(), generation, intent.publication_id())
+        .map_err(|_| MetadataError::InvalidInput)?;
+    let Some(bytes) = read_optional_record(store, &key, deadline).await? else {
+        return Ok(None);
+    };
+    let persisted = PublicationIntent::decode(&bytes, intent.shard())?;
+    if persisted.encode()? != bytes {
+        return Err(MetadataError::CorruptRecord);
+    }
+    Ok(Some(persisted))
+}
+
 async fn read_required_history<S: ConditionalObjectStore>(
     store: &S,
     shard: LogicalShardId,

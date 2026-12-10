@@ -7,18 +7,21 @@
 //!
 //! No distributed search execution is implemented here. The `catalog` module
 //! provides only a metadata-only etcd-backed index catalog (D02); the `control`
-//! module provides a trusted metadata-only Coordinator control plane (D03).
-//! Neither advertises shard readiness, physical placement or query capability.
+//! module provides the trusted D03 Coordinator desired-state control plane plus
+//! the delivered D04 provisioning, grant-allocation, owner-installation and
+//! fenced publication operations. None of these advertises shard readiness,
+//! physical placement or query capability.
 //!
 //! The `publication` module (D04-C) is a deterministic structural layer: typed
 //! shard-scoped identities, canonical ObjectStore key construction, the bounded
 //! QPUB v1 pointer codec and pure pointer transitions. D04-G1 adds the
 //! immutable QINT v1 intent and QHIS v1 history records, bounded strict
 //! create/confirm helpers, one coherent validated `CURRENT` observation,
-//! generation preservation and the read-only reconciliation engine. Neither
-//! layer advances `CURRENT`, performs a publication compare-and-swap, admits a
-//! caller, activates a writer or deletes anything; those remain D04-G2/H/I and
-//! D14 work.
+//! generation preservation and the read-only reconciliation engine. Those
+//! structural D04-C/D04-G1 layers never advance `CURRENT`, perform a publication
+//! compare-and-swap, admit a caller, activate a writer or delete anything; the
+//! fenced publication composition is delivered separately by D04-G2, while
+//! recovery/activation and retention remain D04-H/I and D14 work.
 //!
 //! D04-P1 adds only the fenced metadata initialization path: the catalog
 //! provisioning lifecycle and records, and Coordinator operations that confirm
@@ -37,8 +40,28 @@
 //! publishes a generation, enters recovery, activates a writer or reports
 //! readiness; the result is an observation of ownership, not an activation
 //! token.
+//!
+//! D04-G2 adds only the fenced operational publisher: a sealed publication
+//! caller context, trusted candidate verification through core, admission
+//! against a fresh pinned catalog/control anchor, at most one exact-token
+//! compare-and-swap on the originally observed `CURRENT` token and a separate
+//! authorized read-only reconciliation that requires the exact canonical
+//! persisted intent and its actual owner before any outcome access. Every
+//! submitted outcome is decided only by the D04-G1 oracle. It never deletes,
+//! claims, rebases, refreshes a token, writes etcd, activates a writer or
+//! interprets a future recovery generation; D04-H owns recovery, D04-I
+//! activation and D14 retention/GC.
+//!
+//! Production publication caller issuance remains closed: D05 owns durable
+//! incarnation enrolment, so this build exposes no configured enrolment source,
+//! service wiring or public writer RPC. Node and recovery caller issuance are
+//! crate-internal; external API consumers cannot mint either form.
 
 #![forbid(unsafe_code)]
+
+// The crate's own real-service acceptance cases reuse the existing `tests/`
+// fixture modules by `#[path]`, and those modules address the crate by name.
+extern crate self as quervant_distributed;
 
 pub mod catalog;
 pub mod control;

@@ -1,0 +1,1528 @@
+//! D04-G2 real-boundary acceptance (R1–R4): owned three-member etcd + RustFS.
+//!
+//! These cases are `#[ignore]`d by default and selected only by
+//! `bash tests/distributed/run-publication.sh`. They live inside the crate
+//! because the sealed publication caller can only be minted from a verified D01
+//! principal, which is deliberately not constructible from an external
+//! integration-test crate; no forgeable production constructor exists.
+//!
+//! Each case starts an owned authenticated three-member etcd cluster and a fresh
+//! owned RustFS bucket with a scoped Authority principal. The production
+//! Coordinator receives only the explicitly qualified scoped Authority
+//! `S3ObjectStore`; root credentials are test-only for provisioning, candidate
+//! uploads, deliberate corruption and independent byte/ETag/etcd observations.
+
+#![allow(dead_code)]
+
+#[path = "../../../tests/control/fixture.rs"]
+mod cluster_fixture;
+#[path = "../../../../quervant-objectstore/tests/support/credentials.rs"]
+mod credentials;
+#[path = "../../../tests/control/pki.rs"]
+mod pki;
+#[path = "../../../../quervant-objectstore/tests/support/rustfs_fixture.rs"]
+mod rustfs_fixture;
+#[path = "../../../tests/support/publication.rs"]
+mod support_publication;
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use sha2::{Digest, Sha256};
+
+use quervant_core::analysis::AnalyzerRegistry;
+use quervant_core::contract::document::{Cardinality, Document, DocumentKey, FieldValues};
+use quervant_core::contract::schema::{FieldDefinition, FieldOptions, Schema};
+use quervant_core::contract::value::{FieldType, FieldValue};
+use quervant_core::index::IndexLimits;
+use quervant_core::remote::{
+    ExternalPublicationWriter, PreparationOutcome, PreparedGeneration, RemoteBaseGeneration,
+    RemoteConfig, RemoteGeneration,
+};
+use quervant_core::segment::{Manifest, SegmentLimits};
+
+use quervant_distributed::catalog::{
+    EtcdCatalog, IndexId, IndexName, LogicalShardId, OperationId, ProvisioningOperationId,
+    RoutingTopology,
+};
+use quervant_distributed::control::{
+    Advertisement, BeginOutcome, ConfirmOutcome, ControlError, ControlReader, Coordinator,
+    CoordinatorId, CoordinatorTick, FailureDomain, FinishOutcome, Incarnation, NodeAgent,
+    NodeCapacity, NodeId, NodeProfile, PlacementPolicy, RoleMask, bootstrap_control,
+};
+use quervant_distributed::publication::{
+    AdmissionFailure, CommittedGenerationId, GrantId, InstalledOwner, MetadataError,
+    NodeEnrollment, OwnerEpoch, PointerRevision, PointerState, PublicationCaller,
+    PublicationHistory, PublicationIntent, PublicationPointer, PublicationVerifier, PublishAttempt,
+    PublishError, ReconcileOutcome, RecoveryGeneration, RecoveryOperationId, Transition,
+    canonical_data_prefix, history_key, intent_key, manifest_key,
+};
+use quervant_distributed::service::{Principal, ServiceRole};
+use quervant_objectstore::{
+    ByteRange, ConditionalObjectStore, ConditionalWriteError, ContentDescriptor, ObjectKey,
+    ObjectMetadata, ObjectStore, ObjectStoreCapabilities, ObjectStoreError, PutOutcome,
+    PutPrecondition, S3Config, S3ObjectStore, TransferLimits, VersionedObject,
+};
+
+use cluster_fixture::{ClusterFixture, RawRecord};
+use credentials::Layout;
+use support_publication::PublicationFixture;
+
+const CID_BYTES: [u8; 16] = [0x21; 16];
+const LEADER_KEY: &[u8] = b"/quervant/v1/control/leader";
+
+fn cid() -> quervant_distributed::catalog::ClusterId {
+    quervant_distributed::catalog::ClusterId::from_bytes(CID_BYTES).unwrap()
+}
+
+fn index_id() -> IndexId {
+    IndexId::new(1).unwrap()
+}
+
+fn index_name() -> IndexName {
+    IndexName::new("alpha").unwrap()
+}
+
+fn op(byte: u8) -> OperationId {
+    OperationId::from_bytes([byte; 16]).unwrap()
+}
+
+fn provisioning_op(byte: u8) -> ProvisioningOperationId {
+    ProvisioningOperationId::new(op(byte))
+}
+
+fn logical_shard(index: IndexId, shard: u32) -> LogicalShardId {
+    RoutingTopology::new(2)
+        .unwrap()
+        .shard(cid(), index, shard)
+        .unwrap()
+}
+
+fn schema() -> Schema {
+    let n = FieldDefinition::new(
+        "n",
+        FieldType::U64,
+        Cardinality::Single,
+        FieldOptions::new(false, true, false),
+    );
+    Schema::new(vec![n], None).unwrap()
+}
+
+fn document(key: &str, value: u64) -> Document {
+    let mut document = Document::new(DocumentKey::new(key).unwrap());
+    document
+        .insert("n", FieldValues::Single(FieldValue::U64(value)))
+        .unwrap();
+    document
+}
+
+fn revision(value: u64) -> PointerRevision {
+    PointerRevision::new(value).unwrap()
+}
+
+fn recovery(value: u64) -> RecoveryGeneration {
+    RecoveryGeneration::new(value).unwrap()
+}
+
+fn epoch(value: u64) -> OwnerEpoch {
+    OwnerEpoch::new(value).unwrap()
+}
+
+fn publication(byte: u8) -> quervant_distributed::publication::PublicationId {
+    quervant_distributed::publication::PublicationId::from_bytes([byte; 16]).unwrap()
+}
+
+fn generation(value: u64) -> CommittedGenerationId {
+    CommittedGenerationId::new(value).unwrap()
+}
+
+fn changed(
+    result: Result<Transition, quervant_distributed::publication::PublicationError>,
+) -> PublicationPointer {
+    match result.expect("changed transition") {
+        Transition::Changed(pointer) => pointer,
+        Transition::Unchanged => panic!("expected a changed transition"),
+    }
+}
+
+fn temp_workspace(name: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    std::env::temp_dir().join(format!(
+        "quervant-g2-real-{}-{name}-{nanos}",
+        std::process::id()
+    ))
+}
+
+fn assert_not_admitted(result: Result<ReconcileOutcome, PublishError>, expected: AdmissionFailure) {
+    match result {
+        Err(PublishError::NotAdmitted(reason)) => assert_eq!(reason, expected),
+        other => panic!("expected NotAdmitted({expected:?}), got {other:?}"),
+    }
+}
+
+fn assert_candidate_rejected(result: Result<ReconcileOutcome, PublishError>) {
+    assert!(
+        matches!(result, Err(PublishError::Candidate(_))),
+        "expected a candidate verification failure, got {result:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Independent QCAT / QPUB oracles.
+// ---------------------------------------------------------------------------
+
+fn qcat(kind: u8, body: &[u8]) -> Vec<u8> {
+    let mut frame = b"QCAT".to_vec();
+    frame.extend_from_slice(&1u16.to_be_bytes());
+    frame.push(kind);
+    frame.push(0);
+    frame.extend_from_slice(&u32::try_from(body.len()).unwrap().to_be_bytes());
+    frame.extend_from_slice(body);
+    let mut hasher = Sha256::new();
+    hasher.update(b"quervant-catalog-record-v1\0");
+    hasher.update(&frame);
+    frame.extend_from_slice(&hasher.finalize());
+    frame
+}
+
+fn recovery_key(index: IndexId, shard: u32) -> Vec<u8> {
+    format!("/quervant/v1/publication/recovery/{index}/{shard:08x}").into_bytes()
+}
+
+fn closed_gate_record(index: IndexId, shard: u32) -> Vec<u8> {
+    let mut body = CID_BYTES.to_vec();
+    body.extend_from_slice(&index.get().to_be_bytes());
+    body.extend_from_slice(&shard.to_be_bytes());
+    body.extend_from_slice(&2u64.to_be_bytes());
+    body.push(2);
+    body.push(0);
+    qcat(8, &body)
+}
+
+fn grant_id_bytes(generation: u64, owner_epoch: u64) -> [u8; 16] {
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&generation.to_be_bytes());
+    bytes[8..].copy_from_slice(&owner_epoch.to_be_bytes());
+    bytes
+}
+
+fn owner_body(
+    shard: LogicalShardId,
+    revision_value: u64,
+    owner_epoch: u64,
+    node: u64,
+    incarnation: u64,
+) -> Vec<u8> {
+    let mut frame = b"QPUB".to_vec();
+    frame.extend_from_slice(&1u16.to_be_bytes());
+    frame.extend_from_slice(&[0, 0]);
+    frame.extend_from_slice(shard.cluster().as_bytes());
+    frame.extend_from_slice(&shard.index().get().to_be_bytes());
+    frame.extend_from_slice(&shard.shard().to_be_bytes());
+    frame.extend_from_slice(&revision_value.to_be_bytes());
+    frame.extend_from_slice(&1u64.to_be_bytes());
+    frame.push(1);
+    frame.push(0);
+    frame.push(1);
+    frame.extend_from_slice(&node.to_be_bytes());
+    frame.extend_from_slice(&incarnation.to_be_bytes());
+    frame.extend_from_slice(&owner_epoch.to_be_bytes());
+    frame.extend_from_slice(&grant_id_bytes(1, owner_epoch));
+    frame
+}
+
+fn seal_qpub(mut body: Vec<u8>) -> Vec<u8> {
+    let mut hasher = Sha256::new();
+    hasher.update(b"quervant-publication-pointer-v1\0");
+    hasher.update(&body);
+    body.extend_from_slice(&hasher.finalize());
+    body
+}
+
+fn push_descriptor(frame: &mut Vec<u8>, bytes: &[u8]) {
+    frame.push(1);
+    frame.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+    frame.extend_from_slice(&Sha256::digest(bytes));
+}
+
+/// Independently assemble a QPUB with an installed owner and no committed
+/// generation.
+fn owner_qpub(
+    shard: LogicalShardId,
+    revision_value: u64,
+    owner_epoch: u64,
+    node: u64,
+    incarnation: u64,
+) -> Vec<u8> {
+    let mut body = owner_body(shard, revision_value, owner_epoch, node, incarnation);
+    body.push(0);
+    seal_qpub(body)
+}
+
+/// Independently assemble a QPUB with an installed owner and one committed
+/// generation descriptor.
+#[allow(clippy::too_many_arguments)]
+fn committed_owner_qpub(
+    shard: LogicalShardId,
+    revision_value: u64,
+    owner_epoch: u64,
+    node: u64,
+    incarnation: u64,
+    generation_value: u64,
+    manifest: &[u8],
+    publication_id: [u8; 16],
+    intent: &[u8],
+) -> Vec<u8> {
+    let mut body = owner_body(shard, revision_value, owner_epoch, node, incarnation);
+    body.push(1);
+    body.extend_from_slice(&generation_value.to_be_bytes());
+    push_descriptor(&mut body, manifest);
+    body.extend_from_slice(&publication_id);
+    push_descriptor(&mut body, intent);
+    seal_qpub(body)
+}
+
+// ---------------------------------------------------------------------------
+// A forwarding production-store wrapper with real fault switches.
+// ---------------------------------------------------------------------------
+
+/// A forwarding store that counts provider submissions and can hold, withhold or
+/// alter an acknowledgment around the real call.
+struct GuardedStore<S> {
+    inner: S,
+    creates: AtomicU64,
+    puts: AtomicU64,
+    swaps: AtomicU64,
+    deletes: AtomicU64,
+    heads: AtomicU64,
+    uncertain_cas_applied: AtomicBool,
+    uncertain_cas_not_applied: AtomicBool,
+    fail_read_after_cas: AtomicBool,
+    fail_next_read: AtomicBool,
+    versioned_reads: AtomicU64,
+    get_keys: Mutex<Vec<String>>,
+    pre_cas: Mutex<Option<Pause>>,
+}
+
+struct Pause {
+    arrived: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+}
+
+impl<S> GuardedStore<S> {
+    fn new(inner: S) -> Self {
+        Self {
+            inner,
+            creates: AtomicU64::new(0),
+            puts: AtomicU64::new(0),
+            swaps: AtomicU64::new(0),
+            deletes: AtomicU64::new(0),
+            heads: AtomicU64::new(0),
+            uncertain_cas_applied: AtomicBool::new(false),
+            uncertain_cas_not_applied: AtomicBool::new(false),
+            fail_read_after_cas: AtomicBool::new(false),
+            fail_next_read: AtomicBool::new(false),
+            versioned_reads: AtomicU64::new(0),
+            get_keys: Mutex::new(Vec::new()),
+            pre_cas: Mutex::new(None),
+        }
+    }
+
+    fn counts(&self) -> (u64, u64, u64) {
+        (
+            self.creates.load(Ordering::SeqCst),
+            self.swaps.load(Ordering::SeqCst),
+            self.deletes.load(Ordering::SeqCst),
+        )
+    }
+
+    fn reset(&self) {
+        self.creates.store(0, Ordering::SeqCst);
+        self.puts.store(0, Ordering::SeqCst);
+        self.swaps.store(0, Ordering::SeqCst);
+        self.deletes.store(0, Ordering::SeqCst);
+        self.heads.store(0, Ordering::SeqCst);
+        self.versioned_reads.store(0, Ordering::SeqCst);
+        self.get_keys.lock().unwrap().clear();
+    }
+
+    fn heads(&self) -> u64 {
+        self.heads.load(Ordering::SeqCst)
+    }
+
+    fn puts(&self) -> u64 {
+        self.puts.load(Ordering::SeqCst)
+    }
+
+    fn get_keys(&self) -> Vec<String> {
+        self.get_keys.lock().unwrap().clone()
+    }
+
+    fn versioned_reads(&self) -> u64 {
+        self.versioned_reads.load(Ordering::SeqCst)
+    }
+
+    fn arm_pre_cas(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (arrived, arrived_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release) = tokio::sync::oneshot::channel();
+        *self.pre_cas.lock().unwrap() = Some(Pause { arrived, release });
+        (arrived_rx, release_tx)
+    }
+}
+
+impl<S: ObjectStore> ObjectStore for GuardedStore<S> {
+    fn capabilities(&self) -> ObjectStoreCapabilities {
+        self.inner.capabilities()
+    }
+
+    async fn put(
+        &self,
+        key: &ObjectKey,
+        expected: &ContentDescriptor,
+        body: &[u8],
+        precondition: PutPrecondition,
+        limits: &TransferLimits,
+    ) -> Result<PutOutcome, ObjectStoreError> {
+        self.puts.fetch_add(1, Ordering::SeqCst);
+        self.inner
+            .put(key, expected, body, precondition, limits)
+            .await
+    }
+
+    async fn get(
+        &self,
+        key: &ObjectKey,
+        range: Option<ByteRange>,
+        limits: &TransferLimits,
+    ) -> Result<Vec<u8>, ObjectStoreError> {
+        self.get_keys.lock().unwrap().push(key.as_str().to_owned());
+        self.inner.get(key, range, limits).await
+    }
+
+    async fn head(&self, key: &ObjectKey) -> Result<ObjectMetadata, ObjectStoreError> {
+        self.heads.fetch_add(1, Ordering::SeqCst);
+        self.inner.head(key).await
+    }
+
+    async fn delete(&self, key: &ObjectKey) -> Result<(), ObjectStoreError> {
+        self.deletes.fetch_add(1, Ordering::SeqCst);
+        self.inner.delete(key).await
+    }
+}
+
+impl<S: ConditionalObjectStore> ConditionalObjectStore for GuardedStore<S> {
+    async fn read_versioned(
+        &self,
+        key: &ObjectKey,
+        limits: &TransferLimits,
+    ) -> Result<VersionedObject, ObjectStoreError> {
+        if self.fail_next_read.swap(false, Ordering::SeqCst) {
+            return Err(ObjectStoreError::Backend {
+                detail: "injected reconciliation read failure".to_owned(),
+            });
+        }
+        self.versioned_reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.read_versioned(key, limits).await
+    }
+
+    async fn create_if_absent(
+        &self,
+        key: &ObjectKey,
+        content: &ContentDescriptor,
+        body: &[u8],
+        limits: &TransferLimits,
+    ) -> Result<(), ConditionalWriteError> {
+        self.creates.fetch_add(1, Ordering::SeqCst);
+        self.inner
+            .create_if_absent(key, content, body, limits)
+            .await
+    }
+
+    async fn compare_and_swap(
+        &self,
+        key: &ObjectKey,
+        expected_version: &quervant_objectstore::ObjectVersion,
+        content: &ContentDescriptor,
+        body: &[u8],
+        limits: &TransferLimits,
+    ) -> Result<(), ConditionalWriteError> {
+        let pause = self.pre_cas.lock().unwrap().take();
+        if let Some(pause) = pause {
+            let _ = pause.arrived.send(());
+            let _ = tokio::time::timeout(Duration::from_secs(10), pause.release).await;
+        }
+        self.swaps.fetch_add(1, Ordering::SeqCst);
+        if self.uncertain_cas_not_applied.swap(false, Ordering::SeqCst) {
+            return Err(ConditionalWriteError::OutcomeUnknown(
+                ObjectStoreError::Timeout,
+            ));
+        }
+        let result = self
+            .inner
+            .compare_and_swap(key, expected_version, content, body, limits)
+            .await;
+        if self.fail_read_after_cas.swap(false, Ordering::SeqCst) {
+            self.fail_next_read.store(true, Ordering::SeqCst);
+        }
+        if result.is_ok() && self.uncertain_cas_applied.swap(false, Ordering::SeqCst) {
+            return Err(ConditionalWriteError::OutcomeUnknown(
+                ObjectStoreError::Timeout,
+            ));
+        }
+        result
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Real fixture.
+// ---------------------------------------------------------------------------
+
+struct RealRig {
+    cluster: ClusterFixture,
+    fixture: PublicationFixture,
+    index: IndexId,
+    coord: Coordinator,
+    node: NodeAgent,
+    root: Arc<S3ObjectStore>,
+    store: Arc<GuardedStore<S3ObjectStore>>,
+    verifier: PublicationVerifier,
+    workspace: PathBuf,
+}
+
+impl RealRig {
+    fn shard(&self) -> LogicalShardId {
+        logical_shard(self.index, 0)
+    }
+
+    fn layout(&self) -> &Layout {
+        &self.fixture.layouts[0]
+    }
+
+    fn pointer_path(&self) -> String {
+        self.layout().full("authority/CURRENT")
+    }
+
+    fn relative(&self, key: &ObjectKey) -> String {
+        key.as_str()
+            .strip_prefix(&format!("{}/", self.layout().shard_root()))
+            .unwrap_or_else(|| panic!("key outside the shard root: {}", key.as_str()))
+            .to_owned()
+    }
+
+    fn intent_path(&self, intent: &PublicationIntent) -> String {
+        let key = intent_key(
+            self.shard(),
+            generation(intent.generation()),
+            intent.publication_id(),
+        )
+        .unwrap();
+        self.layout().full(&self.relative(&key))
+    }
+
+    fn history_path(&self, generation_value: u64) -> String {
+        let key = history_key(self.shard(), generation(generation_value)).unwrap();
+        self.layout().full(&self.relative(&key))
+    }
+
+    fn caller(&self, node: u64, incarnation: u64) -> PublicationCaller {
+        let principal = Principal::new("writer-node".to_owned(), ServiceRole::SearchNode);
+        let enrollment = NodeEnrollment::new(
+            "writer-node",
+            NodeId::new(node).unwrap(),
+            Incarnation::new(incarnation).unwrap(),
+        )
+        .unwrap();
+        PublicationCaller::node(&principal, &enrollment).unwrap()
+    }
+
+    fn owner(&self, node: u64, incarnation: u64, owner_epoch: u64) -> InstalledOwner {
+        InstalledOwner::new(
+            NodeId::new(node).unwrap(),
+            Incarnation::new(incarnation).unwrap(),
+            epoch(owner_epoch),
+            GrantId::from_parts(recovery(1), epoch(owner_epoch)),
+            recovery(1),
+        )
+        .unwrap()
+    }
+
+    async fn prepare(
+        &self,
+        base: RemoteBaseGeneration,
+        key: &str,
+        value: u64,
+    ) -> PreparedGeneration {
+        let workspace = temp_workspace(&format!("writer-{key}"));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let config = RemoteConfig::new(canonical_data_prefix(self.shard()).unwrap(), &workspace);
+        let mut writer = ExternalPublicationWriter::open_from_base(
+            Arc::clone(&self.root),
+            config,
+            schema(),
+            AnalyzerRegistry::builtin(),
+            IndexLimits::default(),
+            base,
+        )
+        .await
+        .expect("open external writer");
+        writer.insert(document(key, value)).expect("insert");
+        let prepared = match writer.prepare_commit().await.expect("prepare commit") {
+            PreparationOutcome::Prepared(prepared) => prepared,
+            PreparationOutcome::NoChange => panic!("preparation must advance"),
+        };
+        writer.close().expect("close writer");
+        let _ = std::fs::remove_dir_all(&workspace);
+        prepared
+    }
+
+    fn attempt(
+        &self,
+        expected_revision: u64,
+        base: RemoteBaseGeneration,
+        prepared: &PreparedGeneration,
+        publication_byte: u8,
+        owner_epoch: u64,
+    ) -> PublishAttempt {
+        PublishAttempt::new(
+            self.shard(),
+            recovery(1),
+            GrantId::from_parts(recovery(1), epoch(owner_epoch)),
+            revision(expected_revision),
+            base,
+            prepared.candidate().clone(),
+            publication(publication_byte),
+        )
+        .unwrap()
+    }
+
+    fn intent(
+        &self,
+        attempt: &PublishAttempt,
+        node: u64,
+        incarnation: u64,
+        owner_epoch: u64,
+    ) -> PublicationIntent {
+        PublicationIntent::new(attempt.clone(), self.owner(node, incarnation, owner_epoch)).unwrap()
+    }
+
+    async fn publish(
+        &mut self,
+        caller: &PublicationCaller,
+        attempt: PublishAttempt,
+    ) -> Result<ReconcileOutcome, PublishError> {
+        let verifier = self.verifier.clone();
+        self.coord
+            .publish_generation(caller, attempt, &verifier, Arc::clone(&self.store))
+            .await
+    }
+
+    async fn etcd_image(&mut self) -> BTreeMap<Vec<u8>, RawRecord> {
+        self.cluster.root().snapshot(b"/quervant/v1/").await.records
+    }
+
+    async fn acquire(&mut self, id: u64) -> Coordinator {
+        acquire(&mut self.cluster, id).await
+    }
+
+    async fn restart_writer(&mut self) {
+        reassign_writer(&mut self.node, &mut self.coord, &self.cluster).await;
+    }
+
+    /// The exact manifest bytes of one prepared generation, read by root.
+    fn manifest_bytes(&self, candidate: &RemoteGeneration) -> Vec<u8> {
+        let key = manifest_key(
+            self.shard(),
+            generation(candidate.generation()),
+            candidate.manifest(),
+        )
+        .unwrap();
+        let response = self
+            .fixture
+            .root_get(&self.layout().full(&self.relative(&key)));
+        assert_eq!(
+            response.status,
+            200,
+            "manifest object exists at {}",
+            self.relative(&key)
+        );
+        response.body
+    }
+}
+
+impl RealRig {
+    /// Remove the disposable local workspaces and stop the owned etcd cluster.
+    async fn finish(self) {
+        let _ = std::fs::remove_dir_all(&self.workspace);
+        let _ = std::fs::remove_dir_all(self.verifier.workspace_root());
+        self.cluster.finish().await;
+    }
+}
+
+async fn revoke_leader(cluster: &mut ClusterFixture) {
+    let snapshot = cluster.root().snapshot(b"/quervant/v1/").await;
+    if let Some(leader) = snapshot.records.get(LEADER_KEY)
+        && leader.lease > 0
+    {
+        assert!(
+            cluster.root().try_revoke_lease(leader.lease).await.is_ok(),
+            "revoke the observed leader lease"
+        );
+    }
+}
+
+async fn acquire(cluster: &mut ClusterFixture, id: u64) -> Coordinator {
+    revoke_leader(cluster).await;
+    let mut fresh = Coordinator::new(
+        cluster.endpoints(&cluster.pki.coord_a),
+        CoordinatorId::new(id).unwrap(),
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "coordinator election"
+        );
+        match fresh.tick().await {
+            Ok(CoordinatorTick::Acquired { .. }) => return fresh,
+            Ok(
+                CoordinatorTick::Standby
+                | CoordinatorTick::Stable { .. }
+                | CoordinatorTick::Changed { .. },
+            )
+            | Err(ControlError::Conflict | ControlError::Unavailable | ControlError::Deadline) => {}
+            Err(error) => panic!("unexpected election failure: {error:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn reassign_writer(node: &mut NodeAgent, coord: &mut Coordinator, cluster: &ClusterFixture) {
+    node.leave().await.expect("node leave");
+    node.tick().await.expect("node re-register");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "writer reassignment after restart"
+        );
+        match coord.tick().await {
+            Ok(_)
+            | Err(ControlError::Conflict | ControlError::Unavailable | ControlError::Deadline) => {}
+            Err(error) => panic!("unexpected coordinator tick: {error:?}"),
+        }
+        let view = ControlReader::new(cluster.endpoints(&cluster.pki.observer))
+            .view()
+            .await
+            .expect("control view");
+        if view.managed()[0].shards()[0]
+            .writer()
+            .is_some_and(|writer| writer.incarnation().get() == 2)
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn real_rig(label: &str) -> RealRig {
+    let cluster = ClusterFixture::start().await;
+    let expected_entry = {
+        let _ = EtcdCatalog::bootstrap_new(cluster.config(&cluster.pki.catalog_bootstrap))
+            .await
+            .expect("D02 bootstrap");
+        let mut catalog = EtcdCatalog::open(cluster.config(&cluster.pki.catalog_writer))
+            .await
+            .expect("D02 open");
+        catalog
+            .create(op(1), index_name(), &schema(), 2)
+            .await
+            .expect("create alpha")
+            .entry_version()
+    };
+    bootstrap_control(cluster.endpoints(&cluster.pki.bootstrap))
+        .await
+        .expect("control bootstrap");
+    let mut coord = Coordinator::new(
+        cluster.endpoints(&cluster.pki.coord_a),
+        CoordinatorId::new(1).unwrap(),
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "initial coordinator election"
+        );
+        match coord.tick().await {
+            Ok(CoordinatorTick::Acquired { .. }) => break,
+            Ok(_)
+            | Err(ControlError::Conflict | ControlError::Unavailable | ControlError::Deadline) => {}
+            Err(error) => panic!("unexpected election failure: {error:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    coord
+        .configure_node(
+            NodeProfile::new(
+                NodeId::new(1).unwrap(),
+                FailureDomain::new(1).unwrap(),
+                RoleMask::BOTH,
+                NodeCapacity::new(2, 2, 1, 12, 16).unwrap(),
+            )
+            .unwrap(),
+        )
+        .await
+        .expect("configure node");
+    coord
+        .manage_index(index_id(), PlacementPolicy::new(2, 2, 3, 3, 4).unwrap())
+        .await
+        .expect("manage index");
+    let mut node = NodeAgent::new(
+        cluster.endpoints(&cluster.pki.nodes[0]),
+        NodeId::new(1).unwrap(),
+        Advertisement::new(RoleMask::BOTH, 1, 0).unwrap(),
+    );
+    node.tick().await.expect("node registration");
+    for _ in 0..8 {
+        match coord.tick().await {
+            Ok(CoordinatorTick::Changed { .. }) => break,
+            Ok(_)
+            | Err(ControlError::Conflict | ControlError::Unavailable | ControlError::Deadline) => {}
+            Err(error) => panic!("unexpected coordinator tick: {error:?}"),
+        }
+    }
+
+    let fixture = PublicationFixture::provision(label, cid(), index_id(), 2).await;
+    let operation = provisioning_op(0x91);
+    assert_eq!(
+        coord
+            .begin_provisioning(index_id(), expected_entry, operation)
+            .await
+            .expect("begin"),
+        BeginOutcome::Admitted
+    );
+    let init_store = GuardedStore::new(fixture.authority_store(0));
+    for shard in 0..2u32 {
+        assert_eq!(
+            coord
+                .initialize_provisioning_shard(index_id(), operation, shard, &init_store)
+                .await
+                .expect("initialize"),
+            ConfirmOutcome::Confirmed
+        );
+    }
+    let finish_store = GuardedStore::new(fixture.authority_store(0));
+    assert_eq!(
+        coord
+            .finish_provisioning(index_id(), operation, op(0x92), &finish_store)
+            .await
+            .expect("finish"),
+        FinishOutcome::Provisioned
+    );
+
+    let root = Arc::new(
+        S3ObjectStore::new(S3Config::rustfs(
+            fixture.http.endpoint().to_owned(),
+            fixture.http.region().to_owned(),
+            fixture.bucket.clone(),
+            fixture.root.access.clone(),
+            fixture.root.secret.clone(),
+        ))
+        .expect("root store"),
+    );
+    let store = Arc::new(GuardedStore::new(fixture.authority_store(0)));
+
+    let mut rig = RealRig {
+        workspace: temp_workspace(label),
+        cluster,
+        fixture,
+        index: index_id(),
+        coord,
+        node,
+        root,
+        store,
+        verifier: PublicationVerifier::new(temp_workspace(&format!("{label}-verify"))),
+    };
+    std::fs::create_dir_all(&rig.workspace).unwrap();
+    let shard = rig.shard();
+    let grant = rig
+        .coord
+        .allocate_writer_grant(shard, rig.store.as_ref())
+        .await
+        .expect("allocate grant");
+    assert_eq!(grant.epoch().get(), 1);
+    let installed = rig
+        .coord
+        .install_owner(shard, grant.grant_id(), rig.store.as_ref())
+        .await
+        .expect("install owner");
+    assert_eq!(installed.owner(), rig.owner(1, 1, 1));
+    assert_eq!(installed.revision().get(), 2);
+    rig.store.reset();
+    rig
+}
+
+// ---------------------------------------------------------------------------
+// R1 — real generation-1 and generation-2 publication.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn publication_g2_real_r01_publishes_two_generations_on_real_services() {
+    let mut rig = real_rig("g2-real-r1").await;
+    let shard = rig.shard();
+    let pointer_path = rig.pointer_path();
+    assert_eq!(
+        rig.fixture.root_get(&pointer_path).body,
+        owner_qpub(shard, 2, 1, 1, 1),
+        "the fixture starts from the exact admitted ownership record"
+    );
+    let initial_etag = rig.fixture.root_etag(&pointer_path).expect("initial ETag");
+    let etcd_before = rig.etcd_image().await;
+
+    let first = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let first_attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &first, 0xa1, 1);
+    let first_intent = rig.intent(&first_attempt, 1, 1, 1);
+    assert_eq!(first.candidate().generation(), 1);
+    let caller = rig.caller(1, 1);
+    assert_eq!(
+        rig.publish(&caller, first_attempt).await.unwrap(),
+        ReconcileOutcome::CommittedCurrent
+    );
+    assert_eq!(rig.store.counts().1, 1, "exactly one publication CAS");
+
+    // Independent root-observed bytes: the exact QINT and the exact QPUB.
+    let first_intent_bytes = rig.fixture.root_get(&rig.intent_path(&first_intent)).body;
+    assert_eq!(
+        first_intent_bytes,
+        first_intent.encode().expect("canonical intent bytes")
+    );
+    let expected_first = committed_owner_qpub(
+        shard,
+        3,
+        1,
+        1,
+        1,
+        1,
+        &rig.manifest_bytes(first.candidate()),
+        *first_intent.publication_id().as_bytes(),
+        &first_intent_bytes,
+    );
+    assert_eq!(
+        rig.fixture.root_get(&pointer_path).body,
+        expected_first,
+        "CURRENT is the exact independently assembled QPUB"
+    );
+    let first_etag = rig.fixture.root_etag(&pointer_path).expect("first ETag");
+    assert_ne!(first_etag, initial_etag, "the pointer ETag changed");
+    assert_ne!(
+        rig.fixture.root_get(&rig.history_path(1)).status,
+        200,
+        "generation one creates no predecessor history"
+    );
+
+    // Generation two: the exact successor of the confirmed generation one.
+    let second = rig
+        .prepare(
+            RemoteBaseGeneration::Committed(first.candidate().clone()),
+            "b",
+            2,
+        )
+        .await;
+    let second_attempt = rig.attempt(
+        3,
+        RemoteBaseGeneration::Committed(first.candidate().clone()),
+        &second,
+        0xa2,
+        1,
+    );
+    let second_intent = rig.intent(&second_attempt, 1, 1, 1);
+    assert_eq!(
+        rig.publish(&caller, second_attempt).await.unwrap(),
+        ReconcileOutcome::CommittedCurrent
+    );
+    assert_eq!(rig.store.counts().1, 2, "one CAS per generation");
+    let second_intent_bytes = rig.fixture.root_get(&rig.intent_path(&second_intent)).body;
+    assert_eq!(
+        second_intent_bytes,
+        second_intent.encode().expect("canonical intent bytes")
+    );
+    let history = PublicationHistory::new(shard, first_intent.committed().unwrap()).unwrap();
+    assert_eq!(
+        rig.fixture.root_get(&rig.history_path(1)).body,
+        history.encode().expect("canonical history bytes"),
+        "the exact predecessor QHIS is preserved"
+    );
+    let expected_second = committed_owner_qpub(
+        shard,
+        4,
+        1,
+        1,
+        1,
+        2,
+        &rig.manifest_bytes(second.candidate()),
+        *second_intent.publication_id().as_bytes(),
+        &second_intent_bytes,
+    );
+    assert_eq!(rig.fixture.root_get(&pointer_path).body, expected_second);
+    let second_etag = rig.fixture.root_etag(&pointer_path).expect("second ETag");
+    assert_ne!(second_etag, first_etag, "the pointer ETag changed again");
+    assert_eq!(rig.store.counts().2, 0, "publication never deletes");
+    assert_eq!(
+        rig.etcd_image().await,
+        etcd_before,
+        "publication writes no etcd"
+    );
+
+    // Historical success after a subsequent generation is proven read-only.
+    let original = rig.attempt(2, RemoteBaseGeneration::Empty, &first, 0xa1, 1);
+    let before = rig.fixture.root_get(&pointer_path).body;
+    assert_eq!(
+        rig.publish(&caller, original).await.unwrap(),
+        ReconcileOutcome::CommittedHistorical
+    );
+    assert_eq!(rig.fixture.root_get(&pointer_path).body, before);
+    assert_eq!(
+        rig.store.counts().1,
+        2,
+        "no second CAS for a historical proof"
+    );
+    rig.finish().await;
+}
+
+// ---------------------------------------------------------------------------
+// R2 — a parked stale CAS cannot overwrite a takeover, and closed gates reject.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn publication_g2_real_r02_takeover_and_closed_gate_fence_the_single_cas() {
+    // Old before successor: a parked exact-token publication is fenced by a real
+    // takeover and never overwrites it.
+    let mut rig = real_rig("g2-real-r2").await;
+    let shard = rig.shard();
+    let pointer_path = rig.pointer_path();
+    let prepared = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &prepared, 0xa1, 1);
+    let caller = rig.caller(1, 1);
+    let verifier = rig.verifier.clone();
+    let (arrived, release) = rig.store.arm_pre_cas();
+    let mut parked =
+        Box::pin(
+            rig.coord
+                .publish_generation(&caller, attempt, &verifier, Arc::clone(&rig.store)),
+        );
+    tokio::select! {
+        result = &mut parked => panic!("completed before the CAS boundary: {result:?}"),
+        arrived = arrived => arrived.expect("pre-CAS arrival"),
+    }
+    assert_eq!(rig.store.counts().1, 0, "a parked call forwards no CAS");
+    assert_eq!(
+        rig.fixture.root_get(&pointer_path).body,
+        owner_qpub(shard, 2, 1, 1, 1),
+        "the pointer is untouched while parked"
+    );
+
+    // Real takeover while the old invocation is parked: successor leadership, a
+    // restarted writer incarnation and a higher durable grant.
+    revoke_leader(&mut rig.cluster).await;
+    let mut successor = acquire(&mut rig.cluster, 2).await;
+    reassign_writer(&mut rig.node, &mut successor, &rig.cluster).await;
+    let fresh = successor
+        .allocate_writer_grant(shard, rig.store.as_ref())
+        .await
+        .expect("successor grant");
+    assert_eq!(fresh.epoch().get(), 2);
+    successor
+        .install_owner(shard, fresh.grant_id(), rig.store.as_ref())
+        .await
+        .expect("successor installation");
+    let takeover_bytes = rig.fixture.root_get(&pointer_path).body;
+    let takeover_etag = rig.fixture.root_etag(&pointer_path).expect("takeover ETag");
+    rig.store.reset();
+
+    release.send(()).expect("release the parked CAS");
+    let outcome = parked
+        .await
+        .expect("a fenced request is definitively rejected");
+    assert_eq!(outcome, ReconcileOutcome::Rejected);
+    assert_eq!(
+        rig.store.counts().1,
+        1,
+        "exactly one forwarded publication CAS"
+    );
+    assert_eq!(
+        rig.fixture.root_get(&pointer_path).body,
+        takeover_bytes,
+        "the stale publication never overwrites the takeover"
+    );
+    assert_eq!(
+        rig.fixture.root_etag(&pointer_path).as_deref(),
+        Some(takeover_etag.as_str())
+    );
+    assert_eq!(rig.store.counts().2, 0, "no object is deleted");
+    rig.coord = successor;
+
+    // Successor first: a fresh admitted publication wins while an old
+    // exact-token request is parked; the old request can only conflict.
+    let mut rig = real_rig("g2-real-r2b").await;
+    let pointer_path = rig.pointer_path();
+    let prepared = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let old_attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &prepared, 0xa1, 1);
+    let winner_attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &prepared, 0xb1, 1);
+    let winner_intent = rig.intent(&winner_attempt, 1, 1, 1);
+    let caller = rig.caller(1, 1);
+    let verifier = rig.verifier.clone();
+    let (arrived, release) = rig.store.arm_pre_cas();
+    let mut parked = Box::pin(rig.coord.publish_generation(
+        &caller,
+        old_attempt,
+        &verifier,
+        Arc::clone(&rig.store),
+    ));
+    tokio::select! {
+        result = &mut parked => panic!("completed before the CAS boundary: {result:?}"),
+        arrived = arrived => arrived.expect("pre-CAS arrival"),
+    }
+    revoke_leader(&mut rig.cluster).await;
+    let mut successor = acquire(&mut rig.cluster, 3).await;
+    let winner_store = Arc::new(GuardedStore::new(rig.fixture.authority_store(0)));
+    let winner = successor
+        .publish_generation(
+            &caller,
+            winner_attempt,
+            &verifier,
+            Arc::clone(&winner_store),
+        )
+        .await
+        .expect("successor publication");
+    assert_eq!(winner, ReconcileOutcome::CommittedCurrent);
+    let winner_bytes = rig.fixture.root_get(&pointer_path).body;
+    rig.store.reset();
+    release.send(()).expect("release the parked CAS");
+    let outcome = parked.await.expect("the stale request never confirms");
+    assert_eq!(
+        outcome,
+        ReconcileOutcome::Conflict {
+            winner: winner_intent.committed().unwrap()
+        },
+        "a different valid winner for the same generation is a definitive conflict"
+    );
+    assert_eq!(
+        rig.fixture.root_get(&pointer_path).body,
+        winner_bytes,
+        "the stale exact-token request never overwrites the winner"
+    );
+    assert_eq!(rig.store.counts().1, 1);
+    rig.coord = successor;
+
+    // Closed gate: a modelled recovery barrier pointer and a non-initial gate
+    // record both reject a publication before any CAS or metadata create.
+    let mut rig = real_rig("g2-real-r2c").await;
+    let shard = rig.shard();
+    let pointer_path = rig.pointer_path();
+    let prepared = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &prepared, 0xa1, 1);
+    let operation = RecoveryOperationId::from_source(recovery(1)).unwrap();
+    let recovering = changed(PublicationPointer::initial(shard).install_owner(
+        revision(1),
+        shard,
+        recovery(1),
+        rig.owner(1, 1, 1),
+    ));
+    let recovering =
+        changed(recovering.begin_recovery(recovering.revision(), shard, recovery(1), operation));
+    assert_eq!(recovering.state(), PointerState::Recovering);
+    let recovering_bytes = recovering.encode().unwrap();
+    assert_eq!(
+        rig.fixture
+            .root_put(&pointer_path, &recovering_bytes)
+            .status,
+        200
+    );
+    assert_eq!(rig.fixture.root_get(&pointer_path).body, recovering_bytes);
+    rig.store.reset();
+    let caller = rig.caller(1, 1);
+    assert_not_admitted(
+        rig.publish(&caller, attempt.clone()).await,
+        AdmissionFailure::Gate,
+    );
+    assert_eq!(
+        rig.store.counts(),
+        (0, 0, 0),
+        "no metadata create and no CAS"
+    );
+    assert_eq!(rig.fixture.root_get(&pointer_path).body, recovering_bytes);
+
+    // Restore the normal pointer and close the durable gate record instead.
+    let normal = changed(PublicationPointer::initial(shard).install_owner(
+        revision(1),
+        shard,
+        recovery(1),
+        rig.owner(1, 1, 1),
+    ));
+    assert_eq!(
+        rig.fixture
+            .root_put(&pointer_path, &normal.encode().unwrap())
+            .status,
+        200
+    );
+    rig.cluster
+        .root()
+        .try_put(
+            &recovery_key(rig.index, 0),
+            &closed_gate_record(rig.index, 0),
+        )
+        .await
+        .expect("seed a non-initial gate record");
+    rig.store.reset();
+    match rig.publish(&caller, attempt).await {
+        Err(PublishError::NotAdmitted(_)) => {}
+        other => panic!("a closed gate record never admits a publication: {other:?}"),
+    }
+    assert_eq!(rig.store.counts(), (0, 0, 0));
+    rig.finish().await;
+}
+
+// ---------------------------------------------------------------------------
+// R3 — lost acknowledgments and read failures around real forwarded operations.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn publication_g2_real_r03_lost_acknowledgments_reconcile_against_root_observations() {
+    // Applied CAS with a lost acknowledgment is confirmed, never rejected.
+    let mut rig = real_rig("g2-real-r3a").await;
+    let prepared = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &prepared, 0xa1, 1);
+    let first_intent = rig.intent(&attempt, 1, 1, 1);
+    rig.store
+        .uncertain_cas_applied
+        .store(true, Ordering::SeqCst);
+    let caller = rig.caller(1, 1);
+    assert_eq!(
+        rig.publish(&caller, attempt).await.unwrap(),
+        ReconcileOutcome::CommittedCurrent
+    );
+    assert_eq!(rig.store.counts().1, 1, "exactly one CAS");
+    assert_eq!(
+        rig.fixture.root_get(&rig.intent_path(&first_intent)).status,
+        200
+    );
+    assert_ne!(
+        rig.fixture.root_get(&rig.pointer_path()).body,
+        owner_qpub(rig.shard(), 2, 1, 1, 1)
+    );
+
+    // A submission that did not apply stays unknown; the revision is unchanged.
+    let mut rig = real_rig("g2-real-r3b").await;
+    let prepared = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &prepared, 0xa1, 1);
+    let before = rig.fixture.root_get(&rig.pointer_path()).body;
+    rig.store
+        .uncertain_cas_not_applied
+        .store(true, Ordering::SeqCst);
+    let caller = rig.caller(1, 1);
+    assert_eq!(
+        rig.publish(&caller, attempt).await.unwrap(),
+        ReconcileOutcome::OutcomeUnknown
+    );
+    assert_eq!(rig.store.counts().1, 1);
+    assert_eq!(rig.fixture.root_get(&rig.pointer_path()).body, before);
+
+    // An unreadable post-submission reconciliation is unknown, while root
+    // independently observes the applied commit.
+    let mut rig = real_rig("g2-real-r3c").await;
+    let prepared = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &prepared, 0xa1, 1);
+    let before = rig.fixture.root_get(&rig.pointer_path()).body;
+    rig.store.fail_read_after_cas.store(true, Ordering::SeqCst);
+    let caller = rig.caller(1, 1);
+    let result = rig.publish(&caller, attempt).await;
+    assert!(
+        matches!(result, Err(PublishError::OutcomeUnknown)),
+        "an unreadable confirmation is unknown, got {result:?}"
+    );
+    assert_ne!(rig.fixture.root_get(&rig.pointer_path()).body, before);
+
+    // Historical success after a subsequent generation, observed with root
+    // credentials, including unauthorized and inaccessible history.
+    let mut rig = real_rig("g2-real-r3d").await;
+    let first = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let first_attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &first, 0xa1, 1);
+    let first_intent = rig.intent(&first_attempt, 1, 1, 1);
+    let caller = rig.caller(1, 1);
+    assert_eq!(
+        rig.publish(&caller, first_attempt).await.unwrap(),
+        ReconcileOutcome::CommittedCurrent
+    );
+    let second = rig
+        .prepare(
+            RemoteBaseGeneration::Committed(first.candidate().clone()),
+            "b",
+            2,
+        )
+        .await;
+    let second_attempt = rig.attempt(
+        3,
+        RemoteBaseGeneration::Committed(first.candidate().clone()),
+        &second,
+        0xa2,
+        1,
+    );
+    assert_eq!(
+        rig.publish(&caller, second_attempt).await.unwrap(),
+        ReconcileOutcome::CommittedCurrent
+    );
+    assert_eq!(
+        rig.fixture.root_get(&rig.history_path(1)).status,
+        200,
+        "the predecessor history is root-observable"
+    );
+
+    // A caller outside the currently admitted node incarnation is denied by the
+    // fresh pre-read admission: no scoped ObjectStore read, HEAD or mutation is
+    // forwarded even when the otherwise valid generation-three attempt is
+    // structurally admissible and the pointer/history are intact.
+    let third = rig
+        .prepare(
+            RemoteBaseGeneration::Committed(second.candidate().clone()),
+            "c",
+            3,
+        )
+        .await;
+    let pointer_before = rig.fixture.root_get(&rig.pointer_path()).body;
+    let current = PublicationPointer::decode(&pointer_before, rig.shard())
+        .expect("the real pointer decodes")
+        .revision()
+        .get();
+    assert_eq!(current, 4, "two real publications advanced the pointer");
+    let denied_attempt = rig.attempt(
+        current,
+        RemoteBaseGeneration::Committed(second.candidate().clone()),
+        &third,
+        0xa3,
+        1,
+    );
+    let etag_before = rig
+        .fixture
+        .root_etag(&rig.pointer_path())
+        .expect("pointer ETag");
+    let etcd_before = rig.etcd_image().await;
+    let foreign = rig.caller(2, 1);
+    rig.store.reset();
+    let result = rig.publish(&foreign, denied_attempt).await;
+    assert!(
+        matches!(
+            result,
+            Err(PublishError::NotAdmitted(AdmissionFailure::Incarnation))
+        ),
+        "a foreign node incarnation is denied before authority metadata, got {result:?}"
+    );
+    assert!(
+        rig.store.get_keys().is_empty(),
+        "a denied caller forwards no scoped GET"
+    );
+    assert_eq!(
+        rig.store.versioned_reads(),
+        0,
+        "a denied caller reads no CURRENT or history"
+    );
+    assert_eq!(rig.store.heads(), 0, "a denied caller sends no HEAD");
+    assert_eq!(rig.store.puts(), 0, "a denied caller puts nothing");
+    assert_eq!(
+        rig.store.counts(),
+        (0, 0, 0),
+        "a denied caller mutates nothing"
+    );
+    assert_eq!(
+        rig.fixture.root_get(&rig.pointer_path()).body,
+        pointer_before,
+        "CURRENT is unchanged"
+    );
+    assert_eq!(
+        rig.fixture.root_etag(&rig.pointer_path()).as_deref(),
+        Some(etag_before.as_str()),
+        "the pointer ETag is unchanged"
+    );
+    assert_eq!(rig.etcd_image().await, etcd_before, "denial writes no etcd");
+
+    assert_eq!(
+        rig.coord
+            .reconcile_publication(&caller, &first_intent, rig.store.as_ref())
+            .await
+            .unwrap(),
+        ReconcileOutcome::CommittedHistorical
+    );
+    assert!(
+        matches!(
+            rig.coord
+                .reconcile_publication(&rig.caller(2, 1), &first_intent, rig.store.as_ref())
+                .await,
+            Err(PublishError::NotAuthorized(_))
+        ),
+        "a foreign node incarnation is never authorized"
+    );
+    assert_eq!(
+        rig.coord
+            .recover_publication(&first_intent, rig.store.as_ref())
+            .await
+            .unwrap(),
+        ReconcileOutcome::CommittedHistorical
+    );
+
+    // After the real later generation, a same-node intent with a distinct
+    // publication identity whose exact QINT is absent from root is unknown: no
+    // winner, only the scoped exact QINT GET, no CURRENT/history read, no scoped
+    // mutation and unchanged root-observed pointer/etcd state.
+    let absent_attempt = rig.attempt(
+        3,
+        RemoteBaseGeneration::Committed(first.candidate().clone()),
+        &second,
+        0xcf,
+        1,
+    );
+    let absent_intent = rig.intent(&absent_attempt, 1, 1, 1);
+    let absent_path = rig.intent_path(&absent_intent);
+    assert_eq!(
+        rig.fixture.root_get(&absent_path).status,
+        404,
+        "root confirms the distinct publication intent is absent"
+    );
+    let absent_key = intent_key(
+        rig.shard(),
+        generation(absent_intent.generation()),
+        absent_intent.publication_id(),
+    )
+    .unwrap();
+    let pointer_before = rig.fixture.root_get(&rig.pointer_path()).body;
+    let etag_before = rig
+        .fixture
+        .root_etag(&rig.pointer_path())
+        .expect("pointer ETag");
+    let etcd_before = rig.etcd_image().await;
+    rig.store.reset();
+    assert_eq!(
+        rig.coord
+            .reconcile_publication(&caller, &absent_intent, rig.store.as_ref())
+            .await
+            .unwrap(),
+        ReconcileOutcome::OutcomeUnknown
+    );
+    assert_eq!(
+        rig.store.get_keys(),
+        vec![absent_key.as_str().to_owned()],
+        "only the scoped exact QINT key is read"
+    );
+    assert_eq!(
+        rig.store.versioned_reads(),
+        0,
+        "no CURRENT or history versioned read"
+    );
+    assert_eq!(rig.store.counts(), (0, 0, 0), "no scoped mutation");
+    assert_eq!(
+        rig.fixture.root_get(&rig.pointer_path()).body,
+        pointer_before
+    );
+    assert_eq!(
+        rig.fixture.root_etag(&rig.pointer_path()).as_deref(),
+        Some(etag_before.as_str())
+    );
+    assert_eq!(rig.etcd_image().await, etcd_before, "no etcd write");
+
+    // Root deletes the predecessor history: authorized reconciliation is a
+    // typed error and a foreign node is still unauthorized.
+    assert_eq!(rig.fixture.root_delete(&rig.history_path(1)).status, 204);
+    let result = rig
+        .coord
+        .reconcile_publication(&caller, &first_intent, rig.store.as_ref())
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(PublishError::Metadata(MetadataError::MissingMetadata))
+        ),
+        "inaccessible history is a typed error, got {result:?}"
+    );
+    assert!(matches!(
+        rig.coord
+            .recover_publication(&first_intent, rig.store.as_ref())
+            .await,
+        Err(PublishError::Metadata(_))
+    ));
+    assert!(matches!(
+        rig.coord
+            .reconcile_publication(&rig.caller(2, 1), &first_intent, rig.store.as_ref())
+            .await,
+        Err(PublishError::NotAuthorized(_))
+    ));
+    rig.finish().await;
+}
+
+// ---------------------------------------------------------------------------
+// R4 — a corrupt or incomplete real candidate is rejected before any CAS.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn publication_g2_real_r04_corrupt_candidate_is_rejected_before_any_cas() {
+    let mut rig = real_rig("g2-real-r4").await;
+    let pointer_path = rig.pointer_path();
+    let prepared = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &prepared, 0xa1, 1);
+    let intent = rig.intent(&attempt, 1, 1, 1);
+    let pointer_before = rig.fixture.root_get(&pointer_path).body;
+    let etag_before = rig.fixture.root_etag(&pointer_path).expect("pointer ETag");
+    let etcd_before = rig.etcd_image().await;
+
+    // Corrupt one real segment: its declared digest no longer matches.
+    let manifest = rig.manifest_bytes(prepared.candidate());
+    let decoded = Manifest::decode(&manifest, &SegmentLimits::default()).expect("manifest decodes");
+    // A manifest reference is the logical data-prefix key; the physical bucket
+    // path is the canonical shard root plus `data/`.
+    let segment_path = rig
+        .layout()
+        .full(&format!("data/{}", decoded.segments[0].object_key));
+    let segment_bytes = rig.fixture.root_get(&segment_path).body;
+    let mut corrupt = segment_bytes.clone();
+    let middle = corrupt.len() / 2;
+    corrupt[middle] ^= 0xff;
+    assert_eq!(rig.fixture.root_put(&segment_path, &corrupt).status, 200);
+
+    rig.store.reset();
+    let caller = rig.caller(1, 1);
+    assert_candidate_rejected(rig.publish(&caller, attempt.clone()).await);
+    assert_eq!(
+        rig.store.counts(),
+        (0, 0, 0),
+        "no metadata create and no CAS"
+    );
+    assert_eq!(rig.fixture.root_get(&pointer_path).body, pointer_before);
+    assert_eq!(
+        rig.fixture.root_etag(&pointer_path).as_deref(),
+        Some(etag_before.as_str())
+    );
+    assert_ne!(
+        rig.fixture.root_get(&rig.intent_path(&intent)).status,
+        200,
+        "no intent record is created for a rejected candidate"
+    );
+    assert_eq!(rig.etcd_image().await, etcd_before, "no etcd write");
+
+    // Missing segment dependency: still rejected before any CAS.
+    assert_eq!(rig.fixture.root_delete(&segment_path).status, 204);
+    assert_candidate_rejected(rig.publish(&caller, attempt).await);
+    assert_eq!(rig.store.counts(), (0, 0, 0));
+    assert_eq!(rig.fixture.root_get(&pointer_path).body, pointer_before);
+    rig.finish().await;
+}

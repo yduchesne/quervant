@@ -30,6 +30,16 @@ readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly COMPOSE_FILE="${SCRIPT_DIR}/compose.yaml"
 readonly CONDITIONAL_TARGET="d04_conditional_rustfs"
 readonly PUBLICATION_TARGET="publication_etcd_rustfs"
+# D04-G2 real cases live inside the crate: the sealed publication caller can only
+# be minted from a verified D01 principal, which the external integration-test
+# crate cannot construct. The runner selects them from the lib test binary under
+# the same owned service setup.
+readonly -a PUBLICATION_G2_LIB_TESTS=(
+  publication_g2_real_r01_publishes_two_generations_on_real_services
+  publication_g2_real_r02_takeover_and_closed_gate_fence_the_single_cas
+  publication_g2_real_r03_lost_acknowledgments_reconcile_against_root_observations
+  publication_g2_real_r04_corrupt_candidate_is_rejected_before_any_cas
+)
 readonly -a PUBLICATION_TESTS=(
   publication_initialization_creates_exact_authority_on_real_services
   publication_initialization_never_overwrites_invalid_authority
@@ -309,12 +319,27 @@ if [[ "$mode" == "publication" ]]; then
       fail "${PUBLICATION_TARGET} is missing executable test ${name}"
     fi
   done
+  log "verifying the crate-internal D04-G2 publication cases"
+  if ! g2_list="$(cargo test --locked -p quervant-distributed --all-features \
+    --lib -- --list)"; then
+    fail "D04-G2 lib discovery failed"
+  fi
+  for name in "${PUBLICATION_G2_LIB_TESTS[@]}"; do
+    if ! grep -Fq "${name}: test" <<< "$g2_list"; then
+      fail "D04-G2 lib target is missing executable test ${name}"
+    fi
+  done
   log "running ${PUBLICATION_TARGET} serially against ${QUERVANT_RUSTFS_ENDPOINT}"
   if ! cargo test --locked -p quervant-distributed --all-features --test "$PUBLICATION_TARGET" -- \
     --ignored --test-threads=1; then
     fail "${PUBLICATION_TARGET} failed"
   fi
-  log "D04-P2/D04-D/D04-E publication authority acceptance passed"
+  log "running the D04-G2 publication cases serially against ${QUERVANT_RUSTFS_ENDPOINT}"
+  if ! cargo test --locked -p quervant-distributed --all-features --lib -- \
+    --ignored --test-threads=1 publication_g2_real_; then
+    fail "D04-G2 publication cases failed"
+  fi
+  log "D04-P2/D04-D/D04-E/D04-G2 publication authority acceptance passed"
   exit 0
 fi
 
