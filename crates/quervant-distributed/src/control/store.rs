@@ -1147,6 +1147,11 @@ impl<B: ControlBackend> Store<B> {
         read_r: i64,
     ) -> ControlResult<CommitOutcome> {
         spec.validate()?;
+        if let Some(anchor) = spec.proof_anchor()
+            && anchor != read_r
+        {
+            return Err(ControlError::CorruptMetadata);
+        }
         crate::control::backend::check_deadline(deadline)?;
         let future = self.backend.enrollment_txn(spec);
         let outcome = tokio::time::timeout_at(deadline, future).await;

@@ -1306,19 +1306,19 @@ pub(crate) enum EnrollmentKind {
     Bind(crate::enrollment::EnrollmentBinding),
     /// Create the permanent denial record for an exact binding tuple.
     Deny(crate::enrollment::EnrollmentBinding),
-    /// D05 writer-grant allocation requiring absent denial for participants.
+    /// D05 writer-grant allocation requiring an exact participant proof set.
     #[allow(dead_code)]
     D05Grant {
         /// The exact shard whose canonical grant key is written.
         shard: LogicalShardId,
-        /// The exact enrolled identities participating in this mutation.
-        participants: Vec<crate::enrollment::EnrollmentBinding>,
+        /// The exact anchor-bound enrolled identities participating.
+        participants: crate::enrollment::EnrollmentProofSet,
     },
-    /// D05 desired-state change requiring absent denial for participants.
+    /// D05 desired-state change requiring an exact participant proof set.
     #[allow(dead_code)]
     D05Desired {
-        /// The exact enrolled identities participating in this mutation.
-        participants: Vec<crate::enrollment::EnrollmentBinding>,
+        /// The exact anchor-bound enrolled identities participating.
+        participants: crate::enrollment::EnrollmentProofSet,
     },
 }
 
@@ -1336,6 +1336,15 @@ impl EnrollmentKind {
         match self {
             Self::Bootstrap | Self::Deny(_) | Self::D05Grant { .. } | Self::D05Desired { .. } => 1,
             Self::Bind(_) => MAX_ENROLLMENT_WRITES,
+        }
+    }
+
+    fn proof_anchor(&self) -> Option<i64> {
+        match self {
+            Self::D05Grant { participants, .. } | Self::D05Desired { participants } => {
+                Some(participants.anchor())
+            }
+            Self::Bootstrap | Self::Bind(_) | Self::Deny(_) => None,
         }
     }
 }
@@ -1709,18 +1718,8 @@ impl EnrollmentTxn {
             }
             EnrollmentKind::D05Grant { participants, .. }
             | EnrollmentKind::D05Desired { participants } => {
-                if participants.is_empty() || participants.len() > crate::control::types::MAX_NODES
-                {
-                    return Err(ControlError::CorruptMetadata);
-                }
-                for (index, participant) in participants.iter().enumerate() {
-                    if participants[index + 1..].iter().any(|other| {
-                        other.principal_bytes() == participant.principal_bytes()
-                            || (other.node() == participant.node()
-                                && other.incarnation() == participant.incarnation())
-                    }) {
-                        return Err(ControlError::CorruptMetadata);
-                    }
+                participants.validate(self.cluster, self.native)?;
+                for participant in participants.bindings() {
                     let key =
                         crate::enrollment::revoked_key(self.cluster, participant.principal_bytes());
                     require_absent(&self.compares, &key)?;
@@ -1736,6 +1735,11 @@ impl EnrollmentTxn {
     /// The exact wire comparisons/writes (used by both backends).
     pub(crate) fn parts(&self) -> (&[ControlCompare], &[ControlWrite]) {
         (&self.compares, &self.writes)
+    }
+
+    /// The admitted anchor a reserved D05 participant proof is bound to.
+    pub(crate) fn proof_anchor(&self) -> Option<i64> {
+        self.kind.proof_anchor()
     }
 }
 

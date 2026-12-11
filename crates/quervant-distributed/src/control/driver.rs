@@ -1002,9 +1002,119 @@ struct CoordinatorSession {
     valid_until: Instant,
 }
 
+/// An original-owner proof for one already admitted Coordinator session.
+///
+/// It carries no write authority of its own: it only re-checks that a pinned
+/// snapshot still describes the exact term, lease and leader record this
+/// Coordinator originally acquired.
+#[derive(Clone, Copy)]
+pub(crate) struct LeaderProof<'a> {
+    id: CoordinatorId,
+    session: &'a CoordinatorSession,
+}
+
+impl LeaderProof<'_> {
+    pub(crate) fn validate(&self, snapshot: &Snapshot) -> ControlResult<()> {
+        validate_leader_snapshot(snapshot, self.session, self.id)
+    }
+
+    /// Whether the exact original owner and its bounded lease are still valid
+    /// at this fresh observation and operation deadline.
+    pub(crate) fn current_at(&self, snapshot: &Snapshot, deadline: Instant) -> bool {
+        Instant::now() < self.session.valid_until
+            && Instant::now() < deadline
+            && self.validate(snapshot).is_ok()
+    }
+}
+
+/// One operation-scoped Coordinator ownership proof over a pinned snapshot.
+///
+/// Only the driver can build it, and it is only valid until the original lease
+/// or the caller's operation deadline expires.
+pub(crate) struct CoordinatorProof {
+    snapshot: Snapshot,
+    valid_until: Instant,
+    deadline: Instant,
+}
+
+impl CoordinatorProof {
+    pub(crate) fn snapshot(&self) -> &Snapshot {
+        &self.snapshot
+    }
+
+    pub(crate) fn check(&self) -> ControlResult<()> {
+        let now = Instant::now();
+        if now >= self.valid_until || now >= self.deadline {
+            return Err(ControlError::NotLeader);
+        }
+        Ok(())
+    }
+}
+
+fn validate_leader_snapshot(
+    snapshot: &Snapshot,
+    session: &CoordinatorSession,
+    id: CoordinatorId,
+) -> ControlResult<()> {
+    if snapshot.term.term != session.term.get() {
+        return Err(ControlError::NotLeader);
+    }
+    let Some(leader) = &snapshot.leader else {
+        return Err(ControlError::NotLeader);
+    };
+    if leader.term != session.term
+        || leader.coordinator_id != id
+        || leader.lease_id != session.lease_id
+    {
+        return Err(ControlError::NotLeader);
+    }
+    let Some(pair) = &snapshot.leader_pair else {
+        return Err(ControlError::NotLeader);
+    };
+    if pair.value != session.leader_bytes || pair.mod_revision != session.leader_mod {
+        return Err(ControlError::NotLeader);
+    }
+    Ok(())
+}
+
 enum AdminOutcome {
     Unchanged,
     Changed(AssignmentRevision),
+}
+
+/// Whether one completed enrolment outcome preserves the original session.
+///
+/// Only an acknowledged/no-write operation, or an ambiguous durable proof that
+/// still validates the original owner at the fresh anchor, may retain it.
+trait KeepsEnrollmentSession {
+    fn keeps_session(&self) -> bool;
+}
+
+impl KeepsEnrollmentSession for BindOutcome {
+    fn keeps_session(&self) -> bool {
+        matches!(
+            self,
+            Self::Bound | Self::AlreadyBound | Self::DurableObserved
+        )
+    }
+}
+
+impl KeepsEnrollmentSession for BootstrapOutcome {
+    fn keeps_session(&self) -> bool {
+        matches!(
+            self,
+            Self::Created | Self::AlreadyInitialized | Self::DurableObserved
+        )
+    }
+}
+
+impl KeepsEnrollmentSession for DenialOutcome {
+    fn keeps_session(&self) -> bool {
+        matches!(
+            self,
+            Self::Revoked | Self::AlreadyRevoked | Self::DurableObserved
+        )
+    }
 }
 
 pub(crate) struct CoordinatorDriver<C: Connector> {
@@ -1040,25 +1150,46 @@ impl<C: Connector> CoordinatorDriver<C> {
         snapshot: &Snapshot,
         session: &CoordinatorSession,
     ) -> ControlResult<()> {
-        if snapshot.term.term != session.term.get() {
-            return Err(ControlError::NotLeader);
+        validate_leader_snapshot(snapshot, session, self.id)
+    }
+
+    /// Build one original-owner proof for the current session.
+    fn leader_proof<'a>(&self, session: &'a CoordinatorSession) -> LeaderProof<'a> {
+        LeaderProof {
+            id: self.id,
+            session,
         }
-        let Some(leader) = &snapshot.leader else {
+    }
+
+    /// Admit one fresh owner-validated snapshot for caller issuance.
+    ///
+    /// The returned store owns the connection used to read the pinned QENR
+    /// tuple; the proof is only valid until the original lease or this
+    /// operation deadline expires.
+    // Reserved for the D05-E caller transport wiring; no production transport
+    // exists in D05-A.
+    #[allow(dead_code)]
+    pub(crate) async fn owned_proof(
+        &mut self,
+        deadline: Instant,
+    ) -> ControlResult<(Store<C::Backend>, CoordinatorProof)> {
+        let Some(session) = self.session.as_ref() else {
             return Err(ControlError::NotLeader);
         };
-        if leader.term != session.term
-            || leader.coordinator_id != self.id
-            || leader.lease_id != session.lease_id
-        {
+        let deadline = bounded(deadline, session.valid_until);
+        let valid_until = session.valid_until;
+        if Instant::now() >= deadline {
             return Err(ControlError::NotLeader);
         }
-        let Some(pair) = &snapshot.leader_pair else {
-            return Err(ControlError::NotLeader);
-        };
-        if pair.value != session.leader_bytes || pair.mod_revision != session.leader_mod {
-            return Err(ControlError::NotLeader);
-        }
-        Ok(())
+        let (store, snapshot) = self.prepare_admin(session, deadline, None, None).await?;
+        Ok((
+            store,
+            CoordinatorProof {
+                snapshot,
+                valid_until,
+                deadline,
+            },
+        ))
     }
 
     async fn still_leader(&self, session: &CoordinatorSession, op_deadline: Instant) -> bool {
@@ -1654,8 +1785,9 @@ impl<C: Connector> CoordinatorDriver<C> {
         let result = async {
             let (mut store, snapshot) = self.prepare_admin(&session, deadline, None, None).await?;
             let deadline = bounded(deadline, session.valid_until);
+            let owner = self.leader_proof(&session);
             EnrollmentAuthority::new(config)
-                .bootstrap_in(&mut store, deadline, &snapshot)
+                .bootstrap_in(&mut store, deadline, &snapshot, &owner)
                 .await
         }
         .await;
@@ -1678,8 +1810,9 @@ impl<C: Connector> CoordinatorDriver<C> {
                 .prepare_admin(&session, deadline, None, Some(node))
                 .await?;
             let deadline = bounded(deadline, session.valid_until);
+            let owner = self.leader_proof(&session);
             EnrollmentAuthority::new(config)
-                .bind(&mut store, deadline, &snapshot, node, incarnation)
+                .bind(&mut store, deadline, &snapshot, &owner, node, incarnation)
                 .await
         }
         .await;
@@ -1702,15 +1835,16 @@ impl<C: Connector> CoordinatorDriver<C> {
                 .prepare_admin(&session, deadline, None, Some(node))
                 .await?;
             let deadline = bounded(deadline, session.valid_until);
+            let owner = self.leader_proof(&session);
             EnrollmentAuthority::new(config)
-                .deny(&mut store, deadline, &snapshot, node, incarnation)
+                .deny(&mut store, deadline, &snapshot, &owner, node, incarnation)
                 .await
         }
         .await;
         self.finish_enrollment(session, deadline, result).await
     }
 
-    async fn finish_enrollment<T>(
+    async fn finish_enrollment<T: KeepsEnrollmentSession>(
         &mut self,
         session: CoordinatorSession,
         deadline: Instant,
@@ -1723,7 +1857,13 @@ impl<C: Connector> CoordinatorDriver<C> {
                     self.maybe_rotate(ControlError::Deadline);
                     return Err(ControlError::Deadline);
                 }
-                self.session = Some(session);
+                if value.keeps_session() {
+                    self.session = Some(session);
+                } else {
+                    // A durable effect without the original owner's current
+                    // proof never restores the old leadership session.
+                    emit_lost(ControlError::NotLeader);
+                }
                 Ok(value)
             }
             Err(error) => {

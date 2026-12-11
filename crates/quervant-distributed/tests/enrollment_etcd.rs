@@ -503,3 +503,171 @@ async fn enrollment_guarded_registration_refuses_unexpected_successor_on_real_et
     );
     fixture.finish().await;
 }
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd v3.6.17; run tests/etcd/run.sh"]
+async fn enrollment_all_index_collisions_conflict_restart_and_stale_denial_on_real_etcd() {
+    let mut fixture = ClusterFixture::start().await;
+    bootstrap_d02(&fixture).await;
+    bootstrap_control(fixture.endpoints(&fixture.pki.bootstrap))
+        .await
+        .expect("control bootstrap");
+    let mut coord = coordinator(&fixture);
+    assert!(matches!(
+        coord.tick().await.unwrap(),
+        CoordinatorTick::Acquired { .. }
+    ));
+    coord.configure_node(profile(1)).await.unwrap();
+    let mut agent = NodeAgent::new_with_expected_incarnation(
+        fixture.endpoints(&fixture.pki.nodes[0]),
+        NodeId::new(1).unwrap(),
+        advert(),
+        Incarnation::new(1).unwrap(),
+    );
+    assert!(matches!(
+        agent.tick().await.unwrap(),
+        NodeTick::Registered { incarnation } if incarnation.get() == 1
+    ));
+
+    let principal = "node-1";
+    let leaf_seed = b"node-1-leaf";
+    let config = config(&fixture, 1, principal, leaf_seed);
+    fixture
+        .provision_enrollment_grants(1, 1, &hex(principal.as_bytes()), &hex(&sha_of(leaf_seed)))
+        .await;
+    coord.bootstrap_enrollment(&config).await.unwrap();
+    let node = NodeId::new(1).unwrap();
+    let incarnation = Incarnation::new(1).unwrap();
+    let expected = canonical_binding(&fixture, 1, 1, principal, leaf_seed);
+
+    // Every reverse index independently rejects a partial/foreign tuple in a
+    // disposable state and leaves the durable image untouched.
+    for key in [
+        principal_key(principal),
+        leaf_key(&sha_of(leaf_seed)),
+        node_key(1, 1),
+    ] {
+        fixture
+            .root()
+            .try_put(key.as_bytes(), &expected)
+            .await
+            .unwrap();
+        let before = fixture.root().snapshot(b"/quervant/v1/").await;
+        assert_eq!(
+            coord
+                .enroll_node(&config, node, incarnation)
+                .await
+                .unwrap_err(),
+            quervant_distributed::control::ControlError::CorruptMetadata,
+            "collision at {key}"
+        );
+        let after = fixture.root().snapshot(b"/quervant/v1/").await;
+        assert_eq!(before.records, after.records, "no repair write at {key}");
+        fixture.root().try_delete(key.as_bytes()).await.unwrap();
+    }
+
+    assert_eq!(
+        coord.enroll_node(&config, node, incarnation).await.unwrap(),
+        BindOutcome::Bound
+    );
+    for key in [
+        principal_key(principal),
+        leaf_key(&sha_of(leaf_seed)),
+        node_key(1, 1),
+    ] {
+        let record = fixture.root().exact(key.as_bytes()).await.unwrap();
+        assert_eq!(record.value, expected);
+        assert_eq!(record.version, 1);
+        assert_eq!(record.lease, 0);
+    }
+    let count = fixture.root().exact(count_key().as_bytes()).await.unwrap();
+    assert_eq!(count.value, canonical_count(&fixture, 1));
+    assert_eq!(count.version, 2);
+    assert_eq!(count.lease, 0);
+
+    // A follower handle cannot submit fenced enrolment control.
+    let before = fixture.root().snapshot(b"/quervant/v1/").await;
+    let mut follower = Coordinator::new(
+        fixture.endpoints(&fixture.pki.coord_b),
+        CoordinatorId::new(2).unwrap(),
+    );
+    assert!(matches!(
+        follower.tick().await.unwrap(),
+        CoordinatorTick::Standby
+    ));
+    assert_eq!(
+        follower
+            .enroll_node(&config, node, incarnation)
+            .await
+            .unwrap_err(),
+        quervant_distributed::control::ControlError::NotLeader
+    );
+    let after = fixture.root().snapshot(b"/quervant/v1/").await;
+    assert_eq!(before.records, after.records, "follower writes nothing");
+
+    // Real failover: the old leader lease is gone and a successor replays the
+    // exact durable tuple without rebinding.
+    let leader = b"/quervant/v1/control/leader";
+    let leader_lease = fixture.root().exact(leader).await.unwrap().lease;
+    fixture.root().try_revoke_lease(leader_lease).await.unwrap();
+    assert!(matches!(
+        follower.tick().await.unwrap(),
+        CoordinatorTick::Acquired { .. }
+    ));
+    let revision = fixture.root().snapshot(prefix().as_bytes()).await.revision;
+    assert_eq!(
+        follower
+            .enroll_node(&config, node, incarnation)
+            .await
+            .unwrap(),
+        BindOutcome::AlreadyBound
+    );
+    let replayed = fixture.root().snapshot(b"/quervant/v1/").await;
+    assert_eq!(replayed.revision, revision, "replay makes no write");
+    assert_eq!(
+        replayed
+            .records
+            .get(node_key(1, 1).as_bytes())
+            .unwrap()
+            .value,
+        expected
+    );
+
+    // Stale membership still permits the permanent denial, and the denial
+    // blocks all later enrolment.
+    let live = b"/quervant/v1/control/nodes/0000000000000001/live";
+    let live_lease = fixture.root().exact(live).await.unwrap().lease;
+    fixture.root().try_revoke_lease(live_lease).await.unwrap();
+    assert_eq!(
+        follower
+            .deny_node_enrollment(&config, node, incarnation)
+            .await
+            .unwrap(),
+        DenialOutcome::Revoked
+    );
+    let denial = fixture
+        .root()
+        .exact(revoked_key(principal).as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(denial.version, 1);
+    assert_eq!(denial.lease, 0);
+    assert_eq!(
+        follower
+            .enroll_node(&config, node, incarnation)
+            .await
+            .unwrap_err(),
+        quervant_distributed::control::ControlError::Revoked
+    );
+    assert_eq!(
+        fixture
+            .root()
+            .exact(count_key().as_bytes())
+            .await
+            .unwrap()
+            .value,
+        canonical_count(&fixture, 1),
+        "denial/replay never advance the counter"
+    );
+    fixture.finish().await;
+}

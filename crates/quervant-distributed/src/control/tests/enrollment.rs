@@ -3,6 +3,7 @@
 use std::sync::Mutex;
 
 use crate::control::backend::{EnrollmentKind, EnrollmentTxn};
+use crate::control::store::CommitOutcome;
 use crate::enrollment::{
     BindOutcome, BootstrapOutcome, DenialOutcome, EnrollmentAuthority, EnrollmentBinding,
     EnrollmentConfig, EnrollmentError, EnrollmentPeer, MAX_ENROLLMENT_COUNT, count_key,
@@ -81,6 +82,20 @@ async fn elected_cluster() -> (
         CoordinatorTick::Acquired { .. }
     ));
     (model, connector, coord)
+}
+
+async fn issue_caller(
+    coord: &mut CoordinatorDriver<FakeConnector>,
+    authority: &EnrollmentAuthority<'_>,
+    peer: &crate::service::admission::AuthenticatedPeer,
+) -> Result<crate::publication::PublicationCaller, EnrollmentError> {
+    let (mut store, proof) = coord
+        .owned_proof(deadline())
+        .await
+        .map_err(EnrollmentError::from)?;
+    authority
+        .current_caller(peer, &mut store, &proof, deadline())
+        .await
 }
 
 async fn configured_node(
@@ -422,15 +437,10 @@ async fn a02_bootstrap_requires_leader_and_refuses_existing_state() {
     let connector = FakeConnector::new(model.clone());
     bootstrap(&connector).await;
     let (config, _) = config_one(1, 1, "node-1", b"leaf-1");
-    let mut raw = store(&connector).await;
-    let snapshot = raw.snapshot(deadline(), None, None).await.unwrap();
-    let authority = EnrollmentAuthority::new(&config);
+    let mut unelected = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
     assert_eq!(
-        authority
-            .bootstrap_in(&mut raw, deadline(), &snapshot)
-            .await
-            .unwrap_err(),
-        EnrollmentError::Control(ControlError::NotLeader)
+        unelected.bootstrap_enrollment(&config).await.unwrap_err(),
+        ControlError::NotLeader
     );
     assert!(value_of(&model, &count_key(cid())).is_none());
 
@@ -516,11 +526,7 @@ async fn a04_first_binding_indexes_count_and_exact_replay() {
     // The sealed caller is issued only through the real D01 leaf path.
     let peer = authenticated(&binding, b"leaf-1");
     let authority = EnrollmentAuthority::new(&config);
-    let mut raw = store(&connector).await;
-    let caller = authority
-        .current_caller(&peer, &mut raw, deadline())
-        .await
-        .unwrap();
+    let caller = issue_caller(&mut coord, &authority, &peer).await.unwrap();
     assert_eq!(
         caller.node_identity(),
         Some((NodeId::new(1).unwrap(), Incarnation::new(1).unwrap()))
@@ -672,9 +678,10 @@ async fn a03_identity_and_membership_denials_precede_caller_issuance() {
     )
     .unwrap();
     let peer = authenticated(&binding, b"leaf-1");
+    let (mut probe_store, probe) = coord.owned_proof(deadline()).await.unwrap();
     assert_eq!(
         EnrollmentAuthority::new(&wrong_cluster)
-            .current_caller(&peer, &mut raw, deadline())
+            .current_caller(&peer, &mut probe_store, &probe, deadline())
             .await
             .unwrap_err(),
         EnrollmentError::Control(ControlError::WrongCluster)
@@ -685,8 +692,7 @@ async fn a03_identity_and_membership_denials_precede_caller_issuance() {
         PeerBinding::new(sha_of(b"leaf-1"), "node-1", ServiceRole::Coordinator).unwrap();
     let coordinator_peer = authenticated(&coordinator_binding, b"leaf-1");
     assert_eq!(
-        authority
-            .current_caller(&coordinator_peer, &mut raw, deadline())
+        issue_caller(&mut coord, &authority, &coordinator_peer)
             .await
             .unwrap_err(),
         EnrollmentError::WrongRole
@@ -698,8 +704,7 @@ async fn a03_identity_and_membership_denials_precede_caller_issuance() {
         .await
         .unwrap();
     assert_eq!(
-        authority
-            .current_caller(&peer, &mut raw, deadline())
+        issue_caller(&mut coord, &authority, &peer)
             .await
             .unwrap_err(),
         EnrollmentError::NotCurrent
@@ -763,19 +768,13 @@ async fn a03_wrong_epoch_and_lost_live_deny_current_admission() {
     let authority = EnrollmentAuthority::new(&config);
     let peer = authenticated(&binding, b"leaf-1");
     let mut raw = store(&connector).await;
-    assert!(
-        authority
-            .current_caller(&peer, &mut raw, deadline())
-            .await
-            .is_ok()
-    );
+    assert!(issue_caller(&mut coord, &authority, &peer).await.is_ok());
 
     let live = b"/quervant/v1/control/nodes/0000000000000001/live".to_vec();
     let lease = model.lock().unwrap().current(&live).unwrap().lease;
     model.lock().unwrap().expire(lease);
     assert_eq!(
-        authority
-            .current_caller(&peer, &mut raw, deadline())
+        issue_caller(&mut coord, &authority, &peer)
             .await
             .unwrap_err(),
         EnrollmentError::NotCurrent
@@ -800,8 +799,7 @@ async fn a03_wrong_epoch_and_lost_live_deny_current_admission() {
         matches!(next.tick().await.unwrap(), NodeTick::Registered { incarnation } if incarnation.get() == 2)
     );
     assert_eq!(
-        authority
-            .current_caller(&peer, &mut raw, deadline())
+        issue_caller(&mut coord, &authority, &peer)
             .await
             .unwrap_err(),
         EnrollmentError::NotCurrent
@@ -926,19 +924,13 @@ async fn a06_denial_blocks_previously_authenticated_peer_and_is_read_only() {
     let authority = EnrollmentAuthority::new(&config);
     let peer = authenticated(&binding, b"leaf-1");
     let mut raw = store(&connector).await;
-    assert!(
-        authority
-            .current_caller(&peer, &mut raw, deadline())
-            .await
-            .is_ok()
-    );
+    assert!(issue_caller(&mut coord, &authority, &peer).await.is_ok());
 
     let live = b"/quervant/v1/control/nodes/0000000000000001/live".to_vec();
     let lease = model.lock().unwrap().current(&live).unwrap().lease;
     model.lock().unwrap().expire(lease);
     assert_eq!(
-        authority
-            .current_caller(&peer, &mut raw, deadline())
+        issue_caller(&mut coord, &authority, &peer)
             .await
             .unwrap_err(),
         EnrollmentError::NotCurrent
@@ -961,8 +953,7 @@ async fn a06_denial_blocks_previously_authenticated_peer_and_is_read_only() {
         DenialOutcome::Revoked
     );
     assert_eq!(
-        authority
-            .current_caller(&peer, &mut raw, deadline())
+        issue_caller(&mut coord, &authority, &peer)
             .await
             .unwrap_err(),
         EnrollmentError::Revoked
@@ -973,6 +964,14 @@ async fn a06_denial_blocks_previously_authenticated_peer_and_is_read_only() {
             .await
             .unwrap_err(),
         EnrollmentError::Revoked
+    );
+    // A permanent denial dominates a stale incarnation/live observation.
+    assert_eq!(
+        coord
+            .enroll_node(&config, node, incarnation)
+            .await
+            .unwrap_err(),
+        ControlError::Revoked
     );
     let before = enrollment_txns(&connector);
     assert_eq!(
@@ -1048,7 +1047,7 @@ async fn a07_applied_then_error_is_proven_and_not_retried() {
     let incarnation = Incarnation::new(1).unwrap();
     assert_eq!(
         coord.enroll_node(&config, node, incarnation).await.unwrap(),
-        BindOutcome::Bound
+        BindOutcome::DurableObserved
     );
     assert_eq!(enrollment_txns(&connector), 2);
     assert_eq!(
@@ -1259,14 +1258,8 @@ async fn a11_lookup_reads_five_exact_keys_regardless_of_history() {
 
     let authority = EnrollmentAuthority::new(&config);
     let peer = authenticated(&binding, b"leaf-1");
-    let mut raw = store(&connector).await;
     let before = exact_enrollment_reads(&connector);
-    assert!(
-        authority
-            .current_caller(&peer, &mut raw, deadline())
-            .await
-            .is_ok()
-    );
+    assert!(issue_caller(&mut coord, &authority, &peer).await.is_ok());
     assert_eq!(exact_enrollment_reads(&connector) - before, 5);
     assert_eq!(prefix_scans(&connector), 1);
 
@@ -1282,12 +1275,7 @@ async fn a11_lookup_reads_five_exact_keys_regardless_of_history() {
         );
     }
     let before = exact_enrollment_reads(&connector);
-    assert!(
-        authority
-            .current_caller(&peer, &mut raw, deadline())
-            .await
-            .is_ok()
-    );
+    assert!(issue_caller(&mut coord, &authority, &peer).await.is_ok());
     assert_eq!(exact_enrollment_reads(&connector) - before, 5);
     assert_eq!(prefix_scans(&connector), 1);
 
@@ -1311,13 +1299,11 @@ async fn a11_absent_revoked_and_malformed_cases_are_bounded() {
     let incarnation = Incarnation::new(1).unwrap();
     let authority = EnrollmentAuthority::new(&config);
     let peer = authenticated(&binding, b"leaf-1");
-    let mut raw = store(&connector).await;
 
     let before = exact_enrollment_reads(&connector);
     let txns = enrollment_txns(&connector);
     assert_eq!(
-        authority
-            .current_caller(&peer, &mut raw, deadline())
+        issue_caller(&mut coord, &authority, &peer)
             .await
             .unwrap_err(),
         EnrollmentError::NotBound
@@ -1333,8 +1319,7 @@ async fn a11_absent_revoked_and_malformed_cases_are_bounded() {
     let before = exact_enrollment_reads(&connector);
     let txns = enrollment_txns(&connector);
     assert_eq!(
-        authority
-            .current_caller(&peer, &mut raw, deadline())
+        issue_caller(&mut coord, &authority, &peer)
             .await
             .unwrap_err(),
         EnrollmentError::Revoked
@@ -1358,8 +1343,7 @@ async fn a11_absent_revoked_and_malformed_cases_are_bounded() {
     let before = exact_enrollment_reads(&connector);
     let txns = enrollment_txns(&connector);
     assert_eq!(
-        authority
-            .current_caller(&peer, &mut raw, deadline())
+        issue_caller(&mut coord, &authority, &peer)
             .await
             .unwrap_err(),
         EnrollmentError::Corrupt
@@ -1472,9 +1456,7 @@ async fn a03_real_der_leaf_authentication_issues_caller() {
     let registry = AuthRegistry::new(std::slice::from_ref(&binding), 1).unwrap();
     let authenticated = registry.authenticate_leaf(&der).unwrap();
     let authority = EnrollmentAuthority::new(&config);
-    let mut raw = store(&connector).await;
-    let caller = authority
-        .current_caller(&authenticated, &mut raw, deadline())
+    let caller = issue_caller(&mut coord, &authority, &authenticated)
         .await
         .unwrap();
     assert_eq!(
@@ -1550,24 +1532,80 @@ async fn a07_compacted_snapshot_and_historical_read_only() {
 }
 
 #[tokio::test]
-async fn d05_grant_and_desired_variants_require_participant_denial_absence() {
+async fn d05_grant_and_desired_variants_require_anchor_bound_participant_proofs() {
     let (_model, connector, mut coord) = elected_cluster().await;
     configured_node(&connector, &mut coord, 1).await;
     let _node = registered_node(&connector, 1).await;
+    let (config, _binding) = config_one(1, 1, "node-1", b"leaf-1");
+    coord.bootstrap_enrollment(&config).await.unwrap();
+    let node = NodeId::new(1).unwrap();
+    let incarnation = Incarnation::new(1).unwrap();
+
     let mut raw = store(&connector).await;
     let snapshot = raw.snapshot(deadline(), None, None).await.unwrap();
-    let participant = binding_value(1, 1, "node-1", b"leaf-1");
-    let denied = revoked_key(cid(), participant.principal_bytes());
-    let mut compares = snapshot.provisioning_guards().unwrap();
-    compares.push(ControlCompare::VersionEq(denied.clone(), 0));
+
+    // Pre-fix negative control: both reserved variants previously accepted a
+    // participant that had never been bootstrapped or bound.
+    assert_eq!(
+        crate::enrollment::EnrollmentProofSet::prove(
+            &mut raw,
+            deadline(),
+            &config,
+            &snapshot,
+            &[(node, incarnation)],
+        )
+        .await
+        .unwrap_err(),
+        ControlError::NotFound
+    );
+    let txns = enrollment_txns(&connector);
+    assert_eq!(enrollment_txns(&connector), txns, "no proof, no write");
+
+    coord.enroll_node(&config, node, incarnation).await.unwrap();
+    let snapshot = raw.snapshot(deadline(), None, None).await.unwrap();
+    let proof = crate::enrollment::EnrollmentProofSet::prove(
+        &mut raw,
+        deadline(),
+        &config,
+        &snapshot,
+        &[(node, incarnation)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(proof.bindings().len(), 1);
+    assert_eq!(proof.bindings()[0].node(), node);
+
+    let denied = revoked_key(cid(), proof.bindings()[0].principal_bytes());
+    let mut grant_compares = snapshot.provisioning_guards().unwrap();
+    let obs = snapshot.nodes.get(&node).unwrap();
+    for pair in [
+        obs.epoch_pair.as_ref().unwrap(),
+        obs.live_pair.as_ref().unwrap(),
+    ] {
+        grant_compares.push(ControlCompare::ModRevisionEq(
+            pair.key.clone(),
+            pair.mod_revision,
+        ));
+        grant_compares.push(ControlCompare::ValueEq(
+            pair.key.clone(),
+            pair.value.clone(),
+        ));
+    }
+    grant_compares.push(ControlCompare::LeaseEq(
+        obs.live_pair.as_ref().unwrap().key.clone(),
+        obs.live_pair.as_ref().unwrap().lease,
+    ));
+    grant_compares.push(ControlCompare::VersionEq(denied.clone(), 0));
+    let mut desired_compares = snapshot.desired_guards().unwrap();
+    desired_compares.push(ControlCompare::VersionEq(denied.clone(), 0));
 
     let desired = EnrollmentTxn {
         kind: EnrollmentKind::D05Desired {
-            participants: vec![participant.clone()],
+            participants: proof.clone(),
         },
         cluster: cid(),
         native: NATIVE,
-        compares: compares.clone(),
+        compares: desired_compares.clone(),
         writes: vec![ControlWrite::Put {
             key: state_key(),
             value: snapshot.state_pair.value.clone(),
@@ -1583,11 +1621,11 @@ async fn d05_grant_and_desired_variants_require_participant_denial_absence() {
     let grant = EnrollmentTxn {
         kind: EnrollmentKind::D05Grant {
             shard,
-            participants: vec![participant.clone()],
+            participants: proof.clone(),
         },
         cluster: cid(),
         native: NATIVE,
-        compares: compares.clone(),
+        compares: grant_compares.clone(),
         writes: vec![ControlWrite::Put {
             key: crate::catalog::store::grant_key(shard),
             value: vec![1],
@@ -1597,13 +1635,14 @@ async fn d05_grant_and_desired_variants_require_participant_denial_absence() {
     grant.validate().unwrap();
 
     // Removing the exact denial-absence guard makes both variants invalid.
-    let without_denial: Vec<ControlCompare> = compares
-        .into_iter()
+    let without_denial: Vec<ControlCompare> = desired_compares
+        .iter()
         .filter(|compare| compare_key(compare) != denied)
+        .cloned()
         .collect();
     let invalid_desired = EnrollmentTxn {
         kind: EnrollmentKind::D05Desired {
-            participants: vec![participant.clone()],
+            participants: proof.clone(),
         },
         cluster: cid(),
         native: NATIVE,
@@ -1621,7 +1660,7 @@ async fn d05_grant_and_desired_variants_require_participant_denial_absence() {
     let invalid_grant = EnrollmentTxn {
         kind: EnrollmentKind::D05Grant {
             shard,
-            participants: vec![participant],
+            participants: proof.clone(),
         },
         cluster: cid(),
         native: NATIVE,
@@ -1633,6 +1672,27 @@ async fn d05_grant_and_desired_variants_require_participant_denial_absence() {
         }],
     };
     assert_eq!(invalid_grant.validate(), Err(ControlError::CorruptMetadata));
+
+    // A proof from another logical/native cluster is rejected at validation.
+    assert_eq!(
+        proof.validate(ClusterId::from_bytes([0x22; 16]).unwrap(), NATIVE),
+        Err(ControlError::CorruptMetadata)
+    );
+    assert_eq!(
+        proof.validate(cid(), NATIVE ^ 1),
+        Err(ControlError::CorruptMetadata)
+    );
+
+    // A proof bound to an older anchor is rejected before backend submission.
+    let mut submit_store = store(&connector).await;
+    let before = enrollment_txns(&connector);
+    assert_eq!(
+        submit_store
+            .submit_enrollment(deadline(), desired, snapshot.revision + 1)
+            .await,
+        Err(ControlError::CorruptMetadata)
+    );
+    assert_eq!(enrollment_txns(&connector), before, "no backend submission");
 }
 
 #[tokio::test]
@@ -1668,4 +1728,820 @@ async fn a02_missing_and_overcap_counters_refuse_enrolment() {
         ControlError::CorruptMetadata
     );
     assert_eq!(enrollment_keys(&model), vec![count_key(cid())]);
+}
+
+// ---------------------------------------------------------------------------
+// F1/F3 — original-owner separation, ambiguous transitions and guard causality.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BindGuard {
+    Meta,
+    Term,
+    State,
+    Leader,
+    Epoch,
+    Live,
+    Count,
+    Denial,
+}
+
+impl BindGuard {
+    fn key(self, binding: &EnrollmentBinding) -> Vec<u8> {
+        match self {
+            Self::Meta => meta_key(),
+            Self::Term => term_key(),
+            Self::State => state_key(),
+            Self::Leader => leader_key(),
+            Self::Epoch => epoch_key(binding.node()),
+            Self::Live => live_key(binding.node()),
+            Self::Count => count_key(cid()),
+            Self::Denial => revoked_key(cid(), binding.principal_bytes()),
+        }
+    }
+
+    fn external_value(self, binding: &EnrollmentBinding) -> Vec<u8> {
+        match self {
+            Self::Count => encode_count(cid(), NATIVE, 1).unwrap(),
+            Self::Denial => encode_denial(binding).unwrap(),
+            _ => vec![0x7f, 0x7f, 0x7f, 0x7f],
+        }
+    }
+}
+
+async fn guard_race_fixture(
+    guard: BindGuard,
+) -> (
+    Arc<Mutex<Model>>,
+    FakeConnector,
+    CoordinatorDriver<FakeConnector>,
+    EnrollmentConfig,
+    EnrollmentBinding,
+) {
+    let (model, connector, mut coord) = elected_cluster().await;
+    configured_node(&connector, &mut coord, 1).await;
+    let _node = registered_node(&connector, 1).await;
+    let (config, _) = config_one(1, 1, "node-1", b"leaf-1");
+    coord.bootstrap_enrollment(&config).await.unwrap();
+    let binding = binding_value(1, 1, "node-1", b"leaf-1");
+    let key = guard.key(&binding);
+    let value = guard.external_value(&binding);
+    connector.script().push(
+        ScriptInvocation::AnyEnrollmentTxn,
+        ScriptAction::BeforeTxn(Box::new(move |model| {
+            model.put_at(model.revision + 1, key.clone(), value.clone(), 0);
+        })),
+    );
+    (model, connector, coord, config, binding)
+}
+
+#[tokio::test]
+async fn a05_each_bind_guard_group_is_causal() {
+    for guard in [
+        BindGuard::Meta,
+        BindGuard::Term,
+        BindGuard::State,
+        BindGuard::Leader,
+        BindGuard::Epoch,
+        BindGuard::Live,
+        BindGuard::Count,
+        BindGuard::Denial,
+    ] {
+        let (model, connector, mut coord, config, binding) = guard_race_fixture(guard).await;
+        let node = binding.node();
+        let incarnation = binding.incarnation();
+        assert_eq!(
+            coord
+                .enroll_node(&config, node, incarnation)
+                .await
+                .unwrap_err(),
+            ControlError::Conflict,
+            "{guard:?} must conflict"
+        );
+        let (wire, _pre, external, reply) = connector.race_witness().unwrap();
+        assert!(!reply.succeeded, "{guard:?} compare must fail");
+        assert_eq!(
+            model_image(&model.lock().unwrap()),
+            external,
+            "{guard:?} leaves only the competing external mutation"
+        );
+        assert!(
+            connector
+                .invocations()
+                .iter()
+                .any(|invocation| matches!(invocation, ScriptInvocation::Enrollment(_))),
+            "{guard:?} reached the typed enrolment transaction"
+        );
+
+        let key = guard.key(&binding);
+        let filtered: Vec<ControlCompare> = wire
+            .compares
+            .iter()
+            .filter(|compare| compare_key(compare) != key)
+            .cloned()
+            .collect();
+        let mut disposable = model.lock().unwrap().clone();
+        let raw = ControlTxn {
+            compares: filtered.clone(),
+            writes: wire.writes.clone(),
+        };
+        let raw_reply = disposable.txn(&raw).unwrap();
+        assert!(
+            raw_reply.succeeded,
+            "{guard:?}: omitting this guard group must allow the raw write"
+        );
+
+        let omitted = EnrollmentTxn {
+            kind: EnrollmentKind::Bind(binding.clone()),
+            cluster: cid(),
+            native: NATIVE,
+            compares: filtered,
+            writes: wire.writes.clone(),
+        };
+        assert_eq!(
+            omitted.validate(),
+            Err(ControlError::CorruptMetadata),
+            "{guard:?}: production validation must reject the omitted guard group"
+        );
+    }
+}
+
+/// Apply the enrolment transaction, suppress its reply behind a bounded test
+/// barrier, then return a definitive transport failure.
+fn hold_enrollment_reply(
+    connector: &FakeConnector,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (applied_tx, applied_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    connector.script().push(
+        ScriptInvocation::AnyEnrollmentTxn,
+        ScriptAction::TxnApplyThenHold(applied_tx, release_rx),
+    );
+    (applied_rx, release_tx)
+}
+
+async fn replace_leader(model: &Arc<Mutex<Model>>, connector: &FakeConnector) {
+    let leader = leader_key();
+    let lease = model
+        .lock()
+        .unwrap()
+        .current(&leader)
+        .expect("active leader")
+        .lease;
+    model.lock().unwrap().expire(lease);
+    let mut successor = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(2).unwrap());
+    assert!(matches!(
+        successor.tick().await.unwrap(),
+        CoordinatorTick::Acquired { .. }
+    ));
+}
+
+#[tokio::test]
+async fn a07_replacement_leader_reports_durable_only_and_drops_the_session() {
+    let (model, connector, mut coord) = elected_cluster().await;
+    configured_node(&connector, &mut coord, 1).await;
+    let _node = registered_node(&connector, 1).await;
+    let (config, _) = config_one(1, 1, "node-1", b"leaf-1");
+    coord.bootstrap_enrollment(&config).await.unwrap();
+    let node = NodeId::new(1).unwrap();
+    let incarnation = Incarnation::new(1).unwrap();
+    let (applied, release) = hold_enrollment_reply(&connector);
+    let mut future = Box::pin(coord.enroll_node(&config, node, incarnation));
+    tokio::select! {
+        _ = applied => {}
+        result = &mut future => panic!("enrolment completed before its reply was held: {result:?}"),
+    }
+
+    // The tuple is already durable when the replacement leader is elected.
+    let expected = binding_value(1, 1, "node-1", b"leaf-1");
+    assert_eq!(
+        value_of(&model, &principal_key(cid(), expected.principal_bytes())),
+        Some(encode_binding(&expected).unwrap())
+    );
+    replace_leader(&model, &connector).await;
+    release.send(()).unwrap();
+
+    assert_eq!(future.await.unwrap(), BindOutcome::DurableNoAdmission);
+    // The old session is gone: the next tick observes the replacement leader.
+    assert!(matches!(
+        coord.tick().await.unwrap(),
+        CoordinatorTick::Standby
+    ));
+    // A later operation is never admitted from the lost session.
+    assert_eq!(
+        coord
+            .enroll_node(&config, node, incarnation)
+            .await
+            .unwrap_err(),
+        ControlError::NotLeader
+    );
+    assert_eq!(
+        crate::enrollment::decode_count(
+            value_of(&model, &count_key(cid())).unwrap().as_slice(),
+            cid(),
+            NATIVE
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(enrollment_keys(&model).len(), 4);
+}
+
+#[tokio::test]
+async fn a07_later_count_growth_and_denial_keep_exact_durable_proof() {
+    // Later unrelated count growth still identifies the exact tuple.
+    let (model, connector, mut coord) = elected_cluster().await;
+    configured_node(&connector, &mut coord, 1).await;
+    let _node = registered_node(&connector, 1).await;
+    let (config, _) = config_one(1, 1, "node-1", b"leaf-1");
+    coord.bootstrap_enrollment(&config).await.unwrap();
+    let node = NodeId::new(1).unwrap();
+    let incarnation = Incarnation::new(1).unwrap();
+    let (applied, release) = hold_enrollment_reply(&connector);
+    let mut future = Box::pin(coord.enroll_node(&config, node, incarnation));
+    tokio::select! {
+        _ = applied => {}
+        result = &mut future => panic!("enrolment completed before its reply was held: {result:?}"),
+    }
+    let other = binding_value(2, 1, "node-2", b"leaf-2");
+    let revision = deadline_revision(&model);
+    model.lock().unwrap().put_at(
+        revision,
+        principal_key(cid(), other.principal_bytes()),
+        encode_binding(&other).unwrap(),
+        0,
+    );
+    let revision = deadline_revision(&model);
+    model.lock().unwrap().put_at(
+        revision,
+        count_key(cid()),
+        encode_count(cid(), NATIVE, 2).unwrap(),
+        0,
+    );
+    release.send(()).unwrap();
+    assert_eq!(future.await.unwrap(), BindOutcome::DurableObserved);
+    assert_eq!(
+        crate::enrollment::decode_count(
+            value_of(&model, &count_key(cid())).unwrap().as_slice(),
+            cid(),
+            NATIVE
+        )
+        .unwrap(),
+        2
+    );
+    assert!(
+        matches!(coord.tick().await.unwrap(), CoordinatorTick::Stable { .. }),
+        "the original owner retains its session"
+    );
+
+    // A denial that appears after the held write makes current admission
+    // impossible without rebinding.
+    let (model, connector, mut coord) = elected_cluster().await;
+    configured_node(&connector, &mut coord, 1).await;
+    let _node = registered_node(&connector, 1).await;
+    let (config, _) = config_one(1, 1, "node-1", b"leaf-1");
+    coord.bootstrap_enrollment(&config).await.unwrap();
+    let (applied, release) = hold_enrollment_reply(&connector);
+    let mut future = Box::pin(coord.enroll_node(&config, node, incarnation));
+    tokio::select! {
+        _ = applied => {}
+        result = &mut future => panic!("enrolment completed before its reply was held: {result:?}"),
+    }
+    let expected = binding_value(1, 1, "node-1", b"leaf-1");
+    let revision = deadline_revision(&model);
+    model.lock().unwrap().put_at(
+        revision,
+        revoked_key(cid(), expected.principal_bytes()),
+        encode_denial(&expected).unwrap(),
+        0,
+    );
+    release.send(()).unwrap();
+    assert_eq!(future.await.unwrap(), BindOutcome::DurableNoAdmission);
+    assert!(matches!(
+        coord.tick().await.unwrap(),
+        CoordinatorTick::Standby
+    ));
+    assert_eq!(enrollment_keys(&model).len(), 5);
+
+    // A stale live membership after the applied write is durable-only too.
+    let (model, connector, mut coord) = elected_cluster().await;
+    configured_node(&connector, &mut coord, 1).await;
+    let _node = registered_node(&connector, 1).await;
+    let (config, _) = config_one(1, 1, "node-1", b"leaf-1");
+    coord.bootstrap_enrollment(&config).await.unwrap();
+    let node = NodeId::new(1).unwrap();
+    let incarnation = Incarnation::new(1).unwrap();
+    let (applied, release) = hold_enrollment_reply(&connector);
+    let mut future = Box::pin(coord.enroll_node(&config, node, incarnation));
+    tokio::select! {
+        _ = applied => {}
+        result = &mut future => panic!("enrolment completed before its reply was held: {result:?}"),
+    }
+    let live = b"/quervant/v1/control/nodes/0000000000000001/live".to_vec();
+    let lease = model.lock().unwrap().current(&live).unwrap().lease;
+    model.lock().unwrap().expire(lease);
+    let txns = enrollment_txns(&connector);
+    release.send(()).unwrap();
+    assert_eq!(future.await.unwrap(), BindOutcome::DurableNoAdmission);
+    assert_eq!(
+        enrollment_txns(&connector),
+        txns,
+        "no blind retry or rebind"
+    );
+    assert_eq!(
+        enrollment_keys(&model).len(),
+        4,
+        "exactly one durable tuple"
+    );
+    assert!(matches!(
+        coord.tick().await.unwrap(),
+        CoordinatorTick::Standby
+    ));
+}
+
+#[tokio::test]
+async fn a07_ambiguous_bootstrap_and_denial_cannot_restore_the_old_session() {
+    // Ambiguous bootstrap with a replacement leader.
+    let (model, connector, mut coord) = elected_cluster().await;
+    let (config, _) = config_one(1, 1, "node-1", b"leaf-1");
+    let (applied, release) = hold_enrollment_reply(&connector);
+    let mut future = Box::pin(coord.bootstrap_enrollment(&config));
+    tokio::select! {
+        _ = applied => {}
+        result = &mut future => panic!("bootstrap completed before its reply was held: {result:?}"),
+    }
+    replace_leader(&model, &connector).await;
+    release.send(()).unwrap();
+    assert_eq!(future.await.unwrap(), BootstrapOutcome::DurableNoAdmission);
+    assert!(matches!(
+        coord.tick().await.unwrap(),
+        CoordinatorTick::Standby
+    ));
+
+    // Ambiguous denial with a replacement leader.
+    let (model, connector, mut coord) = elected_cluster().await;
+    configured_node(&connector, &mut coord, 1).await;
+    let _node = registered_node(&connector, 1).await;
+    let (config, _) = config_one(1, 1, "node-1", b"leaf-1");
+    coord.bootstrap_enrollment(&config).await.unwrap();
+    let node = NodeId::new(1).unwrap();
+    let incarnation = Incarnation::new(1).unwrap();
+    coord.enroll_node(&config, node, incarnation).await.unwrap();
+    let (applied, release) = hold_enrollment_reply(&connector);
+    let mut future = Box::pin(coord.deny_node_enrollment(&config, node, incarnation));
+    tokio::select! {
+        _ = applied => {}
+        result = &mut future => panic!("denial completed before its reply was held: {result:?}"),
+    }
+    replace_leader(&model, &connector).await;
+    release.send(()).unwrap();
+    assert_eq!(future.await.unwrap(), DenialOutcome::DurableNoAdmission);
+    let expected = binding_value(1, 1, "node-1", b"leaf-1");
+    assert_eq!(
+        value_of(&model, &revoked_key(cid(), expected.principal_bytes())),
+        Some(encode_denial(&expected).unwrap())
+    );
+    assert!(matches!(
+        coord.tick().await.unwrap(),
+        CoordinatorTick::Standby
+    ));
+}
+
+#[tokio::test]
+async fn a07_unavailable_fresh_qenr_read_stays_ambiguous() {
+    let (_model, connector, mut coord) = elected_cluster().await;
+    configured_node(&connector, &mut coord, 1).await;
+    let _node = registered_node(&connector, 1).await;
+    let (config, _) = config_one(1, 1, "node-1", b"leaf-1");
+    coord.bootstrap_enrollment(&config).await.unwrap();
+    let node = NodeId::new(1).unwrap();
+    let incarnation = Incarnation::new(1).unwrap();
+    let (applied, release) = hold_enrollment_reply(&connector);
+    let mut future = Box::pin(coord.enroll_node(&config, node, incarnation));
+    tokio::select! {
+        _ = applied => {}
+        result = &mut future => panic!("enrolment completed before its reply was held: {result:?}"),
+    }
+    connector.set_faults(Faults {
+        range: Some((count_key(cid()), RangeFault::InvalidMetadata)),
+        ..Default::default()
+    });
+    release.send(()).unwrap();
+    assert_eq!(future.await.unwrap_err(), ControlError::AmbiguousWrite);
+    connector.set_faults(Faults::default());
+    assert!(matches!(
+        coord.tick().await.unwrap(),
+        CoordinatorTick::Standby
+    ));
+}
+
+#[tokio::test]
+async fn a03_last_bound_caller_requires_an_owned_coordinator_proof() {
+    let (_model, connector, mut coord) = elected_cluster().await;
+    configured_node(&connector, &mut coord, 1).await;
+    let _node = registered_node(&connector, 1).await;
+    let (config, binding) = config_one(1, 1, "node-1", b"leaf-1");
+    coord.bootstrap_enrollment(&config).await.unwrap();
+    let node = NodeId::new(1).unwrap();
+    let incarnation = Incarnation::new(1).unwrap();
+    coord.enroll_node(&config, node, incarnation).await.unwrap();
+    let authority = EnrollmentAuthority::new(&config);
+    let peer = authenticated(&binding, b"leaf-1");
+
+    // A valid owned proof issues exactly one caller.
+    assert!(issue_caller(&mut coord, &authority, &peer).await.is_ok());
+
+    // A successor leader invalidates the original proof before issuance.
+    replace_leader(&_model, &connector).await;
+    assert_eq!(
+        issue_caller(&mut coord, &authority, &peer)
+            .await
+            .unwrap_err(),
+        EnrollmentError::Control(ControlError::NotLeader)
+    );
+}
+
+#[tokio::test]
+async fn d05_participant_proofs_reject_partial_mismatch_and_revocation() {
+    let (model, connector, mut coord) = elected_cluster().await;
+    configured_node(&connector, &mut coord, 1).await;
+    let _node = registered_node(&connector, 1).await;
+    let (config, _) = config_one(1, 1, "node-1", b"leaf-1");
+    coord.bootstrap_enrollment(&config).await.unwrap();
+    let node = NodeId::new(1).unwrap();
+    let incarnation = Incarnation::new(1).unwrap();
+    coord.enroll_node(&config, node, incarnation).await.unwrap();
+    let expected = binding_value(1, 1, "node-1", b"leaf-1");
+    let mut raw = store(&connector).await;
+
+    // Partial reverse index.
+    let revision = deadline_revision(&model);
+    model
+        .lock()
+        .unwrap()
+        .delete_at(revision, &leaf_key(cid(), expected.fingerprint()));
+    let snapshot = raw.snapshot(deadline(), None, None).await.unwrap();
+    assert_eq!(
+        crate::enrollment::EnrollmentProofSet::prove(
+            &mut raw,
+            deadline(),
+            &config,
+            &snapshot,
+            &[(node, incarnation)],
+        )
+        .await
+        .unwrap_err(),
+        ControlError::CorruptMetadata
+    );
+
+    // Mismatched reverse index (complete foreign tuple at the leaf key).
+    let foreign = binding_value(1, 2, "node-1", b"foreign-leaf");
+    let revision = deadline_revision(&model);
+    model.lock().unwrap().put_at(
+        revision,
+        leaf_key(cid(), expected.fingerprint()),
+        encode_binding(&foreign).unwrap(),
+        0,
+    );
+    let snapshot = raw.snapshot(deadline(), None, None).await.unwrap();
+    assert_eq!(
+        crate::enrollment::EnrollmentProofSet::prove(
+            &mut raw,
+            deadline(),
+            &config,
+            &snapshot,
+            &[(node, incarnation)],
+        )
+        .await
+        .unwrap_err(),
+        ControlError::CorruptMetadata
+    );
+
+    // Restore the exact tuple, then revoke it: a denial is never a proof.
+    let revision = deadline_revision(&model);
+    model
+        .lock()
+        .unwrap()
+        .delete_at(revision, &leaf_key(cid(), expected.fingerprint()));
+    let revision = deadline_revision(&model);
+    model.lock().unwrap().put_at(
+        revision,
+        leaf_key(cid(), expected.fingerprint()),
+        encode_binding(&expected).unwrap(),
+        0,
+    );
+    let revision = deadline_revision(&model);
+    model.lock().unwrap().put_at(
+        revision,
+        revoked_key(cid(), expected.principal_bytes()),
+        encode_denial(&expected).unwrap(),
+        0,
+    );
+    let snapshot = raw.snapshot(deadline(), None, None).await.unwrap();
+    assert_eq!(
+        crate::enrollment::EnrollmentProofSet::prove(
+            &mut raw,
+            deadline(),
+            &config,
+            &snapshot,
+            &[(node, incarnation)],
+        )
+        .await
+        .unwrap_err(),
+        ControlError::Revoked
+    );
+}
+
+fn config_many(count: u64) -> EnrollmentConfig {
+    let peers = (1..=count)
+        .map(|node| {
+            let binding = binding_for(node, 1, &format!("node-{node}"), &[node as u8; 4]);
+            EnrollmentPeer::new(
+                binding,
+                NodeId::new(node).unwrap(),
+                Incarnation::new(1).unwrap(),
+            )
+            .unwrap()
+        })
+        .collect();
+    EnrollmentConfig::new(cid(), NATIVE, peers).unwrap()
+}
+
+#[tokio::test]
+async fn a11_participant_proofs_share_one_count_read_at_p16() {
+    let (_model, connector, mut coord) = elected_cluster().await;
+    let config = config_many(16);
+    for node in 1..=16u64 {
+        configured_node(&connector, &mut coord, node).await;
+        let _agent = registered_node(&connector, node).await;
+    }
+    coord.bootstrap_enrollment(&config).await.unwrap();
+    let mut participants = Vec::new();
+    for node in 1..=16u64 {
+        let id = NodeId::new(node).unwrap();
+        let incarnation = Incarnation::new(1).unwrap();
+        coord.enroll_node(&config, id, incarnation).await.unwrap();
+        participants.push((id, incarnation));
+    }
+    let mut raw = store(&connector).await;
+    let snapshot = raw.snapshot(deadline(), None, None).await.unwrap();
+    let reads_before = exact_enrollment_reads(&connector);
+    let scans_before = prefix_scans(&connector);
+    let proof = crate::enrollment::EnrollmentProofSet::prove(
+        &mut raw,
+        deadline(),
+        &config,
+        &snapshot,
+        &participants,
+    )
+    .await
+    .unwrap();
+    assert_eq!(proof.bindings().len(), 16);
+    assert_eq!(
+        exact_enrollment_reads(&connector) - reads_before,
+        1 + 4 * 16,
+        "one shared count read plus four exact keys per participant"
+    );
+    assert_eq!(prefix_scans(&connector), scans_before, "no prefix scan");
+
+    let mut compares = snapshot.desired_guards().unwrap();
+    for binding in proof.bindings() {
+        compares.push(ControlCompare::VersionEq(
+            revoked_key(cid(), binding.principal_bytes()),
+            0,
+        ));
+    }
+    assert!(compares.len() <= MAX_CONTROL_COMPARES);
+    let desired = EnrollmentTxn {
+        kind: EnrollmentKind::D05Desired {
+            participants: proof.clone(),
+        },
+        cluster: cid(),
+        native: NATIVE,
+        compares,
+        writes: vec![ControlWrite::Put {
+            key: state_key(),
+            value: snapshot.state_pair.value.clone(),
+            lease: None,
+        }],
+    };
+    desired.validate().unwrap();
+
+    // The grant ceiling is not raised: a shape that adds per-participant
+    // epoch/live guards is rejected rather than dropping a guard.
+    let mut oversized = snapshot.provisioning_guards().unwrap();
+    for binding in proof.bindings() {
+        let obs = snapshot.nodes.get(&binding.node()).unwrap();
+        for pair in [
+            obs.epoch_pair.as_ref().unwrap(),
+            obs.live_pair.as_ref().unwrap(),
+        ] {
+            oversized.push(ControlCompare::ModRevisionEq(
+                pair.key.clone(),
+                pair.mod_revision,
+            ));
+            oversized.push(ControlCompare::ValueEq(
+                pair.key.clone(),
+                pair.value.clone(),
+            ));
+        }
+        oversized.push(ControlCompare::LeaseEq(
+            obs.live_pair.as_ref().unwrap().key.clone(),
+            obs.live_pair.as_ref().unwrap().lease,
+        ));
+    }
+    for binding in proof.bindings() {
+        oversized.push(ControlCompare::VersionEq(
+            revoked_key(cid(), binding.principal_bytes()),
+            0,
+        ));
+    }
+    assert!(oversized.len() > 32);
+    let shard = RoutingTopology::new(1)
+        .unwrap()
+        .shard(cid(), id1(), 0)
+        .unwrap();
+    let too_large = EnrollmentTxn {
+        kind: EnrollmentKind::D05Grant {
+            shard,
+            participants: proof.clone(),
+        },
+        cluster: cid(),
+        native: NATIVE,
+        compares: oversized,
+        writes: vec![ControlWrite::Put {
+            key: crate::catalog::store::grant_key(shard),
+            value: vec![1],
+            lease: None,
+        }],
+    };
+    assert_eq!(
+        too_large.validate(),
+        Err(ControlError::CorruptMetadata),
+        "the grant compare ceiling is enforced, not weakened"
+    );
+}
+
+#[tokio::test]
+async fn d05_denial_racing_after_proof_conflicts_without_state_write() {
+    let (model, connector, mut coord) = elected_cluster().await;
+    configured_node(&connector, &mut coord, 1).await;
+    let _node = registered_node(&connector, 1).await;
+    let (config, _) = config_one(1, 1, "node-1", b"leaf-1");
+    coord.bootstrap_enrollment(&config).await.unwrap();
+    let node = NodeId::new(1).unwrap();
+    let incarnation = Incarnation::new(1).unwrap();
+    coord.enroll_node(&config, node, incarnation).await.unwrap();
+    let expected = binding_value(1, 1, "node-1", b"leaf-1");
+    let mut raw = store(&connector).await;
+    let snapshot = raw.snapshot(deadline(), None, None).await.unwrap();
+    let proof = crate::enrollment::EnrollmentProofSet::prove(
+        &mut raw,
+        deadline(),
+        &config,
+        &snapshot,
+        &[(node, incarnation)],
+    )
+    .await
+    .unwrap();
+    let denied = revoked_key(cid(), expected.principal_bytes());
+    let mut compares = snapshot.desired_guards().unwrap();
+    compares.push(ControlCompare::VersionEq(denied.clone(), 0));
+    let txn = EnrollmentTxn {
+        kind: EnrollmentKind::D05Desired {
+            participants: proof,
+        },
+        cluster: cid(),
+        native: NATIVE,
+        compares,
+        writes: vec![ControlWrite::Put {
+            key: state_key(),
+            value: snapshot.state_pair.value.clone(),
+            lease: None,
+        }],
+    };
+    txn.validate().unwrap();
+    let pre_state = value_of(&model, &state_key());
+    let denial_value = encode_denial(&expected).unwrap();
+    connector.script().push(
+        ScriptInvocation::AnyEnrollmentTxn,
+        ScriptAction::BeforeTxn(Box::new(move |model| {
+            model.put_at(model.revision + 1, denied.clone(), denial_value.clone(), 0);
+        })),
+    );
+    let mut submit_store = store(&connector).await;
+    assert_eq!(
+        submit_store
+            .submit_enrollment(deadline(), txn, snapshot.revision)
+            .await
+            .unwrap(),
+        CommitOutcome::Conflict
+    );
+    assert_eq!(value_of(&model, &state_key()), pre_state);
+    assert_eq!(
+        value_of(&model, &revoked_key(cid(), expected.principal_bytes())),
+        Some(encode_denial(&expected).unwrap())
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a07_applied_then_pending_timeout_is_ambiguous_and_drops_the_session() {
+    let (model, connector, mut coord) = elected_cluster().await;
+    configured_node(&connector, &mut coord, 1).await;
+    let _node = registered_node(&connector, 1).await;
+    let (config, _) = config_one(1, 1, "node-1", b"leaf-1");
+    coord.bootstrap_enrollment(&config).await.unwrap();
+    let node = NodeId::new(1).unwrap();
+    let incarnation = Incarnation::new(1).unwrap();
+    connector.script().push(
+        ScriptInvocation::AnyEnrollmentTxn,
+        ScriptAction::TxnApplyThenPending,
+    );
+    let before = enrollment_txns(&connector);
+    let mut future = Box::pin(coord.enroll_node(&config, node, incarnation));
+    let until = tokio::time::Instant::now() + Duration::from_secs(1);
+    while enrollment_txns(&connector) == before {
+        assert!(tokio::time::Instant::now() < until);
+        tokio::select! {
+            biased;
+            result = &mut future => panic!("pending enrolment completed: {result:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+        }
+    }
+    // The transaction was actually applied before the acknowledgment stalled.
+    let expected = binding_value(1, 1, "node-1", b"leaf-1");
+    assert_eq!(
+        value_of(&model, &node_key(cid(), node, incarnation)),
+        Some(encode_binding(&expected).unwrap())
+    );
+    tokio::time::advance(Duration::from_secs(11)).await;
+    assert_eq!(future.await.unwrap_err(), ControlError::AmbiguousWrite);
+    assert_eq!(
+        connector.drops(),
+        1,
+        "the stalled backend future was dropped"
+    );
+    assert!(matches!(
+        coord.tick().await.unwrap(),
+        CoordinatorTick::Standby
+    ));
+    assert_eq!(enrollment_keys(&model).len(), 4);
+}
+
+#[tokio::test]
+async fn a07_same_owner_applied_bootstrap_and_denial_are_durable_observed() {
+    // Ambiguous bootstrap applied and re-observed under the same owner.
+    let (model, connector, mut coord) = elected_cluster().await;
+    let (config, _) = config_one(1, 1, "node-1", b"leaf-1");
+    let (applied, release) = hold_enrollment_reply(&connector);
+    let mut future = Box::pin(coord.bootstrap_enrollment(&config));
+    tokio::select! {
+        _ = applied => {}
+        result = &mut future => panic!("bootstrap completed before its reply was held: {result:?}"),
+    }
+    release.send(()).unwrap();
+    assert_eq!(future.await.unwrap(), BootstrapOutcome::DurableObserved);
+    assert_eq!(
+        crate::enrollment::decode_count(
+            value_of(&model, &count_key(cid())).unwrap().as_slice(),
+            cid(),
+            NATIVE
+        )
+        .unwrap(),
+        0
+    );
+    assert!(matches!(
+        coord.tick().await.unwrap(),
+        CoordinatorTick::Stable { .. }
+    ));
+
+    // Ambiguous denial applied and re-observed under the same owner.
+    let (model, connector, mut coord) = elected_cluster().await;
+    configured_node(&connector, &mut coord, 1).await;
+    let _node = registered_node(&connector, 1).await;
+    let (config, _) = config_one(1, 1, "node-1", b"leaf-1");
+    coord.bootstrap_enrollment(&config).await.unwrap();
+    let node = NodeId::new(1).unwrap();
+    let incarnation = Incarnation::new(1).unwrap();
+    coord.enroll_node(&config, node, incarnation).await.unwrap();
+    let (applied, release) = hold_enrollment_reply(&connector);
+    let mut future = Box::pin(coord.deny_node_enrollment(&config, node, incarnation));
+    tokio::select! {
+        _ = applied => {}
+        result = &mut future => panic!("denial completed before its reply was held: {result:?}"),
+    }
+    release.send(()).unwrap();
+    assert_eq!(future.await.unwrap(), DenialOutcome::DurableObserved);
+    let expected = binding_value(1, 1, "node-1", b"leaf-1");
+    assert_eq!(
+        value_of(&model, &revoked_key(cid(), expected.principal_bytes())),
+        Some(encode_denial(&expected).unwrap())
+    );
+    assert!(matches!(
+        coord.tick().await.unwrap(),
+        CoordinatorTick::Stable { .. }
+    ));
 }

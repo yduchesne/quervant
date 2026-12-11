@@ -83,6 +83,7 @@ pub(crate) mod store;
 pub mod types;
 
 pub use driver::{ControlReader, Coordinator, NodeAgent, bootstrap_control};
+pub(crate) use driver::{CoordinatorProof, LeaderProof};
 pub use etcd::ControlEndpoints;
 pub use types::{
     Advertisement, Assignment, AssignmentRevision, AssignmentRole, BeginOutcome, ChangeOutcome,

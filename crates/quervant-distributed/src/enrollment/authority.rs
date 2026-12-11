@@ -8,7 +8,7 @@
 
 use crate::control::backend::ControlBackend;
 use crate::control::store::Store;
-use crate::control::{ControlError, Incarnation, NodeId};
+use crate::control::{ControlError, CoordinatorProof, Incarnation, LeaderProof, NodeId};
 use crate::publication::{CallerError, NodeEnrollment, PublicationCaller};
 use crate::service::ServiceRole;
 use crate::service::admission::AuthenticatedPeer;
@@ -75,8 +75,10 @@ impl<'a> EnrollmentAuthority<'a> {
         &self,
         authenticated: &AuthenticatedPeer,
         store: &mut Store<B>,
+        proof: &CoordinatorProof,
         deadline: tokio::time::Instant,
     ) -> Result<PublicationCaller, EnrollmentError> {
+        proof.check().map_err(map_control)?;
         let peer = self.peer(authenticated)?;
         let observation = current_observation(
             store,
@@ -84,6 +86,7 @@ impl<'a> EnrollmentAuthority<'a> {
             self.config,
             peer.node(),
             peer.incarnation(),
+            proof.snapshot(),
         )
         .await
         .map_err(map_control)?;
@@ -140,12 +143,21 @@ impl<'a> EnrollmentAuthority<'a> {
         store: &mut Store<B>,
         deadline: tokio::time::Instant,
         snapshot: &crate::control::store::Snapshot,
+        owner: &LeaderProof<'_>,
         node: NodeId,
         incarnation: Incarnation,
     ) -> Result<BindOutcome, EnrollmentError> {
-        super::store::bind_enrollment(store, deadline, self.config, snapshot, node, incarnation)
-            .await
-            .map_err(EnrollmentError::from)
+        super::store::bind_enrollment(
+            store,
+            deadline,
+            self.config,
+            snapshot,
+            owner,
+            node,
+            incarnation,
+        )
+        .await
+        .map_err(EnrollmentError::from)
     }
 
     /// Issue one exact denial after the trusted local Coordinator validates the
@@ -155,12 +167,21 @@ impl<'a> EnrollmentAuthority<'a> {
         store: &mut Store<B>,
         deadline: tokio::time::Instant,
         snapshot: &crate::control::store::Snapshot,
+        owner: &LeaderProof<'_>,
         node: NodeId,
         incarnation: Incarnation,
     ) -> Result<DenialOutcome, EnrollmentError> {
-        super::store::deny_enrollment(store, deadline, self.config, snapshot, node, incarnation)
-            .await
-            .map_err(EnrollmentError::from)
+        super::store::deny_enrollment(
+            store,
+            deadline,
+            self.config,
+            snapshot,
+            owner,
+            node,
+            incarnation,
+        )
+        .await
+        .map_err(EnrollmentError::from)
     }
 
     /// Create the counter at an already admitted fresh snapshot.
@@ -169,8 +190,9 @@ impl<'a> EnrollmentAuthority<'a> {
         store: &mut Store<B>,
         deadline: tokio::time::Instant,
         snapshot: &crate::control::store::Snapshot,
+        owner: &LeaderProof<'_>,
     ) -> Result<super::store::BootstrapOutcome, EnrollmentError> {
-        super::store::bootstrap_enrollment_in(store, deadline, self.config, snapshot)
+        super::store::bootstrap_enrollment_in(store, deadline, self.config, snapshot, owner)
             .await
             .map_err(EnrollmentError::from)
     }

@@ -441,6 +441,10 @@ enum ScriptAction {
     Lease(LeaseReply),
     TxnApplyThenError,
     TxnApplyThenDelay(tokio::time::Instant),
+    TxnApplyThenHold(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    ),
     TxnApplyThenPending,
     RangeReply(RangeReply),
     CaptureRangeThen(Box<dyn Fn(&mut Model) + Send + 'static>),
@@ -702,6 +706,15 @@ impl FakeBackend {
                         let _witness = DropWitness(self.drops.clone());
                         tokio::time::sleep_until(at).await;
                         return Ok(reply);
+                    }
+                    ScriptAction::TxnApplyThenHold(arrived, release) => {
+                        let reply = self.model.lock().unwrap().txn(&spec)?;
+                        if !reply.succeeded {
+                            panic!("apply-then-hold requires a successful actual apply");
+                        }
+                        let _ = arrived.send(());
+                        let _ = release.await;
+                        return Err(KvFailure::Unavailable);
                     }
                     ScriptAction::TxnApplyThenPending => {
                         let reply = self.model.lock().unwrap().txn(&spec)?;
@@ -2720,3 +2733,4 @@ mod publication_i_model;
 // ===========================================================================
 
 mod enrollment;
+mod enrollment_real;

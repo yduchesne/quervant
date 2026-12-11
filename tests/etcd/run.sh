@@ -77,6 +77,10 @@ main() {
   echo "== Real etcd D05 enrolment integration tests =="
   python3 tests/etcd/run-suite.py --target enrollment_etcd
 
+  echo "== Real etcd D05 applied-ack-loss forwarding test =="
+  python3 tests/etcd/run-suite.py --lib \
+    --filter control::tests::enrollment_real::enrollment_applied_ack_loss_conflict_and_failover_on_real_etcd
+
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

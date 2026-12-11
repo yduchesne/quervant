@@ -1184,7 +1184,14 @@ class StandardWorkflowContractTests(unittest.TestCase):
             "enrollment_etcd",
         ):
             self.assertEqual(runner.count(f"--target {target}"), 1)
-        self.assertEqual(runner.count("tests/etcd/run-suite.py"), 5)
+        self.assertEqual(runner.count("tests/etcd/run-suite.py"), 6)
+        self.assertEqual(runner.count("--lib"), 1)
+        self.assertEqual(
+            runner.count(
+                "control::tests::enrollment_real::enrollment_applied_ack_loss_conflict_and_failover_on_real_etcd"
+            ),
+            1,
+        )
         self.assertLess(
             runner.index("--target catalog_etcd"),
             runner.index("--target control_etcd"),
@@ -1205,6 +1212,11 @@ class StandardWorkflowContractTests(unittest.TestCase):
             runner.index("--target enrollment_etcd"),
             "enrolment integration must run after the grant suite",
         )
+        self.assertLess(
+            runner.index("--target enrollment_etcd"),
+            runner.index("--lib"),
+            "the in-crate applied-ack-loss case runs after the enrolment suite",
+        )
         self.assertNotIn("--skip", runner)
         self.assertNotIn("validate_log", runner)
         self.assertNotIn("validate-control-log", runner)
@@ -1218,6 +1230,9 @@ class StandardWorkflowContractTests(unittest.TestCase):
         self.assertIn("--ignored", suite)
         self.assertIn("--list", suite)
         self.assertIn("selected zero ignored tests", suite)
+        self.assertIn("--lib", suite)
+        self.assertIn("selected zero ignored library tests", suite)
+        self.assertIn("--exact", suite)
 
     def _fake_cargo(self, list_body: str, list_status: int, run_status: int) -> tuple[Path, Path]:
         temp = tempfile.mkdtemp()
@@ -1282,6 +1297,54 @@ class StandardWorkflowContractTests(unittest.TestCase):
         calls = log.read_text(encoding="utf-8")
         self.assertIn("--ignored --list", calls)
         self.assertIn("--ignored --test-threads=1", calls)
+
+    def test_library_runner_fails_on_missing_zero_or_failed_selection(self) -> None:
+        suite = ROOT / "tests" / "etcd" / "run-suite.py"
+        name = "control::tests::enrollment_real::enrollment_applied_ack_loss_conflict_and_failover_on_real_etcd"
+        cases = (
+            ("", 0, 0, 3),
+            (f"{name}: test\n", 0, 0, 0),
+            (f"{name}: test\n", 1, 0, 2),
+            (f"{name}: test\n", 0, 1, 1),
+            (f"{name}: test\n{name}: test\n", 0, 0, 3),
+        )
+        for body, list_status, run_status, expected in cases:
+            with self.subTest(list_status=list_status, run_status=run_status):
+                cargo, _log = self._fake_cargo(body, list_status, run_status)
+                completed = subprocess.run(
+                    [
+                        sys.executable,
+                        str(suite),
+                        "--cargo",
+                        str(cargo),
+                        "--lib",
+                        "--filter",
+                        name,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(completed.returncode, expected, completed.stderr)
+        cargo, log = self._fake_cargo(f"{name}: test\n", 0, 0)
+        completed = subprocess.run(
+            [
+                sys.executable,
+                str(suite),
+                "--cargo",
+                str(cargo),
+                "--lib",
+                "--filter",
+                name,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        calls = log.read_text(encoding="utf-8")
+        self.assertIn("--lib -- --ignored --list", calls)
+        self.assertIn(f"--ignored --test-threads=1 --exact {name}", calls)
 
     def test_pinned_etcd_installer_contract(self) -> None:
         installer = (ROOT / "tests" / "etcd" / "install-fixture.sh").read_text(encoding="utf-8")

@@ -19,6 +19,7 @@ mod authority;
 mod codec;
 mod config;
 mod keys;
+mod proofs;
 mod store;
 
 #[cfg(test)]
@@ -38,6 +39,7 @@ pub(crate) use keys::{
     EnrollmentKey, MAX_ENROLLMENT_COUNT, MAX_ENROLLMENT_VALUE_BYTES, classify, count_key,
     enrollment_prefix, leaf_key, node_key, principal_key, revoked_key,
 };
+pub(crate) use proofs::EnrollmentProofSet;
 
 use std::fmt;
 
