@@ -1288,6 +1288,477 @@ fn validate_recovery_transition(
     }
 }
 
+// ---------------------------------------------------------------------------
+// D05 enrolment transaction route.
+// ---------------------------------------------------------------------------
+
+/// Maximum compares in one enrolment mutation.
+const MAX_ENROLLMENT_COMPARES: usize = 32;
+/// Maximum writes in one enrolment mutation (counter plus three indexes).
+const MAX_ENROLLMENT_WRITES: usize = 4;
+
+/// One admitted D05 transaction shape.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum EnrollmentKind {
+    /// Create the canonical zero lifetime counter under an empty namespace.
+    Bootstrap,
+    /// Create the three identical binding indexes and increment the counter.
+    Bind(crate::enrollment::EnrollmentBinding),
+    /// Create the permanent denial record for an exact binding tuple.
+    Deny(crate::enrollment::EnrollmentBinding),
+    /// D05 writer-grant allocation requiring absent denial for participants.
+    #[allow(dead_code)]
+    D05Grant {
+        /// The exact shard whose canonical grant key is written.
+        shard: LogicalShardId,
+        /// The exact enrolled identities participating in this mutation.
+        participants: Vec<crate::enrollment::EnrollmentBinding>,
+    },
+    /// D05 desired-state change requiring absent denial for participants.
+    #[allow(dead_code)]
+    D05Desired {
+        /// The exact enrolled identities participating in this mutation.
+        participants: Vec<crate::enrollment::EnrollmentBinding>,
+    },
+}
+
+impl EnrollmentKind {
+    fn max_compares(&self) -> usize {
+        match self {
+            Self::Bootstrap | Self::Bind(_) | Self::Deny(_) | Self::D05Grant { .. } => {
+                MAX_ENROLLMENT_COMPARES
+            }
+            Self::D05Desired { .. } => MAX_CONTROL_COMPARES,
+        }
+    }
+
+    fn writes(&self) -> usize {
+        match self {
+            Self::Bootstrap | Self::Deny(_) | Self::D05Grant { .. } | Self::D05Desired { .. } => 1,
+            Self::Bind(_) => MAX_ENROLLMENT_WRITES,
+        }
+    }
+}
+
+/// One D05 transaction over the dedicated route.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EnrollmentTxn {
+    pub(crate) kind: EnrollmentKind,
+    pub(crate) cluster: crate::catalog::ClusterId,
+    pub(crate) native: u64,
+    pub(crate) compares: Vec<ControlCompare>,
+    pub(crate) writes: Vec<ControlWrite>,
+}
+
+fn has_value(compares: &[ControlCompare], key: &[u8]) -> bool {
+    compares
+        .iter()
+        .any(|compare| compare.key() == key && matches!(compare, ControlCompare::ValueEq(..)))
+}
+
+fn has_mod(compares: &[ControlCompare], key: &[u8]) -> bool {
+    compares
+        .iter()
+        .any(|compare| compare.key() == key && matches!(compare, ControlCompare::ModRevisionEq(..)))
+}
+
+fn has_absent(compares: &[ControlCompare], key: &[u8]) -> bool {
+    compares
+        .iter()
+        .any(|compare| compare.key() == key && matches!(compare, ControlCompare::VersionEq(_, 0)))
+}
+
+fn has_lease(compares: &[ControlCompare], key: &[u8]) -> bool {
+    compares.iter().any(|compare| {
+        compare.key() == key && matches!(compare, ControlCompare::LeaseEq(_, lease) if *lease > 0)
+    })
+}
+
+fn require_value(compares: &[ControlCompare], key: &[u8]) -> ControlResult<()> {
+    if !has_value(compares, key) {
+        return Err(ControlError::CorruptMetadata);
+    }
+    Ok(())
+}
+
+fn require_mod(compares: &[ControlCompare], key: &[u8]) -> ControlResult<()> {
+    if !has_mod(compares, key) {
+        return Err(ControlError::CorruptMetadata);
+    }
+    Ok(())
+}
+
+fn require_absent(compares: &[ControlCompare], key: &[u8]) -> ControlResult<()> {
+    if !has_absent(compares, key) {
+        return Err(ControlError::CorruptMetadata);
+    }
+    Ok(())
+}
+
+fn require_leader(compares: &[ControlCompare], leader: &[u8]) -> ControlResult<()> {
+    require_value(compares, leader)?;
+    require_mod(compares, leader)?;
+    if !has_lease(compares, leader) {
+        return Err(ControlError::CorruptMetadata);
+    }
+    Ok(())
+}
+
+impl EnrollmentTxn {
+    /// Validate the exact variant shape and hard resource bounds before any
+    /// backend submission.
+    pub(crate) fn validate(&self) -> ControlResult<()> {
+        if self.native == 0 || self.writes.len() != self.kind.writes() {
+            return Err(ControlError::CorruptMetadata);
+        }
+        if self.compares.is_empty() || self.compares.len() > self.kind.max_compares() {
+            return Err(ControlError::CorruptMetadata);
+        }
+        let prefix = crate::enrollment::enrollment_prefix(self.cluster);
+        let count = crate::enrollment::count_key(self.cluster);
+        let mut total = 0usize;
+        let mut seen: Vec<(u8, Vec<u8>)> = Vec::with_capacity(self.compares.len());
+        let mut compared_revoked: Vec<Vec<u8>> = Vec::new();
+        for compare in &self.compares {
+            let key = compare.key();
+            if key.is_empty() || key.len() > MAX_KEY_BYTES {
+                return Err(ControlError::CorruptMetadata);
+            }
+            total = total
+                .checked_add(key.len())
+                .ok_or(ControlError::CorruptMetadata)?;
+            let enrollment = crate::enrollment::classify(key, self.cluster).ok();
+            let control = classify_control_key(key).ok();
+            let grant = match &self.kind {
+                EnrollmentKind::D05Grant { shard, .. } => classify_grant_key(key, *shard).ok(),
+                _ => None,
+            };
+            let admitted = match &self.kind {
+                EnrollmentKind::Bootstrap => {
+                    matches!(enrollment, Some(crate::enrollment::EnrollmentKey::Count))
+                        || matches!(
+                            control,
+                            Some(
+                                ControlKeyKind::Term
+                                    | ControlKeyKind::State
+                                    | ControlKeyKind::Leader
+                                    | ControlKeyKind::ExternalMeta
+                            )
+                        )
+                        || matches!(compare, ControlCompare::PrefixVersionZero(value) if *value == prefix)
+                }
+                EnrollmentKind::Bind(binding) | EnrollmentKind::Deny(binding) => {
+                    let own_node = matches!(
+                        enrollment,
+                        Some(crate::enrollment::EnrollmentKey::Node { node, incarnation })
+                            if node == binding.node() && incarnation == binding.incarnation()
+                    );
+                    matches!(
+                        enrollment,
+                        Some(
+                            crate::enrollment::EnrollmentKey::Count
+                                | crate::enrollment::EnrollmentKey::Principal
+                                | crate::enrollment::EnrollmentKey::Leaf
+                                | crate::enrollment::EnrollmentKey::Revoked
+                        )
+                    ) || own_node
+                        || matches!(
+                            control,
+                            Some(
+                                ControlKeyKind::Term
+                                    | ControlKeyKind::State
+                                    | ControlKeyKind::Leader
+                                    | ControlKeyKind::ExternalMeta
+                                    | ControlKeyKind::Epoch
+                                    | ControlKeyKind::Live
+                            )
+                        )
+                }
+                EnrollmentKind::D05Grant { .. } | EnrollmentKind::D05Desired { .. } => {
+                    matches!(
+                        control,
+                        Some(
+                            ControlKeyKind::Term
+                                | ControlKeyKind::State
+                                | ControlKeyKind::Leader
+                                | ControlKeyKind::ExternalMeta
+                                | ControlKeyKind::Epoch
+                                | ControlKeyKind::Live
+                        )
+                    ) || grant.is_some()
+                        || matches!(enrollment, Some(crate::enrollment::EnrollmentKey::Revoked))
+                }
+            };
+            if !admitted {
+                return Err(ControlError::CorruptMetadata);
+            }
+            match compare {
+                ControlCompare::VersionEq(_, expected) => {
+                    if *expected < 0 {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                }
+                ControlCompare::ModRevisionEq(_, expected) => {
+                    if *expected <= 0 {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                }
+                ControlCompare::ValueEq(_, value) => {
+                    if value.is_empty() || value.len() > MAX_VALUE_BYTES {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                    total = total
+                        .checked_add(value.len())
+                        .ok_or(ControlError::CorruptMetadata)?;
+                }
+                ControlCompare::LeaseEq(_, expected) => {
+                    if *expected <= 0
+                        || !matches!(control, Some(ControlKeyKind::Leader | ControlKeyKind::Live))
+                    {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                }
+                ControlCompare::PrefixVersionZero(value) => {
+                    if *value != prefix || !matches!(self.kind, EnrollmentKind::Bootstrap) {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                }
+            }
+            if matches!(enrollment, Some(crate::enrollment::EnrollmentKey::Revoked)) {
+                compared_revoked.push(key.to_vec());
+            }
+            let identity = (compare.kind_tag(), key.to_vec());
+            if seen.contains(&identity) {
+                return Err(ControlError::CorruptMetadata);
+            }
+            seen.push(identity);
+        }
+
+        let mut written: Vec<Vec<u8>> = Vec::with_capacity(self.writes.len());
+        for write in &self.writes {
+            let key = write.key();
+            if key.is_empty() || key.len() > MAX_KEY_BYTES {
+                return Err(ControlError::CorruptMetadata);
+            }
+            if written.iter().any(|existing| existing == key) {
+                return Err(ControlError::CorruptMetadata);
+            }
+            written.push(key.to_vec());
+            total = total
+                .checked_add(key.len())
+                .ok_or(ControlError::CorruptMetadata)?;
+            let ControlWrite::Put { value, lease, .. } = write else {
+                return Err(ControlError::CorruptMetadata);
+            };
+            if lease.is_some() || value.is_empty() || value.len() > MAX_VALUE_BYTES {
+                return Err(ControlError::CorruptMetadata);
+            }
+            total = total
+                .checked_add(value.len())
+                .ok_or(ControlError::CorruptMetadata)?;
+            let enrollment = crate::enrollment::classify(key, self.cluster).ok();
+            match &self.kind {
+                EnrollmentKind::Bootstrap => {
+                    if *key != count
+                        || crate::enrollment::decode_count(value, self.cluster, self.native)? != 0
+                        || value.len() > crate::enrollment::MAX_ENROLLMENT_VALUE_BYTES
+                    {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                }
+                EnrollmentKind::Bind(binding) => match enrollment {
+                    Some(crate::enrollment::EnrollmentKey::Count) => {
+                        let expected = binding_expected_count(self, binding)?;
+                        if crate::enrollment::decode_count(value, self.cluster, self.native)?
+                            != expected
+                        {
+                            return Err(ControlError::CorruptMetadata);
+                        }
+                    }
+                    Some(crate::enrollment::EnrollmentKey::Principal)
+                    | Some(crate::enrollment::EnrollmentKey::Leaf)
+                    | Some(crate::enrollment::EnrollmentKey::Node { .. }) => {
+                        let decoded =
+                            crate::enrollment::decode_binding(value, self.cluster, self.native)?;
+                        if &decoded != binding {
+                            return Err(ControlError::CorruptMetadata);
+                        }
+                        let expected = match enrollment {
+                            Some(crate::enrollment::EnrollmentKey::Principal) => {
+                                crate::enrollment::principal_key(
+                                    self.cluster,
+                                    binding.principal_bytes(),
+                                )
+                            }
+                            Some(crate::enrollment::EnrollmentKey::Leaf) => {
+                                crate::enrollment::leaf_key(self.cluster, binding.fingerprint())
+                            }
+                            Some(crate::enrollment::EnrollmentKey::Node { .. }) => {
+                                crate::enrollment::node_key(
+                                    self.cluster,
+                                    binding.node(),
+                                    binding.incarnation(),
+                                )
+                            }
+                            _ => return Err(ControlError::CorruptMetadata),
+                        };
+                        if *key != expected {
+                            return Err(ControlError::CorruptMetadata);
+                        }
+                    }
+                    _ => return Err(ControlError::CorruptMetadata),
+                },
+                EnrollmentKind::Deny(binding) => {
+                    if !matches!(enrollment, Some(crate::enrollment::EnrollmentKey::Revoked)) {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                    let decoded =
+                        crate::enrollment::decode_denial(value, self.cluster, self.native)?;
+                    if &decoded != binding
+                        || *key
+                            != crate::enrollment::revoked_key(
+                                self.cluster,
+                                binding.principal_bytes(),
+                            )
+                    {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                }
+                EnrollmentKind::D05Grant { shard, .. } => {
+                    if *key != crate::catalog::store::grant_key(*shard) {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                }
+                EnrollmentKind::D05Desired { .. } => {
+                    if *key != state_key() {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                }
+            }
+        }
+        if total > MAX_TXN_BYTES {
+            return Err(ControlError::CorruptMetadata);
+        }
+
+        // Required control pins and variant-specific guards.
+        let meta = CATALOG_META_KEY;
+        require_value(&self.compares, meta)?;
+        require_mod(&self.compares, meta)?;
+        let term = term_key();
+        let state = state_key();
+        require_value(&self.compares, &term)?;
+        require_mod(&self.compares, &term)?;
+        require_value(&self.compares, &state)?;
+        require_mod(&self.compares, &state)?;
+        let leader = leader_key();
+        require_leader(&self.compares, &leader)?;
+        match &self.kind {
+            EnrollmentKind::Bootstrap => {
+                require_absent(&self.compares, &count)?;
+                if !self.compares.iter().any(|compare| {
+                    matches!(compare, ControlCompare::PrefixVersionZero(value) if *value == prefix)
+                }) {
+                    return Err(ControlError::CorruptMetadata);
+                }
+            }
+            EnrollmentKind::Bind(binding) => {
+                require_value(&self.compares, &count)?;
+                require_mod(&self.compares, &count)?;
+                for key in [
+                    crate::enrollment::principal_key(self.cluster, binding.principal_bytes()),
+                    crate::enrollment::leaf_key(self.cluster, binding.fingerprint()),
+                    crate::enrollment::node_key(
+                        self.cluster,
+                        binding.node(),
+                        binding.incarnation(),
+                    ),
+                ] {
+                    require_absent(&self.compares, &key)?;
+                }
+                require_absent(
+                    &self.compares,
+                    &crate::enrollment::revoked_key(self.cluster, binding.principal_bytes()),
+                )?;
+                let epoch = epoch_key(binding.node());
+                let live = live_key(binding.node());
+                require_value(&self.compares, &epoch)?;
+                require_mod(&self.compares, &epoch)?;
+                require_value(&self.compares, &live)?;
+                require_mod(&self.compares, &live)?;
+                if !has_lease(&self.compares, &live) {
+                    return Err(ControlError::CorruptMetadata);
+                }
+            }
+            EnrollmentKind::Deny(binding) => {
+                for key in [
+                    crate::enrollment::principal_key(self.cluster, binding.principal_bytes()),
+                    crate::enrollment::leaf_key(self.cluster, binding.fingerprint()),
+                    crate::enrollment::node_key(
+                        self.cluster,
+                        binding.node(),
+                        binding.incarnation(),
+                    ),
+                ] {
+                    require_value(&self.compares, &key)?;
+                    require_mod(&self.compares, &key)?;
+                }
+                require_absent(
+                    &self.compares,
+                    &crate::enrollment::revoked_key(self.cluster, binding.principal_bytes()),
+                )?;
+            }
+            EnrollmentKind::D05Grant { participants, .. }
+            | EnrollmentKind::D05Desired { participants } => {
+                if participants.is_empty() || participants.len() > crate::control::types::MAX_NODES
+                {
+                    return Err(ControlError::CorruptMetadata);
+                }
+                for (index, participant) in participants.iter().enumerate() {
+                    if participants[index + 1..].iter().any(|other| {
+                        other.principal_bytes() == participant.principal_bytes()
+                            || (other.node() == participant.node()
+                                && other.incarnation() == participant.incarnation())
+                    }) {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                    let key =
+                        crate::enrollment::revoked_key(self.cluster, participant.principal_bytes());
+                    require_absent(&self.compares, &key)?;
+                    if !compared_revoked.contains(&key) {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The exact wire comparisons/writes (used by both backends).
+    pub(crate) fn parts(&self) -> (&[ControlCompare], &[ControlWrite]) {
+        (&self.compares, &self.writes)
+    }
+}
+
+fn binding_expected_count(
+    spec: &EnrollmentTxn,
+    binding: &crate::enrollment::EnrollmentBinding,
+) -> ControlResult<u64> {
+    let count_key = crate::enrollment::count_key(spec.cluster);
+    let Some(bytes) = spec.compares.iter().find_map(|compare| match compare {
+        ControlCompare::ValueEq(key, value) if *key == count_key => Some(value),
+        _ => None,
+    }) else {
+        return Err(ControlError::CorruptMetadata);
+    };
+    let prior = crate::enrollment::decode_count(bytes, spec.cluster, spec.native)?;
+    if prior >= crate::enrollment::MAX_ENROLLMENT_COUNT {
+        return Err(ControlError::LimitExceeded);
+    }
+    let expected = prior + 1;
+    let _ = binding;
+    Ok(expected)
+}
+
 impl From<CompareSpec> for ControlCompare {
     fn from(spec: CompareSpec) -> Self {
         match spec {
@@ -1392,6 +1863,12 @@ pub(crate) trait ControlBackend: Kv + Send {
     fn recovery_txn<'a>(
         &'a mut self,
         spec: RecoveryTxn,
+    ) -> Pin<Box<dyn Future<Output = Result<TxnReply, KvFailure>> + Send + 'a>>;
+
+    /// Submit one admitted D05 enrolment / denial / participant transaction.
+    fn enrollment_txn<'a>(
+        &'a mut self,
+        spec: EnrollmentTxn,
     ) -> Pin<Box<dyn Future<Output = Result<TxnReply, KvFailure>> + Send + 'a>>;
 
     fn grant_lease<'a>(

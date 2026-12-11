@@ -41,6 +41,12 @@ KIND_OTHER = "OTHER"
 DOCS_ROOT_FILES = frozenset({"README.md", "AGENTS.md", "LICENSING.md"})
 DIST_PREFIX = "crates/quervant-distributed/"
 DIST_MANIFEST = DIST_PREFIX + "Cargo.toml"
+# D05-A narrowed the executable Distributed route: no current service, RPC,
+# transport, binary, build, manifest/dependency, proto or shared test path is
+# safely D01-only. The previous D01-only path sets are retained as a dormant
+# compatibility route (`RPC_ROUTE_ENABLED`) until an independently isolated
+# executable path is approved. While disabled, every such path selects FULL.
+RPC_ROUTE_ENABLED = False
 RPC_EXACT_PATHS = frozenset(
     {
         DIST_MANIFEST,
@@ -282,6 +288,8 @@ def parse_diff_tree(raw: bytes) -> list[Change]:
 
 
 def _is_rpc_path(path: str) -> bool:
+    if not RPC_ROUTE_ENABLED:
+        return False
     if path in RPC_EXACT_PATHS:
         return True
     if any(path.startswith(prefix) for prefix in RPC_PREFIXES):

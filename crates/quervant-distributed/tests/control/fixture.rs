@@ -2149,6 +2149,7 @@ impl ClusterFixture {
                 "readwrite",
                 "/quervant/v1/publication/recovery/",
             ),
+            ("d03-coord-a-role", "readwrite", "/quervant/v1/enrollment/"),
             ("d03-coord-b-role", "read", "/quervant/v1/catalog/"),
             ("d03-coord-b-role", "read", "/quervant/v1/control/"),
             ("d03-coord-b-role", "readwrite", "/quervant/v1/catalog/meta"),
@@ -2173,6 +2174,7 @@ impl ClusterFixture {
                 "readwrite",
                 "/quervant/v1/publication/recovery/",
             ),
+            ("d03-coord-b-role", "readwrite", "/quervant/v1/enrollment/"),
             ("d03-observer-role", "read", "/quervant/v1/catalog/"),
             ("d03-observer-role", "read", "/quervant/v1/control/"),
         ] {
@@ -2199,6 +2201,7 @@ impl ClusterFixture {
             let role = format!("d03-node-{hex}-role");
             let epoch = format!("/quervant/v1/control/nodes/{hex}/epoch");
             let live = format!("/quervant/v1/control/nodes/{hex}/live");
+            let enrollment_count = format!("/quervant/v1/enrollment/{}/count", "21".repeat(16));
             arg(
                 &mut commands,
                 &[
@@ -2228,6 +2231,10 @@ impl ClusterFixture {
             arg(
                 &mut commands,
                 &["role", "grant-permission", &role, "readwrite", &live],
+            );
+            arg(
+                &mut commands,
+                &["role", "grant-permission", &role, "read", &enrollment_count],
             );
         }
 
@@ -2264,6 +2271,34 @@ impl ClusterFixture {
         for command in commands {
             let refs: Vec<&str> = command.iter().map(String::as_str).collect();
             self.etcdctl(&refs).await;
+        }
+    }
+
+    /// Provision exact D05 point-read grants for one node's enrolment keys.
+    ///
+    /// The fixture owns the RBAC administrative path; the node credential is
+    /// never used to broaden its own permissions.
+    #[allow(dead_code)]
+    pub async fn provision_enrollment_grants(
+        &self,
+        node: u64,
+        incarnation: u64,
+        principal_hex: &str,
+        leaf_hex: &str,
+    ) {
+        let cluster = "21".repeat(16);
+        let prefix = format!("/quervant/v1/enrollment/{cluster}");
+        let role = format!("d03-node-{node:016x}-role");
+        let keys = [
+            format!("{prefix}/count"),
+            format!("{prefix}/principal/{principal_hex}"),
+            format!("{prefix}/leaf/{leaf_hex}"),
+            format!("{prefix}/node/{node:016x}/{incarnation:016x}"),
+            format!("{prefix}/revoked/{principal_hex}"),
+        ];
+        for key in &keys {
+            self.etcdctl(&["role", "grant-permission", &role, "read", key])
+                .await;
         }
     }
 

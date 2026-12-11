@@ -21,6 +21,10 @@ use crate::catalog::{
     EntryVersion, IndexId, IndexLifecycle, LogicalShardId, OperationId, ProvisioningOperationId,
     RoutingTopology, SchemaVersion,
 };
+use crate::enrollment::{
+    BindOutcome, BootstrapOutcome, DenialOutcome, EnrollmentAuthority, EnrollmentConfig,
+    EnrollmentError,
+};
 use crate::publication::{
     AdmissionFailure, CallerError, GrantId, InstalledOwner, MetadataError, OwnerEpoch,
     PointerState, PublicationCaller, PublicationError, PublicationIntent, PublicationPointer,
@@ -338,6 +342,7 @@ fn keep_on_semantic(error: ControlError) -> bool {
             | ControlError::OperationConflict
             | ControlError::MissingAuthority
             | ControlError::InvalidAuthority
+            | ControlError::Revoked
     )
 }
 
@@ -345,6 +350,25 @@ fn keep_on_semantic(error: ControlError) -> bool {
 ///
 /// `CorruptMetadata` is included because a malformed persisted authority record
 /// is a semantic rejection, not evidence that this Coordinator lost leadership.
+/// Enrolment rejections that leave the local leader proof intact.
+///
+/// A malformed/partial QENR tuple and a permanent denial are semantic
+/// decisions about persisted or configured identity, not evidence that this
+/// Coordinator lost leadership.
+fn keep_enrollment(error: ControlError) -> bool {
+    matches!(
+        error,
+        ControlError::InvalidInput
+            | ControlError::LimitExceeded
+            | ControlError::CorruptMetadata
+            | ControlError::NotFound
+            | ControlError::InvalidLifecycle
+            | ControlError::AlreadyInitialized
+            | ControlError::OperationConflict
+            | ControlError::Revoked
+    )
+}
+
 fn keep_allocation(error: ControlError) -> bool {
     matches!(
         error,
@@ -1610,6 +1634,117 @@ impl<C: Connector> CoordinatorDriver<C> {
         )
         .await?;
         Ok(AdminOutcome::Changed(next))
+    }
+
+    // -- enrolment operations (D05-A) ---------------------------------------
+
+    /// Create the exclusive zero enrolment counter under this leader session.
+    ///
+    /// The trusted configuration is validated against the connected logical and
+    /// native cluster identities before any read. Repeated bootstrap is a
+    /// no-op/error and never rewrites the counter.
+    pub async fn bootstrap_enrollment(
+        &mut self,
+        config: &EnrollmentConfig,
+    ) -> ControlResult<BootstrapOutcome> {
+        let deadline = operation_deadline()?;
+        let Some(session) = self.session.take() else {
+            return Err(ControlError::NotLeader);
+        };
+        let result = async {
+            let (mut store, snapshot) = self.prepare_admin(&session, deadline, None, None).await?;
+            let deadline = bounded(deadline, session.valid_until);
+            EnrollmentAuthority::new(config)
+                .bootstrap_in(&mut store, deadline, &snapshot)
+                .await
+        }
+        .await;
+        self.finish_enrollment(session, deadline, result).await
+    }
+
+    /// Create one exact durable binding for a configured node incarnation.
+    pub async fn enroll_node(
+        &mut self,
+        config: &EnrollmentConfig,
+        node: NodeId,
+        incarnation: Incarnation,
+    ) -> ControlResult<BindOutcome> {
+        let deadline = operation_deadline()?;
+        let Some(session) = self.session.take() else {
+            return Err(ControlError::NotLeader);
+        };
+        let result = async {
+            let (mut store, snapshot) = self
+                .prepare_admin(&session, deadline, None, Some(node))
+                .await?;
+            let deadline = bounded(deadline, session.valid_until);
+            EnrollmentAuthority::new(config)
+                .bind(&mut store, deadline, &snapshot, node, incarnation)
+                .await
+        }
+        .await;
+        self.finish_enrollment(session, deadline, result).await
+    }
+
+    /// Append the permanent denial record for one exact durable binding.
+    pub async fn deny_node_enrollment(
+        &mut self,
+        config: &EnrollmentConfig,
+        node: NodeId,
+        incarnation: Incarnation,
+    ) -> ControlResult<DenialOutcome> {
+        let deadline = operation_deadline()?;
+        let Some(session) = self.session.take() else {
+            return Err(ControlError::NotLeader);
+        };
+        let result = async {
+            let (mut store, snapshot) = self
+                .prepare_admin(&session, deadline, None, Some(node))
+                .await?;
+            let deadline = bounded(deadline, session.valid_until);
+            EnrollmentAuthority::new(config)
+                .deny(&mut store, deadline, &snapshot, node, incarnation)
+                .await
+        }
+        .await;
+        self.finish_enrollment(session, deadline, result).await
+    }
+
+    async fn finish_enrollment<T>(
+        &mut self,
+        session: CoordinatorSession,
+        deadline: Instant,
+        result: Result<T, EnrollmentError>,
+    ) -> ControlResult<T> {
+        let deadline = bounded(deadline, session.valid_until);
+        match result {
+            Ok(value) => {
+                if Instant::now() >= deadline {
+                    self.maybe_rotate(ControlError::Deadline);
+                    return Err(ControlError::Deadline);
+                }
+                self.session = Some(session);
+                Ok(value)
+            }
+            Err(error) => {
+                let error: ControlError = error.into();
+                if keep_enrollment(error) {
+                    if Instant::now() >= deadline {
+                        self.maybe_rotate(ControlError::Deadline);
+                        return Err(ControlError::Deadline);
+                    }
+                    self.session = Some(session);
+                } else if error == ControlError::Conflict {
+                    if self.still_leader(&session, deadline).await {
+                        self.session = Some(session);
+                    }
+                } else {
+                    emit_lost(error);
+                    self.maybe_rotate(error);
+                }
+                Err(error)
+            }
+        }
     }
 
     // -- provisioning operations (D04-P1) ----------------------------------
@@ -3641,6 +3776,8 @@ pub(crate) struct NodeDriver<C: Connector> {
     node: NodeId,
     advert: super::types::Advertisement,
     session: Option<NodeSession>,
+    expected: Option<Incarnation>,
+    latched: bool,
 }
 
 impl<C: Connector> NodeDriver<C> {
@@ -3651,6 +3788,41 @@ impl<C: Connector> NodeDriver<C> {
             node,
             advert,
             session: None,
+            expected: None,
+            latched: false,
+        }
+    }
+
+    pub(crate) fn new_guarded(
+        connector: C,
+        node: NodeId,
+        advert: super::types::Advertisement,
+        expected: Incarnation,
+    ) -> Self {
+        Self {
+            connector,
+            selector: 0,
+            node,
+            advert,
+            session: None,
+            expected: Some(expected),
+            latched: false,
+        }
+    }
+
+    fn latch_on_loss(&mut self, error: ControlError) {
+        if self.expected.is_some()
+            && matches!(
+                error,
+                ControlError::LeaseLost
+                    | ControlError::LeaseUncertain
+                    | ControlError::NotLeader
+                    | ControlError::Conflict
+                    | ControlError::AmbiguousWrite
+                    | ControlError::Deadline
+            )
+        {
+            self.latched = true;
         }
     }
 
@@ -3664,27 +3836,36 @@ impl<C: Connector> NodeDriver<C> {
     /// Run one membership tick.
     pub async fn tick(&mut self) -> ControlResult<NodeTick> {
         let deadline = operation_deadline()?;
+        if self.latched {
+            return Err(ControlError::LeaseLost);
+        }
         let Some(session) = self.session.take() else {
             let result = self.register_inner(deadline).await;
             if let Err(error) = &result {
                 emit_node_lost(*error);
+                self.latch_on_loss(*error);
                 self.maybe_rotate(*error);
             }
             return result;
         };
         if Instant::now() >= session.valid_until {
             emit_node_lost(ControlError::LeaseLost);
+            self.latch_on_loss(ControlError::LeaseLost);
             return Err(ControlError::LeaseLost);
         }
         let result = self.renew_inner(session, deadline).await;
         if let Err(error) = &result {
             emit_node_lost(*error);
+            self.latch_on_loss(*error);
             self.maybe_rotate(*error);
         }
         result
     }
 
     async fn register_inner(&mut self, deadline: Instant) -> ControlResult<NodeTick> {
+        if self.latched {
+            return Err(ControlError::LeaseLost);
+        }
         let mut store = connect_store(&self.connector, self.selector, deadline).await?;
         let snapshot = store.snapshot(deadline, None, None).await?;
         let profile = snapshot
@@ -3704,12 +3885,21 @@ impl<C: Connector> NodeDriver<C> {
         }
         if snapshot.live(self.node).is_some() {
             check_deadline(deadline)?;
+            self.latched = self.expected.is_some();
             return Ok(NodeTick::Busy);
         }
         let incarnation = match snapshot.epoch(self.node) {
             None => Incarnation::new(1)?,
             Some(current) => current.checked_next()?,
         };
+        if let Some(expected) = self.expected
+            && incarnation != expected
+        {
+            // Refuse an unexpected successor before granting a lease or writing
+            // any epoch/live record, and never silently try the next one.
+            self.latched = true;
+            return Err(ControlError::LeaseLost);
+        }
         let started = Instant::now();
         let lease = store.grant(deadline).await?;
         let valid_until = checked_renewal_until(started, lease.ttl, deadline)?;
@@ -3781,12 +3971,13 @@ impl<C: Connector> NodeDriver<C> {
             ],
         };
         let submit_deadline = bounded(deadline, valid_until);
-        match store
-            .submit(submit_deadline, spec, snapshot.revision)
-            .await?
-        {
-            super::store::CommitOutcome::Committed { .. } => {
-                check_committed(submit_deadline)?;
+        let submitted = store.submit(submit_deadline, spec, snapshot.revision).await;
+        match submitted {
+            Ok(super::store::CommitOutcome::Committed { .. }) => {
+                if let Err(error) = check_committed(submit_deadline) {
+                    self.latch_on_loss(error);
+                    return Err(error);
+                }
                 self.session = Some(NodeSession {
                     incarnation,
                     lease_id: lease.id,
@@ -3801,8 +3992,59 @@ impl<C: Connector> NodeDriver<C> {
                 );
                 Ok(NodeTick::Registered { incarnation })
             }
-            super::store::CommitOutcome::Conflict => Err(ControlError::Conflict),
+            Ok(super::store::CommitOutcome::Conflict) => {
+                self.latch_on_loss(ControlError::Conflict);
+                Err(ControlError::Conflict)
+            }
+            Err(error) => {
+                if self.expected.is_some() && error == ControlError::AmbiguousWrite {
+                    let session = NodeSession {
+                        incarnation,
+                        lease_id: lease.id,
+                        valid_until,
+                    };
+                    if self
+                        .reobserve_registration(&session, deadline)
+                        .await
+                        .is_ok()
+                    {
+                        self.session = Some(session);
+                        tracing::info!(
+                            target: TELEMETRY_TARGET,
+                            event_kind = "node_registered",
+                            node_id = self.node.get(),
+                            incarnation = incarnation.get(),
+                            outcome = "reconciled"
+                        );
+                        return Ok(NodeTick::Registered { incarnation });
+                    }
+                }
+                self.latch_on_loss(error);
+                Err(error)
+            }
         }
+    }
+
+    async fn reobserve_registration(
+        &self,
+        session: &NodeSession,
+        op_deadline: Instant,
+    ) -> ControlResult<()> {
+        let now = Instant::now();
+        let Some(cap) = now.checked_add(Duration::from_secs(1)) else {
+            return Err(ControlError::LeaseLost);
+        };
+        let deadline = bounded(bounded(op_deadline, session.valid_until), cap);
+        if now >= deadline {
+            return Err(ControlError::LeaseLost);
+        }
+        let mut store = connect_store(&self.connector, self.selector, deadline).await?;
+        let snapshot = store.snapshot(deadline, None, None).await?;
+        self.validate_own(&snapshot, session)?;
+        if Instant::now() >= deadline {
+            return Err(ControlError::LeaseLost);
+        }
+        Ok(())
     }
 
     fn validate_own(&self, snapshot: &Snapshot, session: &NodeSession) -> ControlResult<()> {
@@ -4364,6 +4606,39 @@ impl Coordinator {
         self.driver.manage_index(id, policy).await
     }
 
+    /// Create the exclusive zero enrolment counter.
+    ///
+    /// The trusted configuration must match this Coordinator's logical and
+    /// native cluster identities. Repeated bootstrap never rewrites the counter.
+    pub async fn bootstrap_enrollment(
+        &mut self,
+        config: &EnrollmentConfig,
+    ) -> ControlResult<BootstrapOutcome> {
+        self.driver.bootstrap_enrollment(config).await
+    }
+
+    /// Create one exact durable node-incarnation binding.
+    pub async fn enroll_node(
+        &mut self,
+        config: &EnrollmentConfig,
+        node: NodeId,
+        incarnation: Incarnation,
+    ) -> ControlResult<BindOutcome> {
+        self.driver.enroll_node(config, node, incarnation).await
+    }
+
+    /// Append the permanent denial record for one exact durable binding.
+    pub async fn deny_node_enrollment(
+        &mut self,
+        config: &EnrollmentConfig,
+        node: NodeId,
+        incarnation: Incarnation,
+    ) -> ControlResult<DenialOutcome> {
+        self.driver
+            .deny_node_enrollment(config, node, incarnation)
+            .await
+    }
+
     /// Begin catalog provisioning for one expected entry version.
     pub async fn begin_provisioning(
         &mut self,
@@ -4552,6 +4827,23 @@ impl NodeAgent {
     ) -> Self {
         Self {
             driver: NodeDriver::new(EtcdFactory::new(endpoints), id, advert),
+        }
+    }
+
+    /// Build the separately selected D05 registration mode with one immutable
+    /// expected incarnation supplied by trusted launch configuration.
+    ///
+    /// The handle refuses any other next epoch before granting a lease or
+    /// writing epoch/live state, and latches closed after proof loss so a later
+    /// tick cannot silently register a successor.
+    pub fn new_with_expected_incarnation(
+        endpoints: ControlEndpoints,
+        id: NodeId,
+        advert: super::types::Advertisement,
+        expected: Incarnation,
+    ) -> Self {
+        Self {
+            driver: NodeDriver::new_guarded(EtcdFactory::new(endpoints), id, advert, expected),
         }
     }
 

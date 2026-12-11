@@ -73,12 +73,12 @@
 //! leader lease and node epoch/live observations it read; ObjectStore pointer
 //! changes are conditional writes with their own exact-token guards.
 
-mod backend;
+pub(crate) mod backend;
 mod codec;
 mod driver;
 mod etcd;
 mod scheduler;
-mod store;
+pub(crate) mod store;
 
 pub mod types;
 

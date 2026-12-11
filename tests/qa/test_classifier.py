@@ -115,8 +115,8 @@ class PathKindTests(unittest.TestCase):
                 scope, _ = classify.reduce_scope([change(path)])
                 self.assertEqual(scope, classify.SCOPE_FULL)
 
-    def test_u03_rpc_paths(self) -> None:
-        paths = [
+    def test_u03_shared_distributed_paths_select_full(self) -> None:
+        for path in (
             "crates/quervant-distributed/Cargo.toml",
             "crates/quervant-distributed/build.rs",
             "crates/quervant-distributed/src/lib.rs",
@@ -127,10 +127,31 @@ class PathKindTests(unittest.TestCase):
             "crates/quervant-distributed/proto/quervant.proto",
             "crates/quervant-distributed/tests/rpc/harness.rs",
             "crates/quervant-distributed/tests/rpc_smoke.rs",
-            "docs/rpc.md",
-        ]
-        scope, reason = classify.reduce_scope([change(path) for path in paths])
-        self.assertEqual((scope, reason), (classify.SCOPE_RPC, "RPC_ONLY"))
+            "crates/quervant-distributed/tests/enrollment_etcd.rs",
+            "crates/quervant-distributed/src/enrollment/mod.rs",
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(
+                    classify.reduce_scope([change(path)]),
+                    (classify.SCOPE_FULL, "OTHER_PATHS"),
+                )
+        scope, reason = classify.reduce_scope(
+            [
+                change("crates/quervant-distributed/src/rpc/mod.rs"),
+                change("crates/quervant-distributed/src/service/server.rs"),
+                change("docs/rpc.md"),
+            ]
+        )
+        self.assertEqual((scope, reason), (classify.SCOPE_FULL, "OTHER_PATHS"))
+
+    def test_u03b_dormant_rpc_route_is_retained(self) -> None:
+        # The RPC result/gate contract remains available as a dormant
+        # compatibility branch, but no current executable path selects it.
+        with mock.patch.object(classify, "path_kind", return_value=classify.KIND_RPC):
+            self.assertEqual(
+                classify.reduce_scope([change("crates/quervant-distributed/src/rpc/x.rs")]),
+                (classify.SCOPE_RPC, "RPC_ONLY"),
+            )
 
     def test_u04_distributed_unknown_paths_select_full(self) -> None:
         for path in (
@@ -180,7 +201,7 @@ class PathKindTests(unittest.TestCase):
         rpc = change("crates/quervant-distributed/src/rpc/x.rs")
         self.assertEqual(classify.reduce_scope([lock])[0], classify.SCOPE_FULL)
         self.assertEqual(
-            classify.reduce_scope([lock, rpc], True), (classify.SCOPE_FULL, "LOCK_CONTEXT_INVALID")
+            classify.reduce_scope([lock, rpc], True), (classify.SCOPE_FULL, "OTHER_PATHS")
         )
         self.assertEqual(
             classify.reduce_scope([change("Cargo.lock", "D"), rpc], True)[0],
@@ -196,11 +217,11 @@ class PathKindTests(unittest.TestCase):
         )
         self.assertEqual(
             classify.reduce_scope([lock, manifest, rpc], True),
-            (classify.SCOPE_RPC, "RPC_ADDITIVE_LOCK"),
+            (classify.SCOPE_FULL, "OTHER_PATHS"),
         )
         self.assertEqual(
             classify.reduce_scope([lock, manifest, rpc], False),
-            (classify.SCOPE_FULL, "LOCK_UNPROVEN"),
+            (classify.SCOPE_FULL, "OTHER_PATHS"),
         )
 
     def test_u18_denylist_and_known_benchmark_input(self) -> None:
@@ -301,13 +322,13 @@ class D02AdmissionTests(unittest.TestCase):
         )
 
     def test_qa03_existing_rpc_and_other_scopes_unchanged(self) -> None:
-        # Pure RPC paths remain RPC.
+        # Shared Distributed executable paths select FULL under D05-A.
         rpc = [
             change("crates/quervant-distributed/src/rpc/tls.rs"),
             change("crates/quervant-distributed/src/service/error.rs"),
             change("crates/quervant-distributed/tests/rpc_contract.rs"),
         ]
-        self.assertEqual(classify.reduce_scope(rpc), (classify.SCOPE_RPC, "RPC_ONLY"))
+        self.assertEqual(classify.reduce_scope(rpc), (classify.SCOPE_FULL, "OTHER_PATHS"))
         # Catalog paths never downgrade the new real-etcd requirement.
         self.assertEqual(
             classify.reduce_scope(
@@ -539,7 +560,7 @@ class RealGitAdmissionTests(unittest.TestCase):
         rpc = self.repo.commit()
         self.assertEqual(
             classify.decide(self.repo.root, "push", push_event(base2, rpc), rpc).scope,
-            classify.SCOPE_RPC,
+            classify.SCOPE_FULL,
         )
 
         base3 = rpc
@@ -577,7 +598,7 @@ class RealGitAdmissionTests(unittest.TestCase):
             }
         }
         decision = classify.decide(self.repo.root, "pull_request", event, merge)
-        self.assertEqual((decision.scope, decision.reason), (classify.SCOPE_RPC, "RPC_ONLY"))
+        self.assertEqual((decision.scope, decision.reason), (classify.SCOPE_FULL, "OTHER_PATHS"))
         self.assertEqual(decision.head, merge)
         self.assertEqual(decision.paths, ("crates/quervant-distributed/src/rpc/x.rs",))
 
@@ -954,13 +975,13 @@ class LockProofTests(unittest.TestCase):
 
     def test_f1_additive_rpc_lock_with_docs(self) -> None:
         self._check_rpc_lock_with_docs(
-            _with_additive(LOCK_TEMPLATE), (classify.SCOPE_RPC, "RPC_ADDITIVE_LOCK")
+            _with_additive(LOCK_TEMPLATE), (classify.SCOPE_FULL, "OTHER_PATHS")
         )
 
     def test_f1_non_additive_rpc_lock_with_docs(self) -> None:
         self._check_rpc_lock_with_docs(
             _with_additive(LOCK_TEMPLATE).replace('checksum = "aaaaaaaa"', 'checksum = "cccccccc"'),
-            (classify.SCOPE_FULL, "LOCK_UNPROVEN"),
+            (classify.SCOPE_FULL, "OTHER_PATHS"),
         )
 
     def test_l01_actual_git_additive_lock(self) -> None:
@@ -984,7 +1005,7 @@ class LockProofTests(unittest.TestCase):
         decision = classify.decide(
             repo.root, "push", push_event(base, head), head
         )
-        self.assertEqual((decision.scope, decision.reason), (classify.SCOPE_RPC, "RPC_ADDITIVE_LOCK"))
+        self.assertEqual((decision.scope, decision.reason), (classify.SCOPE_FULL, "OTHER_PATHS"))
 
     def test_l02_reordered_packages_are_additive(self) -> None:
         new = _with_additive(LOCK_TEMPLATE)
@@ -1007,7 +1028,7 @@ class LockProofTests(unittest.TestCase):
         repo.write("crates/quervant-distributed/src/rpc/x.rs", "// rpc changed\n")
         head = repo.commit("new")
         decision = classify.decide(repo.root, "push", push_event(base, head), head)
-        self.assertEqual((decision.scope, decision.reason), (classify.SCOPE_FULL, "LOCK_UNPROVEN"))
+        self.assertEqual((decision.scope, decision.reason), (classify.SCOPE_FULL, "OTHER_PATHS"))
 
     def test_l04_existing_edges_and_checksums(self) -> None:
         new = _with_additive(LOCK_TEMPLATE)

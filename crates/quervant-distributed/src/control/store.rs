@@ -16,8 +16,8 @@ use crate::catalog::{
 
 use super::backend::{
     CATALOG_META_KEY, CONTROL_PREFIX, ControlBackend, ControlCompare, ControlTxn, ControlWrite,
-    GrantTxn, ProvisioningKind, ProvisioningTxn, RecoveryTxn, epoch_key, leader_key, live_key,
-    map_range_failure, state_key, term_key,
+    EnrollmentTxn, GrantTxn, ProvisioningKind, ProvisioningTxn, RecoveryTxn, epoch_key, leader_key,
+    live_key, map_range_failure, state_key, term_key,
 };
 use super::codec;
 use super::types::{
@@ -468,6 +468,16 @@ impl<B: ControlBackend> Store<B> {
         }
     }
 
+    /// The configured logical cluster identity.
+    pub(crate) const fn cluster_id(&self) -> ClusterId {
+        self.cluster_id
+    }
+
+    /// The configured native etcd cluster id.
+    pub(crate) const fn native(&self) -> u64 {
+        self.native
+    }
+
     pub(crate) async fn range(
         &mut self,
         deadline: tokio::time::Instant,
@@ -558,7 +568,7 @@ impl<B: ControlBackend> Store<B> {
         Ok(reply)
     }
 
-    async fn read_exact(
+    pub(crate) async fn read_exact(
         &mut self,
         deadline: tokio::time::Instant,
         key: Vec<u8>,
@@ -570,7 +580,7 @@ impl<B: ControlBackend> Store<B> {
         Ok(reply.pairs.into_iter().next())
     }
 
-    async fn read_prefix(
+    pub(crate) async fn read_prefix(
         &mut self,
         deadline: tokio::time::Instant,
         prefix: &[u8],
@@ -582,7 +592,7 @@ impl<B: ControlBackend> Store<B> {
     }
 
     /// Admit the D02 catalog anchor through the existing validated bridge.
-    async fn admit(
+    pub(crate) async fn admit(
         &mut self,
         deadline: tokio::time::Instant,
     ) -> ControlResult<ControlCatalogGuard> {
@@ -1104,6 +1114,41 @@ impl<B: ControlBackend> Store<B> {
         spec.validate()?;
         crate::control::backend::check_deadline(deadline)?;
         let future = self.backend.grant_txn(spec);
+        let outcome = tokio::time::timeout_at(deadline, future).await;
+        let reply: TxnReply = match outcome {
+            Err(_elapsed) => return Err(ControlError::AmbiguousWrite),
+            Ok(Err(_failure)) => return Err(ControlError::AmbiguousWrite),
+            Ok(Ok(reply)) => reply,
+        };
+        if crate::control::backend::check_deadline(deadline).is_err()
+            || reply.native_cluster_id == 0
+            || reply.native_cluster_id != self.native
+            || reply.revision <= 0
+            || reply.revision < read_r
+        {
+            return Err(ControlError::AmbiguousWrite);
+        }
+        if !reply.succeeded {
+            return Ok(CommitOutcome::Conflict);
+        }
+        if reply.revision == read_r {
+            return Err(ControlError::AmbiguousWrite);
+        }
+        Ok(CommitOutcome::Committed {
+            revision: reply.revision,
+        })
+    }
+
+    /// Submit one admitted D05 enrolment transaction under the absolute budget.
+    pub(crate) async fn submit_enrollment(
+        &mut self,
+        deadline: tokio::time::Instant,
+        spec: EnrollmentTxn,
+        read_r: i64,
+    ) -> ControlResult<CommitOutcome> {
+        spec.validate()?;
+        crate::control::backend::check_deadline(deadline)?;
+        let future = self.backend.enrollment_txn(spec);
         let outcome = tokio::time::timeout_at(deadline, future).await;
         let reply: TxnReply = match outcome {
             Err(_elapsed) => return Err(ControlError::AmbiguousWrite),

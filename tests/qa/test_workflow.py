@@ -1176,27 +1176,34 @@ class StandardWorkflowContractTests(unittest.TestCase):
         self.assertIn('realpath "$PROTOC"', runner)
         self.assertIn("QUERVANT_D02_REAL_ETCD=1", runner)
         self.assertIn("QUERVANT_D03_REAL_ETCD=1", runner)
-        self.assertIn("--test catalog_etcd", runner)
-        self.assertIn("--test control_etcd", runner)
-        self.assertIn("--test provisioning_etcd", runner)
-        self.assertIn("--test grant_etcd", runner)
-        # Every opt-in suite is explicitly selected, serially: catalog, control,
-        # D04-P1 provisioning and then the D04-D grant allocation suite.
-        self.assertEqual(runner.count("-- --ignored --test-threads=1"), 4)
+        for target in (
+            "catalog_etcd",
+            "control_etcd",
+            "provisioning_etcd",
+            "grant_etcd",
+            "enrollment_etcd",
+        ):
+            self.assertEqual(runner.count(f"--target {target}"), 1)
+        self.assertEqual(runner.count("tests/etcd/run-suite.py"), 5)
         self.assertLess(
-            runner.index("--test catalog_etcd"),
-            runner.index("--test control_etcd"),
+            runner.index("--target catalog_etcd"),
+            runner.index("--target control_etcd"),
             "coordinator integration must run after the catalog suite",
         )
         self.assertLess(
-            runner.index("--test control_etcd"),
-            runner.index("--test provisioning_etcd"),
+            runner.index("--target control_etcd"),
+            runner.index("--target provisioning_etcd"),
             "provisioning integration must run after the coordinator suite",
         )
         self.assertLess(
-            runner.index("--test provisioning_etcd"),
-            runner.index("--test grant_etcd"),
+            runner.index("--target provisioning_etcd"),
+            runner.index("--target grant_etcd"),
             "grant allocation integration must run after the provisioning suite",
+        )
+        self.assertLess(
+            runner.index("--target grant_etcd"),
+            runner.index("--target enrollment_etcd"),
+            "enrolment integration must run after the grant suite",
         )
         self.assertNotIn("--skip", runner)
         self.assertNotIn("validate_log", runner)
@@ -1207,6 +1214,74 @@ class StandardWorkflowContractTests(unittest.TestCase):
                 ["bash", "-n", str(script)], capture_output=True, text=True, timeout=30
             )
             self.assertEqual(checked.returncode, 0, checked.stderr)
+        suite = (ROOT / "tests" / "etcd" / "run-suite.py").read_text(encoding="utf-8")
+        self.assertIn("--ignored", suite)
+        self.assertIn("--list", suite)
+        self.assertIn("selected zero ignored tests", suite)
+
+    def _fake_cargo(self, list_body: str, list_status: int, run_status: int) -> tuple[Path, Path]:
+        temp = tempfile.mkdtemp()
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", temp], check=False))
+        root = Path(temp)
+        cargo = root / "cargo"
+        log = root / "calls.log"
+        cargo.write_text(
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            f"printf '%s\\n' \"$*\" >> {log}\n"
+            "case \"$*\" in\n"
+            f"  *--list*) cat <<'EOF'\n{list_body}EOF\n  exit {list_status} ;;\n"
+            "esac\n"
+            f"exit {run_status}\n",
+            encoding="utf-8",
+        )
+        cargo.chmod(0o755)
+        return cargo, log
+
+    def test_enrollment_runner_fails_on_missing_zero_or_failed_selection(self) -> None:
+        suite = ROOT / "tests" / "etcd" / "run-suite.py"
+        cases = (
+            ("", 0, 0, 3),
+            ("control::tests::enrollment::a01: test\n", 1, 0, 2),
+            ("control::tests::enrollment::a01: test\n", 0, 1, 1),
+        )
+        for body, list_status, run_status, expected in cases:
+            with self.subTest(list_status=list_status, run_status=run_status):
+                cargo, _log = self._fake_cargo(body, list_status, run_status)
+                completed = subprocess.run(
+                    [
+                        sys.executable,
+                        str(suite),
+                        "--cargo",
+                        str(cargo),
+                        "--target",
+                        "enrollment_etcd",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(completed.returncode, expected, completed.stderr)
+        cargo, log = self._fake_cargo(
+            "control::tests::enrollment::a01: test\n", 0, 0
+        )
+        completed = subprocess.run(
+            [
+                sys.executable,
+                str(suite),
+                "--cargo",
+                str(cargo),
+                "--target",
+                "enrollment_etcd",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        calls = log.read_text(encoding="utf-8")
+        self.assertIn("--ignored --list", calls)
+        self.assertIn("--ignored --test-threads=1", calls)
 
     def test_pinned_etcd_installer_contract(self) -> None:
         installer = (ROOT / "tests" / "etcd" / "install-fixture.sh").read_text(encoding="utf-8")

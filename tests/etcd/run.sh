@@ -63,20 +63,20 @@ main() {
 
   export QUERVANT_D03_REAL_ETCD=1
   echo "== Real etcd catalog integration tests =="
-  cargo test --locked -p quervant-distributed --test catalog_etcd \
-    -- --ignored --test-threads=1
+  python3 tests/etcd/run-suite.py --target catalog_etcd
 
   echo "== Real etcd coordinator integration tests =="
-  cargo test --locked -p quervant-distributed --test control_etcd \
-    -- --ignored --test-threads=1
+  python3 tests/etcd/run-suite.py --target control_etcd
 
   echo "== Real etcd provisioning integration tests =="
-  cargo test --locked -p quervant-distributed --test provisioning_etcd \
-    -- --ignored --test-threads=1
+  python3 tests/etcd/run-suite.py --target provisioning_etcd
 
   echo "== Real etcd writer-grant allocation integration tests =="
-  cargo test --locked -p quervant-distributed --test grant_etcd \
-    -- --ignored --test-threads=1
+  python3 tests/etcd/run-suite.py --target grant_etcd
+
+  echo "== Real etcd D05 enrolment integration tests =="
+  python3 tests/etcd/run-suite.py --target enrollment_etcd
+
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

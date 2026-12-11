@@ -75,6 +75,7 @@ extern crate self as quervant_distributed;
 
 pub mod catalog;
 pub mod control;
+pub mod enrollment;
 pub mod publication;
 pub mod rpc;
 pub mod service;

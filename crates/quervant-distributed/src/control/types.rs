@@ -73,6 +73,8 @@ pub enum ControlError {
     /// A publication authority record is malformed or not the exact initial
     /// value this lifecycle transition requires.
     InvalidAuthority,
+    /// The D05 enrolment principal has a permanent denial record.
+    Revoked,
 }
 
 impl fmt::Display for ControlError {
@@ -103,6 +105,7 @@ impl fmt::Display for ControlError {
             Self::OperationConflict => "operation conflict",
             Self::MissingAuthority => "missing authority",
             Self::InvalidAuthority => "invalid authority",
+            Self::Revoked => "revoked",
         })
     }
 }

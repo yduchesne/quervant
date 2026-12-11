@@ -20,7 +20,7 @@ The job roster and order are exactly:
 |---|---|---|
 | `scope` | Always | Classifier, deterministic QA tests, whitespace and documentation-link checks |
 | `workspace` | `RPC`, `BENCHMARK`, `FULL` | Broad workspace tests, Clippy, docs and coverage |
-| `etcd-catalog` | `RPC`, `FULL` | Real authenticated etcd v3.6.17 D02 single-member catalog acceptance, D03 three-member coordinator acceptance, D04-P1 three-member provisioning acceptance and D04-D writer-grant allocation acceptance (`tests/etcd/run.sh`; four serial native-Rust suites with independent fixture assertions and Cargo exit status) |
+| `etcd-catalog` | `RPC`, `FULL` | Real authenticated etcd v3.6.17 D02 single-member catalog acceptance, D03 three-member coordinator acceptance, D04-P1 three-member provisioning acceptance, D04-D writer-grant allocation acceptance and D05-A enrolment/denial acceptance (`tests/etcd/run.sh`; five serial native-Rust suites with independent fixture assertions, ignored-test discovery, and Cargo exit status) |
 | `rustfs` | `FULL` only | Existing real-RustFS acceptance roster plus the D04-P2/D04-D/D04-E combined owned-etcd + RustFS runner covering publication initialization, cross-store grant allocation, operational owner installation and the D04-I cross-component publication cases (`tests/distributed/run-publication.sh`) |
 | `benchmark-adapter-contract` | `BENCHMARK`, `FULL` | Existing adapter unit tests and Lucene compile |
 | `python-benchmark-framework` | `BENCHMARK`, `FULL` | Existing Python benchmark suite, once under coverage |
@@ -46,17 +46,11 @@ Classifier/test failure fails the required gate; it is not a scope choice. A sel
 | Scope | Admission (regular tracked files only) | Workspace | RustFS | Adapter contract | Python benchmark | Separate bench build/scripts |
 |---|---|---|---|---|---|---|
 | DOCS | Only Markdown under `docs/` or root `README.md`, `AGENTS.md`, `LICENSING.md` | No | No | No | No | No |
-| RPC | Only the D01-owned paths below, plus docs; limited additive root-lock exception | Yes | No | No | No | No |
+| RPC | Dormant compatibility result. No current Distributed path is safely D01-only, so every shared service, RPC/transport, binary, build, manifest/dependency, proto and test path selects FULL | Yes | No | No | No | No |
 | BENCHMARK | Only regular files under `benchmarks/` plus docs | Yes | No | Yes | Yes | Yes |
 | FULL | Everything else; schedule, dispatch, unknown or unverifiable | Yes | Yes | Yes | Yes | Yes |
 
-RPC paths within `crates/quervant-distributed/`: `Cargo.toml`, `build.rs`, `src/lib.rs`, `src/rpc/**`, `src/service/**`, `src/bin/**`, `proto/**`, `tests/rpc_*.rs` (at least one character after `rpc_`) and `tests/rpc/**`. Matching uses whole path boundaries: `src/rpc_evil/` and unknown distributed paths select FULL. The root `Cargo.lock` may accompany an RPC change only when that crate's `Cargo.toml` is modified and a parsed lockfile comparison proves:
-
-- lock format version and every non-`package` key are unchanged;
-- every existing package record except the unique first-party `quervant-distributed` record is parsed-equal, including dependency order, checksum, source and any extra fields;
-- the `quervant-distributed` record keeps name/version/source and all of its old dependency strings (it may add dependencies);
-- every new package key is unique and registry-sourced (no new local package);
-- no existing shared version, dependency edge, checksum or source changes.
+No current `crates/quervant-distributed/` path is safely D01-only. D05-A therefore disables the former RPC path exception (`RPC_ROUTE_ENABLED = False` in `tests/qa/classify.py`): the shared manifest, `build.rs`, `src/lib.rs`, `src/rpc/**`, `src/service/**`, `src/bin/**`, `src/enrollment/**`, `proto/**`, `tests/rpc_*.rs`, `tests/rpc/**` and shared integration targets such as `tests/enrollment_etcd.rs` all select `FULL` when changed alone or mixed with any other non-doc category. The `RPC` result and its `check_gate.py` row remain as a dormant compatibility branch until an independently isolated executable path is approved. The root `Cargo.lock` additive exception is likewise dormant because no enabled RPC-only delta can reach it; a lock-only change selects FULL.
 
 The proof is deliberately stricter than dependency-solver compatibility. Any ambiguity selects FULL. There is no exception for the root `Cargo.toml`, core, objectstore, `.cargo`, toolchain, installer, tests outside RPC paths, QA scripts, workflows or unknown paths. This classifies changes; it never authorizes a dependency change.
 
@@ -87,10 +81,10 @@ The branch-protection context remains exactly **rust**. The final job is an aggr
 | BENCHMARK | success | skipped | skipped | success | success |
 | FULL | success | success | success | success | success |
 
-`etcd-catalog` is selected for `RPC` as well as `FULL` because the shared
-Distributed manifest, `lib.rs` and TLS material admitted by `RPC` can change the
-etcd adapter or its TLS/feature graph. `BENCHMARK`-only and `DOCS`-only changes
-still compile the workspace without selecting the real etcd suite.
+`etcd-catalog` remains selected for the dormant `RPC` result and for `FULL`.
+No current change selects `RPC`, so real etcd runs for every shared Distributed
+path and for every unknown/unverifiable input. `BENCHMARK`-only and `DOCS`-only
+changes still compile the workspace without selecting the real etcd suite.
 
 `scope.result` must be `success` and `scope.outputs.scope` must be one selected enum. Missing, failed, cancelled, malformed or unexpected jobs fail. An omitted job that actually ran (even successfully) fails routing policy. The gate prints `QA_GATE_PASS` only after every check; otherwise it prints a fixed `QA_GATE_FAIL` reason and exits non-zero. No `continue-on-error`, skipped-required-check success, or implicit truthiness is used.
 
@@ -103,7 +97,7 @@ The `workspace` and `etcd-catalog` jobs each resolve the pinned vendored `protoc
 | Workspace line floor and test execution | `cargo llvm-cov --workspace --all-targets --all-features --locked --no-cfg-coverage --fail-under-lines 85` |
 | Same-profile JSON export (no tests re-run) | `cargo llvm-cov report --workspace --locked --json --summary-only --output-path "$RUNNER_TEMP/quervant-coverage.json"` |
 | Distributed floor from that export | `python3 tests/qa/check_coverage.py --root "$PWD" --report "$RUNNER_TEMP/quervant-coverage.json" --package quervant-distributed` |
-| Real etcd catalog, coordinator, provisioning and grant-allocation integration | `bash tests/etcd/run.sh` (pinned official etcd v3.6.17; D02 single-member mTLS + RBAC, then D03 authenticated three-member scenarios, then D04-P1 three-member provisioning acceptance, then D04-D writer-grant allocation; all four serial suites use native fixture assertions and Cargo exit status) |
+| Real etcd catalog, coordinator, provisioning, grant-allocation and D05-A enrolment integration | `bash tests/etcd/run.sh` (pinned official etcd v3.6.17; D02 single-member mTLS + RBAC, then D03 authenticated three-member scenarios, D04-P1 three-member provisioning, D04-D writer-grant allocation and D05-A enrolment/denial; all five serial suites use native fixture assertions, `tests/etcd/run-suite.py` ignored-test discovery that fails on a missing or zero-test target, and Cargo exit status) |
 | Combined D04-P2 authority initialization, D04-D cross-store grant allocation, D04-E owner installation and D04-I cross-component publication | `bash tests/distributed/run-publication.sh` (owned three-member etcd plus the existing owned-or-external pinned RustFS contract; serial `publication_etcd_rustfs`, D04-G2 and D04-I lib targets) |
 
 `cargo llvm-cov report` only reads existing profiles; build-only flags such as `--all-features` are invalid for it and are not passed. The coverage tool's normal file exclusions are retained; this policy adds no exclusion regex. `check_coverage.py` uses integer LLVM line counts, rejects zero denominators, duplicate or untracked package files, sibling prefixes and traversal, and requires covered `src/` rows. It aggregates Distributed by covered/total lines, not by averaging file percentages.
@@ -212,7 +206,7 @@ The combined runner remains the single `rustfs` CI invocation; D04-E adds no dup
 
 ## Milestones and preservation
 
-PRE-D04-TEST replaces the D02/D03 log-validation gates with direct Rust assertions. The existing CI job `etcd-catalog` invokes `bash tests/etcd/run.sh` for all four serial real suites (catalog, coordinator, provisioning, grant allocation) and propagates Cargo exit status. Use `bash tests/distributed/run.sh` locally when a complete ordinary-plus-real run without coverage is needed. For coverage, run the applicable ordinary package under `cargo llvm-cov` and run the real-etcd script separately; do not repeat an equivalent ordinary suite.
+PRE-D04-TEST replaces the D02/D03 log-validation gates with direct Rust assertions. The existing CI job `etcd-catalog` invokes `bash tests/etcd/run.sh` for all five serial real suites (catalog, coordinator, provisioning, grant allocation, D05-A enrolment) and propagates Cargo exit status. Each suite first lists its ignored tests and fails on a missing or zero-test target. Use `bash tests/distributed/run.sh` locally when a complete ordinary-plus-real run without coverage is needed. For coverage, run the applicable ordinary package under `cargo llvm-cov` and run the real-etcd script separately; do not repeat an equivalent ordinary suite.
 
 Full standard CI runs on a frozen release candidate and whenever owning safety plans require it (especially D04/D14/D15). D15 also requires real multi-node etcd/RustFS, correctness and failure matrices. The weekly schedule is regression surveillance, not release acceptance or a waiver. Explicit full comparative correctness, controlled real AWS and qualified performance evidence remain separately required where prescribed. Preserve all existing floors, provider qualification, adversarial oracles and historical results. No dependency or product behavior change is implied.
 
@@ -292,3 +286,17 @@ exercised etcd topology only. The deterministic model is a bounded supplement,
 not a proof about arbitrary S3 providers, multi-node RustFS, out-of-band
 rollback, D05 activation or D14 retention/GC/restore. Those residual risks keep
 their existing owners and gates, and D04 is not marked complete.
+
+
+## D05-A durable enrolment and sealed caller binding evidence
+
+D05-A adds only durable QENR v1 enrolment, the exclusive zero-counter bootstrap, permanent denial, exact historical observation and the guarded D05 registration mode. It adds no enrolment or publication RPC, host activation, transport dispatch or Core change. The production caller and historical-observation seams remain crate-internal; D05-E/E2 own transport wiring.
+
+| Evidence | Command |
+|---|---|
+| QENR codec, transaction-route, bootstrap/binding/replay/collision/capacity, denial, ambiguity, guarded-registration and fixed-read native cases | `cargo test --locked -p quervant-distributed --lib control::tests::enrollment -- --test-threads=1` |
+| Real authenticated three-member etcd bootstrap/binding/replay, RBAC isolation, collision/denial and guarded-registration cases | `bash tests/etcd/run.sh` (`enrollment_etcd` after the four existing suites) |
+| Classifier and runner routing | `python3 -m unittest discover -s tests/qa -p 'test_*.py'` |
+| Affected-package coverage | `cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85` |
+
+The real suite provisions Coordinator read/write only inside its own enrolment namespace and exact node point-read grants for that node's principal, leaf, node/incarnation, denial and the shared counter. Node writes, other-node reads, prefix listing, outsider access and Coordinator catalog/placement writes remain denied, and root independently confirms the durable image after denied writes. Normal lookup/replay reads exactly five enrolment point reads at one pinned revision and never scans history; only exclusive bootstrap performs its limit-one prefix probe. At-capacity replay is exercised with an injected canonical counter in a disposable model fixture and is explicitly a capacity-path test, not evidence of 65,536 historical insertions. A submitted outcome is reconciled with a fresh exact observation; a proven durable binding does not imply current admission, and an unapplied/uncertain attempt remains `AmbiguousWrite` rather than being retried blindly.
