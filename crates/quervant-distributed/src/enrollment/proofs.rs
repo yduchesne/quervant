@@ -97,6 +97,7 @@ impl EnrollmentProofSet {
     }
 
     /// The exact admitted anchor revision the proofs were read at.
+    #[allow(dead_code)]
     pub(crate) const fn anchor(&self) -> i64 {
         self.anchor
     }

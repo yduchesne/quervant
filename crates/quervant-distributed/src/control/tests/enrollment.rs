@@ -98,6 +98,61 @@ async fn issue_caller(
         .await
 }
 
+/// A control fixture with one BOTH-role node and one managed index whose
+/// shard has a canonical writer assignment. This gives reserved D05 desired
+/// transactions at least one real assigned participant.
+async fn d05_control_cluster() -> (
+    Arc<Mutex<Model>>,
+    FakeConnector,
+    CoordinatorDriver<FakeConnector>,
+) {
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    bootstrap(&connector).await;
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    assert!(matches!(
+        coord.tick().await.unwrap(),
+        CoordinatorTick::Acquired { .. }
+    ));
+    assert_eq!(
+        coord
+            .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+            .await
+            .unwrap(),
+        ChangeOutcome::Changed
+    );
+    assert_eq!(
+        coord.manage_index(id1(), policy()).await.unwrap(),
+        ChangeOutcome::Changed
+    );
+    let mut node = NodeDriver::new(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::BOTH),
+    );
+    node.tick().await.unwrap();
+    for _ in 0..4 {
+        if matches!(coord.tick().await.unwrap(), CoordinatorTick::Changed { .. }) {
+            break;
+        }
+    }
+    assert!(
+        read_view(&connector).await.managed()[0].shards()[0]
+            .writer()
+            .is_some(),
+        "the fixture must have a canonical writer assignment"
+    );
+    (model, connector, coord)
+}
+
+/// Build the canonical admitted successor of the current desired state.
+fn d05_next_state(snapshot: &crate::control::store::Snapshot) -> StateRecord {
+    let mut next = snapshot.state.clone();
+    next.state_rev = snapshot.state.next_state_revision().unwrap().get();
+    next.last_writing_term = snapshot.term.term;
+    next
+}
+
 async fn configured_node(
     _connector: &FakeConnector,
     coord: &mut CoordinatorDriver<FakeConnector>,
@@ -1532,36 +1587,15 @@ async fn a07_compacted_snapshot_and_historical_read_only() {
 }
 
 #[tokio::test]
-async fn d05_grant_and_desired_variants_require_anchor_bound_participant_proofs() {
-    let (_model, connector, mut coord) = elected_cluster().await;
-    configured_node(&connector, &mut coord, 1).await;
-    let _node = registered_node(&connector, 1).await;
+async fn d05_desired_requires_complete_anchor_bound_fences() {
+    let (_model, connector, mut coord) = d05_control_cluster().await;
     let (config, _binding) = config_one(1, 1, "node-1", b"leaf-1");
     coord.bootstrap_enrollment(&config).await.unwrap();
     let node = NodeId::new(1).unwrap();
     let incarnation = Incarnation::new(1).unwrap();
+    coord.enroll_node(&config, node, incarnation).await.unwrap();
 
     let mut raw = store(&connector).await;
-    let snapshot = raw.snapshot(deadline(), None, None).await.unwrap();
-
-    // Pre-fix negative control: both reserved variants previously accepted a
-    // participant that had never been bootstrapped or bound.
-    assert_eq!(
-        crate::enrollment::EnrollmentProofSet::prove(
-            &mut raw,
-            deadline(),
-            &config,
-            &snapshot,
-            &[(node, incarnation)],
-        )
-        .await
-        .unwrap_err(),
-        ControlError::NotFound
-    );
-    let txns = enrollment_txns(&connector);
-    assert_eq!(enrollment_txns(&connector), txns, "no proof, no write");
-
-    coord.enroll_node(&config, node, incarnation).await.unwrap();
     let snapshot = raw.snapshot(deadline(), None, None).await.unwrap();
     let proof = crate::enrollment::EnrollmentProofSet::prove(
         &mut raw,
@@ -1573,119 +1607,102 @@ async fn d05_grant_and_desired_variants_require_anchor_bound_participant_proofs(
     .await
     .unwrap();
     assert_eq!(proof.bindings().len(), 1);
-    assert_eq!(proof.bindings()[0].node(), node);
 
-    let denied = revoked_key(cid(), proof.bindings()[0].principal_bytes());
-    let mut grant_compares = snapshot.provisioning_guards().unwrap();
-    let obs = snapshot.nodes.get(&node).unwrap();
-    for pair in [
-        obs.epoch_pair.as_ref().unwrap(),
-        obs.live_pair.as_ref().unwrap(),
-    ] {
-        grant_compares.push(ControlCompare::ModRevisionEq(
-            pair.key.clone(),
-            pair.mod_revision,
-        ));
-        grant_compares.push(ControlCompare::ValueEq(
-            pair.key.clone(),
-            pair.value.clone(),
-        ));
-    }
-    grant_compares.push(ControlCompare::LeaseEq(
-        obs.live_pair.as_ref().unwrap().key.clone(),
-        obs.live_pair.as_ref().unwrap().lease,
-    ));
-    grant_compares.push(ControlCompare::VersionEq(denied.clone(), 0));
-    let mut desired_compares = snapshot.desired_guards().unwrap();
-    desired_compares.push(ControlCompare::VersionEq(denied.clone(), 0));
-
-    let desired = EnrollmentTxn {
-        kind: EnrollmentKind::D05Desired {
-            participants: proof.clone(),
-        },
-        cluster: cid(),
-        native: NATIVE,
-        compares: desired_compares.clone(),
-        writes: vec![ControlWrite::Put {
-            key: state_key(),
-            value: snapshot.state_pair.value.clone(),
-            lease: None,
-        }],
-    };
+    let next = d05_next_state(&snapshot);
+    let desired = raw.d05_desired(&snapshot, proof.clone(), &next).unwrap();
     desired.validate().unwrap();
+    assert_eq!(desired.proof_anchor(), Some(snapshot.revision));
+    assert_eq!(desired.writes.len(), 1);
+    let ControlWrite::Put {
+        key, value, lease, ..
+    } = &desired.writes[0]
+    else {
+        panic!("desired write must be an unleased put");
+    };
+    assert_eq!(*key, state_key());
+    assert!(lease.is_none());
+    assert_eq!(
+        *value,
+        crate::control::codec::encode_state(cid().as_bytes(), NATIVE, &next)
+    );
+    let denied = revoked_key(cid(), proof.bindings()[0].principal_bytes());
+    assert!(
+        desired
+            .compares
+            .iter()
+            .any(|compare| compare.key() == denied
+                && matches!(compare, ControlCompare::VersionEq(_, 0))),
+        "each proven participant has exactly one denial-absence guard"
+    );
 
-    let shard = RoutingTopology::new(1)
-        .unwrap()
-        .shard(cid(), id1(), 0)
+    // Every complete compare key group is required. Removing a whole group
+    // fails production validation before any backend submission.
+    let mut keys: Vec<Vec<u8>> = Vec::new();
+    for compare in &desired.compares {
+        if !keys.iter().any(|key| key == compare.key()) {
+            keys.push(compare.key().to_vec());
+        }
+    }
+    for key in &keys {
+        let mut omitted = desired.clone();
+        omitted
+            .compares
+            .retain(|compare| compare.key() != key.as_slice());
+        assert_eq!(
+            omitted.validate(),
+            Err(ControlError::CorruptMetadata),
+            "removing every compare for {key:?} must fail"
+        );
+        let before = enrollment_txns(&connector);
+        let mut submit = store(&connector).await;
+        assert_eq!(
+            submit
+                .submit_enrollment(deadline(), omitted, snapshot.revision)
+                .await,
+            Err(ControlError::CorruptMetadata)
+        );
+        assert_eq!(enrollment_txns(&connector), before, "no backend submission");
+    }
+
+    // A changed expected value is not accepted merely because the key exists.
+    let mut altered = desired.clone();
+    let value_compare = altered
+        .compares
+        .iter_mut()
+        .find(|compare| matches!(compare, ControlCompare::ValueEq(..)))
         .unwrap();
-    let grant = EnrollmentTxn {
-        kind: EnrollmentKind::D05Grant {
-            shard,
-            participants: proof.clone(),
-        },
-        cluster: cid(),
-        native: NATIVE,
-        compares: grant_compares.clone(),
-        writes: vec![ControlWrite::Put {
-            key: crate::catalog::store::grant_key(shard),
-            value: vec![1],
-            lease: None,
-        }],
-    };
-    grant.validate().unwrap();
-
-    // Removing the exact denial-absence guard makes both variants invalid.
-    let without_denial: Vec<ControlCompare> = desired_compares
-        .iter()
-        .filter(|compare| compare_key(compare) != denied)
-        .cloned()
-        .collect();
-    let invalid_desired = EnrollmentTxn {
-        kind: EnrollmentKind::D05Desired {
-            participants: proof.clone(),
-        },
-        cluster: cid(),
-        native: NATIVE,
-        compares: without_denial.clone(),
-        writes: vec![ControlWrite::Put {
-            key: state_key(),
-            value: snapshot.state_pair.value.clone(),
-            lease: None,
-        }],
-    };
+    if let ControlCompare::ValueEq(_, value) = value_compare {
+        value.push(0x7f);
+    }
+    assert_eq!(altered.validate(), Err(ControlError::CorruptMetadata));
+    let mut altered_denial = desired.clone();
+    let denial_compare = altered_denial
+        .compares
+        .iter_mut()
+        .find(|compare| compare.key() == denied)
+        .unwrap();
+    if let ControlCompare::VersionEq(_, expected) = denial_compare {
+        *expected = 1;
+    }
     assert_eq!(
-        invalid_desired.validate(),
+        altered_denial.validate(),
         Err(ControlError::CorruptMetadata)
     );
-    let invalid_grant = EnrollmentTxn {
-        kind: EnrollmentKind::D05Grant {
-            shard,
-            participants: proof.clone(),
-        },
-        cluster: cid(),
-        native: NATIVE,
-        compares: without_denial,
-        writes: vec![ControlWrite::Put {
-            key: crate::catalog::store::grant_key(shard),
-            value: vec![1],
-            lease: None,
-        }],
-    };
-    assert_eq!(invalid_grant.validate(), Err(ControlError::CorruptMetadata));
 
-    // A proof from another logical/native cluster is rejected at validation.
+    // A foreign logical/native proof is rejected at validation.
+    let foreign = proof.clone();
     assert_eq!(
-        proof.validate(ClusterId::from_bytes([0x22; 16]).unwrap(), NATIVE),
+        foreign.validate(ClusterId::from_bytes([0x22; 16]).unwrap(), NATIVE),
         Err(ControlError::CorruptMetadata)
     );
     assert_eq!(
-        proof.validate(cid(), NATIVE ^ 1),
+        foreign.validate(cid(), NATIVE ^ 1),
         Err(ControlError::CorruptMetadata)
     );
 
     // A proof bound to an older anchor is rejected before backend submission.
-    let mut submit_store = store(&connector).await;
     let before = enrollment_txns(&connector);
+    let mut submit_store = store(&connector).await;
     assert_eq!(
         submit_store
             .submit_enrollment(deadline(), desired, snapshot.revision + 1)
@@ -2164,6 +2181,97 @@ async fn a03_last_bound_caller_requires_an_owned_coordinator_proof() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn f1_held_qenr_read_cannot_outlive_the_owner_proof_at_issuance() {
+    let (_model, connector, mut coord) = elected_cluster().await;
+    configured_node(&connector, &mut coord, 1).await;
+    let _node = registered_node(&connector, 1).await;
+    let (config, binding) = config_one(1, 1, "node-1", b"leaf-1");
+    coord.bootstrap_enrollment(&config).await.unwrap();
+    let node = NodeId::new(1).unwrap();
+    let incarnation = Incarnation::new(1).unwrap();
+    coord.enroll_node(&config, node, incarnation).await.unwrap();
+    let authority = EnrollmentAuthority::new(&config);
+    let peer = authenticated(&binding, b"leaf-1");
+
+    // The owner proof is capped by the original lease (12s). The caller's
+    // independently supplied deadline remains open beyond that point.
+    let caller_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let (mut read_store, proof) = coord.owned_proof(caller_deadline).await.unwrap();
+    let anchor = proof.snapshot().revision;
+    let read_at = tokio::time::Instant::now() + Duration::from_secs(13);
+    connector.script().push(
+        ScriptInvocation::Range(RangeSpec::exact(count_key(cid()), Some(anchor))),
+        ScriptAction::Delay(read_at, Box::new(ScriptAction::Delegate)),
+    );
+
+    let before = exact_enrollment_reads(&connector);
+    let mut future = Box::pin(authority.current_caller(
+        &peer,
+        &mut read_store,
+        &proof,
+        tokio::time::Instant::now() + Duration::from_secs(20),
+    ));
+    tokio::select! {
+        _ = tokio::task::yield_now() => {}
+        result = &mut future => panic!("caller issuance completed before the held read: {result:?}"),
+    }
+    assert_eq!(
+        exact_enrollment_reads(&connector) - before,
+        1,
+        "the held read reached the exact count key after the first proof check"
+    );
+
+    // Advance past only the owner proof deadline. The read must be capped by
+    // the proof and never complete against the open caller deadline.
+    tokio::time::advance(Duration::from_secs(13)).await;
+    assert_eq!(
+        future.await.unwrap_err(),
+        EnrollmentError::Control(ControlError::Deadline)
+    );
+    assert_eq!(
+        exact_enrollment_reads(&connector) - before,
+        1,
+        "no later QENR read is issued after the owner proof expires"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn f1_expired_owner_proof_performs_no_qenr_reads() {
+    let (_model, connector, mut coord) = elected_cluster().await;
+    configured_node(&connector, &mut coord, 1).await;
+    let _node = registered_node(&connector, 1).await;
+    let (config, binding) = config_one(1, 1, "node-1", b"leaf-1");
+    coord.bootstrap_enrollment(&config).await.unwrap();
+    let node = NodeId::new(1).unwrap();
+    let incarnation = Incarnation::new(1).unwrap();
+    coord.enroll_node(&config, node, incarnation).await.unwrap();
+    let authority = EnrollmentAuthority::new(&config);
+    let peer = authenticated(&binding, b"leaf-1");
+
+    let caller_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let (mut read_store, proof) = coord.owned_proof(caller_deadline).await.unwrap();
+    tokio::time::advance(Duration::from_secs(13)).await;
+    let before = exact_enrollment_reads(&connector);
+    assert_eq!(
+        authority
+            .current_caller(
+                &peer,
+                &mut read_store,
+                &proof,
+                tokio::time::Instant::now() + Duration::from_secs(20),
+            )
+            .await
+            .unwrap_err(),
+        EnrollmentError::Control(ControlError::NotLeader)
+    );
+    assert_eq!(
+        exact_enrollment_reads(&connector),
+        before,
+        "an already expired owner proof performs no QENR read"
+    );
+}
+
 #[tokio::test]
 async fn d05_participant_proofs_reject_partial_mismatch_and_revocation() {
     let (model, connector, mut coord) = elected_cluster().await;
@@ -2307,95 +2415,73 @@ async fn a11_participant_proofs_share_one_count_read_at_p16() {
     );
     assert_eq!(prefix_scans(&connector), scans_before, "no prefix scan");
 
-    let mut compares = snapshot.desired_guards().unwrap();
-    for binding in proof.bindings() {
-        compares.push(ControlCompare::VersionEq(
-            revoked_key(cid(), binding.principal_bytes()),
-            0,
-        ));
-    }
-    assert!(compares.len() <= MAX_CONTROL_COMPARES);
-    let desired = EnrollmentTxn {
-        kind: EnrollmentKind::D05Desired {
-            participants: proof.clone(),
-        },
-        cluster: cid(),
-        native: NATIVE,
-        compares,
-        writes: vec![ControlWrite::Put {
-            key: state_key(),
-            value: snapshot.state_pair.value.clone(),
-            lease: None,
-        }],
-    };
+    // A P=16 desired successor with one assigned reader per managed index.
+    let mut next = d05_next_state(&snapshot);
+    let rev = AssignmentRevision::new(next.state_rev).unwrap();
+    next.managed = (1..=16u64)
+        .map(|node| ManagedRecord {
+            index_id: IndexId::new(node).unwrap(),
+            schema_version: SchemaVersion::INITIAL,
+            schema_sha: [node as u8; 32],
+            shard_count: 1,
+            routing_hash: 1,
+            routing_version: 1,
+            policy: policy_one(),
+            shards: vec![ShardRecord {
+                shard_number: 0,
+                writer: None,
+                readers: vec![ReaderRecord {
+                    node_id: NodeId::new(node).unwrap(),
+                    incarnation: Incarnation::new(1).unwrap(),
+                    assignment_rev: rev,
+                    mode: ReaderMode::Assign,
+                }],
+            }],
+        })
+        .collect();
+    let desired = raw.d05_desired(&snapshot, proof.clone(), &next).unwrap();
     desired.validate().unwrap();
+    assert!(desired.compares.len() <= MAX_CONTROL_COMPARES);
+    for binding in proof.bindings() {
+        let key = revoked_key(cid(), binding.principal_bytes());
+        assert_eq!(
+            desired
+                .compares
+                .iter()
+                .filter(|compare| compare.key() == key)
+                .count(),
+            1,
+            "one denial-absence guard per participant"
+        );
+    }
 
-    // The grant ceiling is not raised: a shape that adds per-participant
-    // epoch/live guards is rejected rather than dropping a guard.
-    let mut oversized = snapshot.provisioning_guards().unwrap();
-    for binding in proof.bindings() {
-        let obs = snapshot.nodes.get(&binding.node()).unwrap();
-        for pair in [
-            obs.epoch_pair.as_ref().unwrap(),
-            obs.live_pair.as_ref().unwrap(),
-        ] {
-            oversized.push(ControlCompare::ModRevisionEq(
-                pair.key.clone(),
-                pair.mod_revision,
-            ));
-            oversized.push(ControlCompare::ValueEq(
-                pair.key.clone(),
-                pair.value.clone(),
-            ));
-        }
-        oversized.push(ControlCompare::LeaseEq(
-            obs.live_pair.as_ref().unwrap().key.clone(),
-            obs.live_pair.as_ref().unwrap().lease,
-        ));
-    }
-    for binding in proof.bindings() {
-        oversized.push(ControlCompare::VersionEq(
-            revoked_key(cid(), binding.principal_bytes()),
-            0,
-        ));
-    }
-    assert!(oversized.len() > 32);
-    let shard = RoutingTopology::new(1)
-        .unwrap()
-        .shard(cid(), id1(), 0)
-        .unwrap();
-    let too_large = EnrollmentTxn {
-        kind: EnrollmentKind::D05Grant {
-            shard,
-            participants: proof.clone(),
-        },
-        cluster: cid(),
-        native: NATIVE,
-        compares: oversized,
-        writes: vec![ControlWrite::Put {
-            key: crate::catalog::store::grant_key(shard),
-            value: vec![1],
-            lease: None,
-        }],
-    };
+    // Removing any one participant's denial guard is rejected even though the
+    // other participants remain proven.
+    let mut omitted = desired.clone();
+    let missing = revoked_key(cid(), proof.bindings()[0].principal_bytes());
+    omitted
+        .compares
+        .retain(|compare| compare.key() != missing.as_slice());
+    assert_eq!(omitted.validate(), Err(ControlError::CorruptMetadata));
+
+    // An unrelated proof binding that is not assigned in the successor state
+    // cannot be substituted for the canonical participant set.
+    let mut foreign_state = next.clone();
+    foreign_state.managed.pop();
     assert_eq!(
-        too_large.validate(),
-        Err(ControlError::CorruptMetadata),
-        "the grant compare ceiling is enforced, not weakened"
+        raw.d05_desired(&snapshot, proof, &foreign_state),
+        Err(ControlError::CorruptMetadata)
     );
 }
 
 #[tokio::test]
 async fn d05_denial_racing_after_proof_conflicts_without_state_write() {
-    let (model, connector, mut coord) = elected_cluster().await;
-    configured_node(&connector, &mut coord, 1).await;
-    let _node = registered_node(&connector, 1).await;
+    let (model, connector, mut coord) = d05_control_cluster().await;
     let (config, _) = config_one(1, 1, "node-1", b"leaf-1");
     coord.bootstrap_enrollment(&config).await.unwrap();
     let node = NodeId::new(1).unwrap();
     let incarnation = Incarnation::new(1).unwrap();
     coord.enroll_node(&config, node, incarnation).await.unwrap();
-    let expected = binding_value(1, 1, "node-1", b"leaf-1");
     let mut raw = store(&connector).await;
     let snapshot = raw.snapshot(deadline(), None, None).await.unwrap();
     let proof = crate::enrollment::EnrollmentProofSet::prove(
@@ -2407,35 +2493,29 @@ async fn d05_denial_racing_after_proof_conflicts_without_state_write() {
     )
     .await
     .unwrap();
+    let expected = proof.bindings()[0].clone();
     let denied = revoked_key(cid(), expected.principal_bytes());
-    let mut compares = snapshot.desired_guards().unwrap();
-    compares.push(ControlCompare::VersionEq(denied.clone(), 0));
-    let txn = EnrollmentTxn {
-        kind: EnrollmentKind::D05Desired {
-            participants: proof,
-        },
-        cluster: cid(),
-        native: NATIVE,
-        compares,
-        writes: vec![ControlWrite::Put {
-            key: state_key(),
-            value: snapshot.state_pair.value.clone(),
-            lease: None,
-        }],
-    };
+    let next = d05_next_state(&snapshot);
+    let txn = raw.d05_desired(&snapshot, proof, &next).unwrap();
     txn.validate().unwrap();
     let pre_state = value_of(&model, &state_key());
     let denial_value = encode_denial(&expected).unwrap();
+    let denied_for_script = denied.clone();
     connector.script().push(
         ScriptInvocation::AnyEnrollmentTxn,
         ScriptAction::BeforeTxn(Box::new(move |model| {
-            model.put_at(model.revision + 1, denied.clone(), denial_value.clone(), 0);
+            model.put_at(
+                model.revision + 1,
+                denied_for_script.clone(),
+                denial_value.clone(),
+                0,
+            );
         })),
     );
     let mut submit_store = store(&connector).await;
     assert_eq!(
         submit_store
-            .submit_enrollment(deadline(), txn, snapshot.revision)
+            .submit_enrollment(deadline(), txn.clone(), snapshot.revision)
             .await
             .unwrap(),
         CommitOutcome::Conflict
@@ -2444,6 +2524,34 @@ async fn d05_denial_racing_after_proof_conflicts_without_state_write() {
     assert_eq!(
         value_of(&model, &revoked_key(cid(), expected.principal_bytes())),
         Some(encode_denial(&expected).unwrap())
+    );
+
+    // Causal control: the same writes without the exact denial guard would
+    // have committed, so the conflict is caused by the fence, not an earlier
+    // rejection. The competing denial remains as the only product change.
+    let omitted: Vec<ControlCompare> = txn
+        .compares
+        .iter()
+        .filter(|compare| compare.key() != denied.as_slice())
+        .cloned()
+        .collect();
+    let mut disposable = model.lock().unwrap().clone();
+    let raw_txn = ControlTxn {
+        compares: omitted,
+        writes: txn.writes.clone(),
+    };
+    assert!(
+        disposable.txn(&raw_txn).unwrap().succeeded,
+        "omitting the denial guard must let the raw transaction commit"
+    );
+    let mut omitted_spec = txn;
+    omitted_spec
+        .compares
+        .retain(|compare| compare.key() != denied.as_slice());
+    assert_eq!(
+        omitted_spec.validate(),
+        Err(ControlError::CorruptMetadata),
+        "production validation must reject the guard-omitted shape"
     );
 }
 

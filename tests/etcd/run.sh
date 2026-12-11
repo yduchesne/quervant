@@ -81,6 +81,10 @@ main() {
   python3 tests/etcd/run-suite.py --lib \
     --filter control::tests::enrollment_real::enrollment_applied_ack_loss_conflict_and_failover_on_real_etcd
 
+  echo "== Real etcd D05 reserved desired/grant fence test =="
+  python3 tests/etcd/run-suite.py --lib \
+    --filter control::tests::enrollment_real::enrollment_reserved_desired_and_grant_fences_on_real_etcd
+
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

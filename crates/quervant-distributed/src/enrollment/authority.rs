@@ -79,10 +79,11 @@ impl<'a> EnrollmentAuthority<'a> {
         deadline: tokio::time::Instant,
     ) -> Result<PublicationCaller, EnrollmentError> {
         proof.check().map_err(map_control)?;
+        let read_deadline = proof.read_deadline(deadline).map_err(map_control)?;
         let peer = self.peer(authenticated)?;
         let observation = current_observation(
             store,
-            deadline,
+            read_deadline,
             self.config,
             peer.node(),
             peer.incarnation(),
@@ -103,6 +104,11 @@ impl<'a> EnrollmentAuthority<'a> {
             binding.incarnation(),
         )
         .map_err(|_| EnrollmentError::Corrupt)?;
+        // The original owner's proof must still be live at the instant the
+        // sealed caller is issued; the exact tuple and membership reads are
+        // not a substitute for that ownership check.
+        crate::control::backend::check_deadline(read_deadline).map_err(map_control)?;
+        proof.check().map_err(map_control)?;
         PublicationCaller::node(authenticated.principal(), &enrollment).map_err(map_caller)
     }
 

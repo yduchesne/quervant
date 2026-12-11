@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::catalog::codec::GrantAllocation;
 use crate::catalog::kv::{KvPair, RangeReply, RangeSpec, TxnReply};
 use crate::catalog::store::{AllocationContext, Catalog, ControlCatalogGuard, ProvisioningCommit};
 pub(crate) use crate::catalog::store::{BeginDecision, FinishDecision, ProgressDecision};
@@ -16,8 +17,8 @@ use crate::catalog::{
 
 use super::backend::{
     CATALOG_META_KEY, CONTROL_PREFIX, ControlBackend, ControlCompare, ControlTxn, ControlWrite,
-    EnrollmentTxn, GrantTxn, ProvisioningKind, ProvisioningTxn, RecoveryTxn, epoch_key, leader_key,
-    live_key, map_range_failure, state_key, term_key,
+    EnrollmentKind, EnrollmentTxn, GrantTxn, ProvisioningKind, ProvisioningTxn, RecoveryTxn,
+    epoch_key, leader_key, live_key, map_range_failure, state_key, term_key,
 };
 use super::codec;
 use super::types::{
@@ -26,6 +27,7 @@ use super::types::{
     ObservedReader, ReaderMode, ReaderPlacementView, ReaderReport, ShardPlacementView, StateRecord,
     TermRecord, VERSION_CAP,
 };
+use crate::enrollment::{EnrollmentProofSet, revoked_key};
 
 /// The observed state of one node's durable epoch/live records.
 #[derive(Clone, Debug)]
@@ -440,6 +442,377 @@ impl Snapshot {
             compares.push(ControlCompare::VersionEq(live_key(*node), 0));
         }
         Ok(compares)
+    }
+}
+
+/// One operation-scoped D05 fence witness over a trusted pinned snapshot.
+///
+/// The witness is built only by [`Store`] from a pinned [`Snapshot`] and the
+/// anchor-bound [`EnrollmentProofSet`]. It retains the complete ordered compare
+/// vector, the exact write(s) and the proven participant set so the transaction
+/// validator can require byte-for-byte equality rather than mere key presence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct D05Fence {
+    cluster: ClusterId,
+    native: u64,
+    anchor: i64,
+    grant_shard: Option<LogicalShardId>,
+    participants: EnrollmentProofSet,
+    compares: Vec<ControlCompare>,
+    writes: Vec<ControlWrite>,
+}
+
+impl D05Fence {
+    /// The exact anchor revision at which the proof and fences were observed.
+    pub(crate) const fn anchor(&self) -> i64 {
+        self.anchor
+    }
+
+    /// The exact proven participant bindings.
+    pub(crate) fn participants(&self) -> &EnrollmentProofSet {
+        &self.participants
+    }
+
+    /// Require the submitted transaction to equal this witness exactly.
+    pub(crate) fn validate(
+        &self,
+        cluster: ClusterId,
+        native: u64,
+        grant_shard: Option<LogicalShardId>,
+        compares: &[ControlCompare],
+        writes: &[ControlWrite],
+    ) -> ControlResult<()> {
+        if self.cluster != cluster
+            || self.native != native
+            || self.native == 0
+            || self.anchor <= 0
+            || self.grant_shard != grant_shard
+            || self.compares != compares
+            || self.writes != writes
+        {
+            return Err(ControlError::CorruptMetadata);
+        }
+        self.participants.validate(self.cluster, self.native)
+    }
+}
+
+#[allow(dead_code)]
+fn d05_participant_key(participants: &EnrollmentProofSet, cluster: ClusterId) -> Vec<Vec<u8>> {
+    participants
+        .bindings()
+        .iter()
+        .map(|binding| revoked_key(cluster, binding.principal_bytes()))
+        .collect()
+}
+
+#[allow(dead_code)]
+fn d05_participants_match(proof: &EnrollmentProofSet, expected: &[(NodeId, Incarnation)]) -> bool {
+    let mut actual: Vec<(NodeId, Incarnation)> = proof
+        .bindings()
+        .iter()
+        .map(|binding| (binding.node(), binding.incarnation()))
+        .collect();
+    actual.sort_unstable();
+    actual.dedup();
+    let mut expected = expected.to_vec();
+    expected.sort_unstable();
+    expected.dedup();
+    actual == expected
+}
+
+#[allow(dead_code)]
+fn d05_assigned_participants(state: &StateRecord) -> Vec<(NodeId, Incarnation)> {
+    let mut participants = Vec::new();
+    for managed in &state.managed {
+        for shard in &managed.shards {
+            if let Some(writer) = shard.writer {
+                participants.push((writer.node_id, writer.incarnation));
+            }
+            for reader in &shard.readers {
+                participants.push((reader.node_id, reader.incarnation));
+            }
+        }
+    }
+    participants.sort_unstable();
+    participants.dedup();
+    participants
+}
+
+#[allow(dead_code)]
+fn d05_proof_at(
+    cluster: ClusterId,
+    native: u64,
+    anchor: i64,
+    proof: &EnrollmentProofSet,
+) -> ControlResult<()> {
+    proof.validate(cluster, native)?;
+    if proof.anchor() != anchor {
+        return Err(ControlError::CorruptMetadata);
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
+fn d05_append_denials(
+    compares: &mut Vec<ControlCompare>,
+    cluster: ClusterId,
+    participants: &EnrollmentProofSet,
+) -> ControlResult<()> {
+    for key in d05_participant_key(participants, cluster) {
+        if compares.iter().any(|compare| compare.key() == key) {
+            return Err(ControlError::CorruptMetadata);
+        }
+        compares.push(ControlCompare::VersionEq(key, 0));
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
+fn d05_encode_state(
+    cluster: ClusterId,
+    native: u64,
+    state: &StateRecord,
+) -> ControlResult<Vec<u8>> {
+    codec::validate_state_structure(state)?;
+    let bytes = codec::encode_state(cluster.as_bytes(), native, state);
+    if bytes.len() > super::types::MAX_FRAME_BYTES {
+        return Err(ControlError::CorruptMetadata);
+    }
+    Ok(bytes)
+}
+
+#[allow(dead_code)]
+fn d05_expected_epoch(context: &AllocationContext) -> ControlResult<u64> {
+    match context.allocation.highest_epoch {
+        None => Ok(1),
+        Some(high) => {
+            let next = high.checked_add(1).ok_or(ControlError::LimitExceeded)?;
+            if next > VERSION_CAP {
+                return Err(ControlError::LimitExceeded);
+            }
+            Ok(next)
+        }
+    }
+}
+
+impl<B: ControlBackend> Store<B> {
+    /// Build a complete, same-anchor D05 desired-state fence.
+    ///
+    /// The proposed state must be the one admitted successor of the pinned
+    /// state and its exact assigned node/incarnation set must equal the proven
+    /// participant set. The complete ordered desired guard vector is retained
+    /// together with one denial-absence compare per participant.
+    #[allow(dead_code)]
+    pub(crate) fn d05_desired(
+        &self,
+        snapshot: &Snapshot,
+        participants: EnrollmentProofSet,
+        next: &StateRecord,
+    ) -> ControlResult<EnrollmentTxn> {
+        let cluster = self.cluster_id;
+        let native = self.native;
+        if snapshot.cluster_id != cluster {
+            return Err(ControlError::WrongCluster);
+        }
+        let anchor = snapshot.revision;
+        d05_proof_at(cluster, native, anchor, &participants)?;
+        let expected = d05_assigned_participants(next);
+        if expected.is_empty() || !d05_participants_match(&participants, &expected) {
+            return Err(ControlError::CorruptMetadata);
+        }
+        if next.state_rev != snapshot.state.next_state_revision()?.get()
+            || next.last_writing_term != snapshot.term.term
+        {
+            return Err(ControlError::CorruptMetadata);
+        }
+        let value = d05_encode_state(cluster, native, next)?;
+        let mut compares = snapshot.desired_guards()?;
+        d05_append_denials(&mut compares, cluster, &participants)?;
+        let writes = vec![ControlWrite::Put {
+            key: state_key(),
+            value,
+            lease: None,
+        }];
+        let fence = D05Fence {
+            cluster,
+            native,
+            anchor,
+            grant_shard: None,
+            participants,
+            compares,
+            writes,
+        };
+        let compares = fence.compares.clone();
+        let writes = fence.writes.clone();
+        Ok(EnrollmentTxn {
+            kind: EnrollmentKind::D05Desired { fence },
+            cluster,
+            native,
+            compares,
+            writes,
+        })
+    }
+
+    /// Build a complete, same-anchor D05 writer-grant fence.
+    ///
+    /// The target writer comes from the pinned D03 desired assignment and must
+    /// be the sole proven participant. The proposed allocation must be the one
+    /// checked successor for that exact writer and frozen catalog binding. The
+    /// existing allocation context is read at the same pinned anchor and its
+    /// canonical provisioning, grant and recovery domains are retained as exact
+    /// guards, together with the target writer epoch/live and live lease.
+    #[allow(dead_code)]
+    pub(crate) async fn d05_grant(
+        &mut self,
+        deadline: tokio::time::Instant,
+        snapshot: &Snapshot,
+        participants: EnrollmentProofSet,
+        shard: LogicalShardId,
+        proposed: &GrantAllocation,
+    ) -> ControlResult<EnrollmentTxn> {
+        let cluster = self.cluster_id;
+        let native = self.native;
+        if snapshot.cluster_id != cluster {
+            return Err(ControlError::WrongCluster);
+        }
+        if shard.cluster() != cluster {
+            return Err(ControlError::WrongCluster);
+        }
+        let anchor = snapshot.revision;
+        d05_proof_at(cluster, native, anchor, &participants)?;
+
+        let managed = snapshot
+            .state
+            .managed(shard.index())
+            .ok_or(ControlError::StaleAssignment)?;
+        if !snapshot.catalog_current(managed) {
+            return Err(ControlError::StaleAssignment);
+        }
+        let shard_record = managed
+            .shards
+            .iter()
+            .find(|record| record.shard_number == shard.shard())
+            .ok_or(ControlError::StaleAssignment)?;
+        let writer = shard_record.writer.ok_or(ControlError::StaleAssignment)?;
+        if !snapshot.eligible(writer.node_id, true)
+            || snapshot.epoch(writer.node_id) != Some(writer.incarnation)
+        {
+            return Err(ControlError::StaleAssignment);
+        }
+        let live = snapshot
+            .live(writer.node_id)
+            .ok_or(ControlError::StaleAssignment)?;
+        if live.incarnation != writer.incarnation
+            || participants.bindings().len() != 1
+            || participants.bindings()[0].node() != writer.node_id
+            || participants.bindings()[0].incarnation() != writer.incarnation
+        {
+            return Err(ControlError::StaleAssignment);
+        }
+
+        let context = self.allocation_context(deadline, snapshot, shard).await?;
+        if context.provisioning_pair.key != crate::catalog::store::provisioning_key(shard.index())
+            || context.allocation_pair.key != crate::catalog::store::grant_key(shard)
+            || context.recovery_pair.key != crate::catalog::store::recovery_key(shard)
+            || context.allocation.cluster_id != cluster
+            || context.allocation.index_id != shard.index()
+            || context.allocation.shard != shard.shard()
+            || context.recovery.cluster_id != cluster
+            || context.recovery.index_id != shard.index()
+            || context.recovery.shard != shard.shard()
+            || context
+                .binding
+                .shard(cluster, shard.shard())
+                .map_err(|_| ControlError::CorruptMetadata)?
+                != shard
+            || proposed.cluster_id != cluster
+            || proposed.index_id != shard.index()
+            || proposed.shard != shard.shard()
+            || proposed.recovery_generation != context.allocation.recovery_generation
+        {
+            return Err(ControlError::CorruptMetadata);
+        }
+        let expected_epoch = d05_expected_epoch(&context)?;
+        let Some(record) = proposed.grant else {
+            return Err(ControlError::CorruptMetadata);
+        };
+        let mut expected_grant_id = [0u8; 16];
+        expected_grant_id[..8].copy_from_slice(&proposed.recovery_generation.to_be_bytes());
+        expected_grant_id[8..].copy_from_slice(&expected_epoch.to_be_bytes());
+        if proposed.highest_epoch != Some(expected_epoch)
+            || record.grant_id != expected_grant_id
+            || record.node != writer.node_id.get()
+            || record.incarnation != writer.incarnation.get()
+            || record.assignment_revision != writer.assignment_rev.get()
+            || record.schema_version != context.binding.schema_version.get()
+            || record.schema_sha != context.binding.schema_sha
+            || record.routing_shard_count != context.binding.routing.shard_count()
+            || record.routing_hash_tag != context.binding.routing.hash_tag()
+            || record.routing_version != context.binding.routing.routing_version()
+        {
+            return Err(ControlError::CorruptMetadata);
+        }
+        let value = proposed.encode().map_err(|error| match error {
+            crate::catalog::CatalogError::LimitExceeded => ControlError::LimitExceeded,
+            _ => ControlError::CorruptMetadata,
+        })?;
+        let obs = snapshot
+            .nodes
+            .get(&writer.node_id)
+            .ok_or(ControlError::StaleAssignment)?;
+        let epoch_pair = obs
+            .epoch_pair
+            .as_ref()
+            .ok_or(ControlError::StaleAssignment)?;
+        let live_pair = obs
+            .live_pair
+            .as_ref()
+            .ok_or(ControlError::StaleAssignment)?;
+        let mut compares = snapshot.provisioning_guards()?;
+        for pair in [
+            &context.provisioning_pair,
+            epoch_pair,
+            live_pair,
+            &context.allocation_pair,
+            &context.recovery_pair,
+        ] {
+            compares.push(ControlCompare::ModRevisionEq(
+                pair.key.clone(),
+                pair.mod_revision,
+            ));
+            compares.push(ControlCompare::ValueEq(
+                pair.key.clone(),
+                pair.value.clone(),
+            ));
+        }
+        compares.push(ControlCompare::LeaseEq(
+            live_pair.key.clone(),
+            live_pair.lease,
+        ));
+        d05_append_denials(&mut compares, cluster, &participants)?;
+        let writes = vec![ControlWrite::Put {
+            key: crate::catalog::store::grant_key(shard),
+            value,
+            lease: None,
+        }];
+        let fence = D05Fence {
+            cluster,
+            native,
+            anchor,
+            grant_shard: Some(shard),
+            participants,
+            compares,
+            writes,
+        };
+        let compares = fence.compares.clone();
+        let writes = fence.writes.clone();
+        Ok(EnrollmentTxn {
+            kind: EnrollmentKind::D05Grant { shard, fence },
+            cluster,
+            native,
+            compares,
+            writes,
+        })
     }
 }
 
@@ -1147,6 +1520,9 @@ impl<B: ControlBackend> Store<B> {
         read_r: i64,
     ) -> ControlResult<CommitOutcome> {
         spec.validate()?;
+        if spec.cluster != self.cluster_id || spec.native != self.native {
+            return Err(ControlError::WrongCluster);
+        }
         if let Some(anchor) = spec.proof_anchor()
             && anchor != read_r
         {

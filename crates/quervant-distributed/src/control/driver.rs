@@ -1049,6 +1049,20 @@ impl CoordinatorProof {
         }
         Ok(())
     }
+
+    /// The exclusive deadline for reads made while holding this proof.
+    ///
+    /// It is the earliest of the caller's deadline, the proof's original
+    /// operation deadline and the original lease's `valid_until`, so a held
+    /// read can never outlive the ownership that authorized it. An already
+    /// expired proof is rejected before any remote read is attempted.
+    pub(crate) fn read_deadline(&self, caller_deadline: Instant) -> ControlResult<Instant> {
+        let deadline = bounded(bounded(caller_deadline, self.deadline), self.valid_until);
+        if Instant::now() >= deadline {
+            return Err(ControlError::NotLeader);
+        }
+        Ok(deadline)
+    }
 }
 
 fn validate_leader_snapshot(

@@ -138,7 +138,7 @@ pub(crate) enum ControlCompare {
 }
 
 impl ControlCompare {
-    fn key(&self) -> &[u8] {
+    pub(crate) fn key(&self) -> &[u8] {
         match self {
             Self::VersionEq(key, _)
             | Self::ModRevisionEq(key, _)
@@ -1306,19 +1306,19 @@ pub(crate) enum EnrollmentKind {
     Bind(crate::enrollment::EnrollmentBinding),
     /// Create the permanent denial record for an exact binding tuple.
     Deny(crate::enrollment::EnrollmentBinding),
-    /// D05 writer-grant allocation requiring an exact participant proof set.
+    /// D05 writer-grant allocation requiring an exact complete fence witness.
     #[allow(dead_code)]
     D05Grant {
         /// The exact shard whose canonical grant key is written.
         shard: LogicalShardId,
-        /// The exact anchor-bound enrolled identities participating.
-        participants: crate::enrollment::EnrollmentProofSet,
+        /// The exact anchor-bound participant proof and complete D03 fences.
+        fence: crate::control::store::D05Fence,
     },
-    /// D05 desired-state change requiring an exact participant proof set.
+    /// D05 desired-state change requiring an exact complete fence witness.
     #[allow(dead_code)]
     D05Desired {
-        /// The exact anchor-bound enrolled identities participating.
-        participants: crate::enrollment::EnrollmentProofSet,
+        /// The exact anchor-bound participant proof and complete D03 fences.
+        fence: crate::control::store::D05Fence,
     },
 }
 
@@ -1341,9 +1341,7 @@ impl EnrollmentKind {
 
     fn proof_anchor(&self) -> Option<i64> {
         match self {
-            Self::D05Grant { participants, .. } | Self::D05Desired { participants } => {
-                Some(participants.anchor())
-            }
+            Self::D05Grant { fence, .. } | Self::D05Desired { fence } => Some(fence.anchor()),
             Self::Bootstrap | Self::Bind(_) | Self::Deny(_) => None,
         }
     }
@@ -1716,10 +1714,32 @@ impl EnrollmentTxn {
                     &crate::enrollment::revoked_key(self.cluster, binding.principal_bytes()),
                 )?;
             }
-            EnrollmentKind::D05Grant { participants, .. }
-            | EnrollmentKind::D05Desired { participants } => {
-                participants.validate(self.cluster, self.native)?;
-                for participant in participants.bindings() {
+            EnrollmentKind::D05Grant { shard, fence } => {
+                fence.validate(
+                    self.cluster,
+                    self.native,
+                    Some(*shard),
+                    &self.compares,
+                    &self.writes,
+                )?;
+                for participant in fence.participants().bindings() {
+                    let key =
+                        crate::enrollment::revoked_key(self.cluster, participant.principal_bytes());
+                    require_absent(&self.compares, &key)?;
+                    if !compared_revoked.contains(&key) {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                }
+            }
+            EnrollmentKind::D05Desired { fence } => {
+                fence.validate(
+                    self.cluster,
+                    self.native,
+                    None,
+                    &self.compares,
+                    &self.writes,
+                )?;
+                for participant in fence.participants().bindings() {
                     let key =
                         crate::enrollment::revoked_key(self.cluster, participant.principal_bytes());
                     require_absent(&self.compares, &key)?;

@@ -19,6 +19,7 @@ use crate::catalog::store::{grant_key, provisioning_key, recovery_key};
 use crate::catalog::{
     EntryVersion, IndexId, LogicalShardId, OperationId, ProvisioningOperationId, RoutingTopology,
 };
+use crate::control::store::CommitOutcome;
 use crate::control::{AssignmentRevision, Incarnation, NodeId, RoleMask};
 use crate::publication::{
     CommittedGeneration, CommittedGenerationId, GrantId, InstalledOwner, OwnerEpoch,
@@ -2982,4 +2983,279 @@ async fn installation_t8_adapter_and_shard_qualification_is_fail_closed() {
     );
     assert_eq!(store.swaps(), 0);
     assert_eq!(store.mutation_counts(), (0, 0, 0));
+}
+
+// ---------------------------------------------------------------------------
+// D05-A reserved grant fence completeness.
+// ---------------------------------------------------------------------------
+
+async fn d05_store(connector: &FakeConnector) -> Store<FakeBackend> {
+    let backend = connector.connect(0, deadline()).await.unwrap();
+    Store::new(backend, cid(), NATIVE)
+}
+
+fn d05_enrollment_config() -> crate::enrollment::EnrollmentConfig {
+    let binding = crate::service::PeerBinding::new(
+        [0x51; 32],
+        "node-1",
+        crate::service::ServiceRole::SearchNode,
+    )
+    .unwrap();
+    let peer = crate::enrollment::EnrollmentPeer::new(
+        binding,
+        NodeId::new(1).unwrap(),
+        Incarnation::new(1).unwrap(),
+    )
+    .unwrap();
+    crate::enrollment::EnrollmentConfig::new(cid(), NATIVE, vec![peer]).unwrap()
+}
+
+fn d05_proposed_grant(
+    shard: LogicalShardId,
+    context: &crate::catalog::store::AllocationContext,
+    writer: (NodeId, Incarnation, AssignmentRevision),
+) -> crate::catalog::codec::GrantAllocation {
+    let generation = context.allocation.recovery_generation;
+    let epoch = match context.allocation.highest_epoch {
+        None => 1,
+        Some(high) => high.checked_add(1).unwrap(),
+    };
+    let mut grant_id = [0u8; 16];
+    grant_id[..8].copy_from_slice(&generation.to_be_bytes());
+    grant_id[8..].copy_from_slice(&epoch.to_be_bytes());
+    crate::catalog::codec::GrantAllocation::allocated(
+        shard,
+        generation,
+        epoch,
+        crate::catalog::codec::GrantRecord {
+            grant_id,
+            node: writer.0.get(),
+            incarnation: writer.1.get(),
+            assignment_revision: writer.2.get(),
+            schema_version: context.binding.schema_version.get(),
+            schema_sha: context.binding.schema_sha,
+            routing_shard_count: context.binding.routing.shard_count(),
+            routing_hash_tag: context.binding.routing.hash_tag(),
+            routing_version: context.binding.routing.routing_version(),
+        },
+    )
+}
+
+#[tokio::test]
+async fn d05_grant_requires_canonical_complete_fences_and_target() {
+    let mut fixture = Fixture::ready(1).await;
+    let config = d05_enrollment_config();
+    let node = NodeId::new(1).unwrap();
+    let incarnation = Incarnation::new(1).unwrap();
+    fixture.coord.bootstrap_enrollment(&config).await.unwrap();
+    fixture
+        .coord
+        .enroll_node(&config, node, incarnation)
+        .await
+        .unwrap();
+
+    let shard = fixture.shard(0);
+    let mut raw = d05_store(&fixture.connector).await;
+    let snapshot = raw.snapshot(deadline(), None, None).await.unwrap();
+    let context = raw
+        .allocation_context(deadline(), &snapshot, shard)
+        .await
+        .unwrap();
+    let writer = fixture.writer().await;
+    let proposed = d05_proposed_grant(shard, &context, writer);
+    let proof = crate::enrollment::EnrollmentProofSet::prove(
+        &mut raw,
+        deadline(),
+        &config,
+        &snapshot,
+        &[(node, incarnation)],
+    )
+    .await
+    .unwrap();
+    let grant = raw
+        .d05_grant(deadline(), &snapshot, proof.clone(), shard, &proposed)
+        .await
+        .unwrap();
+    grant.validate().unwrap();
+    assert_eq!(grant.proof_anchor(), Some(snapshot.revision));
+    assert_eq!(grant.writes.len(), 1);
+    let ControlWrite::Put {
+        key, value, lease, ..
+    } = &grant.writes[0]
+    else {
+        panic!("grant write must be an unleased put");
+    };
+    assert_eq!(*key, grant_key(shard));
+    assert!(lease.is_none());
+    assert_eq!(*value, proposed.encode().unwrap());
+    assert!(
+        grant.compares.len() <= 32,
+        "the grant ceiling is not raised"
+    );
+
+    // Every canonical D03/domain guard is present exactly once per compare
+    // kind, including the allocation, recovery and target epoch/live domains.
+    let required = [
+        context.provisioning_pair.key.clone(),
+        context.allocation_pair.key.clone(),
+        context.recovery_pair.key.clone(),
+        epoch_key(writer.0),
+        live_key(writer.0),
+    ];
+    for key in &required {
+        assert!(
+            grant
+                .compares
+                .iter()
+                .any(|compare| compare.key() == key.as_slice()),
+            "missing canonical guard {key:?}"
+        );
+    }
+    let denied = crate::enrollment::revoked_key(cid(), proof.bindings()[0].principal_bytes());
+    assert_eq!(
+        grant
+            .compares
+            .iter()
+            .filter(|compare| compare.key() == denied)
+            .count(),
+        1
+    );
+
+    // Removing all compares for any key or changing an expected value fails
+    // before either backend is called.
+    let mut keys: Vec<Vec<u8>> = Vec::new();
+    for compare in &grant.compares {
+        if !keys.iter().any(|key| key == compare.key()) {
+            keys.push(compare.key().to_vec());
+        }
+    }
+    for key in &keys {
+        let mut omitted = grant.clone();
+        omitted
+            .compares
+            .retain(|compare| compare.key() != key.as_slice());
+        assert_eq!(
+            omitted.validate(),
+            Err(ControlError::CorruptMetadata),
+            "removing every compare for {key:?} must fail"
+        );
+        let before = count_invocations(&fixture.connector, |inv| {
+            matches!(inv, ScriptInvocation::Enrollment(_))
+        });
+        let mut submit = d05_store(&fixture.connector).await;
+        assert_eq!(
+            submit
+                .submit_enrollment(deadline(), omitted, snapshot.revision)
+                .await,
+            Err(ControlError::CorruptMetadata)
+        );
+        assert_eq!(
+            count_invocations(&fixture.connector, |inv| matches!(
+                inv,
+                ScriptInvocation::Enrollment(_)
+            )),
+            before,
+            "no backend submission"
+        );
+    }
+    let mut altered = grant.clone();
+    let compare = altered
+        .compares
+        .iter_mut()
+        .find(|compare| matches!(compare, ControlCompare::ValueEq(..)))
+        .unwrap();
+    if let ControlCompare::ValueEq(_, value) = compare {
+        value.push(0x7f);
+    }
+    assert_eq!(altered.validate(), Err(ControlError::CorruptMetadata));
+
+    // An over-ceiling grant shape is rejected rather than dropping a guard or
+    // raising the existing 32-compare bound.
+    let mut oversized = grant.clone();
+    while oversized.compares.len() <= 32 {
+        oversized
+            .compares
+            .push(ControlCompare::VersionEq(denied.clone(), 0));
+    }
+    assert_eq!(oversized.validate(), Err(ControlError::CorruptMetadata));
+
+    // The proposed record must name exactly the pinned target writer.
+    let mut wrong_writer = proposed.clone();
+    if let Some(record) = wrong_writer.grant.as_mut() {
+        record.node = NodeId::new(2).unwrap().get();
+    }
+    assert_eq!(
+        raw.d05_grant(deadline(), &snapshot, proof.clone(), shard, &wrong_writer)
+            .await,
+        Err(ControlError::CorruptMetadata)
+    );
+
+    // A proposed allocation for another shard is foreign to the requested
+    // context and is rejected before submission.
+    let other = RoutingTopology::new(1)
+        .unwrap()
+        .shard(cid(), IndexId::new(9).unwrap(), 0)
+        .unwrap();
+    let foreign = d05_proposed_grant(other, &context, writer);
+    assert!(matches!(
+        raw.d05_grant(deadline(), &snapshot, proof.clone(), shard, &foreign)
+            .await,
+        Err(ControlError::CorruptMetadata | ControlError::StaleAssignment)
+    ));
+
+    // A real allocation-domain race conflicts atomically. The same writes
+    // without the exact allocation guard commit in a disposable model, which
+    // proves that the guard, not an earlier rejection, caused the conflict.
+    let mut competing = proposed.clone();
+    let competing_epoch = competing.highest_epoch.unwrap().checked_add(1).unwrap();
+    competing.highest_epoch = Some(competing_epoch);
+    if let Some(record) = competing.grant.as_mut() {
+        record.grant_id[8..].copy_from_slice(&competing_epoch.to_be_bytes());
+    }
+    let competing_value = competing.encode().unwrap();
+    assert_ne!(competing_value, proposed.encode().unwrap());
+    let competing_for_script = competing_value.clone();
+    let conflict_key = context.allocation_pair.key.clone();
+    fixture.connector.script().push(
+        ScriptInvocation::AnyEnrollmentTxn,
+        ScriptAction::BeforeTxn(Box::new(move |model| {
+            model.put_at(
+                model.revision + 1,
+                conflict_key.clone(),
+                competing_for_script.clone(),
+                0,
+            );
+        })),
+    );
+    let pre_state = fixture.value(&grant_key(shard));
+    assert_ne!(pre_state.as_deref(), Some(competing_value.as_slice()));
+    let mut submit = d05_store(&fixture.connector).await;
+    assert_eq!(
+        submit
+            .submit_enrollment(deadline(), grant.clone(), snapshot.revision)
+            .await
+            .unwrap(),
+        CommitOutcome::Conflict
+    );
+    assert_eq!(
+        fixture.value(&grant_key(shard)),
+        Some(competing_value),
+        "the competing external allocation is the only product write"
+    );
+
+    let omitted: Vec<ControlCompare> = grant
+        .compares
+        .iter()
+        .filter(|compare| compare.key() != context.allocation_pair.key.as_slice())
+        .cloned()
+        .collect();
+    let mut disposable = fixture.model.lock().unwrap().clone();
+    let raw_txn = ControlTxn {
+        compares: omitted,
+        writes: grant.writes.clone(),
+    };
+    assert!(
+        disposable.txn(&raw_txn).unwrap().succeeded,
+        "omitting the allocation guard must let the raw write commit"
+    );
 }

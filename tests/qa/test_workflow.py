@@ -1184,11 +1184,17 @@ class StandardWorkflowContractTests(unittest.TestCase):
             "enrollment_etcd",
         ):
             self.assertEqual(runner.count(f"--target {target}"), 1)
-        self.assertEqual(runner.count("tests/etcd/run-suite.py"), 6)
-        self.assertEqual(runner.count("--lib"), 1)
+        self.assertEqual(runner.count("tests/etcd/run-suite.py"), 7)
+        self.assertEqual(runner.count("--lib"), 2)
         self.assertEqual(
             runner.count(
                 "control::tests::enrollment_real::enrollment_applied_ack_loss_conflict_and_failover_on_real_etcd"
+            ),
+            1,
+        )
+        self.assertEqual(
+            runner.count(
+                "control::tests::enrollment_real::enrollment_reserved_desired_and_grant_fences_on_real_etcd"
             ),
             1,
         )
@@ -1215,7 +1221,16 @@ class StandardWorkflowContractTests(unittest.TestCase):
         self.assertLess(
             runner.index("--target enrollment_etcd"),
             runner.index("--lib"),
-            "the in-crate applied-ack-loss case runs after the enrolment suite",
+            "the in-crate fence and applied-ack-loss cases run after the enrolment suite",
+        )
+        self.assertLess(
+            runner.index(
+                "control::tests::enrollment_real::enrollment_applied_ack_loss_conflict_and_failover_on_real_etcd"
+            ),
+            runner.index(
+                "control::tests::enrollment_real::enrollment_reserved_desired_and_grant_fences_on_real_etcd"
+            ),
+            "the reserved desired/grant fence case runs after applied-ack-loss",
         )
         self.assertNotIn("--skip", runner)
         self.assertNotIn("validate_log", runner)

@@ -28,25 +28,30 @@ use quervant_core::contract::schema::{FieldDefinition, FieldOptions, Schema};
 use quervant_core::contract::value::FieldType;
 
 use quervant_distributed::catalog::{
-    ClusterId, EtcdCatalog, IndexName, OperationId, RoutingTopology,
+    ClusterId, EntryVersion, EtcdCatalog, IndexId, IndexName, LogicalShardId, OperationId,
+    ProvisioningOperationId, RoutingTopology,
 };
 use quervant_distributed::control::{
-    Advertisement, CoordinatorId, CoordinatorTick, FailureDomain, Incarnation, NodeAgent,
-    NodeCapacity, NodeId, NodeProfile, NodeTick, RoleMask, bootstrap_control,
+    Advertisement, BeginOutcome, ConfirmOutcome, CoordinatorId, CoordinatorTick, FailureDomain,
+    FinishOutcome, Incarnation, NodeAgent, NodeCapacity, NodeId, NodeProfile, NodeTick,
+    PlacementPolicy, RoleMask, bootstrap_control,
 };
 use quervant_distributed::enrollment::{
     BindOutcome, DenialOutcome, EnrollmentConfig, EnrollmentPeer, count_key, enrollment_prefix,
     leaf_key, node_key, principal_key, revoked_key,
 };
+use quervant_distributed::publication::{PublicationPointer, pointer_key};
 use quervant_distributed::service::{PeerBinding, ServiceRole};
+use quervant_objectstore::FakeObjectStore;
 
 use super::CoordinatorDriver;
 use crate::catalog::kv::{KvFailure, RangeReply, RangeSpec, TxnReply, TxnSpec};
 use crate::control::backend::{
     Connector, ControlBackend, ControlTxn, EnrollmentTxn, GrantTxn, LeaseReply, ProvisioningTxn,
-    RecoveryTxn,
+    RecoveryTxn, epoch_key, state_key,
 };
 use crate::control::etcd::{EtcdControlBackend, EtcdFactory};
+use crate::control::store::Store;
 use crate::control::{ControlEndpoints, ControlError, ControlResult};
 
 use cluster_fixture::ClusterFixture;
@@ -87,7 +92,7 @@ fn op(byte: u8) -> OperationId {
     OperationId::from_bytes([byte; 16]).unwrap()
 }
 
-async fn bootstrap_d02(fixture: &ClusterFixture) {
+async fn bootstrap_d02_with_entry(fixture: &ClusterFixture) -> EntryVersion {
     let config = fixture.config(&fixture.pki.catalog_bootstrap);
     let _ = EtcdCatalog::bootstrap_new(config)
         .await
@@ -102,7 +107,12 @@ async fn bootstrap_d02(fixture: &ClusterFixture) {
             RoutingTopology::new(1).unwrap().shard_count(),
         )
         .await
-        .expect("create alpha");
+        .expect("create alpha")
+        .entry_version()
+}
+
+async fn bootstrap_d02(fixture: &ClusterFixture) {
+    let _ = bootstrap_d02_with_entry(fixture).await;
 }
 
 fn profile(id: u64) -> NodeProfile {
@@ -553,5 +563,287 @@ async fn enrollment_applied_ack_loss_conflict_and_failover_on_real_etcd() {
         "replay and denial never advance the counter"
     );
     assert!(connector.forwards.load(Ordering::SeqCst) >= 2);
+    fixture.finish().await;
+}
+
+// ---------------------------------------------------------------------------
+// D05-A reserved desired and grant fences on real authenticated etcd.
+// ---------------------------------------------------------------------------
+
+fn writer_profile() -> NodeProfile {
+    NodeProfile::new(
+        NodeId::new(1).unwrap(),
+        FailureDomain::new(1).unwrap(),
+        RoleMask::BOTH,
+        NodeCapacity::new(2, 2, 1, 12, 16).unwrap(),
+    )
+    .unwrap()
+}
+
+fn writer_advert() -> Advertisement {
+    Advertisement::new(RoleMask::BOTH, 1, 0).unwrap()
+}
+
+fn shard_zero() -> LogicalShardId {
+    RoutingTopology::new(1)
+        .unwrap()
+        .shard(cid(), IndexId::new(1).unwrap(), 0)
+        .unwrap()
+}
+
+fn proposed_grant(
+    shard: LogicalShardId,
+    context: &crate::catalog::store::AllocationContext,
+    node: NodeId,
+    incarnation: Incarnation,
+    assignment_revision: crate::control::AssignmentRevision,
+) -> crate::catalog::codec::GrantAllocation {
+    let generation = context.allocation.recovery_generation;
+    let epoch = match context.allocation.highest_epoch {
+        None => 1,
+        Some(high) => high.checked_add(1).unwrap(),
+    };
+    let mut grant_id = [0u8; 16];
+    grant_id[..8].copy_from_slice(&generation.to_be_bytes());
+    grant_id[8..].copy_from_slice(&epoch.to_be_bytes());
+    crate::catalog::codec::GrantAllocation::allocated(
+        shard,
+        generation,
+        epoch,
+        crate::catalog::codec::GrantRecord {
+            grant_id,
+            node: node.get(),
+            incarnation: incarnation.get(),
+            assignment_revision: assignment_revision.get(),
+            schema_version: context.binding.schema_version.get(),
+            schema_sha: context.binding.schema_sha,
+            routing_shard_count: context.binding.routing.shard_count(),
+            routing_hash_tag: context.binding.routing.hash_tag(),
+            routing_version: context.binding.routing.routing_version(),
+        },
+    )
+}
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd v3.6.17; run tests/etcd/run.sh"]
+async fn enrollment_reserved_desired_and_grant_fences_on_real_etcd() {
+    let mut fixture = ClusterFixture::start().await;
+    let expected_entry = bootstrap_d02_with_entry(&fixture).await;
+    bootstrap_control(fixture.endpoints(&fixture.pki.bootstrap))
+        .await
+        .expect("control bootstrap");
+    let connector = EnrollmentFaultConnector::new(fixture.endpoints(&fixture.pki.coord_a));
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    assert!(matches!(
+        coord.tick().await.unwrap(),
+        CoordinatorTick::Acquired { .. }
+    ));
+    coord.configure_node(writer_profile()).await.unwrap();
+    coord
+        .manage_index(
+            IndexId::new(1).unwrap(),
+            PlacementPolicy::new(1, 2, 3, 3, 4).unwrap(),
+        )
+        .await
+        .unwrap();
+    let mut agent = NodeAgent::new_with_expected_incarnation(
+        fixture.endpoints(&fixture.pki.nodes[0]),
+        NodeId::new(1).unwrap(),
+        writer_advert(),
+        Incarnation::new(1).unwrap(),
+    );
+    assert!(matches!(
+        agent.tick().await.unwrap(),
+        NodeTick::Registered { incarnation } if incarnation.get() == 1
+    ));
+    for _ in 0..8 {
+        match coord.tick().await {
+            Ok(CoordinatorTick::Changed { .. }) => break,
+            Ok(_)
+            | Err(ControlError::Conflict | ControlError::Unavailable | ControlError::Deadline) => {}
+            Err(error) => panic!("unexpected coordinator tick: {error:?}"),
+        }
+    }
+
+    let shard = shard_zero();
+    let objects = FakeObjectStore::immutable();
+    let pointer = PublicationPointer::initial(shard).encode().unwrap();
+    objects.insert_raw(&pointer_key(shard).unwrap(), &pointer);
+    let operation = ProvisioningOperationId::new(op(0x73));
+    assert_eq!(
+        coord
+            .begin_provisioning(IndexId::new(1).unwrap(), expected_entry, operation)
+            .await
+            .unwrap(),
+        BeginOutcome::Admitted
+    );
+    assert_eq!(
+        coord
+            .confirm_provisioning_shard(IndexId::new(1).unwrap(), operation, 0, &objects)
+            .await
+            .unwrap(),
+        ConfirmOutcome::Confirmed
+    );
+    assert_eq!(
+        coord
+            .finish_provisioning(IndexId::new(1).unwrap(), operation, op(0x74), &objects)
+            .await
+            .unwrap(),
+        FinishOutcome::Provisioned
+    );
+
+    let principal = "node-1";
+    let leaf_seed = b"node-1-leaf";
+    let config = config(&fixture, 1, principal, leaf_seed);
+    fixture
+        .provision_enrollment_grants(1, 1, &hex(principal.as_bytes()), &hex(&sha_of(leaf_seed)))
+        .await;
+    coord.bootstrap_enrollment(&config).await.unwrap();
+    let node = NodeId::new(1).unwrap();
+    let incarnation = Incarnation::new(1).unwrap();
+    coord.enroll_node(&config, node, incarnation).await.unwrap();
+
+    let backend = connector
+        .connect(0, tokio::time::Instant::now() + Duration::from_secs(30))
+        .await
+        .unwrap();
+    let mut store = Store::new(backend, cid(), fixture.native());
+    let deadline = || tokio::time::Instant::now() + Duration::from_secs(30);
+    let snapshot = store.snapshot(deadline(), None, None).await.unwrap();
+    let context = store
+        .allocation_context(deadline(), &snapshot, shard)
+        .await
+        .unwrap();
+    let writer = snapshot
+        .state
+        .managed(IndexId::new(1).unwrap())
+        .unwrap()
+        .shards[0]
+        .writer
+        .unwrap();
+    let proposal = proposed_grant(
+        shard,
+        &context,
+        writer.node_id,
+        writer.incarnation,
+        writer.assignment_rev,
+    );
+    let proof = crate::enrollment::EnrollmentProofSet::prove(
+        &mut store,
+        deadline(),
+        &config,
+        &snapshot,
+        &[(node, incarnation)],
+    )
+    .await
+    .unwrap();
+    let grant = store
+        .d05_grant(deadline(), &snapshot, proof, shard, &proposal)
+        .await
+        .unwrap();
+    grant.validate().unwrap();
+
+    // A real allocation-domain write between the proof and submission
+    // conflicts the complete grant transaction and remains the only write.
+    let competing = {
+        let mut competing = proposal.clone();
+        let epoch = competing.highest_epoch.unwrap().checked_add(1).unwrap();
+        competing.highest_epoch = Some(epoch);
+        competing.grant.as_mut().unwrap().grant_id[8..].copy_from_slice(&epoch.to_be_bytes());
+        competing.encode().unwrap()
+    };
+    assert_ne!(competing, proposal.encode().unwrap());
+    let grant_key = crate::catalog::store::grant_key(shard);
+    let before = fixture.root().snapshot(b"/quervant/v1/").await;
+    fixture
+        .root()
+        .try_put(&grant_key, &competing)
+        .await
+        .unwrap();
+    let mut submit = Store::new(
+        connector
+            .connect(0, tokio::time::Instant::now() + Duration::from_secs(30))
+            .await
+            .unwrap(),
+        cid(),
+        fixture.native(),
+    );
+    assert_eq!(
+        submit
+            .submit_enrollment(deadline(), grant, snapshot.revision)
+            .await
+            .unwrap(),
+        crate::control::store::CommitOutcome::Conflict
+    );
+    let after = fixture.root().snapshot(b"/quervant/v1/").await;
+    assert_eq!(
+        after.records.get(&grant_key).unwrap().value,
+        competing,
+        "the intervening grant-domain write is the only persisted allocation"
+    );
+    assert_ne!(
+        after.records.get(&grant_key).unwrap().value,
+        proposal.encode().unwrap()
+    );
+    assert_eq!(
+        after.records.get(&state_key()).map(|record| &record.value),
+        before.records.get(&state_key()).map(|record| &record.value),
+        "the losing grant transaction writes no desired state"
+    );
+
+    // The desired variant carries the complete ordered desired guard set.
+    let snapshot = submit.snapshot(deadline(), None, None).await.unwrap();
+    let proof = crate::enrollment::EnrollmentProofSet::prove(
+        &mut submit,
+        deadline(),
+        &config,
+        &snapshot,
+        &[(node, incarnation)],
+    )
+    .await
+    .unwrap();
+    let mut next = snapshot.state.clone();
+    next.state_rev = snapshot.state.next_state_revision().unwrap().get();
+    next.last_writing_term = snapshot.term.term;
+    let desired = submit.d05_desired(&snapshot, proof, &next).unwrap();
+    desired.validate().unwrap();
+
+    // A real D03 epoch-domain write conflicts the complete desired transaction
+    // and the successor state is never written.
+    let competing_epoch = vec![0x7f, 0x7f, 0x7f, 0x7f];
+    let epoch = epoch_key(node);
+    let before = fixture.root().snapshot(b"/quervant/v1/").await;
+    let pre_state = before.records.get(&state_key()).unwrap().value.clone();
+    fixture
+        .root()
+        .try_put(&epoch, &competing_epoch)
+        .await
+        .unwrap();
+    let mut submit = Store::new(
+        connector
+            .connect(0, tokio::time::Instant::now() + Duration::from_secs(30))
+            .await
+            .unwrap(),
+        cid(),
+        fixture.native(),
+    );
+    assert_eq!(
+        submit
+            .submit_enrollment(deadline(), desired, snapshot.revision)
+            .await
+            .unwrap(),
+        crate::control::store::CommitOutcome::Conflict
+    );
+    let after = fixture.root().snapshot(b"/quervant/v1/").await;
+    assert_eq!(
+        after.records.get(&epoch).unwrap().value,
+        competing_epoch,
+        "the intervening D03 epoch write remains"
+    );
+    assert_eq!(
+        after.records.get(&state_key()).unwrap().value,
+        pre_state,
+        "the losing desired transaction writes no successor state"
+    );
     fixture.finish().await;
 }
