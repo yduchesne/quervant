@@ -726,6 +726,9 @@ class StandardWorkflowContractTests(unittest.TestCase):
         )
         cargo.chmod(0o755)
         env = base_env.copy()
+        # The runner contract is exercised with an isolated protoc stub; an
+        # ambient PROTOC from another verification step must not leak in.
+        env.pop("PROTOC", None)
         env.update({
             "PATH": f"{bin_dir}{os.pathsep}{base_env.get('PATH', '')}",
             "QA_PROTOC_PATH": str(protoc),
@@ -1181,7 +1184,8 @@ class StandardWorkflowContractTests(unittest.TestCase):
         self.assertIn("--test provisioning_etcd", runner)
         self.assertIn("--test grant_etcd", runner)
         # Every opt-in suite is explicitly selected, serially: catalog, control,
-        # D04-P1 provisioning and then the D04-D grant allocation suite.
+        # D04-P1 provisioning, the D04-D grant allocation suite and then every
+        # discovered D05 enrolment case.
         self.assertEqual(runner.count("-- --ignored --test-threads=1"), 4)
         self.assertLess(
             runner.index("--test catalog_etcd"),
@@ -1198,6 +1202,12 @@ class StandardWorkflowContractTests(unittest.TestCase):
             runner.index("--test grant_etcd"),
             "grant allocation integration must run after the provisioning suite",
         )
+        self.assertIn("--test enrollment_etcd", runner)
+        self.assertLess(
+            runner.index("--test grant_etcd"),
+            runner.index("--test enrollment_etcd"),
+            "D05 enrolment integration must run after the grant suite",
+        )
         self.assertNotIn("--skip", runner)
         self.assertNotIn("validate_log", runner)
         self.assertNotIn("validate-control-log", runner)
@@ -1207,6 +1217,23 @@ class StandardWorkflowContractTests(unittest.TestCase):
                 ["bash", "-n", str(script)], capture_output=True, text=True, timeout=30
             )
             self.assertEqual(checked.returncode, 0, checked.stderr)
+
+    def test_d05_enrollment_runner_discovery_and_smoke(self) -> None:
+        runner = (ROOT / "tests" / "etcd" / "run.sh").read_text(encoding="utf-8")
+        # Fail-closed discovery happens before any enrolment case executes.
+        discovery = runner.index("--list --ignored")
+        execute = runner.index("--test enrollment_etcd \\\n      \"$case_name\"")
+        self.assertLess(discovery, execute, "discovery precedes serial execution")
+        self.assertIn("enrollment_real_", runner)
+        self.assertIn("no ignored enrollment_real_* case discovered", runner)
+        self.assertIn("--enrollment-smoke", runner)
+        self.assertIn("smoke case not discovered", runner)
+        self.assertIn("grep -qx \"$case_name\"", runner)
+        self.assertIn('for case_name', runner.replace("IFS= read -r case_name", "for case_name"))
+        # The no-argument path remains authoritative and takes no other mode.
+        self.assertIn("usage: run.sh [--enrollment-smoke]", runner)
+        self.assertNotIn("--skip", runner)
+        self.assertNotIn("continue-on-error", runner)
 
     def test_pinned_etcd_installer_contract(self) -> None:
         installer = (ROOT / "tests" / "etcd" / "install-fixture.sh").read_text(encoding="utf-8")

@@ -11,12 +11,15 @@ use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
     Issuer, KeyPair, KeyUsagePurpose, SerialNumber, date_time_ymd,
 };
+use sha2::{Digest, Sha256};
 
 /// One leaf certificate and private key on disk.
 #[derive(Clone, Debug)]
 pub struct Leaf {
     pub cert: PathBuf,
     pub key: PathBuf,
+    /// SHA-256 fingerprint of the DER leaf certificate (the D01 identity).
+    pub fingerprint: [u8; 32],
 }
 
 /// The D03 test PKI.
@@ -99,9 +102,13 @@ fn write_leaf(
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).expect("key perms");
     }
+    let digest = Sha256::digest(cert.der());
+    let mut fingerprint = [0u8; 32];
+    fingerprint.copy_from_slice(&digest);
     Leaf {
         cert: cert_path,
         key: key_path,
+        fingerprint,
     }
 }
 

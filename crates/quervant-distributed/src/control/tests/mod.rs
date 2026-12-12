@@ -21,9 +21,9 @@ use crate::catalog::{
 };
 
 use super::backend::{
-    Connector, ControlBackend, ControlCompare, ControlTxn, ControlWrite, GrantTxn, LeaseReply,
-    MAX_CONTROL_COMPARES, ProvisioningTxn, RecoveryKind, RecoveryTxn, checked_kv_header, epoch_key,
-    leader_key, live_key, state_key, term_key, validate_lease_reply,
+    Connector, ControlBackend, ControlCompare, ControlTxn, ControlWrite, EnrollmentTxn, GrantTxn,
+    LeaseReply, MAX_CONTROL_COMPARES, ProvisioningTxn, RecoveryKind, RecoveryTxn,
+    checked_kv_header, epoch_key, leader_key, live_key, state_key, term_key, validate_lease_reply,
 };
 use super::codec;
 use super::driver::{CoordinatorDriver, NodeDriver};
@@ -385,6 +385,7 @@ enum ScriptInvocation {
     Provisioning(ProvisioningTxn),
     GrantTxn(GrantTxn),
     RecoveryTxn(RecoveryTxn),
+    EnrollmentTxn(EnrollmentTxn),
     RecoveryTxnKind(RecoveryKind),
     Grant(i64),
     Renew(i64),
@@ -393,6 +394,7 @@ enum ScriptInvocation {
     AnyTxn,
     AnyProvisioningTxn,
     AnyGrantTxn,
+    AnyEnrollmentTxn,
     AnyGrant,
     AnyRenew,
 }
@@ -407,6 +409,7 @@ impl ScriptInvocation {
                 | Self::Provisioning(_)
                 | Self::GrantTxn(_)
                 | Self::RecoveryTxn(_)
+                | Self::EnrollmentTxn(_)
                 | Self::Grant(_)
                 | Self::Renew(_)
         )
@@ -419,6 +422,7 @@ impl ScriptInvocation {
             | (Self::AnyTxn, Self::Txn(_))
             | (Self::AnyProvisioningTxn, Self::Provisioning(_))
             | (Self::AnyGrantTxn, Self::GrantTxn(_))
+            | (Self::AnyEnrollmentTxn, Self::EnrollmentTxn(_))
             | (Self::AnyGrant, Self::Grant(_))
             | (Self::AnyRenew, Self::Renew(_)) => true,
             (Self::RecoveryTxnKind(expected), Self::RecoveryTxn(actual)) => {
@@ -537,6 +541,7 @@ enum Call {
     Provisioning(ProvisioningTxn),
     GrantTxn(GrantTxn),
     RecoveryTxn(RecoveryTxn),
+    EnrollmentTxn(EnrollmentTxn),
     Grant(i64),
     Renew(i64),
 }
@@ -547,6 +552,7 @@ enum TxnRoute {
     Provisioning(ProvisioningTxn),
     Grant(GrantTxn),
     Recovery(RecoveryTxn),
+    Enrollment(EnrollmentTxn),
 }
 
 type Image = (i64, BTreeMap<Vec<u8>, KvPair>);
@@ -668,6 +674,10 @@ impl FakeBackend {
             TxnRoute::Recovery(spec) => (
                 Call::RecoveryTxn(spec.clone()),
                 ScriptInvocation::RecoveryTxn(spec.clone()),
+            ),
+            TxnRoute::Enrollment(spec) => (
+                Call::EnrollmentTxn(spec.clone()),
+                ScriptInvocation::EnrollmentTxn(spec.clone()),
             ),
         };
         Box::pin(async move {
@@ -829,6 +839,25 @@ impl ControlBackend for FakeBackend {
             writes: spec.writes.clone(),
         };
         self.run_txn(wire, TxnRoute::Recovery(spec))
+    }
+
+    fn enrollment_txn<'a>(
+        &'a mut self,
+        spec: EnrollmentTxn,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<TxnReply, KvFailure>> + Send + 'a>>
+    {
+        if spec.validate().is_err() {
+            return Box::pin(async { Err(KvFailure::InvalidResponse) });
+        }
+        self.invocations
+            .lock()
+            .unwrap()
+            .push(ScriptInvocation::EnrollmentTxn(spec.clone()));
+        let wire = ControlTxn {
+            compares: spec.compares.clone(),
+            writes: spec.writes.clone(),
+        };
+        self.run_txn(wire, TxnRoute::Enrollment(spec))
     }
 
     fn grant_lease<'a>(
@@ -2685,3 +2714,5 @@ mod provisioning;
 mod publication_g2;
 mod publication_g2_real;
 mod publication_i_model;
+
+mod enrollment;

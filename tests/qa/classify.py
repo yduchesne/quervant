@@ -282,14 +282,17 @@ def parse_diff_tree(raw: bytes) -> list[Change]:
 
 
 def _is_rpc_path(path: str) -> bool:
-    if path in RPC_EXACT_PATHS:
-        return True
-    if any(path.startswith(prefix) for prefix in RPC_PREFIXES):
-        return True
-    if not path.startswith(DIST_PREFIX):
-        return False
-    relative = path[len(DIST_PREFIX) :]
-    return RPC_TEST_FILE_RE.fullmatch(relative) is not None
+    """Every shared Distributed path now selects FULL even when changed alone.
+
+    The historical RPC-only optimization admitted shared service, transport,
+    binary, build, manifest, proto and RPC test paths without the full suite.
+    D05 durable enrolment and sealed caller binding make every one of those a
+    consequential trust-boundary input, so no path is inert any more. The
+    ``RPC`` scope and its gate interface remain defined for compatibility, but
+    the classifier never emits them.
+    """
+    del path
+    return False
 
 
 def path_kind(path: str, denylist: Iterable[str] = EXECUTABLE_INPUT_DENYLIST) -> str:

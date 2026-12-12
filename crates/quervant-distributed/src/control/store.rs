@@ -16,8 +16,8 @@ use crate::catalog::{
 
 use super::backend::{
     CATALOG_META_KEY, CONTROL_PREFIX, ControlBackend, ControlCompare, ControlTxn, ControlWrite,
-    GrantTxn, ProvisioningKind, ProvisioningTxn, RecoveryTxn, epoch_key, leader_key, live_key,
-    map_range_failure, state_key, term_key,
+    DesiredTxn, EnrollmentKind, EnrollmentTxn, GrantTxn, ProvisioningKind, ProvisioningTxn,
+    RecoveryTxn, epoch_key, leader_key, live_key, map_range_failure, state_key, term_key,
 };
 use super::codec;
 use super::types::{
@@ -25,6 +25,11 @@ use super::types::{
     LeaderRecord, LiveRecord, ManagedIndexView, NodeId, NodeMode, NodeStatus, NodeView,
     ObservedReader, ReaderMode, ReaderPlacementView, ReaderReport, ShardPlacementView, StateRecord,
     TermRecord, VERSION_CAP,
+};
+use crate::enrollment::{
+    BindingRecord, EnrollmentEntry, MAX_ENROLMENTS, count_key, decode_binding, decode_count,
+    decode_denial, denial_key, encode_binding, encode_count, encode_denial, leaf_key, node_key,
+    prefix, principal_key,
 };
 
 /// The observed state of one node's durable epoch/live records.
@@ -1197,6 +1202,610 @@ impl<B: ControlBackend> Store<B> {
         Ok(CommitOutcome::Committed {
             revision: reply.revision,
         })
+    }
+
+    /// Submit one admitted enrolment transaction under the absolute budget.
+    pub(crate) async fn submit_enrollment(
+        &mut self,
+        deadline: tokio::time::Instant,
+        spec: EnrollmentTxn,
+        read_r: i64,
+    ) -> ControlResult<CommitOutcome> {
+        spec.validate()?;
+        crate::control::backend::check_deadline(deadline)?;
+        let future = self.backend.enrollment_txn(spec);
+        let outcome = tokio::time::timeout_at(deadline, future).await;
+        let reply: TxnReply = match outcome {
+            Err(_elapsed) => return Err(ControlError::AmbiguousWrite),
+            Ok(Err(_failure)) => return Err(ControlError::AmbiguousWrite),
+            Ok(Ok(reply)) => reply,
+        };
+        if crate::control::backend::check_deadline(deadline).is_err()
+            || reply.native_cluster_id == 0
+            || reply.native_cluster_id != self.native
+            || reply.revision <= 0
+            || reply.revision < read_r
+        {
+            return Err(ControlError::AmbiguousWrite);
+        }
+        if !reply.succeeded {
+            return Ok(CommitOutcome::Conflict);
+        }
+        if reply.revision == read_r {
+            return Err(ControlError::AmbiguousWrite);
+        }
+        Ok(CommitOutcome::Committed {
+            revision: reply.revision,
+        })
+    }
+
+    /// Submit one D05-mode desired-state transaction: the ordinary control write
+    /// plus one denial-absence compare per participating node.
+    pub(crate) async fn submit_desired(
+        &mut self,
+        deadline: tokio::time::Instant,
+        spec: DesiredTxn,
+        read_r: i64,
+    ) -> ControlResult<CommitOutcome> {
+        spec.validate()?;
+        crate::control::backend::check_deadline(deadline)?;
+        let wire = ControlTxn {
+            compares: spec.compares,
+            writes: spec.writes,
+        };
+        let future = self.backend.control_txn(wire);
+        let outcome = tokio::time::timeout_at(deadline, future).await;
+        let reply: TxnReply = match outcome {
+            Err(_elapsed) => return Err(ControlError::AmbiguousWrite),
+            Ok(Err(_failure)) => return Err(ControlError::AmbiguousWrite),
+            Ok(Ok(reply)) => reply,
+        };
+        if crate::control::backend::check_deadline(deadline).is_err()
+            || reply.native_cluster_id == 0
+            || reply.native_cluster_id != self.native
+            || reply.revision <= 0
+            || reply.revision < read_r
+        {
+            return Err(ControlError::AmbiguousWrite);
+        }
+        if !reply.succeeded {
+            return Ok(CommitOutcome::Conflict);
+        }
+        if reply.revision == read_r {
+            return Err(ControlError::AmbiguousWrite);
+        }
+        Ok(CommitOutcome::Committed {
+            revision: reply.revision,
+        })
+    }
+}
+
+/// One pinned observation of the five enrolment point keys.
+#[derive(Clone, Debug)]
+pub(crate) struct EnrollmentObservation {
+    pub(crate) count: Option<KvPair>,
+    pub(crate) principal: Option<KvPair>,
+    pub(crate) leaf: Option<KvPair>,
+    pub(crate) node: Option<KvPair>,
+    pub(crate) denial: Option<KvPair>,
+}
+
+impl EnrollmentObservation {
+    fn pair_values(&self) -> [Option<&KvPair>; 3] {
+        [
+            self.principal.as_ref(),
+            self.leaf.as_ref(),
+            self.node.as_ref(),
+        ]
+    }
+
+    /// Verify one complete, atomically created and unleased binding for `entry`,
+    /// with a valid canonical counter and no denial. Historical bindings remain
+    /// readable through this read-only check.
+    pub(crate) fn complete_binding(
+        &self,
+        cluster: &[u8; 16],
+        native: u64,
+        entry: &EnrollmentEntry,
+    ) -> ControlResult<BindingRecord> {
+        let record = self.binding_ignoring_denial(cluster, native, entry)?;
+        if self.denial.is_some() {
+            return Err(ControlError::Revoked);
+        }
+        Ok(record)
+    }
+
+    /// Verify the complete binding indexes and counter without interpreting the
+    /// denial record. Used only by exact-replay confirmation after revocation.
+    pub(crate) fn binding_ignoring_denial(
+        &self,
+        cluster: &[u8; 16],
+        native: u64,
+        entry: &EnrollmentEntry,
+    ) -> ControlResult<BindingRecord> {
+        let count_pair = self.count.as_ref().ok_or(ControlError::NotInitialized)?;
+        if count_pair.lease != 0 {
+            return Err(ControlError::CorruptMetadata);
+        }
+        let count = decode_count(&count_pair.value, cluster, native)?;
+        if u64::try_from(count_pair.version).ok() != Some(u64::from(count) + 1) {
+            return Err(ControlError::CorruptMetadata);
+        }
+        let mut first: Option<&KvPair> = None;
+        for pair in self.pair_values() {
+            let pair = pair.ok_or(ControlError::NotFound)?;
+            if pair.lease != 0 {
+                return Err(ControlError::CorruptMetadata);
+            }
+            match first {
+                None => first = Some(pair),
+                Some(first) => {
+                    if first.value != pair.value || first.create_revision != pair.create_revision {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                }
+            }
+        }
+        let pair = first.ok_or(ControlError::NotFound)?;
+        let record = decode_binding(&pair.value, cluster, native)?;
+        if record.principal != entry.principal_bytes()
+            || record.fingerprint != *entry.fingerprint()
+            || record.node != entry.node()
+            || record.incarnation != entry.incarnation()
+        {
+            return Err(ControlError::Conflict);
+        }
+        let expected_principal = principal_key(cluster, &record.principal)?;
+        let expected_leaf = leaf_key(cluster, &record.fingerprint);
+        let expected_node = node_key(cluster, record.node, record.incarnation);
+        if self
+            .principal
+            .as_ref()
+            .is_some_and(|pair| pair.key != expected_principal)
+            || self
+                .leaf
+                .as_ref()
+                .is_some_and(|pair| pair.key != expected_leaf)
+            || self
+                .node
+                .as_ref()
+                .is_some_and(|pair| pair.key != expected_node)
+        {
+            return Err(ControlError::CorruptMetadata);
+        }
+        Ok(record)
+    }
+}
+
+impl<B: ControlBackend> Store<B> {
+    async fn read_unleased(
+        &mut self,
+        deadline: tokio::time::Instant,
+        key: Vec<u8>,
+        revision: i64,
+    ) -> ControlResult<Option<KvPair>> {
+        let pair = self.read_exact(deadline, key, revision).await?;
+        if pair.as_ref().is_some_and(|pair| pair.lease != 0) {
+            return Err(ControlError::CorruptMetadata);
+        }
+        Ok(pair)
+    }
+
+    /// Observe exactly the five enrolment keys at one pinned revision.
+    pub(crate) async fn observe_enrollment(
+        &mut self,
+        deadline: tokio::time::Instant,
+        revision: i64,
+        entry: &EnrollmentEntry,
+    ) -> ControlResult<EnrollmentObservation> {
+        let cluster = self.cluster_id.as_bytes().to_owned();
+        let count = self
+            .read_unleased(deadline, count_key(&cluster), revision)
+            .await?;
+        let principal = self
+            .read_unleased(
+                deadline,
+                principal_key(&cluster, entry.principal_bytes())
+                    .map_err(|_| ControlError::CorruptMetadata)?,
+                revision,
+            )
+            .await?;
+        let leaf = self
+            .read_unleased(deadline, leaf_key(&cluster, entry.fingerprint()), revision)
+            .await?;
+        let node = self
+            .read_unleased(
+                deadline,
+                node_key(&cluster, entry.node(), entry.incarnation()),
+                revision,
+            )
+            .await?;
+        let denial = self
+            .read_unleased(
+                deadline,
+                denial_key(&cluster, entry.node(), entry.incarnation()),
+                revision,
+            )
+            .await?;
+        crate::control::backend::check_deadline(deadline)?;
+        Ok(EnrollmentObservation {
+            count,
+            principal,
+            leaf,
+            node,
+            denial,
+        })
+    }
+
+    /// Explicit, exclusive and create-only enrolment bootstrap.
+    pub(crate) async fn bootstrap_enrollment(
+        &mut self,
+        deadline: tokio::time::Instant,
+        snapshot: &Snapshot,
+    ) -> ControlResult<()> {
+        let cluster = self.cluster_id.as_bytes().to_owned();
+        let native = self.native;
+        let revision = snapshot.revision;
+        let namespace = prefix(&cluster);
+        let probe = self
+            .read_prefix(deadline, &namespace, Some(revision), 1)
+            .await?;
+        if !probe.pairs.is_empty() {
+            let count = self
+                .read_unleased(deadline, count_key(&cluster), revision)
+                .await?;
+            return match count {
+                Some(pair) => {
+                    let _ = decode_count(&pair.value, &cluster, native)?;
+                    Err(ControlError::AlreadyInitialized)
+                }
+                None => Err(ControlError::CorruptMetadata),
+            };
+        }
+        let mut compares = snapshot.provisioning_guards()?;
+        compares.push(ControlCompare::PrefixVersionZero(namespace));
+        compares.push(ControlCompare::VersionEq(count_key(&cluster), 0));
+        let value = encode_count(&cluster, native, 0)?;
+        let spec = EnrollmentTxn {
+            kind: EnrollmentKind::Bootstrap,
+            cluster,
+            native,
+            compares,
+            writes: vec![ControlWrite::Put {
+                key: count_key(&cluster),
+                value,
+                lease: None,
+            }],
+        };
+        match self
+            .submit_enrollment(deadline, spec, snapshot.revision)
+            .await?
+        {
+            CommitOutcome::Committed { .. } => crate::control::backend::check_deadline(deadline),
+            CommitOutcome::Conflict => Err(ControlError::Conflict),
+        }
+    }
+
+    /// Create or exactly replay one durable binding.
+    pub(crate) async fn bind_enrollment(
+        &mut self,
+        deadline: tokio::time::Instant,
+        snapshot: &Snapshot,
+        entry: &EnrollmentEntry,
+    ) -> ControlResult<(BindingRecord, bool)> {
+        let cluster = self.cluster_id.as_bytes().to_owned();
+        let native = self.native;
+        let revision = snapshot.revision;
+        let observed = self.observe_enrollment(deadline, revision, entry).await?;
+        if let Some(denial) = &observed.denial {
+            let record = decode_denial(&denial.value, &cluster, native)?;
+            if record.principal == entry.principal_bytes()
+                && record.fingerprint == *entry.fingerprint()
+                && record.node == entry.node()
+                && record.incarnation == entry.incarnation()
+            {
+                return Err(ControlError::Revoked);
+            }
+            return Err(ControlError::Conflict);
+        }
+        let count_pair = observed
+            .count
+            .as_ref()
+            .ok_or(ControlError::NotInitialized)?;
+        let count = decode_count(&count_pair.value, &cluster, native)?;
+        if u64::try_from(count_pair.version).ok() != Some(u64::from(count) + 1) {
+            return Err(ControlError::CorruptMetadata);
+        }
+        match observed.pair_values() {
+            [Some(_), Some(_), Some(_)] => {
+                return observed
+                    .complete_binding(&cluster, native, entry)
+                    .map(|record| (record, false));
+            }
+            [None, None, None] => {}
+            // A missing or partial reverse index is corruption, never a rebind.
+            _ => return Err(ControlError::CorruptMetadata),
+        }
+        if count >= MAX_ENROLMENTS {
+            return Err(ControlError::LimitExceeded);
+        }
+        let profile = snapshot
+            .state
+            .profile(entry.node())
+            .ok_or(ControlError::NotFound)?;
+        if profile.mode != NodeMode::Enabled {
+            return Err(ControlError::InvalidLifecycle);
+        }
+        let observation = snapshot
+            .nodes
+            .get(&entry.node())
+            .ok_or(ControlError::StaleAssignment)?;
+        if observation.epoch.map(|record| record.incarnation) != Some(entry.incarnation()) {
+            return Err(ControlError::StaleAssignment);
+        }
+        let live = observation
+            .live
+            .as_ref()
+            .ok_or(ControlError::StaleAssignment)?;
+        if live.incarnation != entry.incarnation() {
+            return Err(ControlError::StaleAssignment);
+        }
+        let epoch_pair = observation
+            .epoch_pair
+            .as_ref()
+            .ok_or(ControlError::StaleAssignment)?;
+        let live_pair = observation
+            .live_pair
+            .as_ref()
+            .ok_or(ControlError::StaleAssignment)?;
+        let record = BindingRecord {
+            principal: entry.principal_bytes().to_vec(),
+            fingerprint: *entry.fingerprint(),
+            node: entry.node(),
+            incarnation: entry.incarnation(),
+            role: crate::service::ServiceRole::SearchNode,
+        };
+        let value = encode_binding(&cluster, native, &record)?;
+        let mut compares = snapshot.provisioning_guards()?;
+        for pair in [epoch_pair, live_pair] {
+            compares.push(ControlCompare::ModRevisionEq(
+                pair.key.clone(),
+                pair.mod_revision,
+            ));
+            compares.push(ControlCompare::ValueEq(
+                pair.key.clone(),
+                pair.value.clone(),
+            ));
+        }
+        compares.push(ControlCompare::LeaseEq(
+            live_pair.key.clone(),
+            live_pair.lease,
+        ));
+        compares.push(ControlCompare::ValueEq(
+            count_pair.key.clone(),
+            count_pair.value.clone(),
+        ));
+        compares.push(ControlCompare::ModRevisionEq(
+            count_pair.key.clone(),
+            count_pair.mod_revision,
+        ));
+        compares.push(ControlCompare::VersionEq(
+            count_pair.key.clone(),
+            i64::from(count) + 1,
+        ));
+        let pkey = principal_key(&cluster, &record.principal)?;
+        let lkey = leaf_key(&cluster, &record.fingerprint);
+        let nkey = node_key(&cluster, record.node, record.incarnation);
+        let dkey = denial_key(&cluster, record.node, record.incarnation);
+        for key in [&pkey, &lkey, &nkey, &dkey] {
+            compares.push(ControlCompare::VersionEq(key.clone(), 0));
+        }
+        let next = encode_count(&cluster, native, count + 1)?;
+        let spec = EnrollmentTxn {
+            kind: EnrollmentKind::Bind,
+            cluster,
+            native,
+            compares,
+            writes: vec![
+                ControlWrite::Put {
+                    key: pkey,
+                    value: value.clone(),
+                    lease: None,
+                },
+                ControlWrite::Put {
+                    key: lkey,
+                    value: value.clone(),
+                    lease: None,
+                },
+                ControlWrite::Put {
+                    key: nkey,
+                    value,
+                    lease: None,
+                },
+                ControlWrite::Put {
+                    key: count_key(&cluster),
+                    value: next,
+                    lease: None,
+                },
+            ],
+        };
+        match self
+            .submit_enrollment(deadline, spec, snapshot.revision)
+            .await?
+        {
+            CommitOutcome::Committed { .. } => {
+                crate::control::backend::check_deadline(deadline)?;
+                Ok((record, true))
+            }
+            CommitOutcome::Conflict => Err(ControlError::Conflict),
+        }
+    }
+
+    /// Append or exactly replay one complete denial, even after membership loss.
+    pub(crate) async fn deny_enrollment(
+        &mut self,
+        deadline: tokio::time::Instant,
+        snapshot: &Snapshot,
+        entry: &EnrollmentEntry,
+    ) -> ControlResult<bool> {
+        let cluster = self.cluster_id.as_bytes().to_owned();
+        let native = self.native;
+        let revision = snapshot.revision;
+        let observed = self.observe_enrollment(deadline, revision, entry).await?;
+        let count_pair = observed
+            .count
+            .as_ref()
+            .ok_or(ControlError::NotInitialized)?;
+        let count = decode_count(&count_pair.value, &cluster, native)?;
+        if u64::try_from(count_pair.version).ok() != Some(u64::from(count) + 1) {
+            return Err(ControlError::CorruptMetadata);
+        }
+        let [Some(principal), Some(leaf), Some(node)] = observed.pair_values() else {
+            return Err(ControlError::NotFound);
+        };
+        if principal.value != leaf.value || principal.value != node.value {
+            return Err(ControlError::CorruptMetadata);
+        }
+        let record = decode_binding(&principal.value, &cluster, native)?;
+        if record.principal != entry.principal_bytes()
+            || record.fingerprint != *entry.fingerprint()
+            || record.node != entry.node()
+            || record.incarnation != entry.incarnation()
+        {
+            return Err(ControlError::Conflict);
+        }
+        let denial = encode_denial(&cluster, native, &record)?;
+        if let Some(existing) = &observed.denial {
+            if existing.value == denial
+                && decode_denial(&existing.value, &cluster, native)? == record
+            {
+                return Ok(false);
+            }
+            return Err(ControlError::Conflict);
+        }
+        let pkey = principal_key(&cluster, &record.principal)?;
+        let lkey = leaf_key(&cluster, &record.fingerprint);
+        let nkey = node_key(&cluster, record.node, record.incarnation);
+        let dkey = denial_key(&cluster, record.node, record.incarnation);
+        let mut compares = snapshot.provisioning_guards()?;
+        for (pair, expected) in [(principal, &pkey), (leaf, &lkey), (node, &nkey)] {
+            if pair.key != *expected {
+                return Err(ControlError::CorruptMetadata);
+            }
+            compares.push(ControlCompare::ModRevisionEq(
+                pair.key.clone(),
+                pair.mod_revision,
+            ));
+            compares.push(ControlCompare::ValueEq(
+                pair.key.clone(),
+                pair.value.clone(),
+            ));
+        }
+        compares.push(ControlCompare::ValueEq(
+            count_pair.key.clone(),
+            count_pair.value.clone(),
+        ));
+        compares.push(ControlCompare::ModRevisionEq(
+            count_pair.key.clone(),
+            count_pair.mod_revision,
+        ));
+        compares.push(ControlCompare::VersionEq(dkey.clone(), 0));
+        let spec = EnrollmentTxn {
+            kind: EnrollmentKind::Deny,
+            cluster,
+            native,
+            compares,
+            writes: vec![ControlWrite::Put {
+                key: dkey,
+                value: denial,
+                lease: None,
+            }],
+        };
+        match self
+            .submit_enrollment(deadline, spec, snapshot.revision)
+            .await?
+        {
+            CommitOutcome::Committed { .. } => {
+                crate::control::backend::check_deadline(deadline)?;
+                Ok(true)
+            }
+            CommitOutcome::Conflict => Err(ControlError::Conflict),
+        }
+    }
+
+    /// Read-only historical binding lookup. It never issues current admission.
+    pub(crate) async fn lookup_enrollment(
+        &mut self,
+        deadline: tokio::time::Instant,
+        snapshot: &Snapshot,
+        entry: &EnrollmentEntry,
+    ) -> ControlResult<BindingRecord> {
+        let cluster = self.cluster_id.as_bytes().to_owned();
+        let observed = self
+            .observe_enrollment(deadline, snapshot.revision, entry)
+            .await?;
+        observed.complete_binding(&cluster, self.native, entry)
+    }
+
+    /// Verify one participating binding at the snapshot anchor and return the
+    /// exact denial key that a D05 grant/desired write must compare absent.
+    pub(crate) async fn participant_denial_key(
+        &mut self,
+        deadline: tokio::time::Instant,
+        snapshot: &Snapshot,
+        entry: &EnrollmentEntry,
+    ) -> ControlResult<Vec<u8>> {
+        let cluster = self.cluster_id.as_bytes().to_owned();
+        let observed = self
+            .observe_enrollment(deadline, snapshot.revision, entry)
+            .await?;
+        observed.complete_binding(&cluster, self.native, entry)?;
+        Ok(denial_key(&cluster, entry.node(), entry.incarnation()))
+    }
+
+    /// Confirm the exact complete bootstrap effect: only the canonical zero count
+    /// exists with version one and no lease. Any other state is not repaired.
+    pub(crate) async fn bootstrap_effect(
+        &mut self,
+        deadline: tokio::time::Instant,
+    ) -> ControlResult<bool> {
+        let cluster = self.cluster_id.as_bytes().to_owned();
+        let native = self.native;
+        let snapshot = self.snapshot(deadline, None, None).await?;
+        let pairs = self
+            .read_prefix(deadline, &prefix(&cluster), Some(snapshot.revision), 2)
+            .await?;
+        if pairs.more || pairs.pairs.len() != 1 {
+            return Ok(false);
+        }
+        let pair = &pairs.pairs[0];
+        if pair.key != count_key(&cluster) || pair.lease != 0 || pair.version != 1 {
+            return Ok(false);
+        }
+        Ok(decode_count(&pair.value, &cluster, native)? == 0)
+    }
+
+    /// Confirm the exact complete denial effect for one historical binding.
+    pub(crate) async fn denial_applied(
+        &mut self,
+        deadline: tokio::time::Instant,
+        snapshot: &Snapshot,
+        entry: &EnrollmentEntry,
+    ) -> ControlResult<bool> {
+        let cluster = self.cluster_id.as_bytes().to_owned();
+        let native = self.native;
+        let observed = self
+            .observe_enrollment(deadline, snapshot.revision, entry)
+            .await?;
+        let record = observed.binding_ignoring_denial(&cluster, native, entry)?;
+        let Some(denial) = &observed.denial else {
+            return Ok(false);
+        };
+        if denial.key != denial_key(&cluster, record.node, record.incarnation) {
+            return Ok(false);
+        }
+        Ok(decode_denial(&denial.value, &cluster, native)? == record
+            && denial.value == encode_denial(&cluster, native, &record)?)
     }
 }
 

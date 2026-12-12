@@ -3,8 +3,17 @@
 set -euo pipefail
 
 main() {
-  if [ "$#" -ne 0 ]; then
-    printf 'run.sh takes no arguments\n' >&2
+  local mode=full
+  case "${1:-}" in
+    "") ;;
+    --enrollment-smoke) mode=smoke ;;
+    *)
+      printf 'usage: run.sh [--enrollment-smoke]\n' >&2
+      return 2
+      ;;
+  esac
+  if [ "$#" -gt 1 ]; then
+    printf 'usage: run.sh [--enrollment-smoke]\n' >&2
     return 2
   fi
 
@@ -77,6 +86,36 @@ main() {
   echo "== Real etcd writer-grant allocation integration tests =="
   cargo test --locked -p quervant-distributed --test grant_etcd \
     -- --ignored --test-threads=1
+
+  # D05: fail-closed discovery of every ignored enrolment_real_* case before
+  # serial execution. A missing/zero discovery result is a hard failure.
+  echo "== Discover D05 enrolment integration cases =="
+  local enrollment_listing enrollment_cases case_name
+  enrollment_listing="$(cargo test --locked -p quervant-distributed \
+    --test enrollment_etcd -- --list --ignored)" \
+    || { echo "run.sh: enrolment case discovery failed" >&2; return 1; }
+  enrollment_cases="$(printf '%s\n' "$enrollment_listing" \
+    | sed -n 's/^\(enrollment_real_[A-Za-z0-9_]*\): test$/\1/p')"
+  [ -n "$enrollment_cases" ] \
+    || { echo "run.sh: no ignored enrollment_real_* case discovered" >&2; return 1; }
+  printf '%s\n' "$enrollment_cases"
+
+  if [ "$mode" = smoke ]; then
+    case_name=enrollment_real_etcd_durable_binding_rbac_and_denial
+    printf '%s\n' "$enrollment_cases" | grep -qx "$case_name" \
+      || { echo "run.sh: smoke case not discovered" >&2; return 1; }
+    echo "== D05 enrolment smoke: $case_name =="
+    cargo test --locked -p quervant-distributed --test enrollment_etcd \
+      "$case_name" -- --ignored --exact --test-threads=1
+    return 0
+  fi
+
+  echo "== Real etcd D05 enrolment integration tests =="
+  while IFS= read -r case_name; do
+    [ -n "$case_name" ] || continue
+    cargo test --locked -p quervant-distributed --test enrollment_etcd \
+      "$case_name" -- --ignored --exact --test-threads=1
+  done <<< "$enrollment_cases"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

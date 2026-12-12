@@ -62,10 +62,20 @@
 //! uncertain acknowledgment remains `AmbiguousWrite` unless exact durable and
 //! ObjectStore state confirms application.
 //!
-//! Production publication caller issuance remains closed: D05 owns durable
-//! incarnation enrolment, so this build exposes no configured enrolment source,
-//! service wiring or public writer RPC. Node and recovery caller issuance are
-//! crate-internal; external API consumers cannot mint either form.
+//! D05-A adds durable incarnation enrolment (`enrollment`): the immutable
+//! operator roster, the canonical QENR v1 count/binding/denial records and the
+//! fenced Coordinator `with_enrollment` path that bootstraps, enrols and
+//! revokes through a dedicated admission-validated transaction route. etcd is
+//! authoritative for every binding; there is no cache or ObjectStore mirror.
+//! The crate-internal caller issuer compares an already authenticated D01 peer
+//! with the persisted tuple and current D03 epoch/live proof, so a request,
+//! grant, old binding or stale connection cannot mint a caller. D05 grant and
+//! desired-state writes compare each participant's denial absent.
+//!
+//! Production publication caller issuance remains closed to external API
+//! consumers: this build exposes no enrolment RPC, production host or writer
+//! RPC, and node/recovery caller issuance stays crate-internal. Activation and
+//! wire publication remain later D05 work.
 
 #![forbid(unsafe_code)]
 
@@ -75,6 +85,7 @@ extern crate self as quervant_distributed;
 
 pub mod catalog;
 pub mod control;
+pub mod enrollment;
 pub mod publication;
 pub mod rpc;
 pub mod service;

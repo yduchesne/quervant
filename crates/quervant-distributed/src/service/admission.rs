@@ -371,12 +371,20 @@ struct AuthEntry {
 /// A verified caller principal plus its per-principal admission handle.
 pub(crate) struct AuthenticatedPeer {
     principal: Principal,
+    #[allow(dead_code)]
+    fingerprint: [u8; 32],
     permits: Arc<Semaphore>,
 }
 
 impl AuthenticatedPeer {
     pub(crate) fn principal(&self) -> &Principal {
         &self.principal
+    }
+
+    /// The exact SHA-256 leaf fingerprint that authenticated this peer.
+    #[allow(dead_code)]
+    pub(crate) const fn fingerprint(&self) -> &[u8; 32] {
+        &self.fingerprint
     }
 }
 
@@ -442,6 +450,7 @@ impl AuthRegistry {
             .find(|entry| entry.fingerprint.as_slice() == fingerprint)
             .map(|entry| AuthenticatedPeer {
                 principal: Principal::new(entry.principal_id.clone(), entry.role),
+                fingerprint: entry.fingerprint,
                 permits: Arc::clone(&entry.permits),
             })
     }
@@ -1242,10 +1251,12 @@ mod tests {
         let alpha = AuthenticatedPeer {
             principal: Principal::new("alpha".to_owned(), ServiceRole::Coordinator),
             permits: Arc::new(Semaphore::new(1)),
+            fingerprint: [1u8; 32],
         };
         let beta = AuthenticatedPeer {
             principal: Principal::new("beta".to_owned(), ServiceRole::Coordinator),
             permits: Arc::new(Semaphore::new(1)),
+            fingerprint: [1u8; 32],
         };
 
         let first = admission
@@ -1253,6 +1264,7 @@ mod tests {
                 AuthenticatedPeer {
                     principal: Principal::new("alpha".to_owned(), ServiceRole::Coordinator),
                     permits: Arc::clone(&alpha.permits),
+                    fingerprint: [1u8; 32],
                 },
                 &header,
                 None,
@@ -1266,6 +1278,7 @@ mod tests {
             AuthenticatedPeer {
                 principal: Principal::new("alpha".to_owned(), ServiceRole::Coordinator),
                 permits: Arc::clone(&alpha.permits),
+                fingerprint: [1u8; 32],
             },
             &header,
             None,
@@ -1282,6 +1295,7 @@ mod tests {
                 AuthenticatedPeer {
                     principal: Principal::new("beta".to_owned(), ServiceRole::Coordinator),
                     permits: Arc::clone(&beta.permits),
+                    fingerprint: [1u8; 32],
                 },
                 &header,
                 None,
@@ -1294,6 +1308,7 @@ mod tests {
             AuthenticatedPeer {
                 principal: Principal::new("beta".to_owned(), ServiceRole::Coordinator),
                 permits: Arc::clone(&beta.permits),
+                fingerprint: [1u8; 32],
             },
             &header,
             None,
@@ -1328,6 +1343,7 @@ mod tests {
         let peer = AuthenticatedPeer {
             principal: Principal::new("alpha".to_owned(), ServiceRole::Coordinator),
             permits: Arc::new(Semaphore::new(1)),
+            fingerprint: [1u8; 32],
         };
         shutdown.cancel();
         assert_eq!(
@@ -1356,6 +1372,7 @@ mod tests {
         let peer = AuthenticatedPeer {
             principal: Principal::new("alpha".to_owned(), ServiceRole::Coordinator),
             permits: Arc::new(Semaphore::new(1)),
+            fingerprint: [1u8; 32],
         };
         let context = admission
             .admit_negotiate(peer, &header_with(100), None)
@@ -1390,6 +1407,7 @@ mod tests {
         let peer = AuthenticatedPeer {
             principal: Principal::new("alpha".to_owned(), ServiceRole::Coordinator),
             permits: Arc::new(Semaphore::new(1)),
+            fingerprint: [1u8; 32],
         };
         assert_eq!(
             admission

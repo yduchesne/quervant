@@ -17,14 +17,14 @@
 //! constructor, so the node form can only be derived from an identity that D01
 //! already authenticated.
 //!
-//! Production node issuance remains **closed**: D05 owns durable incarnation
-//! enrolment, so this build exposes no configured enrolment source and no
-//! service/RPC wiring. `NodeEnrollment::new` and `PublicationCaller::node` are
-//! crate-internal seams D05 will feed; external API consumers cannot mint a
-//! caller from a principal and an arbitrary node/incarnation binding. The
-//! recovery form is likewise issued only by the crate's trusted control path,
-//! and only after the exact persisted intent and its actual owner have been
-//! verified.
+//! Production node issuance remains **closed to external API consumers**: D05-A
+//! supplies the durable roster and `NodeDriver`/`CoordinatorDriver` issuer, but
+//! this build exposes no production host, service/RPC wiring or writer RPC.
+//! `NodeEnrollment::new` and `PublicationCaller::node` remain crate-internal
+//! seams; an external consumer cannot mint a caller from a principal and an
+//! arbitrary node/incarnation binding. The recovery form is likewise issued
+//! only by the crate's trusted control path, and only after the exact persisted
+//! intent and its actual owner have been verified.
 
 use std::fmt;
 
