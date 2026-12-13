@@ -346,6 +346,313 @@ fn two_node_reader_pair_requires_live_exact_assignments() {
     assert_eq!(desired_reader_pair(&view, shard), None);
 }
 
+/// A two-shard, two-configured-node desired view for the credential tests.
+fn grant_view(
+    local: ReaderMode,
+    foreign: ReaderMode,
+    other_local: ReaderMode,
+    other_foreign: ReaderMode,
+) -> ControlView {
+    let node_view = |profile: NodeProfile| NodeView {
+        profile,
+        mode: NodeMode::Enabled,
+        last_incarnation: Some(incarnation()),
+        live_incarnation: Some(incarnation()),
+        advertisement: Some(Advertisement::new(RoleMask::BOTH, 1, 0).unwrap()),
+        status: NodeStatus::Active,
+    };
+    let placement = |shard: LogicalShardId, id: NodeId, mode: ReaderMode| ReaderPlacementView {
+        assignment: Assignment::new(
+            shard,
+            AssignmentRole::Reader,
+            id,
+            incarnation(),
+            AssignmentRevision::new(1).unwrap(),
+        )
+        .unwrap(),
+        desired_mode: mode,
+        observed: ObservedReader::NotObserved,
+    };
+    let second = NodeId::new(2).unwrap();
+    let third = NodeId::new(3).unwrap();
+    let shards: Vec<ShardPlacementView> = (0..2u32)
+        .map(|index| {
+            let shard = logical_shard(index);
+            let (first, other) = if index == 0 {
+                (local, foreign)
+            } else {
+                (other_local, other_foreign)
+            };
+            ShardPlacementView {
+                shard,
+                writer: None,
+                // Node 3 is never configured but appears as a desired reader.
+                readers: vec![
+                    placement(shard, node(), first),
+                    placement(shard, second, other),
+                    placement(shard, third, ReaderMode::Assign),
+                ],
+                diagnostics: Vec::new(),
+            }
+        })
+        .collect();
+    ControlView {
+        catalog_view: quervant_distributed::catalog::CatalogView::new(
+            cid(),
+            1,
+            1,
+            CatalogVersion::new(0),
+        )
+        .unwrap(),
+        term: 1,
+        leader: None,
+        state_revision: 1,
+        last_writing_term: 1,
+        nodes: vec![
+            node_view(profile_with(2, 2)),
+            node_view(second_profile_with(2)),
+        ],
+        managed: vec![ManagedIndexView {
+            index_id: index_id(),
+            schema_version: SchemaVersion::INITIAL,
+            schema_sha: [1; 32],
+            routing: RoutingTopology::new(2).unwrap(),
+            policy: PlacementPolicy::new(2, 2, 3, 3, 4).unwrap(),
+            catalog_current: true,
+            shards,
+        }],
+    }
+}
+
+#[test]
+fn reader_recovery_grants_cover_only_exact_configured_assign_readers() {
+    let shard = logical_shard(0);
+    let second = NodeId::new(2).unwrap();
+    let view = grant_view(
+        ReaderMode::Assign,
+        ReaderMode::Assign,
+        ReaderMode::Assign,
+        ReaderMode::Drain,
+    );
+    let grants = assigned_recovery_grants(&view, &[node(), second], shard);
+    assert_eq!(
+        grants,
+        std::collections::BTreeSet::from([
+            (
+                node(),
+                quervant_distributed::catalog::store::recovery_key(logical_shard(0))
+            ),
+            (
+                node(),
+                quervant_distributed::catalog::store::recovery_key(logical_shard(1))
+            ),
+            (
+                second,
+                quervant_distributed::catalog::store::recovery_key(logical_shard(0))
+            ),
+        ]),
+        "only exact configured Assign entries are granted"
+    );
+    // A `Drain` intent for the second reader drops its shard-1 grant.
+    assert!(!grants.contains(&(
+        second,
+        quervant_distributed::catalog::store::recovery_key(logical_shard(1))
+    )));
+    // The unconfigured node 3 is a desired `Assign` reader but is never granted.
+    let third = NodeId::new(3).unwrap();
+    assert!(!grants.iter().any(|(id, _)| *id == third));
+    // Node 4 appears nowhere: it is neither configured nor assigned.
+    assert_node_unassigned(&view, NodeId::new(4).unwrap());
+}
+
+#[test]
+#[should_panic(expected = "holds no reader assignment")]
+fn reader_unassigned_node_must_hold_no_reader_intent() {
+    let view = grant_view(
+        ReaderMode::Assign,
+        ReaderMode::Assign,
+        ReaderMode::Assign,
+        ReaderMode::Assign,
+    );
+    assert_node_unassigned(&view, NodeId::new(3).unwrap());
+}
+
+#[test]
+#[should_panic(expected = "is not configured")]
+fn reader_unassigned_node_must_not_be_configured() {
+    let view = grant_view(
+        ReaderMode::Assign,
+        ReaderMode::Assign,
+        ReaderMode::Assign,
+        ReaderMode::Assign,
+    );
+    assert_node_unassigned(&view, node());
+}
+
+#[test]
+#[should_panic(expected = "is assigned the rig shard before activation")]
+fn reader_recovery_grants_refuse_missing_own_assignment() {
+    let view = grant_view(
+        ReaderMode::Drain,
+        ReaderMode::Assign,
+        ReaderMode::Assign,
+        ReaderMode::Assign,
+    );
+    let _ = assigned_recovery_grants(&view, &[node()], logical_shard(0));
+}
+
+#[test]
+#[should_panic(expected = "is live at the rig incarnation")]
+fn reader_recovery_grants_refuse_non_live_configured_node() {
+    let mut view = grant_view(
+        ReaderMode::Assign,
+        ReaderMode::Assign,
+        ReaderMode::Assign,
+        ReaderMode::Assign,
+    );
+    view.nodes[1].live_incarnation = None;
+    let _ = assigned_recovery_grants(&view, &[node(), NodeId::new(2).unwrap()], logical_shard(0));
+}
+
+#[test]
+#[should_panic(expected = "is assigned the rig shard before activation")]
+fn reader_recovery_grants_refuse_stale_assignment_incarnation() {
+    let shard = logical_shard(0);
+    let second = NodeId::new(2).unwrap();
+    let mut view = grant_view(
+        ReaderMode::Assign,
+        ReaderMode::Assign,
+        ReaderMode::Assign,
+        ReaderMode::Assign,
+    );
+    view.managed[0].shards[0].readers[1].assignment = Assignment::new(
+        shard,
+        AssignmentRole::Reader,
+        second,
+        Incarnation::new(2).unwrap(),
+        AssignmentRevision::new(1).unwrap(),
+    )
+    .unwrap();
+    let _ = assigned_recovery_grants(&view, &[node(), second], shard);
+}
+
+#[test]
+#[should_panic(expected = "the managed index is visible before reader activation")]
+fn reader_recovery_grants_require_a_managed_index() {
+    let mut view = grant_view(
+        ReaderMode::Assign,
+        ReaderMode::Assign,
+        ReaderMode::Assign,
+        ReaderMode::Assign,
+    );
+    view.managed.clear();
+    let _ = assigned_recovery_grants(&view, &[node()], logical_shard(0));
+}
+
+/// Exact `(node, recovery key)` read grants derived from one placement view.
+///
+/// A D05-C node credential may point-read only the recovery record of a shard it
+/// is administratively assigned. Only exact live `Assign` entries of configured
+/// live nodes become grants: a `Drain` entry, an unobserved shard, a stale
+/// incarnation or an unconfigured node contributes nothing, and the same
+/// `(node, shard)` pair appears once however often it is observed.
+fn assigned_recovery_grants(
+    view: &ControlView,
+    configured: &[NodeId],
+    shard: LogicalShardId,
+) -> std::collections::BTreeSet<(NodeId, Vec<u8>)> {
+    let managed = view
+        .managed()
+        .iter()
+        .find(|index| index.index_id() == shard.index())
+        .expect("the managed index is visible before reader activation");
+    assert!(
+        managed.catalog_current(),
+        "the managed index binding is current"
+    );
+    for id in configured {
+        assert!(
+            view.nodes().iter().any(|entry| {
+                entry.profile().node_id() == *id && entry.live_incarnation() == Some(incarnation())
+            }),
+            "configured reader node {id:?} is live at the rig incarnation"
+        );
+    }
+    let pairs: std::collections::BTreeSet<(NodeId, Vec<u8>)> = managed
+        .shards()
+        .iter()
+        .flat_map(|entry| entry.readers())
+        .filter(|reader| {
+            reader.desired_mode() == ReaderMode::Assign
+                && reader.assignment().incarnation() == incarnation()
+                && configured.contains(&reader.assignment().node_id())
+        })
+        .map(|reader| {
+            (
+                reader.assignment().node_id(),
+                quervant_distributed::catalog::store::recovery_key(reader.assignment().shard()),
+            )
+        })
+        .collect();
+    for id in configured {
+        assert!(
+            pairs.contains(&(
+                *id,
+                quervant_distributed::catalog::store::recovery_key(shard)
+            )),
+            "configured live reader {id:?} is assigned the rig shard before activation"
+        );
+    }
+    assert!(
+        pairs.len() <= 4,
+        "the two-shard fixture grants at most four exact reader keys"
+    );
+    pairs
+}
+
+/// Assert one node holds no placement at all: it is not configured and no
+/// shard lists any reader intent for it.
+fn assert_node_unassigned(view: &ControlView, id: NodeId) {
+    assert!(
+        !view
+            .nodes()
+            .iter()
+            .any(|entry| entry.profile().node_id() == id),
+        "fixture node {id:?} is not configured"
+    );
+    assert!(
+        view.managed()
+            .iter()
+            .flat_map(|index| index.shards())
+            .flat_map(|shard| shard.readers())
+            .all(|reader| reader.assignment().node_id() != id),
+        "fixture node {id:?} holds no reader assignment"
+    );
+}
+
+/// Provision one exact recovery-read grant per observed live `Assign` reader.
+///
+/// The rig takes one independent control view after placement is established
+/// and before any reader observation or activation, and issues at most one
+/// deduplicated exact read grant per observed `(node, shard)` pair. No grant is
+/// repeated per reconcile or pin.
+async fn provision_exact_recovery_grants(
+    cluster: &ClusterFixture,
+    shard: LogicalShardId,
+    second_node: bool,
+) {
+    let mut control = ControlReader::new(cluster.endpoints(&cluster.pki.observer));
+    let view = control.view().await.expect("independent credential view");
+    let configured: Vec<NodeId> = if second_node {
+        vec![node(), NodeId::new(2).unwrap()]
+    } else {
+        vec![node()]
+    };
+    for (id, key) in assigned_recovery_grants(&view, &configured, shard) {
+        cluster.grant_exact_recovery_read(id, &key).await;
+    }
+}
+
 fn temp_workspace(label: &str) -> PathBuf {
     tempfile::Builder::new()
         .prefix(&format!("quervant-d05c-real-{label}-"))
@@ -798,6 +1105,9 @@ impl RealReaderRig {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
         }
+        // Reader credentials are provisioned from the observed desired
+        // placement and only before any reader observation or activation.
+        provision_exact_recovery_grants(&cluster, logical_shard(0), second_node).await;
         let second_renewal = second_agent.map(|mut other| {
             let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel();
             let keeper = tokio::spawn(async move {
@@ -1277,6 +1587,35 @@ async fn assert_reader_cannot_write(rig: &RealReaderRig) {
 async fn reader_real_r01_empty_first_commit_actual_docs() {
     let mut rig = RealReaderRig::start("d05c-r01", 2).await;
     let assignment = rig.assignment();
+
+    // Independent placement proof before any reader work: node 1 holds the
+    // exact shard-0 `Assign` reader and the unconfigured node 2 holds nothing.
+    let mut control = ControlReader::new(rig.cluster.endpoints(&rig.cluster.pki.observer));
+    let view = control.view().await.expect("independent credential view");
+    assert_eq!(
+        assigned_recovery_grants(&view, &[node()], rig.shard()),
+        std::collections::BTreeSet::from([(
+            node(),
+            quervant_distributed::catalog::store::recovery_key(rig.shard())
+        )]),
+        "node 1 holds the exact desired shard-0 Assign reader"
+    );
+    let unassigned = NodeId::new(2).unwrap();
+    assert_node_unassigned(&view, unassigned);
+
+    // The real etcd RBAC boundary, not a mock: the assigned node reads exactly
+    // the root-confirmed NORMAL gate, cannot scan the recovery prefix, cannot
+    // write it, and the unassigned node is denied even that existing key.
+    let gate_key = quervant_distributed::catalog::store::recovery_key(rig.shard());
+    let gate = rig
+        .cluster
+        .assert_recovery_gate_scope(&gate_key, &[node()], &[unassigned])
+        .await;
+    let gate = crate::catalog::codec::RecoveryControl::decode(&gate.value)
+        .expect("canonical recovery control");
+    assert_eq!(gate.phase, crate::catalog::codec::PHASE_NORMAL);
+    assert!(gate.operation().is_none());
+
     assert_eq!(
         rig.reconcile(assignment).await.expect("valid empty"),
         ReaderObservation::Empty
@@ -1578,6 +1917,18 @@ async fn reader_real_r09_foreign_desire_cannot_fence_local_reader() {
     let (still_local, foreign) =
         desired_reader_pair(&view, local.shard()).expect("exact live desired reader pair");
     assert_eq!(still_local, local, "local desire remained exact");
+    assert_eq!(
+        foreign.node_id(),
+        NodeId::new(2).unwrap(),
+        "the second live reader is the foreign fixture node"
+    );
+    // Both live `Assign` readers were granted exactly this shard's gate, so
+    // each real node credential reads the record root observes, still without
+    // prefix scan or write authority.
+    let gate_key = quervant_distributed::catalog::store::recovery_key(local.shard());
+    rig.cluster
+        .assert_recovery_gate_scope(&gate_key, &[node(), NodeId::new(2).unwrap()], &[])
+        .await;
     let owner_before = rig.lifecycle.owner().snapshot();
     let counters = (
         rig.lifecycle.evidence_observations(),
