@@ -70,8 +70,13 @@
 //! reader/writer cleanup, physical disk quotas and cross-process workspace
 //! exclusivity remain deferred to D05-C/F/G2.
 
+mod reader;
 mod store;
 
+#[cfg(test)]
+mod reader_real;
+#[cfg(test)]
+mod reader_tests;
 #[cfg(test)]
 mod tests;
 
@@ -118,6 +123,36 @@ pub(crate) const DRAIN_INTERVAL: Duration = Duration::from_secs(30);
 // ---------------------------------------------------------------------------
 // Identity, proof and typed outcomes.
 // ---------------------------------------------------------------------------
+
+/// The opaque deterministic identity of one local target within an assignment.
+///
+/// D05-C supplies the complete target digest (frozen schema/routing plus the
+/// selected committed descriptor or the validated empty target). D05-B2 itself
+/// never interprets it: it only distinguishes targets so two different
+/// selections for the same assignment cannot be coalesced by mistake.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OperationTarget([u8; 32]);
+
+impl OperationTarget {
+    /// Construct one checked opaque target identity.
+    pub(crate) const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// The exact opaque bytes, for diagnostics and equality.
+    pub(crate) const fn as_bytes(self) -> [u8; 32] {
+        self.0
+    }
+}
+
+impl fmt::Debug for OperationTarget {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_tuple("OperationTarget")
+            .field(&self.0)
+            .finish()
+    }
+}
 
 /// One checked monotone local operation identity.
 ///
@@ -228,6 +263,20 @@ impl LocalLeaseProof {
     /// Controlled fixture construction (no production issuer exists in B2).
     #[cfg(test)]
     pub(crate) fn fixture(node: NodeId, incarnation: Incarnation, valid_until: Instant) -> Self {
+        Self::observed(node, incarnation, valid_until)
+    }
+
+    /// Bind one proof already derived from a guarded node session.
+    ///
+    /// This is crate-private specifically so a caller cannot fabricate a lease:
+    /// the D05-C guarded authority mints it from the exact held session validity
+    /// returned by the checked etcd observation. It does not mint authority on
+    /// its own.
+    pub(crate) const fn observed(
+        node: NodeId,
+        incarnation: Incarnation,
+        valid_until: Instant,
+    ) -> Self {
         Self {
             node,
             incarnation,
@@ -255,6 +304,7 @@ impl LocalLeaseProof {
 /// wants on this node. It is observed separately from the view so a
 /// contradictory view/desire pair fails closed instead of being reconciled
 /// away.
+#[derive(Clone)]
 pub(crate) struct ProofSnapshot {
     view: Arc<ControlView>,
     desired: Arc<[Assignment]>,
@@ -507,6 +557,10 @@ pub(crate) struct OperationSnapshot {
     pub(crate) settled: bool,
     pub(crate) cleanup_done: bool,
     pub(crate) outcome: Option<OperationOutcome>,
+    /// The complete local target identity once a target-aware lifecycle bound
+    /// it, or `None` for an ordinary B2 operation or a provisional reader
+    /// reservation that has not selected its target yet.
+    pub(crate) target: Option<OperationTarget>,
 }
 
 impl OperationSnapshot {
@@ -638,6 +692,9 @@ impl Drop for PinGuard {
 
 struct OperationRecord {
     id: LocalOperationId,
+    /// The complete local target identity, when the operation was admitted by
+    /// a target-aware lifecycle. Ordinary B2 operations leave it absent.
+    target: Option<OperationTarget>,
     role: PhysicalRole,
     policy: PlacementPolicy,
     phase: Phase,
@@ -670,8 +727,19 @@ impl OperationRecord {
         policy: PlacementPolicy,
         now: Instant,
     ) -> Self {
+        Self::queued_target(id, None, role, policy, now)
+    }
+
+    fn queued_target(
+        id: LocalOperationId,
+        target: Option<OperationTarget>,
+        role: PhysicalRole,
+        policy: PlacementPolicy,
+        now: Instant,
+    ) -> Self {
         Self {
             id,
+            target,
             role,
             policy,
             phase: Phase::Queued,
@@ -902,6 +970,39 @@ impl OwnerState {
             .iter()
             .find(|record| record.id.assignment == assignment)
             .map(|record| record.id)
+    }
+
+    /// The exact target identity already admitted for one assignment.
+    fn find_target(
+        &self,
+        assignment: Assignment,
+        target: OperationTarget,
+    ) -> Option<LocalOperationId> {
+        self.records
+            .iter()
+            .find(|record| record.id.assignment == assignment && record.target == Some(target))
+            .map(|record| record.id)
+    }
+
+    /// The retained operation of one assignment that matches the supplied
+    /// scoped target, where `None` selects the target-unknown form.
+    fn find_scoped_target(
+        &self,
+        assignment: Assignment,
+        target: Option<OperationTarget>,
+    ) -> Option<LocalOperationId> {
+        match target {
+            Some(target) => self.find_target(assignment, target),
+            None => self
+                .records
+                .iter()
+                .find(|record| {
+                    record.id.assignment == assignment
+                        && record.target.is_none()
+                        && record.phase != Phase::Retiring
+                })
+                .map(|record| record.id),
+        }
     }
 
     fn admission_error(&self) -> Result<(), LocalError> {
@@ -1478,21 +1579,25 @@ impl OwnerInner {
         match loss {
             ProofLoss::None => (ids, 0),
             ProofLoss::Exact => {
-                let Some(id) = state.find_assignment(assignment) else {
-                    return (ids, 0);
-                };
-                if state
-                    .record(id)
-                    .is_some_and(|record| record.phase == Phase::Queued)
-                {
-                    state.discard_queued(id);
-                    return (ids, 0);
-                }
-                if let Some(record) = state.record_mut(id) {
+                let mut count = 0;
+                for record in &mut state.records {
+                    if record.id.assignment != assignment {
+                        continue;
+                    }
+                    if record.phase == Phase::Queued {
+                        continue;
+                    }
                     record.retire_with(OperationOutcome::ProofRejected);
+                    ids[count] = Some(record.id);
+                    count += 1;
                 }
-                ids[0] = Some(id);
-                (ids, 1)
+                if count == 0 {
+                    if let Some(id) = state.find_assignment(assignment) {
+                        state.discard_queued(id);
+                    }
+                    return (ids, 0);
+                }
+                (ids, count)
             }
             ProofLoss::Node => {
                 if state.lifetime.is_none() && state.records.is_empty() {
@@ -2111,6 +2216,13 @@ impl LocalOwner {
         self.inner.gate.get_credit_units()
     }
 
+    /// The node-wide store gate, used only by deterministic controls that park a
+    /// provider call before its credit or dispatch commitment.
+    #[cfg(test)]
+    pub(crate) fn gate(&self) -> &StoreGate {
+        &self.inner.gate
+    }
+
     /// One explicit operation observation.
     pub(crate) fn operation(&self, id: LocalOperationId) -> Option<OperationSnapshot> {
         let state = self.inner.lock();
@@ -2124,7 +2236,87 @@ impl LocalOwner {
             settled: record.settled,
             cleanup_done: record.cleanup_done,
             outcome: record.outcome,
+            target: record.target,
         })
+    }
+
+    /// Every retained operation identity of one exact assignment.
+    ///
+    /// The scan touches at most [`MAX_LOCAL_RECORDS`] records and performs no
+    /// remote I/O, so a lifecycle observation can be derived from all actual B2
+    /// state instead of a private history that may lag it.
+    pub(crate) fn assignment_operations(&self, assignment: Assignment) -> Vec<LocalOperationId> {
+        let state = self.inner.lock();
+        state
+            .records
+            .iter()
+            .filter(|record| record.id.assignment == assignment)
+            .map(|record| record.id)
+            .collect()
+    }
+
+    /// Whether any retained operation record belongs to this exact assignment.
+    ///
+    /// This is the bounded local test used to keep per-assignment selection lanes
+    /// and diagnostic metadata tied to actual B2 state.
+    pub(crate) fn operation_retained(&self, assignment: Assignment) -> bool {
+        let state = self.inner.lock();
+        state
+            .records
+            .iter()
+            .any(|record| record.id.assignment == assignment)
+    }
+
+    /// The exact retiring operation of one assignment whose owned cleanup is
+    /// still quarantined, if any.
+    ///
+    /// This selects the record that actually carries `CleanupPending`, never a
+    /// newer history entry, so a successor that is already active can never be
+    /// mistaken for the predecessor whose cleanup must be retried.
+    pub(crate) fn pending_cleanup(&self, assignment: Assignment) -> Option<LocalOperationId> {
+        let state = self.inner.lock();
+        state
+            .records
+            .iter()
+            .find(|record| {
+                record.id.assignment == assignment
+                    && record.phase == Phase::Retiring
+                    && record.outcome == Some(OperationOutcome::CleanupPending)
+            })
+            .map(|record| record.id)
+    }
+
+    /// Bind the complete local target identity of one provisional operation.
+    ///
+    /// A provisional reservation is keyed by its exact assignment before the
+    /// target is known; the supervised body binds the selected target exactly
+    /// once under the per-assignment selection lane. A second, different
+    /// binding is refused, so no later selection can substitute a target into
+    /// an already charged reservation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocalError::UnknownOperation`] for an unowned identity,
+    /// [`LocalError::Stale`] when the operation is no longer queued or opening,
+    /// and [`LocalError::InvalidConfiguration`] for a divergent rebind.
+    pub(crate) fn bind_target(
+        &self,
+        id: LocalOperationId,
+        target: OperationTarget,
+    ) -> Result<(), LocalError> {
+        let mut state = self.inner.lock();
+        let record = state.record_mut(id).ok_or(LocalError::UnknownOperation)?;
+        if !matches!(record.phase, Phase::Queued | Phase::Opening) {
+            return Err(LocalError::Stale(id));
+        }
+        match record.target {
+            None => {
+                record.target = Some(target);
+                Ok(())
+            }
+            Some(bound) if bound == target => Ok(()),
+            Some(_) => Err(LocalError::InvalidConfiguration),
+        }
     }
 
     /// Observe one desired assignment and enqueue it exactly once.
@@ -2270,6 +2462,231 @@ impl LocalOwner {
         Ok(AdmitOutcome::Admitted(id))
     }
 
+    /// Observe one desired assignment together with its complete local target.
+    ///
+    /// An identical `(assignment, target)` operation is coalesced before any
+    /// generation, queue entry or charge is allocated. A different target for
+    /// the same assignment closes the predecessor's new-pin admission and
+    /// admits one successor; the predecessor keeps its charge, workspace and
+    /// pins until it actually settles and cleans up. The D05-B capacity scan at
+    /// dispatch decides whether the overlap is affordable.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed proof, admission, quarantine, queue or generation
+    /// refusal.
+    pub(crate) fn admit_target_operation(
+        &self,
+        assignment: Assignment,
+        target: OperationTarget,
+    ) -> Result<AdmitOutcome, LocalError> {
+        self.admit_scoped_operation(assignment, Some(target))
+    }
+
+    /// Reserve one provisional operation for an assignment whose target is not
+    /// known yet.
+    ///
+    /// This is the target-unknown form of [`Self::admit_target_operation`]: a
+    /// D05-C reader reservation is charged before its preselection QPUB read and
+    /// binds the selected target exactly once inside its supervised body. A
+    /// retired predecessor that still owns its charge, workspace and pins is
+    /// retained unchanged; only a stale queued attempt is discarded.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::admit_target_operation`], plus [`LocalError::Stale`] for a
+    /// retained opening/active provisional reservation that is not eligible for
+    /// a second body.
+    pub(crate) fn admit_provisional_operation(
+        &self,
+        assignment: Assignment,
+    ) -> Result<AdmitOutcome, LocalError> {
+        self.admit_scoped_operation(assignment, None)
+    }
+
+    fn admit_scoped_operation(
+        &self,
+        assignment: Assignment,
+        target: Option<OperationTarget>,
+    ) -> Result<AdmitOutcome, LocalError> {
+        let now = Instant::now();
+        {
+            let mut state = self.inner.lock();
+            // Closed admission and an unresolved quarantine always win over a
+            // replay result, even when a matching record is still retained.
+            if let Some((error, retired)) = state.replay_gate(assignment, Instant::now()) {
+                drop(state);
+                if let Some(id) = retired {
+                    let _ = self.inner.drive_release(id);
+                }
+                return Err(error);
+            }
+            if let Some(existing) = state.find_scoped_target(assignment, target) {
+                if state
+                    .record(existing)
+                    .is_some_and(|record| record.phase == Phase::Retiring)
+                {
+                    return Err(LocalError::Cancelled(existing));
+                }
+                let node_deadline = state.node_deadline;
+                let due = state
+                    .record_mut(existing)
+                    .and_then(|record| record.retire_if_due(node_deadline, Instant::now()));
+                if let Some(outcome) = due {
+                    drop(state);
+                    let _ = self.inner.drive_release(existing);
+                    return Err(match outcome {
+                        OperationOutcome::Deadline => LocalError::Deadline(existing),
+                        OperationOutcome::Cancelled => LocalError::Cancelled(existing),
+                        _ => unreachable!("due phase outcome"),
+                    });
+                }
+            }
+        }
+        // A valid replay still observes fresh proof; a changed target also needs
+        // fresh proof before the predecessor is fenced.
+        let owned = {
+            let state = self.inner.lock();
+            state
+                .records
+                .iter()
+                .any(|record| record.id.assignment == assignment)
+        };
+        let proof = match self.inner.prove(assignment, owned, now) {
+            Ok(proof) => proof,
+            Err(refusal) => {
+                self.inner.apply_loss(refusal.loss, assignment);
+                return Err(refusal.into_error());
+            }
+        };
+        let role = role_of(assignment);
+        let policy = proof.policy;
+        let incarnation = assignment.incarnation();
+        let mut retired = [None; MAX_LOCAL_RECORDS];
+        let mut retired_count = 0;
+        let id = {
+            let mut state = self.inner.lock();
+            if let Some((error, due)) = state.replay_gate(assignment, Instant::now()) {
+                drop(state);
+                if let Some(id) = due {
+                    let _ = self.inner.drive_release(id);
+                }
+                return Err(error);
+            }
+            if Instant::now() >= proof.lease_until {
+                drop(state);
+                self.inner.apply_loss(ProofLoss::Node, assignment);
+                return Err(LocalError::Unproven(ProofFailure::LeaseExpired));
+            }
+            if let Some(bound) = state.lifetime {
+                if bound != incarnation {
+                    drop(state);
+                    self.inner.apply_loss(ProofLoss::Node, assignment);
+                    return Err(LocalError::AdmissionClosed);
+                }
+            } else {
+                state.lifetime = Some(incarnation);
+            }
+            // An exact target replay after the proof observation owns no new
+            // generation and retires nothing.
+            if let Some(existing) = state.find_scoped_target(assignment, target) {
+                if state
+                    .record(existing)
+                    .is_some_and(|record| record.phase == Phase::Retiring)
+                {
+                    return Err(LocalError::Cancelled(existing));
+                }
+                let node_deadline = state.node_deadline;
+                let due = state
+                    .record_mut(existing)
+                    .and_then(|record| record.retire_if_due(node_deadline, Instant::now()));
+                if let Some(outcome) = due {
+                    drop(state);
+                    let _ = self.inner.drive_release(existing);
+                    return Err(match outcome {
+                        OperationOutcome::Deadline => LocalError::Deadline(existing),
+                        OperationOutcome::Cancelled => LocalError::Cancelled(existing),
+                        _ => unreachable!("due phase outcome"),
+                    });
+                }
+                return Ok(AdmitOutcome::Coalesced(existing));
+            }
+            // Close every predecessor's new-pin admission before allocating the
+            // successor. Queued predecessors are discarded with no charge; a
+            // live predecessor keeps its charge, workspace and pins.
+            //
+            // A target-unknown reservation must never retire the caller's own
+            // in-flight attempt: a retained queued attempt is stale and a
+            // retained opening/active attempt is not eligible for a second body.
+            if target.is_none()
+                && let Some(record) = state.records.iter().find(|record| {
+                    record.id.assignment == assignment
+                        && record.target.is_none()
+                        && record.phase != Phase::Retiring
+                })
+            {
+                let existing = record.id;
+                if record.phase == Phase::Queued {
+                    state.discard_queued(existing);
+                } else {
+                    return Err(LocalError::Stale(existing));
+                }
+            }
+            let mut discarded = [None; MAX_LOCAL_RECORDS];
+            let mut discarded_count = 0;
+            for record in &mut state.records {
+                if record.id.assignment != assignment {
+                    continue;
+                }
+                if target.is_some() && record.target == target {
+                    continue;
+                }
+                if record.phase == Phase::Queued {
+                    discarded[discarded_count] = Some(record.id);
+                    discarded_count += 1;
+                } else if record.phase != Phase::Retiring {
+                    record.retire_with(OperationOutcome::Cancelled);
+                    retired[retired_count] = Some(record.id);
+                    retired_count += 1;
+                }
+            }
+            for id in discarded[..discarded_count].iter().flatten() {
+                state.discard_queued(*id);
+            }
+            if u64::try_from(state.queue.len()).unwrap_or(u64::MAX)
+                >= self.inner.share.queue_items()
+            {
+                return Err(LocalError::QueueFull);
+            }
+            let retained = state
+                .records
+                .iter()
+                .filter(|record| record.role == role)
+                .count();
+            let record_cap = match role {
+                PhysicalRole::Reader => MAX_READER_RECORDS,
+                PhysicalRole::Writer => MAX_WRITER_RECORDS,
+            };
+            if retained >= record_cap {
+                return Err(LocalError::QueueFull);
+            }
+            let generation = self.inner.next_generation(&mut state)?;
+            let id = LocalOperationId {
+                assignment,
+                generation,
+            };
+            state.records.push(OperationRecord::queued_target(
+                id, target, role, policy, now,
+            ));
+            state.queue.push_back(id);
+            id
+        };
+        for id in retired[..retired_count].iter().flatten() {
+            let _ = self.inner.drive_release(*id);
+        }
+        Ok(AdmitOutcome::Admitted(id))
+    }
+
     /// Start the head queued operation once proof and D05-B capacity both admit.
     ///
     /// The owned proof is revalidated on this boundary. A refusal caused by
@@ -2283,7 +2700,6 @@ impl LocalOwner {
         &self,
         work: OpenWork,
     ) -> Result<Option<LocalOperationId>, LocalError> {
-        let now = Instant::now();
         let id = {
             let state = self.inner.lock();
             state.admission_error()?;
@@ -2301,6 +2717,29 @@ impl LocalOwner {
             }
             id
         };
+        self.dispatch_queued(id, work).map(Some)
+    }
+
+    /// Start one exact queued operation once proof and D05-B capacity admit.
+    ///
+    /// The lifecycle addresses the operation it actually admitted instead of
+    /// whichever attempt happens to sit at the queue head, so one assignment's
+    /// parked provider I/O never lets a different assignment's work be started
+    /// with the wrong body.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed admission, proof, capacity or configuration refusal.
+    pub(crate) fn dispatch(&self, id: LocalOperationId, work: OpenWork) -> Result<(), LocalError> {
+        self.dispatch_queued(id, work).map(|_| ())
+    }
+
+    fn dispatch_queued(
+        &self,
+        id: LocalOperationId,
+        work: OpenWork,
+    ) -> Result<LocalOperationId, LocalError> {
+        let now = Instant::now();
         let opening_deadline = now
             .checked_add(OPEN_DEADLINE)
             .ok_or(LocalError::InvalidConfiguration)?;
@@ -2329,10 +2768,9 @@ impl LocalOwner {
         if let Some(pending) = state.quarantine() {
             return Err(LocalError::CleanupPending(pending));
         }
-        if state.queue.front() != Some(&id)
-            || !state
-                .record(id)
-                .is_some_and(|record| record.phase == Phase::Queued)
+        if !state
+            .record(id)
+            .is_some_and(|record| record.phase == Phase::Queued)
         {
             return Err(LocalError::Stale(id));
         }
@@ -2453,10 +2891,10 @@ impl LocalOwner {
         let record = state.record_mut(id).ok_or(LocalError::Stale(id))?;
         record.task = Some(task);
         state.tasks_started = state.tasks_started.saturating_add(1);
-        state.queue.pop_front();
+        state.queue.retain(|queued| *queued != id);
         drop(state);
         OwnerInner::ensure_timer(&self.inner);
-        Ok(Some(id))
+        Ok(id)
     }
 
     /// Build the bounded data-store scope of one admitted operation.

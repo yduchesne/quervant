@@ -2001,6 +2001,15 @@ pub(crate) trait Connector: Send + Sync {
         index: usize,
         deadline: tokio::time::Instant,
     ) -> Pin<Box<dyn Future<Output = ControlResult<Self::Backend>> + Send + 'a>>;
+
+    /// The attached test-only exact-read probe, if any.
+    ///
+    /// Production connectors return `None`; the probe and its counters are
+    /// compiled out of non-test builds entirely.
+    #[cfg(test)]
+    fn read_probe(&self) -> Option<std::sync::Arc<super::etcd::ControlReadProbe>> {
+        None
+    }
 }
 
 /// Strict absolute-deadline await for an arbitrary future (plan §4.3).

@@ -1,0 +1,3315 @@
+//! D05-C real-boundary reader acceptance: owned three-member etcd + RustFS.
+//!
+//! These cases are `#[ignore]`d and selected only by the combined publication
+//! runner. The D05 reader receives only the scoped Reader credential and starts
+//! with an empty private workspace. D04 writers create and publish actual
+//! documents through the existing production path; root credentials are used
+//! only for fixture provisioning, deliberate pointer corruption and independent
+//! raw byte/QPUB/recovery observations.
+//!
+//! A missing etcd or RustFS prerequisite is a failure, never a SKIP-success.
+
+#![allow(dead_code)]
+#![allow(clippy::duplicate_mod)]
+#![allow(clippy::too_many_lines)]
+
+#[path = "../../tests/control/fixture.rs"]
+mod cluster_fixture;
+#[path = "../../../quervant-objectstore/tests/support/credentials.rs"]
+mod credentials;
+#[path = "../../tests/control/pki.rs"]
+mod pki;
+#[path = "../../../quervant-objectstore/tests/support/rustfs_fixture.rs"]
+mod rustfs_fixture;
+#[path = "../../tests/support/publication.rs"]
+mod support_publication;
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use quervant_core::analysis::{AnalyzerRegistry, NeverCancel};
+use quervant_core::contract::budget::Budgets;
+use quervant_core::contract::document::{Cardinality, Document, DocumentKey, FieldValues};
+use quervant_core::contract::query::Query;
+use quervant_core::contract::result::TopK;
+use quervant_core::contract::schema::{FieldDefinition, FieldOptions, Schema};
+use quervant_core::contract::value::{FieldType, FieldValue};
+use quervant_core::index::{Index, IndexLimits};
+use quervant_core::remote::{
+    ExternalPublicationWriter, PreparationOutcome, PreparedGeneration, RemoteBaseGeneration,
+    RemoteConfig, RemoteGeneration, RemoteTransferConfig,
+};
+use quervant_core::search::{LexicalSearcher, SearchLimits};
+use quervant_core::storage::{Directory, MemoryDirectory};
+
+use quervant_distributed::catalog::{
+    CatalogVersion, EtcdCatalog, IndexId, IndexLifecycle, IndexName, LogicalShardId, OperationId,
+    ProvisioningOperationId, RoutingTopology, SchemaVersion,
+};
+use quervant_distributed::control::{
+    Advertisement, Assignment, AssignmentRevision, AssignmentRole, BeginOutcome,
+    CONTROL_READ_CATEGORIES, ConfirmOutcome, ControlError, ControlReadCategory, ControlReadProbe,
+    ControlReader, ControlView, Coordinator, CoordinatorId, CoordinatorTick, FailureDomain,
+    FinishOutcome, Incarnation, ManagedIndexView, NodeAgent, NodeCapacity, NodeId, NodeMode,
+    NodeProfile, NodeStatus, NodeTick, NodeView, ObservedReader, PlacementPolicy, ReaderMode,
+    ReaderPlacementView, RecoveryAuthorization, RecoveryOutcome, RoleMask, ShardPlacementView,
+    bootstrap_control,
+};
+use quervant_distributed::enrollment::{EnrollmentEntry, EnrollmentRoster};
+use quervant_distributed::publication::{
+    CommittedGeneration, CommittedGenerationId, GrantId, InstalledOwner, NodeEnrollment,
+    OwnerEpoch, PointerRevision, PublicationCaller, PublicationPointer, PublicationVerifier,
+    PublishAttempt, ReconcileOutcome, RecoveryGeneration, RecoveryOperationId, Transition,
+    canonical_data_prefix, pointer_key,
+};
+use quervant_distributed::service::{Principal, ServiceRole};
+use quervant_objectstore::{
+    ByteRange, ContentDescriptor, FakeObjectStore, FaultKind, ObjectKey, ObjectMetadata,
+    ObjectStore, ObjectStoreCapabilities, ObjectStoreError, PutOutcome, PutPrecondition,
+    S3ObjectStore, TransferLimits,
+};
+
+use cluster_fixture::ClusterFixture;
+use support_publication::PublicationFixture;
+
+use super::reader::{
+    GuardedReaderAuthority, ReaderConfig, ReaderError, ReaderLifecycle, ReaderObservation,
+};
+use super::{LocalOwner, LocalProofSource, ProofFailure};
+
+const CID_BYTES: [u8; 16] = [0x21; 16];
+fn principal_name() -> String {
+    format!("d03-node-{:016x}", node().get())
+}
+
+fn cid() -> quervant_distributed::catalog::ClusterId {
+    quervant_distributed::catalog::ClusterId::from_bytes(CID_BYTES).unwrap()
+}
+
+fn node() -> NodeId {
+    NodeId::new(1).unwrap()
+}
+
+fn incarnation() -> Incarnation {
+    Incarnation::new(1).unwrap()
+}
+
+fn index_id() -> IndexId {
+    IndexId::new(1).unwrap()
+}
+
+fn index_name() -> IndexName {
+    IndexName::new("alpha").unwrap()
+}
+
+fn op(byte: u8) -> OperationId {
+    OperationId::from_bytes([byte; 16]).unwrap()
+}
+
+fn provisioning(byte: u8) -> ProvisioningOperationId {
+    ProvisioningOperationId::new(op(byte))
+}
+
+fn revision(value: u64) -> PointerRevision {
+    PointerRevision::new(value).unwrap()
+}
+
+fn recovery(value: u64) -> RecoveryGeneration {
+    RecoveryGeneration::new(value).unwrap()
+}
+
+fn epoch(value: u64) -> OwnerEpoch {
+    OwnerEpoch::new(value).unwrap()
+}
+
+fn generation(value: u64) -> CommittedGenerationId {
+    CommittedGenerationId::new(value).unwrap()
+}
+
+fn publication(byte: u8) -> quervant_distributed::publication::PublicationId {
+    quervant_distributed::publication::PublicationId::from_bytes([byte; 16]).unwrap()
+}
+
+fn owner(owner_epoch: u64) -> InstalledOwner {
+    InstalledOwner::new(
+        node(),
+        incarnation(),
+        epoch(owner_epoch),
+        GrantId::from_parts(recovery(1), epoch(owner_epoch)),
+        recovery(1),
+    )
+    .unwrap()
+}
+
+fn changed(
+    result: Result<Transition, quervant_distributed::publication::PublicationError>,
+) -> PublicationPointer {
+    match result.unwrap() {
+        Transition::Changed(pointer) => pointer,
+        Transition::Unchanged => panic!("expected a changed pointer"),
+    }
+}
+
+fn logical_shard(shard: u32) -> LogicalShardId {
+    RoutingTopology::new(2)
+        .unwrap()
+        .shard(cid(), index_id(), shard)
+        .unwrap()
+}
+
+fn assignment(shard: u32) -> Assignment {
+    Assignment::new(
+        logical_shard(shard),
+        AssignmentRole::Reader,
+        node(),
+        incarnation(),
+        AssignmentRevision::new(1).unwrap(),
+    )
+    .unwrap()
+}
+
+fn text_schema() -> Schema {
+    Schema::new(
+        vec![
+            FieldDefinition::new(
+                "body",
+                FieldType::Text,
+                Cardinality::Single,
+                FieldOptions::indexed_stored(),
+            )
+            .with_analyzer("standard_folded"),
+        ],
+        None,
+    )
+    .unwrap()
+}
+
+fn document(key: &str, body: &str) -> Document {
+    let mut document = Document::new(DocumentKey::new(key).unwrap());
+    document
+        .insert(
+            "body",
+            FieldValues::Single(FieldValue::Text(body.to_owned())),
+        )
+        .unwrap();
+    document
+}
+
+fn profile(readers: u8) -> NodeProfile {
+    profile_with(readers, 1)
+}
+
+fn profile_with(readers: u8, bootstrap_slots: u8) -> NodeProfile {
+    NodeProfile::new(
+        node(),
+        FailureDomain::new(1).unwrap(),
+        RoleMask::BOTH,
+        NodeCapacity::new(readers, 2, bootstrap_slots, 12, 16).unwrap(),
+    )
+    .unwrap()
+}
+
+fn second_profile_with(bootstrap_slots: u8) -> NodeProfile {
+    NodeProfile::new(
+        NodeId::new(2).unwrap(),
+        FailureDomain::new(2).unwrap(),
+        RoleMask::BOTH,
+        NodeCapacity::new(2, 2, bootstrap_slots, 12, 16).unwrap(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn two_node_reader_fixture_has_two_pending_slots_per_node() {
+    let first = profile_with(2, 2);
+    let second = second_profile_with(2);
+    assert_eq!(
+        (
+            first.capacity().bootstrap_slots(),
+            second.capacity().bootstrap_slots()
+        ),
+        (2, 2)
+    );
+    assert_eq!(
+        (
+            first.capacity().reader_slots(),
+            second.capacity().reader_slots()
+        ),
+        (2, 2)
+    );
+    assert_ne!(first.node_id(), second.node_id());
+    assert_ne!(first.domain(), second.domain());
+    assert_eq!(profile_with(2, 1).capacity().bootstrap_slots(), 1);
+    assert_eq!(second_profile_with(1).capacity().bootstrap_slots(), 1);
+}
+
+/// Resolve the two exact live Assign intents from an independent control view.
+fn desired_reader_pair(
+    view: &ControlView,
+    shard: LogicalShardId,
+) -> Option<(Assignment, Assignment)> {
+    let readers = view
+        .managed()
+        .iter()
+        .find(|index| index.index_id() == shard.index())?
+        .shards()
+        .iter()
+        .find(|entry| entry.shard() == shard)?
+        .readers();
+    if readers.len() != 2 {
+        return None;
+    }
+    let assigned = |id| {
+        readers
+            .iter()
+            .find(|reader| {
+                reader.assignment().node_id() == id
+                    && reader.assignment().incarnation() == incarnation()
+                    && reader.assignment().shard() == shard
+                    && reader.desired_mode() == ReaderMode::Assign
+            })
+            .map(|reader| *reader.assignment())
+    };
+    let (local, foreign) = (assigned(node())?, assigned(NodeId::new(2).unwrap())?);
+    [node(), NodeId::new(2).unwrap()]
+        .into_iter()
+        .all(|id| {
+            view.nodes().iter().any(|entry| {
+                entry.profile().node_id() == id && entry.live_incarnation() == Some(incarnation())
+            })
+        })
+        .then_some((local, foreign))
+}
+
+#[test]
+fn two_node_reader_pair_requires_live_exact_assignments() {
+    let shard = logical_shard(0);
+    let local = assignment(0);
+    let foreign = Assignment::new(
+        shard,
+        AssignmentRole::Reader,
+        NodeId::new(2).unwrap(),
+        incarnation(),
+        AssignmentRevision::new(1).unwrap(),
+    )
+    .unwrap();
+    let node_view = |profile: NodeProfile| NodeView {
+        profile,
+        mode: NodeMode::Enabled,
+        last_incarnation: Some(incarnation()),
+        live_incarnation: Some(incarnation()),
+        advertisement: Some(Advertisement::new(RoleMask::BOTH, 1, 0).unwrap()),
+        status: NodeStatus::Active,
+    };
+    let placement = |assignment| ReaderPlacementView {
+        assignment,
+        desired_mode: ReaderMode::Assign,
+        observed: ObservedReader::NotObserved,
+    };
+    let mut view = ControlView {
+        catalog_view: quervant_distributed::catalog::CatalogView::new(
+            cid(),
+            1,
+            1,
+            CatalogVersion::new(0),
+        )
+        .unwrap(),
+        term: 1,
+        leader: None,
+        state_revision: 1,
+        last_writing_term: 1,
+        nodes: vec![
+            node_view(profile_with(2, 2)),
+            node_view(second_profile_with(2)),
+        ],
+        managed: vec![ManagedIndexView {
+            index_id: index_id(),
+            schema_version: SchemaVersion::INITIAL,
+            schema_sha: [1; 32],
+            routing: RoutingTopology::new(2).unwrap(),
+            policy: PlacementPolicy::new(2, 2, 3, 3, 4).unwrap(),
+            catalog_current: true,
+            shards: vec![ShardPlacementView {
+                shard,
+                writer: None,
+                readers: vec![placement(local), placement(foreign)],
+                diagnostics: Vec::new(),
+            }],
+        }],
+    };
+    assert_eq!(desired_reader_pair(&view, shard), Some((local, foreign)));
+    view.nodes[1].live_incarnation = None;
+    assert_eq!(desired_reader_pair(&view, shard), None);
+    view.nodes[1].live_incarnation = Some(incarnation());
+    view.managed[0].shards[0].readers[1].desired_mode = ReaderMode::Drain;
+    assert_eq!(desired_reader_pair(&view, shard), None);
+    view.managed[0].shards[0].readers[1].desired_mode = ReaderMode::Assign;
+    view.managed[0].shards[0].readers.pop();
+    assert_eq!(desired_reader_pair(&view, shard), None);
+}
+
+/// A two-shard, two-configured-node desired view for the credential tests.
+fn grant_view(
+    local: ReaderMode,
+    foreign: ReaderMode,
+    other_local: ReaderMode,
+    other_foreign: ReaderMode,
+) -> ControlView {
+    let node_view = |profile: NodeProfile| NodeView {
+        profile,
+        mode: NodeMode::Enabled,
+        last_incarnation: Some(incarnation()),
+        live_incarnation: Some(incarnation()),
+        advertisement: Some(Advertisement::new(RoleMask::BOTH, 1, 0).unwrap()),
+        status: NodeStatus::Active,
+    };
+    let placement = |shard: LogicalShardId, id: NodeId, mode: ReaderMode| ReaderPlacementView {
+        assignment: Assignment::new(
+            shard,
+            AssignmentRole::Reader,
+            id,
+            incarnation(),
+            AssignmentRevision::new(1).unwrap(),
+        )
+        .unwrap(),
+        desired_mode: mode,
+        observed: ObservedReader::NotObserved,
+    };
+    let second = NodeId::new(2).unwrap();
+    let third = NodeId::new(3).unwrap();
+    let shards: Vec<ShardPlacementView> = (0..2u32)
+        .map(|index| {
+            let shard = logical_shard(index);
+            let (first, other) = if index == 0 {
+                (local, foreign)
+            } else {
+                (other_local, other_foreign)
+            };
+            ShardPlacementView {
+                shard,
+                writer: None,
+                // Node 3 is never configured but appears as a desired reader.
+                readers: vec![
+                    placement(shard, node(), first),
+                    placement(shard, second, other),
+                    placement(shard, third, ReaderMode::Assign),
+                ],
+                diagnostics: Vec::new(),
+            }
+        })
+        .collect();
+    ControlView {
+        catalog_view: quervant_distributed::catalog::CatalogView::new(
+            cid(),
+            1,
+            1,
+            CatalogVersion::new(0),
+        )
+        .unwrap(),
+        term: 1,
+        leader: None,
+        state_revision: 1,
+        last_writing_term: 1,
+        nodes: vec![
+            node_view(profile_with(2, 2)),
+            node_view(second_profile_with(2)),
+        ],
+        managed: vec![ManagedIndexView {
+            index_id: index_id(),
+            schema_version: SchemaVersion::INITIAL,
+            schema_sha: [1; 32],
+            routing: RoutingTopology::new(2).unwrap(),
+            policy: PlacementPolicy::new(2, 2, 3, 3, 4).unwrap(),
+            catalog_current: true,
+            shards,
+        }],
+    }
+}
+
+#[test]
+fn reader_recovery_grants_cover_only_exact_configured_assign_readers() {
+    let shard = logical_shard(0);
+    let second = NodeId::new(2).unwrap();
+    let view = grant_view(
+        ReaderMode::Assign,
+        ReaderMode::Assign,
+        ReaderMode::Assign,
+        ReaderMode::Drain,
+    );
+    let grants = assigned_recovery_grants(&view, &[node(), second], shard);
+    assert_eq!(
+        grants,
+        std::collections::BTreeSet::from([
+            (
+                node(),
+                quervant_distributed::catalog::store::recovery_key(logical_shard(0))
+            ),
+            (
+                node(),
+                quervant_distributed::catalog::store::recovery_key(logical_shard(1))
+            ),
+            (
+                second,
+                quervant_distributed::catalog::store::recovery_key(logical_shard(0))
+            ),
+        ]),
+        "only exact configured Assign entries are granted"
+    );
+    // A `Drain` intent for the second reader drops its shard-1 grant.
+    assert!(!grants.contains(&(
+        second,
+        quervant_distributed::catalog::store::recovery_key(logical_shard(1))
+    )));
+    // The unconfigured node 3 is a desired `Assign` reader but is never granted.
+    let third = NodeId::new(3).unwrap();
+    assert!(!grants.iter().any(|(id, _)| *id == third));
+    // Node 4 appears nowhere: it is neither configured nor assigned.
+    assert_node_unassigned(&view, NodeId::new(4).unwrap());
+}
+
+#[test]
+#[should_panic(expected = "holds no reader assignment")]
+fn reader_unassigned_node_must_hold_no_reader_intent() {
+    let view = grant_view(
+        ReaderMode::Assign,
+        ReaderMode::Assign,
+        ReaderMode::Assign,
+        ReaderMode::Assign,
+    );
+    assert_node_unassigned(&view, NodeId::new(3).unwrap());
+}
+
+#[test]
+#[should_panic(expected = "is not configured")]
+fn reader_unassigned_node_must_not_be_configured() {
+    let view = grant_view(
+        ReaderMode::Assign,
+        ReaderMode::Assign,
+        ReaderMode::Assign,
+        ReaderMode::Assign,
+    );
+    assert_node_unassigned(&view, node());
+}
+
+#[test]
+#[should_panic(expected = "is assigned the rig shard before activation")]
+fn reader_recovery_grants_refuse_missing_own_assignment() {
+    let view = grant_view(
+        ReaderMode::Drain,
+        ReaderMode::Assign,
+        ReaderMode::Assign,
+        ReaderMode::Assign,
+    );
+    let _ = assigned_recovery_grants(&view, &[node()], logical_shard(0));
+}
+
+#[test]
+#[should_panic(expected = "is live at the rig incarnation")]
+fn reader_recovery_grants_refuse_non_live_configured_node() {
+    let mut view = grant_view(
+        ReaderMode::Assign,
+        ReaderMode::Assign,
+        ReaderMode::Assign,
+        ReaderMode::Assign,
+    );
+    view.nodes[1].live_incarnation = None;
+    let _ = assigned_recovery_grants(&view, &[node(), NodeId::new(2).unwrap()], logical_shard(0));
+}
+
+#[test]
+#[should_panic(expected = "is assigned the rig shard before activation")]
+fn reader_recovery_grants_refuse_stale_assignment_incarnation() {
+    let shard = logical_shard(0);
+    let second = NodeId::new(2).unwrap();
+    let mut view = grant_view(
+        ReaderMode::Assign,
+        ReaderMode::Assign,
+        ReaderMode::Assign,
+        ReaderMode::Assign,
+    );
+    view.managed[0].shards[0].readers[1].assignment = Assignment::new(
+        shard,
+        AssignmentRole::Reader,
+        second,
+        Incarnation::new(2).unwrap(),
+        AssignmentRevision::new(1).unwrap(),
+    )
+    .unwrap();
+    let _ = assigned_recovery_grants(&view, &[node(), second], shard);
+}
+
+#[test]
+#[should_panic(expected = "the managed index is visible before reader activation")]
+fn reader_recovery_grants_require_a_managed_index() {
+    let mut view = grant_view(
+        ReaderMode::Assign,
+        ReaderMode::Assign,
+        ReaderMode::Assign,
+        ReaderMode::Assign,
+    );
+    view.managed.clear();
+    let _ = assigned_recovery_grants(&view, &[node()], logical_shard(0));
+}
+
+/// Exact `(node, recovery key)` read grants derived from one placement view.
+///
+/// A D05-C node credential may point-read only the recovery record of a shard it
+/// is administratively assigned. Only exact live `Assign` entries of configured
+/// live nodes become grants: a `Drain` entry, an unobserved shard, a stale
+/// incarnation or an unconfigured node contributes nothing, and the same
+/// `(node, shard)` pair appears once however often it is observed.
+fn assigned_recovery_grants(
+    view: &ControlView,
+    configured: &[NodeId],
+    shard: LogicalShardId,
+) -> std::collections::BTreeSet<(NodeId, Vec<u8>)> {
+    let managed = view
+        .managed()
+        .iter()
+        .find(|index| index.index_id() == shard.index())
+        .expect("the managed index is visible before reader activation");
+    assert!(
+        managed.catalog_current(),
+        "the managed index binding is current"
+    );
+    for id in configured {
+        assert!(
+            view.nodes().iter().any(|entry| {
+                entry.profile().node_id() == *id && entry.live_incarnation() == Some(incarnation())
+            }),
+            "configured reader node {id:?} is live at the rig incarnation"
+        );
+    }
+    let pairs: std::collections::BTreeSet<(NodeId, Vec<u8>)> = managed
+        .shards()
+        .iter()
+        .flat_map(|entry| entry.readers())
+        .filter(|reader| {
+            reader.desired_mode() == ReaderMode::Assign
+                && reader.assignment().incarnation() == incarnation()
+                && configured.contains(&reader.assignment().node_id())
+        })
+        .map(|reader| {
+            (
+                reader.assignment().node_id(),
+                quervant_distributed::catalog::store::recovery_key(reader.assignment().shard()),
+            )
+        })
+        .collect();
+    for id in configured {
+        assert!(
+            pairs.contains(&(
+                *id,
+                quervant_distributed::catalog::store::recovery_key(shard)
+            )),
+            "configured live reader {id:?} is assigned the rig shard before activation"
+        );
+    }
+    assert!(
+        pairs.len() <= 4,
+        "the two-shard fixture grants at most four exact reader keys"
+    );
+    pairs
+}
+
+/// Assert one node holds no placement at all: it is not configured and no
+/// shard lists any reader intent for it.
+fn assert_node_unassigned(view: &ControlView, id: NodeId) {
+    assert!(
+        !view
+            .nodes()
+            .iter()
+            .any(|entry| entry.profile().node_id() == id),
+        "fixture node {id:?} is not configured"
+    );
+    assert!(
+        view.managed()
+            .iter()
+            .flat_map(|index| index.shards())
+            .flat_map(|shard| shard.readers())
+            .all(|reader| reader.assignment().node_id() != id),
+        "fixture node {id:?} holds no reader assignment"
+    );
+}
+
+/// Provision one exact recovery-read grant per observed live `Assign` reader.
+///
+/// The rig takes one independent control view after placement is established
+/// and before any reader observation or activation, and issues at most one
+/// deduplicated exact read grant per observed `(node, shard)` pair. No grant is
+/// repeated per reconcile or pin.
+async fn provision_exact_recovery_grants(
+    cluster: &ClusterFixture,
+    shard: LogicalShardId,
+    second_node: bool,
+) {
+    let mut control = ControlReader::new(cluster.endpoints(&cluster.pki.observer));
+    let view = control.view().await.expect("independent credential view");
+    let configured: Vec<NodeId> = if second_node {
+        vec![node(), NodeId::new(2).unwrap()]
+    } else {
+        vec![node()]
+    };
+    for (id, key) in assigned_recovery_grants(&view, &configured, shard) {
+        cluster.grant_exact_recovery_read(id, &key).await;
+    }
+}
+
+fn temp_workspace(label: &str) -> PathBuf {
+    tempfile::Builder::new()
+        .prefix(&format!("quervant-d05c-real-{label}-"))
+        .tempdir()
+        .expect("unique real reader workspace")
+        .keep()
+}
+
+fn query(snapshot: &quervant_core::index::ReaderSnapshot, term: &str) -> Vec<String> {
+    let schema = text_schema();
+    let registry = AnalyzerRegistry::builtin();
+    let mut keys: Vec<String> =
+        LexicalSearcher::new(snapshot, &schema, &registry, SearchLimits::default())
+            .search(
+                &Query::Term {
+                    field: "body".to_owned(),
+                    value: FieldValue::Text(term.to_owned()),
+                },
+                TopK::new(16).unwrap(),
+                &Budgets::new(),
+                &NeverCancel,
+            )
+            .unwrap()
+            .hits
+            .into_iter()
+            .map(|hit| hit.key.as_str().to_owned())
+            .collect();
+    keys.sort();
+    keys
+}
+
+/// The exact eight production control keys observed by the test probe.
+fn control_read_keys(rig: &RealReaderRig) -> [Option<Vec<u8>>; CONTROL_READ_CATEGORIES] {
+    let cluster = cid();
+    let cluster = cluster.as_bytes();
+    let entry = &rig.enrollment;
+    [
+        Some(quervant_distributed::control::state_key()),
+        Some(quervant_distributed::enrollment::count_key(cluster)),
+        Some(
+            quervant_distributed::enrollment::principal_key(cluster, entry.principal_bytes())
+                .expect("principal key"),
+        ),
+        Some(quervant_distributed::enrollment::leaf_key(
+            cluster,
+            entry.fingerprint(),
+        )),
+        Some(quervant_distributed::enrollment::node_key(
+            cluster,
+            entry.node(),
+            entry.incarnation(),
+        )),
+        Some(quervant_distributed::enrollment::denial_key(
+            cluster,
+            entry.node(),
+            entry.incarnation(),
+        )),
+        Some(quervant_distributed::catalog::store::recovery_key(
+            rig.shard(),
+        )),
+        Some(quervant_distributed::catalog::store::schema_key(
+            index_id(),
+            SchemaVersion::INITIAL,
+        )),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// A forwarding, pausing reader store over the real scoped S3 adapter.
+//
+// The generic parameter exists only under test configuration: the real rig
+// keeps the S3 adapter, while the deterministic wrapper test injects the
+// stateful in-memory provider so no ordinary test reaches an unowned endpoint.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PauseMode {
+    /// Signal before the inner provider call, so the stale-completion control
+    /// can replace the pointer while the request is still only wrapper-local.
+    BeforeProvider,
+    /// Forward the exact provider GET, record its successful bounded result,
+    /// then signal so cancellation is exercised after real dispatch.
+    AfterProvider,
+}
+
+struct Pause {
+    mode: PauseMode,
+    arrived: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+}
+
+struct PauseStore<S = S3ObjectStore> {
+    inner: S,
+    gets: Mutex<Vec<String>>,
+    deletes: AtomicU64,
+    pause: Mutex<Option<Pause>>,
+    completed: Mutex<Option<(String, usize)>>,
+}
+
+impl<S: ObjectStore> PauseStore<S> {
+    fn new(inner: S) -> Self {
+        Self {
+            inner,
+            gets: Mutex::new(Vec::new()),
+            deletes: AtomicU64::new(0),
+            pause: Mutex::new(None),
+            completed: Mutex::new(None),
+        }
+    }
+
+    fn reset(&self) {
+        self.gets.lock().unwrap().clear();
+        self.deletes.store(0, Ordering::SeqCst);
+        *self.completed.lock().unwrap() = None;
+    }
+
+    fn completed_provider_read(&self) -> Option<(String, usize)> {
+        self.completed.lock().unwrap().clone()
+    }
+
+    fn data_gets(&self) -> u64 {
+        self.gets
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|key| key.contains("/data/"))
+            .count() as u64
+    }
+
+    fn get_keys(&self) -> Vec<String> {
+        self.gets.lock().unwrap().clone()
+    }
+
+    fn arm_pause(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        self.arm_pause_with(PauseMode::BeforeProvider)
+    }
+
+    fn arm_post_provider_pause(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        self.arm_pause_with(PauseMode::AfterProvider)
+    }
+
+    fn arm_pause_with(
+        &self,
+        mode: PauseMode,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (arrived, arrived_rx) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = tokio::sync::oneshot::channel();
+        *self.pause.lock().unwrap() = Some(Pause {
+            mode,
+            arrived,
+            release: release_rx,
+        });
+        (arrived_rx, release)
+    }
+}
+
+impl<S: ObjectStore> ObjectStore for PauseStore<S> {
+    fn capabilities(&self) -> ObjectStoreCapabilities {
+        self.inner.capabilities()
+    }
+
+    async fn put(
+        &self,
+        key: &ObjectKey,
+        expected: &ContentDescriptor,
+        body: &[u8],
+        precondition: PutPrecondition,
+        limits: &TransferLimits,
+    ) -> Result<PutOutcome, ObjectStoreError> {
+        self.inner
+            .put(key, expected, body, precondition, limits)
+            .await
+    }
+
+    async fn get(
+        &self,
+        key: &ObjectKey,
+        range: Option<ByteRange>,
+        limits: &TransferLimits,
+    ) -> Result<Vec<u8>, ObjectStoreError> {
+        self.gets.lock().unwrap().push(key.as_str().to_owned());
+        let pause = if key.as_str().contains("/data/") {
+            self.pause.lock().unwrap().take()
+        } else {
+            None
+        };
+        match pause {
+            Some(pause) if pause.mode == PauseMode::AfterProvider => {
+                let bytes = self.inner.get(key, range, limits).await?;
+                assert!(
+                    bytes.len() as u64 <= limits.max_bytes,
+                    "the provider response stayed within its transfer bound"
+                );
+                *self.completed.lock().unwrap() = Some((key.as_str().to_owned(), bytes.len()));
+                let _ = pause.arrived.send(());
+                let _ = pause.release.await;
+                Ok(bytes)
+            }
+            Some(pause) => {
+                let _ = pause.arrived.send(());
+                let _ = pause.release.await;
+                self.inner.get(key, range, limits).await
+            }
+            None => self.inner.get(key, range, limits).await,
+        }
+    }
+
+    async fn head(&self, key: &ObjectKey) -> Result<ObjectMetadata, ObjectStoreError> {
+        self.inner.head(key).await
+    }
+
+    async fn delete(&self, key: &ObjectKey) -> Result<(), ObjectStoreError> {
+        self.deletes.fetch_add(1, Ordering::SeqCst);
+        self.inner.delete(key).await
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Real fixture.
+// ---------------------------------------------------------------------------
+
+struct RealReaderRig {
+    cluster: ClusterFixture,
+    fixture: PublicationFixture,
+    coord: Coordinator,
+    root: Arc<S3ObjectStore>,
+    writer: Arc<S3ObjectStore>,
+    reader: Arc<PauseStore>,
+    lifecycle: ReaderLifecycle<PauseStore>,
+    authority: Arc<GuardedReaderAuthority>,
+    workspace: PathBuf,
+    verifier: PublicationVerifier,
+    schema: Schema,
+    enrollment: EnrollmentEntry,
+    roster: EnrollmentRoster,
+    reader_assignment: Assignment,
+    second_renewal: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    )>,
+    published: Option<PreparedGeneration>,
+}
+
+impl RealReaderRig {
+    async fn start(label: &str, reader_capacity: u8) -> Self {
+        Self::start_with(label, reader_capacity, 1, 1).await
+    }
+
+    /// Start one rig with explicit profile bootstrap slots and materializations,
+    /// so an approved two-slot reader overlap is actually admissible.
+    async fn start_with(
+        label: &str,
+        reader_capacity: u8,
+        bootstrap_slots: u8,
+        materializations: u64,
+    ) -> Self {
+        Self::start_staged(
+            label,
+            reader_capacity,
+            bootstrap_slots,
+            materializations,
+            false,
+            false,
+        )
+        .await
+    }
+
+    async fn start_staged(
+        label: &str,
+        reader_capacity: u8,
+        bootstrap_slots: u8,
+        materializations: u64,
+        pause_before_finish: bool,
+        second_node: bool,
+    ) -> Self {
+        let schema = text_schema();
+        let cluster = ClusterFixture::start().await;
+        let expected_entry = {
+            let _ = EtcdCatalog::bootstrap_new(cluster.config(&cluster.pki.catalog_bootstrap))
+                .await
+                .expect("D02 bootstrap");
+            let mut catalog = EtcdCatalog::open(cluster.config(&cluster.pki.catalog_writer))
+                .await
+                .expect("D02 open");
+            catalog
+                .create(op(1), index_name(), &schema, 2)
+                .await
+                .expect("create alpha")
+                .entry_version()
+        };
+        bootstrap_control(cluster.endpoints(&cluster.pki.bootstrap))
+            .await
+            .expect("control bootstrap");
+
+        let fixture = PublicationFixture::provision(label, cid(), index_id(), 2).await;
+        let root = Arc::new(
+            S3ObjectStore::new(quervant_objectstore::S3Config::rustfs(
+                fixture.http.endpoint().to_owned(),
+                fixture.http.region().to_owned(),
+                fixture.bucket.clone(),
+                fixture.root.access.clone(),
+                fixture.root.secret.clone(),
+            ))
+            .expect("root store"),
+        );
+        let writer = Arc::new(fixture.writer_store(0));
+        let reader = Arc::new(PauseStore::new(fixture.reader_store(0)));
+        let workspace = temp_workspace(label);
+        std::fs::create_dir_all(&workspace).unwrap();
+        let verifier = PublicationVerifier::new(temp_workspace(&format!("{label}-verify")));
+
+        let enrollment = EnrollmentEntry::new(
+            principal_name(),
+            cluster.pki.nodes[0].fingerprint,
+            node(),
+            incarnation(),
+            ServiceRole::SearchNode,
+        )
+        .unwrap();
+        let second_enrollment = second_node.then(|| {
+            EnrollmentEntry::new(
+                format!("d03-node-{:016x}", 2),
+                cluster.pki.nodes[1].fingerprint,
+                NodeId::new(2).unwrap(),
+                incarnation(),
+                ServiceRole::SearchNode,
+            )
+            .unwrap()
+        });
+        let mut entries = vec![enrollment.clone()];
+        entries.extend(second_enrollment.iter().cloned());
+        let roster = EnrollmentRoster::new(cid(), cluster.native(), entries).unwrap();
+        let local_profile = profile_with(reader_capacity, bootstrap_slots);
+        let second_profile = second_node.then(|| second_profile_with(bootstrap_slots));
+        let mut enrollment_coord = Coordinator::with_enrollment(
+            cluster.endpoints(&cluster.pki.coord_a),
+            CoordinatorId::new(1).unwrap(),
+            roster.clone(),
+        )
+        .unwrap();
+        acquire(&mut enrollment_coord).await;
+        enrollment_coord
+            .configure_node(local_profile)
+            .await
+            .expect("configure node");
+        if let Some(profile) = second_profile {
+            enrollment_coord
+                .configure_node(profile)
+                .await
+                .expect("configure node 2");
+        }
+        enrollment_coord
+            .manage_index(index_id(), PlacementPolicy::new(2, 2, 3, 3, 4).unwrap())
+            .await
+            .expect("manage index");
+        let mut agent = NodeAgent::new_guarded(
+            cluster.endpoints(&cluster.pki.nodes[0]),
+            node(),
+            Advertisement::new(RoleMask::BOTH, 1, 0).unwrap(),
+            incarnation(),
+        );
+        assert!(matches!(
+            agent.tick().await.expect("guarded registration"),
+            NodeTick::Registered { .. }
+        ));
+        let mut second_agent = if second_node {
+            let mut other = NodeAgent::new_guarded(
+                cluster.endpoints(&cluster.pki.nodes[1]),
+                NodeId::new(2).unwrap(),
+                Advertisement::new(RoleMask::BOTH, 1, 0).unwrap(),
+                incarnation(),
+            );
+            assert!(matches!(
+                other.tick().await.expect("node 2 registration"),
+                NodeTick::Registered { .. }
+            ));
+            Some(other)
+        } else {
+            None
+        };
+        enrollment_coord
+            .bootstrap_enrollment()
+            .await
+            .expect("enrollment bootstrap");
+        enrollment_coord
+            .enrol_node(node(), incarnation())
+            .await
+            .expect("node enrolment");
+        if second_enrollment.is_some() {
+            enrollment_coord
+                .enrol_node(NodeId::new(2).unwrap(), incarnation())
+                .await
+                .expect("node 2 enrolment");
+        }
+        // The enrollment coordinator has no further role. Relinquish leadership
+        // so the ordinary D04 control coordinator can acquire it immediately.
+        let _ = enrollment_coord.resign().await;
+        let mut coord = Coordinator::new(
+            cluster.endpoints(&cluster.pki.coord_b),
+            CoordinatorId::new(2).unwrap(),
+        );
+        acquire(&mut coord).await;
+        let mut reader_assignment =
+            ensure_assignments(&mut coord, &cluster, &mut agent, second_agent.as_mut()).await;
+        if let Some(other) = second_agent.as_mut() {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+            loop {
+                agent.tick().await.expect("renew node 1");
+                other.tick().await.expect("renew node 2");
+                coord.tick().await.expect("two-node placement tick");
+                let mut reader = ControlReader::new(cluster.endpoints(&cluster.pki.observer));
+                let view = reader.view().await.expect("two-node desired view");
+                if let Some((local, _foreign)) = desired_reader_pair(&view, logical_shard(0)) {
+                    reader_assignment = local;
+                    break;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    // The fixture has one managed index and two shards. The
+                    // capped view Debug includes writer and reader modes/nodes.
+                    let placements: Vec<_> = view.managed().iter().take(2).collect();
+                    let pending = [node(), NodeId::new(2).unwrap()].map(|id| {
+                        view.managed()
+                            .iter()
+                            .flat_map(|index| index.shards())
+                            .flat_map(|shard| shard.readers())
+                            .filter(|reader| {
+                                reader.assignment().node_id() == id
+                                    && reader.desired_mode() == ReaderMode::Assign
+                                    && !matches!(
+                                        reader.observed(),
+                                        ObservedReader::ReportedReady { .. }
+                                    )
+                            })
+                            .count()
+                    });
+                    let nodes: Vec<_> = view.nodes().iter().take(2).collect();
+                    panic!(
+                        "two-node desired reader placement: placements={placements:?}, pending={pending:?}, nodes={nodes:?}"
+                    );
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+        // Reader credentials are provisioned from the observed desired
+        // placement and only before any reader observation or activation.
+        provision_exact_recovery_grants(&cluster, logical_shard(0), second_node).await;
+        let second_renewal = second_agent.map(|mut other| {
+            let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel();
+            let keeper = tokio::spawn(async move {
+                while tokio::time::timeout(std::time::Duration::from_secs(2), &mut stop_rx)
+                    .await
+                    .is_err()
+                {
+                    other.tick().await.expect("node 2 lease renewal");
+                }
+            });
+            (stop_tx, keeper)
+        });
+        // Provision both shards through the existing D04 transaction route.
+        let operation = provisioning(0x91);
+        assert_eq!(
+            coord
+                .begin_provisioning(index_id(), expected_entry, operation)
+                .await
+                .expect("begin provisioning"),
+            BeginOutcome::Admitted
+        );
+        for shard in 0..2u32 {
+            let store = fixture.authority_store(0);
+            assert_eq!(
+                coord
+                    .initialize_provisioning_shard(index_id(), operation, shard, &store)
+                    .await
+                    .expect("initialize shard"),
+                ConfirmOutcome::Confirmed
+            );
+        }
+        if !pause_before_finish {
+            Self::finish_initial_provisioning(&mut coord, &fixture).await;
+        }
+
+        let capacity_share = |profile: NodeProfile| {
+            quervant_distributed::capacity::NodeShare::new(
+                u64::from(profile.capacity().reader_slots()),
+                2,
+                materializations,
+                32,
+                4096,
+                8192,
+                8,
+                128,
+                64,
+            )
+            .unwrap()
+        };
+        let mut capacity_entries = vec![
+            quervant_distributed::capacity::CapacityEntry::new(
+                local_profile,
+                capacity_share(local_profile),
+                1,
+                "/var/lib/quervant/node-1",
+            )
+            .unwrap(),
+        ];
+        if let Some(profile) = second_profile {
+            capacity_entries.push(
+                quervant_distributed::capacity::CapacityEntry::new(
+                    profile,
+                    capacity_share(profile),
+                    2,
+                    "/var/lib/quervant/node-2",
+                )
+                .unwrap(),
+            );
+        }
+        let capacity = quervant_distributed::capacity::CapacityRoster::new(
+            cid(),
+            cluster.native(),
+            capacity_entries,
+        )
+        .unwrap();
+        if let Some(foreign_profile) = second_profile {
+            let mut reader = ControlReader::new(cluster.endpoints(&cluster.pki.observer));
+            let view = reader.view().await.expect("independent two-node view");
+            assert_eq!(view.nodes().len(), 2, "both configured nodes are visible");
+            assert!(
+                view.managed()
+                    .iter()
+                    .any(|index| index.index_id() == index_id())
+            );
+            let (local, foreign) = desired_reader_pair(&view, logical_shard(0))
+                .expect("both enrolled nodes have exact live Assign readers");
+            assert_eq!(local, reader_assignment);
+            assert_eq!(foreign.node_id(), foreign_profile.node_id());
+            assert_eq!(*view.nodes()[0].profile(), local_profile);
+            assert_eq!(*view.nodes()[1].profile(), foreign_profile);
+            assert_eq!(capacity.entries().len(), 2);
+            assert_eq!(*capacity.entries()[0].profile(), local_profile);
+            assert_eq!(*capacity.entries()[1].profile(), foreign_profile);
+            assert_eq!(capacity.entries()[0].host_id(), 1);
+            assert_eq!(capacity.entries()[1].host_id(), 2);
+            assert_ne!(
+                capacity.entries()[0].workspace_root(),
+                capacity.entries()[1].workspace_root()
+            );
+            let old_roster = quervant_distributed::capacity::CapacityRoster::new(
+                cid(),
+                cluster.native(),
+                vec![capacity.entries()[0].clone()],
+            )
+            .unwrap();
+            assert_eq!(
+                old_roster.prepare(&view, std::iter::empty()).err(),
+                Some(ControlError::InvalidInput),
+                "the old one-entry fixture fails at prepare against the live view"
+            );
+            capacity
+                .prepare(&view, std::iter::empty())
+                .expect("the corrected roster prepares against the live view");
+        }
+        let authority = Arc::new(GuardedReaderAuthority::new(agent, enrollment.clone()));
+        let owner = Arc::new(
+            LocalOwner::new(
+                capacity,
+                node(),
+                authority.clone() as Arc<dyn LocalProofSource>,
+            )
+            .expect("reader owner"),
+        );
+        let mut config = ReaderConfig::new(&workspace);
+        config.transfer = RemoteTransferConfig::default()
+            .with_max_total_http_requests(4)
+            .with_max_concurrent_ranges(2)
+            .with_max_concurrent_segment_fills(2);
+        let authority_dyn: Arc<dyn super::reader::ReaderAuthority> = authority.clone();
+        let lifecycle = ReaderLifecycle::new(owner, authority_dyn, Arc::clone(&reader), config);
+
+        Self {
+            cluster,
+            fixture,
+            coord,
+            root,
+            writer,
+            reader,
+            lifecycle,
+            authority,
+            workspace,
+            verifier,
+            schema,
+            enrollment,
+            roster,
+            reader_assignment,
+            second_renewal,
+            published: None,
+        }
+    }
+
+    async fn finish_initial_provisioning(coord: &mut Coordinator, fixture: &PublicationFixture) {
+        let finish_store = fixture.authority_store(0);
+        assert_eq!(
+            coord
+                .finish_provisioning(index_id(), provisioning(0x91), op(0x92), &finish_store)
+                .await
+                .expect("finish provisioning"),
+            FinishOutcome::Provisioned
+        );
+        let grant = coord
+            .allocate_writer_grant(logical_shard(0), &fixture.authority_store(0))
+            .await
+            .expect("writer grant");
+        coord
+            .install_owner(
+                logical_shard(0),
+                grant.grant_id(),
+                &fixture.authority_store(0),
+            )
+            .await
+            .expect("install owner");
+    }
+
+    fn shard(&self) -> LogicalShardId {
+        logical_shard(0)
+    }
+
+    fn assignment(&self) -> Assignment {
+        self.reader_assignment
+    }
+
+    async fn keepalive(&self) {
+        self.authority.refresh().await;
+    }
+
+    async fn reconcile(&self, assignment: Assignment) -> Result<ReaderObservation, ReaderError> {
+        self.keepalive().await;
+        self.lifecycle.reconcile(assignment).await
+    }
+
+    async fn pin(
+        &self,
+        assignment: Assignment,
+    ) -> Result<super::reader::ReaderPin<super::ScopedObjectStore<PauseStore>>, ReaderError> {
+        self.keepalive().await;
+        self.lifecycle.pin(assignment).await
+    }
+
+    fn pointer_path(&self) -> String {
+        self.fixture.layouts[0].full("authority/CURRENT")
+    }
+
+    fn pointer(&self) -> PublicationPointer {
+        let bytes = self.fixture.root_get(&self.pointer_path()).body;
+        PublicationPointer::decode(&bytes, self.shard()).expect("canonical pointer")
+    }
+
+    fn put_pointer(&self, pointer: &PublicationPointer) {
+        let response = self
+            .fixture
+            .root_put(&self.pointer_path(), &pointer.encode().unwrap());
+        assert_eq!(response.status, 200, "pointer replacement");
+    }
+
+    fn caller(&self) -> PublicationCaller {
+        let principal = Principal::new(principal_name(), ServiceRole::SearchNode);
+        let enrollment = NodeEnrollment::new(principal_name(), node(), incarnation()).unwrap();
+        PublicationCaller::node(&principal, &enrollment).unwrap()
+    }
+
+    async fn prepare(
+        &self,
+        base: RemoteBaseGeneration,
+        key: &str,
+        body: &str,
+    ) -> PreparedGeneration {
+        let workspace = temp_workspace(&format!("writer-{key}"));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let config = RemoteConfig::new(canonical_data_prefix(self.shard()).unwrap(), &workspace);
+        let mut writer = ExternalPublicationWriter::open_from_base(
+            Arc::clone(&self.writer),
+            config,
+            self.schema.clone(),
+            AnalyzerRegistry::builtin(),
+            IndexLimits::default(),
+            base,
+        )
+        .await
+        .expect("open publication writer");
+        writer.insert(document(key, body)).expect("insert");
+        let prepared = match writer.prepare_commit().await.expect("prepare commit") {
+            PreparationOutcome::Prepared(prepared) => prepared,
+            PreparationOutcome::NoChange => panic!("preparation must advance"),
+        };
+        writer.close().expect("close writer");
+        let _ = std::fs::remove_dir_all(&workspace);
+        prepared
+    }
+
+    async fn publish(&mut self, prepared: &PreparedGeneration, publication_byte: u8) -> u64 {
+        let pointer = self.pointer();
+        let base = match pointer.committed() {
+            Some(committed) => RemoteBaseGeneration::Committed(
+                RemoteGeneration::new(committed.generation().get(), committed.manifest()).unwrap(),
+            ),
+            None => RemoteBaseGeneration::Empty,
+        };
+        let attempt = PublishAttempt::new(
+            self.shard(),
+            recovery(1),
+            GrantId::from_parts(recovery(1), epoch(1)),
+            pointer.revision(),
+            base,
+            prepared.candidate().clone(),
+            publication(publication_byte),
+        )
+        .expect("publish attempt");
+        let verifier = self.verifier.clone();
+        let outcome = self
+            .coord
+            .publish_generation(
+                &self.caller(),
+                attempt,
+                &verifier,
+                Arc::new(self.fixture.authority_store(0)),
+            )
+            .await
+            .expect("publish generation");
+        assert_eq!(outcome, ReconcileOutcome::CommittedCurrent);
+        self.published = Some(prepared.clone());
+        self.keepalive().await;
+        self.pointer().revision().get()
+    }
+
+    async fn open_committed(&mut self, key: &str, body: &str) -> PreparedGeneration {
+        let prepared = self.prepare(RemoteBaseGeneration::Empty, key, body).await;
+        self.publish(&prepared, 0xa1).await;
+        prepared
+    }
+
+    async fn open_next(&mut self, key: &str, body: &str, byte: u8) -> PreparedGeneration {
+        let base = self
+            .published
+            .as_ref()
+            .map(|prepared| {
+                RemoteBaseGeneration::Committed(
+                    RemoteGeneration::new(
+                        prepared.candidate().generation(),
+                        prepared.candidate().manifest(),
+                    )
+                    .unwrap(),
+                )
+            })
+            .unwrap_or(RemoteBaseGeneration::Empty);
+        let prepared = self.prepare(base, key, body).await;
+        self.publish(&prepared, byte).await;
+        prepared
+    }
+
+    async fn revoke_enrollment(&mut self) {
+        let _ = self.coord.resign().await;
+        let mut enrollment_coord = Coordinator::with_enrollment(
+            self.cluster.endpoints(&self.cluster.pki.coord_b),
+            CoordinatorId::new(3).unwrap(),
+            self.roster.clone(),
+        )
+        .expect("enrollment coordinator");
+        acquire(&mut enrollment_coord).await;
+        enrollment_coord
+            .revoke_node(node(), incarnation())
+            .await
+            .expect("revoke enrolment");
+    }
+
+    async fn finish(mut self) {
+        if let Some((stop, keeper)) = self.second_renewal.take() {
+            let _ = stop.send(());
+            keeper.await.expect("node 2 renewal task");
+        }
+        let _ = std::fs::remove_dir_all(&self.workspace);
+        let _ = std::fs::remove_dir_all(self.verifier.workspace_root());
+        self.cluster.finish().await;
+    }
+}
+
+async fn ensure_assignments(
+    coord: &mut Coordinator,
+    cluster: &ClusterFixture,
+    agent: &mut NodeAgent,
+    mut second_agent: Option<&mut NodeAgent>,
+) -> Assignment {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(90);
+    loop {
+        let node_note = match agent.tick().await {
+            Ok(_) => "node renewed".to_owned(),
+            Err(error) => format!("node tick {error:?}"),
+        };
+        if let Some(other) = second_agent.as_deref_mut() {
+            other.tick().await.expect("node 2 placement renewal");
+        }
+        let tick_note = match coord.tick().await {
+            Ok(tick) => format!("coordinator {tick:?}"),
+            Err(
+                ControlError::Conflict
+                | ControlError::Unavailable
+                | ControlError::Deadline
+                | ControlError::AmbiguousWrite,
+            ) => "coordinator transient failure".to_owned(),
+            Err(error) => panic!("unexpected coordinator tick: {error:?}"),
+        };
+        let mut reader = ControlReader::new(cluster.endpoints(&cluster.pki.observer));
+        let detail = match reader.view().await {
+            Ok(view) => {
+                if let Some(index) = view
+                    .managed()
+                    .iter()
+                    .find(|index| index.index_id() == index_id())
+                    && let Some(shard) = index
+                        .shards()
+                        .iter()
+                        .find(|shard| shard.shard() == logical_shard(0))
+                {
+                    if shard.writer().is_some()
+                        && let Some(reader) = shard
+                            .readers()
+                            .iter()
+                            .find(|reader| reader.assignment().node_id() == node())
+                    {
+                        return *reader.assignment();
+                    }
+                    format!(
+                        "writer={} readers={} managed={}",
+                        shard.writer().is_some(),
+                        shard.readers().len(),
+                        view.managed().len()
+                    )
+                } else {
+                    "no managed shard".to_owned()
+                }
+            }
+            Err(error) => format!("view error {error:?}"),
+        };
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "reader and writer assignments: {node_note}; {tick_note}; {detail}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+async fn acquire(coord: &mut Coordinator) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "coordinator election"
+        );
+        match coord.tick().await {
+            Ok(CoordinatorTick::Acquired { .. }) => return,
+            Ok(_)
+            | Err(
+                ControlError::Conflict
+                | ControlError::Unavailable
+                | ControlError::Deadline
+                | ControlError::AmbiguousWrite,
+            ) => {}
+            Err(error) => panic!("unexpected election failure: {error:?}"),
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+fn workspace_entries(root: &std::path::Path) -> usize {
+    std::fs::read_dir(root)
+        .map(|entries| entries.flatten().count())
+        .unwrap_or(0)
+}
+
+async fn wait_held_readers(rig: &RealReaderRig, expected: u64) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    while tokio::time::Instant::now() < deadline {
+        if rig.lifecycle.owner().snapshot().held.reader_slots() == expected {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("reader charges did not reach the expected count");
+}
+
+async fn wait_records_gone(rig: &RealReaderRig) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    while tokio::time::Instant::now() < deadline {
+        if rig.lifecycle.owner().snapshot().records == 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("reader resources did not actually release");
+}
+
+async fn assert_reader_cannot_write(rig: &RealReaderRig) {
+    let key = pointer_key(rig.shard()).unwrap();
+    let body = b"reader must never replace the authority pointer";
+    let result = rig
+        .reader
+        .put(
+            &key,
+            &ContentDescriptor::of(body),
+            body,
+            PutPrecondition::IfAbsent,
+            &TransferLimits::new(512),
+        )
+        .await;
+    assert!(
+        result.is_err(),
+        "scoped Reader credentials must deny writes"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// R01 — Empty, first commit and actual documents.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn reader_real_r01_empty_first_commit_actual_docs() {
+    let mut rig = RealReaderRig::start("d05c-r01", 2).await;
+    let assignment = rig.assignment();
+
+    // Independent placement proof before any reader work: node 1 holds the
+    // exact shard-0 `Assign` reader and the unconfigured node 2 holds nothing.
+    let mut control = ControlReader::new(rig.cluster.endpoints(&rig.cluster.pki.observer));
+    let view = control.view().await.expect("independent credential view");
+    assert_eq!(
+        assigned_recovery_grants(&view, &[node()], rig.shard()),
+        std::collections::BTreeSet::from([(
+            node(),
+            quervant_distributed::catalog::store::recovery_key(rig.shard())
+        )]),
+        "node 1 holds the exact desired shard-0 Assign reader"
+    );
+    let unassigned = NodeId::new(2).unwrap();
+    assert_node_unassigned(&view, unassigned);
+
+    // The real etcd RBAC boundary, not a mock: the assigned node reads exactly
+    // the root-confirmed NORMAL gate, cannot scan the recovery prefix, cannot
+    // write it, and the unassigned node is denied even that existing key.
+    let gate_key = quervant_distributed::catalog::store::recovery_key(rig.shard());
+    let gate = rig
+        .cluster
+        .assert_recovery_gate_scope(&gate_key, &[node()], &[unassigned])
+        .await;
+    let gate = crate::catalog::codec::RecoveryControl::decode(&gate.value)
+        .expect("canonical recovery control");
+    assert_eq!(gate.phase, crate::catalog::codec::PHASE_NORMAL);
+    assert!(gate.operation().is_none());
+
+    assert_eq!(
+        rig.reconcile(assignment).await.expect("valid empty"),
+        ReaderObservation::Empty
+    );
+    assert_eq!(
+        rig.lifecycle.core_opens(),
+        0,
+        "Empty skips Core materialization"
+    );
+    let empty_pin = rig.pin(assignment).await.expect("empty pin");
+    assert!(empty_pin.snapshot().is_none());
+    drop(empty_pin);
+
+    // D04's real writer publishes actual documents for generation one.
+    let prepared = rig.prepare(RemoteBaseGeneration::Empty, "a", "alpha").await;
+    rig.publish(&prepared, 0xa1).await;
+
+    // Independently read the raw QPUB and assert the exact committed descriptor.
+    let raw = rig.fixture.root_get(&rig.pointer_path()).body;
+    assert!(raw.len() <= 512, "QPUB is bounded");
+    let decoded = PublicationPointer::decode(&raw, rig.shard()).expect("canonical QPUB");
+    let committed = decoded.committed().expect("committed generation");
+    assert_eq!(committed.generation(), generation(1));
+    assert_eq!(committed.manifest(), prepared.candidate().manifest());
+    assert_eq!(decoded.encode().unwrap(), raw, "raw QPUB is canonical");
+
+    assert_eq!(
+        rig.reconcile(assignment).await.expect("first commit"),
+        ReaderObservation::Ready
+    );
+    assert_eq!(rig.lifecycle.core_opens(), 1);
+    let pin = rig.pin(assignment).await.expect("committed pin");
+    assert_eq!(
+        query(pin.snapshot().unwrap(), "alpha"),
+        vec!["a".to_owned()]
+    );
+    drop(pin);
+
+    // The Reader credential is read-only and the reader never deletes remotely.
+    assert_reader_cannot_write(&rig).await;
+    assert_eq!(rig.reader.deletes.load(Ordering::SeqCst), 0);
+    let response = rig.fixture.root_get(&rig.pointer_path());
+    assert_eq!(response.status, 200, "authority pointer remains present");
+
+    rig.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn reader_real_r07_provisioning_refuses_then_first_commit_opens() {
+    let mut rig = RealReaderRig::start_staged("d05c-r07", 2, 1, 1, true, false).await;
+    let assignment = rig.assignment();
+    let mut catalog = EtcdCatalog::open(rig.cluster.config(&rig.cluster.pki.catalog_writer))
+        .await
+        .expect("catalog read");
+    let view = catalog.view().await.expect("catalog view");
+    assert_eq!(
+        catalog
+            .get_by_id(&view, index_id())
+            .await
+            .expect("pinned entry")
+            .expect("index entry")
+            .metadata()
+            .lifecycle(),
+        IndexLifecycle::Provisioning
+    );
+    let mut control = ControlReader::new(rig.cluster.endpoints(&rig.cluster.pki.observer));
+    let desired = control.view().await.expect("desired view");
+    assert!(
+        desired
+            .managed()
+            .iter()
+            .flat_map(|index| index.shards())
+            .flat_map(|shard| shard.readers())
+            .any(|reader| *reader.assignment() == assignment)
+    );
+    let raw = rig.fixture.root_get(&rig.pointer_path()).body;
+    let pointer = PublicationPointer::decode(&raw, rig.shard()).expect("canonical initial QPUB");
+    assert_eq!(pointer.encode().unwrap(), raw);
+    assert!(pointer.committed().is_none());
+    let recovery_key = quervant_distributed::catalog::store::recovery_key(rig.shard());
+    let recovery = rig
+        .cluster
+        .root()
+        .try_exact(&recovery_key)
+        .await
+        .expect("recovery read")
+        .expect("initialized recovery");
+    let recovery =
+        crate::catalog::codec::RecoveryControl::decode(&recovery.value).expect("recovery decode");
+    assert_eq!(recovery.phase, crate::catalog::codec::PHASE_NORMAL);
+    assert!(recovery.operation().is_none());
+
+    let before = (
+        rig.lifecycle.qpub_reads(),
+        rig.lifecycle.core_opens(),
+        rig.lifecycle.owner().snapshot().records,
+        workspace_entries(&rig.workspace),
+    );
+    assert_eq!(
+        rig.reconcile(assignment)
+            .await
+            .expect_err("Provisioning cannot activate"),
+        ReaderError::Proof(ProofFailure::SourceUnavailable)
+    );
+    assert_eq!(
+        (
+            rig.lifecycle.qpub_reads(),
+            rig.lifecycle.core_opens(),
+            rig.lifecycle.owner().snapshot().records,
+            workspace_entries(&rig.workspace)
+        ),
+        before
+    );
+
+    RealReaderRig::finish_initial_provisioning(&mut rig.coord, &rig.fixture).await;
+    assert_eq!(
+        rig.reconcile(assignment).await.expect("Provisioned Empty"),
+        ReaderObservation::Empty
+    );
+    let prepared = rig
+        .prepare(RemoteBaseGeneration::Empty, "r07", "provisioned")
+        .await;
+    rig.publish(&prepared, 0xa7).await;
+    assert_eq!(
+        rig.reconcile(assignment).await.expect("committed"),
+        ReaderObservation::Ready
+    );
+    let pin = rig.pin(assignment).await.expect("committed pin");
+    assert_eq!(
+        query(pin.snapshot().unwrap(), "provisioned"),
+        vec!["r07".to_owned()]
+    );
+    drop(pin);
+    rig.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn reader_real_r08_completed_proof_survives_agent_lock_but_not_lease_loss() {
+    let mut rig = RealReaderRig::start("d05c-r08", 2).await;
+    assert_eq!(
+        LocalProofSource::observe(&*rig.authority).err(),
+        Some(ProofFailure::SourceUnavailable),
+        "no B2 proof exists before the first complete reader observation"
+    );
+    assert_eq!(rig.lifecycle.owner().snapshot().records, 0);
+    let assignment = rig.assignment();
+    rig.open_committed("r08", "lockproof").await;
+    assert_eq!(
+        rig.reconcile(assignment).await.expect("ready"),
+        ReaderObservation::Ready
+    );
+    let old_pin = rig.pin(assignment).await.expect("old pin");
+    let operation = rig
+        .lifecycle
+        .status(assignment)
+        .operation
+        .expect("installed operation");
+    let proof = LocalProofSource::observe(&*rig.authority).expect("completed proof");
+    assert_eq!(proof.lease().expect("lease").node, node());
+    let probe = Arc::new(ControlReadProbe::new(control_read_keys(&rig)));
+    rig.authority
+        .install_control_read_probe(Arc::clone(&probe))
+        .await;
+    let control_before: Vec<_> = ControlReadCategory::ALL
+        .iter()
+        .map(|category| probe.completed(*category))
+        .collect();
+    let before = rig.lifecycle.owner().snapshot();
+    let counters = (
+        rig.lifecycle.evidence_observations(),
+        rig.lifecycle.qpub_reads(),
+        rig.lifecycle.core_opens(),
+        rig.reader.get_keys().len(),
+    );
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let authority = Arc::clone(&rig.authority);
+    let held = tokio::spawn(async move { authority.hold_agent_lock(entered_tx, release_rx).await });
+    entered_rx.await.expect("actual agent lock held");
+    let scope = rig
+        .lifecycle
+        .owner()
+        .store_scope(operation)
+        .expect("B2 scope under agent lock");
+    let extra_pin = rig
+        .lifecycle
+        .owner()
+        .pin(operation)
+        .expect("B2 pin under agent lock");
+    assert_eq!(rig.lifecycle.owner().snapshot().held, before.held);
+    assert!(!rig.lifecycle.owner().snapshot().admission_closed);
+    assert_eq!(
+        (
+            rig.lifecycle.evidence_observations(),
+            rig.lifecycle.qpub_reads(),
+            rig.lifecycle.core_opens(),
+            rig.reader.get_keys().len()
+        ),
+        counters
+    );
+    let control_after: Vec<_> = ControlReadCategory::ALL
+        .iter()
+        .map(|category| probe.completed(*category))
+        .collect();
+    assert_eq!(
+        control_after, control_before,
+        "B2 proof uses no control read under agent lock"
+    );
+    drop(scope);
+    drop(extra_pin);
+    let _ = release_tx.send(());
+    held.await.expect("lock task");
+
+    // The observed guarded lease is then revoked through the real etcd API.
+    let live = rig
+        .cluster
+        .root()
+        .try_exact(&quervant_distributed::control::live_key(node()))
+        .await
+        .expect("live read")
+        .expect("live record");
+    assert_ne!(live.lease, 0);
+    rig.cluster
+        .root()
+        .try_revoke_lease(live.lease)
+        .await
+        .expect("revoke local lease");
+    rig.authority.refresh().await;
+    assert_eq!(
+        LocalProofSource::observe(&*rig.authority).err(),
+        Some(ProofFailure::SourceUnavailable)
+    );
+    assert!(
+        rig.lifecycle.pin(assignment).await.is_err(),
+        "lost session refuses new pin"
+    );
+    assert_eq!(
+        rig.lifecycle.owner().snapshot().held,
+        before.held,
+        "old physical pin remains charged"
+    );
+    assert_eq!(
+        query(old_pin.snapshot().unwrap(), "lockproof"),
+        vec!["r08".to_owned()]
+    );
+    drop(old_pin);
+    rig.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn reader_real_r09_foreign_desire_cannot_fence_local_reader() {
+    let mut rig = RealReaderRig::start_staged("d05c-r09", 2, 2, 1, false, true).await;
+    let local = rig.assignment();
+    rig.open_committed("r09", "localproof").await;
+    assert_eq!(
+        rig.reconcile(local).await.expect("local ready"),
+        ReaderObservation::Ready
+    );
+    let old_pin = rig.pin(local).await.expect("local pin");
+    let proof = LocalProofSource::observe(&*rig.authority).expect("completed local proof");
+    assert_eq!(proof.lease().expect("lease").node, node());
+    let probe = Arc::new(ControlReadProbe::new(control_read_keys(&rig)));
+    rig.authority
+        .install_control_read_probe(Arc::clone(&probe))
+        .await;
+    let misbound = EnrollmentEntry::new(
+        format!("d03-node-{:016x}", 2),
+        rig.cluster.pki.nodes[1].fingerprint,
+        NodeId::new(2).unwrap(),
+        incarnation(),
+        ServiceRole::SearchNode,
+    )
+    .unwrap();
+    let reads_before: Vec<_> = ControlReadCategory::ALL
+        .iter()
+        .map(|category| probe.completed(*category))
+        .collect();
+    assert_eq!(
+        rig.authority
+            .observe_misbound_enrollment(rig.shard(), &misbound)
+            .await,
+        Err(ControlError::LeaseLost)
+    );
+    let reads_after: Vec<_> = ControlReadCategory::ALL
+        .iter()
+        .map(|category| probe.completed(*category))
+        .collect();
+    assert_eq!(
+        reads_after, reads_before,
+        "misbound enrollment refused before control I/O"
+    );
+
+    rig.coord.tick().await.expect("placement tick");
+    let mut reader = ControlReader::new(rig.cluster.endpoints(&rig.cluster.pki.observer));
+    let view = reader.view().await.expect("independent control view");
+    let (still_local, foreign) =
+        desired_reader_pair(&view, local.shard()).expect("exact live desired reader pair");
+    assert_eq!(still_local, local, "local desire remained exact");
+    assert_eq!(
+        foreign.node_id(),
+        NodeId::new(2).unwrap(),
+        "the second live reader is the foreign fixture node"
+    );
+    // Both live `Assign` readers were granted exactly this shard's gate, so
+    // each real node credential reads the record root observes, still without
+    // prefix scan or write authority.
+    let gate_key = quervant_distributed::catalog::store::recovery_key(local.shard());
+    rig.cluster
+        .assert_recovery_gate_scope(&gate_key, &[node(), NodeId::new(2).unwrap()], &[])
+        .await;
+    let owner_before = rig.lifecycle.owner().snapshot();
+    let counters = (
+        rig.lifecycle.evidence_observations(),
+        rig.lifecycle.qpub_reads(),
+        rig.lifecycle.core_opens(),
+        rig.reader.get_keys().len(),
+        workspace_entries(&rig.workspace),
+    );
+    assert_eq!(
+        rig.lifecycle
+            .reconcile(foreign)
+            .await
+            .expect_err("foreign reconcile"),
+        ReaderError::Proof(ProofFailure::WrongNode)
+    );
+    assert_eq!(
+        rig.lifecycle.pin(foreign).await.err(),
+        Some(ReaderError::Proof(ProofFailure::WrongNode))
+    );
+    assert_eq!(
+        (
+            rig.lifecycle.evidence_observations(),
+            rig.lifecycle.qpub_reads(),
+            rig.lifecycle.core_opens(),
+            rig.reader.get_keys().len(),
+            workspace_entries(&rig.workspace)
+        ),
+        counters,
+        "foreign entry has no local or remote reader work"
+    );
+    let owner_after = rig.lifecycle.owner().snapshot();
+    assert_eq!(owner_after.held, owner_before.held);
+    assert_eq!(owner_after.records, owner_before.records);
+    assert!(!owner_after.admission_closed);
+    assert_eq!(
+        query(old_pin.snapshot().unwrap(), "localproof"),
+        vec!["r09".to_owned()]
+    );
+    assert_eq!(
+        rig.reconcile(local).await.expect("healthy local reconcile"),
+        ReaderObservation::Ready
+    );
+    drop(old_pin);
+    rig.finish().await;
+}
+
+#[test]
+fn reader_real_fixture_helpers_are_canonical() {
+    assert_eq!(principal_name(), "d03-node-0000000000000001");
+    assert_eq!(
+        cid(),
+        quervant_distributed::catalog::ClusterId::from_bytes(CID_BYTES).unwrap()
+    );
+    assert_eq!(node(), NodeId::new(1).unwrap());
+    assert_eq!(incarnation(), Incarnation::new(1).unwrap());
+    assert_eq!(index_id(), IndexId::new(1).unwrap());
+    assert_eq!(index_name(), IndexName::new("alpha").unwrap());
+    assert_eq!(op(0x11), OperationId::from_bytes([0x11; 16]).unwrap());
+    assert_eq!(provisioning(0x12), ProvisioningOperationId::new(op(0x12)));
+    assert_eq!(revision(2), PointerRevision::new(2).unwrap());
+    assert_eq!(recovery(2), RecoveryGeneration::new(2).unwrap());
+    assert_eq!(epoch(2), OwnerEpoch::new(2).unwrap());
+    assert_eq!(generation(2), CommittedGenerationId::new(2).unwrap());
+    assert_eq!(
+        publication(0x13),
+        quervant_distributed::publication::PublicationId::from_bytes([0x13; 16]).unwrap()
+    );
+    let _ = owner(1);
+    let shard = logical_shard(0);
+    let pointer = changed(PublicationPointer::initial(shard).install_owner(
+        revision(1),
+        shard,
+        recovery(1),
+        owner(1),
+    ));
+    assert_eq!(pointer.shard(), shard);
+    assert_eq!(assignment(0).shard(), shard);
+    assert_eq!(text_schema().fields().count(), 1);
+    let _ = document("a", "alpha");
+    let _ = (profile(2), profile_with(2, 2), second_profile_with(2));
+}
+
+#[test]
+fn reader_real_query_helper_searches_a_real_snapshot() {
+    let directory: Arc<dyn Directory> = Arc::new(MemoryDirectory::new());
+    let index =
+        Index::create(directory, text_schema(), AnalyzerRegistry::builtin()).expect("memory index");
+    assert!(query(&index.snapshot(), "alpha").is_empty());
+}
+
+async fn await_pause_arrival(arrived: tokio::sync::oneshot::Receiver<()>, label: &'static str) {
+    // A missing arrival is a wrapper defect, so fail the case instead of
+    // parking the test task unboundedly.
+    tokio::time::timeout(Duration::from_secs(10), arrived)
+        .await
+        .unwrap_or_else(|_| panic!("{label} pause was never reached"))
+        .expect("the pause signal remains armed");
+}
+
+#[tokio::test]
+async fn reader_real_pause_store_wrappers_are_counted_and_bounded() {
+    // The forwarding wrapper is exercised against the deterministic stateful
+    // in-memory provider. No ordinary test may reach an unowned S3 endpoint,
+    // and every forwarding decision is observed through provider state and
+    // call counts rather than the wrapper's own bookkeeping alone.
+    let key = ObjectKey::parse("x/data/probe").expect("key");
+    let second = ObjectKey::parse("x/data/second").expect("second key");
+    let stored = ContentDescriptor::of(b"probe");
+    let fake = Arc::new(FakeObjectStore::immutable());
+    assert_eq!(fake.insert_raw(&key, b"probe"), stored);
+    let store = PauseStore::new(Arc::clone(&fake));
+
+    store.reset();
+    assert_eq!(store.data_gets(), 0);
+    assert!(store.get_keys().is_empty());
+    assert_eq!(store.completed_provider_read(), None);
+    assert_eq!(
+        store.capabilities(),
+        ObjectStoreCapabilities::IMMUTABLE_BASELINE
+    );
+
+    // Exact-size transfer bound: the stored object fits and is forwarded once.
+    let exact = TransferLimits::new(b"probe".len() as u64);
+
+    // Before-provider pause: nothing has been dispatched to the provider yet.
+    let before_baseline = fake.get_calls();
+    let (arrived, release) = store.arm_pause();
+    let paused = store.get(&key, None, &exact);
+    let probe = async {
+        await_pause_arrival(arrived, "before-provider").await;
+        assert_eq!(store.get_keys(), vec![key.as_str().to_owned()]);
+        assert_eq!(store.data_gets(), 1);
+        assert_eq!(
+            fake.get_calls(),
+            before_baseline,
+            "the wrapper must not dispatch to the provider before release"
+        );
+        assert_eq!(store.completed_provider_read(), None);
+        release.send(()).expect("release the before-provider GET");
+    };
+    let (bytes, ()) = tokio::join!(paused, probe);
+    assert_eq!(bytes.expect("forwarded read"), b"probe".to_vec());
+    assert_eq!(
+        fake.get_calls(),
+        before_baseline + 1,
+        "exactly one provider GET after release"
+    );
+    assert_eq!(
+        store.completed_provider_read(),
+        None,
+        "the before-provider branch returns the provider bytes without recording completion"
+    );
+
+    // After-provider pause: exactly one successful provider GET has completed
+    // and its bounded completion metadata is visible before release.
+    store.reset();
+    let after_baseline = fake.get_calls();
+    let (arrived, release) = store.arm_post_provider_pause();
+    let paused = store.get(&key, None, &exact);
+    let probe = async {
+        await_pause_arrival(arrived, "after-provider").await;
+        assert_eq!(
+            fake.get_calls(),
+            after_baseline + 1,
+            "exactly one provider GET completed before the post-provider pause"
+        );
+        assert_eq!(store.get_keys(), vec![key.as_str().to_owned()]);
+        assert_eq!(store.data_gets(), 1);
+        assert_eq!(
+            store.completed_provider_read(),
+            Some((key.as_str().to_owned(), b"probe".len())),
+            "completion metadata describes the forwarded provider read"
+        );
+        release.send(()).expect("release the after-provider GET");
+    };
+    let (bytes, ()) = tokio::join!(paused, probe);
+    assert_eq!(
+        bytes.expect("forwarded read"),
+        b"probe".to_vec(),
+        "the paused read returns the provider bytes, not fabricated content"
+    );
+    assert_eq!(
+        fake.get_calls(),
+        after_baseline + 1,
+        "the release reuses the forwarded read instead of issuing a second GET"
+    );
+
+    // One byte below the bounded object: the provider rejects the transfer and
+    // the wrapper records the attempt but no completion.
+    store.reset();
+    let below_limit = TransferLimits::new(b"probe".len() as u64 - 1);
+    match store
+        .get(&key, None, &below_limit)
+        .await
+        .expect_err("one-byte-short transfer bound")
+    {
+        ObjectStoreError::LimitExceeded { limit, requested } => {
+            assert_eq!(limit, b"probe".len() as u64 - 1);
+            assert_eq!(requested, b"probe".len() as u64);
+        }
+        other => panic!("expected LimitExceeded, got {other:?}"),
+    }
+    assert_eq!(store.data_gets(), 1, "the rejected transfer was attempted");
+    assert_eq!(store.completed_provider_read(), None);
+    assert_eq!(fake.object(&key), Some(b"probe".to_vec()));
+
+    // PUT forwards the exact descriptor and body under `IfAbsent`.
+    store.reset();
+    let put_baseline = fake.put_calls();
+    let fresh = ContentDescriptor::of(b"fresh");
+    assert_eq!(
+        store
+            .put(
+                &second,
+                &fresh,
+                b"fresh",
+                PutPrecondition::IfAbsent,
+                &TransferLimits::new(b"fresh".len() as u64),
+            )
+            .await
+            .expect("forwarded put"),
+        PutOutcome::Created
+    );
+    assert_eq!(fake.put_calls(), put_baseline + 1);
+    assert_eq!(fake.object(&second), Some(b"fresh".to_vec()));
+
+    // HEAD reports the provider object rather than wrapper-local fabrications.
+    let head = store.head(&second).await.expect("forwarded head");
+    assert_eq!(head.key, second);
+    assert_eq!(head.length, b"fresh".len() as u64);
+    assert_eq!(head.digest, fresh.digest);
+
+    // DELETE succeeds, is attempted exactly once at both layers, and removes
+    // the provider object so a later HEAD cannot observe it.
+    assert_eq!(store.deletes.load(Ordering::SeqCst), 0);
+    let delete_baseline = fake.delete_calls();
+    store.delete(&second).await.expect("forwarded delete");
+    assert_eq!(store.deletes.load(Ordering::SeqCst), 1);
+    assert_eq!(fake.delete_calls(), delete_baseline + 1);
+    assert_eq!(fake.object(&second), None);
+    match store.head(&second).await.expect_err("deleted object") {
+        ObjectStoreError::NotFound { key: missing } => assert_eq!(missing, second),
+        other => panic!("expected NotFound, got {other:?}"),
+    }
+
+    // An injected provider read failure propagates without a completion record
+    // and without mutating the stored object.
+    store.reset();
+    assert_eq!(store.completed_provider_read(), None);
+    let read_baseline = fake.get_calls();
+    fake.set_get_fault(FaultKind::ReadInterrupt);
+    match store
+        .get(&key, None, &exact)
+        .await
+        .expect_err("injected read interrupt")
+    {
+        ObjectStoreError::Backend { detail } => {
+            assert_eq!(detail, "injected read interrupt");
+        }
+        other => panic!("expected Backend, got {other:?}"),
+    }
+    assert_eq!(fake.get_calls(), read_baseline + 1);
+    assert_eq!(fake.object(&key), Some(b"probe".to_vec()));
+    assert_eq!(store.data_gets(), 1);
+    assert_eq!(
+        store.completed_provider_read(),
+        None,
+        "a failed provider read never records completion"
+    );
+
+    store.reset();
+    assert_eq!(store.deletes.load(Ordering::SeqCst), 0);
+}
+
+// ---------------------------------------------------------------------------
+// R10/R11 — real D04 recovery-domain agreement.
+// ---------------------------------------------------------------------------
+
+type RealPin = super::reader::ReaderPin<super::ScopedObjectStore<PauseStore>>;
+
+struct RecoveryObservation {
+    gate_bytes: Vec<u8>,
+    pointer: PublicationPointer,
+    pointer_bytes: Vec<u8>,
+    pointer_etag: Option<String>,
+}
+
+async fn open_generation_one(rig: &mut RealReaderRig) -> (Assignment, RealPin, PublicationPointer) {
+    let assignment = rig.assignment();
+    rig.open_committed("a", "alpha").await;
+    assert_eq!(
+        rig.reconcile(assignment).await.expect("generation one"),
+        ReaderObservation::Ready
+    );
+    let pin = rig.pin(assignment).await.expect("generation one pin");
+    assert_eq!(
+        query(pin.snapshot().unwrap(), "alpha"),
+        vec!["a".to_owned()]
+    );
+    (assignment, pin, rig.pointer())
+}
+
+async fn recover_and_observe(rig: &mut RealReaderRig, source: u64) -> RecoveryObservation {
+    let operation = RecoveryOperationId::from_source(recovery(source)).expect("operation");
+    let principal = Principal::new(
+        "publication-authority".to_owned(),
+        ServiceRole::PublicationAuthority,
+    );
+    let authorization = RecoveryAuthorization::issue(&principal).expect("recovery authority");
+    let verifier = rig.verifier.clone();
+    let objects = Arc::new(rig.fixture.authority_store(0));
+    assert_eq!(
+        rig.coord
+            .recover_generation(&authorization, rig.shard(), operation, &verifier, objects)
+            .await
+            .expect("real D04 recovery"),
+        RecoveryOutcome::Reopened
+    );
+    let key = quervant_distributed::catalog::store::recovery_key(rig.shard());
+    let record = rig
+        .cluster
+        .assert_recovery_gate_scope(&key, &[node()], &[NodeId::new(2).unwrap()])
+        .await;
+    let gate = crate::catalog::codec::RecoveryControl::decode(&record.value).expect("gate");
+    assert_eq!(
+        (gate.phase, gate.effective_generation, gate.operation(),),
+        (
+            crate::catalog::codec::PHASE_NORMAL,
+            source + 1,
+            Some(*operation.as_bytes()),
+        )
+    );
+    let pointer_bytes = rig.fixture.root_get(&rig.pointer_path()).body;
+    let pointer = PublicationPointer::decode(&pointer_bytes, rig.shard()).expect("recovered QPUB");
+    assert_eq!(
+        (
+            pointer.state(),
+            pointer.recovery_generation(),
+            pointer.recovery_operation(),
+        ),
+        (
+            quervant_distributed::publication::PointerState::Normal,
+            recovery(source + 1),
+            Some(operation),
+        )
+    );
+    RecoveryObservation {
+        gate_bytes: record.value,
+        pointer,
+        pointer_bytes,
+        pointer_etag: rig.fixture.root_etag(&rig.pointer_path()),
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn reader_real_r10_reopened_recovery_gate_reuses_reader_and_document() {
+    let mut rig = RealReaderRig::start("d05c-r10", 2).await;
+    let (assignment, old_pin, before) = open_generation_one(&mut rig).await;
+    let observed = recover_and_observe(&mut rig, 1).await;
+    assert_eq!(observed.pointer.committed(), before.committed());
+    let opens = rig.lifecycle.core_opens();
+    let data_gets = rig.reader.data_gets();
+    assert_eq!(
+        rig.reconcile(assignment).await.expect("reopened reader"),
+        ReaderObservation::Ready
+    );
+    assert_eq!(rig.lifecycle.core_opens(), opens, "no additional Core open");
+    assert_eq!(rig.reader.data_gets(), data_gets, "no segment download");
+    let new_pin = rig.pin(assignment).await.expect("reopened pin");
+    for pin in [&new_pin, &old_pin] {
+        assert_eq!(
+            query(pin.snapshot().unwrap(), "alpha"),
+            vec!["a".to_owned()]
+        );
+    }
+    drop(new_pin);
+    drop(old_pin);
+    rig.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn reader_real_r11_valid_stale_gate_cannot_approve_generation_two_qpub() {
+    let mut rig = RealReaderRig::start("d05c-r11", 2).await;
+    let (assignment, old_pin, _) = open_generation_one(&mut rig).await;
+    let observed = recover_and_observe(&mut rig, 1).await;
+    let key = quervant_distributed::catalog::store::recovery_key(rig.shard());
+    let stale = crate::catalog::codec::RecoveryControl::initial(rig.shard())
+        .encode()
+        .expect("canonical initial gate");
+    rig.cluster
+        .root()
+        .try_put(&key, &stale)
+        .await
+        .expect("stale gate replacement");
+    assert_eq!(
+        rig.cluster
+            .root()
+            .try_exact(&key)
+            .await
+            .expect("stale gate reread")
+            .expect("stale gate exists")
+            .value,
+        stale
+    );
+    let opens = rig.lifecycle.core_opens();
+    let data_gets = rig.reader.data_gets();
+    assert_eq!(
+        rig.reconcile(assignment)
+            .await
+            .expect_err("stale generation-one gate"),
+        ReaderError::Recovering
+    );
+    assert_eq!(
+        rig.pin(assignment).await.expect_err("stale gate pin"),
+        ReaderError::Recovering
+    );
+    assert_eq!(rig.lifecycle.core_opens(), opens, "no additional Core open");
+    assert_eq!(rig.reader.data_gets(), data_gets, "no additional data GET");
+    assert!(!matches!(
+        rig.lifecycle.status(assignment).observation,
+        ReaderObservation::Ready | ReaderObservation::Empty
+    ));
+    assert_eq!(
+        query(old_pin.snapshot().unwrap(), "alpha"),
+        vec!["a".to_owned()]
+    );
+    assert_eq!(
+        rig.fixture.root_get(&rig.pointer_path()).body,
+        observed.pointer_bytes,
+        "the stale gate changed no QPUB byte"
+    );
+    assert_eq!(
+        rig.fixture.root_etag(&rig.pointer_path()),
+        observed.pointer_etag,
+        "the stale gate changed no QPUB ETag"
+    );
+    rig.cluster
+        .root()
+        .try_put(&key, &observed.gate_bytes)
+        .await
+        .expect("gate restore");
+    assert_eq!(
+        rig.cluster
+            .root()
+            .try_exact(&key)
+            .await
+            .expect("restored gate read")
+            .expect("restored gate exists")
+            .value,
+        observed.gate_bytes
+    );
+    assert_eq!(
+        rig.reconcile(assignment).await.expect("restored gate"),
+        ReaderObservation::Ready
+    );
+    assert_eq!(rig.lifecycle.core_opens(), opens, "no extra Core open");
+    assert_eq!(rig.reader.data_gets(), data_gets, "no extra data GET");
+    let new_pin = rig.pin(assignment).await.expect("restored pin");
+    assert_eq!(
+        query(new_pin.snapshot().unwrap(), "alpha"),
+        vec!["a".to_owned()]
+    );
+    drop(new_pin);
+    drop(old_pin);
+    rig.finish().await;
+}
+
+// ---------------------------------------------------------------------------
+// R02 — valid exact generations and corrupted selection.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn reader_real_r02_exact_cold_wrong_manifest_generation() {
+    let mut rig = RealReaderRig::start("d05c-r02", 3).await;
+    let assignment = rig.assignment();
+    rig.open_committed("a", "alpha").await;
+    assert_eq!(
+        rig.reconcile(assignment).await.expect("generation one"),
+        ReaderObservation::Ready
+    );
+    let first_pin = rig.pin(assignment).await.expect("first pin");
+    assert_eq!(
+        query(first_pin.snapshot().unwrap(), "alpha"),
+        vec!["a".to_owned()]
+    );
+
+    // A valid successor generation is the positive control.
+    rig.open_next("b", "beta", 0xa2).await;
+    assert_eq!(
+        rig.reconcile(assignment).await.expect("generation two"),
+        ReaderObservation::Ready
+    );
+    assert_eq!(rig.lifecycle.core_opens(), 2);
+    let second_pin = rig.pin(assignment).await.expect("second pin");
+    assert_eq!(
+        query(second_pin.snapshot().unwrap(), "beta"),
+        vec!["b".to_owned()]
+    );
+
+    // Capture the exact valid generation-two selection so every later negative
+    // is a single-condition mutation of an independently proven fixture.
+    let valid = rig.pointer();
+    let gen2 = valid.committed().expect("generation two committed");
+    let gen2_manifest_key =
+        crate::publication::manifest_key(rig.shard(), gen2.generation(), gen2.manifest()).unwrap();
+    // Independent proof: the generation-two manifest bytes exist at their
+    // original key before any mutation.
+    let available = rig.fixture.root_get(gen2_manifest_key.as_str());
+    assert_eq!(
+        available.status, 200,
+        "generation-two manifest is available"
+    );
+    assert!(!available.body.is_empty());
+
+    // Perturb only the selected descriptor: generation three names a manifest
+    // object that does not exist. There is no fallback to generation two.
+    let pointer = rig.pointer();
+    let fabricated = changed(
+        pointer.publish_generation(
+            pointer.revision(),
+            rig.shard(),
+            recovery(1),
+            owner(1),
+            pointer.committed(),
+            CommittedGeneration::new(
+                generation(3),
+                ContentDescriptor::of(b"absent-real-manifest"),
+                publication(0xf3),
+                ContentDescriptor::of(b"absent-real-intent"),
+            )
+            .unwrap(),
+        ),
+    );
+    rig.put_pointer(&fabricated);
+    let opens = rig.lifecycle.core_opens();
+    let result = rig.reconcile(assignment).await;
+    assert!(
+        matches!(
+            result,
+            Err(ReaderError::OpenFailed | ReaderError::StaleCompletion)
+        ),
+        "unexpected corrupted-selection result: {result:?}"
+    );
+    assert_eq!(
+        rig.lifecycle.core_opens(),
+        opens + 1,
+        "one exact open attempt"
+    );
+    assert_eq!(
+        rig.lifecycle.status(assignment).observation,
+        ReaderObservation::Unavailable
+    );
+    // The older explicit pins keep their exact old snapshots.
+    assert_eq!(
+        query(first_pin.snapshot().unwrap(), "alpha"),
+        vec!["a".to_owned()]
+    );
+    assert_eq!(
+        query(second_pin.snapshot().unwrap(), "beta"),
+        vec!["b".to_owned()]
+    );
+
+    // Restore the exact valid fixture and re-open it before each single-condition
+    // mutation.
+    rig.put_pointer(&valid);
+    assert_eq!(
+        rig.reconcile(assignment)
+            .await
+            .expect("restored generation two"),
+        ReaderObservation::Ready
+    );
+    assert_eq!(rig.lifecycle.core_opens(), opens + 2);
+
+    // Wrong generation only: the selected generation advances while the
+    // already-published generation-two manifest descriptor is retained.
+    let wrong_generation = changed(
+        valid.publish_generation(
+            valid.revision(),
+            rig.shard(),
+            recovery(1),
+            owner(1),
+            valid.committed(),
+            CommittedGeneration::new(
+                generation(3),
+                gen2.manifest(),
+                publication(0xf4),
+                ContentDescriptor::of(b"other-generation-intent"),
+            )
+            .unwrap(),
+        ),
+    );
+    let selected_key =
+        crate::publication::manifest_key(rig.shard(), generation(3), gen2.manifest()).unwrap();
+    rig.put_pointer(&wrong_generation);
+    rig.reader.reset();
+    let error = rig.reconcile(assignment).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ReaderError::OpenFailed | ReaderError::StaleCompletion
+        ),
+        "unexpected wrong-generation result: {error:?}"
+    );
+    let requested = rig.reader.get_keys();
+    assert!(
+        requested.iter().any(|key| key == selected_key.as_str()),
+        "the exact selected generation key was requested"
+    );
+    assert!(
+        !requested
+            .iter()
+            .any(|key| key == gen2_manifest_key.as_str()),
+        "no fallback to the older generation key"
+    );
+    // The retained descriptor's bytes are still present at their original key:
+    // the refusal came from the exact selected key, not from absent fixtures.
+    assert_eq!(rig.fixture.root_get(gen2_manifest_key.as_str()).status, 200);
+    assert_eq!(
+        rig.lifecycle.status(assignment).observation,
+        ReaderObservation::Unavailable
+    );
+    assert_eq!(
+        query(second_pin.snapshot().unwrap(), "beta"),
+        vec!["b".to_owned()]
+    );
+    assert_eq!(rig.reader.deletes.load(Ordering::SeqCst), 0);
+
+    // Wrong digest only: the exact selected key carries available bytes whose
+    // content does not match the selected descriptor.
+    rig.put_pointer(&valid);
+    assert_eq!(
+        rig.reconcile(assignment)
+            .await
+            .expect("valid fixture again"),
+        ReaderObservation::Ready
+    );
+    let bytes = rig.fixture.root_get(gen2_manifest_key.as_str()).body;
+    assert!(!bytes.is_empty());
+    let wrong_descriptor = ContentDescriptor::of(vec![0u8; bytes.len()].as_slice());
+    assert_ne!(wrong_descriptor.digest, gen2.manifest().digest);
+    let wrong_digest_key =
+        crate::publication::manifest_key(rig.shard(), generation(3), wrong_descriptor).unwrap();
+    let placed = rig.fixture.root_put(wrong_digest_key.as_str(), &bytes);
+    assert_eq!(placed.status, 200, "bytes placed at the selected key");
+    let wrong_digest = changed(
+        valid.publish_generation(
+            valid.revision(),
+            rig.shard(),
+            recovery(1),
+            owner(1),
+            valid.committed(),
+            CommittedGeneration::new(
+                generation(3),
+                wrong_descriptor,
+                publication(0xf5),
+                ContentDescriptor::of(b"wrong-digest-intent"),
+            )
+            .unwrap(),
+        ),
+    );
+    rig.put_pointer(&wrong_digest);
+    rig.reader.reset();
+    let error = rig.reconcile(assignment).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ReaderError::OpenFailed | ReaderError::StaleCompletion
+        ),
+        "unexpected wrong-digest result: {error:?}"
+    );
+    assert!(
+        rig.reader
+            .get_keys()
+            .iter()
+            .any(|key| key == wrong_digest_key.as_str()),
+        "the GET reached the available bytes at the exact selected key"
+    );
+    assert_eq!(
+        rig.lifecycle.status(assignment).observation,
+        ReaderObservation::Unavailable
+    );
+    assert_eq!(
+        query(second_pin.snapshot().unwrap(), "beta"),
+        vec!["b".to_owned()]
+    );
+    assert_eq!(rig.reader.deletes.load(Ordering::SeqCst), 0);
+
+    rig.finish().await;
+}
+
+// ---------------------------------------------------------------------------
+// R03 — owner-only revision reuse and equal-generation divergence.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn reader_real_r03_owner_only_and_divergent_equal_generation() {
+    let mut rig = RealReaderRig::start("d05c-r03", 2).await;
+    let assignment = rig.assignment();
+    rig.open_committed("a", "alpha").await;
+    assert_eq!(
+        rig.reconcile(assignment).await.expect("first open"),
+        ReaderObservation::Ready
+    );
+    let pin = rig.pin(assignment).await.expect("pin");
+    assert_eq!(
+        query(pin.snapshot().unwrap(), "alpha"),
+        vec!["a".to_owned()]
+    );
+    let opens = rig.lifecycle.core_opens();
+    let data_gets = rig.reader.data_gets();
+
+    // Only the owner epoch/revision changes; the complete committed descriptor
+    // is unchanged, so the installed reader is reused without a Core open.
+    let pointer = rig.pointer();
+    let owner_only =
+        changed(pointer.install_owner(pointer.revision(), rig.shard(), recovery(1), owner(2)));
+    rig.put_pointer(&owner_only);
+    assert_eq!(
+        rig.reconcile(assignment).await.expect("owner revision"),
+        ReaderObservation::Ready
+    );
+    assert_eq!(rig.lifecycle.core_opens(), opens, "no reopen");
+    assert_eq!(rig.reader.data_gets(), data_gets, "no segment transfer");
+
+    // F5: one hundred unchanged reconciles each complete every production
+    // control read exactly once while performing one scoped QPUB GET and no
+    // additional Core open or data download.
+    let probe = Arc::new(ControlReadProbe::new(control_read_keys(&rig)));
+    rig.authority
+        .install_control_read_probe(Arc::clone(&probe))
+        .await;
+    rig.reader.reset();
+    probe.reset();
+    let data_gets = rig.reader.data_gets();
+    let pointer_key_text = pointer_key(rig.shard()).unwrap().as_str().to_owned();
+    let qpub = rig.lifecycle.qpub_reads();
+    for _ in 0..100 {
+        assert_eq!(
+            rig.reconcile(assignment)
+                .await
+                .expect("unchanged reconcile"),
+            ReaderObservation::Ready
+        );
+    }
+    for category in ControlReadCategory::ALL {
+        assert_eq!(
+            probe.completed(category),
+            100,
+            "the {category:?} production read was skipped"
+        );
+        assert!(
+            probe.revision(category) > 0,
+            "the {category:?} read recorded no pinned revision"
+        );
+    }
+    assert_eq!(rig.lifecycle.qpub_reads(), qpub + 100);
+    assert_eq!(
+        rig.reader
+            .get_keys()
+            .iter()
+            .filter(|key| **key == pointer_key_text)
+            .count(),
+        100,
+        "one scoped QPUB GET per unchanged reconcile"
+    );
+    assert_eq!(rig.lifecycle.core_opens(), opens, "zero additional opens");
+    assert_eq!(rig.reader.data_gets(), data_gets, "zero data downloads");
+    assert_eq!(
+        query(pin.snapshot().unwrap(), "alpha"),
+        vec!["a".to_owned()]
+    );
+
+    // Each exact control-read boundary independently refuses a one-shot fault
+    // after request validation: the intended read is attempted, later stages
+    // and the QPUB are absent, no Core work or Ready appears, and the old pin
+    // keeps its exact data. A following clean read recovers completely.
+    for (index, category) in ControlReadCategory::ALL.into_iter().enumerate() {
+        let before: Vec<u64> = ControlReadCategory::ALL
+            .iter()
+            .map(|candidate| probe.completed(*candidate))
+            .collect();
+        let faulted = probe.faulted(category);
+        let qpub = rig.lifecycle.qpub_reads();
+        let opens = rig.lifecycle.core_opens();
+        let data_gets = rig.reader.data_gets();
+        probe.arm_fault(category);
+        assert_eq!(
+            rig.reconcile(assignment).await.unwrap_err(),
+            ReaderError::Proof(ProofFailure::SourceUnavailable),
+            "fault at {category:?}"
+        );
+        assert_eq!(
+            probe.faulted(category),
+            faulted + 1,
+            "the {category:?} read was never attempted"
+        );
+        for (position, other) in ControlReadCategory::ALL.iter().enumerate() {
+            let expected = if position < index {
+                before[position] + 1
+            } else {
+                before[position]
+            };
+            assert_eq!(
+                probe.completed(*other),
+                expected,
+                "stage ordering after the {category:?} fault at {other:?}"
+            );
+        }
+        assert_eq!(rig.lifecycle.qpub_reads(), qpub, "no QPUB after the fault");
+        assert_eq!(
+            rig.lifecycle.core_opens(),
+            opens,
+            "no Core open after the fault"
+        );
+        assert_eq!(
+            rig.reader.data_gets(),
+            data_gets,
+            "no data GET after the fault"
+        );
+        assert_ne!(
+            rig.lifecycle.status(assignment).observation,
+            ReaderObservation::Ready
+        );
+        assert_eq!(
+            query(pin.snapshot().unwrap(), "alpha"),
+            vec!["a".to_owned()]
+        );
+        probe.clear_fault();
+        assert_eq!(
+            rig.reconcile(assignment).await.expect("clean recovery"),
+            ReaderObservation::Ready
+        );
+        assert_eq!(
+            probe.completed(category),
+            before[index] + 1,
+            "the clean read completed {category:?}"
+        );
+        assert_eq!(rig.lifecycle.qpub_reads(), qpub + 1);
+        assert_eq!(
+            query(pin.snapshot().unwrap(), "alpha"),
+            vec!["a".to_owned()]
+        );
+    }
+
+    // The same generation with a divergent descriptor fails closed.
+    let divergent = changed(PublicationPointer::initial(rig.shard()).install_owner(
+        revision(1),
+        rig.shard(),
+        recovery(1),
+        owner(1),
+    ));
+    let divergent = changed(
+        divergent.publish_generation(
+            divergent.revision(),
+            rig.shard(),
+            recovery(1),
+            owner(1),
+            None,
+            CommittedGeneration::new(
+                generation(1),
+                ContentDescriptor::of(b"divergent-manifest"),
+                publication(0xd1),
+                ContentDescriptor::of(b"divergent-intent"),
+            )
+            .unwrap(),
+        ),
+    );
+    rig.put_pointer(&divergent);
+    assert_eq!(
+        rig.lifecycle
+            .reconcile(assignment)
+            .await
+            .expect_err("equal-generation divergence"),
+        ReaderError::DivergentEqualGeneration
+    );
+    assert_eq!(
+        query(pin.snapshot().unwrap(), "alpha"),
+        vec!["a".to_owned()]
+    );
+
+    // Restore the exact owner-only pointer and verify the raw recovery gate is
+    // open NORMAL independently of the lifecycle label.
+    rig.put_pointer(&owner_only);
+    let raw = rig.fixture.root_get(&rig.pointer_path()).body;
+    let decoded = PublicationPointer::decode(&raw, rig.shard()).unwrap();
+    assert_eq!(
+        decoded.state(),
+        quervant_distributed::publication::PointerState::Normal
+    );
+    assert_eq!(decoded.committed().unwrap().generation(), generation(1));
+
+    rig.finish().await;
+}
+
+// ---------------------------------------------------------------------------
+// R04 — interrupted bootstrap and stale completion.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn reader_real_r04_interrupted_bootstrap_and_stale_completion() {
+    let mut rig = RealReaderRig::start("d05c-r04", 2).await;
+    let assignment = rig.assignment();
+    rig.open_committed("a", "alpha").await;
+    let pointer = rig.pointer();
+    let next = rig
+        .prepare(
+            RemoteBaseGeneration::Committed(
+                RemoteGeneration::new(
+                    pointer.committed().unwrap().generation().get(),
+                    pointer.committed().unwrap().manifest(),
+                )
+                .unwrap(),
+            ),
+            "b",
+            "beta",
+        )
+        .await;
+    let next_pointer = changed(
+        pointer.publish_generation(
+            pointer.revision(),
+            rig.shard(),
+            recovery(1),
+            owner(1),
+            pointer.committed(),
+            CommittedGeneration::new(
+                generation(2),
+                next.candidate().manifest(),
+                publication(0xa4),
+                ContentDescriptor::of(b"reader-successor-intent"),
+            )
+            .unwrap(),
+        ),
+    );
+    let (arrived, release) = rig.reader.arm_pause();
+    let pointer_path = rig.pointer_path();
+    let fixture = &rig.fixture;
+    let task = rig.reconcile(assignment);
+    let (result, ()) = tokio::join!(task, async move {
+        arrived.await.expect("real data GET pause");
+        let response = fixture.root_put(&pointer_path, &next_pointer.encode().unwrap());
+        assert_eq!(response.status, 200);
+        release.send(()).expect("release paused read");
+    });
+    assert_eq!(
+        result.expect_err("stale completion"),
+        ReaderError::StaleCompletion
+    );
+    assert_eq!(
+        rig.lifecycle.status(assignment).observation,
+        ReaderObservation::Unavailable
+    );
+
+    // F7: cancel a dispatched bootstrap only after its private workspace is
+    // physically observable, then require verified cleanup and no readiness.
+    let gen2 = rig.pointer().committed().expect("generation two committed");
+    let third = rig
+        .prepare(
+            RemoteBaseGeneration::Committed(
+                RemoteGeneration::new(gen2.generation().get(), gen2.manifest()).unwrap(),
+            ),
+            "c",
+            "gamma",
+        )
+        .await;
+    let third_pointer = changed(
+        rig.pointer().publish_generation(
+            rig.pointer().revision(),
+            rig.shard(),
+            recovery(1),
+            owner(1),
+            rig.pointer().committed(),
+            CommittedGeneration::new(
+                generation(3),
+                third.candidate().manifest(),
+                publication(0xa7),
+                ContentDescriptor::of(b"cancelled-reader-intent"),
+            )
+            .unwrap(),
+        ),
+    );
+    rig.put_pointer(&third_pointer);
+    rig.reader.reset();
+    let opens = rig.lifecycle.core_opens();
+    let (arrived, release) = rig.reader.arm_post_provider_pause();
+    let task = rig.reconcile(assignment);
+    let (cancelled, ()) = tokio::join!(task, async {
+        arrived.await.expect("completed provider data GET");
+        let (key, length) = rig
+            .reader
+            .completed_provider_read()
+            .expect("RustFS returned before the cancellation pause");
+        assert!(key.contains("/data/"), "the exact data key was forwarded");
+        assert!(length > 0, "the provider returned real bounded bytes");
+        assert_eq!(rig.lifecycle.core_opens(), opens + 1);
+        assert_eq!(
+            rig.lifecycle.owner().snapshot().held.reader_slots(),
+            1,
+            "B2 keeps the dispatched call charged while unsettled"
+        );
+        assert!(
+            workspace_entries(&rig.workspace) >= 1,
+            "the private parent is observable after provider completion"
+        );
+        rig.lifecycle.shutdown();
+        assert_ne!(
+            rig.lifecycle.status(assignment).observation,
+            ReaderObservation::Ready
+        );
+        release.send(()).expect("settle the completed data GET");
+    });
+    assert_eq!(cancelled.unwrap_err(), ReaderError::Cancelled);
+    wait_records_gone(&rig).await;
+    assert_eq!(
+        workspace_entries(&rig.workspace),
+        0,
+        "the cancelled open cleaned its exact private parent"
+    );
+    assert!(!rig.lifecycle.owner().snapshot().cleanup_pending);
+    // The drain was explicit and every operation of the exact assignment is
+    // physically gone, so the released observation is now legal.
+    assert_eq!(
+        rig.lifecycle.status(assignment).observation,
+        ReaderObservation::Released
+    );
+    assert_eq!(rig.reader.deletes.load(Ordering::SeqCst), 0);
+
+    rig.finish().await;
+}
+
+// ---------------------------------------------------------------------------
+// R05 — pins, overlap and full-capacity rollover.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn reader_real_r05_pins_overlap_and_full_capacity_rollover() {
+    let mut rig = RealReaderRig::start("d05c-r05", 1).await;
+    let assignment = rig.assignment();
+    rig.open_committed("a", "alpha").await;
+    assert_eq!(
+        rig.reconcile(assignment).await.expect("first open"),
+        ReaderObservation::Ready
+    );
+    let old_pin = rig.pin(assignment).await.expect("old pin");
+    assert_eq!(
+        query(old_pin.snapshot().unwrap(), "alpha"),
+        vec!["a".to_owned()]
+    );
+
+    rig.open_next("b", "beta", 0xa5).await;
+    assert_eq!(
+        rig.reconcile(assignment).await.expect_err("full capacity"),
+        ReaderError::Capacity
+    );
+    assert_eq!(
+        rig.lifecycle.status(assignment).observation,
+        ReaderObservation::Unavailable
+    );
+    assert_eq!(rig.lifecycle.core_opens(), 1, "no overlapped Core open");
+    assert_eq!(
+        query(old_pin.snapshot().unwrap(), "alpha"),
+        vec!["a".to_owned()]
+    );
+
+    drop(old_pin);
+    wait_records_gone(&rig).await;
+    assert_eq!(
+        rig.reconcile(assignment).await.expect("successor"),
+        ReaderObservation::Ready
+    );
+    assert_eq!(rig.lifecycle.core_opens(), 2);
+    let new_pin = rig.pin(assignment).await.expect("new pin");
+    assert_eq!(
+        query(new_pin.snapshot().unwrap(), "beta"),
+        vec!["b".to_owned()]
+    );
+
+    rig.finish().await;
+}
+
+// ---------------------------------------------------------------------------
+// R06 — closed gate, lost enrolment and drain.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn reader_real_r06_closed_gate_lost_enrollment_and_drain() {
+    let mut rig = RealReaderRig::start("d05c-r06", 2).await;
+    let assignment = rig.assignment();
+    rig.open_committed("a", "alpha").await;
+    assert_eq!(
+        rig.reconcile(assignment).await.expect("first open"),
+        ReaderObservation::Ready
+    );
+    let pin = rig.pin(assignment).await.expect("pin");
+    assert_eq!(
+        query(pin.snapshot().unwrap(), "alpha"),
+        vec!["a".to_owned()]
+    );
+
+    // A structurally valid Recovering pointer closes ordinary reader admission.
+    let pointer = rig.pointer();
+    let operation =
+        quervant_distributed::publication::RecoveryOperationId::from_source(recovery(1)).unwrap();
+    let recovering =
+        changed(pointer.begin_recovery(pointer.revision(), rig.shard(), recovery(1), operation));
+    rig.put_pointer(&recovering);
+    assert_eq!(
+        rig.reconcile(assignment).await.expect_err("recovering"),
+        ReaderError::Recovering
+    );
+    assert_eq!(
+        query(pin.snapshot().unwrap(), "alpha"),
+        vec!["a".to_owned()]
+    );
+
+    // A real persisted FENCING recovery record closes new reader admission
+    // before any QPUB or Core work, while the old exact pin remains usable.
+    let recovery_path = quervant_distributed::catalog::store::recovery_key(rig.shard());
+    let original_recovery = rig
+        .cluster
+        .root()
+        .try_exact(&recovery_path)
+        .await
+        .expect("raw recovery read")
+        .expect("fixture recovery record")
+        .value;
+    let fencing_operation =
+        quervant_distributed::publication::RecoveryOperationId::from_source(recovery(1)).unwrap();
+    let fencing = crate::catalog::codec::RecoveryControl::operational(
+        rig.shard(),
+        crate::catalog::codec::PHASE_FENCING,
+        *fencing_operation.as_bytes(),
+    )
+    .expect("fencing recovery record")
+    .encode()
+    .expect("encoded fencing record");
+    rig.cluster
+        .root()
+        .try_put(&recovery_path, &fencing)
+        .await
+        .expect("raw recovery replacement");
+    let observed = rig
+        .cluster
+        .root()
+        .try_exact(&recovery_path)
+        .await
+        .expect("raw recovery reread")
+        .expect("replaced recovery record");
+    assert_eq!(observed.value, fencing, "the exact FENCING bytes persist");
+    rig.reader.reset();
+    let opens = rig.lifecycle.core_opens();
+    assert_eq!(
+        rig.reconcile(assignment)
+            .await
+            .expect_err("closed recovery domain"),
+        ReaderError::Recovering
+    );
+    assert_eq!(
+        rig.reader.get_keys().len(),
+        0,
+        "the closed gate performed no QPUB GET"
+    );
+    assert_eq!(
+        rig.lifecycle.core_opens(),
+        opens,
+        "the closed gate performed no Core open"
+    );
+    assert_ne!(
+        rig.lifecycle.status(assignment).observation,
+        ReaderObservation::Ready
+    );
+    assert_eq!(
+        query(pin.snapshot().unwrap(), "alpha"),
+        vec!["a".to_owned()]
+    );
+    // Restore the exact original gate for the rest of the case.
+    rig.cluster
+        .root()
+        .try_put(&recovery_path, &original_recovery)
+        .await
+        .expect("raw recovery restore");
+    assert_eq!(
+        rig.cluster
+            .root()
+            .try_exact(&recovery_path)
+            .await
+            .expect("raw recovery verify")
+            .expect("restored recovery record")
+            .value,
+        original_recovery
+    );
+
+    // Restore, then revoke the durable incarnation enrolment: new pins are
+    // refused while the existing exact pin still exposes its old data.
+    rig.put_pointer(&pointer);
+    rig.revoke_enrollment().await;
+    assert_eq!(
+        rig.pin(assignment).await.expect_err("lost enrolment"),
+        ReaderError::EnrollmentUnavailable
+    );
+    assert_eq!(
+        query(pin.snapshot().unwrap(), "alpha"),
+        vec!["a".to_owned()]
+    );
+
+    // Drain cannot report Released before the exact assignment is released.
+    let drain = rig.lifecycle.begin_drain();
+    assert!(matches!(drain, super::DrainOutcome::Pending { .. }));
+    assert_ne!(
+        rig.lifecycle.status(assignment).observation,
+        ReaderObservation::Released
+    );
+    drop(pin);
+    let _ = rig.lifecycle.retry_cleanup(assignment);
+    rig.lifecycle.shutdown();
+    wait_records_gone(&rig).await;
+    assert_eq!(
+        rig.lifecycle.status(assignment).observation,
+        ReaderObservation::Released
+    );
+
+    rig.finish().await;
+}
+
+// ---------------------------------------------------------------------------
+// R05b — approved two-slot overlap with two physical private workspaces.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn reader_real_r05b_two_slot_overlap_and_private_parents() {
+    let mut rig = RealReaderRig::start_with("d05c-r05b", 2, 2, 2).await;
+    let assignment = rig.assignment();
+    rig.open_committed("a", "alpha").await;
+    assert_eq!(
+        rig.reconcile(assignment).await.expect("first open"),
+        ReaderObservation::Ready
+    );
+    let old_pin = rig.pin(assignment).await.expect("old pin");
+    assert_eq!(
+        query(old_pin.snapshot().unwrap(), "alpha"),
+        vec!["a".to_owned()]
+    );
+    assert_eq!(workspace_entries(&rig.workspace), 1);
+
+    // A genuine failed freshness observation over the real control recovery
+    // boundary closes readiness while retaining the exact predecessor pin,
+    // charge, workspace and document.
+    let probe = Arc::new(ControlReadProbe::new(control_read_keys(&rig)));
+    rig.authority
+        .install_control_read_probe(Arc::clone(&probe))
+        .await;
+    let owner_before = rig.lifecycle.owner().snapshot();
+    let counters = (
+        rig.lifecycle.evidence_observations(),
+        rig.lifecycle.qpub_reads(),
+        rig.lifecycle.core_opens(),
+        rig.reader.get_keys().len(),
+        workspace_entries(&rig.workspace),
+    );
+    probe.arm_fault(ControlReadCategory::Recovery);
+    assert_eq!(
+        rig.reconcile(assignment)
+            .await
+            .expect_err("failed freshness"),
+        ReaderError::Proof(ProofFailure::SourceUnavailable)
+    );
+    assert_eq!(
+        probe.faulted(ControlReadCategory::Recovery),
+        1,
+        "the production recovery read was attempted and faulted"
+    );
+    assert_eq!(
+        probe.completed(ControlReadCategory::Recovery),
+        0,
+        "the faulted recovery read never completed"
+    );
+    assert_eq!(
+        (
+            rig.lifecycle.evidence_observations(),
+            rig.lifecycle.qpub_reads(),
+            rig.lifecycle.core_opens(),
+            rig.reader.get_keys().len(),
+            workspace_entries(&rig.workspace),
+        ),
+        (
+            counters.0 + 1,
+            counters.1,
+            counters.2,
+            counters.3,
+            counters.4,
+        ),
+        "the failed observation performed no QPUB, Core or data read"
+    );
+    assert_eq!(
+        rig.lifecycle.status(assignment).observation,
+        ReaderObservation::Unavailable,
+        "a failed freshness observation is never Ready"
+    );
+    let owner_after = rig.lifecycle.owner().snapshot();
+    assert_eq!(owner_after.held, owner_before.held);
+    assert_eq!(owner_after.records, owner_before.records);
+    assert_eq!(
+        query(old_pin.snapshot().unwrap(), "alpha"),
+        vec!["a".to_owned()]
+    );
+    probe.clear_fault();
+
+    rig.open_next("b", "beta", 0xa6).await;
+    assert_eq!(
+        rig.reconcile(assignment)
+            .await
+            .expect("overlapped successor"),
+        ReaderObservation::Ready
+    );
+    let expected = rig
+        .pointer()
+        .committed()
+        .expect("committed successor")
+        .generation();
+    let status = rig.lifecycle.status(assignment);
+    assert_eq!(
+        status.observation,
+        ReaderObservation::Ready,
+        "the successful replacement clears the failed-freshness fence"
+    );
+    assert_eq!(
+        status.target.and_then(|target| target.generation()),
+        Some(expected),
+        "status names generation two before any new pin"
+    );
+    assert_eq!(rig.lifecycle.core_opens(), 2, "one overlapped Core open");
+
+    // Both physical readers, both independent charges and both private parents
+    // coexist while the predecessor PIT is still pinned.
+    let snapshot = rig.lifecycle.owner().snapshot();
+    assert_eq!(snapshot.held.reader_slots(), 2);
+    assert!(snapshot.peak.reader_slots() >= 2);
+    assert!(snapshot.held.workspace_mib() >= 2 * 3 * 512);
+    assert!(snapshot.peak.workspace_mib() >= 2 * 3 * 512);
+    assert_eq!(workspace_entries(&rig.workspace), 2);
+    assert_eq!(
+        query(old_pin.snapshot().unwrap(), "alpha"),
+        vec!["a".to_owned()]
+    );
+
+    // Releasing the predecessor returns exactly its own charge and parent.
+    drop(old_pin);
+    wait_held_readers(&rig, 1).await;
+    assert_eq!(workspace_entries(&rig.workspace), 1);
+    let new_pin = rig.pin(assignment).await.expect("successor pin");
+    assert_eq!(
+        query(new_pin.snapshot().unwrap(), "beta"),
+        vec!["b".to_owned()]
+    );
+    assert_eq!(workspace_entries(&rig.workspace), 1);
+    drop(new_pin);
+
+    rig.lifecycle.shutdown();
+    wait_records_gone(&rig).await;
+    assert_eq!(
+        workspace_entries(&rig.workspace),
+        0,
+        "every exact private parent was verified removed"
+    );
+    assert!(!rig.lifecycle.owner().snapshot().cleanup_pending);
+    assert_eq!(rig.reader.deletes.load(Ordering::SeqCst), 0);
+
+    rig.finish().await;
+}

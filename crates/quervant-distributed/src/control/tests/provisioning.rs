@@ -1354,6 +1354,13 @@ async fn scheduler_keeps_provisioning_and_provisioned_placements() {
     fixture.begin(operation).await.unwrap();
     let snapshot = snapshot_of(&fixture.connector, None, None).await.unwrap();
     assert!(snapshot.catalog_current(&snapshot.state.managed[0]));
+    assert_eq!(
+        snapshot
+            .matched_catalog_entry(&snapshot.state.managed[0])
+            .expect("pinned placement binding")
+            .lifecycle(),
+        IndexLifecycle::Provisioning,
+    );
     assert!(!matches!(
         choose_step(&snapshot).unwrap(),
         Some(Step::RemoveManaged(_))
@@ -1364,6 +1371,13 @@ async fn scheduler_keeps_provisioning_and_provisioned_placements() {
     fixture.finish(operation, op(0x7d)).await.unwrap();
     let snapshot = snapshot_of(&fixture.connector, None, None).await.unwrap();
     assert!(snapshot.catalog_current(&snapshot.state.managed[0]));
+    assert_eq!(
+        snapshot
+            .matched_catalog_entry(&snapshot.state.managed[0])
+            .expect("pinned placement binding")
+            .lifecycle(),
+        IndexLifecycle::Provisioned,
+    );
     assert!(!matches!(
         choose_step(&snapshot).unwrap(),
         Some(Step::RemoveManaged(_))

@@ -20,7 +20,7 @@ use tokio::task::JoinHandle;
 use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
 
 use quervant_distributed::catalog::{ClusterId, EtcdCatalogConfig};
-use quervant_distributed::control::ControlEndpoints;
+use quervant_distributed::control::{ControlEndpoints, NodeId};
 use quervant_distributed::rpc::ClientTlsMaterial;
 
 use super::pki::{ControlPki, Leaf};
@@ -2091,6 +2091,128 @@ impl ClusterFixture {
         assert!(tokio::time::Instant::now() < deadline);
     }
 
+    /// Grant one provisioned fixture node role read access to one exact key.
+    ///
+    /// D05-C reader credentials may point-read the recovery record of their
+    /// administratively assigned shard only. The caller supplies the canonical
+    /// production key bytes, so this fixture hook never duplicates that
+    /// encoding, never widens a grant to a prefix and never adds write access.
+    ///
+    /// # Panics
+    ///
+    /// Panics for a node without a provisioned role, a key outside the recovery
+    /// domain (or not valid UTF-8) and any failed bounded `etcdctl` command.
+    // Only the D05-C real reader rig derives and applies these exact grants; the
+    // D03/D04 scenarios deliberately keep their wider coordinator administration.
+    #[allow(dead_code)]
+    pub async fn grant_exact_recovery_read(&self, node: NodeId, key: &[u8]) {
+        const RECOVERY_PREFIX: &[u8] = b"/quervant/v1/publication/recovery/";
+        let id = node.get();
+        assert!(
+            (1..=4).contains(&id),
+            "fixture node {id} has no provisioned node role"
+        );
+        let key = std::str::from_utf8(key).expect("canonical recovery key must be UTF-8");
+        assert!(
+            key.as_bytes().starts_with(RECOVERY_PREFIX) && key.len() > RECOVERY_PREFIX.len(),
+            "exact recovery grant must name one recovery key: {key:?}"
+        );
+        assert!(!key.contains('\0'), "recovery key must not embed NUL");
+        let role = format!("d03-node-{id:016x}-role");
+        self.etcdctl(&["role", "grant-permission", &role, "read", key])
+            .await;
+    }
+
+    /// Assert the real authorization scope of one recovery gate.
+    ///
+    /// D05-C reader credentials may point-read only the recovery record of a
+    /// shard they are administratively assigned. Every `assigned` fixture node
+    /// must read exactly the record root observes and must neither scan the
+    /// recovery prefix nor write it; every `unassigned` fixture node must be
+    /// denied even that existing key. Root re-reads prove the denials changed no
+    /// record or revision. The caller supplies the canonical production key.
+    ///
+    /// Returns the root-observed record so the caller can decode it.
+    ///
+    /// # Panics
+    ///
+    /// Panics for an unknown fixture node, an absent gate record or any read,
+    /// denial, write or record that differs from the contract.
+    #[allow(dead_code)]
+    pub async fn assert_recovery_gate_scope(
+        &mut self,
+        key: &[u8],
+        assigned: &[NodeId],
+        unassigned: &[NodeId],
+    ) -> RawRecord {
+        for id in assigned.iter().chain(unassigned) {
+            assert!(
+                (1..=4).contains(&id.get()),
+                "fixture node {id} has no provisioned node credential"
+            );
+        }
+        let root_before = self
+            .root()
+            .try_exact(key)
+            .await
+            .expect("root recovery read")
+            .expect("the recovery gate exists");
+        // Assigned exact reads first, then the unassigned denial, then the
+        // assigned non-effects, so one control isolates each boundary in turn.
+        for id in assigned {
+            let mut client = self
+                .raw_client(&self.pki.nodes[(id.get() - 1) as usize])
+                .await;
+            let observed = client
+                .try_exact(key)
+                .await
+                .expect("assigned exact recovery read")
+                .expect("the assigned node sees the real gate");
+            assert_eq!(
+                observed, root_before,
+                "the assigned read matches the full root record"
+            );
+        }
+        for id in unassigned {
+            let mut client = self
+                .raw_client(&self.pki.nodes[(id.get() - 1) as usize])
+                .await;
+            assert_eq!(
+                client.try_exact(key).await,
+                Err(tonic::Code::PermissionDenied),
+                "an unassigned node credential is denied the existing recovery gate"
+            );
+        }
+        for id in assigned {
+            let mut client = self
+                .raw_client(&self.pki.nodes[(id.get() - 1) as usize])
+                .await;
+            assert_eq!(
+                client
+                    .try_snapshot(b"/quervant/v1/publication/recovery/")
+                    .await,
+                Err(tonic::Code::PermissionDenied),
+                "an exact grant never authorizes a recovery prefix scan"
+            );
+            assert_eq!(
+                client.try_put(key, &root_before.value).await,
+                Err(tonic::Code::PermissionDenied),
+                "a reader credential may never write its recovery gate"
+            );
+        }
+        let root_after = self
+            .root()
+            .try_exact(key)
+            .await
+            .expect("root re-read")
+            .expect("the gate still exists");
+        assert_eq!(
+            root_after, root_before,
+            "denials never changed the recovery record or its revisions"
+        );
+        root_before
+    }
+
     async fn provision_rbac(&self) {
         let mut commands: Vec<Vec<String>> = Vec::new();
         fn arg(commands: &mut Vec<Vec<String>>, args: &[&str]) {
@@ -2238,6 +2360,9 @@ impl ClusterFixture {
                 &mut commands,
                 &["role", "grant-permission", &role, "readwrite", &live],
             );
+            // D05-C: node credentials get no recovery grant here. A reader
+            // may point-read only its own assigned shard's gate, granted
+            // exactly by `grant_exact_recovery_read` from observed placement.
             // D05: a node may read only its own count, three indexes and denial.
             let principal = format!("d03-node-{hex}");
             let principal_hex: String = principal
