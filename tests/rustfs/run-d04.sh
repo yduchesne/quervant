@@ -25,7 +25,7 @@
 #   tests/rustfs/run-d04.sh --standalone-counter-regression PERF-07-E/F/H totals only
 #   tests/rustfs/run-d04.sh --publication      D04-P2/D04-I etcd+RustFS authority initialization
 #   tests/rustfs/run-d04.sh --publication-smoke D04-I R2 integration smoke only
-#   tests/rustfs/run-d04.sh --reader-smoke      D05-C R01 and R07-R09 reader smoke
+#   tests/rustfs/run-d04.sh --reader-smoke      D05-C R01, R05b and R07-R09 reader smoke
 set -euo pipefail
 
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -73,6 +73,7 @@ readonly -a READER_REAL_LIB_TESTS=(
 )
 readonly -a READER_SMOKE_TESTS=(
   local::reader_real::reader_real_r01_empty_first_commit_actual_docs
+  local::reader_real::reader_real_r05b_two_slot_overlap_and_private_parents
   local::reader_real::reader_real_r07_provisioning_refuses_then_first_commit_opens
   local::reader_real::reader_real_r08_completed_proof_survives_agent_lock_but_not_lease_loss
   local::reader_real::reader_real_r09_foreign_desire_cannot_fence_local_reader

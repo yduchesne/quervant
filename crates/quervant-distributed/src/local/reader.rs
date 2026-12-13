@@ -1636,6 +1636,12 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
                 {
                     known.target = Some(final_binding.target);
                 }
+                // This successful exact installation is the transition that
+                // resolves an earlier failed freshness observation: clear the
+                // exact assignment fence in the same state mutation, so a
+                // subsequent status observes the freshly installed successor
+                // and no second lock through `self.clear_fence` is taken.
+                state.clear_fenced(assignment);
                 true
             }
         };

@@ -1278,6 +1278,17 @@ async fn reader_n3_target_admission_coalesces_and_rejects_stale_completion() {
         paused.lifecycle.reconcile(assignment(0)).await.unwrap(),
         ReaderObservation::Ready
     );
+    let recovered = paused.lifecycle.status(assignment(0));
+    assert_eq!(
+        recovered.observation,
+        ReaderObservation::Ready,
+        "the valid recovery publishes readiness"
+    );
+    assert_eq!(
+        recovered.target.and_then(|target| target.generation()),
+        Some(generation(next.candidate().generation())),
+        "the recovered operation names the installed successor generation"
+    );
     assert_eq!(paused.lifecycle.core_opens(), 2);
     let pin = paused.lifecycle.pin(assignment(0)).await.unwrap();
     assert_eq!(query(pin.snapshot().unwrap(), "beta"), vec!["b".to_owned()]);
@@ -1997,6 +2008,111 @@ async fn reader_n11_status_requires_active_state_and_complete_release() {
         ReaderObservation::Released,
         "only an explicit local drain with every release is Released"
     );
+}
+
+/// N11b — a successful replacement installation clears the exact fence left by
+/// a failed freshness observation before any new pin can observe readiness.
+///
+/// The predecessor stays pinned across the failure and the successor open, so a
+/// cleared fence must name the same exact assignment while both physical readers
+/// and both private parents remain live. Readiness is asserted through the
+/// installed B2 operation and generation before the successor pin.
+#[tokio::test]
+async fn reader_n11_recovered_replacement_is_ready_before_pin() {
+    let world = World::build("n11-recovered-replacement", 0, true, 2, 2, 2, false).await;
+    assert_eq!(
+        world.lifecycle.reconcile(assignment(0)).await.unwrap(),
+        ReaderObservation::Ready
+    );
+    let first_operation = world
+        .lifecycle
+        .status(assignment(0))
+        .operation
+        .expect("first installed operation");
+    let old_pin = world.lifecycle.pin(assignment(0)).await.unwrap();
+    assert_eq!(
+        query(old_pin.snapshot().unwrap(), "alpha"),
+        vec!["a".to_owned()]
+    );
+    let opens = world.lifecycle.core_opens();
+
+    // A genuine failed freshness observation closes new readiness while the
+    // exact predecessor pin, charge and private parent stay live.
+    world.proof.set_fail(true);
+    assert_eq!(
+        world.lifecycle.reconcile(assignment(0)).await.unwrap_err(),
+        ReaderError::Proof(ProofFailure::SourceUnavailable)
+    );
+    assert_eq!(
+        world.lifecycle.status(assignment(0)).observation,
+        ReaderObservation::Unavailable,
+        "a failed freshness observation is never Ready"
+    );
+    assert_eq!(world.lifecycle.owner().snapshot().held.reader_slots(), 1);
+    world.proof.set_fail(false);
+
+    // A valid prepared successor is installed while the predecessor is pinned,
+    // so the successful installation must clear its own exact fence.
+    let next = world.prepare_next(0, "b", "beta").await;
+    let expected = generation(next.candidate().generation());
+    world.set_pointer(&successor_pointer(&world.pointer(0), &next, 0xba));
+    assert_eq!(
+        world.lifecycle.reconcile(assignment(0)).await.unwrap(),
+        ReaderObservation::Ready,
+        "the successor installation succeeds"
+    );
+
+    let status = world.lifecycle.status(assignment(0));
+    assert_eq!(
+        status.observation,
+        ReaderObservation::Ready,
+        "a successful replacement clears the exact failed-freshness fence"
+    );
+    assert_ne!(
+        status.operation,
+        Some(first_operation),
+        "the successor is a new B2 operation"
+    );
+    assert_eq!(
+        status.target.and_then(|target| target.generation()),
+        Some(expected),
+        "status names the installed successor generation"
+    );
+    assert_eq!(
+        world.lifecycle.core_opens(),
+        opens + 1,
+        "one overlapped Core open"
+    );
+
+    // Readiness precedes the new pin, and both physical readers coexist.
+    let snapshot = world.lifecycle.owner().snapshot();
+    assert_eq!(snapshot.held.reader_slots(), 2);
+    assert!(snapshot.peak.reader_slots() >= 2);
+    assert_eq!(workspace_entries(&world.workspace), 2);
+    let new_pin = world.lifecycle.pin(assignment(0)).await.unwrap();
+    assert_eq!(
+        query(new_pin.snapshot().unwrap(), "beta"),
+        vec!["b".to_owned()]
+    );
+    assert_eq!(
+        world.lifecycle.status(assignment(0)).observation,
+        ReaderObservation::Ready,
+        "the pinned successor is still Ready, never Released"
+    );
+    assert_eq!(
+        query(old_pin.snapshot().unwrap(), "alpha"),
+        vec!["a".to_owned()],
+        "the retained predecessor keeps its exact snapshot"
+    );
+
+    // Releasing the predecessor returns exactly its own charge and parent.
+    drop(old_pin);
+    wait_for("predecessor release", || {
+        world.lifecycle.owner().snapshot().held.reader_slots() == 1
+    })
+    .await;
+    assert_eq!(workspace_entries(&world.workspace), 1);
+    drop(new_pin);
 }
 
 // ---------------------------------------------------------------------------

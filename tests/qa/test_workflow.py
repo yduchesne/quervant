@@ -1669,7 +1669,8 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
             self.assertFalse(any("reader_real_" in call and "--list" not in call
                 for call in log.read_text(encoding="utf-8").splitlines()))
 
-            # Smoke executes R01 and all new witnesses by exact name, serially.
+            # Smoke executes R01, the R05b two-slot witness and all new
+            # witnesses by exact name, serially.
             env.pop("QA_DUPLICATE_READER_CASE", None)
             log = root / "cargo-smoke.log"
             env["QA_CARGO_LOG"] = str(log)
@@ -1680,8 +1681,9 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
             self.assertEqual(result.returncode, 0, result.stderr)
             smoke_runs = [call for call in log.read_text(encoding="utf-8").splitlines()
                 if "reader_real_" in call and "--list" not in call]
-            self.assertEqual(len(smoke_runs), 4)
-            for name, call in zip((reader_tests[0], *reader_tests[-3:]), smoke_runs):
+            smoke_names = (reader_tests[0], reader_tests[5], *reader_tests[-3:])
+            self.assertEqual(len(smoke_runs), len(smoke_names))
+            for name, call in zip(smoke_names, smoke_runs):
                 self.assertIn(f"--exact local::reader_real::{name}", call)
             env["QA_OMIT_READER_CASE"] = reader_tests[-2]
             log = root / "cargo-smoke-missing.log"

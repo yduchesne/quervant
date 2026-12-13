@@ -2406,12 +2406,91 @@ async fn reader_real_r05b_two_slot_overlap_and_private_parents() {
     );
     assert_eq!(workspace_entries(&rig.workspace), 1);
 
+    // A genuine failed freshness observation over the real control recovery
+    // boundary closes readiness while retaining the exact predecessor pin,
+    // charge, workspace and document.
+    let probe = Arc::new(ControlReadProbe::new(control_read_keys(&rig)));
+    rig.authority
+        .install_control_read_probe(Arc::clone(&probe))
+        .await;
+    let owner_before = rig.lifecycle.owner().snapshot();
+    let counters = (
+        rig.lifecycle.evidence_observations(),
+        rig.lifecycle.qpub_reads(),
+        rig.lifecycle.core_opens(),
+        rig.reader.get_keys().len(),
+        workspace_entries(&rig.workspace),
+    );
+    probe.arm_fault(ControlReadCategory::Recovery);
+    assert_eq!(
+        rig.reconcile(assignment)
+            .await
+            .expect_err("failed freshness"),
+        ReaderError::Proof(ProofFailure::SourceUnavailable)
+    );
+    assert_eq!(
+        probe.faulted(ControlReadCategory::Recovery),
+        1,
+        "the production recovery read was attempted and faulted"
+    );
+    assert_eq!(
+        probe.completed(ControlReadCategory::Recovery),
+        0,
+        "the faulted recovery read never completed"
+    );
+    assert_eq!(
+        (
+            rig.lifecycle.evidence_observations(),
+            rig.lifecycle.qpub_reads(),
+            rig.lifecycle.core_opens(),
+            rig.reader.get_keys().len(),
+            workspace_entries(&rig.workspace),
+        ),
+        (
+            counters.0 + 1,
+            counters.1,
+            counters.2,
+            counters.3,
+            counters.4,
+        ),
+        "the failed observation performed no QPUB, Core or data read"
+    );
+    assert_eq!(
+        rig.lifecycle.status(assignment).observation,
+        ReaderObservation::Unavailable,
+        "a failed freshness observation is never Ready"
+    );
+    let owner_after = rig.lifecycle.owner().snapshot();
+    assert_eq!(owner_after.held, owner_before.held);
+    assert_eq!(owner_after.records, owner_before.records);
+    assert_eq!(
+        query(old_pin.snapshot().unwrap(), "alpha"),
+        vec!["a".to_owned()]
+    );
+    probe.clear_fault();
+
     rig.open_next("b", "beta", 0xa6).await;
     assert_eq!(
         rig.reconcile(assignment)
             .await
             .expect("overlapped successor"),
         ReaderObservation::Ready
+    );
+    let expected = rig
+        .pointer()
+        .committed()
+        .expect("committed successor")
+        .generation();
+    let status = rig.lifecycle.status(assignment);
+    assert_eq!(
+        status.observation,
+        ReaderObservation::Ready,
+        "the successful replacement clears the failed-freshness fence"
+    );
+    assert_eq!(
+        status.target.and_then(|target| target.generation()),
+        Some(expected),
+        "status names generation two before any new pin"
     );
     assert_eq!(rig.lifecycle.core_opens(), 2, "one overlapped Core open");
 
