@@ -1549,6 +1549,9 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
             "reader_real_r09_foreign_desire_cannot_fence_local_reader",
             "reader_real_r10_reopened_recovery_gate_reuses_reader_and_document",
             "reader_real_r11_valid_stale_gate_cannot_approve_generation_two_qpub",
+            "reader_report_real_t7_empty_first_commit_and_stable_replay",
+            "reader_report_real_t8_stale_identity_and_divergent_pointer",
+            "reader_report_real_t9_drain_cleanup_and_lease_loss",
         )
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
@@ -1592,11 +1595,13 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
                 + "  else\n"
                 + "".join(f"    echo 'control::tests::publication_g2_real::{name}: test'\n" for name in g2_tests)
                 + "".join(f"    echo 'control::tests::publication_g2_real::{name}: test'\n" for name in i_tests)
+                + "    if [[ \"${QA_ZERO_READERS:-0}\" != \"1\" ]]; then\n"
                 + "".join(
-                    f'    if [[ "${{QA_OMIT_READER_CASE:-}}" != "{name}" ]]; then '
+                    f'      if [[ "${{QA_OMIT_READER_CASE:-}}" != "{name}" ]]; then '
                     f"echo 'local::reader_real::{name}: test'; fi\n"
                     for name in reader_tests
                 )
+                + "    fi\n"
                 + "    if [[ \"${QA_DUPLICATE_READER_CASE:-0}\" == \"1\" ]]; then "
                 "echo 'local::reader_real::reader_real_r08_completed_proof_survives_agent_lock_but_not_lease_loss: test'; fi\n"
                 + "  fi\n"
@@ -1629,7 +1634,7 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             calls = log.read_text(encoding="utf-8").splitlines()
-            reader_runs = [call for call in calls if "reader_real_" in call and "--list" not in call]
+            reader_runs = [call for call in calls if "local::reader_real::" in call and "--list" not in call]
             self.assertEqual(len(reader_runs), len(reader_tests), calls)
             for name, call in zip(reader_tests, reader_runs):
                 self.assertIn(f"--exact local::reader_real::{name}", call)
@@ -1656,7 +1661,7 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
             self.assertNotIn("publication lib discovery failed", result.stderr)
             self.assertNotIn("D05-C publication and reader acceptance passed", result.stdout)
             self.assertFalse(
-                any("reader_real_" in call and "--list" not in call for call in log.read_text(encoding="utf-8").splitlines())
+                any("local::reader_real::" in call and "--list" not in call for call in log.read_text(encoding="utf-8").splitlines())
             )
 
             # A duplicate discovered real case is also a hard failure.
@@ -1670,12 +1675,27 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
             )
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("missing or duplicating executable test", result.stderr)
-            self.assertFalse(any("reader_real_" in call and "--list" not in call
+            self.assertFalse(any("local::reader_real::" in call and "--list" not in call
                 for call in log.read_text(encoding="utf-8").splitlines()))
 
-            # Smoke executes R01, the R05b two-slot witness and the new
-            # R07-R11 witnesses by exact name, serially.
+            # A zero-case reader discovery is a hard failure, never a skip.
+            env.pop("QA_OMIT_READER_CASE", None)
             env.pop("QA_DUPLICATE_READER_CASE", None)
+            env["QA_ZERO_READERS"] = "1"
+            log = root / "cargo-zero.log"
+            env["QA_CARGO_LOG"] = str(log)
+            result = subprocess.run(
+                ["bash", str(runner), "--publication"], cwd=ROOT, env=env,
+                capture_output=True, text=True, timeout=120,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("missing or duplicating executable test", result.stderr)
+            self.assertFalse(any("local::reader_real::" in call and "--list" not in call
+                for call in log.read_text(encoding="utf-8").splitlines()))
+            env.pop("QA_ZERO_READERS", None)
+
+            # Smoke executes R01, the R05b two-slot witness, the R07-R11
+            # witnesses and the D05-D T7 report witness by exact name, serially.
             log = root / "cargo-smoke.log"
             env["QA_CARGO_LOG"] = str(log)
             result = subprocess.run(
@@ -1684,12 +1704,21 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             smoke_runs = [call for call in log.read_text(encoding="utf-8").splitlines()
-                if "reader_real_" in call and "--list" not in call]
-            smoke_names = (reader_tests[0], reader_tests[5], *reader_tests[7:])
+                if "local::reader_real::" in call and "--list" not in call]
+            smoke_names = (
+                "reader_real_r01_empty_first_commit_actual_docs",
+                "reader_real_r05b_two_slot_overlap_and_private_parents",
+                "reader_real_r07_provisioning_refuses_then_first_commit_opens",
+                "reader_real_r08_completed_proof_survives_agent_lock_but_not_lease_loss",
+                "reader_real_r09_foreign_desire_cannot_fence_local_reader",
+                "reader_real_r10_reopened_recovery_gate_reuses_reader_and_document",
+                "reader_real_r11_valid_stale_gate_cannot_approve_generation_two_qpub",
+                "reader_report_real_t7_empty_first_commit_and_stable_replay",
+            )
             self.assertEqual(len(smoke_runs), len(smoke_names))
             for name, call in zip(smoke_names, smoke_runs):
                 self.assertIn(f"--exact local::reader_real::{name}", call)
-            env["QA_OMIT_READER_CASE"] = reader_tests[-2]
+            env["QA_OMIT_READER_CASE"] = smoke_names[-1]
             log = root / "cargo-smoke-missing.log"
             env["QA_CARGO_LOG"] = str(log)
             result = subprocess.run(

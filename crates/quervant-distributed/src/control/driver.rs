@@ -4514,8 +4514,52 @@ impl<C: Connector> NodeDriver<C> {
         })
     }
 
-    /// Submit one reader-observation report.
+    /// The immutable logical cluster identity this agent is bound to.
+    pub(crate) fn cluster_id(&self) -> crate::catalog::ClusterId {
+        self.connector.cluster_id()
+    }
+
+    /// Submit one reader-observation report from an unguarded D03 fixture.
+    ///
+    /// A guarded D05 agent refuses every direct caller-supplied report: the
+    /// crate-private lifecycle bridge is its only report route.
     pub async fn report(&mut self, request: ReportRequest) -> ControlResult<ChangeOutcome> {
+        if self.guard.is_some() {
+            return Err(ControlError::InvalidTransition);
+        }
+        self.report_dispatch(request, false)
+            .await
+            .map(|outcome| match outcome {
+                GuardedReportOutcome::Unchanged => ChangeOutcome::Unchanged,
+                // The Bootstrapping opener is only produced on the guarded path.
+                GuardedReportOutcome::Changed | GuardedReportOutcome::Bootstrapped => {
+                    ChangeOutcome::Changed
+                }
+            })
+    }
+
+    /// Submit one guarded lifecycle-derived report.
+    ///
+    /// Crate-private: only the local reader lifecycle bridge may call it. A
+    /// first Empty/Ready observation writes the required Bootstrapping opener
+    /// instead and reports [`GuardedReportOutcome::Bootstrapped`] so the bridge
+    /// can re-observe and submit the actual status. A failure between the two
+    /// writes leaves a valid Bootstrapping record and a retry resumes from it.
+    pub(crate) async fn report_guarded(
+        &mut self,
+        request: ReportRequest,
+    ) -> ControlResult<GuardedReportOutcome> {
+        if self.guard.is_none() {
+            return Err(ControlError::InvalidTransition);
+        }
+        self.report_dispatch(request, true).await
+    }
+
+    async fn report_dispatch(
+        &mut self,
+        request: ReportRequest,
+        guarded: bool,
+    ) -> ControlResult<GuardedReportOutcome> {
         let deadline = operation_deadline()?;
         let Some(session) = self.session.take() else {
             return Err(ControlError::LeaseLost);
@@ -4523,10 +4567,12 @@ impl<C: Connector> NodeDriver<C> {
         if Instant::now() >= session.valid_until {
             return Err(ControlError::LeaseLost);
         }
-        let result = self.report_inner(&session, request, deadline).await;
+        let result = self
+            .report_inner(&session, request, deadline, guarded)
+            .await;
         let bound = bounded(deadline, session.valid_until);
         match result {
-            Ok(ChangeOutcome::Changed) => {
+            Ok(outcome @ (GuardedReportOutcome::Changed | GuardedReportOutcome::Bootstrapped)) => {
                 if let Err(error) = check_committed(bound) {
                     emit_node_lost(error);
                     self.maybe_rotate(error);
@@ -4541,9 +4587,9 @@ impl<C: Connector> NodeDriver<C> {
                     incarnation = incarnation,
                     outcome = "committed"
                 );
-                Ok(ChangeOutcome::Changed)
+                Ok(outcome)
             }
-            Ok(ChangeOutcome::Unchanged) => {
+            Ok(GuardedReportOutcome::Unchanged) => {
                 if Instant::now() >= bound {
                     self.maybe_rotate(ControlError::Deadline);
                     return Err(ControlError::Deadline);
@@ -4554,7 +4600,7 @@ impl<C: Connector> NodeDriver<C> {
                     event_kind = "unchanged",
                     outcome = "unchanged"
                 );
-                Ok(ChangeOutcome::Unchanged)
+                Ok(GuardedReportOutcome::Unchanged)
             }
             Err(error) if keep_on_semantic(error) => {
                 if Instant::now() >= bound {
@@ -4583,7 +4629,8 @@ impl<C: Connector> NodeDriver<C> {
         session: &NodeSession,
         request: ReportRequest,
         deadline: Instant,
-    ) -> ControlResult<ChangeOutcome> {
+        guarded: bool,
+    ) -> ControlResult<GuardedReportOutcome> {
         let deadline = bounded(deadline, session.valid_until);
         check_deadline(deadline)?;
         if request.incarnation() != session.incarnation {
@@ -4618,6 +4665,41 @@ impl<C: Connector> NodeDriver<C> {
         let Some(live) = snapshot.live(self.node) else {
             return Err(ControlError::LeaseLost);
         };
+        // Decide the no-op transition before building the filtered copy. An
+        // unchanged replay therefore copies, sorts and prunes nothing.
+        let current_report = live
+            .reports
+            .iter()
+            .find(|report| {
+                report.index_id == request.index_id()
+                    && report.shard == request.shard()
+                    && report.assignment_rev == request.assignment_revision()
+                    && report_is_live(&snapshot, report, self.node, session.incarnation)
+            })
+            .map(|report| report.report);
+        let mut bootstrap = false;
+        let action = match report_action(current_report, reader.mode, request.report()) {
+            Ok(action) => action,
+            // A guarded first observation preserves the required Bootstrapping
+            // transition. The caller then re-observes and submits the actual
+            // status; a failure in between leaves a valid Bootstrapping record.
+            Err(ControlError::InvalidTransition)
+                if guarded
+                    && current_report.is_none()
+                    && reader.mode == ReaderMode::Assign
+                    && matches!(
+                        request.report(),
+                        ReaderReport::ReportedEmpty | ReaderReport::ReportedReady { .. }
+                    ) =>
+            {
+                bootstrap = true;
+                ReportAction::Append(ReaderReport::Bootstrapping)
+            }
+            Err(error) => return Err(error),
+        };
+        if matches!(action, ReportAction::Unchanged) {
+            return Ok(GuardedReportOutcome::Unchanged);
+        }
         // Keep only reports that still reference an exact current assignment.
         let mut kept: Vec<StoredReport> = live
             .reports
@@ -4625,107 +4707,104 @@ impl<C: Connector> NodeDriver<C> {
             .copied()
             .filter(|report| report_is_live(&snapshot, report, self.node, session.incarnation))
             .collect();
-        let current = kept.iter().find(|report| {
-            report.index_id == request.index_id()
-                && report.shard == request.shard()
-                && report.assignment_rev == request.assignment_revision()
+        let report = match action {
+            ReportAction::Append(report) | ReportAction::Replace(report) => report,
+            ReportAction::Unchanged => return Ok(GuardedReportOutcome::Unchanged),
+        };
+        kept.retain(|existing| {
+            !(existing.index_id == request.index_id()
+                && existing.shard == request.shard()
+                && existing.assignment_rev == request.assignment_revision())
         });
-        let current_report = current.map(|report| report.report);
-        match report_action(current_report, reader.mode, request.report())? {
-            ReportAction::Unchanged => Ok(ChangeOutcome::Unchanged),
-            ReportAction::Append(report) | ReportAction::Replace(report) => {
-                kept.retain(|existing| {
-                    !(existing.index_id == request.index_id()
-                        && existing.shard == request.shard()
-                        && existing.assignment_rev == request.assignment_revision())
-                });
-                kept.push(StoredReport {
-                    index_id: request.index_id(),
-                    shard: request.shard(),
-                    assignment_rev: request.assignment_revision(),
-                    report,
-                });
-                kept.sort_by_key(StoredReport::order_key);
-                if kept.len() > usize::from(MAX_REPORTS) {
-                    return Err(ControlError::CorruptMetadata);
-                }
-                let next_seq = live
-                    .report_seq
-                    .checked_add(1)
-                    .ok_or(ControlError::LimitExceeded)?;
-                if next_seq > VERSION_CAP {
-                    return Err(ControlError::LimitExceeded);
-                }
-                let new_live = LiveRecord {
-                    node_id: live.node_id,
-                    incarnation: live.incarnation,
-                    lease_id: live.lease_id,
-                    report_seq: next_seq,
-                    advert: live.advert,
-                    reports: kept,
-                };
-                let bytes = codec::encode_live(
-                    self.connector.cluster_id().as_bytes(),
-                    self.connector.native(),
-                    &new_live,
-                );
-                let Some(live_pair) = snapshot
-                    .nodes
-                    .get(&self.node)
-                    .and_then(|obs| obs.live_pair.clone())
-                else {
-                    return Err(ControlError::LeaseLost);
-                };
-                let Some(epoch_pair) = snapshot
-                    .nodes
-                    .get(&self.node)
-                    .and_then(|obs| obs.epoch_pair.clone())
-                else {
-                    return Err(ControlError::LeaseLost);
-                };
-                let mut compares = vec![
-                    ControlCompare::ModRevisionEq(
-                        super::backend::CATALOG_META_KEY.to_vec(),
-                        snapshot.guard.meta_mod_revision,
-                    ),
-                    ControlCompare::ValueEq(
-                        super::backend::CATALOG_META_KEY.to_vec(),
-                        snapshot.guard.meta_bytes.clone(),
-                    ),
-                    ControlCompare::ModRevisionEq(
-                        snapshot.state_pair.key.clone(),
-                        snapshot.state_pair.mod_revision,
-                    ),
-                    ControlCompare::ValueEq(
-                        snapshot.state_pair.key.clone(),
-                        snapshot.state_pair.value.clone(),
-                    ),
-                    ControlCompare::ModRevisionEq(epoch_pair.key.clone(), epoch_pair.mod_revision),
-                ];
-                compares.push(ControlCompare::ModRevisionEq(
-                    live_pair.key.clone(),
-                    live_pair.mod_revision,
-                ));
-                compares.push(ControlCompare::ValueEq(
-                    live_pair.key.clone(),
-                    live_pair.value.clone(),
-                ));
-                compares.push(ControlCompare::LeaseEq(
-                    live_pair.key.clone(),
-                    live_pair.lease,
-                ));
-                let spec = ControlTxn {
-                    compares,
-                    writes: vec![ControlWrite::Put {
-                        key: live_key(self.node),
-                        value: bytes,
-                        lease: Some(live.lease_id),
-                    }],
-                };
-                store.commit(deadline, spec, snapshot.revision).await?;
-                Ok(ChangeOutcome::Changed)
-            }
+        kept.push(StoredReport {
+            index_id: request.index_id(),
+            shard: request.shard(),
+            assignment_rev: request.assignment_revision(),
+            report,
+        });
+        kept.sort_by_key(StoredReport::order_key);
+        if kept.len() > usize::from(MAX_REPORTS) {
+            return Err(ControlError::CorruptMetadata);
         }
+        let next_seq = live
+            .report_seq
+            .checked_add(1)
+            .ok_or(ControlError::LimitExceeded)?;
+        if next_seq > VERSION_CAP {
+            return Err(ControlError::LimitExceeded);
+        }
+        let new_live = LiveRecord {
+            node_id: live.node_id,
+            incarnation: live.incarnation,
+            lease_id: live.lease_id,
+            report_seq: next_seq,
+            advert: live.advert,
+            reports: kept,
+        };
+        let bytes = codec::encode_live(
+            self.connector.cluster_id().as_bytes(),
+            self.connector.native(),
+            &new_live,
+        );
+        let Some(live_pair) = snapshot
+            .nodes
+            .get(&self.node)
+            .and_then(|obs| obs.live_pair.clone())
+        else {
+            return Err(ControlError::LeaseLost);
+        };
+        let Some(epoch_pair) = snapshot
+            .nodes
+            .get(&self.node)
+            .and_then(|obs| obs.epoch_pair.clone())
+        else {
+            return Err(ControlError::LeaseLost);
+        };
+        let mut compares = vec![
+            ControlCompare::ModRevisionEq(
+                super::backend::CATALOG_META_KEY.to_vec(),
+                snapshot.guard.meta_mod_revision,
+            ),
+            ControlCompare::ValueEq(
+                super::backend::CATALOG_META_KEY.to_vec(),
+                snapshot.guard.meta_bytes.clone(),
+            ),
+            ControlCompare::ModRevisionEq(
+                snapshot.state_pair.key.clone(),
+                snapshot.state_pair.mod_revision,
+            ),
+            ControlCompare::ValueEq(
+                snapshot.state_pair.key.clone(),
+                snapshot.state_pair.value.clone(),
+            ),
+            ControlCompare::ModRevisionEq(epoch_pair.key.clone(), epoch_pair.mod_revision),
+        ];
+        compares.push(ControlCompare::ModRevisionEq(
+            live_pair.key.clone(),
+            live_pair.mod_revision,
+        ));
+        compares.push(ControlCompare::ValueEq(
+            live_pair.key.clone(),
+            live_pair.value.clone(),
+        ));
+        compares.push(ControlCompare::LeaseEq(
+            live_pair.key.clone(),
+            live_pair.lease,
+        ));
+        let spec = ControlTxn {
+            compares,
+            writes: vec![ControlWrite::Put {
+                key: live_key(self.node),
+                value: bytes,
+                lease: Some(live.lease_id),
+            }],
+        };
+        store.commit(deadline, spec, snapshot.revision).await?;
+        Ok(if bootstrap {
+            GuardedReportOutcome::Bootstrapped
+        } else {
+            GuardedReportOutcome::Changed
+        })
     }
 
     /// Withdraw this node's live membership observation.
@@ -4839,14 +4918,31 @@ fn report_is_live(
         })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ReportAction {
+/// One crate-private guarded report outcome.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum GuardedReportOutcome {
+    /// The exact requested report was already present; zero writes.
+    Unchanged,
+    /// The exact requested report was written.
+    Changed,
+    /// A first Bootstrapping opener was written; re-observe and resubmit.
+    Bootstrapped,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum ReportAction {
     Append(ReaderReport),
     Replace(ReaderReport),
     Unchanged,
 }
 
-fn report_action(
+/// Decide one report transition from the exact current phase and desired mode.
+///
+/// A guarded first Empty/Ready observation is opened by the driver's guarded
+/// path, never by weakening this table. Equal-generation divergence,
+/// regression, `Ready -> Empty`, `Released` under `Assign` and an `Empty`/ready
+/// claim under `Drain` are all refused without a write.
+pub(super) fn report_action(
     current: Option<ReaderReport>,
     mode: ReaderMode,
     requested: ReaderReport,
@@ -4862,6 +4958,14 @@ fn report_action(
         }
         (
             Some(ReaderReport::Bootstrapping),
+            ReaderMode::Assign,
+            requested @ (ReaderReport::ReportedEmpty | ReaderReport::ReportedReady { .. }),
+        ) => Ok(ReportAction::Replace(requested)),
+        (Some(ReaderReport::ReportedEmpty), ReaderMode::Assign, ReaderReport::ReportedEmpty) => {
+            Ok(ReportAction::Unchanged)
+        }
+        (
+            Some(ReaderReport::ReportedEmpty),
             ReaderMode::Assign,
             ready @ ReaderReport::ReportedReady { .. },
         ) => Ok(ReportAction::Replace(ready)),
@@ -4887,12 +4991,15 @@ fn report_action(
         (None, ReaderMode::Drain, ReaderReport::Released) => {
             Ok(ReportAction::Append(ReaderReport::Released))
         }
-        (Some(ReaderReport::Bootstrapping), ReaderMode::Drain, ReaderReport::Released) => {
-            Ok(ReportAction::Replace(ReaderReport::Released))
-        }
-        (Some(ReaderReport::ReportedReady { .. }), ReaderMode::Drain, ReaderReport::Released) => {
-            Ok(ReportAction::Replace(ReaderReport::Released))
-        }
+        (
+            Some(
+                ReaderReport::Bootstrapping
+                | ReaderReport::ReportedEmpty
+                | ReaderReport::ReportedReady { .. },
+            ),
+            ReaderMode::Drain,
+            ReaderReport::Released,
+        ) => Ok(ReportAction::Replace(ReaderReport::Released)),
         (Some(ReaderReport::Released), ReaderMode::Drain, ReaderReport::Released) => {
             Ok(ReportAction::Unchanged)
         }
@@ -5275,9 +5382,26 @@ impl NodeAgent {
         self.driver.tick().await
     }
 
+    /// The immutable logical cluster identity this agent is bound to.
+    pub(crate) fn cluster_id(&self) -> crate::catalog::ClusterId {
+        self.driver.cluster_id()
+    }
+
     /// Submit one reader report.
+    ///
+    /// A guarded D05 agent refuses every direct caller-supplied report with
+    /// [`ControlError::InvalidTransition`] before any live mutation. Its only
+    /// report route is the crate-private lifecycle bridge.
     pub async fn report(&mut self, request: ReportRequest) -> ControlResult<ChangeOutcome> {
         self.driver.report(request).await
+    }
+
+    /// Submit one guarded lifecycle-derived report (crate-private bridge only).
+    pub(crate) async fn report_guarded(
+        &mut self,
+        request: ReportRequest,
+    ) -> ControlResult<GuardedReportOutcome> {
+        self.driver.report_guarded(request).await
     }
 
     /// Read-only D05-C reader-bootstrap evidence from the held guarded session.

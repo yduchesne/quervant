@@ -343,9 +343,15 @@ pub(crate) fn encode_live(cluster: &[u8; 16], native: u64, record: &LiveRecord) 
         writer.u64(report.index_id.get());
         writer.u32(report.shard);
         writer.u64(report.assignment_rev.get());
-        writer.u8(report.report.tag());
-        writer.u64(report.report.generation());
-        writer.raw(&report.report.manifest_digest());
+        // The phase tag precedes the conditional payload. Tags 1-3 retain the
+        // legacy 40-byte generation/digest suffix byte-for-byte; tag 4 has no
+        // payload at all, so no zero sentinel is invented.
+        let tag = report.report.tag();
+        writer.u8(tag);
+        if tag != 4 {
+            writer.u64(report.report.generation());
+            writer.raw(&report.report.manifest_digest());
+        }
     }
     writer.finish(KIND_LIVE)
 }
@@ -358,16 +364,18 @@ fn decode_report(reader: &mut Reader<'_>) -> ControlResult<StoredReport> {
     }
     let assignment_rev = AssignmentRevision::decode(reader.u64()?)?;
     let phase = reader.u8()?;
-    let generation = reader.u64()?;
-    let digest = reader.array::<32>()?;
     let report = match phase {
         1 => {
+            let generation = reader.u64()?;
+            let digest = reader.array::<32>()?;
             if generation != 0 || digest.iter().any(|byte| *byte != 0) {
                 return Err(ControlError::CorruptMetadata);
             }
             ReaderReport::Bootstrapping
         }
         2 => {
+            let generation = reader.u64()?;
+            let digest = reader.array::<32>()?;
             if generation == 0 || digest.iter().all(|byte| *byte == 0) {
                 return Err(ControlError::CorruptMetadata);
             }
@@ -377,11 +385,17 @@ fn decode_report(reader: &mut Reader<'_>) -> ControlResult<StoredReport> {
             }
         }
         3 => {
+            let generation = reader.u64()?;
+            let digest = reader.array::<32>()?;
             if generation != 0 || digest.iter().any(|byte| *byte != 0) {
                 return Err(ControlError::CorruptMetadata);
             }
             ReaderReport::Released
         }
+        // Tag 4 carries no payload. Any trailing legacy suffix, unknown tag or
+        // noncanonical byte is caught by the remaining-length and re-encode
+        // equality checks below.
+        4 => ReaderReport::ReportedEmpty,
         _ => return Err(ControlError::CorruptMetadata),
     };
     Ok(StoredReport {

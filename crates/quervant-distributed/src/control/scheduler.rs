@@ -109,7 +109,9 @@ fn pending_map(snapshot: &Snapshot) -> (u32, BTreeMap<NodeId, u32>) {
                     continue;
                 }
                 let observed = snapshot.observed_reader(managed, shard, reader);
-                if !matches!(observed, ObservedReader::ReportedReady { .. }) {
+                // A complete Empty or ready report is received; only absent,
+                // bootstrapping and released states still count as pending.
+                if !observed.received() {
                     cluster += 1;
                     *per_node.entry(reader.node_id).or_default() += 1;
                 }

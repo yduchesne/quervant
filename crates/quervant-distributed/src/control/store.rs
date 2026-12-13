@@ -332,7 +332,7 @@ impl Snapshot {
                     {
                         healthy += 1;
                     }
-                    if !matches!(observed, ObservedReader::ReportedReady { .. }) {
+                    if !observed.received() {
                         waiting = true;
                     }
                 }

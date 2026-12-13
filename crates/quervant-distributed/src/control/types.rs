@@ -771,6 +771,9 @@ impl Assignment {
 }
 
 /// The reader report payload.
+///
+/// A report is an unverified local observation. It never creates a reader,
+/// grants readiness, releases a reservation or authorizes retirement by itself.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ReaderReport {
     /// The reader is bootstrapping.
@@ -784,6 +787,9 @@ pub enum ReaderReport {
     },
     /// The reader released its placement.
     Released,
+    /// The reader installed the exact validated empty target (an unverified
+    /// observation with no generation or digest).
+    ReportedEmpty,
 }
 
 impl ReaderReport {
@@ -794,26 +800,27 @@ impl ReaderReport {
             Self::Bootstrapping => 1,
             Self::ReportedReady { .. } => 2,
             Self::Released => 3,
+            Self::ReportedEmpty => 4,
         }
     }
 
-    /// The generation field (`0` for bootstrapping/released).
+    /// The generation field (`0` for bootstrapping/released/empty).
     #[must_use]
     pub const fn generation(self) -> u64 {
         match self {
             Self::ReportedReady { generation, .. } => generation,
-            Self::Bootstrapping | Self::Released => 0,
+            Self::Bootstrapping | Self::Released | Self::ReportedEmpty => 0,
         }
     }
 
-    /// The digest field (all-zero for bootstrapping/released).
+    /// The digest field (all-zero for bootstrapping/released/empty).
     #[must_use]
     pub const fn manifest_digest(self) -> [u8; 32] {
         match self {
             Self::ReportedReady {
                 manifest_digest, ..
             } => manifest_digest,
-            Self::Bootstrapping | Self::Released => [0u8; 32],
+            Self::Bootstrapping | Self::Released | Self::ReportedEmpty => [0u8; 32],
         }
     }
 }
@@ -902,8 +909,22 @@ pub enum ObservedReader {
         /// Nonzero manifest digest.
         manifest_digest: [u8; 32],
     },
+    /// An exact live reported-empty observation (unverified, no generation).
+    ReportedEmpty,
     /// An exact live released report.
     Released,
+}
+
+impl ObservedReader {
+    /// Whether the exact reader has reported a complete local target.
+    ///
+    /// `Bootstrapping` means the reader exists but no target is installed yet,
+    /// so it still counts as waiting even though a report exists. `Empty` is a
+    /// complete (unverified) observation and therefore is not waiting.
+    #[must_use]
+    pub(crate) const fn received(self) -> bool {
+        matches!(self, Self::ReportedEmpty | Self::ReportedReady { .. })
+    }
 }
 
 /// The observed node status.
@@ -1494,6 +1515,7 @@ pub(crate) fn observed_from_report(report: ReaderReport) -> ObservedReader {
             generation,
             manifest_digest,
         },
+        ReaderReport::ReportedEmpty => ObservedReader::ReportedEmpty,
         ReaderReport::Released => ObservedReader::Released,
     }
 }

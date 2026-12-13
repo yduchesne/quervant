@@ -72,6 +72,9 @@ readonly -a READER_REAL_LIB_TESTS=(
   reader_real_r09_foreign_desire_cannot_fence_local_reader
   reader_real_r10_reopened_recovery_gate_reuses_reader_and_document
   reader_real_r11_valid_stale_gate_cannot_approve_generation_two_qpub
+  reader_report_real_t7_empty_first_commit_and_stable_replay
+  reader_report_real_t8_stale_identity_and_divergent_pointer
+  reader_report_real_t9_drain_cleanup_and_lease_loss
 )
 readonly -a READER_SMOKE_TESTS=(
   local::reader_real::reader_real_r01_empty_first_commit_actual_docs
@@ -81,6 +84,7 @@ readonly -a READER_SMOKE_TESTS=(
   local::reader_real::reader_real_r09_foreign_desire_cannot_fence_local_reader
   local::reader_real::reader_real_r10_reopened_recovery_gate_reuses_reader_and_document
   local::reader_real::reader_real_r11_valid_stale_gate_cannot_approve_generation_two_qpub
+  local::reader_real::reader_report_real_t7_empty_first_commit_and_stable_replay
 )
 readonly -a PUBLICATION_TESTS=(
   publication_initialization_creates_exact_authority_on_real_services

@@ -56,6 +56,14 @@
 //! publication admit the matching unleased `NORMAL` gate, current pointer
 //! generation and allocation generation.
 //!
+//! D05-D adds the unverified reader `ReportedEmpty` observation (format-1 tag 4,
+//! no generation/digest payload) and the guarded reporting path used by the
+//! local reader lifecycle. A guarded `NodeAgent` refuses every direct
+//! caller-supplied report; only the crate-private lifecycle bridge may derive a
+//! report from an exact local status. Reports are observations: they never
+//! create a reader, grant readiness, release a reservation or authorize
+//! retirement, and a report may become stale immediately after emission.
+//!
 //! The module can therefore allocate writer grants, independently verify
 //! candidate manifests through core, and publish generations. Publication's
 //! conditional ObjectStore pointer transition is a distinct D04 operation from
@@ -84,6 +92,9 @@ pub mod types;
 
 #[cfg(test)]
 pub(crate) use backend::{live_key, state_key};
+#[cfg(test)]
+pub(crate) use codec::{decode_live, decode_state, encode_state};
+pub(crate) use driver::GuardedReportOutcome;
 pub use driver::{ControlReader, Coordinator, NodeAgent, bootstrap_control};
 pub use etcd::ControlEndpoints;
 #[cfg(test)]
