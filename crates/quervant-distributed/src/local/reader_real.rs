@@ -27,6 +27,7 @@ mod support_publication;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use quervant_core::analysis::{AnalyzerRegistry, NeverCancel};
 use quervant_core::contract::budget::Budgets;
@@ -65,8 +66,9 @@ use quervant_distributed::publication::{
 };
 use quervant_distributed::service::{Principal, ServiceRole};
 use quervant_objectstore::{
-    ByteRange, ContentDescriptor, ObjectKey, ObjectMetadata, ObjectStore, ObjectStoreCapabilities,
-    ObjectStoreError, PutOutcome, PutPrecondition, S3Config, S3ObjectStore, TransferLimits,
+    ByteRange, ContentDescriptor, FakeObjectStore, FaultKind, ObjectKey, ObjectMetadata,
+    ObjectStore, ObjectStoreCapabilities, ObjectStoreError, PutOutcome, PutPrecondition,
+    S3ObjectStore, TransferLimits,
 };
 
 use cluster_fixture::ClusterFixture;
@@ -724,6 +726,10 @@ fn control_read_keys(rig: &RealReaderRig) -> [Option<Vec<u8>>; CONTROL_READ_CATE
 
 // ---------------------------------------------------------------------------
 // A forwarding, pausing reader store over the real scoped S3 adapter.
+//
+// The generic parameter exists only under test configuration: the real rig
+// keeps the S3 adapter, while the deterministic wrapper test injects the
+// stateful in-memory provider so no ordinary test reaches an unowned endpoint.
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -742,16 +748,16 @@ struct Pause {
     release: tokio::sync::oneshot::Receiver<()>,
 }
 
-struct PauseStore {
-    inner: S3ObjectStore,
+struct PauseStore<S = S3ObjectStore> {
+    inner: S,
     gets: Mutex<Vec<String>>,
     deletes: AtomicU64,
     pause: Mutex<Option<Pause>>,
     completed: Mutex<Option<(String, usize)>>,
 }
 
-impl PauseStore {
-    fn new(inner: S3ObjectStore) -> Self {
+impl<S: ObjectStore> PauseStore<S> {
+    fn new(inner: S) -> Self {
         Self {
             inner,
             gets: Mutex::new(Vec::new()),
@@ -820,7 +826,7 @@ impl PauseStore {
     }
 }
 
-impl ObjectStore for PauseStore {
+impl<S: ObjectStore> ObjectStore for PauseStore<S> {
     fn capabilities(&self) -> ObjectStoreCapabilities {
         self.inner.capabilities()
     }
@@ -2021,46 +2027,186 @@ fn reader_real_query_helper_searches_a_real_snapshot() {
     assert!(query(&index.snapshot(), "alpha").is_empty());
 }
 
+async fn await_pause_arrival(arrived: tokio::sync::oneshot::Receiver<()>, label: &'static str) {
+    // A missing arrival is a wrapper defect, so fail the case instead of
+    // parking the test task unboundedly.
+    tokio::time::timeout(Duration::from_secs(10), arrived)
+        .await
+        .unwrap_or_else(|_| panic!("{label} pause was never reached"))
+        .expect("the pause signal remains armed");
+}
+
 #[tokio::test]
 async fn reader_real_pause_store_wrappers_are_counted_and_bounded() {
-    let config = S3Config::rustfs(
-        "http://127.0.0.1:1".to_owned(),
-        "us-east-1".to_owned(),
-        "bucket".to_owned(),
-        "access".to_owned(),
-        "secret".to_owned(),
-    );
-    let store = PauseStore::new(S3ObjectStore::new(config).expect("store"));
+    // The forwarding wrapper is exercised against the deterministic stateful
+    // in-memory provider. No ordinary test may reach an unowned S3 endpoint,
+    // and every forwarding decision is observed through provider state and
+    // call counts rather than the wrapper's own bookkeeping alone.
+    let key = ObjectKey::parse("x/data/probe").expect("key");
+    let second = ObjectKey::parse("x/data/second").expect("second key");
+    let stored = ContentDescriptor::of(b"probe");
+    let fake = Arc::new(FakeObjectStore::immutable());
+    assert_eq!(fake.insert_raw(&key, b"probe"), stored);
+    let store = PauseStore::new(Arc::clone(&fake));
+
     store.reset();
     assert_eq!(store.data_gets(), 0);
     assert!(store.get_keys().is_empty());
     assert_eq!(store.completed_provider_read(), None);
-    let _ = store.capabilities();
-    let key = ObjectKey::parse("x/data/probe").expect("key");
-    let limits = TransferLimits::new(1024);
+    assert_eq!(
+        store.capabilities(),
+        ObjectStoreCapabilities::IMMUTABLE_BASELINE
+    );
+
+    // Exact-size transfer bound: the stored object fits and is forwarded once.
+    let exact = TransferLimits::new(b"probe".len() as u64);
+
+    // Before-provider pause: nothing has been dispatched to the provider yet.
+    let before_baseline = fake.get_calls();
     let (arrived, release) = store.arm_pause();
-    drop(release);
-    drop(arrived);
-    let _ = store.get(&key, None, &limits).await;
-    assert_eq!(store.get_keys().len(), 1);
-    assert_eq!(store.data_gets(), 1);
+    let paused = store.get(&key, None, &exact);
+    let probe = async {
+        await_pause_arrival(arrived, "before-provider").await;
+        assert_eq!(store.get_keys(), vec![key.as_str().to_owned()]);
+        assert_eq!(store.data_gets(), 1);
+        assert_eq!(
+            fake.get_calls(),
+            before_baseline,
+            "the wrapper must not dispatch to the provider before release"
+        );
+        assert_eq!(store.completed_provider_read(), None);
+        release.send(()).expect("release the before-provider GET");
+    };
+    let (bytes, ()) = tokio::join!(paused, probe);
+    assert_eq!(bytes.expect("forwarded read"), b"probe".to_vec());
+    assert_eq!(
+        fake.get_calls(),
+        before_baseline + 1,
+        "exactly one provider GET after release"
+    );
+    assert_eq!(
+        store.completed_provider_read(),
+        None,
+        "the before-provider branch returns the provider bytes without recording completion"
+    );
+
+    // After-provider pause: exactly one successful provider GET has completed
+    // and its bounded completion metadata is visible before release.
+    store.reset();
+    let after_baseline = fake.get_calls();
     let (arrived, release) = store.arm_post_provider_pause();
-    drop(release);
-    drop(arrived);
-    let _ = store.get(&key, None, &limits).await;
-    let descriptor = ContentDescriptor::of(b"probe");
-    let _ = store
-        .put(
-            &key,
-            &descriptor,
-            b"probe",
-            PutPrecondition::IfAbsent,
-            &limits,
-        )
-        .await;
-    let _ = store.head(&key).await;
-    let _ = store.delete(&key).await;
+    let paused = store.get(&key, None, &exact);
+    let probe = async {
+        await_pause_arrival(arrived, "after-provider").await;
+        assert_eq!(
+            fake.get_calls(),
+            after_baseline + 1,
+            "exactly one provider GET completed before the post-provider pause"
+        );
+        assert_eq!(store.get_keys(), vec![key.as_str().to_owned()]);
+        assert_eq!(store.data_gets(), 1);
+        assert_eq!(
+            store.completed_provider_read(),
+            Some((key.as_str().to_owned(), b"probe".len())),
+            "completion metadata describes the forwarded provider read"
+        );
+        release.send(()).expect("release the after-provider GET");
+    };
+    let (bytes, ()) = tokio::join!(paused, probe);
+    assert_eq!(
+        bytes.expect("forwarded read"),
+        b"probe".to_vec(),
+        "the paused read returns the provider bytes, not fabricated content"
+    );
+    assert_eq!(
+        fake.get_calls(),
+        after_baseline + 1,
+        "the release reuses the forwarded read instead of issuing a second GET"
+    );
+
+    // One byte below the bounded object: the provider rejects the transfer and
+    // the wrapper records the attempt but no completion.
+    store.reset();
+    let below_limit = TransferLimits::new(b"probe".len() as u64 - 1);
+    match store
+        .get(&key, None, &below_limit)
+        .await
+        .expect_err("one-byte-short transfer bound")
+    {
+        ObjectStoreError::LimitExceeded { limit, requested } => {
+            assert_eq!(limit, b"probe".len() as u64 - 1);
+            assert_eq!(requested, b"probe".len() as u64);
+        }
+        other => panic!("expected LimitExceeded, got {other:?}"),
+    }
+    assert_eq!(store.data_gets(), 1, "the rejected transfer was attempted");
+    assert_eq!(store.completed_provider_read(), None);
+    assert_eq!(fake.object(&key), Some(b"probe".to_vec()));
+
+    // PUT forwards the exact descriptor and body under `IfAbsent`.
+    store.reset();
+    let put_baseline = fake.put_calls();
+    let fresh = ContentDescriptor::of(b"fresh");
+    assert_eq!(
+        store
+            .put(
+                &second,
+                &fresh,
+                b"fresh",
+                PutPrecondition::IfAbsent,
+                &TransferLimits::new(b"fresh".len() as u64),
+            )
+            .await
+            .expect("forwarded put"),
+        PutOutcome::Created
+    );
+    assert_eq!(fake.put_calls(), put_baseline + 1);
+    assert_eq!(fake.object(&second), Some(b"fresh".to_vec()));
+
+    // HEAD reports the provider object rather than wrapper-local fabrications.
+    let head = store.head(&second).await.expect("forwarded head");
+    assert_eq!(head.key, second);
+    assert_eq!(head.length, b"fresh".len() as u64);
+    assert_eq!(head.digest, fresh.digest);
+
+    // DELETE succeeds, is attempted exactly once at both layers, and removes
+    // the provider object so a later HEAD cannot observe it.
+    assert_eq!(store.deletes.load(Ordering::SeqCst), 0);
+    let delete_baseline = fake.delete_calls();
+    store.delete(&second).await.expect("forwarded delete");
     assert_eq!(store.deletes.load(Ordering::SeqCst), 1);
+    assert_eq!(fake.delete_calls(), delete_baseline + 1);
+    assert_eq!(fake.object(&second), None);
+    match store.head(&second).await.expect_err("deleted object") {
+        ObjectStoreError::NotFound { key: missing } => assert_eq!(missing, second),
+        other => panic!("expected NotFound, got {other:?}"),
+    }
+
+    // An injected provider read failure propagates without a completion record
+    // and without mutating the stored object.
+    store.reset();
+    assert_eq!(store.completed_provider_read(), None);
+    let read_baseline = fake.get_calls();
+    fake.set_get_fault(FaultKind::ReadInterrupt);
+    match store
+        .get(&key, None, &exact)
+        .await
+        .expect_err("injected read interrupt")
+    {
+        ObjectStoreError::Backend { detail } => {
+            assert_eq!(detail, "injected read interrupt");
+        }
+        other => panic!("expected Backend, got {other:?}"),
+    }
+    assert_eq!(fake.get_calls(), read_baseline + 1);
+    assert_eq!(fake.object(&key), Some(b"probe".to_vec()));
+    assert_eq!(store.data_gets(), 1);
+    assert_eq!(
+        store.completed_provider_read(),
+        None,
+        "a failed provider read never records completion"
+    );
+
     store.reset();
     assert_eq!(store.deletes.load(Ordering::SeqCst), 0);
 }
