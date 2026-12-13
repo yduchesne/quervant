@@ -1,0 +1,1637 @@
+//! D05-B2 bounded local lifecycle ownership.
+//!
+//! This module owns exactly one reviewable concern: the admission, reservation,
+//! cancellation, settlement and cleanup of one bounded local lifecycle
+//! operation on one node. It is crate-private because production proof
+//! acquisition does not exist in D05-B2: no public constructor accepts an
+//! [`Assignment`], a [`ControlView`], a D03 report or caller-supplied booleans
+//! as readiness. D05-C/F and G2 wire the real lease/workspace/activation
+//! sources; until then only the controlled native test fixture implements
+//! [`LocalProofSource`].
+//!
+//! One owner is bound at construction to one validated D05-B [`CapacityEntry`]
+//! (profile, immutable share, host and private workspace identity) and to the
+//! roster's single logical/native cluster identity. It therefore cannot donate
+//! capacity from an absent node: every share stays reserved in the fixed
+//! cluster total.
+//!
+//! The lifecycle is a finite, supervisor-owned state machine:
+//!
+//! ```text
+//! trusted proof -> queued -> opening -> active -> retiring -> released
+//!                      \-> cancelled/deadline/cleanup-pending -> released
+//! ```
+//!
+//! * Queue entries, opening, active and retiring handles, model pins and owned
+//!   cleanup all carry the exact [`Assignment`] plus a checked monotone local
+//!   `u64` generation. Duplicate or stale input never installs and never
+//!   releases another operation.
+//! * A new admission revalidates the supplied proof, folds every owned physical
+//!   charge once (at most sixteen reader plus eight writer records), and asks
+//!   D05-B [`CapacityRoster::prepare`] plus
+//!   [`PreparedCapacity::open_eligibility`] before reserving a slot, memory and
+//!   workspace. An unchanged observation performs no charge scan and no task.
+//! * Opening a reader holds one bootstrap gate; either role holds one shared
+//!   materialization gate. Only those temporary gates are released when the
+//!   open task actually settles. The role slot, memory and workspace charge is
+//!   retained until settlement, the last model pin and verified cleanup.
+//! * Deadline, drain, revocation and shutdown close new admission immediately
+//!   and signal cooperative cancellation. They never assert task termination
+//!   and never refund an unresolved reservation.
+//! * A failed cleanup quarantines node admission and keeps the charge.
+//!   Repeating the same owned cleanup is safe and releases exactly once.
+//!
+//! There is no production start route, durable state, physical Core reader or
+//! writer, publication authority or RPC here. An installed model handle is a
+//! reserved future handle, never physical readiness or a D03 `Released` report.
+//! Real lease freshness, provider cancellation after process loss, actual
+//! reader/writer cleanup, physical disk quotas and cross-process workspace
+//! exclusivity remain deferred to D05-C/F/G2.
+
+mod store;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+use crate::capacity::{
+    CapacityDenial, CapacityEntry, CapacityRoster, ChargePhase, EffectiveCapacity, NodeShare,
+    NodeUsage, PhysicalCharge, PhysicalRole, charge_usage,
+};
+use crate::catalog::ClusterId;
+use crate::control::types::{CORE_FORMAT_MAJOR, CORE_FORMAT_MINOR};
+use crate::control::{
+    Assignment, AssignmentRole, ControlError, ControlView, Incarnation, NodeId, NodeMode,
+    NodeProfile, NodeStatus, PlacementPolicy, ReaderMode,
+};
+
+pub(crate) use store::{ScopedObjectStore, StoreGate, StoreScope};
+
+/// Maximum retained reader records (matches the D05-B reader ceiling).
+pub(crate) const MAX_READER_RECORDS: usize = 16;
+/// Maximum retained writer records (matches the D05-B writer ceiling).
+pub(crate) const MAX_WRITER_RECORDS: usize = 8;
+/// Maximum retained local operation records.
+pub(crate) const MAX_LOCAL_RECORDS: usize = MAX_READER_RECORDS + MAX_WRITER_RECORDS;
+/// The bounded physical open deadline.
+pub(crate) const OPEN_DEADLINE: Duration = Duration::from_secs(120);
+/// The bounded graceful drain interval.
+pub(crate) const DRAIN_INTERVAL: Duration = Duration::from_secs(30);
+
+// ---------------------------------------------------------------------------
+// Identity, proof and typed outcomes.
+// ---------------------------------------------------------------------------
+
+/// One checked monotone local operation identity.
+///
+/// The assignment embeds the exact cluster, index, shard, role, node,
+/// incarnation and assignment revision. The generation is allocated only by a
+/// successful admission and is never reused or wrapped.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LocalOperationId {
+    assignment: Assignment,
+    generation: u64,
+}
+
+impl LocalOperationId {
+    /// The exact assignment this operation belongs to.
+    pub(crate) const fn assignment(self) -> Assignment {
+        self.assignment
+    }
+
+    /// The checked nonzero local operation generation.
+    pub(crate) const fn generation(self) -> u64 {
+        self.generation
+    }
+}
+
+impl fmt::Debug for LocalOperationId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("LocalOperationId")
+            .field("shard", &self.assignment.shard())
+            .field("role", &self.assignment.role())
+            .field("node", &self.assignment.node_id())
+            .field("generation", &self.generation)
+            .finish()
+    }
+}
+
+/// Why a supplied proof could not support an admission or activation.
+///
+/// No variant carries a lease token, provider detail or credential.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ProofFailure {
+    /// The proof source is unavailable or uncertain.
+    SourceUnavailable,
+    /// The observed catalog cluster/native identity is not the bound one.
+    WrongCluster,
+    /// The bound node is absent from the observed view.
+    UnknownNode,
+    /// The observed profile no longer matches the immutable configuration.
+    ProfileMismatch,
+    /// The view does not contain the exact desired assignment.
+    NotDesired,
+    /// The observed assignment names another node.
+    WrongNode,
+    /// No live lease proof exists.
+    LeaseMissing,
+    /// The lease proof has expired.
+    LeaseExpired,
+    /// The lease proof belongs to another node or incarnation.
+    LeaseMismatch,
+    /// The node is not enabled, live or observed.
+    NodeNotLive,
+    /// The durable and live incarnations disagree.
+    IncarnationChanged,
+    /// The live advertisement does not contain a configured role.
+    RoleNotAdvertised,
+    /// The live advertisement does not match the current Core format.
+    FormatMismatch,
+    /// The managed index or shard placement is absent from the view.
+    UnknownPlacement,
+}
+
+impl fmt::Display for ProofFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::SourceUnavailable => "local proof source unavailable",
+            Self::WrongCluster => "proof cluster mismatch",
+            Self::UnknownNode => "proof node absent",
+            Self::ProfileMismatch => "proof profile mismatch",
+            Self::NotDesired => "assignment not currently desired",
+            Self::WrongNode => "assignment names another node",
+            Self::LeaseMissing => "local lease proof missing",
+            Self::LeaseExpired => "local lease proof expired",
+            Self::LeaseMismatch => "local lease proof mismatch",
+            Self::NodeNotLive => "node not live",
+            Self::IncarnationChanged => "node incarnation changed",
+            Self::RoleNotAdvertised => "role not advertised",
+            Self::FormatMismatch => "core format mismatch",
+            Self::UnknownPlacement => "index or shard placement absent",
+        })
+    }
+}
+
+/// A local lease proof supplied only by the controlled proof seam.
+///
+/// The value is deliberately constructible only by the test fixture in
+/// D05-B2; there is no public or production constructor. It binds one exact
+/// node incarnation to a bounded absolute expiry. Possessing it is necessary
+/// but never sufficient: the owner also requires the matching desired
+/// assignment, live membership and configuration agreement.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LocalLeaseProof {
+    node: NodeId,
+    incarnation: Incarnation,
+    valid_until: Instant,
+}
+
+impl LocalLeaseProof {
+    /// Controlled fixture construction (no production issuer exists in B2).
+    #[cfg(test)]
+    pub(crate) fn fixture(node: NodeId, incarnation: Incarnation, valid_until: Instant) -> Self {
+        Self {
+            node,
+            incarnation,
+            valid_until,
+        }
+    }
+
+    fn matches(self, assignment: Assignment) -> bool {
+        self.node == assignment.node_id() && self.incarnation == assignment.incarnation()
+    }
+
+    fn is_fresh(self, now: Instant) -> bool {
+        now < self.valid_until
+    }
+}
+
+/// One bounded observation from the trusted local proof source.
+///
+/// The desired list is the exact set of assignments the control plane currently
+/// wants on this node. It is observed separately from the view so a
+/// contradictory view/desire pair fails closed instead of being reconciled
+/// away.
+pub(crate) struct ProofSnapshot {
+    view: Arc<ControlView>,
+    desired: Arc<[Assignment]>,
+    lease: Option<LocalLeaseProof>,
+}
+
+impl ProofSnapshot {
+    pub(crate) fn new(
+        view: Arc<ControlView>,
+        desired: Arc<[Assignment]>,
+        lease: Option<LocalLeaseProof>,
+    ) -> Self {
+        Self {
+            view,
+            desired,
+            lease,
+        }
+    }
+
+    pub(crate) fn view(&self) -> &ControlView {
+        &self.view
+    }
+
+    pub(crate) fn desired(&self) -> &[Assignment] {
+        &self.desired
+    }
+
+    pub(crate) fn lease(&self) -> Option<LocalLeaseProof> {
+        self.lease
+    }
+}
+
+/// The private admission-proof seam.
+///
+/// D05-B2 ships no production implementation: only the controlled native test
+/// fixture supplies a snapshot. A source failure can therefore never become a
+/// positive readiness claim.
+pub(crate) trait LocalProofSource: Send + Sync {
+    /// Observe the current view, desired assignments and local lease proof.
+    fn observe(&self) -> Result<ProofSnapshot, ProofFailure>;
+}
+
+/// The closed local lifecycle failure set.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum LocalError {
+    /// The supplied proof does not support admission or activation.
+    Unproven(ProofFailure),
+    /// D05-B refused the candidate for the precise reason.
+    Capacity(CapacityDenial),
+    /// D05-B preparation or eligibility arithmetic failed closed.
+    CapacityConfig(ControlError),
+    /// The finite queue or role record bound is full.
+    QueueFull,
+    /// New admission is closed by drain, shutdown or lost proof.
+    AdmissionClosed,
+    /// The named operation still owns unresolved physical cleanup.
+    CleanupPending(LocalOperationId),
+    /// The monotone local generation is exhausted.
+    GenerationExhausted,
+    /// The identity is not an owned operation.
+    UnknownOperation,
+    /// The configuration cannot be applied (missing runtime or invalid charge).
+    InvalidConfiguration,
+    /// The operation was cancelled by an applicable deadline.
+    Deadline(LocalOperationId),
+    /// The operation was cancelled explicitly.
+    Cancelled(LocalOperationId),
+    /// A stale generation or replaced record was observed.
+    Stale(LocalOperationId),
+}
+
+impl fmt::Display for LocalError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unproven(reason) => write!(formatter, "local admission unproven: {reason}"),
+            Self::Capacity(reason) => write!(formatter, "local admission capacity: {reason}"),
+            Self::CapacityConfig(error) => {
+                write!(formatter, "local capacity configuration: {error}")
+            }
+            Self::QueueFull => formatter.write_str("local lifecycle queue full"),
+            Self::AdmissionClosed => formatter.write_str("local admission closed"),
+            Self::CleanupPending(id) => write!(formatter, "cleanup pending for {id:?}"),
+            Self::GenerationExhausted => {
+                formatter.write_str("local operation generation exhausted")
+            }
+            Self::UnknownOperation => formatter.write_str("unknown local operation"),
+            Self::InvalidConfiguration => formatter.write_str("invalid local configuration"),
+            Self::Deadline(id) => write!(formatter, "local operation deadline for {id:?}"),
+            Self::Cancelled(id) => write!(formatter, "local operation cancelled for {id:?}"),
+            Self::Stale(id) => write!(formatter, "stale local operation {id:?}"),
+        }
+    }
+}
+
+impl std::error::Error for LocalError {}
+
+/// One verified cleanup failure. The reason is not retained: admission is
+/// quarantined and the same owned callback may be retried.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct CleanupFailure;
+
+/// The outcome of one queued admission observation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum AdmitOutcome {
+    /// A new generation and queue entry were allocated.
+    Admitted(LocalOperationId),
+    /// An identical unresolved operation already owns this assignment.
+    Coalesced(LocalOperationId),
+}
+
+/// The outcome of one closing event.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum DrainOutcome {
+    /// Every owned operation was released.
+    Complete,
+    /// Physical work, a pin or verified cleanup is still unresolved.
+    Pending {
+        /// Retained operation records.
+        outstanding: u32,
+        /// Whether a failed cleanup currently quarantines admission.
+        cleanup_pending: bool,
+    },
+}
+
+/// One deterministic reconciliation summary. Duplicate events produce an empty
+/// report and perform no new task or charge scan.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ReconcileReport {
+    /// The proof source itself failed.
+    pub(crate) proof_failed: bool,
+    /// New admission was closed by this observation.
+    pub(crate) admission_closed: bool,
+    /// Operations cooperatively cancelled by this observation.
+    pub(crate) cancelled: u32,
+    /// Operations cancelled by an applicable deadline.
+    pub(crate) deadlines: u32,
+    /// Operations released after settlement, pins and cleanup.
+    pub(crate) released: u32,
+    /// Records still retaining charges.
+    pub(crate) pending: u32,
+    /// Admission is quarantined by a failed cleanup.
+    pub(crate) cleanup_pending: bool,
+}
+
+/// One bounded usage snapshot in the D05-B units.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Usage {
+    reader_slots: u64,
+    writer_slots: u64,
+    bootstrap_slots: u64,
+    materialization_slots: u64,
+    memory_mib: u64,
+    workspace_mib: u64,
+}
+
+impl Usage {
+    fn from_node_usage(usage: NodeUsage) -> Self {
+        Self {
+            reader_slots: usage.reader_slots(),
+            writer_slots: usage.writer_slots(),
+            bootstrap_slots: usage.bootstrap_slots(),
+            materialization_slots: usage.materialization_slots(),
+            memory_mib: usage.memory_mib(),
+            workspace_mib: usage.workspace_mib(),
+        }
+    }
+
+    fn max_with(&mut self, other: Self) {
+        self.reader_slots = self.reader_slots.max(other.reader_slots);
+        self.writer_slots = self.writer_slots.max(other.writer_slots);
+        self.bootstrap_slots = self.bootstrap_slots.max(other.bootstrap_slots);
+        self.materialization_slots = self.materialization_slots.max(other.materialization_slots);
+        self.memory_mib = self.memory_mib.max(other.memory_mib);
+        self.workspace_mib = self.workspace_mib.max(other.workspace_mib);
+    }
+
+    pub(crate) const fn reader_slots(self) -> u64 {
+        self.reader_slots
+    }
+
+    pub(crate) const fn writer_slots(self) -> u64 {
+        self.writer_slots
+    }
+
+    pub(crate) const fn bootstrap_slots(self) -> u64 {
+        self.bootstrap_slots
+    }
+
+    pub(crate) const fn materialization_slots(self) -> u64 {
+        self.materialization_slots
+    }
+
+    pub(crate) const fn memory_mib(self) -> u64 {
+        self.memory_mib
+    }
+
+    pub(crate) const fn workspace_mib(self) -> u64 {
+        self.workspace_mib
+    }
+}
+
+/// One explicit owner observation. Producing it scans the bounded records; it
+/// is never used by an idle reconcile tick.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OwnerSnapshot {
+    pub(crate) records: usize,
+    pub(crate) queued: usize,
+    pub(crate) unsettled_tasks: usize,
+    pub(crate) pins: u32,
+    pub(crate) tasks_started: u64,
+    pub(crate) charge_scans: u64,
+    pub(crate) released: u64,
+    pub(crate) peak: Usage,
+    pub(crate) held: Usage,
+    pub(crate) admission_closed: bool,
+    pub(crate) cleanup_pending: bool,
+}
+
+/// The explicit lifecycle phase of one owned operation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Phase {
+    Queued,
+    Opening,
+    Active,
+    Retiring,
+}
+
+/// The typed terminal intent recorded for one operation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum OperationOutcome {
+    Installed,
+    Cancelled,
+    Deadline,
+    ProofRejected,
+    OpenFailed,
+    CleanupPending,
+}
+
+/// One bounded operation observation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OperationSnapshot {
+    pub(crate) generation: u64,
+    pub(crate) phase: Phase,
+    pub(crate) pins: u32,
+    pub(crate) settled: bool,
+    pub(crate) cleanup_done: bool,
+    pub(crate) outcome: Option<OperationOutcome>,
+}
+
+impl OperationSnapshot {
+    /// Whether the operation still retains a physical charge.
+    pub(crate) fn charged(&self) -> bool {
+        self.phase != Phase::Queued
+    }
+}
+
+/// The future returned by an opening task body.
+pub(crate) type OpenFuture = Pin<Box<dyn Future<Output = OpenOutcome> + Send + 'static>>;
+
+/// The result of one supervised open attempt.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum OpenOutcome {
+    /// The attempt reached the point where installation may be considered.
+    Opened,
+    /// The attempt failed and will be cleaned up.
+    Failed,
+}
+
+type CleanupRunner = Box<dyn FnMut() -> Result<(), CleanupFailure> + Send + 'static>;
+
+/// One owned opening attempt: its supervised body and its owned cleanup.
+pub(crate) struct OpenWork {
+    body: Box<dyn FnOnce(OperationScope) -> OpenFuture + Send + 'static>,
+    cleanup: CleanupRunner,
+}
+
+impl OpenWork {
+    pub(crate) fn new(
+        body: Box<dyn FnOnce(OperationScope) -> OpenFuture + Send + 'static>,
+        cleanup: CleanupRunner,
+    ) -> Self {
+        Self { body, cleanup }
+    }
+}
+
+/// The admission context handed to one supervised opening task.
+///
+/// Only [`LocalOwner::dispatch_next`] constructs this value, so the scoped
+/// data-store wrapper is reachable only from an admitted operation.
+pub(crate) struct OperationScope {
+    id: LocalOperationId,
+    cancellation: CancellationToken,
+    live: Arc<AtomicBool>,
+    gate: Arc<StoreGate>,
+    deadline: Instant,
+}
+
+impl OperationScope {
+    /// The exact owned operation identity.
+    pub(crate) fn id(&self) -> LocalOperationId {
+        self.id
+    }
+
+    /// The cooperative cancellation token.
+    pub(crate) fn cancellation(&self) -> &CancellationToken {
+        &self.cancellation
+    }
+
+    /// Whether this operation has already been cancelled.
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancellation.is_cancelled() || !self.live.load(Ordering::Acquire)
+    }
+
+    /// The bounded absolute open deadline.
+    pub(crate) fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    /// Wrap one supplied store with this operation's node-wide bounds.
+    pub(crate) fn store<S: quervant_objectstore::ObjectStore>(
+        &self,
+        inner: Arc<S>,
+    ) -> ScopedObjectStore<S> {
+        StoreScope::new(
+            Arc::clone(&self.gate),
+            self.cancellation.clone(),
+            Arc::clone(&self.live),
+            self.deadline,
+        )
+        .wrap(inner)
+    }
+}
+
+/// One retained model pin.
+///
+/// Dropping the guard releases the pin and drives owned cleanup/release when
+/// every other condition already holds. A pin never confers proof or authority.
+pub(crate) struct PinGuard {
+    inner: Arc<OwnerInner>,
+    id: LocalOperationId,
+}
+
+impl PinGuard {
+    /// The pinned operation identity.
+    pub(crate) const fn id(&self) -> LocalOperationId {
+        self.id
+    }
+}
+
+impl fmt::Debug for PinGuard {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PinGuard")
+            .field("id", &self.id)
+            .finish()
+    }
+}
+
+impl Drop for PinGuard {
+    fn drop(&mut self) {
+        self.inner.release_pin(self.id);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Owned state.
+// ---------------------------------------------------------------------------
+
+struct OperationRecord {
+    id: LocalOperationId,
+    role: PhysicalRole,
+    policy: PlacementPolicy,
+    phase: Phase,
+    bootstrapping: bool,
+    materializing: bool,
+    pins: u32,
+    cancellation: CancellationToken,
+    live: Arc<AtomicBool>,
+    deadline: Instant,
+    settled: bool,
+    outcome: Option<OperationOutcome>,
+    cleanup: Option<CleanupRunner>,
+    cleanup_done: bool,
+    cleanup_running: bool,
+    task: Option<JoinHandle<()>>,
+}
+
+impl OperationRecord {
+    fn queued(
+        id: LocalOperationId,
+        role: PhysicalRole,
+        policy: PlacementPolicy,
+        now: Instant,
+    ) -> Self {
+        Self {
+            id,
+            role,
+            policy,
+            phase: Phase::Queued,
+            bootstrapping: false,
+            materializing: false,
+            pins: 0,
+            cancellation: CancellationToken::new(),
+            live: Arc::new(AtomicBool::new(false)),
+            deadline: now,
+            settled: false,
+            outcome: None,
+            cleanup: None,
+            cleanup_done: false,
+            cleanup_running: false,
+            task: None,
+        }
+    }
+
+    fn charge(&self, node: NodeId) -> Result<PhysicalCharge, LocalError> {
+        let phase = match self.phase {
+            Phase::Queued => ChargePhase::Proposed,
+            Phase::Opening | Phase::Active => ChargePhase::Active,
+            Phase::Retiring => ChargePhase::Retiring,
+        };
+        PhysicalCharge::new(
+            node,
+            self.role,
+            self.policy,
+            phase,
+            self.bootstrapping,
+            self.materializing,
+        )
+        .map_err(|_| LocalError::InvalidConfiguration)
+    }
+
+    /// Close this operation's admission and signal cooperative cancellation.
+    fn retire(&mut self) {
+        self.live.store(false, Ordering::Release);
+        self.cancellation.cancel();
+        self.phase = Phase::Retiring;
+    }
+
+    fn effective_deadline(&self, node_deadline: Option<Instant>) -> Instant {
+        node_deadline.map_or(self.deadline, |deadline| self.deadline.min(deadline))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Admission {
+    Open,
+    Draining(Instant),
+    Shutdown,
+    Closed,
+}
+
+impl Admission {
+    const fn is_open(self) -> bool {
+        matches!(self, Self::Open)
+    }
+
+    const fn deadline(self) -> Option<Instant> {
+        match self {
+            Self::Draining(deadline) => Some(deadline),
+            Self::Open | Self::Shutdown | Self::Closed => None,
+        }
+    }
+}
+
+struct OwnerState {
+    admission: Admission,
+    node_deadline: Option<Instant>,
+    next_generation: u64,
+    queue: VecDeque<LocalOperationId>,
+    records: Vec<OperationRecord>,
+    cleanup_pending: Option<LocalOperationId>,
+    tasks_started: u64,
+    charge_scans: u64,
+    released: u64,
+    peak: Usage,
+}
+
+impl OwnerState {
+    fn record(&self, id: LocalOperationId) -> Option<&OperationRecord> {
+        self.records.iter().find(|record| record.id == id)
+    }
+
+    fn record_mut(&mut self, id: LocalOperationId) -> Option<&mut OperationRecord> {
+        self.records.iter_mut().find(|record| record.id == id)
+    }
+
+    fn find_assignment(&self, assignment: Assignment) -> Option<LocalOperationId> {
+        self.records
+            .iter()
+            .find(|record| record.id.assignment == assignment)
+            .map(|record| record.id)
+    }
+
+    fn admission_error(&self) -> Result<(), LocalError> {
+        if self.admission.is_open() {
+            Ok(())
+        } else {
+            Err(LocalError::AdmissionClosed)
+        }
+    }
+
+    fn close_new(&mut self, admission: Admission) -> bool {
+        let changed = match (self.admission, admission) {
+            (Admission::Open, _)
+            | (Admission::Draining(_), Admission::Shutdown | Admission::Closed) => {
+                self.admission = admission;
+                true
+            }
+            _ => false,
+        };
+        if let Some(deadline) = admission.deadline() {
+            self.node_deadline = Some(
+                self.node_deadline
+                    .map_or(deadline, |current| current.min(deadline)),
+            );
+        }
+        changed
+    }
+
+    fn discard_queued(&mut self, id: LocalOperationId) {
+        self.queue.retain(|queued| *queued != id);
+        self.records.retain(|record| record.id != id);
+    }
+
+    fn release(&mut self, id: LocalOperationId) {
+        self.records.retain(|record| record.id != id);
+        if self.cleanup_pending == Some(id) {
+            self.cleanup_pending = None;
+        }
+        self.released = self.released.saturating_add(1);
+    }
+}
+
+struct AdmittedProof {
+    view: Arc<ControlView>,
+    policy: PlacementPolicy,
+}
+
+struct OwnerInner {
+    cluster: ClusterId,
+    native: u64,
+    entry: CapacityEntry,
+    node: NodeId,
+    share: NodeShare,
+    effective: EffectiveCapacity,
+    roster: CapacityRoster,
+    proof: Arc<dyn LocalProofSource>,
+    gate: Arc<StoreGate>,
+    state: Mutex<OwnerState>,
+    settled: Notify,
+}
+
+impl OwnerInner {
+    fn lock(&self) -> MutexGuard<'_, OwnerState> {
+        self.state.lock().expect("local owner lock")
+    }
+
+    fn profile(&self) -> NodeProfile {
+        *self.entry.profile()
+    }
+
+    /// Check the observed node membership and immutable configuration agreement.
+    fn node_failure(&self, snapshot: &ProofSnapshot, now: Instant) -> Result<(), ProofFailure> {
+        let view = snapshot.view();
+        let catalog = view.catalog_view();
+        if catalog.cluster_id() != self.cluster || catalog.native_id() != self.native {
+            return Err(ProofFailure::WrongCluster);
+        }
+        let Some(node) = view
+            .nodes()
+            .iter()
+            .find(|node| node.profile().node_id() == self.node)
+        else {
+            return Err(ProofFailure::UnknownNode);
+        };
+        if *node.profile() != self.profile() {
+            return Err(ProofFailure::ProfileMismatch);
+        }
+        if node.mode() != NodeMode::Enabled || node.status() != NodeStatus::Active {
+            return Err(ProofFailure::NodeNotLive);
+        }
+        let Some(live) = node.live_incarnation() else {
+            return Err(ProofFailure::NodeNotLive);
+        };
+        if node.last_incarnation() != Some(live) {
+            return Err(ProofFailure::IncarnationChanged);
+        }
+        let Some(advertisement) = node.advertisement() else {
+            return Err(ProofFailure::NodeNotLive);
+        };
+        let roles = self.profile().roles();
+        if (roles.has_reader() && !advertisement.roles().has_reader())
+            || (roles.has_writer() && !advertisement.roles().has_writer())
+        {
+            return Err(ProofFailure::RoleNotAdvertised);
+        }
+        if advertisement.format_major() != CORE_FORMAT_MAJOR
+            || advertisement.format_minor() != CORE_FORMAT_MINOR
+        {
+            return Err(ProofFailure::FormatMismatch);
+        }
+        let Some(lease) = snapshot.lease() else {
+            return Err(ProofFailure::LeaseMissing);
+        };
+        if !lease.is_fresh(now) {
+            return Err(ProofFailure::LeaseExpired);
+        }
+        Ok(())
+    }
+
+    /// The exact index policy for one desired placement, or `None` when the
+    /// view no longer carries the assignment.
+    fn placement(view: &ControlView, assignment: Assignment) -> Option<PlacementPolicy> {
+        let index = view
+            .managed()
+            .iter()
+            .find(|index| index.index_id() == assignment.shard().index())?;
+        let shard = index
+            .shards()
+            .iter()
+            .find(|shard| shard.shard() == assignment.shard())?;
+        let desired = match assignment.role() {
+            AssignmentRole::Reader => shard.readers().iter().any(|reader| {
+                *reader.assignment() == assignment && reader.desired_mode() == ReaderMode::Assign
+            }),
+            AssignmentRole::WriterIntent => shard.writer() == Some(assignment),
+        };
+        desired.then(|| index.policy())
+    }
+
+    /// Observe and validate one proof at a checked boundary.
+    fn prove(&self, assignment: Assignment, now: Instant) -> Result<AdmittedProof, LocalError> {
+        let snapshot = self.proof.observe().map_err(LocalError::Unproven)?;
+        self.node_failure(&snapshot, now)
+            .map_err(LocalError::Unproven)?;
+        if assignment.shard().cluster() != self.cluster {
+            return Err(LocalError::Unproven(ProofFailure::WrongCluster));
+        }
+        if assignment.node_id() != self.node {
+            return Err(LocalError::Unproven(ProofFailure::WrongNode));
+        }
+        let lease = snapshot
+            .lease()
+            .ok_or(LocalError::Unproven(ProofFailure::LeaseMissing))?;
+        if !lease.matches(assignment) {
+            return Err(LocalError::Unproven(ProofFailure::LeaseMismatch));
+        }
+        if !snapshot.desired().contains(&assignment) {
+            return Err(LocalError::Unproven(ProofFailure::NotDesired));
+        }
+        let policy = Self::placement(snapshot.view(), assignment)
+            .ok_or(LocalError::Unproven(ProofFailure::UnknownPlacement))?;
+        Ok(AdmittedProof {
+            view: snapshot.view,
+            policy,
+        })
+    }
+
+    fn next_generation(&self, state: &mut OwnerState) -> Result<u64, LocalError> {
+        let next = state
+            .next_generation
+            .checked_add(1)
+            .ok_or(LocalError::GenerationExhausted)?;
+        state.next_generation = next;
+        Ok(next)
+    }
+
+    /// Release one operation exactly once, after settlement, pins and verified
+    /// cleanup. A failed cleanup quarantines admission and keeps the record.
+    fn drive_release(&self, id: LocalOperationId) -> Result<(), LocalError> {
+        let mut runner = {
+            let mut state = self.lock();
+            let Some(record) = state.record_mut(id) else {
+                return Ok(());
+            };
+            if record.phase != Phase::Retiring || !record.settled || record.pins > 0 {
+                return Ok(());
+            }
+            // Exactly one invocation owns the in-flight cleanup. A concurrent
+            // retry must not release while the owned callback is still running.
+            if record.cleanup_running {
+                return Ok(());
+            }
+            match record.cleanup.take() {
+                Some(runner) => {
+                    record.cleanup_running = true;
+                    runner
+                }
+                None => {
+                    record.cleanup_done = true;
+                    state.release(id);
+                    return Ok(());
+                }
+            }
+        };
+        let result = runner();
+        let mut state = self.lock();
+        let Some(record) = state.record_mut(id) else {
+            return Ok(());
+        };
+        record.cleanup_running = false;
+        record.cleanup = Some(runner);
+        match result {
+            Ok(()) => {
+                record.cleanup_done = true;
+                state.release(id);
+                Ok(())
+            }
+            Err(CleanupFailure) => {
+                record.outcome = Some(OperationOutcome::CleanupPending);
+                state.cleanup_pending = Some(id);
+                Err(LocalError::CleanupPending(id))
+            }
+        }
+    }
+
+    /// The single settlement path for one supervised task.
+    fn settle(&self, id: LocalOperationId, outcome: OpenOutcome) {
+        let now = Instant::now();
+        let proof = if matches!(outcome, OpenOutcome::Opened) {
+            Some(self.prove(id.assignment, now))
+        } else {
+            None
+        };
+        {
+            let mut state = self.lock();
+            let node_deadline = state.node_deadline;
+            let Some(record) = state.record_mut(id) else {
+                // A late completion for a stale generation has no installation
+                // or release effect on any newer record.
+                drop(state);
+                self.settled.notify_waiters();
+                return;
+            };
+            if record.settled {
+                return;
+            }
+            record.settled = true;
+            record.task = None;
+            // Opening has actually ended: the temporary open gates are released
+            // now even if cancellation or cleanup keeps the role charge.
+            record.bootstrapping = false;
+            record.materializing = false;
+            if record.phase == Phase::Opening {
+                let deadline = record.effective_deadline(node_deadline);
+                let installed = matches!(outcome, OpenOutcome::Opened)
+                    && record.live.load(Ordering::Acquire)
+                    && matches!(proof, Some(Ok(_)))
+                    && now < deadline;
+                if installed {
+                    record.phase = Phase::Active;
+                    record.outcome = Some(OperationOutcome::Installed);
+                } else {
+                    record.retire();
+                    let reason = match outcome {
+                        OpenOutcome::Failed => OperationOutcome::OpenFailed,
+                        OpenOutcome::Opened if now >= deadline => OperationOutcome::Deadline,
+                        OpenOutcome::Opened
+                            if matches!(proof, Some(Err(LocalError::Unproven(_)))) =>
+                        {
+                            OperationOutcome::ProofRejected
+                        }
+                        OpenOutcome::Opened => OperationOutcome::Cancelled,
+                    };
+                    // The first cancellation reason wins: a late completion must
+                    // not rewrite drain/deadline/revocation into another label.
+                    record.outcome.get_or_insert(reason);
+                }
+            } else if record.phase == Phase::Active || record.phase == Phase::Retiring {
+                record.retire();
+                record.outcome.get_or_insert(OperationOutcome::Cancelled);
+            }
+        }
+        let _ = self.drive_release(id);
+        self.settled.notify_waiters();
+    }
+
+    fn release_pin(&self, id: LocalOperationId) {
+        {
+            let mut state = self.lock();
+            if let Some(record) = state.record_mut(id) {
+                record.pins = record.pins.saturating_sub(1);
+            }
+        }
+        // A cleanup failure here quarantines admission instead of succeeding.
+        let _ = self.drive_release(id);
+    }
+}
+
+/// The supervisor-owned, node-scoped local lifecycle owner.
+pub(crate) struct LocalOwner {
+    inner: Arc<OwnerInner>,
+}
+
+impl fmt::Debug for LocalOwner {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("LocalOwner")
+            .field("node", &self.inner.node)
+            .field("cluster", &self.inner.cluster)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LocalOwner {
+    /// Bind one owner to one validated roster entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocalError::InvalidConfiguration`] when the node is absent from
+    /// the roster.
+    pub(crate) fn new(
+        roster: CapacityRoster,
+        node: NodeId,
+        proof: Arc<dyn LocalProofSource>,
+    ) -> Result<Self, LocalError> {
+        let entry = roster
+            .entry(node)
+            .ok_or(LocalError::InvalidConfiguration)?
+            .clone();
+        let share = entry.share();
+        let effective = entry.effective_capacity();
+        let gate = Arc::new(StoreGate::new(share));
+        Ok(Self {
+            inner: Arc::new(OwnerInner {
+                cluster: roster.cluster_id(),
+                native: roster.native(),
+                entry,
+                node,
+                share,
+                effective,
+                roster,
+                proof,
+                gate,
+                state: Mutex::new(OwnerState {
+                    admission: Admission::Open,
+                    node_deadline: None,
+                    next_generation: 0,
+                    queue: VecDeque::new(),
+                    records: Vec::with_capacity(MAX_LOCAL_RECORDS),
+                    cleanup_pending: None,
+                    tasks_started: 0,
+                    charge_scans: 0,
+                    released: 0,
+                    peak: Usage::default(),
+                }),
+                settled: Notify::new(),
+            }),
+        })
+    }
+
+    /// The bound node identity.
+    pub(crate) fn node(&self) -> NodeId {
+        self.inner.node
+    }
+
+    /// The immutable effective capacity of the bound entry.
+    pub(crate) fn effective_capacity(&self) -> EffectiveCapacity {
+        self.inner.effective
+    }
+
+    /// The immutable configured share of the bound entry.
+    pub(crate) fn share(&self) -> NodeShare {
+        self.inner.share
+    }
+
+    /// An explicit bounded owner observation (not used on idle ticks).
+    pub(crate) fn snapshot(&self) -> OwnerSnapshot {
+        let state = self.inner.lock();
+        let mut held = Usage::default();
+        let mut unsettled_tasks = 0;
+        let mut pins = 0_u32;
+        for record in &state.records {
+            if record.phase != Phase::Queued
+                && let Ok(charge) = record.charge(self.inner.node)
+                && let Ok(usage) = charge_usage([charge])
+            {
+                let usage = Usage::from_node_usage(usage);
+                held.reader_slots = held.reader_slots.saturating_add(usage.reader_slots);
+                held.writer_slots = held.writer_slots.saturating_add(usage.writer_slots);
+                held.bootstrap_slots = held.bootstrap_slots.saturating_add(usage.bootstrap_slots);
+                held.materialization_slots = held
+                    .materialization_slots
+                    .saturating_add(usage.materialization_slots);
+                held.memory_mib = held.memory_mib.saturating_add(usage.memory_mib);
+                held.workspace_mib = held.workspace_mib.saturating_add(usage.workspace_mib);
+            }
+            if !record.settled && record.phase != Phase::Queued {
+                unsettled_tasks += 1;
+            }
+            pins = pins.saturating_add(record.pins);
+        }
+        OwnerSnapshot {
+            records: state.records.len(),
+            queued: state.queue.len(),
+            unsettled_tasks,
+            pins,
+            tasks_started: state.tasks_started,
+            charge_scans: state.charge_scans,
+            released: state.released,
+            peak: state.peak,
+            held,
+            admission_closed: !state.admission.is_open(),
+            cleanup_pending: state.cleanup_pending.is_some(),
+        }
+    }
+
+    /// One explicit operation observation.
+    pub(crate) fn operation(&self, id: LocalOperationId) -> Option<OperationSnapshot> {
+        let state = self.inner.lock();
+        state.record(id).map(|record| OperationSnapshot {
+            generation: record.id.generation,
+            phase: record.phase,
+            pins: record.pins,
+            settled: record.settled,
+            cleanup_done: record.cleanup_done,
+            outcome: record.outcome,
+        })
+    }
+
+    /// Observe one desired assignment and enqueue it exactly once.
+    ///
+    /// An identical unresolved operation is coalesced before any generation,
+    /// queue entry or charge is allocated.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed proof, admission, quarantine, queue or generation
+    /// refusal.
+    pub(crate) fn admit_operation(
+        &self,
+        assignment: Assignment,
+    ) -> Result<AdmitOutcome, LocalError> {
+        let now = Instant::now();
+        {
+            let state = self.inner.lock();
+            if let Some(existing) = state.find_assignment(assignment) {
+                return Ok(AdmitOutcome::Coalesced(existing));
+            }
+            state.admission_error()?;
+            if let Some(id) = state.cleanup_pending {
+                return Err(LocalError::CleanupPending(id));
+            }
+        }
+        let proof = self.inner.prove(assignment, now)?;
+        let role = role_of(assignment);
+        let policy = proof.policy;
+        let mut state = self.inner.lock();
+        if let Some(existing) = state.find_assignment(assignment) {
+            return Ok(AdmitOutcome::Coalesced(existing));
+        }
+        state.admission_error()?;
+        if let Some(id) = state.cleanup_pending {
+            return Err(LocalError::CleanupPending(id));
+        }
+        if u64::try_from(state.queue.len()).unwrap_or(u64::MAX) >= self.inner.share.queue_items() {
+            return Err(LocalError::QueueFull);
+        }
+        let retained = state
+            .records
+            .iter()
+            .filter(|record| record.role == role)
+            .count();
+        let record_cap = match role {
+            PhysicalRole::Reader => MAX_READER_RECORDS,
+            PhysicalRole::Writer => MAX_WRITER_RECORDS,
+        };
+        if retained >= record_cap {
+            return Err(LocalError::QueueFull);
+        }
+        let generation = self.inner.next_generation(&mut state)?;
+        let id = LocalOperationId {
+            assignment,
+            generation,
+        };
+        state
+            .records
+            .push(OperationRecord::queued(id, role, policy, now));
+        state.queue.push_back(id);
+        Ok(AdmitOutcome::Admitted(id))
+    }
+
+    /// Start the head queued operation once proof and D05-B capacity both admit.
+    ///
+    /// The owned proof is revalidated on this boundary. A refusal caused by
+    /// capacity leaves the operation queued with no charge; a proof refusal
+    /// cleans only this queued attempt.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed admission, proof, capacity or configuration refusal.
+    pub(crate) fn dispatch_next(
+        &self,
+        work: OpenWork,
+    ) -> Result<Option<LocalOperationId>, LocalError> {
+        let now = Instant::now();
+        let id = {
+            let state = self.inner.lock();
+            state.admission_error()?;
+            if let Some(pending) = state.cleanup_pending {
+                return Err(LocalError::CleanupPending(pending));
+            }
+            let Some(id) = state.queue.front().copied() else {
+                return Ok(None);
+            };
+            id
+        };
+        let proof = match self.inner.prove(id.assignment, now) {
+            Ok(proof) => proof,
+            Err(error) => {
+                let mut state = self.inner.lock();
+                // Only the still-queued attempt is cleaned; never a record that
+                // another supervised step has since started.
+                if state
+                    .record(id)
+                    .is_some_and(|record| record.phase == Phase::Queued)
+                {
+                    state.discard_queued(id);
+                }
+                return Err(error);
+            }
+        };
+        let role = role_of(id.assignment);
+        let policy = proof.policy;
+        let mut state = self.inner.lock();
+        state.admission_error()?;
+        if let Some(pending) = state.cleanup_pending {
+            return Err(LocalError::CleanupPending(pending));
+        }
+        if state.queue.front() != Some(&id) || state.record(id).is_none() {
+            return Err(LocalError::Stale(id));
+        }
+
+        // One bounded scan of every owned physical charge, once per handle.
+        let mut charges: [Option<PhysicalCharge>; MAX_LOCAL_RECORDS + 1] =
+            [None; MAX_LOCAL_RECORDS + 1];
+        let mut count = 0;
+        for record in &state.records {
+            if record.id == id || record.phase == Phase::Queued {
+                continue;
+            }
+            charges[count] = Some(record.charge(self.inner.node)?);
+            count += 1;
+        }
+        let candidate = PhysicalCharge::new(
+            self.inner.node,
+            role,
+            policy,
+            ChargePhase::Proposed,
+            role == PhysicalRole::Reader,
+            true,
+        )
+        .map_err(|_| LocalError::InvalidConfiguration)?;
+        let owned_count = count;
+        charges[count] = Some(candidate);
+        count += 1;
+        // The prepared summary contains only already-owned charges: the
+        // candidate is evaluated by `open_eligibility`, which adds its own slot,
+        // memory, workspace, bootstrap and materialization costs exactly once.
+        let usage = charge_usage(charges[..count].iter().flatten().copied())
+            .map_err(LocalError::CapacityConfig)?;
+        state.charge_scans = state.charge_scans.saturating_add(1);
+        let decision = {
+            let prepared = self
+                .inner
+                .roster
+                .prepare(
+                    proof.view.as_ref(),
+                    charges[..owned_count].iter().flatten().copied(),
+                )
+                .map_err(LocalError::CapacityConfig)?;
+            prepared
+                .open_eligibility(&candidate)
+                .map_err(LocalError::CapacityConfig)?
+        };
+        if let Some(denial) = decision.denial() {
+            return Err(LocalError::Capacity(denial));
+        }
+        // A start requires an owned runtime before any reservation bookkeeping
+        // changes; the typed refusal leaves the queued attempt untouched.
+        let runtime =
+            tokio::runtime::Handle::try_current().map_err(|_| LocalError::InvalidConfiguration)?;
+        // Only an admitted candidate contributes to the recorded node peak.
+        state.peak.max_with(Usage::from_node_usage(usage));
+
+        let store_deadline = now + OPEN_DEADLINE;
+        let operation_scope = {
+            let record = state.record_mut(id).ok_or(LocalError::Stale(id))?;
+            record.phase = Phase::Opening;
+            record.policy = policy;
+            record.deadline = now + OPEN_DEADLINE;
+            record.bootstrapping = role == PhysicalRole::Reader;
+            record.materializing = true;
+            record.live.store(true, Ordering::Release);
+            record.cleanup = Some(work.cleanup);
+            OperationScope {
+                id,
+                cancellation: record.cancellation.clone(),
+                live: Arc::clone(&record.live),
+                gate: Arc::clone(&self.inner.gate),
+                deadline: store_deadline,
+            }
+        };
+        let inner = Arc::clone(&self.inner);
+        let body = work.body;
+        let task = runtime.spawn(async move {
+            let outcome = body(operation_scope).await;
+            inner.settle(id, outcome);
+        });
+        let record = state.record_mut(id).ok_or(LocalError::Stale(id))?;
+        record.task = Some(task);
+        state.tasks_started = state.tasks_started.saturating_add(1);
+        state.queue.pop_front();
+        Ok(Some(id))
+    }
+
+    /// Build the bounded data-store scope of one admitted operation.
+    ///
+    /// The scope inherits the operation's existing absolute deadline (installed
+    /// at dispatch) or an earlier drain deadline. A later D05-C operation that
+    /// needs fresh physical I/O obtains its own admitted deadline; this model
+    /// never extends an existing deadline implicitly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocalError::UnknownOperation`], [`LocalError::Cancelled`] or
+    /// [`LocalError::Deadline`] when the operation may no longer issue calls.
+    pub(crate) fn store_scope(&self, id: LocalOperationId) -> Result<StoreScope, LocalError> {
+        let now = Instant::now();
+        let state = self.inner.lock();
+        let record = state.record(id).ok_or(LocalError::UnknownOperation)?;
+        if !matches!(record.phase, Phase::Opening | Phase::Active)
+            || !record.live.load(Ordering::Acquire)
+        {
+            return Err(LocalError::Cancelled(id));
+        }
+        let deadline = record.effective_deadline(state.node_deadline);
+        if now >= deadline {
+            return Err(LocalError::Deadline(id));
+        }
+        let scope_deadline = (now + OPEN_DEADLINE).min(deadline);
+        Ok(StoreScope::new(
+            Arc::clone(&self.inner.gate),
+            record.cancellation.clone(),
+            Arc::clone(&record.live),
+            scope_deadline,
+        ))
+    }
+
+    /// Retain one model pin on an opening or active operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed refusal for an unknown, queued, retiring or cancelled
+    /// operation.
+    pub(crate) fn pin(&self, id: LocalOperationId) -> Result<PinGuard, LocalError> {
+        let mut state = self.inner.lock();
+        let record = state.record_mut(id).ok_or(LocalError::UnknownOperation)?;
+        match record.phase {
+            Phase::Opening | Phase::Active => {}
+            Phase::Queued => return Err(LocalError::Stale(id)),
+            Phase::Retiring => return Err(LocalError::Cancelled(id)),
+        }
+        record.pins = record
+            .pins
+            .checked_add(1)
+            .ok_or(LocalError::InvalidConfiguration)?;
+        Ok(PinGuard {
+            inner: Arc::clone(&self.inner),
+            id,
+        })
+    }
+
+    /// Cancel one owned operation (or discard it before reservation).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocalError::UnknownOperation`] for an unowned identity and
+    /// [`LocalError::CleanupPending`] when the owned cleanup fails.
+    pub(crate) fn cancel(&self, id: LocalOperationId) -> Result<(), LocalError> {
+        {
+            let mut state = self.inner.lock();
+            let Some(record) = state.record(id) else {
+                return Err(LocalError::UnknownOperation);
+            };
+            if record.phase == Phase::Queued {
+                state.discard_queued(id);
+                return Ok(());
+            }
+            if let Some(record) = state.record_mut(id) {
+                record.retire();
+                record.outcome.get_or_insert(OperationOutcome::Cancelled);
+            }
+        }
+        self.inner.drive_release(id)
+    }
+
+    /// Retire one owned operation. Semantically identical to [`Self::cancel`]
+    /// and provided for the explicit desired-removal path.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::cancel`].
+    pub(crate) fn retire(&self, id: LocalOperationId) -> Result<(), LocalError> {
+        self.cancel(id)
+    }
+
+    /// Retry the same owned cleanup after [`LocalError::CleanupPending`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocalError::CleanupPending`] while the operation still has an
+    /// unsettled task, a retained pin or a failing cleanup.
+    pub(crate) fn retry_cleanup(&self, id: LocalOperationId) -> Result<(), LocalError> {
+        {
+            let state = self.inner.lock();
+            let record = state.record(id).ok_or(LocalError::UnknownOperation)?;
+            if record.phase != Phase::Retiring
+                || !record.settled
+                || record.pins > 0
+                || record.cleanup_running
+            {
+                return Err(LocalError::CleanupPending(id));
+            }
+        }
+        self.inner.drive_release(id)
+    }
+
+    /// Close new admission and begin the bounded graceful drain.
+    pub(crate) fn begin_drain(&self) -> DrainOutcome {
+        self.close(Admission::Draining(Instant::now() + DRAIN_INTERVAL))
+    }
+
+    /// Close new admission and signal immediate cooperative shutdown.
+    pub(crate) fn shutdown(&self) -> DrainOutcome {
+        self.close(Admission::Shutdown)
+    }
+
+    fn close(&self, admission: Admission) -> DrainOutcome {
+        let mut ids = [None; MAX_LOCAL_RECORDS];
+        let mut count = 0;
+        {
+            let mut state = self.inner.lock();
+            state.close_new(admission);
+            let mut report = ReconcileReport::default();
+            Self::collect_cancel_all(&mut state, &mut report);
+            for record in &state.records {
+                ids[count] = Some(record.id);
+                count += 1;
+            }
+        }
+        for id in ids[..count].iter().flatten() {
+            let _ = self.inner.drive_release(*id);
+        }
+        let state = self.inner.lock();
+        if state.records.is_empty() && state.cleanup_pending.is_none() {
+            DrainOutcome::Complete
+        } else {
+            DrainOutcome::Pending {
+                outstanding: u32::try_from(state.records.len()).unwrap_or(u32::MAX),
+                cleanup_pending: state.cleanup_pending.is_some(),
+            }
+        }
+    }
+
+    /// Observe one proof and apply every lifecycle consequence.
+    ///
+    /// An unchanged or duplicate observation performs no task, store call or
+    /// physical charge scan; it can only release already-settled operations.
+    pub(crate) fn reconcile(&self) -> ReconcileReport {
+        let now = Instant::now();
+        let observed = self.inner.proof.observe();
+        let before_released;
+        let mut report = ReconcileReport::default();
+        let mut ids = [None; MAX_LOCAL_RECORDS];
+        let mut count = 0;
+        {
+            let mut state = self.inner.lock();
+            before_released = state.released;
+            let node_lost = match &observed {
+                Err(_) => true,
+                Ok(snapshot) => self.inner.node_failure(snapshot, now).is_err(),
+            };
+            if node_lost {
+                report.proof_failed = observed.is_err();
+                report.admission_closed = state.close_new(Admission::Closed);
+                Self::collect_cancel_all(&mut state, &mut report);
+            } else if let Ok(snapshot) = &observed {
+                let node_deadline = state.node_deadline;
+                let mut discard = [None; MAX_LOCAL_RECORDS];
+                let mut discard_count = 0;
+                for record in &mut state.records {
+                    let desired = snapshot.desired().contains(&record.id.assignment)
+                        && OwnerInner::placement(snapshot.view(), record.id.assignment).is_some();
+                    let lease_ok = snapshot.lease().is_some_and(|lease| {
+                        lease.matches(record.id.assignment) && lease.is_fresh(now)
+                    });
+                    if record.phase == Phase::Queued {
+                        if !desired || !lease_ok {
+                            discard[discard_count] = Some(record.id);
+                            discard_count += 1;
+                        }
+                        continue;
+                    }
+                    let expired = now >= record.effective_deadline(node_deadline);
+                    if expired || !desired || !lease_ok {
+                        let already =
+                            record.phase == Phase::Retiring && !record.live.load(Ordering::Acquire);
+                        if !already {
+                            report.cancelled = report.cancelled.saturating_add(1);
+                        }
+                        if expired && record.outcome != Some(OperationOutcome::Deadline) {
+                            report.deadlines = report.deadlines.saturating_add(1);
+                        }
+                        record.retire();
+                        record.outcome.get_or_insert(if expired {
+                            OperationOutcome::Deadline
+                        } else {
+                            OperationOutcome::Cancelled
+                        });
+                    }
+                }
+                for id in discard[..discard_count].iter().flatten() {
+                    state.discard_queued(*id);
+                }
+            }
+            for record in &state.records {
+                ids[count] = Some(record.id);
+                count += 1;
+            }
+        }
+        for id in ids[..count].iter().flatten() {
+            let _ = self.inner.drive_release(*id);
+        }
+        {
+            let state = self.inner.lock();
+            report.released =
+                u32::try_from(state.released.saturating_sub(before_released)).unwrap_or(u32::MAX);
+            report.pending = u32::try_from(state.records.len()).unwrap_or(u32::MAX);
+            report.cleanup_pending = state.cleanup_pending.is_some();
+        }
+        report
+    }
+
+    /// Cancel every non-queued record and discard every queued record.
+    ///
+    /// Cancellation is synchronous; physical release still requires the task to
+    /// settle and owned cleanup to succeed, and is driven by the caller.
+    fn collect_cancel_all(state: &mut OwnerState, report: &mut ReconcileReport) {
+        let mut queued = [None; MAX_LOCAL_RECORDS];
+        let mut queued_count = 0;
+        for record in &mut state.records {
+            if record.phase == Phase::Queued {
+                queued[queued_count] = Some(record.id);
+                queued_count += 1;
+                continue;
+            }
+            let already = record.phase == Phase::Retiring && !record.live.load(Ordering::Acquire);
+            if !already {
+                report.cancelled = report.cancelled.saturating_add(1);
+            }
+            record.retire();
+        }
+        for id in queued[..queued_count].iter().flatten() {
+            state.discard_queued(*id);
+        }
+    }
+
+    /// Await the actual settlement of one supervised task.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocalError::UnknownOperation`] when no record exists.
+    pub(crate) async fn wait_settled(&self, id: LocalOperationId) -> Result<(), LocalError> {
+        loop {
+            let notified = self.inner.settled.notified();
+            {
+                let state = self.inner.lock();
+                match state.record(id) {
+                    // An absent record has no unsettled task: settlement and
+                    // owned release already happened.
+                    None => return Ok(()),
+                    Some(record) if record.settled => return Ok(()),
+                    Some(_) => {}
+                }
+            }
+            notified.await;
+        }
+    }
+
+    /// Inject a generation value for the overflow negative control.
+    #[cfg(test)]
+    pub(crate) fn force_next_generation(&self, value: u64) {
+        self.inner.lock().next_generation = value;
+    }
+
+    /// Drive the real settlement path with an explicit identity so a stale
+    /// generation can be exercised without fabricating state.
+    #[cfg(test)]
+    pub(crate) fn settle_for_test(&self, id: LocalOperationId, outcome: OpenOutcome) {
+        self.inner.settle(id, outcome);
+    }
+}
+
+fn role_of(assignment: Assignment) -> PhysicalRole {
+    match assignment.role() {
+        AssignmentRole::Reader => PhysicalRole::Reader,
+        AssignmentRole::WriterIntent => PhysicalRole::Writer,
+    }
+}
