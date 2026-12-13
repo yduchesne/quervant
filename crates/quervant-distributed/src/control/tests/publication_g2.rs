@@ -962,7 +962,7 @@ async fn assert_rejected(rig: &mut Rig, attempt: PublishAttempt, expected: Admis
 // T1 — only a verified, enrolled node incarnation may publish.
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn publication_g2_t1_unverified_callers_are_rejected_before_any_write() {
     let mut rig = Rig::ready("t1").await;
     let prepared = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
@@ -996,11 +996,52 @@ async fn publication_g2_t1_unverified_callers_are_rejected_before_any_write() {
     assert_eq!(outcome, ReconcileOutcome::CommittedCurrent);
 }
 
+#[tokio::test(start_paused = true)]
+async fn publication_g2_expired_local_proof_refuses_before_authority_metadata() {
+    // Preparation is identical in both rigs. Only the explicit test-clock
+    // advance distinguishes the rejected attempt from the committed control.
+    let mut valid = Rig::ready("proof-valid").await;
+    let prepared = valid.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let attempt = valid.attempt(2, RemoteBaseGeneration::Empty, &prepared);
+    let expected = valid
+        .intent(&attempt, owner_at(1, 1, 1))
+        .committed()
+        .unwrap();
+    assert_eq!(
+        valid.publish(&default_caller(), attempt).await.unwrap(),
+        ReconcileOutcome::CommittedCurrent
+    );
+    assert_eq!(valid.pointer().committed(), Some(expected));
+    assert_eq!(valid.objects.counts().1, 1, "the control submits one CAS");
+
+    let mut expired = Rig::ready("proof-expired").await;
+    let prepared = expired.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let attempt = expired.attempt(2, RemoteBaseGeneration::Empty, &prepared);
+    let pointer_before = expired.pointer_bytes();
+    let etcd_before = expired.etcd_image();
+    expired.objects.reset();
+
+    // The captured 15-second lease proof is valid for only 12 seconds after
+    // the safety margin. No fixture I/O or scheduler delay decides this case.
+    tokio::time::advance(Duration::from_secs(13)).await;
+    assert_not_admitted(
+        expired.publish(&default_caller(), attempt).await,
+        AdmissionFailure::NotLeader,
+    );
+    assert_eq!(expired.objects.versioned_reads(), 0);
+    assert_eq!(expired.objects.gets(), 0);
+    assert_eq!(expired.objects.heads(), 0);
+    assert_eq!(expired.objects.counts(), (0, 0, 0));
+    assert_eq!(expired.objects.mutations(), (0, 0, 0));
+    assert_eq!(expired.pointer_bytes(), pointer_before);
+    assert_eq!(expired.etcd_image(), etcd_before);
+}
+
 // ---------------------------------------------------------------------------
 // T2 — admission, gate and pointer agreement precede any CAS.
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn publication_g2_t2_admission_rejects_every_counterexample_before_cas() {
     // Valid first generation through the full checked path.
     let mut valid = Rig::ready("t2-valid").await;
@@ -1241,7 +1282,7 @@ async fn assert_denied_without_authority_read(
     assert_eq!(rig.etcd_image(), *etcd_before, "denial writes no etcd");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn publication_g2_t2_denied_callers_read_no_authority_metadata() {
     let mut rig = Rig::ready("t2-denied-reads").await;
     let (_first, _first_intent, second, _second_intent) = publish_two(&mut rig).await;
@@ -1327,7 +1368,7 @@ async fn publication_g2_t2_denied_callers_read_no_authority_metadata() {
 // T3 — a stale token never overwrites a takeover and never rebases.
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn publication_g2_t3_stale_token_never_overwrites_a_takeover() {
     let mut rig = Rig::ready("t3").await;
     let prepared = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
@@ -1454,7 +1495,7 @@ async fn assert_candidate_rejected(rig: &mut Rig, attempt: PublishAttempt) {
     assert_eq!(rig.etcd_image(), etcd_before);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn publication_g2_t4_candidate_verification_precedes_metadata_and_cas() {
     use quervant_core::segment::{Manifest, SegmentLimits};
 
@@ -1496,7 +1537,7 @@ async fn publication_g2_t4_candidate_verification_precedes_metadata_and_cas() {
     assert_eq!(outcome, ReconcileOutcome::CommittedCurrent);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn publication_g2_t4_verified_schema_and_bounds_are_trust_supplied() {
     // Wrong schema: the prepared candidate does not match the frozen catalog
     // descriptor, so it is rejected before any authority metadata is written.
@@ -1566,7 +1607,7 @@ async fn publication_g2_t4_verified_schema_and_bounds_are_trust_supplied() {
 // T5 — predecessor history and intent precede the single CAS.
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn publication_g2_t5_history_and_intent_precede_the_single_cas() {
     let mut rig = Rig::ready("t5").await;
     let first = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
@@ -1766,7 +1807,7 @@ async fn publication_g2_t5_history_and_intent_precede_the_single_cas() {
     assert_eq!(rig.pointer_bytes(), bytes_before);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn publication_g2_t5_cancellation_never_yields_a_durable_acknowledgment() {
     // Cancelled before the immutable intent create: nothing is durable.
     let mut rig = Rig::ready("t5-cancel-create").await;
@@ -1820,7 +1861,7 @@ async fn publication_g2_t5_cancellation_never_yields_a_durable_acknowledgment() 
 // T6 — every submitted outcome is decided by the reconciliation oracle.
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn publication_g2_t6_submitted_outcomes_follow_the_reconciliation_oracle() {
     // Applied provider write with a lost acknowledgment.
     let mut rig = Rig::ready("t6-applied").await;
@@ -1968,7 +2009,7 @@ async fn publish_two(
     (first, first_intent, second, second_intent)
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn publication_g2_t7_later_generations_prove_the_exact_original() {
     let mut rig = Rig::ready("t7").await;
     let (first, _first_intent, second, second_intent) = publish_two(&mut rig).await;
@@ -2046,7 +2087,7 @@ async fn publication_g2_t7_later_generations_prove_the_exact_original() {
 // T8 — reconciliation is authorized, read-only and never regains admission.
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn publication_g2_t8_reconciliation_is_authorized_and_read_only() {
     let mut rig = Rig::ready("t8").await;
     let first = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
@@ -2306,7 +2347,7 @@ fn recovery_pair_operation(source: u64) -> RecoveryOperationId {
     RecoveryOperationId::from_source(recovery(source)).unwrap()
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn recovery_h1_completes_generation_barrier_and_new_generation_controls() {
     let mut rig = Rig::ready("rec-h1").await;
     let shard = shard();
@@ -2379,7 +2420,7 @@ async fn recovery_h1_completes_generation_barrier_and_new_generation_controls() 
     assert_eq!(rig.pointer().recovery_operation(), Some(operation));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn recovery_h2_authorization_and_leader_loss_never_write() {
     let mut rig = Rig::ready("rec-h2").await;
     let operation = recovery_pair_operation(1);
@@ -2418,7 +2459,7 @@ async fn recovery_h2_authorization_and_leader_loss_never_write() {
     assert_eq!(rig.gate().unwrap().effective_generation, 2);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn recovery_h3_closed_phases_reject_all_ordinary_admissions() {
     let mut rig = Rig::ready("rec-h3").await;
     let shard_id = shard();
@@ -2534,7 +2575,7 @@ async fn recovery_h3_closed_phases_reject_all_ordinary_admissions() {
     assert_eq!(fresh.epoch(), epoch(1));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn recovery_h4_post_barrier_verification_precedes_the_only_reset() {
     let mut rig = Rig::ready("rec-h4").await;
     let shard = shard();
@@ -2589,7 +2630,7 @@ async fn recovery_h4_post_barrier_verification_precedes_the_only_reset() {
     assert!(allocation.is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn recovery_h5_stale_operations_conflict_after_a_later_barrier() {
     let mut rig = Rig::ready("rec-h5").await;
     let first = recovery_pair_operation(1);
@@ -2627,7 +2668,7 @@ async fn recovery_h5_stale_operations_conflict_after_a_later_barrier() {
     assert_eq!(rig.objects.mutations(), (0, 0, 0));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn recovery_h6_lost_barrier_acknowledgments_reconcile_from_fresh_reads() {
     let mut rig = Rig::ready("rec-h6").await;
     let operation = recovery_pair_operation(1);
@@ -2643,7 +2684,7 @@ async fn recovery_h6_lost_barrier_acknowledgments_reconcile_from_fresh_reads() {
     assert_eq!(rig.pointer().owner(), None);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn recovery_h7_lost_finish_acknowledgment_never_falsely_reopens() {
     let mut rig = Rig::ready("rec-h7").await;
     let shard = shard();
@@ -2687,7 +2728,7 @@ async fn recovery_h7_lost_finish_acknowledgment_never_falsely_reopens() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn recovery_h8_competing_pointer_cas_before_begin_conflicts_then_resumes() {
     let mut rig = Rig::ready("rec-h8").await;
     let shard = shard();
@@ -2766,7 +2807,7 @@ async fn recovery_h8_competing_pointer_cas_before_begin_conflicts_then_resumes()
     assert!(rig.allocation().unwrap().is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn recovery_h9_wrong_shard_and_missing_pointer_fail_before_any_write() {
     let mut rig = Rig::ready("rec-h9").await;
     let shard = shard();
@@ -2809,7 +2850,7 @@ async fn recovery_h9_wrong_shard_and_missing_pointer_fail_before_any_write() {
     assert_eq!(rig.objects.mutations(), (0, 0, 0));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn recovery_h10_old_publisher_outcome_remains_readable_without_activation() {
     let mut rig = Rig::ready("rec-h10").await;
     let prepared = rig.prepare(RemoteBaseGeneration::Empty, "h10", 1).await;
@@ -2843,7 +2884,7 @@ async fn recovery_h10_old_publisher_outcome_remains_readable_without_activation(
     assert_eq!(rig.objects.mutations(), (0, 0, 0));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn recovery_h11_cancellation_before_begin_cas_keeps_the_gate_closed() {
     let mut rig = Rig::ready("rec-h11").await;
     let shard = shard();
@@ -2883,7 +2924,7 @@ async fn recovery_h11_cancellation_before_begin_cas_keeps_the_gate_closed() {
     assert_eq!(rig.pointer().state(), PointerState::Normal);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn recovery_h12_matching_begin_barrier_replays_without_a_second_cas() {
     let mut rig = Rig::ready("rec-h12").await;
     let shard = shard();
@@ -2999,7 +3040,7 @@ async fn assert_recovery_txn_rejected(rig: &Rig, spec: RecoveryTxn) {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn recovery_h13_shared_route_rejects_wrong_phase_pair_generation_and_reset() {
     let mut rig = Rig::ready("rec-h13").await;
     let shard = shard();
@@ -3132,7 +3173,7 @@ async fn recovery_h13_shared_route_rejects_wrong_phase_pair_generation_and_reset
 // target-generation activity.
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn recovery_h14_completed_operation_replays_read_only_after_target_activity() {
     let mut rig = Rig::ready("rec-h14").await;
     let shard = shard();
@@ -3309,7 +3350,7 @@ async fn recovery_h14_completed_operation_replays_read_only_after_target_activit
     assert_eq!(rig.connector.recovery_txn_calls(), txns);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn recovery_h15_next_pair_closes_a_populated_source_allocation() {
     let mut rig = Rig::ready("rec-h15").await;
     let shard = shard();
@@ -3393,7 +3434,7 @@ fn seed_recovery_phase(rig: &Rig, operation: RecoveryOperationId, phase: u8, sta
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn recovery_h16_reconcile_transaction_acknowledgments_are_bounded_and_resumable() {
     let operation = recovery_pair_operation(1);
 
@@ -3493,7 +3534,7 @@ async fn recovery_h16_reconcile_transaction_acknowledgments_are_bounded_and_resu
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn recovery_h17_finish_cas_acknowledgments() {
     let shard = shard();
     let operation = recovery_pair_operation(1);
@@ -3547,7 +3588,7 @@ async fn recovery_h17_finish_cas_acknowledgments() {
     let _ = shard;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn recovery_h18_revision_and_generation_exhaustion_never_wrap_or_submit() {
     let shard = shard();
     let operation = recovery_pair_operation(1);
@@ -3637,7 +3678,7 @@ async fn recovery_h18_revision_and_generation_exhaustion_never_wrap_or_submit() 
     assert_eq!(rig.connector.recovery_txn_calls(), txns);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn recovery_h19_publication_cas_before_begin_preserves_the_winning_descriptor() {
     let mut rig = Rig::ready("rec-h19").await;
     let shard = shard();
@@ -3903,7 +3944,7 @@ async fn post_barrier_fault_case(name: &str, fault: PostBarrierFault) {
     assert!(rig.allocation().unwrap().is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn recovery_h20_post_barrier_dependency_faults_never_reset_and_resume() {
     for (name, fault) in [
         ("rec-h20a", PostBarrierFault::MissingManifest),
@@ -4025,7 +4066,7 @@ async fn reconciling_pointer_fault_case(name: &str, fault: ReconcilingPointerFau
     assert!(rig.allocation().unwrap().is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn recovery_h22_reconciling_requires_exact_recovering_authority_before_finishing() {
     // Positive control: the matching RECOVERING QPUB advances.
     let operation = recovery_pair_operation(1);
@@ -4055,7 +4096,7 @@ async fn recovery_h22_reconciling_requires_exact_recovering_authority_before_fin
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn recovery_h21_successor_resume_and_competing_operations() {
     let shard = shard();
     let operation = recovery_pair_operation(1);

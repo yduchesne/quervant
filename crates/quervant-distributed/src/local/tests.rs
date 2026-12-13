@@ -27,7 +27,7 @@ use quervant_objectstore::{
 use tokio::sync::{Semaphore, oneshot};
 use tokio::time::Instant;
 
-use super::store::MAX_GET_BYTES;
+use super::store::{CreditWaitHook, MAX_GET_BYTES};
 use super::*;
 
 const NATIVE: u64 = 0x0102_0304_0506_0708;
@@ -280,6 +280,7 @@ struct TestProofState {
 
 struct TestProof {
     state: Mutex<TestProofState>,
+    observations: AtomicU32,
 }
 
 impl TestProof {
@@ -289,6 +290,7 @@ impl TestProof {
         lease: Option<LocalLeaseProof>,
     ) -> Self {
         Self {
+            observations: AtomicU32::new(0),
             state: Mutex::new(TestProofState {
                 view,
                 desired,
@@ -315,6 +317,10 @@ impl TestProof {
         self.state.lock().unwrap().fail = fail;
     }
 
+    fn observations(&self) -> u32 {
+        self.observations.load(Ordering::SeqCst)
+    }
+
     /// Delay the next proof observation by real time so a lease can expire
     /// between observation and the final commitment check.
     fn set_observe_delay(&self, delay: Option<Duration>) {
@@ -324,6 +330,7 @@ impl TestProof {
 
 impl LocalProofSource for TestProof {
     fn observe(&self) -> Result<ProofSnapshot, ProofFailure> {
+        self.observations.fetch_add(1, Ordering::SeqCst);
         let delay = self.state.lock().unwrap().observe_delay;
         if let Some(delay) = delay {
             std::thread::sleep(delay);
@@ -4846,6 +4853,198 @@ async fn f02_get_rechecks_its_deadline_after_the_final_credit_lock() {
     assert_eq!(fresh_store.entered(), 1);
     owner.retire(id).unwrap();
     assert!(owner.operation(id).is_none());
+    assert_eq!(log.cleanups.load(Ordering::SeqCst), 1);
+}
+
+// The observed lease can expire after reconciliation's first sample, either
+// while waiting for the owner lock or during its bounded record pass.
+#[tokio::test(start_paused = true)]
+async fn f04_reconcile_fences_lease_crossings_before_unlock() {
+    for after_scan in [true, false] {
+        let world = world();
+        let owner = world.owner();
+        let active_log = Arc::new(TaskLog::default());
+        admitted(&owner, world.reader);
+        let active = run_immediate(&owner, &active_log, OpenOutcome::Opened).await;
+        let pin = owner.pin(active).unwrap();
+        let old_scope = owner.store_scope(active).unwrap();
+        assert!(old_scope.deadline() > Instant::now() + Duration::from_secs(2));
+        let store = RecordingStore::new(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
+        let wrapped = old_scope.wrap(Arc::clone(&store));
+        assert!(wrapped.head(&key("f04/healthy")).await.is_ok());
+        assert_eq!(store.entry(CallMethod::Head), 1);
+
+        admitted(&owner, world.reader_b);
+        let opening_log = Arc::new(TaskLog::default());
+        let (opening, opening_scope, release, _) = probe_work(&opening_log, OpenOutcome::Opened)
+            .start(&owner)
+            .await;
+        assert!(!opening_scope.cancellation().is_cancelled());
+        let queued = admitted(&owner, world.reader_c);
+        assert_eq!(owner.operation(queued).unwrap().phase, Phase::Queued);
+        let before = owner.snapshot();
+        let observations_before = world.proof.observations();
+
+        world.proof.set_lease(Some(LocalLeaseProof::fixture(
+            world.node,
+            world.incarnation,
+            Instant::now() + Duration::from_secs(1),
+        )));
+        let inner = Arc::clone(&owner.inner);
+        let hook: Box<dyn FnOnce() + Send> = Box::new(move || {
+            *inner.reconcile_clock_offset.lock().unwrap() = Duration::from_secs(2);
+        });
+        if after_scan {
+            *owner.inner.reconcile_after_scan.lock().unwrap() = Some(hook);
+        } else {
+            *owner.inner.reconcile_before_lock.lock().unwrap() = Some(hook);
+        }
+
+        let report = owner.reconcile();
+        assert_eq!(world.proof.observations(), observations_before + 1);
+        let old_head = wrapped.head(&key("f04/old-head")).await;
+        let old_get = wrapped.get(&key("f04/old-get"), None, &limits(0)).await;
+        assert_eq!(
+            store.entry(CallMethod::Head),
+            1,
+            "expired lease must block old HEAD scope"
+        );
+        assert_eq!(
+            store.entry(CallMethod::Get),
+            0,
+            "expired lease must block old GET scope"
+        );
+        assert!(matches!(old_head, Err(ObjectStoreError::Cancelled)));
+        assert!(matches!(old_get, Err(ObjectStoreError::Cancelled)));
+        assert!(!report.proof_failed, "the source returned a snapshot");
+        assert!(
+            report.admission_closed,
+            "crossing {after_scan} must close admission"
+        );
+        assert_eq!(report.cancelled, 2);
+        assert_eq!(report.pending, 2);
+        assert_eq!(report.released, 0);
+        assert!(!report.cleanup_pending);
+        assert!(owner.operation(queued).is_none(), "queued work discarded");
+        assert_eq!(owner.operation(active).unwrap().phase, Phase::Retiring);
+        assert_eq!(owner.operation(opening).unwrap().phase, Phase::Retiring);
+        assert!(opening_scope.cancellation().is_cancelled());
+        assert_eq!(
+            owner.admit_operation(world.reader_d),
+            Err(LocalError::AdmissionClosed)
+        );
+        assert_eq!(world.proof.observations(), observations_before + 1);
+        assert_eq!(owner.snapshot().held.memory_mib(), before.held.memory_mib());
+        assert_eq!(owner.snapshot().tasks_started, before.tasks_started);
+        assert_eq!(owner.snapshot().charge_scans, before.charge_scans);
+        assert_eq!(store.get_bytes(), 0);
+        assert_eq!(active_log.cleanups.load(Ordering::SeqCst), 0);
+        assert_eq!(opening_log.cleanups.load(Ordering::SeqCst), 0);
+
+        release.send(()).unwrap();
+        owner.wait_settled(opening).await.unwrap();
+        assert_eq!(opening_log.cleanups.load(Ordering::SeqCst), 1);
+        assert_eq!(active_log.cleanups.load(Ordering::SeqCst), 0);
+        drop(pin);
+        assert!(owner.operation(active).is_none());
+        assert_eq!(active_log.cleanups.load(Ordering::SeqCst), 1);
+        assert_eq!(owner.snapshot().released, 2);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn f04_unbound_empty_owner_remains_usable_after_a_crossed_observation() {
+    let world = world();
+    let owner = world.owner();
+    world.proof.set_lease(Some(LocalLeaseProof::fixture(
+        world.node,
+        world.incarnation,
+        Instant::now() + Duration::from_secs(1),
+    )));
+    let inner = Arc::clone(&owner.inner);
+    *owner.inner.reconcile_after_scan.lock().unwrap() = Some(Box::new(move || {
+        *inner.reconcile_clock_offset.lock().unwrap() = Duration::from_secs(2);
+    }));
+    let observed_before = world.proof.observations();
+    let report = owner.reconcile();
+    assert_eq!(world.proof.observations(), observed_before + 1);
+    assert!(!report.proof_failed);
+    assert!(!report.admission_closed);
+    assert_eq!(report.pending, 0);
+    assert_eq!(owner.snapshot().records, 0);
+    assert!(!owner.snapshot().admission_closed);
+
+    world.proof.set_lease(Some(world.lease));
+    let queued = admitted(&owner, world.reader);
+    assert_eq!(owner.operation(queued).unwrap().phase, Phase::Queued);
+    assert_eq!(owner.snapshot().queued, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn f04_credit_waiter_cannot_rewind_elapsed_credit() {
+    let world = world_with(profile_both(4, 2, 2), share(1, 1, 32), policy_min(), 4);
+    let owner = world.owner();
+    admitted(&owner, world.reader);
+    let log = Arc::new(TaskLog::default());
+    let id = run_immediate(&owner, &log, OpenOutcome::Opened).await;
+    let store = RecordingStore::new(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
+    let wrapped = Arc::new(owner.store_scope(id).unwrap().wrap(Arc::clone(&store)));
+    tokio::time::advance(Duration::from_secs(1)).await;
+
+    let (before_lock, reached) = oneshot::channel();
+    let (resume, resume_rx) = oneshot::channel();
+    let (after_wait, computed) = oneshot::channel();
+    owner.inner.gate.set_credit_wait_hook(CreditWaitHook {
+        before_lock,
+        resume: resume_rx,
+        after_wait,
+    });
+    let first = tokio::spawn({
+        let wrapped = Arc::clone(&wrapped);
+        async move { wrapped.get(&key("f04/first"), None, &limits(MIB)).await }
+    });
+    reached.await.unwrap();
+    assert_eq!(owner.snapshot().predispatch_calls, 1);
+    assert_eq!(owner.available_provider_calls(), 1);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(
+        wrapped
+            .get(&key("f04/second"), None, &limits(2 * MIB))
+            .await
+            .is_ok()
+    );
+    assert_eq!(store.entry(CallMethod::Get), 1);
+    assert_eq!(store.get_bytes(), 2 * MIB);
+    assert_eq!(owner.available_get_credit(), 0);
+    resume.send(()).unwrap();
+    computed.await.unwrap();
+    let third = tokio::spawn({
+        let wrapped = Arc::clone(&wrapped);
+        async move { wrapped.get(&key("f04/third"), None, &limits(MIB)).await }
+    });
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(store.entry(CallMethod::Get), 1, "no duplicated credit");
+    assert_eq!(owner.snapshot().predispatch_calls, 2);
+    assert_eq!(store.get_bytes(), 2 * MIB);
+    assert_eq!(owner.available_get_credit(), 0);
+    assert_eq!(owner.available_provider_calls(), 1);
+    assert!(wrapped.head(&key("f04/head")).await.is_ok());
+    assert_eq!(store.entry(CallMethod::Head), 1);
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    poll_until(|| owner.snapshot().predispatch_calls == 1).await;
+    assert_eq!(owner.available_get_credit(), 0);
+    assert_eq!(owner.available_provider_calls(), 1);
+    assert!(!owner.snapshot().cleanup_pending);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(third.await.unwrap().is_ok());
+    assert_eq!(store.entry(CallMethod::Get), 2);
+    assert_eq!(store.get_bytes(), 3 * MIB);
+    assert_eq!(owner.available_get_credit(), 0);
+    assert_eq!(owner.available_provider_calls(), 1);
+    owner.retire(id).unwrap();
     assert_eq!(log.cleanups.load(Ordering::SeqCst), 1);
 }
 

@@ -75,6 +75,16 @@ pub(crate) struct StoreGate {
     /// How many final GET commits sampled their monotone time (test only).
     #[cfg(test)]
     commit_samples: std::sync::atomic::AtomicU32,
+    #[cfg(test)]
+    credit_wait_hook: Mutex<Option<CreditWaitHook>>,
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct CreditWaitHook {
+    pub(crate) before_lock: tokio::sync::oneshot::Sender<()>,
+    pub(crate) resume: tokio::sync::oneshot::Receiver<()>,
+    pub(crate) after_wait: tokio::sync::oneshot::Sender<()>,
 }
 
 impl StoreGate {
@@ -101,7 +111,14 @@ impl StoreGate {
             commit_clock_skew: Mutex::new(Duration::ZERO),
             #[cfg(test)]
             commit_samples: std::sync::atomic::AtomicU32::new(0),
+            #[cfg(test)]
+            credit_wait_hook: Mutex::new(None),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_credit_wait_hook(&self, hook: CreditWaitHook) {
+        *self.credit_wait_hook.lock().expect("credit hook lock") = Some(hook);
     }
 
     /// The configured node share this gate enforces.
@@ -223,7 +240,10 @@ pub(super) struct GetBudget {
 impl GetBudget {
     /// Refill for the monotone elapsed interval and cap at the burst.
     fn refill(&mut self, now: Instant) {
-        let elapsed = now.saturating_duration_since(self.last);
+        if now <= self.last {
+            return;
+        }
+        let elapsed = now.duration_since(self.last);
         self.last = now;
         let gain = elapsed
             .as_nanos()
@@ -467,14 +487,40 @@ impl<S: ObjectStore> ScopedObjectStore<S> {
         let required = GetBudget::required_units(bytes);
         loop {
             let wait = {
+                self.check_admitted(Instant::now())?;
+                #[cfg(test)]
+                let hook = self
+                    .gate
+                    .credit_wait_hook
+                    .lock()
+                    .expect("credit hook lock")
+                    .take();
+                #[cfg(test)]
+                let after_wait = if let Some(hook) = hook {
+                    let _ = hook.before_lock.send(());
+                    let _ = hook.resume.await;
+                    Some(hook.after_wait)
+                } else {
+                    None
+                };
+                let mut budget = self.gate.budget();
                 let now = Instant::now();
                 self.check_admitted(now)?;
-                let mut budget = self.gate.budget();
                 budget.refill(now);
-                if budget.units >= required {
+                let wait = if budget.units >= required {
+                    None
+                } else {
+                    Some(budget.wait_for(bytes))
+                };
+                #[cfg(test)]
+                if let Some(after_wait) = after_wait {
+                    let _ = after_wait.send(());
+                }
+                if let Some(wait) = wait {
+                    wait
+                } else {
                     return Ok(());
                 }
-                budget.wait_for(bytes)
             };
             tokio::select! {
                 biased;
@@ -576,5 +622,31 @@ impl<S: ObjectStore> ObjectStore for ScopedObjectStore<S> {
         let outcome = self.inner.delete(key).await;
         call.finish();
         self.after_dispatch(outcome)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GetBudget, NANOS_PER_SECOND};
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    #[test]
+    fn backward_refill_sample_preserves_timestamp_and_credit() {
+        let start = Instant::now();
+        let mut budget = GetBudget {
+            units: 0,
+            capacity_units: 4 * NANOS_PER_SECOND,
+            rate_bytes_per_second: 1,
+            last: start,
+        };
+        budget.refill(start + Duration::from_secs(2));
+        assert_eq!(budget.units, 2 * NANOS_PER_SECOND);
+        budget.units = 0;
+        budget.refill(start + Duration::from_secs(1));
+        assert_eq!(budget.last, start + Duration::from_secs(2));
+        assert_eq!(budget.units, 0);
+        budget.refill(start + Duration::from_secs(3));
+        assert_eq!(budget.units, NANOS_PER_SECOND);
     }
 }

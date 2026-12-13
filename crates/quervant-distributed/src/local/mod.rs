@@ -1011,9 +1011,33 @@ struct OwnerInner {
     /// Wakes the retained supervision timer when deadlines change or the owner
     /// is dropped. `notify_one` stores a permit, so no wake can be lost.
     timer_wake: Notify,
+    #[cfg(test)]
+    reconcile_clock_offset: Mutex<Duration>,
+    #[cfg(test)]
+    reconcile_before_lock: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    reconcile_after_scan: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl OwnerInner {
+    fn reconcile_now(&self) -> Instant {
+        let now = Instant::now();
+        #[cfg(test)]
+        let now = now
+            + *self
+                .reconcile_clock_offset
+                .lock()
+                .expect("reconcile clock lock");
+        now
+    }
+
+    #[cfg(test)]
+    fn run_reconcile_hook(hook: &Mutex<Option<Box<dyn FnOnce() + Send>>>) {
+        if let Some(hook) = hook.lock().expect("reconcile hook lock").take() {
+            hook();
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, OwnerState> {
         self.state.lock().expect("local owner lock")
     }
@@ -1902,6 +1926,12 @@ impl LocalOwner {
                 }),
                 settled: Notify::new(),
                 timer_wake: Notify::new(),
+                #[cfg(test)]
+                reconcile_clock_offset: Mutex::new(Duration::ZERO),
+                #[cfg(test)]
+                reconcile_before_lock: Mutex::new(None),
+                #[cfg(test)]
+                reconcile_after_scan: Mutex::new(None),
             }),
         })
     }
@@ -2505,15 +2535,19 @@ impl LocalOwner {
     /// physical charge scan; it can only release already-settled operations.
     pub(crate) fn reconcile(&self) -> ReconcileReport {
         let observed = self.inner.proof.observe();
-        // Validate and apply consequences with the time *after* the observation,
-        // so a lease that expired while the proof was read is never accepted.
-        let now = Instant::now();
+        // The test boundary can consume time after observation but before the
+        // owner lock, just as lock contention can in production.
+        #[cfg(test)]
+        OwnerInner::run_reconcile_hook(&self.inner.reconcile_before_lock);
         let before_released;
         let mut report = ReconcileReport::default();
         let mut ids = [None; MAX_LOCAL_RECORDS];
         let mut count = 0;
         {
             let mut state = self.inner.lock();
+            // A proof that expired while this lock was contended cannot make a
+            // lifecycle decision using a stale pre-lock sample.
+            let now = self.inner.reconcile_now();
             before_released = state.released;
             // One node-versus-exact classification from the single observed
             // snapshot decides whether the whole owner or only an exact record
@@ -2576,6 +2610,23 @@ impl LocalOwner {
                 for id in discard[..discard_count].iter().flatten() {
                     state.discard_queued(*id);
                 }
+            }
+            #[cfg(test)]
+            OwnerInner::run_reconcile_hook(&self.inner.reconcile_after_scan);
+            // The bounded exact-record pass can itself cross the captured
+            // lease boundary. Fence the whole owner while the decision remains
+            // locked, using the same observation and no placement rescan.
+            if !node_lost
+                && (state.lifetime.is_some() || !state.records.is_empty())
+                && observed
+                    .as_ref()
+                    .ok()
+                    .and_then(ProofSnapshot::lease)
+                    .is_some_and(|lease| !lease.is_fresh(self.inner.reconcile_now()))
+            {
+                report.admission_closed = state.close_new(Admission::Closed);
+                state.cancel_all(&mut report);
+                state.mark_proof_rejected();
             }
             for record in &state.records {
                 ids[count] = Some(record.id);
