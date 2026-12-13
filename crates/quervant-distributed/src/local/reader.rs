@@ -34,11 +34,12 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::catalog::codec::{PHASE_NORMAL, RecoveryControl};
 use crate::catalog::{LogicalShardId, RoutingTopology, SchemaVersion};
 use crate::control::{Assignment, AssignmentRole, ControlError, NodeTick};
 use crate::publication::{
     CommittedGeneration, CommittedGenerationId, PointerState, PublicationId, PublicationPointer,
-    canonical_data_prefix, pointer_key,
+    RecoveryGeneration, RecoveryOperationId, canonical_data_prefix, pointer_key,
 };
 use quervant_core::analysis::AnalyzerRegistry;
 use quervant_core::contract::schema::Schema;
@@ -216,6 +217,68 @@ impl ReaderTargetBinding {
     }
 }
 
+/// One checked, copy-sized recovery domain observed for an exact shard.
+///
+/// The value comes only from a canonical decoded [`RecoveryControl`] whose
+/// cluster/index/shard all equal the assignment's exact logical shard. It
+/// carries the effective generation and the completed operation, if any, so a
+/// reader selection can require both to agree with the QPUB. A boolean
+/// "open" observation would lose that authority information.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct RecoveryDomain {
+    generation: RecoveryGeneration,
+    operation: Option<RecoveryOperationId>,
+}
+
+impl RecoveryDomain {
+    /// Convert one canonical decoded gate into an open recovery domain.
+    ///
+    /// A closed phase, a record for another shard, an invalid generation or
+    /// operation encoding, a non-initial generation without an operation, or a
+    /// completed operation whose target differs from the effective generation
+    /// yields no open domain. Malformed/inaccessible control reads are rejected
+    /// earlier by the authority observation and never become this value.
+    pub(crate) fn from_control(shard: LogicalShardId, control: &RecoveryControl) -> Option<Self> {
+        if control.cluster_id != shard.cluster()
+            || control.index_id != shard.index()
+            || control.shard != shard.shard()
+            || control.phase != PHASE_NORMAL
+        {
+            return None;
+        }
+        let generation = RecoveryGeneration::new(control.effective_generation).ok()?;
+        let operation = match control.operation() {
+            None => {
+                if generation.get() != 1 {
+                    return None;
+                }
+                None
+            }
+            Some(bytes) => {
+                let operation = RecoveryOperationId::from_bytes(bytes).ok()?;
+                if operation.target() != generation {
+                    return None;
+                }
+                Some(operation)
+            }
+        };
+        Some(Self {
+            generation,
+            operation,
+        })
+    }
+
+    /// The exact effective recovery generation.
+    pub(crate) const fn generation(self) -> RecoveryGeneration {
+        self.generation
+    }
+
+    /// The exact completed recovery operation, if any.
+    pub(crate) const fn operation(self) -> Option<RecoveryOperationId> {
+        self.operation
+    }
+}
+
 /// One fresh reader-authority observation.
 ///
 /// It carries no provider payload and no report: the lifecycle still derives the
@@ -226,7 +289,7 @@ pub(crate) struct ReaderEvidence {
     pub(crate) schema_version: SchemaVersion,
     pub(crate) schema_sha: [u8; 32],
     pub(crate) routing: RoutingTopology,
-    pub(crate) recovery_open: bool,
+    pub(crate) recovery: Option<RecoveryDomain>,
     pub(crate) enrollment_current: bool,
 }
 
@@ -238,7 +301,7 @@ impl ReaderEvidence {
         schema_version: SchemaVersion,
         schema_sha: [u8; 32],
         routing: RoutingTopology,
-        recovery_open: bool,
+        recovery: Option<RecoveryDomain>,
         enrollment_current: bool,
     ) -> Self {
         Self {
@@ -247,7 +310,7 @@ impl ReaderEvidence {
             schema_version,
             schema_sha,
             routing,
-            recovery_open,
+            recovery,
             enrollment_current,
         }
     }
@@ -1545,7 +1608,7 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
             assignment,
             plan,
             evidence.schema.clone(),
-            evidence.recovery_open,
+            evidence.recovery,
             Arc::clone(&cell),
         );
         if let Err(error) = self.owner.dispatch(operation, work) {
@@ -1879,8 +1942,9 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
         evidence: &ReaderEvidence,
     ) -> Result<ReaderTargetBinding, SelectionFailure> {
         // A closed recovery domain refuses before any QPUB or Core work. A
-        // healthy open gate still reads the QPUB and rechecks its state.
-        if !evidence.recovery_open {
+        // healthy open gate still reads the QPUB and rechecks its exact
+        // generation and operation agreement.
+        if evidence.recovery.is_none() {
             self.counters.recovery_checks.fetch_add(1, Ordering::SeqCst);
             return Err(SelectionFailure::Failed(ReaderError::Recovering));
         }
@@ -1910,7 +1974,7 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
         let pointer = read_pointer(&scoped, assignment.shard(), &self.counters)
             .await
             .map_err(SelectionFailure::Failed)?;
-        let target = selection_from(evidence.recovery_open, &pointer, &self.counters)
+        let target = selection_from(evidence.recovery, &pointer, &self.counters)
             .map_err(SelectionFailure::Failed)?;
         Ok(ReaderTargetBinding::new(
             assignment,
@@ -2047,7 +2111,7 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
         assignment: Assignment,
         plan: OpenPlan,
         schema: Schema,
-        recovery_open: bool,
+        recovery: Option<RecoveryDomain>,
         cell: ScopedCell<S>,
     ) -> OpenWork {
         let store = Arc::clone(&self.store);
@@ -2074,7 +2138,7 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
                         } => {
                             // A closed recovery gate refuses before the cold
                             // preselection QPUB read.
-                            if !recovery_open {
+                            if recovery.is_none() {
                                 counters.recovery_checks.fetch_add(1, Ordering::SeqCst);
                                 return fail(&body_cell, ReaderError::Recovering);
                             }
@@ -2091,7 +2155,7 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
                                         return OpenOutcome::Failed;
                                     }
                                 };
-                            let target = match selection_from(recovery_open, &pointer, &counters) {
+                            let target = match selection_from(recovery, &pointer, &counters) {
                                 Ok(target) => target,
                                 Err(error) => {
                                     body_cell.lock().expect("reader cell lock").failure =
@@ -2236,14 +2300,24 @@ fn same_generation(left: &ReaderTargetBinding, right: &ReaderTargetBinding) -> b
     }
 }
 
-/// Derive the exact target from one guarded pointer and the recovery gate.
+/// Derive the exact target from one guarded pointer and recovery domain.
+///
+/// This is the sole reader gate/QPUB agreement check. An absent/closed domain
+/// refuses before the caller's QPUB read; a present domain must match the
+/// NORMAL pointer's recovery generation and completed operation exactly.
 fn selection_from(
-    recovery_open: bool,
+    recovery: Option<RecoveryDomain>,
     pointer: &PublicationPointer,
     counters: &ReaderCounters,
 ) -> Result<LocalReaderTarget, ReaderError> {
     counters.recovery_checks.fetch_add(1, Ordering::SeqCst);
-    if !recovery_open || pointer.state() != PointerState::Normal {
+    let Some(recovery) = recovery else {
+        return Err(ReaderError::Recovering);
+    };
+    if pointer.state() != PointerState::Normal
+        || pointer.recovery_generation() != recovery.generation()
+        || pointer.recovery_operation() != recovery.operation()
+    {
         return Err(ReaderError::Recovering);
     }
     Ok(match pointer.committed() {
@@ -2386,13 +2460,10 @@ impl GuardedReaderAuthority {
             self.clear_completed();
             return Err(ProofFailure::SourceUnavailable);
         }
-        let recovery_open = observation.recovery.as_ref().is_some_and(|gate| {
-            gate.phase == crate::catalog::codec::PHASE_NORMAL
-                && gate.operation().is_none()
-                && gate.cluster_id == shard.cluster()
-                && gate.index_id == shard.index()
-                && gate.shard == shard.shard()
-        });
+        let recovery = observation
+            .recovery
+            .as_ref()
+            .and_then(|gate| RecoveryDomain::from_control(shard, gate));
         let desired: Arc<[Assignment]> = Arc::from(
             observation
                 .view
@@ -2435,7 +2506,7 @@ impl GuardedReaderAuthority {
             observation.schema_version,
             schema_sha,
             routing,
-            recovery_open,
+            recovery,
             observation.enrollment_current,
         ))
     }

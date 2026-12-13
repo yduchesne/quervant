@@ -35,12 +35,13 @@ use quervant_core::contract::query::Query;
 use quervant_core::contract::result::TopK;
 use quervant_core::contract::schema::{FieldDefinition, FieldOptions, Schema};
 use quervant_core::contract::value::{FieldType, FieldValue};
-use quervant_core::index::IndexLimits;
+use quervant_core::index::{Index, IndexLimits};
 use quervant_core::remote::{
     ExternalPublicationWriter, PreparationOutcome, PreparedGeneration, RemoteBaseGeneration,
     RemoteConfig, RemoteGeneration, RemoteTransferConfig,
 };
 use quervant_core::search::{LexicalSearcher, SearchLimits};
+use quervant_core::storage::{Directory, MemoryDirectory};
 
 use quervant_distributed::catalog::{
     CatalogVersion, EtcdCatalog, IndexId, IndexLifecycle, IndexName, LogicalShardId, OperationId,
@@ -52,19 +53,20 @@ use quervant_distributed::control::{
     ControlReader, ControlView, Coordinator, CoordinatorId, CoordinatorTick, FailureDomain,
     FinishOutcome, Incarnation, ManagedIndexView, NodeAgent, NodeCapacity, NodeId, NodeMode,
     NodeProfile, NodeStatus, NodeTick, NodeView, ObservedReader, PlacementPolicy, ReaderMode,
-    ReaderPlacementView, RoleMask, ShardPlacementView, bootstrap_control,
+    ReaderPlacementView, RecoveryAuthorization, RecoveryOutcome, RoleMask, ShardPlacementView,
+    bootstrap_control,
 };
 use quervant_distributed::enrollment::{EnrollmentEntry, EnrollmentRoster};
 use quervant_distributed::publication::{
     CommittedGeneration, CommittedGenerationId, GrantId, InstalledOwner, NodeEnrollment,
     OwnerEpoch, PointerRevision, PublicationCaller, PublicationPointer, PublicationVerifier,
-    PublishAttempt, ReconcileOutcome, RecoveryGeneration, Transition, canonical_data_prefix,
-    pointer_key,
+    PublishAttempt, ReconcileOutcome, RecoveryGeneration, RecoveryOperationId, Transition,
+    canonical_data_prefix, pointer_key,
 };
 use quervant_distributed::service::{Principal, ServiceRole};
 use quervant_objectstore::{
     ByteRange, ContentDescriptor, ObjectKey, ObjectMetadata, ObjectStore, ObjectStoreCapabilities,
-    ObjectStoreError, PutOutcome, PutPrecondition, S3ObjectStore, TransferLimits,
+    ObjectStoreError, PutOutcome, PutPrecondition, S3Config, S3ObjectStore, TransferLimits,
 };
 
 use cluster_fixture::ClusterFixture;
@@ -1971,6 +1973,289 @@ async fn reader_real_r09_foreign_desire_cannot_fence_local_reader() {
         rig.reconcile(local).await.expect("healthy local reconcile"),
         ReaderObservation::Ready
     );
+    drop(old_pin);
+    rig.finish().await;
+}
+
+#[test]
+fn reader_real_fixture_helpers_are_canonical() {
+    assert_eq!(principal_name(), "d03-node-0000000000000001");
+    assert_eq!(
+        cid(),
+        quervant_distributed::catalog::ClusterId::from_bytes(CID_BYTES).unwrap()
+    );
+    assert_eq!(node(), NodeId::new(1).unwrap());
+    assert_eq!(incarnation(), Incarnation::new(1).unwrap());
+    assert_eq!(index_id(), IndexId::new(1).unwrap());
+    assert_eq!(index_name(), IndexName::new("alpha").unwrap());
+    assert_eq!(op(0x11), OperationId::from_bytes([0x11; 16]).unwrap());
+    assert_eq!(provisioning(0x12), ProvisioningOperationId::new(op(0x12)));
+    assert_eq!(revision(2), PointerRevision::new(2).unwrap());
+    assert_eq!(recovery(2), RecoveryGeneration::new(2).unwrap());
+    assert_eq!(epoch(2), OwnerEpoch::new(2).unwrap());
+    assert_eq!(generation(2), CommittedGenerationId::new(2).unwrap());
+    assert_eq!(
+        publication(0x13),
+        quervant_distributed::publication::PublicationId::from_bytes([0x13; 16]).unwrap()
+    );
+    let _ = owner(1);
+    let shard = logical_shard(0);
+    let pointer = changed(PublicationPointer::initial(shard).install_owner(
+        revision(1),
+        shard,
+        recovery(1),
+        owner(1),
+    ));
+    assert_eq!(pointer.shard(), shard);
+    assert_eq!(assignment(0).shard(), shard);
+    assert_eq!(text_schema().fields().count(), 1);
+    let _ = document("a", "alpha");
+    let _ = (profile(2), profile_with(2, 2), second_profile_with(2));
+}
+
+#[test]
+fn reader_real_query_helper_searches_a_real_snapshot() {
+    let directory: Arc<dyn Directory> = Arc::new(MemoryDirectory::new());
+    let index =
+        Index::create(directory, text_schema(), AnalyzerRegistry::builtin()).expect("memory index");
+    assert!(query(&index.snapshot(), "alpha").is_empty());
+}
+
+#[tokio::test]
+async fn reader_real_pause_store_wrappers_are_counted_and_bounded() {
+    let config = S3Config::rustfs(
+        "http://127.0.0.1:1".to_owned(),
+        "us-east-1".to_owned(),
+        "bucket".to_owned(),
+        "access".to_owned(),
+        "secret".to_owned(),
+    );
+    let store = PauseStore::new(S3ObjectStore::new(config).expect("store"));
+    store.reset();
+    assert_eq!(store.data_gets(), 0);
+    assert!(store.get_keys().is_empty());
+    assert_eq!(store.completed_provider_read(), None);
+    let _ = store.capabilities();
+    let key = ObjectKey::parse("x/data/probe").expect("key");
+    let limits = TransferLimits::new(1024);
+    let (arrived, release) = store.arm_pause();
+    drop(release);
+    drop(arrived);
+    let _ = store.get(&key, None, &limits).await;
+    assert_eq!(store.get_keys().len(), 1);
+    assert_eq!(store.data_gets(), 1);
+    let (arrived, release) = store.arm_post_provider_pause();
+    drop(release);
+    drop(arrived);
+    let _ = store.get(&key, None, &limits).await;
+    let descriptor = ContentDescriptor::of(b"probe");
+    let _ = store
+        .put(
+            &key,
+            &descriptor,
+            b"probe",
+            PutPrecondition::IfAbsent,
+            &limits,
+        )
+        .await;
+    let _ = store.head(&key).await;
+    let _ = store.delete(&key).await;
+    assert_eq!(store.deletes.load(Ordering::SeqCst), 1);
+    store.reset();
+    assert_eq!(store.deletes.load(Ordering::SeqCst), 0);
+}
+
+// ---------------------------------------------------------------------------
+// R10/R11 — real D04 recovery-domain agreement.
+// ---------------------------------------------------------------------------
+
+type RealPin = super::reader::ReaderPin<super::ScopedObjectStore<PauseStore>>;
+
+struct RecoveryObservation {
+    gate_bytes: Vec<u8>,
+    pointer: PublicationPointer,
+    pointer_bytes: Vec<u8>,
+    pointer_etag: Option<String>,
+}
+
+async fn open_generation_one(rig: &mut RealReaderRig) -> (Assignment, RealPin, PublicationPointer) {
+    let assignment = rig.assignment();
+    rig.open_committed("a", "alpha").await;
+    assert_eq!(
+        rig.reconcile(assignment).await.expect("generation one"),
+        ReaderObservation::Ready
+    );
+    let pin = rig.pin(assignment).await.expect("generation one pin");
+    assert_eq!(
+        query(pin.snapshot().unwrap(), "alpha"),
+        vec!["a".to_owned()]
+    );
+    (assignment, pin, rig.pointer())
+}
+
+async fn recover_and_observe(rig: &mut RealReaderRig, source: u64) -> RecoveryObservation {
+    let operation = RecoveryOperationId::from_source(recovery(source)).expect("operation");
+    let principal = Principal::new(
+        "publication-authority".to_owned(),
+        ServiceRole::PublicationAuthority,
+    );
+    let authorization = RecoveryAuthorization::issue(&principal).expect("recovery authority");
+    let verifier = rig.verifier.clone();
+    let objects = Arc::new(rig.fixture.authority_store(0));
+    assert_eq!(
+        rig.coord
+            .recover_generation(&authorization, rig.shard(), operation, &verifier, objects)
+            .await
+            .expect("real D04 recovery"),
+        RecoveryOutcome::Reopened
+    );
+    let key = quervant_distributed::catalog::store::recovery_key(rig.shard());
+    let record = rig
+        .cluster
+        .assert_recovery_gate_scope(&key, &[node()], &[NodeId::new(2).unwrap()])
+        .await;
+    let gate = crate::catalog::codec::RecoveryControl::decode(&record.value).expect("gate");
+    assert_eq!(
+        (gate.phase, gate.effective_generation, gate.operation(),),
+        (
+            crate::catalog::codec::PHASE_NORMAL,
+            source + 1,
+            Some(*operation.as_bytes()),
+        )
+    );
+    let pointer_bytes = rig.fixture.root_get(&rig.pointer_path()).body;
+    let pointer = PublicationPointer::decode(&pointer_bytes, rig.shard()).expect("recovered QPUB");
+    assert_eq!(
+        (
+            pointer.state(),
+            pointer.recovery_generation(),
+            pointer.recovery_operation(),
+        ),
+        (
+            quervant_distributed::publication::PointerState::Normal,
+            recovery(source + 1),
+            Some(operation),
+        )
+    );
+    RecoveryObservation {
+        gate_bytes: record.value,
+        pointer,
+        pointer_bytes,
+        pointer_etag: rig.fixture.root_etag(&rig.pointer_path()),
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn reader_real_r10_reopened_recovery_gate_reuses_reader_and_document() {
+    let mut rig = RealReaderRig::start("d05c-r10", 2).await;
+    let (assignment, old_pin, before) = open_generation_one(&mut rig).await;
+    let observed = recover_and_observe(&mut rig, 1).await;
+    assert_eq!(observed.pointer.committed(), before.committed());
+    let opens = rig.lifecycle.core_opens();
+    let data_gets = rig.reader.data_gets();
+    assert_eq!(
+        rig.reconcile(assignment).await.expect("reopened reader"),
+        ReaderObservation::Ready
+    );
+    assert_eq!(rig.lifecycle.core_opens(), opens, "no additional Core open");
+    assert_eq!(rig.reader.data_gets(), data_gets, "no segment download");
+    let new_pin = rig.pin(assignment).await.expect("reopened pin");
+    for pin in [&new_pin, &old_pin] {
+        assert_eq!(
+            query(pin.snapshot().unwrap(), "alpha"),
+            vec!["a".to_owned()]
+        );
+    }
+    drop(new_pin);
+    drop(old_pin);
+    rig.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn reader_real_r11_valid_stale_gate_cannot_approve_generation_two_qpub() {
+    let mut rig = RealReaderRig::start("d05c-r11", 2).await;
+    let (assignment, old_pin, _) = open_generation_one(&mut rig).await;
+    let observed = recover_and_observe(&mut rig, 1).await;
+    let key = quervant_distributed::catalog::store::recovery_key(rig.shard());
+    let stale = crate::catalog::codec::RecoveryControl::initial(rig.shard())
+        .encode()
+        .expect("canonical initial gate");
+    rig.cluster
+        .root()
+        .try_put(&key, &stale)
+        .await
+        .expect("stale gate replacement");
+    assert_eq!(
+        rig.cluster
+            .root()
+            .try_exact(&key)
+            .await
+            .expect("stale gate reread")
+            .expect("stale gate exists")
+            .value,
+        stale
+    );
+    let opens = rig.lifecycle.core_opens();
+    let data_gets = rig.reader.data_gets();
+    assert_eq!(
+        rig.reconcile(assignment)
+            .await
+            .expect_err("stale generation-one gate"),
+        ReaderError::Recovering
+    );
+    assert_eq!(
+        rig.pin(assignment).await.expect_err("stale gate pin"),
+        ReaderError::Recovering
+    );
+    assert_eq!(rig.lifecycle.core_opens(), opens, "no additional Core open");
+    assert_eq!(rig.reader.data_gets(), data_gets, "no additional data GET");
+    assert!(!matches!(
+        rig.lifecycle.status(assignment).observation,
+        ReaderObservation::Ready | ReaderObservation::Empty
+    ));
+    assert_eq!(
+        query(old_pin.snapshot().unwrap(), "alpha"),
+        vec!["a".to_owned()]
+    );
+    assert_eq!(
+        rig.fixture.root_get(&rig.pointer_path()).body,
+        observed.pointer_bytes,
+        "the stale gate changed no QPUB byte"
+    );
+    assert_eq!(
+        rig.fixture.root_etag(&rig.pointer_path()),
+        observed.pointer_etag,
+        "the stale gate changed no QPUB ETag"
+    );
+    rig.cluster
+        .root()
+        .try_put(&key, &observed.gate_bytes)
+        .await
+        .expect("gate restore");
+    assert_eq!(
+        rig.cluster
+            .root()
+            .try_exact(&key)
+            .await
+            .expect("restored gate read")
+            .expect("restored gate exists")
+            .value,
+        observed.gate_bytes
+    );
+    assert_eq!(
+        rig.reconcile(assignment).await.expect("restored gate"),
+        ReaderObservation::Ready
+    );
+    assert_eq!(rig.lifecycle.core_opens(), opens, "no extra Core open");
+    assert_eq!(rig.reader.data_gets(), data_gets, "no extra data GET");
+    let new_pin = rig.pin(assignment).await.expect("restored pin");
+    assert_eq!(
+        query(new_pin.snapshot().unwrap(), "alpha"),
+        vec!["a".to_owned()]
+    );
+    drop(new_pin);
     drop(old_pin);
     rig.finish().await;
 }

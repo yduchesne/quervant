@@ -41,13 +41,13 @@ use crate::control::{
 };
 use crate::publication::{
     CommittedGeneration, CommittedGenerationId, GrantId, InstalledOwner, OwnerEpoch,
-    PointerRevision, PublicationId, PublicationPointer, RecoveryGeneration, Transition,
-    canonical_data_prefix, pointer_key,
+    PointerRevision, PublicationId, PublicationPointer, RecoveryGeneration, RecoveryOperationId,
+    Transition, canonical_data_prefix, pointer_key,
 };
 
 use super::reader::{
     ReaderAuthority, ReaderConfig, ReaderError, ReaderEvidence, ReaderLifecycle, ReaderObservation,
-    TransitionProbes,
+    RecoveryDomain, TransitionProbes,
 };
 use super::{LocalLeaseProof, LocalOwner, LocalProofSource, ProofFailure, ProofSnapshot};
 
@@ -165,6 +165,71 @@ fn revision(value: u64) -> PointerRevision {
 
 fn recovery(value: u64) -> RecoveryGeneration {
     RecoveryGeneration::new(value).unwrap()
+}
+
+fn recovery_operation(source: u64) -> RecoveryOperationId {
+    RecoveryOperationId::from_source(recovery(source)).unwrap()
+}
+
+/// Decode the same canonical bytes the production control read returns, then
+/// convert them with the production domain constructor.
+fn decoded_recovery(
+    shard_id: crate::catalog::LogicalShardId,
+    control: crate::catalog::codec::RecoveryControl,
+) -> Option<RecoveryDomain> {
+    let bytes = control.encode().expect("canonical recovery encoding");
+    let decoded = crate::catalog::codec::RecoveryControl::decode(&bytes)
+        .expect("canonical recovery decoding");
+    RecoveryDomain::from_control(shard_id, &decoded)
+}
+
+fn initial_recovery(shard_id: crate::catalog::LogicalShardId) -> Option<RecoveryDomain> {
+    decoded_recovery(
+        shard_id,
+        crate::catalog::codec::RecoveryControl::initial(shard_id),
+    )
+}
+
+fn completed_recovery(
+    shard_id: crate::catalog::LogicalShardId,
+    source: u64,
+) -> Option<RecoveryDomain> {
+    let operation = recovery_operation(source);
+    decoded_recovery(
+        shard_id,
+        crate::catalog::codec::RecoveryControl::operational(
+            shard_id,
+            crate::catalog::codec::PHASE_NORMAL,
+            *operation.as_bytes(),
+        )
+        .expect("completed recovery record"),
+    )
+}
+
+fn closed_recovery(shard_id: crate::catalog::LogicalShardId) -> Option<RecoveryDomain> {
+    let operation = recovery_operation(1);
+    decoded_recovery(
+        shard_id,
+        crate::catalog::codec::RecoveryControl::operational(
+            shard_id,
+            crate::catalog::codec::PHASE_FENCING,
+            *operation.as_bytes(),
+        )
+        .expect("fencing recovery record"),
+    )
+}
+
+/// A structurally valid completed recovery pointer retaining `current`'s
+/// committed descriptor, exactly as D04 publishes after recovery.
+fn recovered_pointer(current: &PublicationPointer, source: u64) -> PublicationPointer {
+    let operation = recovery_operation(source);
+    let recovering = changed(current.begin_recovery(
+        current.revision(),
+        current.shard(),
+        recovery(source),
+        operation,
+    ));
+    changed(recovering.finish_recovery(recovering.revision(), current.shard(), operation))
 }
 
 fn generation(value: u64) -> CommittedGenerationId {
@@ -413,7 +478,7 @@ struct ProofState {
     schema_version: SchemaVersion,
     schema_sha: [u8; 32],
     routing: RoutingTopology,
-    recovery_open: bool,
+    recovery: Option<RecoveryDomain>,
     enrollment_current: bool,
     fail: bool,
     observations: u64,
@@ -432,8 +497,8 @@ struct ObservationPause {
 }
 
 impl NativeProof {
-    fn set_recovery_open(&self, open: bool) {
-        self.state.lock().unwrap().recovery_open = open;
+    fn set_recovery(&self, recovery: Option<RecoveryDomain>) {
+        self.state.lock().unwrap().recovery = recovery;
     }
 
     fn set_enrollment_current(&self, current: bool) {
@@ -499,7 +564,7 @@ impl NativeProof {
             state.schema_version,
             state.schema_sha,
             state.routing,
-            state.recovery_open,
+            state.recovery,
             state.enrollment_current,
         ))
     }
@@ -740,7 +805,7 @@ impl World {
                 schema_version: SchemaVersion::INITIAL,
                 schema_sha: sha,
                 routing: RoutingTopology::new(2).unwrap(),
-                recovery_open: true,
+                recovery: initial_recovery(shard_id),
                 enrollment_current: true,
                 fail: false,
                 observations: 0,
@@ -1103,7 +1168,7 @@ async fn reader_n1_empty_missing_malformed_wrong_shard_recovering_and_committed(
 
     // Closed recovery gate is unavailable, never Empty.
     let recovering = World::new("n1-recovering", 0, false, 4).await;
-    recovering.proof.set_recovery_open(false);
+    recovering.proof.set_recovery(None);
     assert_eq!(
         recovering
             .lifecycle
@@ -1387,7 +1452,7 @@ async fn reader_n4_owner_revision_reuse_divergence_and_proof_fences() {
     // A closed recovery gate and lost enrolment fence new pins while the old pin
     // keeps its original immutable data.
     world.set_pointer(&owner_only);
-    world.proof.set_recovery_open(false);
+    world.proof.set_recovery(closed_recovery(shard(0)));
     assert_eq!(
         world.lifecycle.pin(assignment(0)).await.unwrap_err(),
         ReaderError::Recovering
@@ -1396,7 +1461,7 @@ async fn reader_n4_owner_revision_reuse_divergence_and_proof_fences() {
         query(old_pin.snapshot().unwrap(), "alpha"),
         vec!["a".to_owned()]
     );
-    world.proof.set_recovery_open(true);
+    world.proof.set_recovery(initial_recovery(shard(0)));
     world.proof.set_enrollment_current(false);
     assert_eq!(
         world.lifecycle.pin(assignment(0)).await.unwrap_err(),
@@ -1417,6 +1482,173 @@ async fn reader_n4_owner_revision_reuse_divergence_and_proof_fences() {
         ReaderError::Proof(ProofFailure::NotDesired)
     );
     drop(old_pin);
+}
+
+// ---------------------------------------------------------------------------
+// N4b — typed recovery generation/operation agreement.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn reader_n4b_typed_recovery_domain_generation_and_operation_agreement() {
+    let world = World::new("n4b", 0, true, 4).await;
+    assert_eq!(
+        world.lifecycle.reconcile(assignment(0)).await.unwrap(),
+        ReaderObservation::Ready
+    );
+    let old_pin = world.lifecycle.pin(assignment(0)).await.unwrap();
+    let opens = world.lifecycle.core_opens();
+    let data_gets = world.store.data_gets();
+
+    let initial = world.pointer(0);
+    let generation_two = recovered_pointer(&initial, 1);
+    assert_eq!(
+        generation_two.state(),
+        crate::publication::PointerState::Normal
+    );
+    assert_eq!(generation_two.recovery_generation(), recovery(2));
+    assert_eq!(
+        generation_two.recovery_operation(),
+        Some(recovery_operation(1))
+    );
+    assert_eq!(generation_two.committed(), initial.committed());
+
+    // A legitimately reopened generation-two gate and QPUB match: the retained
+    // committed descriptor is reused without a Core open or data download.
+    world.set_pointer(&generation_two);
+    world.proof.set_recovery(completed_recovery(shard(0), 1));
+    assert_eq!(
+        world.lifecycle.reconcile(assignment(0)).await.unwrap(),
+        ReaderObservation::Ready
+    );
+    assert_eq!(
+        world.lifecycle.core_opens(),
+        opens,
+        "no additional Core open"
+    );
+    assert_eq!(world.store.data_gets(), data_gets, "no data download");
+    let reopened_pin = world.lifecycle.pin(assignment(0)).await.unwrap();
+    assert_eq!(
+        query(reopened_pin.snapshot().unwrap(), "alpha"),
+        vec!["a".to_owned()]
+    );
+
+    // Only the gate changes: the initial generation-one NORMAL record is valid
+    // but disagrees with the generation-two QPUB. Both existing-reader reuse and
+    // a fresh pin refuse without a false Ready/Empty or extra physical work.
+    world.proof.set_recovery(initial_recovery(shard(0)));
+    assert_eq!(
+        world.lifecycle.reconcile(assignment(0)).await.unwrap_err(),
+        ReaderError::Recovering
+    );
+    assert_eq!(
+        world.lifecycle.pin(assignment(0)).await.unwrap_err(),
+        ReaderError::Recovering
+    );
+    assert_eq!(world.lifecycle.core_opens(), opens);
+    assert_eq!(world.store.data_gets(), data_gets);
+    assert_ne!(
+        world.lifecycle.status(assignment(0)).observation,
+        ReaderObservation::Ready
+    );
+    assert_ne!(
+        world.lifecycle.status(assignment(0)).observation,
+        ReaderObservation::Empty
+    );
+    assert_eq!(
+        query(old_pin.snapshot().unwrap(), "alpha"),
+        vec!["a".to_owned()]
+    );
+    assert_eq!(
+        query(reopened_pin.snapshot().unwrap(), "alpha"),
+        vec!["a".to_owned()]
+    );
+
+    // Restoring exact agreement restores readiness without new physical work.
+    world.proof.set_recovery(completed_recovery(shard(0), 1));
+    assert_eq!(
+        world.lifecycle.reconcile(assignment(0)).await.unwrap(),
+        ReaderObservation::Ready
+    );
+    assert_eq!(world.lifecycle.core_opens(), opens);
+    assert_eq!(world.store.data_gets(), data_gets);
+
+    // The reverse disagreement is also refused: a completed later gate cannot
+    // approve an earlier generation-one QPUB.
+    world.set_pointer(&initial);
+    assert_eq!(
+        world.lifecycle.reconcile(assignment(0)).await.unwrap_err(),
+        ReaderError::Recovering
+    );
+    assert_eq!(world.lifecycle.core_opens(), opens);
+
+    // A later completed generation with the same descriptor is likewise reused.
+    world.set_pointer(&generation_two);
+    let generation_three = recovered_pointer(&generation_two, 2);
+    world.set_pointer(&generation_three);
+    world.proof.set_recovery(completed_recovery(shard(0), 2));
+    assert_eq!(
+        world.lifecycle.reconcile(assignment(0)).await.unwrap(),
+        ReaderObservation::Ready
+    );
+    assert_eq!(world.lifecycle.core_opens(), opens);
+    assert_eq!(world.store.data_gets(), data_gets);
+    let later_pin = world.lifecycle.pin(assignment(0)).await.unwrap();
+    assert_eq!(
+        query(later_pin.snapshot().unwrap(), "alpha"),
+        vec!["a".to_owned()]
+    );
+
+    // A generation-two pointer still disagrees with the generation-three gate.
+    world.set_pointer(&generation_two);
+    assert_eq!(
+        world.lifecycle.reconcile(assignment(0)).await.unwrap_err(),
+        ReaderError::Recovering
+    );
+    assert_eq!(world.lifecycle.core_opens(), opens);
+
+    drop(later_pin);
+    drop(reopened_pin);
+    drop(old_pin);
+}
+
+#[test]
+fn reader_n4b_recovery_domain_rejects_invalid_control_values() {
+    let shard_id = shard(0);
+    let initial = crate::catalog::codec::RecoveryControl::initial(shard_id);
+    assert!(RecoveryDomain::from_control(shard_id, &initial).is_some());
+    assert!(
+        RecoveryDomain::from_control(shard(1), &initial).is_none(),
+        "a gate for another shard never opens this shard's domain"
+    );
+
+    let mut later_without_operation = initial.clone();
+    later_without_operation.effective_generation = 2;
+    assert!(RecoveryDomain::from_control(shard_id, &later_without_operation).is_none());
+
+    let mut closed = initial.clone();
+    closed.phase = crate::catalog::codec::PHASE_FENCING;
+    assert!(RecoveryDomain::from_control(shard_id, &closed).is_none());
+
+    let mut invalid_operation = initial.clone();
+    invalid_operation.effective_generation = 2;
+    invalid_operation.operation = Some([0; 16]);
+    assert!(RecoveryDomain::from_control(shard_id, &invalid_operation).is_none());
+
+    let mut wrong_target = initial;
+    wrong_target.effective_generation = 2;
+    wrong_target.operation = Some(*recovery_operation(2).as_bytes());
+    assert!(RecoveryDomain::from_control(shard_id, &wrong_target).is_none());
+
+    // The canonical codec rejects the same malformed operation pair before a
+    // decoded control can ever reach the reader.
+    assert!(
+        crate::catalog::codec::RecoveryControl::operational(
+            shard_id,
+            crate::catalog::codec::PHASE_NORMAL,
+            [0; 16],
+        )
+        .is_err()
+    );
 }
 
 // ---------------------------------------------------------------------------

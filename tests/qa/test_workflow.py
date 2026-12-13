@@ -515,6 +515,8 @@ class StandardWorkflowContractTests(unittest.TestCase):
             "reader_real_r07_provisioning_refuses_then_first_commit_opens",
             "reader_real_r08_completed_proof_survives_agent_lock_but_not_lease_loss",
             "reader_real_r09_foreign_desire_cannot_fence_local_reader",
+            "reader_real_r10_reopened_recovery_gate_reuses_reader_and_document",
+            "reader_real_r11_valid_stale_gate_cannot_approve_generation_two_qpub",
         ):
             self.assertIn(name, rustfs_runner)
             self.assertIn(name, reader_source)
@@ -1545,6 +1547,8 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
             "reader_real_r07_provisioning_refuses_then_first_commit_opens",
             "reader_real_r08_completed_proof_survives_agent_lock_but_not_lease_loss",
             "reader_real_r09_foreign_desire_cannot_fence_local_reader",
+            "reader_real_r10_reopened_recovery_gate_reuses_reader_and_document",
+            "reader_real_r11_valid_stale_gate_cannot_approve_generation_two_qpub",
         )
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
@@ -1669,8 +1673,8 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
             self.assertFalse(any("reader_real_" in call and "--list" not in call
                 for call in log.read_text(encoding="utf-8").splitlines()))
 
-            # Smoke executes R01, the R05b two-slot witness and all new
-            # witnesses by exact name, serially.
+            # Smoke executes R01, the R05b two-slot witness and the new
+            # R07-R11 witnesses by exact name, serially.
             env.pop("QA_DUPLICATE_READER_CASE", None)
             log = root / "cargo-smoke.log"
             env["QA_CARGO_LOG"] = str(log)
@@ -1681,7 +1685,7 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
             self.assertEqual(result.returncode, 0, result.stderr)
             smoke_runs = [call for call in log.read_text(encoding="utf-8").splitlines()
                 if "reader_real_" in call and "--list" not in call]
-            smoke_names = (reader_tests[0], reader_tests[5], *reader_tests[-3:])
+            smoke_names = (reader_tests[0], reader_tests[5], *reader_tests[7:])
             self.assertEqual(len(smoke_runs), len(smoke_names))
             for name, call in zip(smoke_names, smoke_runs):
                 self.assertIn(f"--exact local::reader_real::{name}", call)
