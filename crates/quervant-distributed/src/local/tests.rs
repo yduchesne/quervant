@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures::FutureExt;
+
 use crate::catalog::{CatalogVersion, ClusterId, IndexId, RoutingTopology, SchemaVersion};
 use crate::control::{
     Advertisement, AssignmentRevision, FailureDomain, ManagedIndexView, NodeCapacity, NodeView,
@@ -952,38 +954,54 @@ async fn t03_proof_boundaries_never_activate_and_clean_only_owned_attempts() {
     assert_eq!(rejected.outcome, Some(OperationOutcome::ProofRejected));
     assert_eq!(rejected.pins, 1);
 
-    // Only the owned attempt is cleaned; the unrelated active pin and its full
-    // charge remain.
-    assert_eq!(owner.operation(writer_id).unwrap().phase, Phase::Active);
+    // An observed lease expiry at the final commitment is node-wide loss: the
+    // unrelated writer is fenced too, and both charges stay retained until
+    // settlement, the last pin and one verified cleanup each.
+    assert!(owner.snapshot().admission_closed);
+    let fenced_writer = owner.operation(writer_id).unwrap();
+    assert_eq!(fenced_writer.phase, Phase::Retiring);
+    assert_eq!(fenced_writer.outcome, Some(OperationOutcome::ProofRejected));
     assert_eq!(owner.snapshot().held.memory_mib(), writer_charge + 1024);
+    assert_eq!(writer_log.cleanups.load(Ordering::SeqCst), 0);
     drop(reader_pin);
     assert!(owner.operation(id).is_none());
     assert_eq!(reader_log.cleanups.load(Ordering::SeqCst), 1);
     assert_eq!(owner.snapshot().held.memory_mib(), writer_charge);
+    assert!(
+        owner.operation(writer_id).is_some(),
+        "the fenced writer charge is retained until its own cleanup"
+    );
+    drop(writer_pin);
+    assert!(owner.operation(writer_id).is_none());
+    assert_eq!(writer_log.cleanups.load(Ordering::SeqCst), 1);
+    assert_idle(&owner);
+    // A fenced owner cannot reopen; a fresh owner is required.
+    assert_eq!(
+        owner.admit_operation(world.reader).unwrap_err(),
+        LocalError::AdmissionClosed
+    );
 
     // A proof source failure at completion is likewise a refusal, never a
     // positive readiness claim.
-    world.proof.set_lease(Some(world.lease));
+    let failed_world = self::world();
+    let failed_owner = failed_world.owner();
     let failed_log = Arc::new(TaskLog::default());
-    let failed_id = admitted(&owner, world.reader);
+    admitted(&failed_owner, failed_world.reader);
     let parked = parked_work(&failed_log, OpenOutcome::Opened);
-    let (id, release, _task_log) = parked.start(&owner).await;
-    assert_eq!(id, failed_id);
-    let failed_pin = owner.pin(id).unwrap();
-    world.proof.set_fail(true);
+    let (id, release, _task_log) = parked.start(&failed_owner).await;
+    let failed_pin = failed_owner.pin(id).unwrap();
+    failed_world.proof.set_fail(true);
     release.send(()).unwrap();
-    owner.wait_settled(id).await.unwrap();
-    assert_eq!(
-        owner.operation(id).unwrap().outcome,
-        Some(OperationOutcome::ProofRejected)
-    );
+    failed_owner.wait_settled(id).await.unwrap();
+    let failed = failed_owner.operation(id).unwrap();
+    assert_eq!(failed.phase, Phase::Retiring);
+    assert_eq!(failed.outcome, Some(OperationOutcome::ProofRejected));
+    assert!(failed_owner.snapshot().admission_closed);
+    assert_eq!(failed_owner.snapshot().held.memory_mib(), 1024);
+    assert_eq!(failed_log.cleanups.load(Ordering::SeqCst), 0);
     drop(failed_pin);
-    assert!(owner.operation(id).is_none());
-    world.proof.set_fail(false);
-
-    drop(writer_pin);
-    owner.retire(writer_id).unwrap();
-    assert_idle(&owner);
+    assert!(failed_owner.operation(id).is_none());
+    assert_eq!(failed_log.cleanups.load(Ordering::SeqCst), 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -2520,7 +2538,9 @@ async fn n01_incarnation_rollover_refuses_the_old_assignment_everywhere() {
     let world = world();
 
     // A coherent new live/durable incarnation with the old desired assignment
-    // and old (still fresh) lease is not admissible.
+    // and old (still fresh) lease is not admissible. No lifetime was accepted
+    // and no record is owned, so this is a plain refusal that leaves admission
+    // open for a fresh valid observation.
     advertise_incarnation(&world, inc(2));
     let owner = world.owner();
     assert_eq!(
@@ -2532,6 +2552,7 @@ async fn n01_incarnation_rollover_refuses_the_old_assignment_everywhere() {
     assert_eq!(snapshot.queued, 0);
     assert_eq!(snapshot.tasks_started, 0);
     assert_eq!(snapshot.charge_scans, 0);
+    assert!(!snapshot.admission_closed);
 
     // Positive control: restoring only the disputed membership identity admits.
     advertise_incarnation(&world, inc(1));
@@ -2539,64 +2560,76 @@ async fn n01_incarnation_rollover_refuses_the_old_assignment_everywhere() {
     owner.cancel(queued).unwrap();
     assert_idle(&owner);
 
-    // The same stale identity is refused at queued dispatch and the queued
-    // attempt is discarded without a task or charge scan.
-    admitted(&owner, world.reader);
-    advertise_incarnation(&world, inc(2));
+    // The same stale identity observed at queued dispatch is node-wide loss: the
+    // queued attempt is discarded, no task starts and this owner is fenced.
+    let dispatch_world = self::world();
+    let dispatch_owner = dispatch_world.owner();
+    admitted(&dispatch_owner, dispatch_world.reader);
+    advertise_incarnation(&dispatch_world, inc(2));
     let dispatch_log = Arc::new(TaskLog::default());
     assert_eq!(
-        owner
+        dispatch_owner
             .dispatch_next(immediate_work(&dispatch_log, OpenOutcome::Opened))
             .unwrap_err(),
         LocalError::Unproven(ProofFailure::IncarnationChanged)
     );
-    let snapshot = owner.snapshot();
+    let snapshot = dispatch_owner.snapshot();
     assert_eq!(snapshot.records, 0);
     assert_eq!(snapshot.tasks_started, 0);
     assert_eq!(snapshot.charge_scans, 0);
+    assert!(
+        snapshot.admission_closed,
+        "observed rollover closes admission"
+    );
     assert_eq!(dispatch_log.started.load(Ordering::SeqCst), 0);
 
     // A parked opening cannot install after the coherent rollover, and its
     // charge remains until verified cleanup.
-    advertise_incarnation(&world, inc(1));
+    let install_world = self::world();
+    let install_owner = install_world.owner();
     let install_log = Arc::new(TaskLog::default());
-    let id = admitted(&owner, world.reader);
+    admitted(&install_owner, install_world.reader);
     let parked = parked_work(&install_log, OpenOutcome::Opened);
-    let (opening, release, _) = parked.start(&owner).await;
-    assert_eq!(opening, id);
-    let pin = owner.pin(id).unwrap();
-    advertise_incarnation(&world, inc(2));
+    let (opening, release, _) = parked.start(&install_owner).await;
+    let pin = install_owner.pin(opening).unwrap();
+    advertise_incarnation(&install_world, inc(2));
     release.send(()).unwrap();
-    owner.wait_settled(id).await.unwrap();
-    let rejected = owner.operation(id).unwrap();
+    install_owner.wait_settled(opening).await.unwrap();
+    let rejected = install_owner.operation(opening).unwrap();
     assert_eq!(rejected.phase, Phase::Retiring);
     assert_eq!(rejected.outcome, Some(OperationOutcome::ProofRejected));
+    assert!(install_owner.snapshot().admission_closed);
     assert_eq!(install_log.cleanups.load(Ordering::SeqCst), 0);
-    assert_eq!(owner.snapshot().held.memory_mib(), 1024);
+    assert_eq!(install_owner.snapshot().held.memory_mib(), 1024);
     drop(pin);
-    assert!(owner.operation(id).is_none());
+    assert!(install_owner.operation(opening).is_none());
     assert_eq!(install_log.cleanups.load(Ordering::SeqCst), 1);
-    assert_eq!(owner.snapshot().released, 1);
+    assert_eq!(install_owner.snapshot().released, 1);
 
     // Reconciliation observes one snapshot, retires the old active record and
     // closes this owner's lifetime.
-    advertise_incarnation(&world, inc(1));
-    admitted(&owner, world.reader);
+    let reconcile_world = self::world();
+    let reconcile_owner = reconcile_world.owner();
+    admitted(&reconcile_owner, reconcile_world.reader);
     let reconcile_log = Arc::new(TaskLog::default());
-    let active = run_immediate(&owner, &reconcile_log, OpenOutcome::Opened).await;
-    assert_eq!(owner.operation(active).unwrap().phase, Phase::Active);
-    let active_pin = owner.pin(active).unwrap();
-    advertise_incarnation(&world, inc(2));
-    let report = owner.reconcile();
+    let active = run_immediate(&reconcile_owner, &reconcile_log, OpenOutcome::Opened).await;
+    assert_eq!(
+        reconcile_owner.operation(active).unwrap().phase,
+        Phase::Active
+    );
+    let active_pin = reconcile_owner.pin(active).unwrap();
+    advertise_incarnation(&reconcile_world, inc(2));
+    let report = reconcile_owner.reconcile();
     assert!(report.admission_closed);
     assert_eq!(report.cancelled, 1);
     assert!(!report.cleanup_pending);
-    let retired = owner.operation(active).unwrap();
+    let retired = reconcile_owner.operation(active).unwrap();
     assert_eq!(retired.phase, Phase::Retiring);
-    assert_eq!(owner.snapshot().held.memory_mib(), 1024);
+    assert_eq!(retired.outcome, Some(OperationOutcome::ProofRejected));
+    assert_eq!(reconcile_owner.snapshot().held.memory_mib(), 1024);
     assert_eq!(reconcile_log.cleanups.load(Ordering::SeqCst), 0);
     drop(active_pin);
-    assert!(owner.operation(active).is_none());
+    assert!(reconcile_owner.operation(active).is_none());
     assert_eq!(reconcile_log.cleanups.load(Ordering::SeqCst), 1);
 
     // A coherent rollover observed at a new admission closes the owner's
@@ -2615,6 +2648,11 @@ async fn n01_incarnation_rollover_refuses_the_old_assignment_everywhere() {
     );
     let lifetime_state = lifetime_owner.operation(lifetime_active).unwrap();
     assert_eq!(lifetime_state.phase, Phase::Retiring);
+    assert_eq!(
+        lifetime_state.outcome,
+        Some(OperationOutcome::ProofRejected),
+        "the accepted lifetime cannot be replaced in place"
+    );
     assert_eq!(lifetime_owner.snapshot().held.memory_mib(), 1024);
     assert_eq!(lifetime_log.cleanups.load(Ordering::SeqCst), 0);
     drop(lifetime_pin);
@@ -2626,11 +2664,12 @@ async fn n01_incarnation_rollover_refuses_the_old_assignment_everywhere() {
         AdmitOutcome::Coalesced(_) => panic!("fresh owner must allocate the first generation"),
     }
 
-    // This owner lifetime is closed: the new incarnation requires a fresh owner.
+    // A fenced owner cannot reopen for the new incarnation: a fresh owner is
+    // required, and its first generation is monotone from zero.
     rollover_incarnation(&world, inc(2));
     let new_reader = reincarnate(world.reader, inc(2));
     assert_eq!(
-        owner.admit_operation(new_reader).unwrap_err(),
+        dispatch_owner.admit_operation(new_reader).unwrap_err(),
         LocalError::AdmissionClosed
     );
     let fresh_owner = world.owner();
@@ -2670,12 +2709,25 @@ async fn n02_replay_requires_open_admission_and_an_eligible_record() {
     );
 
     // A stale proof is a typed refusal even while the eligible record exists.
+    // Exact desired loss retires only that record; the node's proof is healthy,
+    // so admission stays open and one owned cleanup releases the charge.
     world.proof.set_desired(Vec::new());
+    let before_exact = owner.snapshot();
     assert_eq!(
         owner.admit_operation(world.reader).unwrap_err(),
         LocalError::Unproven(ProofFailure::NotDesired)
     );
-    assert_eq!(owner.operation(active).unwrap().phase, Phase::Active);
+    assert!(
+        owner.operation(active).is_none(),
+        "the exact record was retired and released"
+    );
+    assert_eq!(log.cleanups.load(Ordering::SeqCst), 1);
+    assert_eq!(owner.snapshot().released, before_exact.released + 1);
+    assert!(
+        !owner.snapshot().admission_closed,
+        "exact loss is not node loss"
+    );
+    assert!(!owner.snapshot().cleanup_pending);
     world.proof.set_desired(vec![
         world.reader,
         world.reader_b,
@@ -3311,7 +3363,9 @@ async fn n07_get_credit_wait_does_not_hold_a_provider_permit() {
 
 async fn assert_new_acquisition_requires_fresh_proof(
     mutate: impl Fn(&World),
+    restore: impl Fn(&World),
     expected: ProofFailure,
+    node_wide: bool,
 ) {
     let world = world();
     let owner = world.owner();
@@ -3320,33 +3374,93 @@ async fn assert_new_acquisition_requires_fresh_proof(
     let id = run_immediate(&owner, &log, OpenOutcome::Opened).await;
 
     // Positive control: an active handle may take a pin and an explicit scope
-    // while its proof is exact and current.
+    // while its proof is exact and current, and that scope reaches the provider.
     let control_pin = owner.pin(id).unwrap();
-    let _control_scope = owner.store_scope(id).unwrap();
+    let control_scope = owner.store_scope(id).unwrap();
     drop(control_pin);
+    let control_store = RecordingStore::new(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
+    assert!(
+        control_scope
+            .wrap(Arc::clone(&control_store))
+            .head(&key("n8/control"))
+            .await
+            .is_ok()
+    );
+    assert_eq!(control_store.entered(), 1);
 
+    // One retained pin keeps the fenced record and its charge observable.
+    let pin = owner.pin(id).unwrap();
     mutate(&world);
     let before = owner.snapshot();
+    // The first observed refusal keeps the caller's original typed reason and
+    // fences the owned record before it returns.
     assert_eq!(
         owner.pin(id).unwrap_err(),
         LocalError::Unproven(expected),
         "a new pin must require fresh proof"
     );
+    let fenced = owner
+        .operation(id)
+        .expect("the retained pin keeps the fenced record");
     assert_eq!(
-        owner.store_scope(id).unwrap_err(),
-        LocalError::Unproven(expected),
-        "a new explicit scope must require fresh proof"
+        fenced.phase,
+        Phase::Retiring,
+        "observed loss fences the record"
+    );
+    assert_eq!(fenced.outcome, Some(OperationOutcome::ProofRejected));
+    assert_eq!(fenced.pins, 1);
+    // A later attempt returns the established closed/retiring type.
+    let later = owner.store_scope(id).unwrap_err();
+    assert!(
+        matches!(later, LocalError::Cancelled(fenced_id) if fenced_id == id)
+            || later == LocalError::AdmissionClosed,
+        "a fenced record refuses a new scope: {later:?}"
     );
     let after = owner.snapshot();
     assert_eq!(after.pins, before.pins, "no pin was added");
     assert_eq!(after.records, before.records, "no record was added");
     assert_eq!(after.tasks_started, before.tasks_started, "no task started");
     assert_eq!(after.held, before.held, "no charge was added");
-    assert_eq!(owner.operation(id).unwrap().phase, Phase::Active);
-
-    owner.cancel(id).unwrap();
+    assert_eq!(
+        after.admission_closed, node_wide,
+        "only node-wide loss closes admission"
+    );
+    // The scope issued under valid proof can no longer dispatch.
+    let fenced_store = RecordingStore::new(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
+    assert!(matches!(
+        control_scope
+            .wrap(Arc::clone(&fenced_store))
+            .head(&key("n8/fenced"))
+            .await,
+        Err(ObjectStoreError::Cancelled)
+    ));
+    assert_eq!(fenced_store.entered(), 0);
+    // The retained charge survives until the pin and one verified cleanup.
+    assert_eq!(owner.snapshot().held.memory_mib(), 1024);
+    assert_eq!(log.cleanups.load(Ordering::SeqCst), 0);
+    drop(pin);
     assert!(owner.operation(id).is_none());
     assert_eq!(log.cleanups.load(Ordering::SeqCst), 1);
+    assert_eq!(owner.snapshot().released, 1);
+
+    // Node-wide loss requires a fresh owner; exact loss leaves this one open.
+    restore(&world);
+    if node_wide {
+        assert_eq!(
+            owner.admit_operation(world.reader_b).unwrap_err(),
+            LocalError::AdmissionClosed
+        );
+        let fresh = world.owner();
+        assert!(matches!(
+            fresh.admit_operation(world.reader_b),
+            Ok(AdmitOutcome::Admitted(_))
+        ));
+    } else {
+        assert!(matches!(
+            owner.admit_operation(world.reader_b),
+            Ok(AdmitOutcome::Admitted(_))
+        ));
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -3429,14 +3543,28 @@ async fn n08_new_acquisitions_require_open_admission_and_current_proof() {
 
     // Every single-source proof failure refuses a new pin and scope before
     // reconciliation, each paired with the valid active control above.
+    // Exact desired removal retires only this record and leaves admission open.
     assert_new_acquisition_requires_fresh_proof(
         |world| world.proof.set_desired(Vec::new()),
+        |world| {
+            world.proof.set_desired(vec![
+                world.reader,
+                world.reader_b,
+                world.reader_c,
+                world.reader_d,
+                world.writer,
+            ]);
+        },
         ProofFailure::NotDesired,
+        false,
     )
     .await;
+    // Every node-wide loss source fences the record and closes admission.
     assert_new_acquisition_requires_fresh_proof(
         |world| advertise_incarnation(world, inc(2)),
+        |world| advertise_incarnation(world, inc(1)),
         ProofFailure::IncarnationChanged,
+        true,
     )
     .await;
     assert_new_acquisition_requires_fresh_proof(
@@ -3447,12 +3575,16 @@ async fn n08_new_acquisitions_require_open_admission_and_current_proof() {
                 Instant::now() - Duration::from_secs(1),
             )));
         },
+        |world| world.proof.set_lease(Some(world.lease)),
         ProofFailure::LeaseExpired,
+        true,
     )
     .await;
     assert_new_acquisition_requires_fresh_proof(
         |world| world.proof.set_fail(true),
+        |world| world.proof.set_fail(false),
         ProofFailure::SourceUnavailable,
+        true,
     )
     .await;
 
@@ -3885,21 +4017,26 @@ async fn n08d_lease_expiring_during_observation_never_authorizes_new_state() {
         .proof
         .set_observe_delay(Some(Duration::from_millis(150)));
     let before = owner.snapshot();
+    // The first acquisition observes the expiry at its final commitment. That is
+    // node-wide loss: the record is fenced and released by its one owned cleanup.
     assert_eq!(
         owner.pin(id).unwrap_err(),
         LocalError::Unproven(ProofFailure::LeaseExpired)
     );
+    assert!(owner.operation(id).is_none());
+    assert_eq!(log.cleanups.load(Ordering::SeqCst), 1);
+    assert!(owner.snapshot().admission_closed);
+    assert_eq!(owner.snapshot().records, before.records - 1);
+    assert_eq!(owner.snapshot().pins, before.pins);
     assert_eq!(
         owner.store_scope(id).unwrap_err(),
-        LocalError::Unproven(ProofFailure::LeaseExpired)
+        LocalError::UnknownOperation
     );
-    assert_eq!(owner.snapshot().pins, before.pins);
-    assert_eq!(owner.snapshot().records, before.records);
     world.proof.set_observe_delay(None);
-    owner.retire(id).unwrap();
-    assert_eq!(log.cleanups.load(Ordering::SeqCst), 1);
 
-    // A queued admission refuses at the final admission transition.
+    // A queued admission refuses at the final admission transition. No
+    // lifetime was accepted and no record is owned, so this refusal leaves the
+    // owner open for a fresh valid observation.
     let admit_world = self::world();
     let admit_owner = admit_world.owner();
     admit_world.proof.set_lease(Some(LocalLeaseProof::fixture(
@@ -3915,6 +4052,7 @@ async fn n08d_lease_expiring_during_observation_never_authorizes_new_state() {
         LocalError::Unproven(ProofFailure::LeaseExpired)
     );
     assert_idle(&admit_owner);
+    assert!(!admit_owner.snapshot().admission_closed);
 
     // Queued dispatch refuses at the final dispatch transition without a task.
     let dispatch_world = self::world();
@@ -3940,6 +4078,10 @@ async fn n08d_lease_expiring_during_observation_never_authorizes_new_state() {
     assert_eq!(dispatch_log.started.load(Ordering::SeqCst), 0);
     assert_eq!(dispatch_owner.snapshot().records, 0);
     assert_eq!(dispatch_owner.snapshot().tasks_started, 0);
+    assert!(
+        dispatch_owner.snapshot().admission_closed,
+        "a bound owner cannot reopen after observed loss"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -4055,4 +4197,851 @@ async fn n09c_contended_get_resumes_its_credit_wait_without_dispatch() {
     assert!(second.await.unwrap().is_ok());
     assert_eq!(inner.entry(CallMethod::Get), 2);
     assert_eq!(inner.get_bytes(), 16 * MIB);
+}
+
+// ---------------------------------------------------------------------------
+// F1 (review-3:F1): an observed loss of the bound node's proof, or of one exact
+// owned assignment, is a lifecycle fence and not a bare refusal. Previously an
+// acquisition returned the proof error while the record stayed live, so an
+// already issued scope could still dispatch after known proof loss.
+// ---------------------------------------------------------------------------
+
+/// The proof entry point that observes the loss.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LossEntry {
+    Pin,
+    Scope,
+    Replay,
+    QueuedDispatch,
+    Settlement,
+}
+
+/// One node-wide loss source, its repair and its first typed refusal.
+type LossCase = (&'static str, fn(&World), fn(&World), ProofFailure);
+
+/// The loss sources that invalidate the bound node's whole proof.
+fn node_loss_cases() -> Vec<LossCase> {
+    fn source(world: &World) {
+        world.proof.set_fail(true);
+    }
+    fn source_restore(world: &World) {
+        world.proof.set_fail(false);
+    }
+    fn lease_missing(world: &World) {
+        world.proof.set_lease(None);
+    }
+    fn lease_restore(world: &World) {
+        world.proof.set_lease(Some(world.lease));
+    }
+    fn lease_expired(world: &World) {
+        world.proof.set_lease(Some(LocalLeaseProof::fixture(
+            world.node,
+            world.incarnation,
+            Instant::now() - Duration::from_secs(1),
+        )));
+    }
+    fn lease_foreign(world: &World) {
+        world.proof.set_lease(Some(LocalLeaseProof::fixture(
+            nid(2),
+            world.incarnation,
+            Instant::now() + Duration::from_secs(60),
+        )));
+    }
+    fn profile_lost(world: &World) {
+        let other = NodeProfile::new(
+            world.node,
+            FailureDomain::new(1).unwrap(),
+            RoleMask::BOTH,
+            NodeCapacity::new(4, 2, 2, 2048, 4096).unwrap(),
+        )
+        .unwrap();
+        let mut view = (*world.view).clone();
+        view.nodes = vec![live_node(other, world.incarnation)];
+        world.proof.set_view(Arc::new(view));
+    }
+    fn status_lost(world: &World) {
+        let mut view = (*world.view).clone();
+        view.nodes[0].status = NodeStatus::Draining;
+        world.proof.set_view(Arc::new(view));
+    }
+    fn view_restore(world: &World) {
+        world.proof.set_view(Arc::clone(&world.view));
+    }
+    vec![
+        (
+            "source",
+            source as fn(&World),
+            source_restore as fn(&World),
+            ProofFailure::SourceUnavailable,
+        ),
+        (
+            "lease-missing",
+            lease_missing,
+            lease_restore,
+            ProofFailure::LeaseMissing,
+        ),
+        (
+            "lease-expired",
+            lease_expired,
+            lease_restore,
+            ProofFailure::LeaseExpired,
+        ),
+        (
+            "lease-foreign",
+            lease_foreign,
+            lease_restore,
+            ProofFailure::LeaseMismatch,
+        ),
+        (
+            "profile",
+            profile_lost,
+            view_restore,
+            ProofFailure::ProfileMismatch,
+        ),
+        (
+            "status",
+            status_lost,
+            view_restore,
+            ProofFailure::NodeNotLive,
+        ),
+        (
+            "incarnation",
+            |world| advertise_incarnation(world, inc(2)),
+            |world| advertise_incarnation(world, inc(1)),
+            ProofFailure::IncarnationChanged,
+        ),
+    ]
+}
+
+/// Establish two owned records (one pinned, one with an unsettled task), a
+/// queued attempt and two already issued scopes, then observe one node-wide
+/// proof loss through the requested entry point.
+async fn assert_node_loss_fences(
+    mutate: impl Fn(&World),
+    restore: impl Fn(&World),
+    expected: ProofFailure,
+    entry: LossEntry,
+) {
+    let world = world();
+    let owner = world.owner();
+    admitted(&owner, world.reader);
+    let pinned_log = Arc::new(TaskLog::default());
+    let pinned = run_immediate(&owner, &pinned_log, OpenOutcome::Opened).await;
+    let pinned_pin = owner.pin(pinned).unwrap();
+    admitted(&owner, world.reader_b);
+    let opening_log = Arc::new(TaskLog::default());
+    let parked = parked_work(&opening_log, OpenOutcome::Opened);
+    let (opening, release, _) = parked.start(&owner).await;
+    let mut release = Some(release);
+    let queued = admitted(&owner, world.reader_c);
+    let pinned_scope = owner.store_scope(pinned).unwrap();
+    let opening_scope = owner.store_scope(opening).unwrap();
+
+    // Positive control: both issued scopes reach the real provider first.
+    let before_store = RecordingStore::new(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
+    let before_wrapped = pinned_scope.wrap(Arc::clone(&before_store));
+    assert!(before_wrapped.head(&key("f1/before")).await.is_ok());
+    assert_eq!(before_store.entered(), 1);
+    let opening_store = RecordingStore::new(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
+    assert!(
+        opening_scope
+            .wrap(Arc::clone(&opening_store))
+            .head(&key("f1/opening"))
+            .await
+            .is_ok()
+    );
+    assert_eq!(opening_store.entered(), 1);
+    let charge_before = owner.snapshot().held.memory_mib();
+    assert_eq!(charge_before, 2048, "two reader charges retained");
+    let tasks_before = owner.snapshot().tasks_started;
+
+    mutate(&world);
+    let dispatch_log = Arc::new(TaskLog::default());
+    match entry {
+        LossEntry::Pin => assert_eq!(
+            owner.pin(pinned).unwrap_err(),
+            LocalError::Unproven(expected),
+            "the first caller keeps its typed reason"
+        ),
+        LossEntry::Scope => assert_eq!(
+            owner.store_scope(opening).unwrap_err(),
+            LocalError::Unproven(expected),
+            "the first caller keeps its typed reason"
+        ),
+        LossEntry::Replay => assert_eq!(
+            owner.admit_operation(world.reader_c).unwrap_err(),
+            LocalError::Unproven(expected),
+            "the first caller keeps its typed reason"
+        ),
+        LossEntry::QueuedDispatch => assert_eq!(
+            owner
+                .dispatch_next(immediate_work(&dispatch_log, OpenOutcome::Opened))
+                .unwrap_err(),
+            LocalError::Unproven(expected),
+            "the first caller keeps its typed reason"
+        ),
+        LossEntry::Settlement => {
+            release
+                .take()
+                .expect("one release channel")
+                .send(())
+                .unwrap();
+            owner.wait_settled(opening).await.unwrap();
+        }
+    }
+
+    // Node admission is closed, the queued attempt is gone and no later task
+    // starts from the fenced owner.
+    let fenced = owner.snapshot();
+    assert!(fenced.admission_closed, "{entry:?}: admission closed");
+    assert_eq!(
+        fenced.tasks_started, tasks_before,
+        "{entry:?}: no task start"
+    );
+    assert_eq!(dispatch_log.started.load(Ordering::SeqCst), 0);
+    assert_eq!(fenced.queued, 0, "{entry:?}: queued attempt discarded");
+    assert!(owner.operation(queued).is_none());
+    let pinned_state = owner.operation(pinned).expect("the pin retains its record");
+    assert_eq!(pinned_state.phase, Phase::Retiring);
+    assert_eq!(pinned_state.outcome, Some(OperationOutcome::ProofRejected));
+    assert_eq!(pinned_state.pins, 1);
+    assert_eq!(pinned_log.cleanups.load(Ordering::SeqCst), 0);
+    match entry {
+        // Real settlement already ended this task, so the fence releases it
+        // after exactly one verified cleanup while the pin still holds its own.
+        LossEntry::Settlement => {
+            assert!(owner.operation(opening).is_none());
+            assert_eq!(opening_log.cleanups.load(Ordering::SeqCst), 1);
+            assert_eq!(fenced.records, 1);
+            assert_eq!(fenced.held.memory_mib(), 1024);
+        }
+        _ => {
+            let opening_state = owner
+                .operation(opening)
+                .expect("the task retains its record");
+            assert_eq!(opening_state.phase, Phase::Retiring);
+            assert_eq!(opening_state.outcome, Some(OperationOutcome::ProofRejected));
+            assert!(!opening_state.settled, "{entry:?}: the task is unsettled");
+            assert_eq!(
+                opening_log.cleanups.load(Ordering::SeqCst),
+                0,
+                "{entry:?}: the unsettled task retains its charge"
+            );
+            assert_eq!(fenced.records, 2, "{entry:?}: both owned records retained");
+            assert_eq!(fenced.held.memory_mib(), charge_before, "charges retained");
+        }
+    }
+
+    // Previously issued scopes cannot dispatch after known proof loss.
+    for (label, scope) in [("pinned", &pinned_scope), ("opening", &opening_scope)] {
+        let after = RecordingStore::new(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
+        let after_wrapped = scope.wrap(Arc::clone(&after));
+        assert!(
+            matches!(
+                after_wrapped.head(&key("f1/after")).await,
+                Err(ObjectStoreError::Cancelled)
+            ),
+            "{entry:?}/{label}: fenced scope refuses to dispatch"
+        );
+        let after_get = RecordingStore::new(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
+        assert!(
+            matches!(
+                scope
+                    .wrap(Arc::clone(&after_get))
+                    .get(&key("f1/after-get"), None, &limits(MIB))
+                    .await,
+                Err(ObjectStoreError::Cancelled)
+            ),
+            "{entry:?}/{label}: fenced GET never reaches the provider"
+        );
+        assert_eq!(after.entered(), 0);
+        assert_eq!(after_get.entered(), 0);
+        assert_eq!(after_get.get_bytes(), 0);
+    }
+
+    // Restoring the proof cannot reopen a bound owner; every attempt refuses
+    // before a new task or charge.
+    restore(&world);
+    assert_eq!(
+        owner.admit_operation(world.reader_d).unwrap_err(),
+        LocalError::AdmissionClosed
+    );
+    assert_eq!(
+        owner.pin(pinned).unwrap_err(),
+        LocalError::Cancelled(pinned)
+    );
+    assert_eq!(owner.snapshot().tasks_started, tasks_before);
+
+    // Old charges settle independently: the pin and the parked task each hold
+    // their own charge until they actually finish, then one cleanup each.
+    if let Some(release) = release.take() {
+        release.send(()).unwrap();
+        owner.wait_settled(opening).await.unwrap();
+    }
+    assert_eq!(opening_log.cleanups.load(Ordering::SeqCst), 1);
+    assert!(owner.operation(opening).is_none());
+    assert_eq!(owner.operation(pinned).unwrap().pins, 1);
+    assert_eq!(pinned_log.cleanups.load(Ordering::SeqCst), 0);
+    assert_eq!(owner.snapshot().held.memory_mib(), 1024);
+    drop(pinned_pin);
+    assert!(owner.operation(pinned).is_none());
+    assert_eq!(pinned_log.cleanups.load(Ordering::SeqCst), 1);
+    assert_idle(&owner);
+
+    // A fresh owner under the restored proof performs real work again.
+    let fresh = world.owner();
+    let fresh_log = Arc::new(TaskLog::default());
+    let fresh_id = admitted(&fresh, world.reader_d);
+    assert_eq!(fresh_id.generation(), 1);
+    let fresh_active = run_immediate(&fresh, &fresh_log, OpenOutcome::Opened).await;
+    let fresh_scope = fresh.store_scope(fresh_active).unwrap();
+    let fresh_store = RecordingStore::new(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
+    assert!(
+        fresh_scope
+            .wrap(Arc::clone(&fresh_store))
+            .head(&key("f1/fresh"))
+            .await
+            .is_ok()
+    );
+    assert_eq!(fresh_store.entered(), 1);
+}
+
+#[tokio::test]
+async fn f01a_every_node_loss_source_fences_owned_work_at_each_proof_entry() {
+    for (name, mutate, restore, expected) in node_loss_cases() {
+        for entry in [
+            LossEntry::Pin,
+            LossEntry::Scope,
+            LossEntry::Replay,
+            LossEntry::QueuedDispatch,
+            LossEntry::Settlement,
+        ] {
+            // The observer of the loss is the first refusal for every entry
+            // except settlement, which records the terminal reason instead.
+            let result = std::panic::AssertUnwindSafe(assert_node_loss_fences(
+                &mutate, &restore, expected, entry,
+            ))
+            .catch_unwind()
+            .await;
+            assert!(
+                result.is_ok(),
+                "{name}/{entry:?} did not fence the owned work: {:?}",
+                result.err().map(|_| "panic")
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// F1 (review-3:F1): a node-wide loss retains a real dispatched call charge, and
+// an exact loss retires only its own record.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn f01b_node_loss_retains_a_dispatched_call_until_it_settles() {
+    let world = world();
+    let owner = world.owner();
+    admitted(&owner, world.reader);
+    let log = Arc::new(TaskLog::default());
+    let id = run_immediate(&owner, &log, OpenOutcome::Opened).await;
+    let pin = owner.pin(id).unwrap();
+    let scope = owner.store_scope(id).unwrap();
+    let inner = RecordingStore::parked(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
+    let wrapped = Arc::new(scope.wrap(Arc::clone(&inner)));
+    let call = tokio::spawn({
+        let wrapped = Arc::clone(&wrapped);
+        async move { wrapped.head(&key("f1b/dispatched")).await }
+    });
+    poll_until(|| inner.entry(CallMethod::Head) == 1).await;
+    assert_eq!(owner.available_provider_calls(), 7);
+
+    // The node-wide loss fences the record while its call is in flight.
+    world.proof.set_fail(true);
+    assert_eq!(
+        owner.admit_operation(world.reader_b).unwrap_err(),
+        LocalError::Unproven(ProofFailure::SourceUnavailable)
+    );
+    assert_eq!(
+        owner.operation(id).unwrap().calls_active,
+        1,
+        "the dispatched call is still owned"
+    );
+    assert_eq!(owner.snapshot().held.memory_mib(), 1024);
+    assert_eq!(log.cleanups.load(Ordering::SeqCst), 0);
+    drop(pin);
+    assert!(
+        owner.operation(id).is_some(),
+        "the call charge keeps the record after the pin is dropped"
+    );
+
+    // Actual provider settlement releases the call, then the pin and one
+    // verified cleanup release the record exactly once.
+    inner.release(1);
+    assert!(matches!(
+        call.await.unwrap(),
+        Err(ObjectStoreError::Cancelled)
+    ));
+    assert!(owner.operation(id).is_none());
+    assert_eq!(log.cleanups.load(Ordering::SeqCst), 1);
+    assert_eq!(owner.snapshot().released, 1);
+    assert_idle(&owner);
+}
+
+#[tokio::test]
+async fn f01c_exact_loss_retires_only_its_own_record() {
+    for placement in [false, true] {
+        let world = world();
+        let owner = world.owner();
+        admitted(&owner, world.reader);
+        let reader_log = Arc::new(TaskLog::default());
+        let reader = run_immediate(&owner, &reader_log, OpenOutcome::Opened).await;
+        admitted(&owner, world.reader_b);
+        let other_log = Arc::new(TaskLog::default());
+        let other = run_immediate(&owner, &other_log, OpenOutcome::Opened).await;
+        let reader_pin = owner.pin(reader).unwrap();
+        let other_pin = owner.pin(other).unwrap();
+        let other_scope = owner.store_scope(other).unwrap();
+
+        if placement {
+            // The desired set still names the exact assignment, but the view no
+            // longer carries its shard placement.
+            let mut view = (*world.view).clone();
+            for shard in &mut view.managed[0].shards {
+                shard
+                    .readers
+                    .retain(|reader| reader.assignment != world.reader);
+            }
+            world.proof.set_view(Arc::new(view));
+        } else {
+            world.proof.set_desired(vec![
+                world.reader_b,
+                world.reader_c,
+                world.reader_d,
+                world.writer,
+            ]);
+        }
+        let expected = if placement {
+            ProofFailure::UnknownPlacement
+        } else {
+            ProofFailure::NotDesired
+        };
+
+        // The first refusal is the exact typed reason, and only that record is
+        // fenced. Admission stays open because the node proof is healthy.
+        assert_eq!(
+            owner.pin(reader).unwrap_err(),
+            LocalError::Unproven(expected)
+        );
+        let fenced = owner.operation(reader).unwrap();
+        assert_eq!(fenced.phase, Phase::Retiring);
+        assert_eq!(fenced.outcome, Some(OperationOutcome::ProofRejected));
+        assert!(!owner.snapshot().admission_closed);
+        assert_eq!(
+            owner.operation(other).unwrap().phase,
+            Phase::Active,
+            "an unrelated valid record is not fenced"
+        );
+        assert_eq!(owner.snapshot().held.memory_mib(), 2048);
+
+        // The unrelated issued scope still enters the provider.
+        let unrelated = RecordingStore::new(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
+        assert!(
+            other_scope
+                .wrap(Arc::clone(&unrelated))
+                .head(&key("f1c/unrelated"))
+                .await
+                .is_ok()
+        );
+        assert_eq!(unrelated.entered(), 1);
+
+        // Restoring only the exact desire/placement re-admits the same
+        // assignment with a monotone generation while the unrelated record
+        // keeps its own charge and lifetime.
+        world.proof.set_view(Arc::clone(&world.view));
+        world.proof.set_desired(vec![
+            world.reader,
+            world.reader_b,
+            world.reader_c,
+            world.reader_d,
+            world.writer,
+        ]);
+        assert_eq!(
+            owner.admit_operation(world.reader).unwrap_err(),
+            LocalError::Cancelled(reader),
+            "the retained fenced record must be released before re-admission"
+        );
+        drop(reader_pin);
+        assert!(owner.operation(reader).is_none());
+        assert_eq!(reader_log.cleanups.load(Ordering::SeqCst), 1);
+        assert_eq!(owner.snapshot().held.memory_mib(), 1024);
+        let readmitted = admitted(&owner, world.reader);
+        assert!(readmitted.generation() > reader.generation());
+        assert_eq!(owner.operation(other).unwrap().phase, Phase::Active);
+        assert!(
+            !owner.operation(readmitted).unwrap().charged(),
+            "the queued replacement reserves no charge"
+        );
+        assert_eq!(owner.snapshot().held.memory_mib(), 1024);
+        drop(other_pin);
+        owner.retire(other).unwrap();
+        assert!(owner.operation(other).is_none());
+        assert_eq!(other_log.cleanups.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn f01d_foreign_invalid_requests_leave_owned_work_live() {
+    let world = world();
+    let owner = world.owner();
+    admitted(&owner, world.reader);
+    let log = Arc::new(TaskLog::default());
+    let id = run_immediate(&owner, &log, OpenOutcome::Opened).await;
+    let pin = owner.pin(id).unwrap();
+    let scope = owner.store_scope(id).unwrap();
+
+    // A foreign cluster, node, incarnation, role and revision are the caller's
+    // own identity problems while the bound node's proof is healthy.
+    let foreign_cluster = Assignment::new(
+        RoutingTopology::new(world.shard_count)
+            .unwrap()
+            .shard(other_cid(), IndexId::new(9).unwrap(), 0)
+            .unwrap(),
+        AssignmentRole::Reader,
+        world.node,
+        world.incarnation,
+        rev(1),
+    )
+    .unwrap();
+    let foreign_node =
+        world.assignment(0, AssignmentRole::Reader, nid(2), world.incarnation, rev(1));
+    let foreign_incarnation =
+        world.assignment(0, AssignmentRole::Reader, world.node, inc(9), rev(1));
+    let foreign_revision = world.assignment(
+        0,
+        AssignmentRole::Reader,
+        world.node,
+        world.incarnation,
+        rev(9),
+    );
+    for (candidate, expected) in [
+        (foreign_cluster, ProofFailure::WrongCluster),
+        (foreign_node, ProofFailure::WrongNode),
+        (foreign_incarnation, ProofFailure::LeaseMismatch),
+        (foreign_revision, ProofFailure::NotDesired),
+    ] {
+        assert_eq!(
+            owner.admit_operation(candidate).unwrap_err(),
+            LocalError::Unproven(expected)
+        );
+        assert!(
+            !owner.snapshot().admission_closed,
+            "{expected}: no node loss"
+        );
+        assert_eq!(owner.operation(id).unwrap().phase, Phase::Active);
+        assert_eq!(owner.snapshot().tasks_started, 1);
+    }
+
+    // The owned record is still usable and its issued scope still dispatches.
+    let store = RecordingStore::new(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
+    assert!(
+        scope
+            .wrap(Arc::clone(&store))
+            .head(&key("f1d/live"))
+            .await
+            .is_ok()
+    );
+    assert_eq!(store.entered(), 1);
+    assert!(owner.pin(id).is_ok());
+    assert_eq!(owner.snapshot().held.memory_mib(), 1024);
+    drop(pin);
+    owner.retire(id).unwrap();
+    assert!(owner.operation(id).is_none());
+    assert_eq!(log.cleanups.load(Ordering::SeqCst), 1);
+}
+
+// ---------------------------------------------------------------------------
+// F2 (review-3:F2): the final GET deadline and liveness decision follows the
+// credit-lock acquisition, so a contended credit lock cannot debit and dispatch
+// past the scope bound.
+// ---------------------------------------------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn f02_get_rechecks_its_deadline_after_the_final_credit_lock() {
+    let world = world_with(profile_both(4, 2, 2), share(128, 8, 32), policy_min(), 4);
+    let lease_until = Instant::now() + Duration::from_secs(10);
+    world.proof.set_lease(Some(LocalLeaseProof::fixture(
+        world.node,
+        world.incarnation,
+        lease_until,
+    )));
+    let owner = world.owner();
+    admitted(&owner, world.reader);
+    let log = Arc::new(TaskLog::default());
+    let id = run_immediate(&owner, &log, OpenOutcome::Opened).await;
+    let scope = owner.store_scope(id).unwrap();
+    assert_eq!(scope.deadline(), lease_until);
+    let inner = RecordingStore::new(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
+    let wrapped = scope.wrap(Arc::clone(&inner));
+
+    // Positive control: with credit, a free permit and no cancellation a GET
+    // before the boundary enters and debits exactly once.
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(
+        wrapped
+            .get(&key("f02/positive"), None, &limits(MIB))
+            .await
+            .is_ok()
+    );
+    assert_eq!(inner.entry(CallMethod::Get), 1);
+    assert_eq!(inner.get_bytes(), MIB);
+    assert_eq!(owner.credit_commit_samples(), 1);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(
+        owner.available_get_credit() >= credit_units(MIB),
+        "the positive case left reusable credit"
+    );
+
+    // Controlled crossing: the credit wait observes time before the deadline,
+    // then the post-credit-lock sample observes exactly the deadline.
+    owner.force_commit_clock_offset(Some(Duration::from_secs(10)));
+    let crossed = wrapped.get(&key("f02/crossed"), None, &limits(MIB)).await;
+    assert!(
+        matches!(crossed, Err(ObjectStoreError::Timeout)),
+        "the crossed GET must time out, not dispatch: {crossed:?}"
+    );
+    assert_eq!(owner.credit_commit_samples(), 2, "the post-lock commit ran");
+    assert_eq!(
+        inner.entry(CallMethod::Get),
+        1,
+        "the expired GET never reached the provider"
+    );
+    assert_eq!(inner.get_bytes(), MIB, "no additional GET was charged");
+    // The bucket refilled to its 64 MiB burst cap while waiting; a debit would
+    // leave it exactly one request below the cap.
+    assert_eq!(
+        owner.available_get_credit(),
+        credit_units(64 * MIB),
+        "the expired GET did not debit credit"
+    );
+    let after = owner.operation(id).unwrap();
+    assert_eq!(after.calls_waiting, 0);
+    assert_eq!(after.calls_active, 0);
+    assert_eq!(owner.snapshot().predispatch_calls, 0);
+    assert_eq!(
+        owner.available_provider_calls(),
+        8,
+        "the permit was released"
+    );
+
+    // The record and its charge are untouched, so a fresh scope still works.
+    let fresh = owner.store_scope(id).unwrap();
+    let fresh_store = RecordingStore::new(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
+    assert!(
+        fresh
+            .wrap(Arc::clone(&fresh_store))
+            .head(&key("f02/fresh"))
+            .await
+            .is_ok()
+    );
+    assert_eq!(fresh_store.entered(), 1);
+    owner.retire(id).unwrap();
+    assert!(owner.operation(id).is_none());
+    assert_eq!(log.cleanups.load(Ordering::SeqCst), 1);
+}
+
+// ---------------------------------------------------------------------------
+// F3 (review-3:F3): quarantine is derived from every retained unresolved record,
+// so resolving one failure can never reopen admission while another remains.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn f03a_two_cleanup_failures_stay_quarantined_until_each_is_verified() {
+    for release_later_first in [true, false] {
+        let world = world();
+        let owner = world.owner();
+        let first_log = Arc::new(TaskLog::default());
+        admitted(&owner, world.reader);
+        let first = run_immediate(&owner, &first_log, OpenOutcome::Opened).await;
+        let second_log = Arc::new(TaskLog::default());
+        admitted(&owner, world.reader_b);
+        let second = run_immediate(&owner, &second_log, OpenOutcome::Opened).await;
+
+        first_log.fail_cleanup.store(true, Ordering::SeqCst);
+        second_log.fail_cleanup.store(true, Ordering::SeqCst);
+        assert_eq!(
+            owner.retire(first).unwrap_err(),
+            LocalError::CleanupPending(first)
+        );
+        assert_eq!(
+            owner.retire(second).unwrap_err(),
+            LocalError::CleanupPending(second)
+        );
+        // Both failures are retained; the first record in stable order names the
+        // quarantine regardless of release order.
+        assert_eq!(
+            owner.admit_operation(world.reader_c).unwrap_err(),
+            LocalError::CleanupPending(first)
+        );
+        assert_eq!(owner.snapshot().held.memory_mib(), 2048);
+
+        // Resolve one verified cleanup; the other exact record must still block
+        // new admission and keep its own charge.
+        if release_later_first {
+            second_log.fail_cleanup.store(false, Ordering::SeqCst);
+            owner.retry_cleanup(second).unwrap();
+            assert!(owner.operation(second).is_none());
+            assert_eq!(owner.snapshot().held.memory_mib(), 1024);
+            assert_eq!(
+                owner.admit_operation(world.reader_c).unwrap_err(),
+                LocalError::CleanupPending(first),
+                "resolving the later failure must not reopen admission"
+            );
+            let dispatch_log = Arc::new(TaskLog::default());
+            assert_eq!(
+                owner
+                    .dispatch_next(immediate_work(&dispatch_log, OpenOutcome::Opened))
+                    .unwrap_err(),
+                LocalError::CleanupPending(first),
+                "the remaining exact failure still blocks dispatch"
+            );
+            assert_eq!(dispatch_log.started.load(Ordering::SeqCst), 0);
+            assert_eq!(owner.operation(first).unwrap().phase, Phase::Retiring);
+            assert_eq!(first_log.cleanups.load(Ordering::SeqCst), 1);
+            assert_eq!(second_log.cleanups.load(Ordering::SeqCst), 2);
+
+            first_log.fail_cleanup.store(false, Ordering::SeqCst);
+            owner.retry_cleanup(first).unwrap();
+        } else {
+            first_log.fail_cleanup.store(false, Ordering::SeqCst);
+            owner.retry_cleanup(first).unwrap();
+            assert!(owner.operation(first).is_none());
+            assert_eq!(owner.snapshot().held.memory_mib(), 1024);
+            assert_eq!(
+                owner.admit_operation(world.reader_c).unwrap_err(),
+                LocalError::CleanupPending(second),
+                "resolving the earlier failure must not reopen admission"
+            );
+            let dispatch_log = Arc::new(TaskLog::default());
+            assert_eq!(
+                owner
+                    .dispatch_next(immediate_work(&dispatch_log, OpenOutcome::Opened))
+                    .unwrap_err(),
+                LocalError::CleanupPending(second),
+                "the remaining exact failure still blocks dispatch"
+            );
+            assert_eq!(dispatch_log.started.load(Ordering::SeqCst), 0);
+            assert_eq!(owner.operation(second).unwrap().phase, Phase::Retiring);
+            assert_eq!(second_log.cleanups.load(Ordering::SeqCst), 1);
+            assert_eq!(first_log.cleanups.load(Ordering::SeqCst), 2);
+
+            second_log.fail_cleanup.store(false, Ordering::SeqCst);
+            owner.retry_cleanup(second).unwrap();
+        }
+
+        // Only after both verified cleanups does admission accept new work.
+        assert_idle(&owner);
+        assert!(!owner.snapshot().cleanup_pending);
+        let fresh = admitted(&owner, world.reader_c);
+        assert_eq!(
+            fresh.generation(),
+            second.generation() + 1,
+            "the new generation is monotone"
+        );
+        let fresh_log = Arc::new(TaskLog::default());
+        let fresh_id = run_immediate(&owner, &fresh_log, OpenOutcome::Opened).await;
+        assert_eq!(fresh_id, fresh);
+        owner.retire(fresh).unwrap();
+        assert_eq!(fresh_log.cleanups.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn f03b_uncertain_call_and_cleanup_failure_quarantine_in_either_order() {
+    for uncertain_first in [true, false] {
+        let world = world_with(profile_both(4, 2, 2), share(128, 1, 32), policy_min(), 4);
+        let owner = world.owner();
+        // One record whose dispatched call is dropped (uncertain) and one whose
+        // cleanup returns a failure.
+        admitted(&owner, world.reader);
+        let uncertain_log = Arc::new(TaskLog::default());
+        let uncertain = run_immediate(&owner, &uncertain_log, OpenOutcome::Opened).await;
+        admitted(&owner, world.reader_b);
+        let failing_log = Arc::new(TaskLog::default());
+        let failing = run_immediate(&owner, &failing_log, OpenOutcome::Opened).await;
+
+        let scope = owner.store_scope(uncertain).unwrap();
+        let inner = RecordingStore::parked(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
+        let wrapped = Arc::new(scope.wrap(Arc::clone(&inner)));
+        let call = tokio::spawn({
+            let wrapped = Arc::clone(&wrapped);
+            async move { wrapped.head(&key("f3b/dropped")).await }
+        });
+        poll_until(|| inner.entry(CallMethod::Head) == 1).await;
+        assert_eq!(owner.available_provider_calls(), 0);
+
+        failing_log.fail_cleanup.store(true, Ordering::SeqCst);
+        if uncertain_first {
+            call.abort();
+            let _ = call.await;
+            poll_until(|| owner.operation(uncertain).unwrap().uncertain).await;
+            assert_eq!(
+                owner.retire(uncertain).unwrap_err(),
+                LocalError::CleanupPending(uncertain)
+            );
+            assert_eq!(
+                owner.retire(failing).unwrap_err(),
+                LocalError::CleanupPending(failing)
+            );
+            // The uncertain record is first in stable order.
+            assert_eq!(
+                owner.admit_operation(world.reader_c).unwrap_err(),
+                LocalError::CleanupPending(uncertain)
+            );
+        } else {
+            assert_eq!(
+                owner.retire(failing).unwrap_err(),
+                LocalError::CleanupPending(failing)
+            );
+            call.abort();
+            let _ = call.await;
+            poll_until(|| owner.operation(uncertain).unwrap().uncertain).await;
+            assert_eq!(
+                owner.retire(uncertain).unwrap_err(),
+                LocalError::CleanupPending(uncertain)
+            );
+            assert_eq!(
+                owner.admit_operation(world.reader_c).unwrap_err(),
+                LocalError::CleanupPending(uncertain),
+                "quarantine names the first retained failure in record order"
+            );
+        }
+
+        // Resolving the retryable failure leaves the uncertain record and its
+        // forgotten permit retained, so admission stays closed.
+        failing_log.fail_cleanup.store(false, Ordering::SeqCst);
+        owner.retry_cleanup(failing).unwrap();
+        assert!(owner.operation(failing).is_none());
+        let quarantined = owner.snapshot();
+        assert!(quarantined.cleanup_pending);
+        assert_eq!(quarantined.held.memory_mib(), 1024);
+        assert_eq!(
+            owner.admit_operation(world.reader_c).unwrap_err(),
+            LocalError::CleanupPending(uncertain)
+        );
+        assert_eq!(
+            owner.pin(uncertain).unwrap_err(),
+            LocalError::Cancelled(uncertain)
+        );
+        assert_eq!(
+            owner.retry_cleanup(uncertain).unwrap_err(),
+            LocalError::CleanupPending(uncertain)
+        );
+        assert_eq!(
+            owner.available_provider_calls(),
+            0,
+            "the uncertain call's permit is never donated"
+        );
+        assert_eq!(uncertain_log.cleanups.load(Ordering::SeqCst), 0);
+        assert_eq!(failing_log.cleanups.load(Ordering::SeqCst), 2);
+    }
 }

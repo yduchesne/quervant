@@ -46,12 +46,22 @@
 //! * Every scoped store call owns a guard from invocation to actual provider
 //!   settlement. Its absolute deadline is the earlier of the operation's phase
 //!   boundary and the observed lease, and the final logical dispatch rechecks
-//!   that bound for PUT, GET, HEAD and DELETE. A call dropped after dispatch
-//!   retains its charge and provider capacity and quarantines admission; owner
-//!   drop fences surviving scopes.
+//!   that bound for PUT, GET, HEAD and DELETE. The GET commit acquires the owner
+//!   lock and then the credit lock and only then samples the deadline, so a
+//!   contended credit wait cannot debit or dispatch past the bound. A call
+//!   dropped after dispatch retains its charge and provider capacity and
+//!   quarantines admission; owner drop fences surviving scopes.
+//! * Any observed loss of the bound node's proof is a lifecycle event, not a
+//!   mere refusal: every retained record is fenced (liveness false, token
+//!   cancelled, admission closed) before the typed refusal returns, so an
+//!   already issued scope cannot dispatch afterwards. Exact desired or
+//!   placement removal retires only its own record, and a foreign invalid
+//!   assignment changes no owned work.
 //! * A failed or unwound cleanup quarantines node admission and keeps the
 //!   charge. A returned failure may be retried; an uncertain unwind may not,
-//!   and a clean owned cleanup releases exactly once.
+//!   and a clean owned cleanup releases exactly once. Quarantine is derived from
+//!   every retained record, so clearing one failure can never reopen admission
+//!   while another unresolved charge remains.
 //!
 //! There is no production start route, durable state, physical Core reader or
 //! writer, publication authority or RPC here. An installed model handle is a
@@ -708,6 +718,29 @@ impl OperationRecord {
         self.phase = Phase::Retiring;
     }
 
+    /// Retire this operation with the first terminal reason that applies.
+    ///
+    /// A previous `Installed` label described a successful activation, not a
+    /// retirement, so it is replaced by the actual terminal reason; an already
+    /// recorded terminal reason (explicit cancellation, deadline or an earlier
+    /// proof rejection) always wins.
+    fn retire_with(&mut self, reason: OperationOutcome) {
+        self.retire();
+        if self.outcome.is_none() || self.outcome == Some(OperationOutcome::Installed) {
+            self.outcome = Some(reason);
+        }
+    }
+
+    /// Whether this record is an unresolved failure that must keep node
+    /// admission quarantined until it is independently settled.
+    ///
+    /// A dropped dispatched call is uncertain, and a returned cleanup failure is
+    /// retained as `CleanupPending`. Every such record blocks new admission on
+    /// its own; there is no single mutable quarantine identity.
+    fn blocks_admission(&self) -> bool {
+        self.uncertain || self.outcome == Some(OperationOutcome::CleanupPending)
+    }
+
     /// The opening deadline, shortened by an applicable drain boundary.
     fn opening_boundary(&self, node_deadline: Option<Instant>) -> Instant {
         node_deadline.map_or(self.opening_deadline, |deadline| {
@@ -758,7 +791,6 @@ struct OwnerState {
     next_generation: u64,
     queue: VecDeque<LocalOperationId>,
     records: Vec<OperationRecord>,
-    cleanup_pending: Option<LocalOperationId>,
     /// Predispatch wrapper invocations across the whole node.
     predispatch_waiting: u32,
     /// The single retained supervision timer, if it has been started.
@@ -822,17 +854,93 @@ impl OwnerState {
         self.queue.clear();
     }
 
-    /// The quarantine identity that currently blocks new admission.
+    /// The first retained record, in stable record order, that must keep new
+    /// admission quarantined.
+    ///
+    /// Quarantine is derived from the bounded retained set on every observation
+    /// rather than stored in one scalar: releasing one verified record can never
+    /// clear another unresolved charge. The scan touches at most
+    /// [`MAX_LOCAL_RECORDS`] records, allocates nothing and performs no remote
+    /// I/O; it runs only at admission and control observations, never per
+    /// provider call or token.
     fn quarantine(&self) -> Option<LocalOperationId> {
-        self.cleanup_pending
+        self.records
+            .iter()
+            .find(|record| record.blocks_admission())
+            .map(|record| record.id)
     }
 
     fn release(&mut self, id: LocalOperationId) {
         self.records.retain(|record| record.id != id);
-        if self.cleanup_pending == Some(id) {
-            self.cleanup_pending = None;
-        }
         self.released = self.released.saturating_add(1);
+    }
+
+    /// Mark every surviving record's first terminal reason as a proof rejection.
+    ///
+    /// Queued attempts are already discarded by [`Self::cancel_all`]; retained
+    /// reservations keep an earlier cancellation or deadline reason but replace a
+    /// success label with the observed proof loss.
+    fn mark_proof_rejected(&mut self) {
+        for record in &mut self.records {
+            record.retire_with(OperationOutcome::ProofRejected);
+        }
+    }
+
+    /// Cancel every non-queued record and discard every queued record.
+    ///
+    /// Cancellation is synchronous; physical release still requires the task to
+    /// settle and owned cleanup to succeed, and is driven by the caller.
+    fn cancel_all(&mut self, report: &mut ReconcileReport) {
+        let mut queued = [None; MAX_LOCAL_RECORDS];
+        let mut queued_count = 0;
+        for record in &mut self.records {
+            if record.phase == Phase::Queued {
+                queued[queued_count] = Some(record.id);
+                queued_count += 1;
+                continue;
+            }
+            let already = record.phase == Phase::Retiring && !record.live.load(Ordering::Acquire);
+            if !already {
+                report.cancelled = report.cancelled.saturating_add(1);
+            }
+            record.retire();
+        }
+        for id in queued[..queued_count].iter().flatten() {
+            self.discard_queued(*id);
+        }
+    }
+}
+
+/// The scope of one observed proof loss.
+///
+/// The classification comes from the observed view, the observed lease and this
+/// owner's bound identity, never from an error variant alone: `WrongCluster`,
+/// `LeaseMismatch` and `IncarnationChanged` can describe either the bound node's
+/// state or a foreign caller's request.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ProofLoss {
+    /// The refused request is not owned work: no retained record changes.
+    None,
+    /// Only the exact owned assignment lost current desire or placement.
+    Exact,
+    /// The bound node's whole proof is no longer current, so every retained
+    /// record is fenced and this owner cannot reopen.
+    Node,
+}
+
+/// One observed proof refusal together with the lifecycle loss it establishes.
+///
+/// The failure is the first caller's established typed reason; the loss is what
+/// the owner must apply to its retained records before returning it.
+struct ProofRefusal {
+    failure: ProofFailure,
+    loss: ProofLoss,
+}
+
+impl ProofRefusal {
+    /// The established typed refusal for the first caller.
+    fn into_error(self) -> LocalError {
+        LocalError::Unproven(self.failure)
     }
 }
 
@@ -1088,21 +1196,189 @@ impl OwnerInner {
         Ok(boundary)
     }
 
-    /// Observe and validate one proof at a checked boundary.
-    fn prove(&self, assignment: Assignment, now: Instant) -> Result<AdmittedProof, LocalError> {
-        let snapshot = self.proof.observe().map_err(LocalError::Unproven)?;
-        let policy = self
-            .validate_assignment(&snapshot, assignment, now)
-            .map_err(LocalError::Unproven)?;
-        let lease_until = snapshot
+    /// Whether one observed snapshot no longer carries the bound node's whole
+    /// proof, relative to this owner's accepted lifetime.
+    ///
+    /// This is the single node-versus-exact decision used by reconciliation, new
+    /// acquisition, replay, queued dispatch and installation. It classifies from
+    /// the observed view and lease only, so a foreign caller's `WrongCluster`,
+    /// `LeaseMismatch` or `IncarnationChanged` cannot fence healthy owned work.
+    fn node_loss(
+        &self,
+        snapshot: &ProofSnapshot,
+        lifetime: Option<Incarnation>,
+        now: Instant,
+    ) -> bool {
+        if self.node_failure(snapshot, now).is_err() {
+            return true;
+        }
+        let Some(live) = snapshot
+            .view()
+            .nodes()
+            .iter()
+            .find(|node| node.profile().node_id() == self.node)
+            .and_then(|node| node.live_incarnation())
+        else {
+            return true;
+        };
+        // A coherent rollover away from the accepted lifetime cannot be
+        // reconciled in place: the old owner is fenced and a fresh owner is
+        // required for the new incarnation.
+        if lifetime.is_some_and(|bound| bound != live) {
+            return true;
+        }
+        // The local lease proof must still name this node's current incarnation.
+        // A lease for another node or another incarnation is node-wide loss.
+        !snapshot
             .lease()
-            .ok_or(LocalError::Unproven(ProofFailure::LeaseMissing))?
-            .valid_until();
-        Ok(AdmittedProof {
-            view: Arc::clone(&snapshot.view),
-            policy,
-            lease_until,
-        })
+            .is_some_and(|lease| lease.node == self.node && lease.incarnation == live)
+    }
+
+    /// Classify one observed proof refusal for one requested assignment.
+    fn classify_loss(
+        &self,
+        snapshot: &ProofSnapshot,
+        assignment: Assignment,
+        owned: bool,
+        now: Instant,
+    ) -> ProofLoss {
+        if self.node_loss(snapshot, None, now) {
+            return ProofLoss::Node;
+        }
+        // The bound node's proof is healthy. Only an assignment this owner
+        // already accepted can be the exact record that lost desire/placement;
+        // anything else is the caller's own identity problem.
+        if !owned
+            || assignment.shard().cluster() != self.cluster
+            || assignment.node_id() != self.node
+        {
+            return ProofLoss::None;
+        }
+        let live = snapshot
+            .view()
+            .nodes()
+            .iter()
+            .find(|node| node.profile().node_id() == self.node)
+            .and_then(|node| node.live_incarnation());
+        // An owned record bound to an incarnation the node no longer runs is
+        // node-wide rollover loss, not an exact placement change.
+        if live != Some(assignment.incarnation())
+            || !snapshot
+                .lease()
+                .is_some_and(|lease| lease.matches(assignment))
+        {
+            return ProofLoss::Node;
+        }
+        ProofLoss::Exact
+    }
+
+    /// Observe and validate one proof at a checked boundary.
+    ///
+    /// `owned` states whether the exact assignment is already a retained
+    /// operation of this owner, which is what makes an observed loss this
+    /// owner's lifecycle event instead of a foreign caller's refusal.
+    fn prove(
+        &self,
+        assignment: Assignment,
+        owned: bool,
+        now: Instant,
+    ) -> Result<AdmittedProof, ProofRefusal> {
+        let snapshot = self.proof.observe().map_err(|failure| ProofRefusal {
+            failure,
+            loss: ProofLoss::Node,
+        })?;
+        match self.validate_assignment(&snapshot, assignment, now) {
+            Ok(policy) => {
+                let lease_until = snapshot
+                    .lease()
+                    .ok_or(ProofRefusal {
+                        failure: ProofFailure::LeaseMissing,
+                        loss: ProofLoss::Node,
+                    })?
+                    .valid_until();
+                Ok(AdmittedProof {
+                    view: Arc::clone(&snapshot.view),
+                    policy,
+                    lease_until,
+                })
+            }
+            Err(failure) => Err(ProofRefusal {
+                failure,
+                loss: self.classify_loss(&snapshot, assignment, owned, now),
+            }),
+        }
+    }
+
+    /// Fence owned work for one observed proof loss, then drive eligible release.
+    ///
+    /// Every affected record's liveness flag is cleared and its token cancelled
+    /// under the owner lock before this returns, so a previously issued scope
+    /// cannot dispatch after known proof loss. Cleanup callbacks still run outside
+    /// the lock and fencing never refunds an old charge.
+    fn apply_loss(&self, loss: ProofLoss, assignment: Assignment) {
+        if loss == ProofLoss::None {
+            return;
+        }
+        let mut ids = [None; MAX_LOCAL_RECORDS];
+        let count = {
+            let mut state = self.lock();
+            let (fenced, count) = Self::fence_locked(&mut state, loss, assignment);
+            ids.copy_from_slice(&fenced);
+            count
+        };
+        for id in ids[..count].iter().flatten() {
+            let _ = self.drive_release(*id);
+        }
+    }
+
+    /// Apply one observed proof loss to the retained records under the caller's
+    /// already-held owner lock.
+    ///
+    /// Returns the identities whose eligible release the caller must drive after
+    /// unlocking. A node-wide loss on an owner that never accepted a lifetime and
+    /// retains no record is a plain refusal: it changes no state and still
+    /// requires a fresh valid observation before any work.
+    fn fence_locked(
+        state: &mut OwnerState,
+        loss: ProofLoss,
+        assignment: Assignment,
+    ) -> ([Option<LocalOperationId>; MAX_LOCAL_RECORDS], usize) {
+        let mut ids = [None; MAX_LOCAL_RECORDS];
+        match loss {
+            ProofLoss::None => (ids, 0),
+            ProofLoss::Exact => {
+                let Some(id) = state.find_assignment(assignment) else {
+                    return (ids, 0);
+                };
+                if state
+                    .record(id)
+                    .is_some_and(|record| record.phase == Phase::Queued)
+                {
+                    state.discard_queued(id);
+                    return (ids, 0);
+                }
+                if let Some(record) = state.record_mut(id) {
+                    record.retire_with(OperationOutcome::ProofRejected);
+                }
+                ids[0] = Some(id);
+                (ids, 1)
+            }
+            ProofLoss::Node => {
+                if state.lifetime.is_none() && state.records.is_empty() {
+                    return (ids, 0);
+                }
+                state.close_new(Admission::Closed);
+                let mut report = ReconcileReport::default();
+                state.cancel_all(&mut report);
+                state.mark_proof_rejected();
+                let mut count = 0;
+                for record in &state.records {
+                    ids[count] = Some(record.id);
+                    count += 1;
+                }
+                (ids, count)
+            }
+        }
     }
 
     fn next_generation(&self, state: &mut OwnerState) -> Result<u64, LocalError> {
@@ -1132,7 +1408,6 @@ impl OwnerInner {
                 return Ok(());
             }
             if record.uncertain {
-                state.cleanup_pending.get_or_insert(id);
                 return Err(LocalError::CleanupPending(id));
             }
             // Exactly one invocation owns the in-flight cleanup. A concurrent
@@ -1169,7 +1444,6 @@ impl OwnerInner {
             }
             Ok(Err(CleanupFailure)) => {
                 record.outcome = Some(OperationOutcome::CleanupPending);
-                state.cleanup_pending = Some(id);
                 Err(LocalError::CleanupPending(id))
             }
             Err(_panic) => {
@@ -1178,7 +1452,6 @@ impl OwnerInner {
                 // independent observer verifies the residual state.
                 record.uncertain = true;
                 record.outcome = Some(OperationOutcome::CleanupPending);
-                state.cleanup_pending.get_or_insert(id);
                 Err(LocalError::CleanupPending(id))
             }
         }
@@ -1255,10 +1528,12 @@ impl OwnerInner {
     ///
     /// The liveness, deadline and GET-credit decision and the
     /// waiting-to-active transition are one ordered commit under the fixed
-    /// owner-then-bucket lock order. `Ok(false)` means another GET consumed the
-    /// observed credit: nothing was debited or dispatched and the caller must
-    /// release its permit and resume the finite credit wait. No lock is held
-    /// across provider I/O.
+    /// owner-then-bucket lock order. The deadline and liveness decision is
+    /// sampled only after the credit lock is held, so a contended credit wait
+    /// cannot debit and dispatch past the scope bound. `Ok(false)` means another
+    /// GET consumed the observed credit: nothing was debited or dispatched and
+    /// the caller must release its permit and resume the finite credit wait. No
+    /// lock is held across provider I/O.
     fn dispatch_get(
         &self,
         id: LocalOperationId,
@@ -1266,7 +1541,8 @@ impl OwnerInner {
         bytes: u64,
     ) -> Result<bool, ObjectStoreError> {
         let mut state = self.lock();
-        let now = Instant::now();
+        let mut budget = self.gate.commit_budget();
+        let now = self.gate.commit_now();
         if !self.is_alive() {
             return Err(ObjectStoreError::Cancelled);
         }
@@ -1283,7 +1559,7 @@ impl OwnerInner {
         if now >= deadline {
             return Err(ObjectStoreError::Timeout);
         }
-        if !self.gate.try_debit(bytes) {
+        if !StoreGate::try_debit(&mut budget, now, bytes) {
             return Ok(false);
         }
         record.calls_waiting = record.calls_waiting.saturating_sub(1);
@@ -1329,9 +1605,6 @@ impl OwnerInner {
                 record.uncertain = true;
                 retained = true;
             }
-            if retained {
-                state.cleanup_pending.get_or_insert(id);
-            }
         }
         if retained {
             self.settled.notify_waiters();
@@ -1341,14 +1614,12 @@ impl OwnerInner {
     /// The single settlement path for one supervised task.
     fn settle(&self, id: LocalOperationId, outcome: OpenOutcome) {
         let observed_at = Instant::now();
-        let proof = if matches!(outcome, OpenOutcome::Opened) {
-            Some(self.prove(id.assignment, observed_at))
-        } else {
-            None
-        };
-        // Installation is a final state transition: the observed lease must
-        // still be fresh after proof validation, not merely when it began. The
-        // commitment time is sampled under the owner lock.
+        // One observed proof assessment governs this installation and, on
+        // node-wide loss, every other retained record.
+        let proof = matches!(outcome, OpenOutcome::Opened)
+            .then(|| self.prove(id.assignment, true, observed_at));
+        let mut ids = [None; MAX_LOCAL_RECORDS];
+        let mut count = 0;
         {
             let mut state = self.lock();
             let committed_at = Instant::now();
@@ -1356,6 +1627,13 @@ impl OwnerInner {
                 &proof,
                 Some(Ok(admitted)) if committed_at < admitted.lease_until
             );
+            // An observed expiry at the final commitment is node-wide loss.
+            let loss = match &proof {
+                Some(Ok(_)) if lease_fresh => ProofLoss::None,
+                Some(Ok(_)) => ProofLoss::Node,
+                Some(Err(refusal)) => refusal.loss,
+                None => ProofLoss::None,
+            };
             let node_deadline = state.node_deadline;
             let admission_open = state.admission.is_open();
             let Some(record) = state.record_mut(id) else {
@@ -1381,37 +1659,46 @@ impl OwnerInner {
                 let installed = matches!(outcome, OpenOutcome::Opened)
                     && admission_open
                     && record.live.load(Ordering::Acquire)
-                    && matches!(proof, Some(Ok(_)))
                     && lease_fresh
                     && committed_at < deadline;
                 if installed {
                     record.phase = Phase::Active;
                     record.outcome = Some(OperationOutcome::Installed);
                 } else {
-                    record.retire();
                     let reason = match outcome {
                         OpenOutcome::Failed => OperationOutcome::OpenFailed,
                         OpenOutcome::Opened if committed_at >= deadline => {
                             OperationOutcome::Deadline
                         }
-                        OpenOutcome::Opened
-                            if !lease_fresh
-                                || matches!(proof, Some(Err(LocalError::Unproven(_)))) =>
-                        {
+                        OpenOutcome::Opened if !lease_fresh || matches!(&proof, Some(Err(_))) => {
                             OperationOutcome::ProofRejected
                         }
                         OpenOutcome::Opened => OperationOutcome::Cancelled,
                     };
                     // The first cancellation reason wins: a late completion must
                     // not rewrite drain/deadline/revocation into another label.
-                    record.outcome.get_or_insert(reason);
+                    record.retire_with(reason);
                 }
             } else if record.phase == Phase::Active || record.phase == Phase::Retiring {
-                record.retire();
-                record.outcome.get_or_insert(OperationOutcome::Cancelled);
+                record.retire_with(OperationOutcome::Cancelled);
+            }
+            // Node-wide observed loss fences every owned record, including any
+            // record that had already retired for another reason. Old charges
+            // stay retained until actual settlement and one verified cleanup.
+            if loss == ProofLoss::Node {
+                state.close_new(Admission::Closed);
+                let mut report = ReconcileReport::default();
+                state.cancel_all(&mut report);
+                state.mark_proof_rejected();
+            }
+            for record in &state.records {
+                ids[count] = Some(record.id);
+                count += 1;
             }
         }
-        let _ = self.drive_release(id);
+        for id in ids[..count].iter().flatten() {
+            let _ = self.drive_release(*id);
+        }
         self.settled.notify_waiters();
     }
 
@@ -1466,8 +1753,7 @@ impl OwnerInner {
                         Phase::Opening => OperationOutcome::Deadline,
                         _ => OperationOutcome::Cancelled,
                     };
-                    record.retire();
-                    record.outcome.get_or_insert(outcome);
+                    record.retire_with(outcome);
                     expired[count] = Some(record.id);
                     count += 1;
                 }
@@ -1607,7 +1893,6 @@ impl LocalOwner {
                     next_generation: 0,
                     queue: VecDeque::new(),
                     records: Vec::with_capacity(MAX_LOCAL_RECORDS),
-                    cleanup_pending: None,
                     predispatch_waiting: 0,
                     timer: None,
                     tasks_started: 0,
@@ -1722,6 +2007,7 @@ impl LocalOwner {
         assignment: Assignment,
     ) -> Result<AdmitOutcome, LocalError> {
         let now = Instant::now();
+        let owned;
         {
             let state = self.inner.lock();
             // Closed admission and an unresolved quarantine always win over a
@@ -1730,7 +2016,11 @@ impl LocalOwner {
             if let Some(id) = state.quarantine() {
                 return Err(LocalError::CleanupPending(id));
             }
-            if let Some(existing) = state.find_assignment(assignment)
+            // One bounded exact scan supplies both the replay identity and the
+            // owned/foreign classification of an observed loss.
+            let existing = state.find_assignment(assignment);
+            owned = existing.is_some();
+            if let Some(existing) = existing
                 && state
                     .record(existing)
                     .is_some_and(|record| record.phase == Phase::Retiring)
@@ -1742,7 +2032,15 @@ impl LocalOwner {
         }
         // A valid replay still observes fresh proof; it performs no new task,
         // store call, generation or physical-charge scan.
-        let proof = self.inner.prove(assignment, now)?;
+        let proof = match self.inner.prove(assignment, owned, now) {
+            Ok(proof) => proof,
+            Err(refusal) => {
+                // An observed loss is applied to the retained records before the
+                // typed refusal returns, so no issued scope can dispatch after it.
+                self.inner.apply_loss(refusal.loss, assignment);
+                return Err(refusal.into_error());
+            }
+        };
         let role = role_of(assignment);
         let policy = proof.policy;
         let incarnation = assignment.incarnation();
@@ -1753,8 +2051,10 @@ impl LocalOwner {
         }
         // The observed lease must still be fresh at the final admission
         // transition; a lease that expired after the proof observation cannot
-        // enqueue new work.
+        // enqueue new work and is node-wide loss.
         if Instant::now() >= proof.lease_until {
+            drop(state);
+            self.inner.apply_loss(ProofLoss::Node, assignment);
             return Err(LocalError::Unproven(ProofFailure::LeaseExpired));
         }
         // One owner lifetime is bound to its first admitted incarnation. A
@@ -1763,7 +2063,7 @@ impl LocalOwner {
         if let Some(bound) = state.lifetime {
             if bound != incarnation {
                 drop(state);
-                self.close(Admission::Closed);
+                self.inner.apply_loss(ProofLoss::Node, assignment);
                 return Err(LocalError::AdmissionClosed);
             }
         } else {
@@ -1834,19 +2134,22 @@ impl LocalOwner {
             }
             id
         };
-        let proof = match self.inner.prove(id.assignment, now) {
+        let proof = match self.inner.prove(id.assignment, true, now) {
             Ok(proof) => proof,
-            Err(error) => {
+            Err(refusal) => {
+                // Only owned records are dispatched, so an observed loss here is
+                // an exact or node-wide lifecycle event, not a foreign refusal.
+                self.inner.apply_loss(refusal.loss, id.assignment);
                 let mut state = self.inner.lock();
-                // Only the still-queued attempt is cleaned; never a record that
-                // another supervised step has since started.
+                // Defensive: an owned attempt never stays queued after a refusal
+                // even if no loss scope applied.
                 if state
                     .record(id)
                     .is_some_and(|record| record.phase == Phase::Queued)
                 {
                     state.discard_queued(id);
                 }
-                return Err(error);
+                return Err(refusal.into_error());
             }
         };
         let role = role_of(id.assignment);
@@ -1915,10 +2218,11 @@ impl LocalOwner {
             tokio::runtime::Handle::try_current().map_err(|_| LocalError::InvalidConfiguration)?;
         // Only an admitted candidate contributes to the recorded node peak.
         // The observed lease must still be fresh after the bounded charge scan
-        // and D05-B preparation; otherwise the still-queued attempt is discarded
-        // with no task, charge or provider call.
+        // and D05-B preparation; otherwise the observed expiry is node-wide loss
+        // and no task, charge or provider call is created.
         if Instant::now() >= proof.lease_until {
-            state.discard_queued(id);
+            drop(state);
+            self.inner.apply_loss(ProofLoss::Node, id.assignment);
             return Err(LocalError::Unproven(ProofFailure::LeaseExpired));
         }
         state.peak.max_with(Usage::from_node_usage(usage));
@@ -1990,7 +2294,13 @@ impl LocalOwner {
                 if let Some(node_deadline) = acquired.node_deadline {
                     deadline = deadline.min(node_deadline);
                 }
-                if Instant::now() >= deadline {
+                let now = Instant::now();
+                if now >= deadline {
+                    // An expiry of the captured lease between commitment and scope
+                    // return is node-wide proof loss, not a plain deadline.
+                    if now >= acquired.lease_until {
+                        self.inner.apply_loss(ProofLoss::Node, id.assignment);
+                    }
                     return Err(LocalError::Deadline(id));
                 }
                 deadline
@@ -2026,7 +2336,15 @@ impl LocalOwner {
             self.inner
                 .check_acquisition(&state, id, kind, observed_at)?;
         }
-        let proof = self.inner.prove(id.assignment, observed_at)?;
+        let proof = match self.inner.prove(id.assignment, true, observed_at) {
+            Ok(proof) => proof,
+            Err(refusal) => {
+                // An observed loss fences the owned work before the refusal
+                // returns; a previously issued scope cannot dispatch afterwards.
+                self.inner.apply_loss(refusal.loss, id.assignment);
+                return Err(refusal.into_error());
+            }
+        };
         let mut state = self.inner.lock();
         // Sample the commitment time under the owner lock so a long lock wait
         // cannot let an already-expired lease authorize the pin or scope.
@@ -2035,9 +2353,11 @@ impl LocalOwner {
             .inner
             .check_acquisition(&state, id, kind, committed_at)?;
         // The observed lease must still be fresh at the exact commitment. A
-        // lease that expired during proof observation and validation cannot
-        // authorize a new pin or scope.
+        // lease that expired during proof observation and validation is an
+        // observed node-wide loss, not a plain refusal.
         if committed_at >= proof.lease_until {
+            drop(state);
+            self.inner.apply_loss(ProofLoss::Node, id.assignment);
             return Err(LocalError::Unproven(ProofFailure::LeaseExpired));
         }
         let node_deadline = state.node_deadline;
@@ -2090,8 +2410,7 @@ impl LocalOwner {
                 return Ok(());
             }
             if let Some(record) = state.record_mut(id) {
-                record.retire();
-                record.outcome.get_or_insert(OperationOutcome::Cancelled);
+                record.retire_with(OperationOutcome::Cancelled);
             }
         }
         self.inner.drive_release(id)
@@ -2156,7 +2475,7 @@ impl LocalOwner {
                 state.discard_all_queued();
             } else {
                 let mut report = ReconcileReport::default();
-                Self::collect_cancel_all(&mut state, &mut report);
+                state.cancel_all(&mut report);
             }
             for record in &state.records {
                 ids[count] = Some(record.id);
@@ -2196,29 +2515,23 @@ impl LocalOwner {
         {
             let mut state = self.inner.lock();
             before_released = state.released;
+            // One node-versus-exact classification from the single observed
+            // snapshot decides whether the whole owner or only an exact record
+            // is fenced.
             let node_lost = match &observed {
                 Err(_) => true,
-                Ok(snapshot) => self.inner.node_failure(snapshot, now).is_err(),
-            };
-            let rolled = match (&observed, state.lifetime) {
-                (Ok(snapshot), Some(bound)) => snapshot
-                    .view()
-                    .nodes()
-                    .iter()
-                    .find(|node| node.profile().node_id() == self.inner.node)
-                    .and_then(|node| node.live_incarnation())
-                    .is_some_and(|live| live != bound),
-                _ => false,
+                Ok(snapshot) => self.inner.node_loss(snapshot, state.lifetime, now),
             };
             if node_lost {
                 report.proof_failed = observed.is_err();
-                report.admission_closed = state.close_new(Admission::Closed);
-                Self::collect_cancel_all(&mut state, &mut report);
-            } else if rolled {
-                // A coherent new incarnation closes this owner to new work and
-                // retires every record bound to the previous lifetime.
-                report.admission_closed = state.close_new(Admission::Closed);
-                Self::collect_cancel_all(&mut state, &mut report);
+                // An owner that never accepted a lifetime and owns no record has
+                // nothing to fence; it still requires a fresh valid observation
+                // before any work, so a transient failure does not poison it.
+                if state.lifetime.is_some() || !state.records.is_empty() {
+                    report.admission_closed = state.close_new(Admission::Closed);
+                    state.cancel_all(&mut report);
+                    state.mark_proof_rejected();
+                }
             } else if let Ok(snapshot) = &observed {
                 let node_deadline = state.node_deadline;
                 let mut discard = [None; MAX_LOCAL_RECORDS];
@@ -2253,11 +2566,10 @@ impl LocalOwner {
                         if !already {
                             report.cancelled = report.cancelled.saturating_add(1);
                         }
-                        record.retire();
-                        record.outcome.get_or_insert(if expired {
+                        record.retire_with(if expired {
                             OperationOutcome::Deadline
                         } else {
-                            OperationOutcome::Cancelled
+                            OperationOutcome::ProofRejected
                         });
                     }
                 }
@@ -2281,30 +2593,6 @@ impl LocalOwner {
             report.cleanup_pending = state.quarantine().is_some();
         }
         report
-    }
-
-    /// Cancel every non-queued record and discard every queued record.
-    ///
-    /// Cancellation is synchronous; physical release still requires the task to
-    /// settle and owned cleanup to succeed, and is driven by the caller.
-    fn collect_cancel_all(state: &mut OwnerState, report: &mut ReconcileReport) {
-        let mut queued = [None; MAX_LOCAL_RECORDS];
-        let mut queued_count = 0;
-        for record in &mut state.records {
-            if record.phase == Phase::Queued {
-                queued[queued_count] = Some(record.id);
-                queued_count += 1;
-                continue;
-            }
-            let already = record.phase == Phase::Retiring && !record.live.load(Ordering::Acquire);
-            if !already {
-                report.cancelled = report.cancelled.saturating_add(1);
-            }
-            record.retire();
-        }
-        for id in queued[..queued_count].iter().flatten() {
-            state.discard_queued(*id);
-        }
     }
 
     /// Await the actual settlement of one supervised task.
@@ -2363,6 +2651,18 @@ impl LocalOwner {
     #[cfg(test)]
     pub(crate) fn force_next_generation(&self, value: u64) {
         self.inner.lock().next_generation = value;
+    }
+
+    /// Inject one-shot time consumption at the final GET credit-lock boundary.
+    #[cfg(test)]
+    pub(crate) fn force_commit_clock_offset(&self, offset: Option<Duration>) {
+        self.inner.gate.set_commit_clock_offset(offset);
+    }
+
+    /// How many final GET commits sampled their monotone time.
+    #[cfg(test)]
+    pub(crate) fn credit_commit_samples(&self) -> u32 {
+        self.inner.gate.commit_samples()
     }
 
     /// Shorten one opening boundary so the acquisition deadline branch can be

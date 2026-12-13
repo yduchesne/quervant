@@ -65,6 +65,16 @@ pub(crate) struct StoreGate {
     share: NodeShare,
     permits: Arc<Semaphore>,
     budget: Mutex<GetBudget>,
+    /// Test-only pending skew that the final commit's credit-lock acquisition
+    /// applies, standing for time consumed while waiting for that lock.
+    #[cfg(test)]
+    commit_clock_offset: Mutex<Option<Duration>>,
+    /// The live test-only skew read by the final commit's time sample.
+    #[cfg(test)]
+    commit_clock_skew: Mutex<Duration>,
+    /// How many final GET commits sampled their monotone time (test only).
+    #[cfg(test)]
+    commit_samples: std::sync::atomic::AtomicU32,
 }
 
 impl StoreGate {
@@ -85,6 +95,12 @@ impl StoreGate {
                 rate_bytes_per_second,
                 last: Instant::now(),
             }),
+            #[cfg(test)]
+            commit_clock_offset: Mutex::new(None),
+            #[cfg(test)]
+            commit_clock_skew: Mutex::new(Duration::ZERO),
+            #[cfg(test)]
+            commit_samples: std::sync::atomic::AtomicU32::new(0),
         }
     }
 
@@ -106,14 +122,13 @@ impl StoreGate {
         self.budget().units
     }
 
-    /// Recheck and debit GET credit while the caller holds the owner lock.
+    /// Recheck and debit GET credit with an already-sampled monotone time.
     ///
-    /// The fixed owner-then-bucket order is preserved: this method acquires
-    /// only the bucket lock and never calls back into the owner. `false` leaves
-    /// every token untouched so the caller can resume its finite credit wait.
-    pub(super) fn try_debit(&self, bytes: u64) -> bool {
-        let now = Instant::now();
-        let mut budget = self.budget();
+    /// The fixed owner-then-bucket lock order is preserved: this function holds
+    /// and acquires no owner state and never calls back into the owner. `false`
+    /// leaves every token untouched so the caller can resume its finite credit
+    /// wait.
+    pub(super) fn try_debit(budget: &mut GetBudget, now: Instant, bytes: u64) -> bool {
         budget.refill(now);
         let required = GetBudget::required_units(bytes);
         if budget.units >= required {
@@ -124,14 +139,80 @@ impl StoreGate {
         }
     }
 
-    fn budget(&self) -> std::sync::MutexGuard<'_, GetBudget> {
+    /// The GET-credit lock. The fixed owner-then-bucket order means the caller
+    /// already holds the owner lock when this is acquired for a final commit.
+    pub(super) fn budget(&self) -> std::sync::MutexGuard<'_, GetBudget> {
         self.budget.lock().expect("local get budget lock")
+    }
+
+    /// Acquire the GET-credit lock for the final logical dispatch commit.
+    ///
+    /// The caller already holds the owner lock, so the fixed owner-then-bucket
+    /// order is preserved. The deadline and liveness decision is sampled only
+    /// after this returns, so a contended credit lock can never let an expired
+    /// scope debit credit or reach a provider. No lock is held across provider
+    /// I/O.
+    pub(super) fn commit_budget(&self) -> std::sync::MutexGuard<'_, GetBudget> {
+        let budget = self.budget();
+        #[cfg(test)]
+        {
+            let pending = self
+                .commit_clock_offset
+                .lock()
+                .expect("local commit clock lock")
+                .take();
+            if let Some(pending) = pending {
+                *self
+                    .commit_clock_skew
+                    .lock()
+                    .expect("local commit skew lock") = pending;
+            }
+        }
+        budget
+    }
+
+    /// The monotone time used for the final logical dispatch commitment.
+    ///
+    /// Production reads the runtime clock after both locks are held; the test
+    /// seam adds the skew a simulated contended credit wait consumed.
+    pub(super) fn commit_now(&self) -> Instant {
+        let now = Instant::now();
+        #[cfg(test)]
+        {
+            self.commit_samples.fetch_add(1, Ordering::SeqCst);
+            let skew = *self
+                .commit_clock_skew
+                .lock()
+                .expect("local commit skew lock");
+            if !skew.is_zero() {
+                return now + skew;
+            }
+        }
+        now
+    }
+
+    /// Inject one-shot time consumption at the final GET credit-lock boundary.
+    #[cfg(test)]
+    pub(crate) fn set_commit_clock_offset(&self, offset: Option<Duration>) {
+        *self
+            .commit_clock_offset
+            .lock()
+            .expect("local commit clock lock") = offset;
+    }
+
+    /// How many final GET commits sampled their monotone time (test only).
+    #[cfg(test)]
+    pub(crate) fn commit_samples(&self) -> u32 {
+        self.commit_samples.load(Ordering::SeqCst)
     }
 }
 
 /// The integer GET token bucket.
+///
+/// It is visible to the parent module so the final combined GET commit can
+/// sample time and debit while the owner lock is already held.
 #[derive(Debug)]
-struct GetBudget {
+pub(super) struct GetBudget {
     units: u128,
     capacity_units: u128,
     /// Bytes of credit granted per elapsed second.
