@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-pub use admission::{ConfigError, PeerBinding, RpcLimits};
+pub use admission::{ConfigError, MAX_PEER_BINDINGS, PeerBinding, RpcLimits};
 pub use error::{ErrorCode, ServiceError};
 pub(crate) use negotiation::{ValidatedHeader, validate_header};
 pub use types::{

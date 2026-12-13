@@ -20,8 +20,8 @@ use crate::catalog::etcd::{
 use crate::catalog::kv::{Kv, KvFailure, RangeReply, RangeSpec, TxnReply, TxnSpec};
 
 use super::backend::{
-    Connector, ControlBackend, ControlCompare, ControlTxn, ControlWrite, GrantTxn, LeaseReply,
-    ProvisioningTxn, RecoveryTxn, checked_kv_header, validate_lease_reply,
+    Connector, ControlBackend, ControlCompare, ControlTxn, ControlWrite, EnrollmentTxn, GrantTxn,
+    LeaseReply, ProvisioningTxn, RecoveryTxn, checked_kv_header, validate_lease_reply,
 };
 use super::types::{ControlError, ControlResult};
 
@@ -261,6 +261,18 @@ impl ControlBackend for EtcdControlBackend {
             spec.validate().map_err(|_| KvFailure::InvalidResponse)?;
             let (compares, writes) = spec.parts();
             let txn = build_control_txn(compares, writes);
+            let response = self.kv.txn(txn).await.map_err(|error| map_error(&error))?;
+            Self::validate_txn_reply(&response)
+        })
+    }
+
+    fn enrollment_txn<'a>(
+        &'a mut self,
+        spec: EnrollmentTxn,
+    ) -> Pin<Box<dyn Future<Output = Result<TxnReply, KvFailure>> + Send + 'a>> {
+        Box::pin(async move {
+            spec.validate().map_err(|_| KvFailure::InvalidResponse)?;
+            let txn = build_control_txn(&spec.compares, &spec.writes);
             let response = self.kv.txn(txn).await.map_err(|error| map_error(&error))?;
             Self::validate_txn_reply(&response)
         })

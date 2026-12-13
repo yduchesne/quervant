@@ -20,6 +20,7 @@ use crate::catalog::{
     EntryVersion, IndexId, LogicalShardId, OperationId, ProvisioningOperationId, RoutingTopology,
 };
 use crate::control::{AssignmentRevision, Incarnation, NodeId, RoleMask};
+use crate::enrollment::{EnrollmentEntry, EnrollmentRoster};
 use crate::publication::{
     CommittedGeneration, CommittedGenerationId, GrantId, InstalledOwner, OwnerEpoch,
     PointerRevision, PublicationId, PublicationPointer, RecoveryGeneration, RecoveryOperationId,
@@ -137,13 +138,13 @@ fn raw_recovery(shard: LogicalShardId, generation: u64, phase: u8, present: u8) 
     qcat(8, &body)
 }
 
-struct Fixture {
-    model: Arc<Mutex<Model>>,
-    connector: FakeConnector,
-    coord: CoordinatorDriver<FakeConnector>,
+pub(super) struct Fixture {
+    pub(super) model: Arc<Mutex<Model>>,
+    pub(super) connector: FakeConnector,
+    pub(super) coord: CoordinatorDriver<FakeConnector>,
     node: NodeDriver<FakeConnector>,
     objects: Arc<FakeObjectStore>,
-    count: u32,
+    pub(super) count: u32,
     seed: CatalogSeed,
 }
 
@@ -200,8 +201,85 @@ impl Fixture {
 
     /// Full setup: a confirmed, fully provisioned index with a live writer.
     async fn ready(count: u32) -> Self {
-        let mut fixture = Self::control(count).await;
-        fixture.seed_all_pointers();
+        let fixture = Self::control(count).await;
+        fixture.finish_ready().await
+    }
+
+    /// D05 setup: an enrolled live writer before managing and assigning the
+    /// shard, then the ordinary provisioning prerequisites.
+    pub(super) async fn d05_ready(count: u32, entries: Vec<EnrollmentEntry>) -> Self {
+        let (model, seed) = model_with_catalog(count);
+        let connector = FakeConnector::new(model.clone());
+        bootstrap(&connector).await;
+        let roster = EnrollmentRoster::new(cid(), NATIVE, entries).expect("enrollment roster");
+        let mut coord = CoordinatorDriver::with_enrollment(
+            connector.clone(),
+            CoordinatorId::new(1).unwrap(),
+            roster,
+        )
+        .unwrap();
+        assert!(matches!(
+            coord.tick().await.unwrap(),
+            CoordinatorTick::Acquired { .. }
+        ));
+        assert_eq!(
+            coord
+                .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+                .await
+                .unwrap(),
+            ChangeOutcome::Changed
+        );
+        let mut node = NodeDriver::new(
+            connector.clone(),
+            NodeId::new(1).unwrap(),
+            advert(RoleMask::BOTH),
+        );
+        assert!(matches!(
+            node.tick().await.unwrap(),
+            NodeTick::Registered { incarnation } if incarnation == Incarnation::new(1).unwrap()
+        ));
+        assert_eq!(
+            coord.bootstrap_enrollment().await.unwrap(),
+            ChangeOutcome::Changed
+        );
+        assert_eq!(
+            coord
+                .enrol_node(NodeId::new(1).unwrap(), Incarnation::new(1).unwrap())
+                .await
+                .unwrap(),
+            ChangeOutcome::Changed
+        );
+        assert_eq!(
+            coord.manage_index(id1(), policy()).await.unwrap(),
+            ChangeOutcome::Changed
+        );
+        for _ in 0..4 {
+            if matches!(coord.tick().await.unwrap(), CoordinatorTick::Changed { .. }) {
+                break;
+            }
+        }
+        let view = read_view(&connector).await;
+        assert!(
+            view.managed()[0].shards()[0].writer().is_some(),
+            "D05 setup must assign a writer"
+        );
+        let fixture = Self {
+            model,
+            connector,
+            coord,
+            node,
+            objects: Arc::new(FakeObjectStore::new(
+                ObjectStoreCapabilities::IMMUTABLE_BASELINE.with_conditional_versioned_update(true),
+            )),
+            count,
+            seed,
+        };
+        fixture.finish_ready().await
+    }
+
+    async fn finish_ready(mut self) -> Self {
+        self.seed_all_pointers();
+        let fixture = &mut self;
         let operation = provisioning_op(ALLOCATION_OP);
         assert_eq!(
             fixture
@@ -211,7 +289,7 @@ impl Fixture {
                 .unwrap(),
             BeginOutcome::Admitted
         );
-        for ordinal in 0..count {
+        for ordinal in 0..fixture.count {
             assert_eq!(
                 fixture
                     .coord
@@ -229,10 +307,10 @@ impl Fixture {
                 .unwrap(),
             FinishOutcome::Provisioned
         );
-        fixture
+        self
     }
 
-    fn shard(&self, ordinal: u32) -> LogicalShardId {
+    pub(super) fn shard(&self, ordinal: u32) -> LogicalShardId {
         shard_of(self.count, ordinal)
     }
 
@@ -302,7 +380,7 @@ impl Fixture {
         self.objects.delete(&key).await.unwrap();
     }
 
-    async fn writer(&self) -> (NodeId, Incarnation, AssignmentRevision) {
+    pub(super) async fn writer(&self) -> (NodeId, Incarnation, AssignmentRevision) {
         let view = read_view(&self.connector).await;
         let writer = view.managed()[0].shards()[0].writer().unwrap();
         (
@@ -312,7 +390,7 @@ impl Fixture {
         )
     }
 
-    async fn allocate(&mut self, ordinal: u32) -> ControlResult<WriterGrant> {
+    pub(super) async fn allocate(&mut self, ordinal: u32) -> ControlResult<WriterGrant> {
         self.coord
             .allocate_writer_grant(self.shard(ordinal), &self.objects)
             .await

@@ -22,12 +22,13 @@ use crate::catalog::{
     RoutingTopology, SchemaVersion,
 };
 use crate::publication::{
-    AdmissionFailure, CallerError, GrantId, InstalledOwner, MetadataError, OwnerEpoch,
-    PointerState, PublicationCaller, PublicationError, PublicationIntent, PublicationPointer,
-    PublicationVerifier, PublishAttempt, PublishError, ReconcileOutcome, RecoveryGeneration,
-    RecoveryOperationId, Transition, WriterGrant, checked_successor, create_or_confirm_intent,
-    map_metadata, map_publication, map_submitted_metadata, pointer_key, preserve_current_history,
-    read_authority_observation, read_persisted_intent, reconcile_attempt, verify_candidate,
+    AdmissionFailure, CallerError, GrantId, InstalledOwner, MetadataError, NodeEnrollment,
+    OwnerEpoch, PointerState, PublicationCaller, PublicationError, PublicationIntent,
+    PublicationPointer, PublicationVerifier, PublishAttempt, PublishError, ReconcileOutcome,
+    RecoveryGeneration, RecoveryOperationId, Transition, WriterGrant, checked_successor,
+    create_or_confirm_intent, map_metadata, map_publication, map_submitted_metadata, pointer_key,
+    preserve_current_history, read_authority_observation, read_persisted_intent, reconcile_attempt,
+    verify_candidate,
 };
 use quervant_objectstore::{
     ConditionalObjectStore, ConditionalWriteError, ContentDescriptor, ObjectKey, ObjectStore,
@@ -35,7 +36,7 @@ use quervant_objectstore::{
 };
 
 use super::backend::{
-    Connector, ControlCompare, ControlTxn, ControlWrite, GrantTxn, LEASE_SAFETY_MARGIN,
+    Connector, ControlCompare, ControlTxn, ControlWrite, DesiredTxn, GrantTxn, LEASE_SAFETY_MARGIN,
     LEASE_TTL_SECONDS, OPERATION_BUDGET, ProvisioningKind, RecoveryKind, RecoveryTxn, await_before,
     check_deadline, epoch_key, leader_key, live_key, state_key, term_key,
 };
@@ -53,6 +54,8 @@ use super::types::{
     ReaderMode, ReaderReport, RecoveryAuthorization, RecoveryOutcome, ReportRequest, StateRecord,
     StoredReport, TermRecord, VERSION_CAP,
 };
+use crate::enrollment::{BindingRecord, EnrollmentEntry, EnrollmentRoster};
+use crate::service::admission::AuthenticatedPeer;
 
 const CONNECT_BUDGET: Duration = Duration::from_secs(3);
 
@@ -341,6 +344,36 @@ fn keep_on_semantic(error: ControlError) -> bool {
     )
 }
 
+/// Sorted unique `(node, incarnation)` pairs that one desired state assigns.
+///
+/// A node appears at most once with one incarnation; a disagreement between two
+/// assignments is corruption rather than two candidate bindings.
+fn participant_incarnations(state: &StateRecord) -> ControlResult<Vec<(NodeId, Incarnation)>> {
+    let mut participants: Vec<(NodeId, Incarnation)> = Vec::new();
+    let mut record = |node: NodeId, incarnation: Incarnation| -> ControlResult<()> {
+        match participants.binary_search_by_key(&node, |(id, _)| *id) {
+            Ok(index) => {
+                if participants[index].1 != incarnation {
+                    return Err(ControlError::CorruptMetadata);
+                }
+            }
+            Err(index) => participants.insert(index, (node, incarnation)),
+        }
+        Ok(())
+    };
+    for managed in &state.managed {
+        for shard in &managed.shards {
+            if let Some(writer) = &shard.writer {
+                record(writer.node_id, writer.incarnation)?;
+            }
+            for reader in &shard.readers {
+                record(reader.node_id, reader.incarnation)?;
+            }
+        }
+    }
+    Ok(participants)
+}
+
 /// Allocation failures that leave the local leader proof intact.
 ///
 /// `CorruptMetadata` is included because a malformed persisted authority record
@@ -358,6 +391,24 @@ fn keep_allocation(error: ControlError) -> bool {
             | ControlError::OperationConflict
             | ControlError::MissingAuthority
             | ControlError::InvalidAuthority
+    )
+}
+
+/// Enrolment failures that leave the local leader proof intact.
+fn keep_enrollment(error: ControlError) -> bool {
+    matches!(
+        error,
+        ControlError::InvalidInput
+            | ControlError::LimitExceeded
+            | ControlError::CorruptMetadata
+            | ControlError::NotFound
+            | ControlError::NotInitialized
+            | ControlError::AlreadyInitialized
+            | ControlError::InvalidLifecycle
+            | ControlError::StaleAssignment
+            | ControlError::Revoked
+            | ControlError::WrongCluster
+            | ControlError::UnsupportedFormat
     )
 }
 
@@ -988,6 +1039,7 @@ pub(crate) struct CoordinatorDriver<C: Connector> {
     selector: usize,
     id: CoordinatorId,
     session: Option<CoordinatorSession>,
+    roster: Option<EnrollmentRoster>,
 }
 
 impl<C: Connector> CoordinatorDriver<C> {
@@ -997,7 +1049,28 @@ impl<C: Connector> CoordinatorDriver<C> {
             selector: 0,
             id,
             session: None,
+            roster: None,
         }
+    }
+
+    /// Build the D05 enrolment-enabled Coordinator driver over the immutable
+    /// operator roster. The roster must describe the same logical and native
+    /// cluster as the configured endpoints.
+    pub(crate) fn with_enrollment(
+        connector: C,
+        id: CoordinatorId,
+        roster: EnrollmentRoster,
+    ) -> ControlResult<Self> {
+        if roster.cluster_id() != connector.cluster_id() || roster.native() != connector.native() {
+            return Err(ControlError::WrongCluster);
+        }
+        Ok(Self {
+            connector,
+            selector: 0,
+            id,
+            session: None,
+            roster: Some(roster),
+        })
     }
 
     fn rotate(&mut self) {
@@ -1292,15 +1365,42 @@ impl<C: Connector> CoordinatorDriver<C> {
         if bytes.len() > super::types::MAX_FRAME_BYTES {
             return Err(ControlError::CorruptMetadata);
         }
-        let compares = snapshot.desired_guards()?;
-        let spec = ControlTxn {
-            compares,
-            writes: vec![ControlWrite::Put {
-                key: state_key(),
-                value: bytes,
-                lease: None,
-            }],
-        };
+        let mut compares = snapshot.desired_guards()?;
+        let writes = vec![ControlWrite::Put {
+            key: state_key(),
+            value: bytes,
+            lease: None,
+        }];
+        if let Some(roster) = &self.roster {
+            // D05 mode: every participating node must have one complete
+            // immutable binding, and its denial must be absent at commit.
+            let participants = participant_incarnations(&state)?;
+            if participants.len() > MAX_NODES {
+                return Err(ControlError::LimitExceeded);
+            }
+            for (node, incarnation) in participants {
+                let entry = roster
+                    .find_node(node, incarnation)
+                    .ok_or(ControlError::StaleAssignment)?;
+                let denial = store
+                    .participant_denial_key(deadline, snapshot, entry)
+                    .await?;
+                compares.push(ControlCompare::VersionEq(denial, 0));
+            }
+            let spec = DesiredTxn {
+                cluster: *self.connector.cluster_id().as_bytes(),
+                compares,
+                writes,
+            };
+            return match store
+                .submit_desired(deadline, spec, snapshot.revision)
+                .await?
+            {
+                super::store::CommitOutcome::Committed { revision } => Ok(revision),
+                super::store::CommitOutcome::Conflict => Err(ControlError::Conflict),
+            };
+        }
+        let spec = ControlTxn { compares, writes };
         store.commit(deadline, spec, snapshot.revision).await
     }
 
@@ -1986,6 +2086,22 @@ impl<C: Connector> CoordinatorDriver<C> {
             return Err(ControlError::StaleAssignment);
         }
 
+        // D05 mode: the participating writer must have one complete immutable
+        // binding, and its denial is compared absent by the grant transaction.
+        let d05_denial = match &self.roster {
+            Some(roster) => {
+                let entry = roster
+                    .find_node(writer.node_id, writer.incarnation)
+                    .ok_or(ControlError::StaleAssignment)?;
+                Some(
+                    store
+                        .participant_denial_key(deadline, &snapshot, entry)
+                        .await?,
+                )
+            }
+            None => None,
+        };
+
         // The durable allocation must be consistent with any installed owner.
         let high = allocation_high_epoch(&context.allocation)?;
         if let Some(owner) = pointer.owner() {
@@ -2091,6 +2207,9 @@ impl<C: Connector> CoordinatorDriver<C> {
             live_pair.key.clone(),
             live_pair.lease,
         ));
+        if let Some(denial) = d05_denial {
+            compares.push(ControlCompare::VersionEq(denial, 0));
+        }
         let spec = GrantTxn {
             shard,
             compares,
@@ -2099,6 +2218,10 @@ impl<C: Connector> CoordinatorDriver<C> {
                 value,
                 lease: None,
             }],
+            d05_cluster: self
+                .roster
+                .as_ref()
+                .map(|_| *self.connector.cluster_id().as_bytes()),
         };
         let submit_deadline = bounded(deadline, session.valid_until);
         if Instant::now() >= session.valid_until {
@@ -3544,6 +3667,317 @@ impl<C: Connector> CoordinatorDriver<C> {
         }
     }
 
+    // -- D05 durable incarnation enrolment --------------------------------
+
+    fn roster(&self) -> ControlResult<&EnrollmentRoster> {
+        self.roster.as_ref().ok_or(ControlError::NotInitialized)
+    }
+
+    fn roster_entry(
+        &self,
+        node: NodeId,
+        incarnation: Incarnation,
+    ) -> ControlResult<&EnrollmentEntry> {
+        self.roster()?
+            .find_node(node, incarnation)
+            .ok_or(ControlError::NotFound)
+    }
+
+    /// Explicit one-time enrolment bootstrap, fenced by this leader session.
+    pub(crate) async fn bootstrap_enrollment(&mut self) -> ControlResult<ChangeOutcome> {
+        let deadline = operation_deadline()?;
+        let Some(session) = self.session.take() else {
+            return Err(ControlError::NotLeader);
+        };
+        let result = self.bootstrap_enrollment_inner(&session, deadline).await;
+        self.finish_enrollment(session, deadline, result).await
+    }
+
+    async fn bootstrap_enrollment_inner(
+        &self,
+        session: &CoordinatorSession,
+        deadline: Instant,
+    ) -> ControlResult<ChangeOutcome> {
+        let _ = self.roster()?;
+        let deadline = bounded(deadline, session.valid_until);
+        check_deadline(deadline)?;
+        let mut store = connect_store(&self.connector, self.selector, deadline).await?;
+        let snapshot = store.snapshot(deadline, None, None).await?;
+        self.validate_leader(&snapshot, session)?;
+        match store.bootstrap_enrollment(deadline, &snapshot).await {
+            Ok(()) => Ok(ChangeOutcome::Changed),
+            Err(ControlError::AmbiguousWrite) => self.reconcile_bootstrap(session, deadline).await,
+            Err(error) => Err(error),
+        }
+    }
+
+    /// One bounded fresh re-observation after an uncertain bootstrap. The exact
+    /// durable effect is only reported while the original leader proof still
+    /// holds on that same snapshot; absence remains ambiguous.
+    async fn reconcile_bootstrap(
+        &self,
+        session: &CoordinatorSession,
+        deadline: Instant,
+    ) -> ControlResult<ChangeOutcome> {
+        let deadline = bounded(deadline, session.valid_until);
+        check_deadline(deadline)?;
+        let mut store = connect_store(&self.connector, self.selector, deadline).await?;
+        let snapshot = store.snapshot(deadline, None, None).await?;
+        self.validate_leader(&snapshot, session)?;
+        if store.bootstrap_effect(deadline, &snapshot).await? {
+            Ok(ChangeOutcome::Changed)
+        } else {
+            Err(ControlError::AmbiguousWrite)
+        }
+    }
+
+    /// Create or exactly replay one durable incarnation binding.
+    pub(crate) async fn enrol_node(
+        &mut self,
+        node: NodeId,
+        incarnation: Incarnation,
+    ) -> ControlResult<ChangeOutcome> {
+        let deadline = operation_deadline()?;
+        let Some(session) = self.session.take() else {
+            return Err(ControlError::NotLeader);
+        };
+        let result = self
+            .enrol_inner(&session, node, incarnation, deadline)
+            .await;
+        self.finish_enrollment(session, deadline, result)
+            .await
+            .map(|(_, created)| {
+                if created {
+                    ChangeOutcome::Changed
+                } else {
+                    ChangeOutcome::Unchanged
+                }
+            })
+    }
+
+    async fn enrol_inner(
+        &self,
+        session: &CoordinatorSession,
+        node: NodeId,
+        incarnation: Incarnation,
+        deadline: Instant,
+    ) -> ControlResult<(BindingRecord, bool)> {
+        let entry = self.roster_entry(node, incarnation)?;
+        let deadline = bounded(deadline, session.valid_until);
+        check_deadline(deadline)?;
+        let mut store = connect_store(&self.connector, self.selector, deadline).await?;
+        let snapshot = store.snapshot(deadline, None, Some(node)).await?;
+        self.validate_leader(&snapshot, session)?;
+        match store.bind_enrollment(deadline, &snapshot, entry).await {
+            Ok(outcome) => Ok(outcome),
+            Err(ControlError::AmbiguousWrite) => {
+                self.reconcile_binding(session, entry, deadline).await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// One bounded fresh re-observation after an uncertain bind. The exact
+    /// durable effect is only reported as an enrolment success while the same
+    /// leader proof and current membership still hold; absence remains ambiguous.
+    async fn reconcile_binding(
+        &self,
+        session: &CoordinatorSession,
+        entry: &EnrollmentEntry,
+        deadline: Instant,
+    ) -> ControlResult<(BindingRecord, bool)> {
+        let deadline = bounded(deadline, session.valid_until);
+        check_deadline(deadline)?;
+        let mut store = connect_store(&self.connector, self.selector, deadline).await?;
+        let snapshot = store.snapshot(deadline, None, Some(entry.node())).await?;
+        self.validate_leader(&snapshot, session)?;
+        match store.lookup_enrollment(deadline, &snapshot, entry).await {
+            Ok(record) => {
+                snapshot.enrollment_current(entry)?;
+                check_deadline(deadline)?;
+                Ok((record, false))
+            }
+            Err(ControlError::NotFound) => Err(ControlError::AmbiguousWrite),
+            Err(
+                error @ (ControlError::Revoked
+                | ControlError::InvalidLifecycle
+                | ControlError::StaleAssignment
+                | ControlError::Conflict
+                | ControlError::CorruptMetadata
+                | ControlError::NotLeader
+                | ControlError::LeaseLost
+                | ControlError::Deadline),
+            ) => Err(error),
+            Err(_) => Err(ControlError::AmbiguousWrite),
+        }
+    }
+
+    /// Append or exactly replay one append-only revocation denial.
+    pub(crate) async fn revoke_node(
+        &mut self,
+        node: NodeId,
+        incarnation: Incarnation,
+    ) -> ControlResult<ChangeOutcome> {
+        let deadline = operation_deadline()?;
+        let Some(session) = self.session.take() else {
+            return Err(ControlError::NotLeader);
+        };
+        let result = self
+            .revoke_inner(&session, node, incarnation, deadline)
+            .await;
+        self.finish_enrollment(session, deadline, result).await
+    }
+
+    async fn revoke_inner(
+        &self,
+        session: &CoordinatorSession,
+        node: NodeId,
+        incarnation: Incarnation,
+        deadline: Instant,
+    ) -> ControlResult<ChangeOutcome> {
+        let entry = self.roster_entry(node, incarnation)?;
+        let deadline = bounded(deadline, session.valid_until);
+        check_deadline(deadline)?;
+        let mut store = connect_store(&self.connector, self.selector, deadline).await?;
+        let snapshot = store.snapshot(deadline, None, Some(node)).await?;
+        self.validate_leader(&snapshot, session)?;
+        match store.deny_enrollment(deadline, &snapshot, entry).await {
+            Ok(true) => Ok(ChangeOutcome::Changed),
+            Ok(false) => Ok(ChangeOutcome::Unchanged),
+            Err(ControlError::AmbiguousWrite) => {
+                self.reconcile_denial(session, entry, deadline).await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// One bounded fresh re-observation after an uncertain denial. As with bind
+    /// and bootstrap confirmation, the historical effect is only reported while
+    /// the original leader proof still holds on the same snapshot.
+    async fn reconcile_denial(
+        &self,
+        session: &CoordinatorSession,
+        entry: &EnrollmentEntry,
+        deadline: Instant,
+    ) -> ControlResult<ChangeOutcome> {
+        let deadline = bounded(deadline, session.valid_until);
+        check_deadline(deadline)?;
+        let mut store = connect_store(&self.connector, self.selector, deadline).await?;
+        let snapshot = store.snapshot(deadline, None, Some(entry.node())).await?;
+        self.validate_leader(&snapshot, session)?;
+        if store.denial_applied(deadline, &snapshot, entry).await? {
+            Ok(ChangeOutcome::Changed)
+        } else {
+            Err(ControlError::AmbiguousWrite)
+        }
+    }
+
+    /// Read-only historical binding lookup for one enrolled incarnation.
+    #[allow(dead_code)]
+    pub(crate) async fn lookup_enrollment(
+        &mut self,
+        node: NodeId,
+        incarnation: Incarnation,
+    ) -> ControlResult<BindingRecord> {
+        let entry = self.roster_entry(node, incarnation)?;
+        let deadline = operation_deadline()?;
+        let mut store = connect_store(&self.connector, self.selector, deadline).await?;
+        let snapshot = store.snapshot(deadline, None, Some(node)).await?;
+        store.lookup_enrollment(deadline, &snapshot, entry).await
+    }
+
+    /// Issue one current node publication caller for an already authenticated
+    /// D01 peer. This is crate-internal; it never mints a caller from a request,
+    /// grant, old binding, certificate subject or caller-supplied tuple.
+    #[allow(dead_code)]
+    pub(crate) async fn issue_node_caller(
+        &mut self,
+        peer: &AuthenticatedPeer,
+    ) -> ControlResult<PublicationCaller> {
+        let principal = peer.principal();
+        if principal.role() != crate::service::ServiceRole::SearchNode {
+            return Err(ControlError::PermissionDenied);
+        }
+        let entry = self
+            .roster()?
+            .find_principal(principal.principal_id())
+            .ok_or(ControlError::PermissionDenied)?;
+        if entry.fingerprint() != peer.fingerprint()
+            || entry.role() != crate::service::ServiceRole::SearchNode
+        {
+            return Err(ControlError::PermissionDenied);
+        }
+        let deadline = operation_deadline()?;
+        let mut store = connect_store(&self.connector, self.selector, deadline).await?;
+        let snapshot = store.snapshot(deadline, None, Some(entry.node())).await?;
+        let record = store.lookup_enrollment(deadline, &snapshot, entry).await?;
+        if record.node != entry.node()
+            || record.incarnation != entry.incarnation()
+            || record.fingerprint != *entry.fingerprint()
+            || record.principal != entry.principal_bytes()
+        {
+            return Err(ControlError::PermissionDenied);
+        }
+        let profile = snapshot
+            .state
+            .profile(entry.node())
+            .ok_or(ControlError::PermissionDenied)?;
+        if profile.mode != NodeMode::Enabled
+            || snapshot.epoch(entry.node()) != Some(entry.incarnation())
+        {
+            return Err(ControlError::PermissionDenied);
+        }
+        let live = snapshot
+            .live(entry.node())
+            .ok_or(ControlError::PermissionDenied)?;
+        if live.incarnation != entry.incarnation() {
+            return Err(ControlError::PermissionDenied);
+        }
+        check_deadline(deadline)?;
+        let enrollment = NodeEnrollment::new(entry.principal_id(), record.node, record.incarnation)
+            .map_err(|_| ControlError::PermissionDenied)?;
+        PublicationCaller::node(principal, &enrollment).map_err(|_| ControlError::PermissionDenied)
+    }
+
+    /// Restore or abandon the leader session after an enrolment operation.
+    async fn finish_enrollment<T>(
+        &mut self,
+        session: CoordinatorSession,
+        deadline: Instant,
+        result: ControlResult<T>,
+    ) -> ControlResult<T> {
+        let deadline = bounded(deadline, session.valid_until);
+        match result {
+            Ok(value) => {
+                if Instant::now() >= deadline {
+                    self.maybe_rotate(ControlError::Deadline);
+                    return Err(ControlError::Deadline);
+                }
+                self.session = Some(session);
+                Ok(value)
+            }
+            Err(error) if keep_enrollment(error) => {
+                if Instant::now() >= deadline {
+                    self.maybe_rotate(ControlError::Deadline);
+                    return Err(ControlError::Deadline);
+                }
+                self.session = Some(session);
+                Err(error)
+            }
+            Err(ControlError::Conflict) => {
+                if self.still_leader(&session, deadline).await {
+                    self.session = Some(session);
+                }
+                Err(ControlError::Conflict)
+            }
+            Err(error) => {
+                emit_lost(error);
+                self.maybe_rotate(error);
+                Err(error)
+            }
+        }
+    }
+
     /// Explicitly resign the current leadership.
     pub async fn resign(&mut self) -> ControlResult<ChangeOutcome> {
         let deadline = operation_deadline()?;
@@ -3641,6 +4075,8 @@ pub(crate) struct NodeDriver<C: Connector> {
     node: NodeId,
     advert: super::types::Advertisement,
     session: Option<NodeSession>,
+    guard: Option<Incarnation>,
+    guard_stopped: bool,
 }
 
 impl<C: Connector> NodeDriver<C> {
@@ -3651,6 +4087,28 @@ impl<C: Connector> NodeDriver<C> {
             node,
             advert,
             session: None,
+            guard: None,
+            guard_stopped: false,
+        }
+    }
+
+    /// Build a guarded D05 registration driver. The immutable operator
+    /// expectation is the exact successor incarnation this agent may register;
+    /// any other checked epoch stops it from registering again.
+    pub(crate) fn new_guarded(
+        connector: C,
+        node: NodeId,
+        advert: super::types::Advertisement,
+        expected: Incarnation,
+    ) -> Self {
+        Self {
+            connector,
+            selector: 0,
+            node,
+            advert,
+            session: None,
+            guard: Some(expected),
+            guard_stopped: false,
         }
     }
 
@@ -3663,6 +4121,9 @@ impl<C: Connector> NodeDriver<C> {
 
     /// Run one membership tick.
     pub async fn tick(&mut self) -> ControlResult<NodeTick> {
+        if self.guard_stopped {
+            return Err(ControlError::LeaseLost);
+        }
         let deadline = operation_deadline()?;
         let Some(session) = self.session.take() else {
             let result = self.register_inner(deadline).await;
@@ -3710,6 +4171,13 @@ impl<C: Connector> NodeDriver<C> {
             None => Incarnation::new(1)?,
             Some(current) => current.checked_next()?,
         };
+        if let Some(expected) = self.guard
+            && incarnation != expected
+        {
+            // Never choose or accept a different successor.
+            self.guard_stopped = true;
+            return Err(ControlError::Conflict);
+        }
         let started = Instant::now();
         let lease = store.grant(deadline).await?;
         let valid_until = checked_renewal_until(started, lease.ttl, deadline)?;
@@ -3781,12 +4249,27 @@ impl<C: Connector> NodeDriver<C> {
             ],
         };
         let submit_deadline = bounded(deadline, valid_until);
-        match store
-            .submit(submit_deadline, spec, snapshot.revision)
-            .await?
-        {
+        let outcome = match store.submit(submit_deadline, spec, snapshot.revision).await {
+            Ok(outcome) => outcome,
+            Err(ControlError::AmbiguousWrite) if self.guard.is_some() => {
+                return self
+                    .reconcile_guarded_registration(incarnation, lease.id, deadline)
+                    .await;
+            }
+            Err(error) => return Err(error),
+        };
+        match outcome {
             super::store::CommitOutcome::Committed { .. } => {
-                check_committed(submit_deadline)?;
+                if let Err(error) = check_committed(submit_deadline) {
+                    if self.guard.is_some() {
+                        // A committed-but-locally-uncertain guarded registration
+                        // confirms only its own exact lease/live identity.
+                        return self
+                            .reconcile_guarded_registration(incarnation, lease.id, deadline)
+                            .await;
+                    }
+                    return Err(error);
+                }
                 self.session = Some(NodeSession {
                     incarnation,
                     lease_id: lease.id,
@@ -3801,8 +4284,68 @@ impl<C: Connector> NodeDriver<C> {
                 );
                 Ok(NodeTick::Registered { incarnation })
             }
-            super::store::CommitOutcome::Conflict => Err(ControlError::Conflict),
+            super::store::CommitOutcome::Conflict => {
+                if self.guard.is_some() {
+                    self.guard_stopped = true;
+                }
+                Err(ControlError::Conflict)
+            }
         }
+    }
+
+    /// Reconcile one submitted guarded registration read-only. Only the exact
+    /// owned lease/live identity confirms the registration; any other state
+    /// stops this agent from submitting a second transaction.
+    async fn reconcile_guarded_registration(
+        &mut self,
+        incarnation: Incarnation,
+        lease_id: i64,
+        operation_deadline: Instant,
+    ) -> ControlResult<NodeTick> {
+        let now = Instant::now();
+        let Some(cap) = now.checked_add(Duration::from_secs(1)) else {
+            self.guard_stopped = true;
+            return Err(ControlError::AmbiguousWrite);
+        };
+        let deadline = if operation_deadline < cap {
+            operation_deadline
+        } else {
+            cap
+        };
+        if now >= deadline {
+            self.guard_stopped = true;
+            return Err(ControlError::AmbiguousWrite);
+        }
+        let Ok(mut store) = connect_store(&self.connector, self.selector, deadline).await else {
+            self.guard_stopped = true;
+            return Err(ControlError::AmbiguousWrite);
+        };
+        let Ok(snapshot) = store.snapshot(deadline, None, Some(self.node)).await else {
+            self.guard_stopped = true;
+            return Err(ControlError::AmbiguousWrite);
+        };
+        let confirmed = snapshot.epoch(self.node) == Some(incarnation)
+            && snapshot
+                .live(self.node)
+                .is_some_and(|live| live.incarnation == incarnation && live.lease_id == lease_id)
+            && Instant::now() < deadline;
+        if !confirmed {
+            self.guard_stopped = true;
+            return Err(ControlError::AmbiguousWrite);
+        }
+        self.session = Some(NodeSession {
+            incarnation,
+            lease_id,
+            valid_until: deadline,
+        });
+        tracing::info!(
+            target: TELEMETRY_TARGET,
+            event_kind = "node_registered",
+            node_id = self.node.get(),
+            incarnation = incarnation.get(),
+            outcome = "reconciled"
+        );
+        Ok(NodeTick::Registered { incarnation })
     }
 
     fn validate_own(&self, snapshot: &Snapshot, session: &NodeSession) -> ControlResult<()> {
@@ -4331,6 +4874,47 @@ impl Coordinator {
         }
     }
 
+    /// Build a D05 enrolment-enabled Coordinator over the immutable operator
+    /// roster. The legacy [`Coordinator::new`] path remains the D03/D04 mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::WrongCluster`] when the roster's logical or
+    /// native cluster identity differs from the configured endpoints.
+    pub fn with_enrollment(
+        endpoints: ControlEndpoints,
+        id: CoordinatorId,
+        roster: EnrollmentRoster,
+    ) -> ControlResult<Self> {
+        Ok(Self {
+            driver: CoordinatorDriver::with_enrollment(EtcdFactory::new(endpoints), id, roster)?,
+        })
+    }
+
+    /// Explicit, exclusive and create-only enrolment bootstrap.
+    pub async fn bootstrap_enrollment(&mut self) -> ControlResult<ChangeOutcome> {
+        self.driver.bootstrap_enrollment().await
+    }
+
+    /// Create or exactly replay one durable incarnation binding. The entry is
+    /// selected from the immutable operator roster; a request cannot supply one.
+    pub async fn enrol_node(
+        &mut self,
+        node: NodeId,
+        incarnation: Incarnation,
+    ) -> ControlResult<ChangeOutcome> {
+        self.driver.enrol_node(node, incarnation).await
+    }
+
+    /// Append or exactly replay one append-only revocation denial.
+    pub async fn revoke_node(
+        &mut self,
+        node: NodeId,
+        incarnation: Incarnation,
+    ) -> ControlResult<ChangeOutcome> {
+        self.driver.revoke_node(node, incarnation).await
+    }
+
     /// Run one tick.
     pub async fn tick(&mut self) -> ControlResult<CoordinatorTick> {
         self.driver.tick().await
@@ -4552,6 +5136,20 @@ impl NodeAgent {
     ) -> Self {
         Self {
             driver: NodeDriver::new(EtcdFactory::new(endpoints), id, advert),
+        }
+    }
+
+    /// Build a guarded D05 NodeAgent whose immutable operator expectation is the
+    /// exact successor incarnation. An unexpected checked epoch, an occupied
+    /// live key, a concurrent epoch change or lost proof stops registration.
+    pub fn new_guarded(
+        endpoints: ControlEndpoints,
+        id: NodeId,
+        advert: super::types::Advertisement,
+        expected: Incarnation,
+    ) -> Self {
+        Self {
+            driver: NodeDriver::new_guarded(EtcdFactory::new(endpoints), id, advert, expected),
         }
     }
 

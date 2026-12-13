@@ -2510,6 +2510,23 @@ impl crate::control::backend::ControlBackend for ReconcileFaultBackend {
         })
     }
 
+    fn enrollment_txn<'a>(
+        &'a mut self,
+        spec: crate::control::backend::EnrollmentTxn,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        quervant_distributed::catalog::kv::TxnReply,
+                        quervant_distributed::catalog::kv::KvFailure,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        self.inner.enrollment_txn(spec)
+    }
+
     fn grant_lease<'a>(
         &'a mut self,
         ttl: i64,

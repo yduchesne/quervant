@@ -2149,6 +2149,8 @@ impl ClusterFixture {
                 "readwrite",
                 "/quervant/v1/publication/recovery/",
             ),
+            // D05: only the fenced Coordinator owns durable enrolment.
+            ("d03-coord-a-role", "readwrite", "/quervant/v1/enrollment/"),
             ("d03-coord-b-role", "read", "/quervant/v1/catalog/"),
             ("d03-coord-b-role", "read", "/quervant/v1/control/"),
             ("d03-coord-b-role", "readwrite", "/quervant/v1/catalog/meta"),
@@ -2173,6 +2175,7 @@ impl ClusterFixture {
                 "readwrite",
                 "/quervant/v1/publication/recovery/",
             ),
+            ("d03-coord-b-role", "readwrite", "/quervant/v1/enrollment/"),
             ("d03-observer-role", "read", "/quervant/v1/catalog/"),
             ("d03-observer-role", "read", "/quervant/v1/control/"),
         ] {
@@ -2194,6 +2197,12 @@ impl ClusterFixture {
                 &["role", "grant-permission", role, "readwrite", key],
             );
         }
+        let cluster_hex: String = cluster_id()
+            .as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let enrolment = format!("/quervant/v1/enrollment/{cluster_hex}");
         for node in 1..=4u64 {
             let hex = format!("{node:016x}");
             let role = format!("d03-node-{hex}-role");
@@ -2229,6 +2238,32 @@ impl ClusterFixture {
                 &mut commands,
                 &["role", "grant-permission", &role, "readwrite", &live],
             );
+            // D05: a node may read only its own count, three indexes and denial.
+            let principal = format!("d03-node-{hex}");
+            let principal_hex: String = principal
+                .bytes()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            let fingerprint_hex: String = self.pki.nodes[(node - 1) as usize]
+                .fingerprint
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            let mut exact_keys = vec![
+                format!("{enrolment}/count"),
+                format!("{enrolment}/principal/{principal_hex}"),
+                format!("{enrolment}/leaf/{fingerprint_hex}"),
+            ];
+            for incarnation in 1..=2u64 {
+                exact_keys.push(format!("{enrolment}/node/{hex}/{incarnation:016x}"));
+                exact_keys.push(format!("{enrolment}/revoked/{hex}{incarnation:016x}"));
+            }
+            for key in exact_keys {
+                arg(
+                    &mut commands,
+                    &["role", "grant-permission", &role, "read", &key],
+                );
+            }
         }
 
         for (user, role) in [

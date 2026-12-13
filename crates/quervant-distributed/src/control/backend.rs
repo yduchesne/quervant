@@ -18,9 +18,13 @@ use crate::catalog::kv::{
     RangeSpec, TxnReply, TxnSpec, WriteSpec,
 };
 use crate::catalog::{IndexId, IndexName, LogicalShardId, OperationId, ProvisioningOperationId};
+use crate::enrollment::{
+    ENROLLMENT_PREFIX, EnrollmentKey, MAX_ENROLMENTS, classify_enrollment_key, count_key,
+    denial_key, leaf_key, node_key, principal_key,
+};
 use crate::publication::RecoveryOperationId;
 
-use super::types::{ControlError, ControlResult};
+use super::types::{ControlError, ControlResult, Incarnation, NodeId};
 
 /// The absolute per-operation budget.
 pub(crate) const OPERATION_BUDGET: Duration = Duration::from_secs(10);
@@ -188,109 +192,147 @@ pub(crate) struct ControlTxn {
 impl ControlTxn {
     /// Validate the structural/security bounds before any backend call.
     pub(crate) fn validate(&self) -> ControlResult<()> {
-        if self.compares.is_empty()
-            || self.compares.len() > MAX_CONTROL_COMPARES
-            || self.writes.is_empty()
-            || self.writes.len() > MAX_CONTROL_WRITES
-        {
-            return Err(ControlError::CorruptMetadata);
-        }
-        let mut total = 0usize;
-        let mut seen: Vec<(u8, Vec<u8>)> = Vec::with_capacity(self.compares.len());
-        for compare in &self.compares {
-            let key = compare.key();
-            if key.is_empty() || key.len() > MAX_KEY_BYTES {
-                return Err(ControlError::CorruptMetadata);
-            }
-            total = total
-                .checked_add(key.len())
-                .ok_or(ControlError::CorruptMetadata)?;
-            let kind = if matches!(compare, ControlCompare::PrefixVersionZero(_)) {
-                None
-            } else {
-                Some(classify_control_key(key)?)
-            };
-            match compare {
-                ControlCompare::VersionEq(_, expected) => {
-                    if *expected < 0 {
-                        return Err(ControlError::CorruptMetadata);
-                    }
-                }
-                ControlCompare::ModRevisionEq(_, expected) => {
-                    if *expected <= 0 {
-                        return Err(ControlError::CorruptMetadata);
-                    }
-                }
-                ControlCompare::ValueEq(_, value) => {
-                    if value.is_empty() || value.len() > MAX_VALUE_BYTES {
-                        return Err(ControlError::CorruptMetadata);
-                    }
-                    total = total
-                        .checked_add(value.len())
-                        .ok_or(ControlError::CorruptMetadata)?;
-                }
-                ControlCompare::LeaseEq(_, expected) => {
-                    if *expected < 0
-                        || !matches!(kind, Some(ControlKeyKind::Leader | ControlKeyKind::Live))
-                    {
-                        return Err(ControlError::CorruptMetadata);
-                    }
-                }
-                ControlCompare::PrefixVersionZero(prefix) => {
-                    if prefix.as_slice() != CONTROL_PREFIX {
-                        return Err(ControlError::CorruptMetadata);
-                    }
-                }
-            }
-            let identity = (compare.kind_tag(), key.to_vec());
-            if seen.contains(&identity) {
-                return Err(ControlError::CorruptMetadata);
-            }
-            seen.push(identity);
-        }
-        let mut written: Vec<Vec<u8>> = Vec::with_capacity(self.writes.len());
-        for write in &self.writes {
-            let key = write.key();
-            if key.is_empty() || key.len() > MAX_KEY_BYTES {
-                return Err(ControlError::CorruptMetadata);
-            }
-            let kind = classify_control_key(key)?;
-            if written.iter().any(|existing| existing == key) {
-                return Err(ControlError::CorruptMetadata);
-            }
-            written.push(key.to_vec());
-            total = total
-                .checked_add(key.len())
-                .ok_or(ControlError::CorruptMetadata)?;
-            match write {
-                ControlWrite::Put { value, lease, .. } => {
-                    if value.is_empty() || value.len() > MAX_VALUE_BYTES {
-                        return Err(ControlError::CorruptMetadata);
-                    }
-                    total = total
-                        .checked_add(value.len())
-                        .ok_or(ControlError::CorruptMetadata)?;
-                    match (lease, kind) {
-                        (
-                            None,
-                            ControlKeyKind::Term | ControlKeyKind::State | ControlKeyKind::Epoch,
-                        ) => {}
-                        (Some(id), ControlKeyKind::Leader | ControlKeyKind::Live) if *id > 0 => {}
-                        _ => return Err(ControlError::CorruptMetadata),
-                    }
-                }
-                ControlWrite::DeleteExact(_) => {
-                    if !matches!(kind, ControlKeyKind::Leader | ControlKeyKind::Live) {
-                        return Err(ControlError::CorruptMetadata);
-                    }
-                }
-            }
-        }
-        if total > MAX_TXN_BYTES {
-            return Err(ControlError::CorruptMetadata);
-        }
-        Ok(())
+        validate_control_parts(&self.compares, &self.writes, None)
     }
+}
+
+/// One D05-mode desired-state transaction: the ordinary control transaction
+/// shape plus one absence compare per participating node's enrolment denial.
+///
+/// The denial compares are the only enrolment keys this route admits; they can
+/// never write or replace enrolment state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DesiredTxn {
+    pub(crate) cluster: [u8; 16],
+    pub(crate) compares: Vec<ControlCompare>,
+    pub(crate) writes: Vec<ControlWrite>,
+}
+
+impl DesiredTxn {
+    pub(crate) fn validate(&self) -> ControlResult<()> {
+        validate_control_parts(&self.compares, &self.writes, Some(&self.cluster))
+    }
+}
+
+fn validate_control_parts(
+    compares: &[ControlCompare],
+    writes: &[ControlWrite],
+    d05_cluster: Option<&[u8; 16]>,
+) -> ControlResult<()> {
+    if compares.is_empty()
+        || compares.len() > MAX_CONTROL_COMPARES
+        || writes.is_empty()
+        || writes.len() > MAX_CONTROL_WRITES
+    {
+        return Err(ControlError::CorruptMetadata);
+    }
+    let mut total = 0usize;
+    let mut seen: Vec<(u8, Vec<u8>)> = Vec::with_capacity(compares.len());
+    for compare in compares {
+        let key = compare.key();
+        if key.is_empty() || key.len() > MAX_KEY_BYTES {
+            return Err(ControlError::CorruptMetadata);
+        }
+        total = total
+            .checked_add(key.len())
+            .ok_or(ControlError::CorruptMetadata)?;
+        let kind = if matches!(compare, ControlCompare::PrefixVersionZero(_)) {
+            None
+        } else if let Some(cluster) = d05_cluster
+            && key.starts_with(ENROLLMENT_PREFIX)
+        {
+            match classify_enrollment_key(key, cluster)? {
+                EnrollmentKey::Denial(..) => {
+                    if !matches!(compare, ControlCompare::VersionEq(_, 0)) {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                    None
+                }
+                _ => return Err(ControlError::CorruptMetadata),
+            }
+        } else {
+            Some(classify_control_key(key)?)
+        };
+        match compare {
+            ControlCompare::VersionEq(_, expected) => {
+                if *expected < 0 {
+                    return Err(ControlError::CorruptMetadata);
+                }
+            }
+            ControlCompare::ModRevisionEq(_, expected) => {
+                if *expected <= 0 {
+                    return Err(ControlError::CorruptMetadata);
+                }
+            }
+            ControlCompare::ValueEq(_, value) => {
+                if value.is_empty() || value.len() > MAX_VALUE_BYTES {
+                    return Err(ControlError::CorruptMetadata);
+                }
+                total = total
+                    .checked_add(value.len())
+                    .ok_or(ControlError::CorruptMetadata)?;
+            }
+            ControlCompare::LeaseEq(_, expected) => {
+                if *expected < 0
+                    || !matches!(kind, Some(ControlKeyKind::Leader | ControlKeyKind::Live))
+                {
+                    return Err(ControlError::CorruptMetadata);
+                }
+            }
+            ControlCompare::PrefixVersionZero(prefix) => {
+                if prefix.as_slice() != CONTROL_PREFIX {
+                    return Err(ControlError::CorruptMetadata);
+                }
+            }
+        }
+        let identity = (compare.kind_tag(), key.to_vec());
+        if seen.contains(&identity) {
+            return Err(ControlError::CorruptMetadata);
+        }
+        seen.push(identity);
+    }
+    let mut written: Vec<Vec<u8>> = Vec::with_capacity(writes.len());
+    for write in writes {
+        let key = write.key();
+        if key.is_empty() || key.len() > MAX_KEY_BYTES {
+            return Err(ControlError::CorruptMetadata);
+        }
+        let kind = classify_control_key(key)?;
+        if written.iter().any(|existing| existing == key) {
+            return Err(ControlError::CorruptMetadata);
+        }
+        written.push(key.to_vec());
+        total = total
+            .checked_add(key.len())
+            .ok_or(ControlError::CorruptMetadata)?;
+        match write {
+            ControlWrite::Put { value, lease, .. } => {
+                if value.is_empty() || value.len() > MAX_VALUE_BYTES {
+                    return Err(ControlError::CorruptMetadata);
+                }
+                total = total
+                    .checked_add(value.len())
+                    .ok_or(ControlError::CorruptMetadata)?;
+                match (lease, kind) {
+                    (
+                        None,
+                        ControlKeyKind::Term | ControlKeyKind::State | ControlKeyKind::Epoch,
+                    ) => {}
+                    (Some(id), ControlKeyKind::Leader | ControlKeyKind::Live) if *id > 0 => {}
+                    _ => return Err(ControlError::CorruptMetadata),
+                }
+            }
+            ControlWrite::DeleteExact(_) => {
+                if !matches!(kind, ControlKeyKind::Leader | ControlKeyKind::Live) {
+                    return Err(ControlError::CorruptMetadata);
+                }
+            }
+        }
+    }
+    if total > MAX_TXN_BYTES {
+        return Err(ControlError::CorruptMetadata);
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -696,6 +738,8 @@ pub(crate) struct GrantTxn {
     pub(crate) shard: LogicalShardId,
     pub(crate) compares: Vec<ControlCompare>,
     pub(crate) writes: Vec<ControlWrite>,
+    /// D05 mode: the exact cluster whose enrolment denials are compared absent.
+    pub(crate) d05_cluster: Option<[u8; 16]>,
 }
 
 impl GrantTxn {
@@ -717,6 +761,24 @@ impl GrantTxn {
             total = total
                 .checked_add(key.len())
                 .ok_or(ControlError::CorruptMetadata)?;
+            if let Some(cluster) = self.d05_cluster
+                && key.starts_with(ENROLLMENT_PREFIX)
+            {
+                match classify_enrollment_key(key, &cluster)? {
+                    EnrollmentKey::Denial(..) => {
+                        if !matches!(compare, ControlCompare::VersionEq(_, 0)) {
+                            return Err(ControlError::CorruptMetadata);
+                        }
+                    }
+                    _ => return Err(ControlError::CorruptMetadata),
+                }
+                let identity = (compare.kind_tag(), key.to_vec());
+                if seen_compares.contains(&identity) {
+                    return Err(ControlError::CorruptMetadata);
+                }
+                seen_compares.push(identity);
+                continue;
+            }
             let kind = classify_grant_key(key, self.shard)?;
             match compare {
                 ControlCompare::VersionEq(_, expected) => {
@@ -1288,6 +1350,518 @@ fn validate_recovery_transition(
     }
 }
 
+// ---------------------------------------------------------------------------
+// D05 enrolment transaction route.
+// ---------------------------------------------------------------------------
+
+/// Maximum compares in one enrolment transaction.
+pub(crate) const MAX_ENROLLMENT_COMPARES: usize = 32;
+/// Maximum writes in one enrolment transaction (three indexes plus the count).
+pub(crate) const MAX_ENROLLMENT_WRITES: usize = 4;
+
+/// The three admitted enrolment transaction shapes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum EnrollmentKind {
+    /// Create the one zero-count record in an empty namespace.
+    Bootstrap,
+    /// Create the three identical indexes plus one counted increment.
+    Bind,
+    /// Append one complete unleased denial.
+    Deny,
+}
+
+/// One admitted enrolment transaction with an empty failure branch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EnrollmentTxn {
+    pub(crate) kind: EnrollmentKind,
+    pub(crate) cluster: [u8; 16],
+    pub(crate) native: u64,
+    pub(crate) compares: Vec<ControlCompare>,
+    pub(crate) writes: Vec<ControlWrite>,
+}
+
+fn compares_for<'a>(compares: &'a [ControlCompare], key: &[u8]) -> Vec<&'a ControlCompare> {
+    compares
+        .iter()
+        .filter(|compare| compare.key() == key)
+        .collect()
+}
+
+/// Require exactly one nonempty value compare and one positive revision compare.
+fn guard_value_and_revision<'a>(
+    compares: &'a [ControlCompare],
+    key: &[u8],
+) -> ControlResult<&'a [u8]> {
+    let mut value: Option<&'a [u8]> = None;
+    let mut revision = false;
+    for compare in compares_for(compares, key) {
+        match compare {
+            ControlCompare::ValueEq(_, bytes) if value.is_none() && !bytes.is_empty() => {
+                value = Some(bytes.as_slice());
+            }
+            ControlCompare::ModRevisionEq(_, expected) if !revision && *expected > 0 => {
+                revision = true;
+            }
+            _ => return Err(ControlError::CorruptMetadata),
+        }
+    }
+    match (value, revision) {
+        (Some(value), true) => Ok(value),
+        _ => Err(ControlError::CorruptMetadata),
+    }
+}
+
+/// Require exactly value + positive revision + positive lease compares.
+fn guard_value_revision_lease<'a>(
+    compares: &'a [ControlCompare],
+    key: &[u8],
+) -> ControlResult<(&'a [u8], i64)> {
+    let mut value: Option<&'a [u8]> = None;
+    let mut revision = false;
+    let mut lease: Option<i64> = None;
+    for compare in compares_for(compares, key) {
+        match compare {
+            ControlCompare::ValueEq(_, bytes) if value.is_none() && !bytes.is_empty() => {
+                value = Some(bytes.as_slice());
+            }
+            ControlCompare::ModRevisionEq(_, expected) if !revision && *expected > 0 => {
+                revision = true;
+            }
+            ControlCompare::LeaseEq(_, expected) if lease.is_none() && *expected > 0 => {
+                lease = Some(*expected);
+            }
+            _ => return Err(ControlError::CorruptMetadata),
+        }
+    }
+    match (value, revision, lease) {
+        (Some(value), true, Some(lease)) => Ok((value, lease)),
+        _ => Err(ControlError::CorruptMetadata),
+    }
+}
+
+/// Require exactly value + positive revision + the exact count version.
+fn guard_value_revision_version<'a>(
+    compares: &'a [ControlCompare],
+    key: &[u8],
+) -> ControlResult<(&'a [u8], i64)> {
+    let mut value: Option<&'a [u8]> = None;
+    let mut revision = false;
+    let mut version: Option<i64> = None;
+    for compare in compares_for(compares, key) {
+        match compare {
+            ControlCompare::ValueEq(_, bytes) if value.is_none() && !bytes.is_empty() => {
+                value = Some(bytes.as_slice());
+            }
+            ControlCompare::ModRevisionEq(_, expected) if !revision && *expected > 0 => {
+                revision = true;
+            }
+            ControlCompare::VersionEq(_, expected) if version.is_none() && *expected >= 0 => {
+                version = Some(*expected);
+            }
+            _ => return Err(ControlError::CorruptMetadata),
+        }
+    }
+    match (value, revision, version) {
+        (Some(value), true, Some(version)) => Ok((value, version)),
+        _ => Err(ControlError::CorruptMetadata),
+    }
+}
+
+/// Require exactly one `VersionEq(key, 0)` absence compare.
+fn guard_absent(compares: &[ControlCompare], key: &[u8]) -> ControlResult<()> {
+    match compares_for(compares, key).as_slice() {
+        [ControlCompare::VersionEq(_, 0)] => Ok(()),
+        _ => Err(ControlError::CorruptMetadata),
+    }
+}
+
+/// Require exactly one prefix-wide absence compare for the enrolment namespace.
+fn guard_absent_prefix(compares: &[ControlCompare], prefix: &[u8]) -> ControlResult<()> {
+    let mut found = false;
+    for compare in compares {
+        if let ControlCompare::PrefixVersionZero(bytes) = compare {
+            if found || bytes.as_slice() != prefix {
+                return Err(ControlError::CorruptMetadata);
+            }
+            found = true;
+        }
+    }
+    if found {
+        Ok(())
+    } else {
+        Err(ControlError::CorruptMetadata)
+    }
+}
+
+/// Require either the absent-key leader compare or the present value/revision/
+/// lease triple and nothing else on the leader key.
+fn guard_leader(compares: &[ControlCompare]) -> ControlResult<()> {
+    let key = leader_key();
+    let found = compares_for(compares, &key);
+    if found.len() == 1 && matches!(found[0], ControlCompare::VersionEq(_, 0)) {
+        return Ok(());
+    }
+    guard_value_revision_lease(compares, &key).map(|_| ())
+}
+
+fn exact_write_count(value: &[u8], cluster: &[u8; 16], native: u64) -> ControlResult<u32> {
+    let count = crate::enrollment::decode_count(value, cluster, native)?;
+    if count > MAX_ENROLMENTS {
+        return Err(ControlError::LimitExceeded);
+    }
+    Ok(count)
+}
+
+impl EnrollmentTxn {
+    /// Validate the exact route policy, key grammar and record relationships.
+    pub(crate) fn validate(&self) -> ControlResult<()> {
+        if self.compares.is_empty() || self.compares.len() > MAX_ENROLLMENT_COMPARES {
+            return Err(ControlError::CorruptMetadata);
+        }
+        if self.writes.is_empty() || self.writes.len() > MAX_ENROLLMENT_WRITES {
+            return Err(ControlError::CorruptMetadata);
+        }
+        let cluster = self.cluster;
+        let mut total = 0usize;
+        let mut seen: Vec<(u8, Vec<u8>)> = Vec::with_capacity(self.compares.len());
+        for compare in &self.compares {
+            let key = compare.key();
+            if key.is_empty() || key.len() > MAX_KEY_BYTES {
+                return Err(ControlError::CorruptMetadata);
+            }
+            total = total
+                .checked_add(key.len())
+                .ok_or(ControlError::CorruptMetadata)?;
+            match compare {
+                ControlCompare::ValueEq(_, value) => {
+                    if value.is_empty() || value.len() > MAX_VALUE_BYTES {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                    total = total
+                        .checked_add(value.len())
+                        .ok_or(ControlError::CorruptMetadata)?;
+                }
+                ControlCompare::ModRevisionEq(_, expected) => {
+                    if *expected <= 0 {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                }
+                ControlCompare::LeaseEq(_, expected) => {
+                    if *expected <= 0 {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                }
+                ControlCompare::VersionEq(_, expected) => {
+                    if *expected < 0 {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                }
+                ControlCompare::PrefixVersionZero(prefix) => {
+                    if self.kind != EnrollmentKind::Bootstrap
+                        || prefix.as_slice() != crate::enrollment::prefix(&cluster)
+                    {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                }
+            }
+            if !matches!(compare, ControlCompare::PrefixVersionZero(_)) {
+                if key.starts_with(ENROLLMENT_PREFIX) {
+                    match classify_enrollment_key(key, &cluster)? {
+                        EnrollmentKey::Count if self.kind == EnrollmentKind::Bootstrap => {
+                            if !matches!(compare, ControlCompare::VersionEq(_, 0)) {
+                                return Err(ControlError::CorruptMetadata);
+                            }
+                        }
+                        EnrollmentKey::Count
+                        | EnrollmentKey::Principal(_)
+                        | EnrollmentKey::Leaf(_)
+                        | EnrollmentKey::Node(..)
+                        | EnrollmentKey::Denial(..)
+                            if self.kind != EnrollmentKind::Bootstrap => {}
+                        _ => return Err(ControlError::CorruptMetadata),
+                    }
+                } else {
+                    match classify_control_key(key)? {
+                        ControlKeyKind::Epoch | ControlKeyKind::Live
+                            if self.kind == EnrollmentKind::Bind => {}
+                        ControlKeyKind::Epoch | ControlKeyKind::Live => {
+                            return Err(ControlError::CorruptMetadata);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let identity = (compare.kind_tag(), key.to_vec());
+            if seen.contains(&identity) {
+                return Err(ControlError::CorruptMetadata);
+            }
+            seen.push(identity);
+        }
+
+        let mut written: Vec<(EnrollmentKey, &[u8], &[u8])> = Vec::with_capacity(self.writes.len());
+        for write in &self.writes {
+            let key = write.key();
+            if key.is_empty() || key.len() > MAX_KEY_BYTES || !key.starts_with(ENROLLMENT_PREFIX) {
+                return Err(ControlError::CorruptMetadata);
+            }
+            total = total
+                .checked_add(key.len())
+                .ok_or(ControlError::CorruptMetadata)?;
+            let classified = classify_enrollment_key(key, &cluster)?;
+            match write {
+                ControlWrite::Put {
+                    value, lease: None, ..
+                } => {
+                    if value.is_empty() || value.len() > MAX_VALUE_BYTES {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                    total = total
+                        .checked_add(value.len())
+                        .ok_or(ControlError::CorruptMetadata)?;
+                    written.push((classified, key, value));
+                }
+                ControlWrite::Put { .. } | ControlWrite::DeleteExact(_) => {
+                    return Err(ControlError::CorruptMetadata);
+                }
+            }
+        }
+        if total > MAX_TXN_BYTES {
+            return Err(ControlError::CorruptMetadata);
+        }
+
+        match self.kind {
+            EnrollmentKind::Bootstrap => self.validate_bootstrap(&written),
+            EnrollmentKind::Bind => self.validate_bind(&written),
+            EnrollmentKind::Deny => self.validate_deny(&written),
+        }
+    }
+
+    fn validate_common_leader(&self) -> ControlResult<()> {
+        guard_value_and_revision(&self.compares, CATALOG_META_KEY)?;
+        guard_value_and_revision(&self.compares, &term_key())?;
+        guard_value_and_revision(&self.compares, &state_key())?;
+        guard_leader(&self.compares)?;
+        Ok(())
+    }
+
+    fn validate_bootstrap(&self, written: &[(EnrollmentKey, &[u8], &[u8])]) -> ControlResult<()> {
+        self.validate_common_leader()?;
+        guard_absent_prefix(&self.compares, &crate::enrollment::prefix(&self.cluster))?;
+        guard_absent(&self.compares, &count_key(&self.cluster))?;
+        if written.len() != 1 {
+            return Err(ControlError::CorruptMetadata);
+        }
+        let (classified, key, value) = &written[0];
+        if *classified != EnrollmentKey::Count || *key != count_key(&self.cluster) {
+            return Err(ControlError::CorruptMetadata);
+        }
+        if exact_write_count(value, &self.cluster, self.native)? != 0 {
+            return Err(ControlError::CorruptMetadata);
+        }
+        Ok(())
+    }
+
+    fn validate_bind(&self, written: &[(EnrollmentKey, &[u8], &[u8])]) -> ControlResult<()> {
+        self.validate_common_leader()?;
+        let expected_count = count_key(&self.cluster);
+        let (count_bytes, count_version) =
+            guard_value_revision_version(&self.compares, &expected_count)?;
+        let count = crate::enrollment::decode_count(count_bytes, &self.cluster, self.native)?;
+        if count_version != i64::from(count) + 1 {
+            return Err(ControlError::CorruptMetadata);
+        }
+        if count >= MAX_ENROLMENTS {
+            return Err(ControlError::LimitExceeded);
+        }
+        if written.len() != MAX_ENROLLMENT_WRITES {
+            return Err(ControlError::CorruptMetadata);
+        }
+
+        let mut principal: Option<(Vec<u8>, &[u8])> = None;
+        let mut leaf: Option<([u8; 32], &[u8])> = None;
+        let mut node: Option<(NodeId, Incarnation, &[u8])> = None;
+        let mut counter: Option<&[u8]> = None;
+        for (classified, key, value) in written {
+            match classified {
+                EnrollmentKey::Principal(bytes) => {
+                    if *key != principal_key(&self.cluster, bytes)? || principal.is_some() {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                    principal = Some((bytes.clone(), value));
+                }
+                EnrollmentKey::Leaf(fingerprint) => {
+                    if *key != leaf_key(&self.cluster, fingerprint) || leaf.is_some() {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                    leaf = Some((*fingerprint, value));
+                }
+                EnrollmentKey::Node(node_id, incarnation) => {
+                    if *key != node_key(&self.cluster, *node_id, *incarnation) || node.is_some() {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                    node = Some((*node_id, *incarnation, value));
+                }
+                EnrollmentKey::Count => {
+                    if *key != expected_count || counter.is_some() {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                    counter = Some(value);
+                }
+                EnrollmentKey::Denial(..) => return Err(ControlError::CorruptMetadata),
+            }
+        }
+        let (
+            (key_principal, principal_value),
+            (fingerprint, leaf_value),
+            (node_id, incarnation, node_value),
+        ) = match (principal, leaf, node) {
+            (Some(principal), Some(leaf), Some(node)) => (principal, leaf, node),
+            _ => return Err(ControlError::CorruptMetadata),
+        };
+        let counter = counter.ok_or(ControlError::CorruptMetadata)?;
+        if exact_write_count(counter, &self.cluster, self.native)? != count + 1 {
+            return Err(ControlError::CorruptMetadata);
+        }
+        let record =
+            crate::enrollment::decode_binding(principal_value, &self.cluster, self.native)?;
+        if record.principal != key_principal
+            || record.fingerprint != fingerprint
+            || record.node != node_id
+            || record.incarnation != incarnation
+        {
+            return Err(ControlError::CorruptMetadata);
+        }
+        for value in [leaf_value, node_value] {
+            if value != principal_value {
+                return Err(ControlError::CorruptMetadata);
+            }
+        }
+        if crate::enrollment::encode_binding(&self.cluster, self.native, &record)?
+            != principal_value
+        {
+            return Err(ControlError::CorruptMetadata);
+        }
+
+        let epoch = guard_value_and_revision(&self.compares, &epoch_key(record.node))?;
+        let epoch_record = super::codec::decode_epoch(epoch, &self.cluster, self.native)?;
+        if epoch_record.node_id != record.node || epoch_record.incarnation != record.incarnation {
+            return Err(ControlError::CorruptMetadata);
+        }
+        let (live_bytes, lease) =
+            guard_value_revision_lease(&self.compares, &live_key(record.node))?;
+        let live = super::codec::decode_live(live_bytes, &self.cluster, self.native)?;
+        if live.node_id != record.node
+            || live.incarnation != record.incarnation
+            || live.lease_id != lease
+        {
+            return Err(ControlError::CorruptMetadata);
+        }
+        guard_absent(
+            &self.compares,
+            &principal_key(&self.cluster, &record.principal)?,
+        )?;
+        guard_absent(
+            &self.compares,
+            &leaf_key(&self.cluster, &record.fingerprint),
+        )?;
+        guard_absent(
+            &self.compares,
+            &node_key(&self.cluster, record.node, record.incarnation),
+        )?;
+        let expected_denial = denial_key(&self.cluster, record.node, record.incarnation);
+        guard_absent(&self.compares, &expected_denial)?;
+        // Exactly the keys derived from this binding may appear, and no foreign
+        // epoch/live guard for another node.
+        let expected_epoch = epoch_key(record.node);
+        let expected_live = live_key(record.node);
+        let expected_principal = principal_key(&self.cluster, &record.principal)?;
+        let expected_leaf = leaf_key(&self.cluster, &record.fingerprint);
+        let expected_node = node_key(&self.cluster, record.node, record.incarnation);
+        let allowed = [
+            expected_count.as_slice(),
+            expected_principal.as_slice(),
+            expected_leaf.as_slice(),
+            expected_node.as_slice(),
+            expected_denial.as_slice(),
+        ];
+        for compare in &self.compares {
+            let key = compare.key();
+            if key.starts_with(ENROLLMENT_PREFIX) {
+                if !allowed.contains(&key) {
+                    return Err(ControlError::CorruptMetadata);
+                }
+            } else if !matches!(compare, ControlCompare::PrefixVersionZero(_))
+                && matches!(
+                    classify_control_key(key)?,
+                    ControlKeyKind::Epoch | ControlKeyKind::Live
+                )
+                && key != expected_epoch
+                && key != expected_live
+            {
+                return Err(ControlError::CorruptMetadata);
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_deny(&self, written: &[(EnrollmentKey, &[u8], &[u8])]) -> ControlResult<()> {
+        self.validate_common_leader()?;
+        if written.len() != 1 {
+            return Err(ControlError::CorruptMetadata);
+        }
+        let (classified, key, value) = &written[0];
+        let (node, incarnation) = match classified {
+            EnrollmentKey::Denial(node, incarnation) => (*node, *incarnation),
+            _ => return Err(ControlError::CorruptMetadata),
+        };
+        if *key != denial_key(&self.cluster, node, incarnation) {
+            return Err(ControlError::CorruptMetadata);
+        }
+        let record = crate::enrollment::decode_denial(value, &self.cluster, self.native)?;
+        if record.node != node || record.incarnation != incarnation {
+            return Err(ControlError::CorruptMetadata);
+        }
+        if crate::enrollment::encode_denial(&self.cluster, self.native, &record)? != *value {
+            return Err(ControlError::CorruptMetadata);
+        }
+        let binding = crate::enrollment::encode_binding(&self.cluster, self.native, &record)?;
+        for derived in [
+            principal_key(&self.cluster, &record.principal)?,
+            leaf_key(&self.cluster, &record.fingerprint),
+            node_key(&self.cluster, record.node, record.incarnation),
+        ] {
+            let bytes = guard_value_and_revision(&self.compares, &derived)?;
+            if bytes != binding.as_slice() {
+                return Err(ControlError::CorruptMetadata);
+            }
+        }
+        let count = count_key(&self.cluster);
+        let count_bytes = guard_value_and_revision(&self.compares, &count)?;
+        let _ = crate::enrollment::decode_count(count_bytes, &self.cluster, self.native)?;
+        let expected_denial = denial_key(&self.cluster, record.node, record.incarnation);
+        guard_absent(&self.compares, &expected_denial)?;
+        let pkey = principal_key(&self.cluster, &record.principal)?;
+        let lkey = leaf_key(&self.cluster, &record.fingerprint);
+        let nkey = node_key(&self.cluster, record.node, record.incarnation);
+        for compare in &self.compares {
+            let key = compare.key();
+            if key.starts_with(ENROLLMENT_PREFIX)
+                && ![
+                    count.as_slice(),
+                    pkey.as_slice(),
+                    lkey.as_slice(),
+                    nkey.as_slice(),
+                    expected_denial.as_slice(),
+                ]
+                .contains(&key)
+            {
+                return Err(ControlError::CorruptMetadata);
+            }
+        }
+        Ok(())
+    }
+}
+
 impl From<CompareSpec> for ControlCompare {
     fn from(spec: CompareSpec) -> Self {
         match spec {
@@ -1392,6 +1966,13 @@ pub(crate) trait ControlBackend: Kv + Send {
     fn recovery_txn<'a>(
         &'a mut self,
         spec: RecoveryTxn,
+    ) -> Pin<Box<dyn Future<Output = Result<TxnReply, KvFailure>> + Send + 'a>>;
+
+    /// Submit one admitted D05 enrolment transaction. Exactly the bootstrap,
+    /// bind or deny shape is permitted; no other key or write is reachable.
+    fn enrollment_txn<'a>(
+        &'a mut self,
+        spec: EnrollmentTxn,
     ) -> Pin<Box<dyn Future<Output = Result<TxnReply, KvFailure>> + Send + 'a>>;
 
     fn grant_lease<'a>(
