@@ -557,6 +557,10 @@ pub(crate) struct OperationSnapshot {
     pub(crate) settled: bool,
     pub(crate) cleanup_done: bool,
     pub(crate) outcome: Option<OperationOutcome>,
+    /// The complete local target identity once a target-aware lifecycle bound
+    /// it, or `None` for an ordinary B2 operation or a provisional reader
+    /// reservation that has not selected its target yet.
+    pub(crate) target: Option<OperationTarget>,
 }
 
 impl OperationSnapshot {
@@ -978,6 +982,27 @@ impl OwnerState {
             .iter()
             .find(|record| record.id.assignment == assignment && record.target == Some(target))
             .map(|record| record.id)
+    }
+
+    /// The retained operation of one assignment that matches the supplied
+    /// scoped target, where `None` selects the target-unknown form.
+    fn find_scoped_target(
+        &self,
+        assignment: Assignment,
+        target: Option<OperationTarget>,
+    ) -> Option<LocalOperationId> {
+        match target {
+            Some(target) => self.find_target(assignment, target),
+            None => self
+                .records
+                .iter()
+                .find(|record| {
+                    record.id.assignment == assignment
+                        && record.target.is_none()
+                        && record.phase != Phase::Retiring
+                })
+                .map(|record| record.id),
+        }
     }
 
     fn admission_error(&self) -> Result<(), LocalError> {
@@ -2191,6 +2216,13 @@ impl LocalOwner {
         self.inner.gate.get_credit_units()
     }
 
+    /// The node-wide store gate, used only by deterministic controls that park a
+    /// provider call before its credit or dispatch commitment.
+    #[cfg(test)]
+    pub(crate) fn gate(&self) -> &StoreGate {
+        &self.inner.gate
+    }
+
     /// One explicit operation observation.
     pub(crate) fn operation(&self, id: LocalOperationId) -> Option<OperationSnapshot> {
         let state = self.inner.lock();
@@ -2204,7 +2236,87 @@ impl LocalOwner {
             settled: record.settled,
             cleanup_done: record.cleanup_done,
             outcome: record.outcome,
+            target: record.target,
         })
+    }
+
+    /// Every retained operation identity of one exact assignment.
+    ///
+    /// The scan touches at most [`MAX_LOCAL_RECORDS`] records and performs no
+    /// remote I/O, so a lifecycle observation can be derived from all actual B2
+    /// state instead of a private history that may lag it.
+    pub(crate) fn assignment_operations(&self, assignment: Assignment) -> Vec<LocalOperationId> {
+        let state = self.inner.lock();
+        state
+            .records
+            .iter()
+            .filter(|record| record.id.assignment == assignment)
+            .map(|record| record.id)
+            .collect()
+    }
+
+    /// Whether any retained operation record belongs to this exact assignment.
+    ///
+    /// This is the bounded local test used to keep per-assignment selection lanes
+    /// and diagnostic metadata tied to actual B2 state.
+    pub(crate) fn operation_retained(&self, assignment: Assignment) -> bool {
+        let state = self.inner.lock();
+        state
+            .records
+            .iter()
+            .any(|record| record.id.assignment == assignment)
+    }
+
+    /// The exact retiring operation of one assignment whose owned cleanup is
+    /// still quarantined, if any.
+    ///
+    /// This selects the record that actually carries `CleanupPending`, never a
+    /// newer history entry, so a successor that is already active can never be
+    /// mistaken for the predecessor whose cleanup must be retried.
+    pub(crate) fn pending_cleanup(&self, assignment: Assignment) -> Option<LocalOperationId> {
+        let state = self.inner.lock();
+        state
+            .records
+            .iter()
+            .find(|record| {
+                record.id.assignment == assignment
+                    && record.phase == Phase::Retiring
+                    && record.outcome == Some(OperationOutcome::CleanupPending)
+            })
+            .map(|record| record.id)
+    }
+
+    /// Bind the complete local target identity of one provisional operation.
+    ///
+    /// A provisional reservation is keyed by its exact assignment before the
+    /// target is known; the supervised body binds the selected target exactly
+    /// once under the per-assignment selection lane. A second, different
+    /// binding is refused, so no later selection can substitute a target into
+    /// an already charged reservation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocalError::UnknownOperation`] for an unowned identity,
+    /// [`LocalError::Stale`] when the operation is no longer queued or opening,
+    /// and [`LocalError::InvalidConfiguration`] for a divergent rebind.
+    pub(crate) fn bind_target(
+        &self,
+        id: LocalOperationId,
+        target: OperationTarget,
+    ) -> Result<(), LocalError> {
+        let mut state = self.inner.lock();
+        let record = state.record_mut(id).ok_or(LocalError::UnknownOperation)?;
+        if !matches!(record.phase, Phase::Queued | Phase::Opening) {
+            return Err(LocalError::Stale(id));
+        }
+        match record.target {
+            None => {
+                record.target = Some(target);
+                Ok(())
+            }
+            Some(bound) if bound == target => Ok(()),
+            Some(_) => Err(LocalError::InvalidConfiguration),
+        }
     }
 
     /// Observe one desired assignment and enqueue it exactly once.
@@ -2368,6 +2480,35 @@ impl LocalOwner {
         assignment: Assignment,
         target: OperationTarget,
     ) -> Result<AdmitOutcome, LocalError> {
+        self.admit_scoped_operation(assignment, Some(target))
+    }
+
+    /// Reserve one provisional operation for an assignment whose target is not
+    /// known yet.
+    ///
+    /// This is the target-unknown form of [`Self::admit_target_operation`]: a
+    /// D05-C reader reservation is charged before its preselection QPUB read and
+    /// binds the selected target exactly once inside its supervised body. A
+    /// retired predecessor that still owns its charge, workspace and pins is
+    /// retained unchanged; only a stale queued attempt is discarded.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::admit_target_operation`], plus [`LocalError::Stale`] for a
+    /// retained opening/active provisional reservation that is not eligible for
+    /// a second body.
+    pub(crate) fn admit_provisional_operation(
+        &self,
+        assignment: Assignment,
+    ) -> Result<AdmitOutcome, LocalError> {
+        self.admit_scoped_operation(assignment, None)
+    }
+
+    fn admit_scoped_operation(
+        &self,
+        assignment: Assignment,
+        target: Option<OperationTarget>,
+    ) -> Result<AdmitOutcome, LocalError> {
         let now = Instant::now();
         {
             let mut state = self.inner.lock();
@@ -2380,7 +2521,7 @@ impl LocalOwner {
                 }
                 return Err(error);
             }
-            if let Some(existing) = state.find_target(assignment, target) {
+            if let Some(existing) = state.find_scoped_target(assignment, target) {
                 if state
                     .record(existing)
                     .is_some_and(|record| record.phase == Phase::Retiring)
@@ -2448,7 +2589,7 @@ impl LocalOwner {
             }
             // An exact target replay after the proof observation owns no new
             // generation and retires nothing.
-            if let Some(existing) = state.find_target(assignment, target) {
+            if let Some(existing) = state.find_scoped_target(assignment, target) {
                 if state
                     .record(existing)
                     .is_some_and(|record| record.phase == Phase::Retiring)
@@ -2473,16 +2614,37 @@ impl LocalOwner {
             // Close every predecessor's new-pin admission before allocating the
             // successor. Queued predecessors are discarded with no charge; a
             // live predecessor keeps its charge, workspace and pins.
+            //
+            // A target-unknown reservation must never retire the caller's own
+            // in-flight attempt: a retained queued attempt is stale and a
+            // retained opening/active attempt is not eligible for a second body.
+            if target.is_none()
+                && let Some(record) = state.records.iter().find(|record| {
+                    record.id.assignment == assignment
+                        && record.target.is_none()
+                        && record.phase != Phase::Retiring
+                })
+            {
+                let existing = record.id;
+                if record.phase == Phase::Queued {
+                    state.discard_queued(existing);
+                } else {
+                    return Err(LocalError::Stale(existing));
+                }
+            }
             let mut discarded = [None; MAX_LOCAL_RECORDS];
             let mut discarded_count = 0;
             for record in &mut state.records {
-                if record.id.assignment != assignment || record.target == Some(target) {
+                if record.id.assignment != assignment {
+                    continue;
+                }
+                if target.is_some() && record.target == target {
                     continue;
                 }
                 if record.phase == Phase::Queued {
                     discarded[discarded_count] = Some(record.id);
                     discarded_count += 1;
-                } else {
+                } else if record.phase != Phase::Retiring {
                     record.retire_with(OperationOutcome::Cancelled);
                     retired[retired_count] = Some(record.id);
                     retired_count += 1;
@@ -2514,11 +2676,7 @@ impl LocalOwner {
                 generation,
             };
             state.records.push(OperationRecord::queued_target(
-                id,
-                Some(target),
-                role,
-                policy,
-                now,
+                id, target, role, policy, now,
             ));
             state.queue.push_back(id);
             id
@@ -2542,7 +2700,6 @@ impl LocalOwner {
         &self,
         work: OpenWork,
     ) -> Result<Option<LocalOperationId>, LocalError> {
-        let now = Instant::now();
         let id = {
             let state = self.inner.lock();
             state.admission_error()?;
@@ -2560,6 +2717,29 @@ impl LocalOwner {
             }
             id
         };
+        self.dispatch_queued(id, work).map(Some)
+    }
+
+    /// Start one exact queued operation once proof and D05-B capacity admit.
+    ///
+    /// The lifecycle addresses the operation it actually admitted instead of
+    /// whichever attempt happens to sit at the queue head, so one assignment's
+    /// parked provider I/O never lets a different assignment's work be started
+    /// with the wrong body.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed admission, proof, capacity or configuration refusal.
+    pub(crate) fn dispatch(&self, id: LocalOperationId, work: OpenWork) -> Result<(), LocalError> {
+        self.dispatch_queued(id, work).map(|_| ())
+    }
+
+    fn dispatch_queued(
+        &self,
+        id: LocalOperationId,
+        work: OpenWork,
+    ) -> Result<LocalOperationId, LocalError> {
+        let now = Instant::now();
         let opening_deadline = now
             .checked_add(OPEN_DEADLINE)
             .ok_or(LocalError::InvalidConfiguration)?;
@@ -2588,10 +2768,9 @@ impl LocalOwner {
         if let Some(pending) = state.quarantine() {
             return Err(LocalError::CleanupPending(pending));
         }
-        if state.queue.front() != Some(&id)
-            || !state
-                .record(id)
-                .is_some_and(|record| record.phase == Phase::Queued)
+        if !state
+            .record(id)
+            .is_some_and(|record| record.phase == Phase::Queued)
         {
             return Err(LocalError::Stale(id));
         }
@@ -2712,10 +2891,10 @@ impl LocalOwner {
         let record = state.record_mut(id).ok_or(LocalError::Stale(id))?;
         record.task = Some(task);
         state.tasks_started = state.tasks_started.saturating_add(1);
-        state.queue.pop_front();
+        state.queue.retain(|queued| *queued != id);
         drop(state);
         OwnerInner::ensure_timer(&self.inner);
-        Ok(Some(id))
+        Ok(id)
     }
 
     /// Build the bounded data-store scope of one admitted operation.

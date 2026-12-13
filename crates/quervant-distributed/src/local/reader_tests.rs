@@ -72,17 +72,25 @@ fn policy() -> PlacementPolicy {
 }
 
 fn profile(readers: u8) -> NodeProfile {
+    profile_with(readers, 1)
+}
+
+fn profile_with(readers: u8, bootstrap_slots: u8) -> NodeProfile {
     NodeProfile::new(
         nid(1),
         FailureDomain::new(1).unwrap(),
         RoleMask::READER,
-        NodeCapacity::new(readers, 0, 1, 4096, 4096).unwrap(),
+        NodeCapacity::new(readers, 0, bootstrap_slots, 4096, 4096).unwrap(),
     )
     .unwrap()
 }
 
 fn share() -> NodeShare {
-    NodeShare::new(4, 0, 1, 32, 8192, 16384, 8, 128, 64).unwrap()
+    share_with(1)
+}
+
+fn share_with(materializations: u64) -> NodeShare {
+    NodeShare::new(4, 0, materializations, 32, 8192, 16384, 8, 128, 64).unwrap()
 }
 
 fn schema() -> Schema {
@@ -244,11 +252,13 @@ struct Pause {
 struct CountingStore {
     inner: Arc<FakeObjectStore>,
     gets: Mutex<Vec<String>>,
+    /// Every GET with the byte bound its caller admitted.
+    admitted: Mutex<Vec<(String, u64)>>,
     puts: AtomicU64,
     heads: AtomicU64,
     deletes: AtomicU64,
     missing: Mutex<Option<String>>,
-    pause: Mutex<Option<Pause>>,
+    pause: Mutex<Option<(String, Pause)>>,
 }
 
 impl CountingStore {
@@ -256,6 +266,7 @@ impl CountingStore {
         Self {
             inner,
             gets: Mutex::new(Vec::new()),
+            admitted: Mutex::new(Vec::new()),
             puts: AtomicU64::new(0),
             heads: AtomicU64::new(0),
             deletes: AtomicU64::new(0),
@@ -266,6 +277,7 @@ impl CountingStore {
 
     fn reset(&self) {
         self.gets.lock().unwrap().clear();
+        self.admitted.lock().unwrap().clear();
         self.puts.store(0, Ordering::SeqCst);
         self.heads.store(0, Ordering::SeqCst);
         self.deletes.store(0, Ordering::SeqCst);
@@ -287,13 +299,32 @@ impl CountingStore {
     }
 
     fn arm_pause(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        self.arm_pause_on("/data/")
+    }
+
+    /// Park the next GET whose key contains `needle`.
+    fn arm_pause_on(&self, needle: &str) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (arrived, arrived_rx) = oneshot::channel();
         let (release, release_rx) = oneshot::channel();
-        *self.pause.lock().unwrap() = Some(Pause {
-            arrived,
-            release: release_rx,
-        });
+        *self.pause.lock().unwrap() = Some((
+            needle.to_owned(),
+            Pause {
+                arrived,
+                release: release_rx,
+            },
+        ));
         (arrived_rx, release)
+    }
+
+    /// The byte bound admitted for every observed GET of one exact key.
+    fn admitted_bytes(&self, key: &str) -> Vec<u64> {
+        self.admitted
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(observed, _)| observed == key)
+            .map(|(_, bytes)| *bytes)
+            .collect()
     }
 }
 
@@ -323,10 +354,18 @@ impl ObjectStore for CountingStore {
         limits: &TransferLimits,
     ) -> Result<Vec<u8>, ObjectStoreError> {
         self.gets.lock().unwrap().push(key.as_str().to_owned());
-        let pause = if key.as_str().contains("/data/") {
-            self.pause.lock().unwrap().take()
-        } else {
-            None
+        self.admitted
+            .lock()
+            .unwrap()
+            .push((key.as_str().to_owned(), limits.max_bytes));
+        let pause = {
+            let mut guard = self.pause.lock().unwrap();
+            match guard.as_ref() {
+                Some((needle, _)) if key.as_str().contains(needle.as_str()) => {
+                    guard.take().map(|(_, pause)| pause)
+                }
+                _ => None,
+            }
         };
         if let Some(pause) = pause {
             let _ = pause.arrived.send(());
@@ -452,6 +491,7 @@ fn view(
     schema_version: SchemaVersion,
     schema_sha: [u8; 32],
     readers: u8,
+    bootstrap_slots: u8,
 ) -> ControlView {
     let routing = RoutingTopology::new(2).unwrap();
     ControlView {
@@ -462,7 +502,7 @@ fn view(
         state_revision: 1,
         last_writing_term: 1,
         nodes: vec![NodeView {
-            profile: profile(readers),
+            profile: profile_with(readers, bootstrap_slots),
             mode: NodeMode::Enabled,
             last_incarnation: Some(inc(1)),
             live_incarnation: Some(inc(1)),
@@ -489,7 +529,14 @@ fn view(
                             observed: ObservedReader::NotObserved,
                         }]
                     } else {
-                        Vec::new()
+                        // The native fixture also places a reader on the sibling
+                        // shard so an independent assignment is a real desired
+                        // reader rather than an unplaced one.
+                        vec![ReaderPlacementView {
+                            assignment: assignment(number),
+                            desired_mode: ReaderMode::Assign,
+                            observed: ObservedReader::NotObserved,
+                        }]
                     },
                     diagnostics: Vec::new(),
                 })
@@ -499,18 +546,14 @@ fn view(
 }
 
 fn roster(reader_count: u8) -> CapacityRoster {
+    roster_with(profile(reader_count), share())
+}
+
+fn roster_with(profile: NodeProfile, share: NodeShare) -> CapacityRoster {
     CapacityRoster::new(
         cid(),
         NATIVE,
-        vec![
-            CapacityEntry::new(
-                profile(reader_count),
-                share(),
-                1,
-                "/var/lib/quervant/node-1",
-            )
-            .unwrap(),
-        ],
+        vec![CapacityEntry::new(profile, share, 1, "/var/lib/quervant/node-1").unwrap()],
     )
     .unwrap()
 }
@@ -526,6 +569,20 @@ struct World {
 
 impl World {
     async fn new(label: &str, target: u32, initially_committed: bool, readers: u8) -> Self {
+        Self::build(label, target, initially_committed, readers, 1, 1, false).await
+    }
+
+    /// Build one fixture with an explicit bootstrap/materialization bound and an
+    /// optional unattributable reader parent in the shared workspace root.
+    async fn build(
+        label: &str,
+        target: u32,
+        initially_committed: bool,
+        readers: u8,
+        bootstrap_slots: u8,
+        materializations: u64,
+        residue: bool,
+    ) -> Self {
         let fake = Arc::new(FakeObjectStore::immutable());
         let workspace = temp_workspace(label);
         std::fs::create_dir_all(&workspace).unwrap();
@@ -537,12 +594,23 @@ impl World {
             owner_pointer(shard_id, 1)
         };
         fake.insert_raw(&pointer_key(shard_id).unwrap(), &pointer.encode().unwrap());
+        if residue {
+            let stale = workspace.join("reader-op-999-1-0");
+            std::fs::create_dir(&stale).unwrap();
+            std::fs::write(stale.join("leftover"), b"unattributable").unwrap();
+        }
         let store = Arc::new(CountingStore::new(Arc::clone(&fake)));
         let reader = assignment(target);
         let sha = [0x11; 32];
         let proof = Arc::new(NativeProof {
             state: Mutex::new(ProofState {
-                view: Arc::new(view(reader, SchemaVersion::INITIAL, sha, readers)),
+                view: Arc::new(view(
+                    reader,
+                    SchemaVersion::INITIAL,
+                    sha,
+                    readers,
+                    bootstrap_slots,
+                )),
                 desired: Arc::from(vec![reader, assignment(1 - target)].into_boxed_slice()),
                 lease: Some(LocalLeaseProof::fixture(
                     nid(1),
@@ -560,7 +628,17 @@ impl World {
             }),
             async_observations: AtomicU64::new(0),
         });
-        let owner = Arc::new(LocalOwner::new(roster(readers), nid(1), proof.clone()).unwrap());
+        let owner = Arc::new(
+            LocalOwner::new(
+                roster_with(
+                    profile_with(readers, bootstrap_slots),
+                    share_with(materializations),
+                ),
+                nid(1),
+                proof.clone(),
+            )
+            .unwrap(),
+        );
         let lifecycle = ReaderLifecycle::new(
             owner,
             proof.clone(),
@@ -694,6 +772,37 @@ fn workspace_entries(workspace: &std::path::Path) -> usize {
         .unwrap_or(0)
 }
 
+fn workspace_names(workspace: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(workspace)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// Wait, bounded by yields, until the predicate observes the owned state.
+async fn wait_for(label: &str, mut predicate: impl FnMut() -> bool) {
+    for _ in 0..4096 {
+        if predicate() {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("{label} was not observed");
+}
+
+async fn wait_records(world: &World, expected: usize) {
+    wait_for("retained reader records", || {
+        world.lifecycle.owner().snapshot().records == expected
+    })
+    .await;
+}
+
 async fn owner_wait_settled(world: &World, operation: super::LocalOperationId) {
     world
         .lifecycle
@@ -796,7 +905,7 @@ async fn reader_n1_empty_missing_malformed_wrong_shard_recovering_and_committed(
     assert_eq!(committed.lifecycle.core_opens(), 1);
     let pin = committed.lifecycle.pin(assignment(0)).await.unwrap();
     assert_eq!(
-        query(&pin.snapshot().unwrap(), "alpha"),
+        query(pin.snapshot().unwrap(), "alpha"),
         vec!["a".to_owned()]
     );
     assert!(committed.store.data_gets() > 0);
@@ -949,10 +1058,7 @@ async fn reader_n3_target_admission_coalesces_and_rejects_stale_completion() {
     );
     assert_eq!(paused.lifecycle.core_opens(), 2);
     let pin = paused.lifecycle.pin(assignment(0)).await.unwrap();
-    assert_eq!(
-        query(&pin.snapshot().unwrap(), "beta"),
-        vec!["b".to_owned()]
-    );
+    assert_eq!(query(pin.snapshot().unwrap(), "beta"), vec!["b".to_owned()]);
 }
 
 // ---------------------------------------------------------------------------
@@ -968,7 +1074,7 @@ async fn reader_n4_owner_revision_reuse_divergence_and_proof_fences() {
     );
     let old_pin = world.lifecycle.pin(assignment(0)).await.unwrap();
     assert_eq!(
-        query(&old_pin.snapshot().unwrap(), "alpha"),
+        query(old_pin.snapshot().unwrap(), "alpha"),
         vec!["a".to_owned()]
     );
     let opens = world.lifecycle.core_opens();
@@ -996,7 +1102,7 @@ async fn reader_n4_owner_revision_reuse_divergence_and_proof_fences() {
         ReaderError::TargetRegression
     );
     assert_eq!(
-        query(&old_pin.snapshot().unwrap(), "alpha"),
+        query(old_pin.snapshot().unwrap(), "alpha"),
         vec!["a".to_owned()]
     );
     world.set_pointer(&owner_only);
@@ -1041,7 +1147,7 @@ async fn reader_n4_owner_revision_reuse_divergence_and_proof_fences() {
         ReaderError::DivergentEqualGeneration
     );
     assert_eq!(
-        query(&old_pin.snapshot().unwrap(), "alpha"),
+        query(old_pin.snapshot().unwrap(), "alpha"),
         vec!["a".to_owned()]
     );
 
@@ -1054,7 +1160,7 @@ async fn reader_n4_owner_revision_reuse_divergence_and_proof_fences() {
         ReaderError::Recovering
     );
     assert_eq!(
-        query(&old_pin.snapshot().unwrap(), "alpha"),
+        query(old_pin.snapshot().unwrap(), "alpha"),
         vec!["a".to_owned()]
     );
     world.proof.set_recovery_open(true);
@@ -1064,7 +1170,7 @@ async fn reader_n4_owner_revision_reuse_divergence_and_proof_fences() {
         ReaderError::EnrollmentUnavailable
     );
     assert_eq!(
-        query(&old_pin.snapshot().unwrap(), "alpha"),
+        query(old_pin.snapshot().unwrap(), "alpha"),
         vec!["a".to_owned()]
     );
     world.proof.set_enrollment_current(true);
@@ -1123,10 +1229,7 @@ async fn reader_n5_capacity_overlap_drain_cleanup_and_release() {
     );
     assert_eq!(world.lifecycle.core_opens(), 2);
     let pin = world.lifecycle.pin(assignment(0)).await.unwrap();
-    assert_eq!(
-        query(&pin.snapshot().unwrap(), "beta"),
-        vec!["b".to_owned()]
-    );
+    assert_eq!(query(pin.snapshot().unwrap(), "beta"), vec!["b".to_owned()]);
     drop(pin);
 
     // Empty -> first commit is admitted only after the drained empty target has
@@ -1213,6 +1316,13 @@ async fn reader_n6_unchanged_reconcile_avoids_core_work() {
     let opens = world.lifecycle.core_opens();
     let qpub = world.lifecycle.qpub_reads();
     let evidence = world.lifecycle.evidence_observations();
+    let enrollment = world.lifecycle.enrollment_checks();
+    let assignments = world.lifecycle.assignment_checks();
+    let recovery = world.lifecycle.recovery_checks();
+    // Independent boundary observations: the forwarding provider counts the
+    // exact pointer GETs and the authority fixture counts its own observations.
+    let authority = world.proof.async_observations();
+    let pointer = pointer_key(shard(0)).unwrap().as_str().to_owned();
     world.store.reset();
     for _ in 0..100 {
         assert_eq!(
@@ -1226,12 +1336,30 @@ async fn reader_n6_unchanged_reconcile_avoids_core_work() {
         0,
         "zero manifest or segment downloads"
     );
+    // Each required component is counted separately instead of one synthetic
+    // aggregate increment.
     assert_eq!(world.lifecycle.qpub_reads(), qpub + 100);
+    assert_eq!(
+        world.store.admitted_bytes(&pointer).len(),
+        100,
+        "one admitted 512-byte pointer GET per reconcile"
+    );
+    assert!(
+        world
+            .store
+            .admitted_bytes(&pointer)
+            .iter()
+            .all(|bytes| *bytes == 512)
+    );
+    assert_eq!(world.proof.async_observations(), authority + 100);
     assert_eq!(
         world.lifecycle.evidence_observations(),
         evidence + 100,
         "fresh authority observation on every reconcile"
     );
+    assert_eq!(world.lifecycle.enrollment_checks(), enrollment + 100);
+    assert_eq!(world.lifecycle.assignment_checks(), assignments + 100);
+    assert_eq!(world.lifecycle.recovery_checks(), recovery + 100);
 
     // The changed-target positive control performs exactly one new open.
     let next = world.prepare_next(0, "c", "gamma").await;
@@ -1245,7 +1373,690 @@ async fn reader_n6_unchanged_reconcile_avoids_core_work() {
     assert!(world.store.data_gets() > 0);
     let pin = world.lifecycle.pin(assignment(0)).await.unwrap();
     assert_eq!(
-        query(&pin.snapshot().unwrap(), "gamma"),
+        query(pin.snapshot().unwrap(), "gamma"),
         vec!["c".to_owned()]
     );
+}
+
+// ---------------------------------------------------------------------------
+// N7 — pin ownership: charge and workspace live exactly as long as the pin.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn reader_n7_pin_owns_charge_and_workspace_for_its_lifetime() {
+    let world = World::new("n7", 0, true, 2).await;
+    assert_eq!(
+        world.lifecycle.reconcile(assignment(0)).await.unwrap(),
+        ReaderObservation::Ready
+    );
+    assert_eq!(world.lifecycle.core_opens(), 1);
+    assert_eq!(
+        workspace_entries(&world.workspace),
+        1,
+        "one operation-owned private parent"
+    );
+
+    let pin = world.lifecycle.pin(assignment(0)).await.unwrap();
+    assert_eq!(pin.operation().assignment(), assignment(0));
+    assert!(!pin.is_empty());
+    assert!(pin.target().generation().is_some());
+    assert!(format!("{pin:?}").contains("ReaderPin"));
+    // The snapshot is borrowed from the pin: it cannot be retained past it.
+    let snapshot: &ReaderSnapshot = pin.snapshot().expect("committed snapshot");
+    assert_eq!(query(snapshot, "alpha"), vec!["a".to_owned()]);
+    assert_eq!(
+        world.lifecycle.owner().snapshot().held.reader_slots(),
+        1,
+        "the pin retains its reader charge"
+    );
+    assert_eq!(workspace_entries(&world.workspace), 1);
+
+    // Cancelling while pinned closes new acquisition but keeps the exact
+    // physical reader, its charge and its workspace for the retained pin.
+    world.lifecycle.cancel(assignment(0)).unwrap();
+    assert_eq!(
+        world.lifecycle.owner().snapshot().held.reader_slots(),
+        1,
+        "a retained pin keeps the charge"
+    );
+    assert_eq!(workspace_entries(&world.workspace), 1);
+    assert_eq!(
+        query(pin.snapshot().unwrap(), "alpha"),
+        vec!["a".to_owned()]
+    );
+    assert_ne!(
+        world.lifecycle.status(assignment(0)).observation,
+        ReaderObservation::Ready
+    );
+
+    // Physical release follows the pin, never precedes its reader use.
+    drop(pin);
+    wait_records(&world, 0).await;
+    assert_eq!(world.lifecycle.owner().snapshot().held.reader_slots(), 0);
+    assert_eq!(
+        workspace_entries(&world.workspace),
+        0,
+        "the private parent is removed only after the pin ends"
+    );
+    assert!(!world.lifecycle.owner().snapshot().cleanup_pending);
+}
+
+// ---------------------------------------------------------------------------
+// N8 — verified cleanup, exact quarantined retry and shared-root safety.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn reader_n5_workspace_cleanup_is_verified_and_retried_exactly() {
+    let world = World::new("n5-cleanup-exact", 0, true, 2).await;
+    // A pre-existing sibling in the shared root is never removed by D05.
+    let sibling = world.workspace.join("operator-notes");
+    std::fs::create_dir(&sibling).unwrap();
+    std::fs::write(sibling.join("keep"), b"keep").unwrap();
+
+    assert_eq!(
+        world.lifecycle.reconcile(assignment(0)).await.unwrap(),
+        ReaderObservation::Ready
+    );
+    let old_pin = world.lifecycle.pin(assignment(0)).await.unwrap();
+    let next = world.prepare_next(0, "b", "beta").await;
+    world.set_pointer(&successor_pointer(&world.pointer(0), &next, 0xb8));
+    // The predecessor's exact workspace removal is refused once.
+    world.lifecycle.fail_next_workspace_removal();
+    assert_eq!(
+        world.lifecycle.reconcile(assignment(0)).await.unwrap(),
+        ReaderObservation::Ready,
+        "the successor overlaps the pinned predecessor"
+    );
+    assert_eq!(
+        workspace_entries(&world.workspace),
+        3,
+        "two parents + sibling"
+    );
+    assert_eq!(
+        query(old_pin.snapshot().unwrap(), "alpha"),
+        vec!["a".to_owned()]
+    );
+
+    // Releasing the predecessor attempts the verified removal and retains its
+    // quarantine, charge and physical parent when the boundary refuses.
+    drop(old_pin);
+    wait_for("quarantined predecessor cleanup", || {
+        world.lifecycle.owner().snapshot().cleanup_pending
+    })
+    .await;
+    let pending = world.lifecycle.owner().pending_cleanup(assignment(0));
+    assert!(pending.is_some(), "the exact predecessor is quarantined");
+    assert_eq!(
+        workspace_entries(&world.workspace),
+        3,
+        "the refused parent is still physically present"
+    );
+    assert_ne!(
+        world.lifecycle.status(assignment(0)).observation,
+        ReaderObservation::Released
+    );
+
+    // A refused retry keeps the same quarantine and reports it instead of
+    // converting the failure into a release.
+    world.lifecycle.fail_next_workspace_removal();
+    assert_eq!(
+        world.lifecycle.retry_cleanup(assignment(0)).unwrap_err(),
+        ReaderError::CleanupPending
+    );
+    assert_eq!(workspace_entries(&world.workspace), 3);
+    // The retry addresses that exact retiring operation and verifies absence
+    // without disturbing the active successor.
+    world.lifecycle.retry_cleanup(assignment(0)).unwrap();
+    assert_eq!(
+        workspace_entries(&world.workspace),
+        2,
+        "only the quarantined parent was removed"
+    );
+    assert!(!world.lifecycle.owner().snapshot().cleanup_pending);
+    assert_eq!(world.lifecycle.owner().snapshot().records, 1);
+    assert!(sibling.join("keep").exists(), "the sibling survives");
+    let pin = world.lifecycle.pin(assignment(0)).await.unwrap();
+    assert_eq!(query(pin.snapshot().unwrap(), "beta"), vec!["b".to_owned()]);
+    drop(pin);
+
+    // The drained successor removes only its own parent.
+    world.lifecycle.shutdown();
+    wait_records(&world, 0).await;
+    assert_eq!(workspace_names(&world.workspace), vec!["operator-notes"]);
+    assert!(sibling.join("keep").exists());
+}
+
+#[tokio::test]
+async fn reader_n5_partial_open_failure_leaves_no_private_parent() {
+    // A failed committed open removes its exact parent and releases its charge.
+    let world = World::new("n5-partial", 0, true, 2).await;
+    let pointer = world.pointer(0);
+    let committed = pointer.committed().unwrap();
+    let manifest_key =
+        crate::publication::manifest_key(shard(0), committed.generation(), committed.manifest())
+            .unwrap();
+    world.store.set_missing(manifest_key.as_str().to_owned());
+    let sibling = world.workspace.join("keep-me");
+    std::fs::create_dir(&sibling).unwrap();
+    assert_eq!(
+        world.lifecycle.reconcile(assignment(0)).await.unwrap_err(),
+        ReaderError::OpenFailed
+    );
+    wait_records(&world, 0).await;
+    assert_eq!(workspace_names(&world.workspace), vec!["keep-me"]);
+    assert!(!world.lifecycle.owner().snapshot().cleanup_pending);
+}
+
+// ---------------------------------------------------------------------------
+// N9 — cancellation during a dispatched request after a partial workspace.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn reader_n5_cancelled_open_cleans_verified_without_ready() {
+    let world = World::new("n5-cancel", 0, true, 2).await;
+    let (arrived, release) = world.store.arm_pause();
+    let target = assignment(0);
+    let task = world.lifecycle.reconcile(target);
+    let (result, ()) = tokio::join!(task, async {
+        arrived.await.expect("dispatched data GET");
+        // The private parent is physically observable while the request is in
+        // flight, and the request has actually reached the provider.
+        assert_eq!(workspace_entries(&world.workspace), 1);
+        assert!(world.store.data_gets() >= 1);
+        let drain = world.lifecycle.shutdown();
+        assert!(matches!(drain, super::DrainOutcome::Pending { .. }));
+        assert_ne!(
+            world.lifecycle.status(target).observation,
+            ReaderObservation::Ready
+        );
+        release.send(()).expect("release the paused data GET");
+    });
+    assert_eq!(result.unwrap_err(), ReaderError::Cancelled);
+    assert_eq!(world.lifecycle.core_opens(), 1);
+    wait_records(&world, 0).await;
+    assert_eq!(
+        workspace_entries(&world.workspace),
+        0,
+        "the cancelled open cleaned its exact parent"
+    );
+    assert!(!world.lifecycle.owner().snapshot().cleanup_pending);
+    assert_ne!(
+        world.lifecycle.status(assignment(0)).observation,
+        ReaderObservation::Ready
+    );
+}
+
+// ---------------------------------------------------------------------------
+// N10 — two-slot overlap charges and parents are physically simultaneous.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn reader_n5_two_slot_overlap_charges_both_physical_readers() {
+    let world = World::build("n5-overlap", 0, true, 2, 2, 2, false).await;
+    assert_eq!(
+        world.lifecycle.reconcile(assignment(0)).await.unwrap(),
+        ReaderObservation::Ready
+    );
+    let old_pin = world.lifecycle.pin(assignment(0)).await.unwrap();
+    let next = world.prepare_next(0, "b", "beta").await;
+    world.set_pointer(&successor_pointer(&world.pointer(0), &next, 0xb8));
+    assert_eq!(
+        world.lifecycle.reconcile(assignment(0)).await.unwrap(),
+        ReaderObservation::Ready,
+        "the successor overlaps the pinned predecessor"
+    );
+    assert_eq!(world.lifecycle.core_opens(), 2);
+
+    // Both physical readers, both charges and both private parents coexist.
+    let snapshot = world.lifecycle.owner().snapshot();
+    assert_eq!(snapshot.held.reader_slots(), 2);
+    assert_eq!(snapshot.held.memory_mib(), 2 * 2 * 512);
+    assert_eq!(snapshot.held.workspace_mib(), 2 * 3 * 512);
+    assert!(snapshot.peak.reader_slots() >= 2);
+    assert!(snapshot.peak.workspace_mib() >= 2 * 3 * 512);
+    assert_eq!(workspace_entries(&world.workspace), 2);
+    assert_eq!(
+        query(old_pin.snapshot().unwrap(), "alpha"),
+        vec!["a".to_owned()]
+    );
+
+    // Releasing the predecessor returns exactly its own charge and parent.
+    drop(old_pin);
+    wait_for("predecessor release", || {
+        world.lifecycle.owner().snapshot().held.reader_slots() == 1
+    })
+    .await;
+    assert_eq!(workspace_entries(&world.workspace), 1);
+    let pin = world.lifecycle.pin(assignment(0)).await.unwrap();
+    assert_eq!(query(pin.snapshot().unwrap(), "beta"), vec!["b".to_owned()]);
+    assert_eq!(world.lifecycle.owner().snapshot().held.reader_slots(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// N11 — observations require active B2 state and complete physical release.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn reader_n11_status_requires_active_state_and_complete_release() {
+    // A failed freshness observation closes Ready but keeps the old pin exact.
+    let world = World::new("n11-freshness", 0, true, 2).await;
+    assert_eq!(
+        world.lifecycle.reconcile(assignment(0)).await.unwrap(),
+        ReaderObservation::Ready
+    );
+    let pin = world.lifecycle.pin(assignment(0)).await.unwrap();
+    let valid = world.pointer(0);
+    world.set_pointer(&owner_pointer(shard(0), 1));
+    assert_eq!(
+        world.lifecycle.reconcile(assignment(0)).await.unwrap_err(),
+        ReaderError::TargetRegression
+    );
+    assert_eq!(
+        world.lifecycle.status(assignment(0)).observation,
+        ReaderObservation::Unavailable,
+        "a failed freshness observation is never Ready"
+    );
+    assert_eq!(
+        query(pin.snapshot().unwrap(), "alpha"),
+        vec!["a".to_owned()]
+    );
+    // A matching fresh observation clears the fence and reuses the reader.
+    world.set_pointer(&valid);
+    let opens = world.lifecycle.core_opens();
+    assert_eq!(
+        world.lifecycle.reconcile(assignment(0)).await.unwrap(),
+        ReaderObservation::Ready
+    );
+    assert_eq!(world.lifecycle.core_opens(), opens, "no reopen");
+    drop(pin);
+
+    // A rollover is never a release: the successor keeps the assignment owned.
+    let roll = World::new("n11-rollover", 0, true, 2).await;
+    assert_eq!(
+        roll.lifecycle.reconcile(assignment(0)).await.unwrap(),
+        ReaderObservation::Ready
+    );
+    let old_pin = roll.lifecycle.pin(assignment(0)).await.unwrap();
+    let next = roll.prepare_next(0, "b", "beta").await;
+    roll.set_pointer(&successor_pointer(&roll.pointer(0), &next, 0xb9));
+    assert_eq!(
+        roll.lifecycle.reconcile(assignment(0)).await.unwrap(),
+        ReaderObservation::Ready
+    );
+    let new_pin = roll.lifecycle.pin(assignment(0)).await.unwrap();
+    roll.lifecycle.begin_drain();
+    assert_eq!(
+        roll.lifecycle.status(assignment(0)).observation,
+        ReaderObservation::Draining,
+        "an owned successor is never Released"
+    );
+    drop(old_pin);
+    assert_eq!(
+        roll.lifecycle.status(assignment(0)).observation,
+        ReaderObservation::Draining
+    );
+    drop(new_pin);
+    roll.lifecycle.shutdown();
+    wait_records(&roll, 0).await;
+    assert_eq!(
+        roll.lifecycle.status(assignment(0)).observation,
+        ReaderObservation::Released,
+        "only an explicit local drain with every release is Released"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// N12 — bounded history, residue refusal and independent progress.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn reader_n12_lifecycle_history_stays_within_the_reader_bound() {
+    let world = World::new("n12", 0, true, 2).await;
+    assert_eq!(
+        world.lifecycle.reconcile(assignment(0)).await.unwrap(),
+        ReaderObservation::Ready
+    );
+    let mut base = quervant_core::remote::RemoteBaseGeneration::Committed(
+        quervant_core::remote::RemoteGeneration::new(
+            world.prepared.candidate().generation(),
+            world.prepared.candidate().manifest(),
+        )
+        .unwrap(),
+    );
+    // Repeated rollovers with no status or cleanup call in between.
+    for round in 0..8u8 {
+        let key = format!("k{round}");
+        let body = format!("v{round}");
+        let next = prepare_from_base(
+            &world.fake,
+            &world.workspace,
+            shard(0),
+            base,
+            &[(key.as_str(), body.as_str())],
+        )
+        .await;
+        world.set_pointer(&successor_pointer(&world.pointer(0), &next, 0x40 + round));
+        assert_eq!(
+            world.lifecycle.reconcile(assignment(0)).await.unwrap(),
+            ReaderObservation::Ready
+        );
+        base = quervant_core::remote::RemoteBaseGeneration::Committed(
+            quervant_core::remote::RemoteGeneration::new(
+                next.candidate().generation(),
+                next.candidate().manifest(),
+            )
+            .unwrap(),
+        );
+    }
+    wait_records(&world, 1).await;
+    assert!(
+        world.lifecycle.known_records() <= super::MAX_READER_RECORDS,
+        "history stayed within the configured reader bound"
+    );
+
+    // The Empty control creates no private parent and no unbounded history.
+    let empty = World::new("n12-empty", 0, false, 2).await;
+    assert_eq!(
+        empty.lifecycle.reconcile(assignment(0)).await.unwrap(),
+        ReaderObservation::Empty
+    );
+    for _ in 0..8 {
+        assert_eq!(
+            empty.lifecycle.reconcile(assignment(0)).await.unwrap(),
+            ReaderObservation::Empty
+        );
+    }
+    assert!(empty.lifecycle.known_records() <= super::MAX_READER_RECORDS);
+    assert_eq!(workspace_entries(&empty.workspace), 0);
+    assert_eq!(empty.lifecycle.core_opens(), 0);
+}
+
+#[tokio::test]
+async fn reader_n8_residue_refuses_admission_and_never_guesses_ownership() {
+    let world = World::build("n8-residue", 0, true, 2, 1, 1, true).await;
+    let stale = world.workspace.join("reader-op-999-1-0");
+    assert_eq!(
+        world.lifecycle.reconcile(assignment(0)).await.unwrap_err(),
+        ReaderError::WorkspaceResidue
+    );
+    assert_eq!(
+        world.lifecycle.pin(assignment(0)).await.unwrap_err(),
+        ReaderError::WorkspaceResidue
+    );
+    assert_eq!(world.lifecycle.core_opens(), 0);
+    assert_eq!(world.store.get_keys().len(), 0, "no pointer read either");
+    assert!(
+        stale.join("leftover").exists(),
+        "residue is never reclaimed"
+    );
+    assert_eq!(workspace_names(&world.workspace), vec!["reader-op-999-1-0"]);
+}
+
+#[tokio::test]
+async fn reader_n8_independent_assignment_progresses_while_one_read_is_parked() {
+    // Two simultaneous opens need the approved two materializations and two
+    // profile bootstrap slots.
+    let world = World::build("n8-progress", 0, true, 4, 2, 2, false).await;
+    // A second desired reader assignment over the other shard.
+    let other = prepare(&world.fake, &world.workspace, shard(1), &[("z", "zeta")]).await;
+    let other_pointer = committed_pointer(shard(1), &other, 0xc1, 1);
+    world.fake.insert_raw(
+        &pointer_key(shard(1)).unwrap(),
+        &other_pointer.encode().unwrap(),
+    );
+
+    let (arrived, release) = world
+        .store
+        .arm_pause_on(pointer_key(shard(0)).unwrap().as_str());
+    let parked = world.lifecycle.reconcile(assignment(0));
+    let (first, second) = tokio::join!(parked, async {
+        arrived.await.expect("parked pointer GET");
+        // The other assignment selects, opens and becomes ready while the first
+        // assignment's pointer read is still parked.
+        let ready = world.lifecycle.reconcile(assignment(1)).await;
+        assert_eq!(world.lifecycle.selection_lanes(), 2);
+        release.send(()).expect("release the parked pointer GET");
+        ready
+    });
+    assert_eq!(first.unwrap(), ReaderObservation::Ready);
+    assert_eq!(second.unwrap(), ReaderObservation::Ready);
+    assert_eq!(world.lifecycle.core_opens(), 2);
+    let target = assignment(0);
+    let pin = world.lifecycle.pin(target).await.unwrap();
+    assert!(pin.snapshot().is_some());
+
+    // The closed-gate control refuses without dispatch and leaves no readiness.
+    let (before_tx, before_rx) = oneshot::channel();
+    let (resume_tx, resume_rx) = oneshot::channel();
+    let (after_tx, after_rx) = oneshot::channel();
+    world
+        .lifecycle
+        .owner()
+        .gate()
+        .set_credit_wait_hook(super::store::CreditWaitHook {
+            before_lock: before_tx,
+            resume: resume_rx,
+            after_wait: after_tx,
+        });
+    world.store.reset();
+    let target = assignment(1);
+    let task = world.lifecycle.pin(target);
+    let (closed, ()) = tokio::join!(task, async {
+        before_rx.await.expect("predispatch credit wait");
+        world.lifecycle.shutdown();
+        resume_tx.send(()).expect("resume the credit wait");
+        let _ = after_rx.await;
+    });
+    assert_eq!(closed.unwrap_err(), ReaderError::Cancelled);
+    assert_eq!(
+        world.store.get_keys().len(),
+        0,
+        "the closed gate dispatched no provider call"
+    );
+}
+
+#[tokio::test]
+async fn reader_n6_qpub_reads_are_admitted_by_the_node_wide_gate() {
+    let pointer = pointer_key(shard(0)).unwrap().as_str().to_owned();
+    let world = World::new("n6-gate", 0, true, 2).await;
+    let permits = world.lifecycle.owner().available_provider_calls();
+
+    // The private preselection read of a cold activation is charged to the
+    // provisional reader and holds one node-wide provider permit while it is in
+    // flight.
+    let (arrived, release) = world.store.arm_pause_on(&pointer);
+    let target = assignment(0);
+    let task = world.lifecycle.reconcile(target);
+    let (cold, ()) = tokio::join!(task, async {
+        arrived.await.expect("preselection QPUB GET");
+        assert_eq!(
+            world.lifecycle.owner().available_provider_calls(),
+            permits - 1,
+            "the pointer GET held a node-wide permit"
+        );
+        assert_eq!(world.lifecycle.qpub_reads(), 1);
+        release.send(()).expect("release the preselection GET");
+    });
+    assert_eq!(cold.unwrap(), ReaderObservation::Ready);
+    assert_eq!(
+        world.lifecycle.qpub_reads(),
+        2,
+        "preselection plus post-open revalidation"
+    );
+    assert_eq!(world.store.admitted_bytes(&pointer), vec![512, 512]);
+    assert_eq!(world.lifecycle.owner().available_provider_calls(), permits);
+
+    // A pin's QPUB check is likewise issued through the same operation's bounded
+    // scope.
+    world.store.reset();
+    let (arrived, release) = world.store.arm_pause_on(&pointer);
+    let task = world.lifecycle.pin(target);
+    let (pinned, ()) = tokio::join!(task, async {
+        arrived.await.expect("pin QPUB GET");
+        assert_eq!(
+            world.lifecycle.owner().available_provider_calls(),
+            permits - 1
+        );
+        release.send(()).expect("release the pin GET");
+    });
+    let pin = pinned.unwrap();
+    assert_eq!(
+        query(pin.snapshot().unwrap(), "alpha"),
+        vec!["a".to_owned()]
+    );
+    assert_eq!(world.store.admitted_bytes(&pointer), vec![512]);
+    drop(pin);
+
+    // A dispatched pointer read that is cancelled before settlement never
+    // produces readiness.
+    world.store.reset();
+    let (arrived, release) = world.store.arm_pause_on(&pointer);
+    let task = world.lifecycle.reconcile(target);
+    let (cancelled, ()) = tokio::join!(task, async {
+        arrived.await.expect("dispatched reuse QPUB GET");
+        world.lifecycle.shutdown();
+        assert_ne!(
+            world.lifecycle.status(target).observation,
+            ReaderObservation::Ready
+        );
+        release.send(()).expect("settle the dispatched GET");
+    });
+    assert_eq!(cancelled.unwrap_err(), ReaderError::Cancelled);
+    assert_eq!(world.store.admitted_bytes(&pointer), vec![512]);
+    wait_records(&world, 0).await;
+    assert_eq!(
+        world.lifecycle.owner().available_provider_calls(),
+        permits,
+        "the settled call donated its provider permit"
+    );
+}
+
+#[tokio::test]
+async fn reader_n6_closed_gate_performs_no_pointer_read_or_recovery_check() {
+    let world = World::new("n6-closed", 0, true, 2).await;
+    assert_eq!(
+        world.lifecycle.reconcile(assignment(0)).await.unwrap(),
+        ReaderObservation::Ready
+    );
+    let qpub = world.lifecycle.qpub_reads();
+    let recovery = world.lifecycle.recovery_checks();
+    let assignments = world.lifecycle.assignment_checks();
+    world.lifecycle.shutdown();
+    assert_eq!(
+        world.lifecycle.reconcile(assignment(0)).await.unwrap_err(),
+        ReaderError::Unavailable
+    );
+    assert_eq!(
+        world.lifecycle.qpub_reads(),
+        qpub,
+        "a closed gate reads no pointer"
+    );
+    assert_eq!(world.lifecycle.recovery_checks(), recovery);
+    assert_eq!(
+        world.lifecycle.assignment_checks(),
+        assignments + 1,
+        "the desired check still happens before the refusal"
+    );
+}
+
+#[tokio::test]
+async fn reader_n13_typed_refusals_and_workspace_boundaries() {
+    // Every closed failure variant has a bounded, payload-free description.
+    let variants = [
+        ReaderError::NotReader,
+        ReaderError::Proof(ProofFailure::NotDesired),
+        ReaderError::AuthorityUnavailable,
+        ReaderError::PointerMissing,
+        ReaderError::PointerMalformed,
+        ReaderError::PointerOversized,
+        ReaderError::Recovering,
+        ReaderError::EnrollmentUnavailable,
+        ReaderError::BindingMismatch,
+        ReaderError::DivergentEqualGeneration,
+        ReaderError::TargetRegression,
+        ReaderError::NotReady,
+        ReaderError::OpenFailed,
+        ReaderError::Unavailable,
+        ReaderError::Cancelled,
+        ReaderError::Deadline,
+        ReaderError::Capacity,
+        ReaderError::CleanupPending,
+        ReaderError::InvalidConfiguration,
+        ReaderError::StaleCompletion,
+        ReaderError::WorkspaceResidue,
+    ];
+    for error in variants {
+        let text = error.to_string();
+        assert!(!text.is_empty(), "{error:?} has no description");
+        assert!(text.len() <= 96, "{error:?} description is unbounded");
+        assert!(!text.contains("secret"), "{error:?} leaks a payload");
+    }
+
+    // A non-reader assignment is never admitted into the reader lifecycle.
+    let world = World::new("n13", 0, true, 2).await;
+    let writer = Assignment::new(
+        shard(0),
+        crate::control::AssignmentRole::WriterIntent,
+        nid(1),
+        inc(1),
+        rev(1),
+    )
+    .unwrap();
+    assert_eq!(
+        world.lifecycle.reconcile(writer).await.unwrap_err(),
+        ReaderError::NotReader
+    );
+    assert_eq!(
+        world.lifecycle.pin(writer).await.unwrap_err(),
+        ReaderError::NotReader
+    );
+
+    // A parked preselection read is observable as Opening and never Ready.
+    let key = pointer_key(shard(0)).unwrap().as_str().to_owned();
+    let (arrived, release) = world.store.arm_pause_on(&key);
+    let task = world.lifecycle.reconcile(assignment(0));
+    let (opening, ()) = tokio::join!(task, async {
+        arrived.await.expect("parked preselection GET");
+        assert_eq!(
+            world.lifecycle.status(assignment(0)).observation,
+            ReaderObservation::Opening
+        );
+        release.send(()).expect("release the preselection GET");
+    });
+    assert_eq!(opening.unwrap(), ReaderObservation::Ready);
+
+    // A shared root that cannot host an exclusive parent fails the exact open
+    // without inventing ownership of anything.
+    let blocked = World::new("n13-blocked", 0, true, 2).await;
+    std::fs::remove_dir_all(&blocked.workspace).unwrap();
+    std::fs::write(&blocked.workspace, b"not a directory").unwrap();
+    assert_eq!(
+        blocked
+            .lifecycle
+            .reconcile(assignment(0))
+            .await
+            .unwrap_err(),
+        ReaderError::OpenFailed
+    );
+    assert_eq!(
+        blocked.lifecycle.status(assignment(0)).observation,
+        ReaderObservation::Unavailable
+    );
+    wait_records(&blocked, 0).await;
+    assert!(!blocked.lifecycle.owner().snapshot().cleanup_pending);
+
+    // Explicit local drain observations stay within the reader-record bound.
+    let bounded = World::new("n13-drained", 0, false, 2).await;
+    for revision in 1..=18u64 {
+        let candidate = Assignment::new(
+            shard(0),
+            crate::control::AssignmentRole::Reader,
+            nid(1),
+            inc(1),
+            rev(revision),
+        )
+        .unwrap();
+        bounded.lifecycle.cancel(candidate).unwrap();
+    }
+    assert!(bounded.lifecycle.drained_records() <= super::MAX_READER_RECORDS);
 }

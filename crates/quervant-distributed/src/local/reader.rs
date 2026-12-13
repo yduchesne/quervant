@@ -8,12 +8,16 @@
 //!   generation/manifest/publication/intent descriptor) frozen together with the
 //!   assignment and the catalog schema/routing binding;
 //! * fresh guarded proof, an open NORMAL recovery gate, current enrolment and a
-//!   bounded 512-byte QPUB observation read with the scoped Reader credential;
-//! * one physical `ExternalGenerationReader::open_exact` for a committed target,
-//!   or a validated capability with no Core index for `Empty`;
+//!   bounded 512-byte QPUB observation read through the node-wide store gate, so
+//!   every pointer GET is admitted, charged, deadline-bounded and cancellable
+//!   like any other provider call;
+//! * one physical `ExternalGenerationReader::open_exact` for a committed target
+//!   inside an exclusively created, operation-owned private workspace parent, or
+//!   a validated capability with no Core index and no local directory for
+//!   `Empty`;
 //! * a per-operation typed cell owned by the supervised task and its cleanup
-//!   callback, so a local ready observation exists only after B2 settlement and
-//!   a final fresh revalidation;
+//!   callback, so a local ready observation exists only after B2 settlement, a
+//!   final fresh revalidation and verified workspace removal;
 //! * deterministic replacement: a changed target fences the predecessor's new
 //!   pins, admits one successor, and keeps the predecessor charge, workspace and
 //!   pins until actual release.
@@ -25,7 +29,7 @@
 
 use std::fmt;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -46,12 +50,22 @@ use quervant_objectstore::{ContentDescriptor, ObjectStore, ObjectStoreError, Tra
 use sha2::{Digest, Sha256};
 
 use super::{
-    AdmitOutcome, CleanupFailure, DrainOutcome, LocalError, LocalOperationId, LocalOwner, OpenWork,
-    OperationTarget, Phase, PinGuard, ProofFailure, ProofSnapshot, ScopedObjectStore,
+    AdmitOutcome, CleanupFailure, DrainOutcome, LocalError, LocalOperationId, LocalOwner,
+    MAX_READER_RECORDS, OpenOutcome, OpenWork, OperationOutcome, OperationScope, OperationTarget,
+    Phase, PinGuard, ProofFailure, ProofSnapshot, ScopedObjectStore,
 };
 
 /// The bounded QPUB observation size (the codec hard cap).
 pub(crate) const READER_POINTER_LIMIT: u64 = 512;
+
+/// The unique file-name prefix of one D05-owned private reader parent.
+///
+/// Only entries created by this lifecycle carry it, so a fresh lifecycle can
+/// detect unattributable residue without guessing which directory is its own.
+const READER_WORKSPACE_PREFIX: &str = "reader-op-";
+
+/// Bounded exclusive-name attempts for one private reader parent.
+const WORKSPACE_NAME_ATTEMPTS: u32 = 32;
 
 /// One complete committed-generation descriptor selected by the QPUB.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -315,6 +329,8 @@ pub(crate) enum ReaderError {
     InvalidConfiguration,
     /// A stale task completion was rejected.
     StaleCompletion,
+    /// The private workspace root holds unattributable reader residue.
+    WorkspaceResidue,
 }
 
 impl fmt::Display for ReaderError {
@@ -340,6 +356,7 @@ impl fmt::Display for ReaderError {
             Self::CleanupPending => "reader cleanup pending",
             Self::InvalidConfiguration => "reader configuration invalid",
             Self::StaleCompletion => "stale reader completion rejected",
+            Self::WorkspaceResidue => "reader workspace residue requires reconciliation",
         })
     }
 }
@@ -365,11 +382,19 @@ impl ReaderError {
     }
 }
 
-type ReaderCell<S> = Arc<Mutex<Option<Arc<OpenedReader<S>>>>>;
+/// Why one fresh guarded QPUB selection could not be completed.
+enum SelectionFailure {
+    /// The operation can no longer issue a scoped call; a later admission may.
+    NotEligible,
+    /// Node-wide admission is closed or quarantined; nothing owned is fenced.
+    Blocked(ReaderError),
+    /// The observed proof, pointer or integrity check actually failed.
+    Failed(ReaderError),
+}
+
 /// The physical Core reader always observes the B2-scoped store, never the raw
 /// provider adapter.
 type ScopedReader<S> = OpenedReader<ScopedObjectStore<S>>;
-type ScopedCell<S> = ReaderCell<ScopedObjectStore<S>>;
 
 /// One physically opened local reader target.
 ///
@@ -400,22 +425,21 @@ impl<S: ObjectStore + 'static> OpenedReader<S> {
     pub(crate) const fn target(&self) -> LocalReaderTarget {
         self.target
     }
-
-    /// The pinned immutable snapshot for a committed target.
-    pub(crate) fn snapshot(&self, pit: &PitHandle) -> Arc<ReaderSnapshot> {
-        Arc::clone(pit.snapshot())
-    }
 }
 
 /// One retained local reader pin.
 ///
 /// It combines the D05-B2 [`PinGuard`] with the Core [`PitHandle`] only for a
-/// committed target. Dropping it releases the Core PIT and then the B2 pin,
-/// which may drive verified cleanup.
+/// committed target. The pin's snapshot is borrowed from the pin, so the
+/// retained physical reader cannot outlive the B2 charge that authorizes it.
+/// Destruction is explicit: the Core PIT and this pin's reader reference are
+/// dropped before the guard, and the guard may then drive verified cleanup.
 pub(crate) struct ReaderPin<S: ObjectStore + 'static> {
-    guard: PinGuard,
-    opened: Arc<OpenedReader<S>>,
+    // Declaration order is drop order: the Core PIT and the pinned reader both
+    // end before the B2 pin guard that may release the operation charge.
     pit: Option<PitHandle>,
+    opened: Arc<OpenedReader<S>>,
+    guard: PinGuard,
 }
 
 impl<S: ObjectStore + 'static> ReaderPin<S> {
@@ -430,8 +454,12 @@ impl<S: ObjectStore + 'static> ReaderPin<S> {
     }
 
     /// The pinned immutable snapshot for a committed target.
-    pub(crate) fn snapshot(&self) -> Option<Arc<ReaderSnapshot>> {
-        self.pit.as_ref().map(|pit| Arc::clone(pit.snapshot()))
+    ///
+    /// The borrow is tied to this pin: a caller cannot retain the snapshot (or a
+    /// clone of its `Arc`) past the B2 charge and private workspace that keep it
+    /// valid.
+    pub(crate) fn snapshot(&self) -> Option<&ReaderSnapshot> {
+        self.pit.as_ref().map(|pit| pit.snapshot().as_ref())
     }
 
     /// Whether this pin observed the validated empty target.
@@ -453,6 +481,9 @@ impl<S: ObjectStore + 'static> fmt::Debug for ReaderPin<S> {
 /// One bounded reader configuration.
 pub(crate) struct ReaderConfig {
     /// The private disposable workspace root.
+    ///
+    /// The lifecycle never removes this shared root; each dispatched committed
+    /// open creates and owns one exclusive reader parent inside it.
     pub(crate) workspace_root: PathBuf,
     /// The Core materialization limits.
     pub(crate) limits: IndexLimits,
@@ -473,6 +504,112 @@ impl ReaderConfig {
     }
 }
 
+/// The exclusively created private parent of one dispatched Core reader.
+///
+/// D05 creates the parent itself and passes it to Core as the disposable
+/// workspace root. Core's best-effort child removal is never trusted: the exact
+/// parent is inspected and removed by D05, and its absence is verified before
+/// the owning B2 charge may be released.
+struct WorkspaceLease {
+    path: PathBuf,
+}
+
+impl WorkspaceLease {
+    /// Exclusively create one private parent for an exact operation.
+    ///
+    /// Creation is exclusive, so a colliding or pre-existing directory is never
+    /// adopted or deleted; a collision advances the bounded attempt sequence.
+    fn create(root: &Path, operation: LocalOperationId) -> Option<Self> {
+        if std::fs::create_dir_all(root).is_err() {
+            return None;
+        }
+        for attempt in 0..WORKSPACE_NAME_ATTEMPTS {
+            let path = root.join(format!(
+                "{READER_WORKSPACE_PREFIX}{}-{}-{attempt}",
+                std::process::id(),
+                operation.generation()
+            ));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Some(Self { path }),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+/// Whether one directory name belongs to a D05-owned private reader parent.
+fn is_reader_workspace_entry(name: &std::ffi::OsStr) -> bool {
+    name.to_string_lossy().starts_with(READER_WORKSPACE_PREFIX)
+}
+
+/// Remove exactly one private parent and verify physical absence.
+///
+/// `refuse` is the deterministic operating-system-refusal seam: when set, the
+/// exact parent is left untouched and the caller keeps its token and charge.
+fn remove_workspace_verified(path: &Path, refuse: &AtomicBool) -> Result<(), CleanupFailure> {
+    if refuse.swap(false, Ordering::SeqCst) {
+        return Err(CleanupFailure);
+    }
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {}
+    }
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err(CleanupFailure),
+    }
+}
+
+/// The typed per-operation cell shared by the supervised body and its cleanup.
+///
+/// The body publishes the exact bound target, then the physical reader; the
+/// cleanup callback removes the reader only when it holds the last strong
+/// reference and then removes the exact private workspace parent.
+struct OperationCell<S: ObjectStore + 'static> {
+    binding: Option<ReaderTargetBinding>,
+    opened: Option<Arc<ScopedReader<S>>>,
+    workspace: Option<WorkspaceLease>,
+    /// The typed terminal observation of a failed supervised body.
+    ///
+    /// B2 may release the operation immediately after settlement, so the
+    /// lifecycle keeps the body's own typed outcome instead of racing a record
+    /// that may already be gone.
+    failure: Option<ReaderError>,
+}
+
+impl<S: ObjectStore + 'static> OperationCell<S> {
+    fn new() -> Self {
+        Self {
+            binding: None,
+            opened: None,
+            workspace: None,
+            failure: None,
+        }
+    }
+}
+
+type ScopedCell<S> = Arc<Mutex<OperationCell<S>>>;
+
+/// How one supervised open obtains its exact target.
+enum OpenPlan {
+    /// The target was already selected through an existing eligible operation.
+    Known(ReaderTargetBinding),
+    /// The reservation is keyed to the assignment; the body performs the
+    /// guarded preselection QPUB read and binds the target exactly once.
+    Provisional {
+        schema_version: SchemaVersion,
+        schema_sha: [u8; 32],
+        routing: RoutingTopology,
+    },
+}
+
 struct InstalledReader<S: ObjectStore + 'static> {
     binding: ReaderTargetBinding,
     operation: LocalOperationId,
@@ -480,22 +617,26 @@ struct InstalledReader<S: ObjectStore + 'static> {
 }
 
 struct PendingReader<S: ObjectStore + 'static> {
-    binding: ReaderTargetBinding,
+    assignment: Assignment,
     operation: LocalOperationId,
     cell: ScopedCell<S>,
 }
 
+/// One bounded diagnostic identity of an already admitted operation.
 struct KnownReader {
     assignment: Assignment,
     operation: LocalOperationId,
-    target: LocalReaderTarget,
+    target: Option<LocalReaderTarget>,
 }
 
 struct LifecycleState<S: ObjectStore + 'static> {
     installed: Vec<InstalledReader<S>>,
     pending: Vec<PendingReader<S>>,
     known: Vec<KnownReader>,
-    released: Vec<Assignment>,
+    /// Assignments whose exact local drain was explicitly observed.
+    drained: Vec<Assignment>,
+    /// Assignments whose latest fresh observation failed.
+    fenced: Vec<Assignment>,
     draining: bool,
 }
 
@@ -505,7 +646,8 @@ impl<S: ObjectStore + 'static> Default for LifecycleState<S> {
             installed: Vec::new(),
             pending: Vec::new(),
             known: Vec::new(),
-            released: Vec::new(),
+            drained: Vec::new(),
+            fenced: Vec::new(),
             draining: false,
         }
     }
@@ -521,17 +663,98 @@ impl<S: ObjectStore + 'static> LifecycleState<S> {
     fn pending(&self, assignment: Assignment) -> Option<&PendingReader<S>> {
         self.pending
             .iter()
-            .find(|pending| pending.binding.assignment == assignment)
+            .find(|pending| pending.assignment == assignment)
+    }
+
+    fn is_drained(&self, assignment: Assignment) -> bool {
+        self.drained.contains(&assignment)
+    }
+
+    fn is_fenced(&self, assignment: Assignment) -> bool {
+        self.fenced.contains(&assignment)
+    }
+
+    /// Record one observed freshness failure for an exact assignment, bounded by
+    /// the reader-record cap. Retained pins keep their physical reader.
+    fn mark_fenced(&mut self, assignment: Assignment) {
+        if self.fenced.contains(&assignment) {
+            return;
+        }
+        if self.fenced.len() >= MAX_READER_RECORDS {
+            self.fenced.remove(0);
+        }
+        self.fenced.push(assignment);
+    }
+
+    fn clear_fenced(&mut self, assignment: Assignment) {
+        self.fenced.retain(|fenced| *fenced != assignment);
+    }
+
+    /// Record one explicit local drain observation, bounded by the reader cap.
+    fn mark_drained(&mut self, assignment: Assignment) {
+        if self.drained.contains(&assignment) {
+            return;
+        }
+        if self.drained.len() >= MAX_READER_RECORDS {
+            self.drained.remove(0);
+        }
+        self.drained.push(assignment);
+    }
+}
+
+/// The bounded per-assignment selection lanes.
+///
+/// One assignment's parked provider I/O must not serialize another eligible
+/// assignment, so the lane replaces the former node-wide selection mutex. The
+/// lane table is bounded by [`MAX_READER_RECORDS`]; an exhausted table drops
+/// lanes whose assignment owns no lifecycle state before refusing.
+struct SelectionLanes {
+    lanes: Mutex<Vec<(Assignment, Arc<tokio::sync::Mutex<()>>)>>,
+}
+
+impl SelectionLanes {
+    fn new() -> Self {
+        Self {
+            lanes: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn lane(
+        &self,
+        assignment: Assignment,
+        keep: impl Fn(Assignment) -> bool,
+    ) -> Option<Arc<tokio::sync::Mutex<()>>> {
+        let mut lanes = self.lanes.lock().expect("reader lane lock");
+        if let Some((_, lane)) = lanes.iter().find(|(known, _)| *known == assignment) {
+            return Some(Arc::clone(lane));
+        }
+        if lanes.len() >= MAX_READER_RECORDS {
+            lanes.retain(|(known, _)| keep(*known));
+            if lanes.len() >= MAX_READER_RECORDS {
+                return None;
+            }
+        }
+        let lane = Arc::new(tokio::sync::Mutex::new(()));
+        lanes.push((assignment, Arc::clone(&lane)));
+        Some(lane)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.lanes.lock().expect("reader lane lock").len()
     }
 }
 
 /// Explicit bounded reader counters, used by deterministic tests and explicit
 /// observations. They are never consulted by lifecycle decisions.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ReaderCounters {
     core_opens: Arc<AtomicU64>,
     qpub_reads: Arc<AtomicU64>,
     evidence_observations: Arc<AtomicU64>,
+    enrollment_checks: Arc<AtomicU64>,
+    assignment_checks: Arc<AtomicU64>,
+    recovery_checks: Arc<AtomicU64>,
 }
 
 /// The exact-generation local reader lifecycle.
@@ -542,9 +765,11 @@ pub(crate) struct ReaderLifecycle<S: ObjectStore + 'static> {
     config: ReaderConfig,
     registry: AnalyzerRegistry,
     state: Mutex<LifecycleState<S>>,
-    select: tokio::sync::Mutex<()>,
+    lanes: SelectionLanes,
     counters: ReaderCounters,
+    workspace_residue: bool,
     fail_cleanup: Arc<AtomicBool>,
+    fail_workspace_removal: Arc<AtomicBool>,
 }
 
 impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
@@ -555,6 +780,15 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
         store: Arc<S>,
         config: ReaderConfig,
     ) -> Self {
+        // Residual private reader parents from an earlier lifecycle cannot be
+        // attributed to an owned operation, so they are never guessed, reused or
+        // silently reclaimed.
+        let workspace_residue = match std::fs::read_dir(&config.workspace_root) {
+            Ok(entries) => entries
+                .flatten()
+                .any(|entry| is_reader_workspace_entry(&entry.file_name())),
+            Err(_) => false,
+        };
         Self {
             owner,
             authority,
@@ -562,9 +796,11 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
             config,
             registry: AnalyzerRegistry::builtin(),
             state: Mutex::new(LifecycleState::default()),
-            select: tokio::sync::Mutex::new(()),
+            lanes: SelectionLanes::new(),
             counters: ReaderCounters::default(),
+            workspace_residue,
             fail_cleanup: Arc::new(AtomicBool::new(false)),
+            fail_workspace_removal: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -588,98 +824,162 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
         self.counters.evidence_observations.load(Ordering::SeqCst)
     }
 
-    /// Force the next owned cleanup to fail once.
+    /// The number of guarded enrolment checks.
+    pub(crate) fn enrollment_checks(&self) -> u64 {
+        self.counters.enrollment_checks.load(Ordering::SeqCst)
+    }
+
+    /// The number of exact-assignment desired checks.
+    pub(crate) fn assignment_checks(&self) -> u64 {
+        self.counters.assignment_checks.load(Ordering::SeqCst)
+    }
+
+    /// The number of recovery-gate/pointer-state checks.
+    pub(crate) fn recovery_checks(&self) -> u64 {
+        self.counters.recovery_checks.load(Ordering::SeqCst)
+    }
+
+    /// The number of retained diagnostic operation identities.
+    #[cfg(test)]
+    pub(crate) fn known_records(&self) -> usize {
+        self.state.lock().expect("reader state lock").known.len()
+    }
+
+    /// The number of live selection lanes.
+    #[cfg(test)]
+    pub(crate) fn selection_lanes(&self) -> usize {
+        self.lanes.len()
+    }
+
+    /// The number of retained explicit local drain observations.
+    #[cfg(test)]
+    pub(crate) fn drained_records(&self) -> usize {
+        self.state.lock().expect("reader state lock").drained.len()
+    }
+
+    /// Force the next owned cleanup callback to fail once.
     #[cfg(test)]
     pub(crate) fn fail_next_cleanup(&self) {
         self.fail_cleanup.store(true, Ordering::SeqCst);
     }
 
+    /// Force the next exact private-workspace removal to be refused once.
+    ///
+    /// The refusal happens at the actual parent-removal boundary and leaves the
+    /// child physically present, so a retry must verify absence before the
+    /// charge can be released.
+    #[cfg(test)]
+    pub(crate) fn fail_next_workspace_removal(&self) {
+        self.fail_workspace_removal.store(true, Ordering::SeqCst);
+    }
+
     /// Observe the current bounded local reader status.
+    ///
+    /// The observation is derived from every retained B2 operation of the exact
+    /// assignment and from the physical cell, never from a private history that
+    /// may lag them. `Ready`/`Empty` require the installed matching cell, an
+    /// `Active` operation and no freshness fence; `Released` requires an explicit
+    /// local drain observation and no retained operation at all. It performs no
+    /// remote I/O and never substitutes for a fresh probe.
     pub(crate) fn status(&self, assignment: Assignment) -> ReaderStatus {
-        self.refresh_released();
+        self.prune();
         let state = self.state.lock().expect("reader state lock");
-        if state.released.contains(&assignment) {
-            return ReaderStatus {
-                observation: ReaderObservation::Released,
-                operation: None,
-                target: None,
-            };
+        let draining = state.draining;
+        let operations = self.owner.assignment_operations(assignment);
+        let mut first: Option<LocalOperationId> = None;
+        let mut retained = 0usize;
+        for operation in &operations {
+            if self.owner.operation(*operation).is_some() {
+                retained += 1;
+                if first.is_none() {
+                    first = Some(*operation);
+                }
+            }
         }
-        if state.draining {
-            let operation = state
-                .installed(assignment)
-                .map(|installed| installed.operation)
-                .or_else(|| state.pending(assignment).map(|pending| pending.operation));
-            let target = state
-                .installed(assignment)
-                .map(|installed| installed.binding.target)
-                .or_else(|| {
-                    state
-                        .pending(assignment)
-                        .map(|pending| pending.binding.target)
+        let diagnostic_target = state
+            .installed(assignment)
+            .map(|installed| installed.binding.target)
+            .or_else(|| {
+                state.pending(assignment).and_then(|pending| {
+                    pending
+                        .cell
+                        .lock()
+                        .expect("reader cell lock")
+                        .binding
+                        .as_ref()
+                        .map(|binding| binding.target)
                 })
-                .or_else(|| {
-                    state
-                        .known
-                        .iter()
-                        .rev()
-                        .find(|known| known.assignment == assignment)
-                        .map(|known| known.target)
-                });
-            if operation.is_some() || target.is_some() {
-                return ReaderStatus {
-                    observation: ReaderObservation::Draining,
-                    operation,
-                    target,
-                };
-            }
-        }
-        if let Some(installed) = state.installed(assignment) {
-            let ready = installed.cell.lock().expect("reader cell lock").is_some();
-            if ready {
-                let observation = match installed.binding.target {
-                    LocalReaderTarget::Empty => ReaderObservation::Empty,
-                    LocalReaderTarget::Committed(_) => ReaderObservation::Ready,
-                };
-                return ReaderStatus {
-                    observation,
-                    operation: Some(installed.operation),
-                    target: Some(installed.binding.target),
-                };
-            }
-            if state.draining {
-                return ReaderStatus {
-                    observation: ReaderObservation::Draining,
-                    operation: Some(installed.operation),
-                    target: Some(installed.binding.target),
-                };
-            }
-        }
-        if let Some(pending) = state.pending(assignment) {
-            return ReaderStatus {
-                observation: if state.draining {
-                    ReaderObservation::Draining
-                } else {
-                    ReaderObservation::Opening
-                },
-                operation: Some(pending.operation),
-                target: Some(pending.binding.target),
-            };
-        }
-        let target = state
-            .known
-            .iter()
-            .rev()
-            .find(|known| known.assignment == assignment)
-            .map(|known| known.target);
-        ReaderStatus {
-            observation: if state.draining {
+            })
+            .or_else(|| {
+                state
+                    .known
+                    .iter()
+                    .rev()
+                    .find(|known| known.assignment == assignment)
+                    .and_then(|known| known.target)
+            });
+        if retained == 0 {
+            let observation = if state.is_drained(assignment) {
+                ReaderObservation::Released
+            } else if draining {
                 ReaderObservation::Draining
             } else {
                 ReaderObservation::Unavailable
-            },
-            operation: None,
-            target,
+            };
+            return ReaderStatus {
+                observation,
+                operation: None,
+                target: diagnostic_target,
+            };
+        }
+        if draining {
+            return ReaderStatus {
+                observation: ReaderObservation::Draining,
+                operation: first,
+                target: diagnostic_target,
+            };
+        }
+        if state.is_fenced(assignment) {
+            return ReaderStatus {
+                observation: ReaderObservation::Unavailable,
+                operation: first,
+                target: diagnostic_target,
+            };
+        }
+        if let Some(installed) = state.installed(assignment) {
+            let ready = {
+                let cell = installed.cell.lock().expect("reader cell lock");
+                cell.opened.is_some()
+                    && cell.binding.as_ref() == Some(&installed.binding)
+                    && self
+                        .owner
+                        .operation(installed.operation)
+                        .is_some_and(|snapshot| snapshot.phase == Phase::Active)
+            };
+            if ready {
+                return ReaderStatus {
+                    observation: observation_of(installed.binding.target),
+                    operation: Some(installed.operation),
+                    target: Some(installed.binding.target),
+                };
+            }
+        }
+        if let Some(pending) = state.pending(assignment)
+            && self
+                .owner
+                .operation(pending.operation)
+                .is_some_and(|snapshot| matches!(snapshot.phase, Phase::Queued | Phase::Opening))
+        {
+            return ReaderStatus {
+                observation: ReaderObservation::Opening,
+                operation: Some(pending.operation),
+                target: diagnostic_target,
+            };
+        }
+        ReaderStatus {
+            observation: ReaderObservation::Unavailable,
+            operation: first,
+            target: diagnostic_target,
         }
     }
 
@@ -688,7 +988,8 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
     /// A complete target match reuses the installed reader without a Core open
     /// or manifest/segment transfer. A changed target admits one successor and
     /// fences the predecessor's new pins. Every error leaves the previously
-    /// installed exact reader and its pins untouched.
+    /// installed exact reader and its pins untouched, and an observed failure of
+    /// the exact assignment closes new acquisition for it.
     pub(crate) async fn reconcile(
         &self,
         assignment: Assignment,
@@ -696,82 +997,125 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
         if assignment.role() != AssignmentRole::Reader {
             return Err(ReaderError::NotReader);
         }
-        let _select = self.select.lock().await;
-        let (evidence, selection) = self.fresh_selection(assignment).await?;
-        let binding = ReaderTargetBinding::new(
-            assignment,
-            evidence.schema_version,
-            evidence.schema_sha,
-            evidence.routing,
-            selection,
-        );
-        let identity = binding.identity();
+        self.require_attributable_workspace()?;
+        let lane = self.lane(assignment).ok_or(ReaderError::Capacity)?;
+        let _select = lane.lock().await;
+        // Every ordinary transition starts by dropping metadata whose owned
+        // operation is already physically gone.
+        self.prune();
 
-        // Reuse is allowed only for the exact complete target. Every reuse still
-        // performed the fresh evidence and QPUB observations above.
-        {
+        let evidence = self
+            .observe_evidence(assignment)
+            .await
+            .inspect_err(|_| self.fence(assignment))?;
+
+        // A healthy installed operation supplies the guarded QPUB scope, so the
+        // target comparison costs one bounded pointer GET and no Core work.
+        let mut selected: Option<ReaderTargetBinding> = None;
+        let installed = {
             let state = self.state.lock().expect("reader state lock");
-            if let Some(installed) = state.installed(assignment)
-                && installed.binding == binding
-                && installed.cell.lock().expect("reader cell lock").is_some()
-                && self
-                    .owner
-                    .operation(installed.operation)
-                    .is_some_and(|snapshot| snapshot.phase == Phase::Active)
+            state.installed(assignment).map(|installed| {
+                (
+                    installed.binding.clone(),
+                    installed.operation,
+                    Arc::clone(&installed.cell),
+                )
+            })
+        };
+        if let Some((binding, operation, cell)) = installed {
+            match self
+                .select_with_operation(operation, assignment, &evidence)
+                .await
             {
-                return Ok(match binding.target {
-                    LocalReaderTarget::Empty => ReaderObservation::Empty,
-                    LocalReaderTarget::Committed(_) => ReaderObservation::Ready,
-                });
-            }
-            if let Some(installed) = state.installed(assignment) {
-                let same_generation = match (installed.binding.target, binding.target) {
-                    (LocalReaderTarget::Committed(old), LocalReaderTarget::Committed(new)) => {
-                        old.generation() == new.generation()
+                Ok(candidate) => {
+                    if candidate == binding {
+                        if self.operation_ready(operation, &cell)
+                            && cell.lock().expect("reader cell lock").binding.as_ref()
+                                == Some(&binding)
+                        {
+                            self.clear_fence(assignment);
+                            self.prune();
+                            return Ok(observation_of(binding.target));
+                        }
+                        // The installed cell can no longer serve a reader: never
+                        // report readiness for it.
+                        self.fence(assignment);
+                        return Err(ReaderError::NotReady);
                     }
-                    (LocalReaderTarget::Empty, LocalReaderTarget::Empty) => true,
-                    _ => false,
-                };
-                if installed.binding != binding && same_generation {
-                    return Err(ReaderError::DivergentEqualGeneration);
+                    if same_generation(&binding, &candidate) {
+                        self.fence(assignment);
+                        return Err(ReaderError::DivergentEqualGeneration);
+                    }
+                    if matches!(binding.target, LocalReaderTarget::Committed(_))
+                        && matches!(candidate.target, LocalReaderTarget::Empty)
+                    {
+                        self.fence(assignment);
+                        return Err(ReaderError::TargetRegression);
+                    }
+                    selected = Some(candidate);
                 }
-                if matches!(installed.binding.target, LocalReaderTarget::Committed(_))
-                    && matches!(binding.target, LocalReaderTarget::Empty)
-                {
-                    return Err(ReaderError::TargetRegression);
+                Err(SelectionFailure::NotEligible) => {}
+                Err(SelectionFailure::Blocked(error)) => return Err(error),
+                Err(SelectionFailure::Failed(error)) => {
+                    self.fence(assignment);
+                    return Err(error);
                 }
             }
         }
 
-        let admitted = self
-            .owner
-            .admit_target_operation(assignment, identity)
-            .map_err(ReaderError::from_local)?;
+        // First activation and post-release selection reserve a provisional
+        // reader exactly once, charged before its private preselection QPUB GET.
+        // A changed target reuses the already observed selection and retires the
+        // predecessor through the exact target identity.
+        let admitted = match selected.as_ref().map(ReaderTargetBinding::identity) {
+            // A target observed through an eligible operation retires the
+            // predecessor and admits this exact successor.
+            Some(identity) => self.owner.admit_target_operation(assignment, identity),
+            // The previous operation is no longer active, so one provisional
+            // reservation reads the QPUB and binds the target exactly once while
+            // the retired predecessor keeps its charge, workspace and pins.
+            None => self.owner.admit_provisional_operation(assignment),
+        }
+        .map_err(ReaderError::from_local)?;
         let operation = match admitted {
             AdmitOutcome::Admitted(id) | AdmitOutcome::Coalesced(id) => id,
         };
-        let cell: ScopedCell<S> = Arc::new(Mutex::new(None));
+        let cell: ScopedCell<S> = Arc::new(Mutex::new(OperationCell::new()));
         {
             let mut state = self.state.lock().expect("reader state lock");
             state
-                .installed
-                .retain(|installed| installed.binding.assignment != assignment);
-            state
                 .pending
-                .retain(|pending| pending.binding.assignment != assignment);
+                .retain(|pending| pending.assignment != assignment);
             state.pending.push(PendingReader {
-                binding: binding.clone(),
+                assignment,
                 operation,
                 cell: Arc::clone(&cell),
             });
+            if state.known.len() >= MAX_READER_RECORDS {
+                state.known.remove(0);
+            }
             state.known.push(KnownReader {
                 assignment,
                 operation,
-                target: binding.target,
+                target: selected.as_ref().map(|binding| binding.target),
             });
         }
-        let work = self.open_work(&binding, evidence.schema.clone(), Arc::clone(&cell));
-        if let Err(error) = self.owner.dispatch_next(work) {
+        let plan = match selected {
+            Some(binding) => OpenPlan::Known(binding),
+            None => OpenPlan::Provisional {
+                schema_version: evidence.schema_version,
+                schema_sha: evidence.schema_sha,
+                routing: evidence.routing,
+            },
+        };
+        let work = self.open_work(
+            assignment,
+            plan,
+            evidence.schema.clone(),
+            evidence.recovery_open,
+            Arc::clone(&cell),
+        );
+        if let Err(error) = self.owner.dispatch(operation, work) {
             let _ = self.owner.cancel(operation);
             self.discard_pending(operation);
             return Err(ReaderError::from_local(error));
@@ -783,36 +1127,39 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
         let settled = self.owner.operation(operation);
         if !settled.is_some_and(|snapshot| snapshot.phase == Phase::Active) {
             self.discard_pending(operation);
+            let observed = cell.lock().expect("reader cell lock").failure;
             let _ = self.owner.cancel(operation);
-            return Err(match settled {
-                Some(snapshot) if snapshot.outcome.is_some() => ReaderError::OpenFailed,
-                Some(_) => ReaderError::Cancelled,
-                None => ReaderError::OpenFailed,
+            if let Some(error) = observed {
+                self.fence(assignment);
+                return Err(error);
+            }
+            return Err(match settled.and_then(|snapshot| snapshot.outcome) {
+                Some(OperationOutcome::Cancelled) => ReaderError::Cancelled,
+                Some(OperationOutcome::Deadline) => ReaderError::Deadline,
+                _ => ReaderError::OpenFailed,
             });
         }
-        // A stale completion must not become local readiness: compare one fresh
-        // authority observation and QPUB selection after the physical open.
-        let (final_evidence, final_selection) = match self.fresh_selection(assignment).await {
-            Ok(fresh) => fresh,
+        // A stale completion must not become local readiness: re-observe the
+        // authority and re-read the exact QPUB through a newly issued scope of
+        // this same operation.
+        let final_binding = match self
+            .revalidate(assignment, operation)
+            .await
+            .inspect_err(|_| self.discard_pending(operation))
+        {
+            Ok(binding) => binding,
             Err(error) => {
-                self.discard_pending(operation);
                 let _ = self.owner.cancel(operation);
                 return Err(error);
             }
         };
-        let final_binding = ReaderTargetBinding::new(
-            assignment,
-            final_evidence.schema_version,
-            final_evidence.schema_sha,
-            final_evidence.routing,
-            final_selection,
-        );
-        if final_binding != binding
+        let staged = cell.lock().expect("reader cell lock").binding.clone();
+        if staged.as_ref() != Some(&final_binding)
             || !self
                 .owner
                 .operation(operation)
-                .is_some_and(|snapshot| snapshot.phase == Phase::Active)
-            || cell.lock().expect("reader cell lock").is_none()
+                .is_some_and(|snapshot| snapshot.target == Some(final_binding.identity()))
+            || !self.operation_ready(operation, &cell)
         {
             self.discard_pending(operation);
             let _ = self.owner.cancel(operation);
@@ -827,21 +1174,28 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
                 .installed
                 .retain(|installed| installed.binding.assignment != assignment);
             state.installed.push(InstalledReader {
-                binding: binding.clone(),
+                binding: final_binding.clone(),
                 operation,
                 cell,
             });
+            if let Some(known) = state
+                .known
+                .iter_mut()
+                .rev()
+                .find(|known| known.operation == operation)
+            {
+                known.target = Some(final_binding.target);
+            }
         }
-        Ok(match binding.target {
-            LocalReaderTarget::Empty => ReaderObservation::Empty,
-            LocalReaderTarget::Committed(_) => ReaderObservation::Ready,
-        })
+        self.prune();
+        Ok(observation_of(final_binding.target))
     }
 
     /// Retain one fresh pin on an already installed exact target.
     ///
-    /// The pin obtains its own fresh evidence and QPUB observation before the
-    /// B2 pin commitment. It never triggers a Core reopen or segment transfer.
+    /// The pin observes fresh evidence and one bounded QPUB read through a newly
+    /// issued scope of the same operation before the B2 pin commitment. It never
+    /// triggers a Core reopen or segment transfer.
     pub(crate) async fn pin(
         &self,
         assignment: Assignment,
@@ -849,37 +1203,53 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
         if assignment.role() != AssignmentRole::Reader {
             return Err(ReaderError::NotReader);
         }
-        let _select = self.select.lock().await;
-        let (evidence, selection) = self.fresh_selection(assignment).await?;
-        let binding = ReaderTargetBinding::new(
-            assignment,
-            evidence.schema_version,
-            evidence.schema_sha,
-            evidence.routing,
-            selection,
-        );
-        let (operation, cell) = {
+        self.require_attributable_workspace()?;
+        let lane = self.lane(assignment).ok_or(ReaderError::Capacity)?;
+        let _select = lane.lock().await;
+        self.prune();
+        let evidence = self
+            .observe_evidence(assignment)
+            .await
+            .inspect_err(|_| self.fence(assignment))?;
+        let (binding, operation, cell) = {
             let state = self.state.lock().expect("reader state lock");
             let Some(installed) = state.installed(assignment) else {
                 return Err(ReaderError::NotReady);
             };
-            if installed.binding != binding {
-                return Err(match installed.binding.target {
-                    LocalReaderTarget::Committed(old)
-                        if matches!(
-                            binding.target,
-                            LocalReaderTarget::Committed(new) if old.generation() == new.generation()
-                        ) =>
-                    {
-                        ReaderError::DivergentEqualGeneration
-                    }
-                    _ => ReaderError::NotReady,
-                });
-            }
-            (installed.operation, Arc::clone(&installed.cell))
+            (
+                installed.binding.clone(),
+                installed.operation,
+                Arc::clone(&installed.cell),
+            )
         };
+        let candidate = match self
+            .select_with_operation(operation, assignment, &evidence)
+            .await
+        {
+            Ok(candidate) => candidate,
+            Err(SelectionFailure::NotEligible) => return Err(ReaderError::NotReady),
+            Err(SelectionFailure::Blocked(error)) => return Err(error),
+            Err(SelectionFailure::Failed(error)) => {
+                self.fence(assignment);
+                return Err(error);
+            }
+        };
+        if candidate != binding {
+            self.fence(assignment);
+            if same_generation(&binding, &candidate) {
+                return Err(ReaderError::DivergentEqualGeneration);
+            }
+            return Err(ReaderError::NotReady);
+        }
+        self.clear_fence(assignment);
         let guard = self.owner.pin(operation).map_err(ReaderError::from_local)?;
-        let opened = cell.lock().expect("reader cell lock").clone();
+        let staged = cell.lock().expect("reader cell lock");
+        let opened = if staged.binding.as_ref() == Some(&binding) {
+            staged.opened.clone()
+        } else {
+            None
+        };
+        drop(staged);
         let Some(opened) = opened else {
             drop(guard);
             return Err(ReaderError::NotReady);
@@ -900,68 +1270,84 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
                 }
             }
         };
-        Ok(ReaderPin { guard, opened, pit })
+        Ok(ReaderPin { pit, opened, guard })
     }
 
     /// Close new pins and begin the bounded graceful drain.
     pub(crate) fn begin_drain(&self) -> DrainOutcome {
+        self.mark_tracked_drained();
         let outcome = self.owner.begin_drain();
         self.state.lock().expect("reader state lock").draining = true;
+        self.prune();
         outcome
     }
 
     /// Close admission and signal immediate shutdown.
     pub(crate) fn shutdown(&self) -> DrainOutcome {
+        self.mark_tracked_drained();
         let outcome = self.owner.shutdown();
         self.state.lock().expect("reader state lock").draining = true;
+        self.prune();
         outcome
     }
 
-    /// Cancel and retire every operation for one assignment.
+    /// Cancel and retire every retained operation for one assignment.
+    ///
+    /// This is an explicit local drain observation: the assignment is reported
+    /// `Released` only after every operation of the exact assignment is
+    /// physically gone.
     pub(crate) fn cancel(&self, assignment: Assignment) -> Result<(), ReaderError> {
-        let operation = {
-            let state = self.state.lock().expect("reader state lock");
-            state
-                .installed(assignment)
-                .map(|installed| installed.operation)
-                .or_else(|| state.pending(assignment).map(|pending| pending.operation))
-        };
-        let Some(operation) = operation else {
-            return Ok(());
-        };
-        self.owner
-            .cancel(operation)
-            .map_err(ReaderError::from_local)?;
-        self.refresh_released();
-        Ok(())
+        self.state
+            .lock()
+            .expect("reader state lock")
+            .mark_drained(assignment);
+        let mut failure = None;
+        for operation in self.owner.assignment_operations(assignment) {
+            if let Err(error) = self.owner.cancel(operation)
+                && failure.is_none()
+            {
+                failure = Some(error);
+            }
+        }
+        self.prune();
+        match failure {
+            Some(error) => Err(ReaderError::from_local(error)),
+            None => Ok(()),
+        }
     }
 
-    /// Retry one owned cleanup after [`ReaderError::CleanupPending`].
+    /// Retry the exact quarantined cleanup of one assignment.
     pub(crate) fn retry_cleanup(&self, assignment: Assignment) -> Result<(), ReaderError> {
-        let operation = {
-            let state = self.state.lock().expect("reader state lock");
-            state
-                .known
-                .iter()
-                .rev()
-                .find(|known| known.assignment == assignment)
-                .map(|known| known.operation)
-        };
-        let Some(operation) = operation else {
-            return Ok(());
-        };
-        self.owner
-            .retry_cleanup(operation)
-            .map_err(ReaderError::from_local)?;
-        self.refresh_released();
+        if let Some(operation) = self.owner.pending_cleanup(assignment) {
+            self.owner
+                .retry_cleanup(operation)
+                .map_err(ReaderError::from_local)?;
+        }
+        self.prune();
         Ok(())
     }
 
-    /// Observe fresh evidence and the exact QPUB selection.
-    async fn fresh_selection(
+    /// The exact per-assignment selection lane, bounded by retained identities.
+    fn lane(&self, assignment: Assignment) -> Option<Arc<tokio::sync::Mutex<()>>> {
+        self.lanes.lane(assignment, |candidate| {
+            self.owner.operation_retained(candidate)
+        })
+    }
+
+    /// Refuse new work while unattributable private residue exists.
+    fn require_attributable_workspace(&self) -> Result<(), ReaderError> {
+        if self.workspace_residue {
+            Err(ReaderError::WorkspaceResidue)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Observe fresh guarded evidence and check enrolment and desire exactly.
+    async fn observe_evidence(
         &self,
         assignment: Assignment,
-    ) -> Result<(ReaderEvidence, LocalReaderTarget), ReaderError> {
+    ) -> Result<ReaderEvidence, ReaderError> {
         self.counters
             .evidence_observations
             .fetch_add(1, Ordering::SeqCst);
@@ -970,115 +1356,169 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
             .observe_reader(assignment)
             .await
             .map_err(ReaderError::Proof)?;
+        self.counters
+            .enrollment_checks
+            .fetch_add(1, Ordering::SeqCst);
         if !evidence.enrollment_current {
             return Err(ReaderError::EnrollmentUnavailable);
         }
+        self.counters
+            .assignment_checks
+            .fetch_add(1, Ordering::SeqCst);
         if !evidence.snapshot.desired().contains(&assignment) {
             return Err(ReaderError::Proof(ProofFailure::NotDesired));
         }
-        let pointer = self.read_pointer(assignment.shard()).await?;
-        if !evidence.recovery_open || pointer.state() != PointerState::Normal {
-            return Err(ReaderError::Recovering);
-        }
-        let target = match pointer.committed() {
-            Some(committed) => {
-                LocalReaderTarget::Committed(CommittedDescriptor::from_committed(committed))
-            }
-            None => LocalReaderTarget::Empty,
-        };
-        Ok((evidence, target))
+        Ok(evidence)
     }
 
-    /// Read the single 512-byte QPUB using the scoped Reader credential.
-    async fn read_pointer(&self, shard: LogicalShardId) -> Result<PublicationPointer, ReaderError> {
-        self.counters.qpub_reads.fetch_add(1, Ordering::SeqCst);
-        let key = pointer_key(shard).map_err(|_| ReaderError::AuthorityUnavailable)?;
-        let limits = TransferLimits::new(READER_POINTER_LIMIT);
-        let bytes = match self.store.get(&key, None, &limits).await {
-            Ok(bytes) => bytes,
-            Err(ObjectStoreError::NotFound { .. }) => return Err(ReaderError::PointerMissing),
-            Err(ObjectStoreError::LimitExceeded { .. }) => {
-                return Err(ReaderError::PointerOversized);
-            }
-            Err(_) => return Err(ReaderError::AuthorityUnavailable),
-        };
-        if bytes.len() as u64 > READER_POINTER_LIMIT {
-            return Err(ReaderError::PointerOversized);
-        }
-        PublicationPointer::decode(&bytes, shard).map_err(|_| ReaderError::PointerMalformed)
-    }
-
-    fn open_work(
+    /// Read the exact QPUB and derive the complete binding for one operation.
+    async fn select_with_operation(
         &self,
-        binding: &ReaderTargetBinding,
-        schema: Schema,
-        cell: ScopedCell<S>,
-    ) -> OpenWork {
-        let store = Arc::clone(&self.store);
-        let config = RemoteConfig::new(
-            canonical_data_prefix(binding.assignment.shard()).expect("validated shard prefix"),
-            self.config.workspace_root.clone(),
-        )
-        .with_transfer(self.config.transfer);
-        let limits = self.config.limits.clone();
-        let registry = self.registry.clone();
-        let target = binding.target;
-        let opens = Arc::clone(&self.counters.core_opens);
-        let body_cell = Arc::clone(&cell);
-        let body: Box<dyn FnOnce(super::OperationScope) -> super::OpenFuture + Send + 'static> =
-            Box::new(move |scope| {
-                Box::pin(async move {
-                    if scope.is_cancelled() {
-                        return super::OpenOutcome::Failed;
-                    }
-                    let scoped = scope.store(Arc::clone(&store));
-                    let opened = match target {
-                        LocalReaderTarget::Empty => OpenedReader::empty(),
-                        LocalReaderTarget::Committed(descriptor) => {
-                            opens.fetch_add(1, Ordering::SeqCst);
-                            let remote = match RemoteGeneration::new(
-                                descriptor.generation().get(),
-                                descriptor.manifest(),
-                            ) {
-                                Ok(remote) => remote,
-                                Err(_) => return super::OpenOutcome::Failed,
-                            };
-                            let reader = match ExternalGenerationReader::open_exact(
-                                Arc::new(scoped),
-                                config,
-                                schema.clone(),
-                                registry,
-                                limits,
-                                remote,
-                            )
-                            .await
-                            {
-                                Ok(reader) => reader,
-                                Err(_) => return super::OpenOutcome::Failed,
-                            };
-                            OpenedReader::committed(descriptor, reader)
-                        }
-                    };
-                    if scope.is_cancelled() {
-                        return super::OpenOutcome::Failed;
-                    }
-                    *body_cell.lock().expect("reader cell lock") = Some(Arc::new(opened));
-                    super::OpenOutcome::Opened
-                })
-            });
-        let fail = Arc::clone(&self.fail_cleanup);
-        let cleanup_cell = Arc::clone(&cell);
-        let cleanup = Box::new(move || {
-            // A failed cleanup is retained as a real quarantine; a retry runs
-            // the same owned callback and releases only after verified success.
-            if fail.swap(false, Ordering::SeqCst) {
-                return Err(CleanupFailure);
+        operation: LocalOperationId,
+        assignment: Assignment,
+        evidence: &ReaderEvidence,
+    ) -> Result<ReaderTargetBinding, SelectionFailure> {
+        let scope = match self.owner.store_scope(operation) {
+            Ok(scope) => scope,
+            Err(LocalError::Unproven(reason)) => {
+                return Err(SelectionFailure::Failed(ReaderError::Proof(reason)));
             }
-            let opened = cleanup_cell.lock().expect("reader cell lock").take();
-            drop(opened);
-            Ok(())
+            Err(LocalError::CleanupPending(_)) => {
+                return Err(SelectionFailure::Blocked(ReaderError::CleanupPending));
+            }
+            Err(LocalError::AdmissionClosed) => {
+                return Err(SelectionFailure::Blocked(ReaderError::Unavailable));
+            }
+            Err(
+                LocalError::Capacity(_) | LocalError::QueueFull | LocalError::GenerationExhausted,
+            ) => {
+                return Err(SelectionFailure::Blocked(ReaderError::Capacity));
+            }
+            Err(LocalError::CapacityConfig(_) | LocalError::InvalidConfiguration) => {
+                return Err(SelectionFailure::Blocked(ReaderError::InvalidConfiguration));
+            }
+            Err(LocalError::Cancelled(_) | LocalError::Deadline(_) | LocalError::Stale(_))
+            | Err(LocalError::UnknownOperation) => return Err(SelectionFailure::NotEligible),
+        };
+        let scoped = scope.wrap(Arc::clone(&self.store));
+        let pointer = read_pointer(&scoped, assignment.shard(), &self.counters)
+            .await
+            .map_err(SelectionFailure::Failed)?;
+        let target = selection_from(evidence.recovery_open, &pointer, &self.counters)
+            .map_err(SelectionFailure::Failed)?;
+        Ok(ReaderTargetBinding::new(
+            assignment,
+            evidence.schema_version,
+            evidence.schema_sha,
+            evidence.routing,
+            target,
+        ))
+    }
+
+    /// Re-observe evidence and the exact QPUB through this operation only.
+    ///
+    /// A `NotEligible` selection here is a stale completion: the operation can no
+    /// longer confirm that the physical reader still matches the authority.
+    async fn revalidate(
+        &self,
+        assignment: Assignment,
+        operation: LocalOperationId,
+    ) -> Result<ReaderTargetBinding, ReaderError> {
+        let evidence = self.observe_evidence(assignment).await?;
+        match self
+            .select_with_operation(operation, assignment, &evidence)
+            .await
+        {
+            Ok(binding) => Ok(binding),
+            Err(SelectionFailure::NotEligible) => Err(ReaderError::StaleCompletion),
+            Err(SelectionFailure::Blocked(error) | SelectionFailure::Failed(error)) => Err(error),
+        }
+    }
+
+    /// Whether one operation currently backs a pinnable physical reader.
+    fn operation_ready(&self, operation: LocalOperationId, cell: &ScopedCell<S>) -> bool {
+        if !self
+            .owner
+            .operation(operation)
+            .is_some_and(|snapshot| snapshot.phase == Phase::Active)
+        {
+            return false;
+        }
+        let cell = cell.lock().expect("reader cell lock");
+        cell.opened.is_some() && cell.binding.is_some()
+    }
+
+    /// Record one observed freshness failure for an exact assignment.
+    ///
+    /// New local readiness and pin reuse require a later successful fresh
+    /// observation of the same complete binding. Retained pins keep their exact
+    /// physical reader, charge and private workspace, and an already installed
+    /// exact reader is not destroyed by a transient authority refusal.
+    fn fence(&self, assignment: Assignment) {
+        self.state
+            .lock()
+            .expect("reader state lock")
+            .mark_fenced(assignment);
+    }
+
+    /// Clear the freshness fence after a matching fresh observation.
+    fn clear_fence(&self, assignment: Assignment) {
+        self.state
+            .lock()
+            .expect("reader state lock")
+            .clear_fenced(assignment);
+    }
+
+    /// Record the exact local drain observation for every retained assignment.
+    fn mark_tracked_drained(&self) {
+        let mut state = self.state.lock().expect("reader state lock");
+        let mut assignments = Vec::new();
+        for installed in &state.installed {
+            assignments.push(installed.binding.assignment);
+        }
+        for pending in &state.pending {
+            assignments.push(pending.assignment);
+        }
+        for known in &state.known {
+            assignments.push(known.assignment);
+        }
+        for assignment in assignments {
+            state.mark_drained(assignment);
+        }
+    }
+
+    /// Drop settled lifecycle metadata at every ordinary transition.
+    ///
+    /// Only identities B2 still retains, plus one bounded diagnostic identity per
+    /// drained assignment, survive, so repeated rollovers cannot grow metadata
+    /// without the configured reader-record bound.
+    fn prune(&self) {
+        let mut state = self.state.lock().expect("reader state lock");
+        state
+            .pending
+            .retain(|pending| self.owner.operation_retained(pending.assignment));
+        state
+            .installed
+            .retain(|installed| self.owner.operation_retained(installed.binding.assignment));
+        let LifecycleState {
+            known,
+            drained,
+            fenced,
+            draining,
+            ..
+        } = &mut *state;
+        fenced.retain(|assignment| {
+            self.owner.operation_retained(*assignment) || drained.contains(assignment)
         });
-        OpenWork::new(body, cleanup)
+        let keep_settled = *draining || !drained.is_empty();
+        known.retain(|entry| {
+            self.owner.operation(entry.operation).is_some()
+                || (keep_settled && drained.contains(&entry.assignment))
+        });
+        if known.len() > MAX_READER_RECORDS {
+            let excess = known.len() - MAX_READER_RECORDS;
+            known.drain(..excess);
+        }
     }
 
     fn discard_pending(&self, operation: LocalOperationId) {
@@ -1088,29 +1528,239 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
             .retain(|pending| pending.operation != operation);
     }
 
-    fn refresh_released(&self) {
-        let mut state = self.state.lock().expect("reader state lock");
-        let draining = state.draining;
-        let mut released = Vec::new();
-        state.known.retain(|known| {
-            if self.owner.operation(known.operation).is_none() {
-                if draining {
-                    released.push(known.assignment);
+    fn open_work(
+        &self,
+        assignment: Assignment,
+        plan: OpenPlan,
+        schema: Schema,
+        recovery_open: bool,
+        cell: ScopedCell<S>,
+    ) -> OpenWork {
+        let store = Arc::clone(&self.store);
+        let root = self.config.workspace_root.clone();
+        let transfer = self.config.transfer;
+        let limits = self.config.limits.clone();
+        let registry = self.registry.clone();
+        let counters = self.counters.clone();
+        let owner = Arc::clone(&self.owner);
+        let body_cell = Arc::clone(&cell);
+        let body: Box<dyn FnOnce(OperationScope) -> super::OpenFuture + Send + 'static> =
+            Box::new(move |scope| {
+                Box::pin(async move {
+                    if scope.is_cancelled() {
+                        return fail(&body_cell, ReaderError::Cancelled);
+                    }
+                    let scoped = Arc::new(scope.store(Arc::clone(&store)));
+                    let binding = match plan {
+                        OpenPlan::Known(binding) => binding,
+                        OpenPlan::Provisional {
+                            schema_version,
+                            schema_sha,
+                            routing,
+                        } => {
+                            // The private preselection GET is charged to this
+                            // operation before its target identity exists.
+                            let pointer =
+                                match read_pointer(scoped.as_ref(), assignment.shard(), &counters)
+                                    .await
+                                {
+                                    Ok(pointer) => pointer,
+                                    Err(error) => {
+                                        body_cell.lock().expect("reader cell lock").failure =
+                                            Some(error);
+                                        return OpenOutcome::Failed;
+                                    }
+                                };
+                            let target = match selection_from(recovery_open, &pointer, &counters) {
+                                Ok(target) => target,
+                                Err(error) => {
+                                    body_cell.lock().expect("reader cell lock").failure =
+                                        Some(error);
+                                    return OpenOutcome::Failed;
+                                }
+                            };
+                            let binding = ReaderTargetBinding::new(
+                                assignment,
+                                schema_version,
+                                schema_sha,
+                                routing,
+                                target,
+                            );
+                            // Exactly one binding for the charged reservation.
+                            if owner.bind_target(scope.id(), binding.identity()).is_err() {
+                                return fail(&body_cell, ReaderError::StaleCompletion);
+                            }
+                            binding
+                        }
+                    };
+                    if scope.is_cancelled() {
+                        return fail(&body_cell, ReaderError::Cancelled);
+                    }
+                    let opened = match binding.target {
+                        LocalReaderTarget::Empty => OpenedReader::empty(),
+                        LocalReaderTarget::Committed(descriptor) => {
+                            let Some(workspace) = WorkspaceLease::create(&root, scope.id()) else {
+                                return fail(&body_cell, ReaderError::OpenFailed);
+                            };
+                            let path = workspace.path().to_path_buf();
+                            // The exact owned token is registered in the cleanup
+                            // cell before Core is awaited, so every later path
+                            // retains it until verified removal.
+                            body_cell.lock().expect("reader cell lock").workspace = Some(workspace);
+                            counters.core_opens.fetch_add(1, Ordering::SeqCst);
+                            let prefix = match canonical_data_prefix(assignment.shard()) {
+                                Ok(prefix) => prefix,
+                                Err(_) => return fail(&body_cell, ReaderError::OpenFailed),
+                            };
+                            let config = RemoteConfig::new(prefix, path).with_transfer(transfer);
+                            let remote = match RemoteGeneration::new(
+                                descriptor.generation().get(),
+                                descriptor.manifest(),
+                            ) {
+                                Ok(remote) => remote,
+                                Err(_) => return fail(&body_cell, ReaderError::OpenFailed),
+                            };
+                            match ExternalGenerationReader::open_exact(
+                                Arc::clone(&scoped),
+                                config,
+                                schema.clone(),
+                                registry,
+                                limits,
+                                remote,
+                            )
+                            .await
+                            {
+                                Ok(reader) => OpenedReader::committed(descriptor, reader),
+                                Err(_) => {
+                                    return fail(
+                                        &body_cell,
+                                        if scope.is_cancelled() {
+                                            ReaderError::Cancelled
+                                        } else {
+                                            ReaderError::OpenFailed
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    };
+                    if scope.is_cancelled() {
+                        return fail(&body_cell, ReaderError::Cancelled);
+                    }
+                    {
+                        let mut state = body_cell.lock().expect("reader cell lock");
+                        state.binding = Some(binding);
+                        state.opened = Some(Arc::new(opened));
+                    }
+                    OpenOutcome::Opened
+                })
+            });
+        let fail = Arc::clone(&self.fail_cleanup);
+        let refuse_removal = Arc::clone(&self.fail_workspace_removal);
+        let cleanup_cell = Arc::clone(&cell);
+        let cleanup = Box::new(move || {
+            // A failed cleanup is retained as a real quarantine; a retry runs
+            // the same owned callback and releases only after verified success.
+            if fail.swap(false, Ordering::SeqCst) {
+                return Err(CleanupFailure);
+            }
+            let path = {
+                let mut state = cleanup_cell.lock().expect("reader cell lock");
+                if let Some(opened) = state.opened.take() {
+                    // Every retained reader reference belongs to a pin, and the
+                    // B2 release gate already requires zero pins.
+                    if Arc::strong_count(&opened) != 1 {
+                        state.opened = Some(opened);
+                        return Err(CleanupFailure);
+                    }
+                    drop(opened);
                 }
-                false
-            } else {
-                true
-            }
+                state
+                    .workspace
+                    .as_ref()
+                    .map(|workspace| workspace.path().to_path_buf())
+            };
+            let Some(path) = path else {
+                return Ok(());
+            };
+            remove_workspace_verified(&path, &refuse_removal)?;
+            cleanup_cell.lock().expect("reader cell lock").workspace = None;
+            Ok(())
         });
-        for assignment in released {
-            if !state.released.contains(&assignment) {
-                state.released.push(assignment);
-            }
-        }
-        if !draining {
-            state.released.clear();
-        }
+        OpenWork::new(body, cleanup)
     }
+}
+
+/// Record one typed terminal observation and return a failed open outcome.
+fn fail<S: ObjectStore + 'static>(cell: &ScopedCell<S>, error: ReaderError) -> OpenOutcome {
+    cell.lock().expect("reader cell lock").failure = Some(error);
+    OpenOutcome::Failed
+}
+
+/// The typed observation of one complete target.
+fn observation_of(target: LocalReaderTarget) -> ReaderObservation {
+    match target {
+        LocalReaderTarget::Empty => ReaderObservation::Empty,
+        LocalReaderTarget::Committed(_) => ReaderObservation::Ready,
+    }
+}
+
+/// Whether two bindings select the same committed generation or both `Empty`.
+fn same_generation(left: &ReaderTargetBinding, right: &ReaderTargetBinding) -> bool {
+    match (left.target, right.target) {
+        (LocalReaderTarget::Committed(old), LocalReaderTarget::Committed(new)) => {
+            old.generation() == new.generation()
+        }
+        (LocalReaderTarget::Empty, LocalReaderTarget::Empty) => true,
+        _ => false,
+    }
+}
+
+/// Derive the exact target from one guarded pointer and the recovery gate.
+fn selection_from(
+    recovery_open: bool,
+    pointer: &PublicationPointer,
+    counters: &ReaderCounters,
+) -> Result<LocalReaderTarget, ReaderError> {
+    counters.recovery_checks.fetch_add(1, Ordering::SeqCst);
+    if !recovery_open || pointer.state() != PointerState::Normal {
+        return Err(ReaderError::Recovering);
+    }
+    Ok(match pointer.committed() {
+        Some(committed) => {
+            LocalReaderTarget::Committed(CommittedDescriptor::from_committed(committed))
+        }
+        None => LocalReaderTarget::Empty,
+    })
+}
+
+/// Read the single 512-byte QPUB through the supplied (already bounded) store.
+///
+/// The caller supplies a [`ScopedObjectStore`] for every production path, so the
+/// GET holds one provider permit and one 512-byte credit debit from node-wide
+/// admission and is bounded by the operation deadline and cancellation.
+async fn read_pointer<Q: ObjectStore>(
+    store: &Q,
+    shard: LogicalShardId,
+    counters: &ReaderCounters,
+) -> Result<PublicationPointer, ReaderError> {
+    counters.qpub_reads.fetch_add(1, Ordering::SeqCst);
+    let key = pointer_key(shard).map_err(|_| ReaderError::AuthorityUnavailable)?;
+    let limits = TransferLimits::new(READER_POINTER_LIMIT);
+    let bytes = match store.get(&key, None, &limits).await {
+        Ok(bytes) => bytes,
+        Err(ObjectStoreError::NotFound { .. }) => return Err(ReaderError::PointerMissing),
+        Err(ObjectStoreError::LimitExceeded { .. }) => {
+            return Err(ReaderError::PointerOversized);
+        }
+        Err(ObjectStoreError::Cancelled) => return Err(ReaderError::Cancelled),
+        Err(ObjectStoreError::Timeout) => return Err(ReaderError::Deadline),
+        Err(_) => return Err(ReaderError::AuthorityUnavailable),
+    };
+    if bytes.len() as u64 > READER_POINTER_LIMIT {
+        return Err(ReaderError::PointerOversized);
+    }
+    PublicationPointer::decode(&bytes, shard).map_err(|_| ReaderError::PointerMalformed)
 }
 
 /// Production fresh evidence derived from an actual guarded NodeAgent session.

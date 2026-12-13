@@ -192,11 +192,15 @@ fn document(key: &str, body: &str) -> Document {
 }
 
 fn profile(readers: u8) -> NodeProfile {
+    profile_with(readers, 1)
+}
+
+fn profile_with(readers: u8, bootstrap_slots: u8) -> NodeProfile {
     NodeProfile::new(
         node(),
         FailureDomain::new(1).unwrap(),
         RoleMask::BOTH,
-        NodeCapacity::new(readers, 2, 1, 12, 16).unwrap(),
+        NodeCapacity::new(readers, 2, bootstrap_slots, 12, 16).unwrap(),
     )
     .unwrap()
 }
@@ -271,6 +275,10 @@ impl PauseStore {
             .iter()
             .filter(|key| key.contains("/data/"))
             .count() as u64
+    }
+
+    fn get_keys(&self) -> Vec<String> {
+        self.gets.lock().unwrap().clone()
     }
 
     fn arm_pause(
@@ -360,6 +368,17 @@ struct RealReaderRig {
 
 impl RealReaderRig {
     async fn start(label: &str, reader_capacity: u8) -> Self {
+        Self::start_with(label, reader_capacity, 1, 1).await
+    }
+
+    /// Start one rig with explicit profile bootstrap slots and materializations,
+    /// so an approved two-slot reader overlap is actually admissible.
+    async fn start_with(
+        label: &str,
+        reader_capacity: u8,
+        bootstrap_slots: u8,
+        materializations: u64,
+    ) -> Self {
         let schema = text_schema();
         let cluster = ClusterFixture::start().await;
         let expected_entry = {
@@ -414,7 +433,7 @@ impl RealReaderRig {
         .unwrap();
         acquire(&mut enrollment_coord).await;
         enrollment_coord
-            .configure_node(profile(reader_capacity))
+            .configure_node(profile_with(reader_capacity, bootstrap_slots))
             .await
             .expect("configure node");
         enrollment_coord
@@ -493,11 +512,11 @@ impl RealReaderRig {
             cluster.native(),
             vec![
                 quervant_distributed::capacity::CapacityEntry::new(
-                    profile(reader_capacity),
+                    profile_with(reader_capacity, bootstrap_slots),
                     quervant_distributed::capacity::NodeShare::new(
                         u64::from(reader_capacity),
                         2,
-                        1,
+                        materializations,
                         32,
                         4096,
                         8192,
@@ -790,6 +809,23 @@ async fn acquire(coord: &mut Coordinator) {
     }
 }
 
+fn workspace_entries(root: &std::path::Path) -> usize {
+    std::fs::read_dir(root)
+        .map(|entries| entries.flatten().count())
+        .unwrap_or(0)
+}
+
+async fn wait_held_readers(rig: &RealReaderRig, expected: u64) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    while tokio::time::Instant::now() < deadline {
+        if rig.lifecycle.owner().snapshot().held.reader_slots() == expected {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("reader charges did not reach the expected count");
+}
+
 async fn wait_records_gone(rig: &RealReaderRig) {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     while tokio::time::Instant::now() < deadline {
@@ -862,7 +898,7 @@ async fn reader_real_r01_empty_first_commit_actual_docs() {
     assert_eq!(rig.lifecycle.core_opens(), 1);
     let pin = rig.pin(assignment).await.expect("committed pin");
     assert_eq!(
-        query(&pin.snapshot().unwrap(), "alpha"),
+        query(pin.snapshot().unwrap(), "alpha"),
         vec!["a".to_owned()]
     );
     drop(pin);
@@ -892,7 +928,7 @@ async fn reader_real_r02_exact_cold_wrong_manifest_generation() {
     );
     let first_pin = rig.pin(assignment).await.expect("first pin");
     assert_eq!(
-        query(&first_pin.snapshot().unwrap(), "alpha"),
+        query(first_pin.snapshot().unwrap(), "alpha"),
         vec!["a".to_owned()]
     );
 
@@ -905,9 +941,24 @@ async fn reader_real_r02_exact_cold_wrong_manifest_generation() {
     assert_eq!(rig.lifecycle.core_opens(), 2);
     let second_pin = rig.pin(assignment).await.expect("second pin");
     assert_eq!(
-        query(&second_pin.snapshot().unwrap(), "beta"),
+        query(second_pin.snapshot().unwrap(), "beta"),
         vec!["b".to_owned()]
     );
+
+    // Capture the exact valid generation-two selection so every later negative
+    // is a single-condition mutation of an independently proven fixture.
+    let valid = rig.pointer();
+    let gen2 = valid.committed().expect("generation two committed");
+    let gen2_manifest_key =
+        crate::publication::manifest_key(rig.shard(), gen2.generation(), gen2.manifest()).unwrap();
+    // Independent proof: the generation-two manifest bytes exist at their
+    // original key before any mutation.
+    let available = rig.fixture.root_get(gen2_manifest_key.as_str());
+    assert_eq!(
+        available.status, 200,
+        "generation-two manifest is available"
+    );
+    assert!(!available.body.is_empty());
 
     // Perturb only the selected descriptor: generation three names a manifest
     // object that does not exist. There is no fallback to generation two.
@@ -949,13 +1000,138 @@ async fn reader_real_r02_exact_cold_wrong_manifest_generation() {
     );
     // The older explicit pins keep their exact old snapshots.
     assert_eq!(
-        query(&first_pin.snapshot().unwrap(), "alpha"),
+        query(first_pin.snapshot().unwrap(), "alpha"),
         vec!["a".to_owned()]
     );
     assert_eq!(
-        query(&second_pin.snapshot().unwrap(), "beta"),
+        query(second_pin.snapshot().unwrap(), "beta"),
         vec!["b".to_owned()]
     );
+
+    // Restore the exact valid fixture and re-open it before each single-condition
+    // mutation.
+    rig.put_pointer(&valid);
+    assert_eq!(
+        rig.reconcile(assignment)
+            .await
+            .expect("restored generation two"),
+        ReaderObservation::Ready
+    );
+    assert_eq!(rig.lifecycle.core_opens(), opens + 2);
+
+    // Wrong generation only: the selected generation advances while the
+    // already-published generation-two manifest descriptor is retained.
+    let wrong_generation = changed(
+        valid.publish_generation(
+            valid.revision(),
+            rig.shard(),
+            recovery(1),
+            owner(1),
+            valid.committed(),
+            CommittedGeneration::new(
+                generation(3),
+                gen2.manifest(),
+                publication(0xf4),
+                ContentDescriptor::of(b"other-generation-intent"),
+            )
+            .unwrap(),
+        ),
+    );
+    let selected_key =
+        crate::publication::manifest_key(rig.shard(), generation(3), gen2.manifest()).unwrap();
+    rig.put_pointer(&wrong_generation);
+    rig.reader.reset();
+    let error = rig.reconcile(assignment).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ReaderError::OpenFailed | ReaderError::StaleCompletion
+        ),
+        "unexpected wrong-generation result: {error:?}"
+    );
+    let requested = rig.reader.get_keys();
+    assert!(
+        requested.iter().any(|key| key == selected_key.as_str()),
+        "the exact selected generation key was requested"
+    );
+    assert!(
+        !requested
+            .iter()
+            .any(|key| key == gen2_manifest_key.as_str()),
+        "no fallback to the older generation key"
+    );
+    // The retained descriptor's bytes are still present at their original key:
+    // the refusal came from the exact selected key, not from absent fixtures.
+    assert_eq!(rig.fixture.root_get(gen2_manifest_key.as_str()).status, 200);
+    assert_eq!(
+        rig.lifecycle.status(assignment).observation,
+        ReaderObservation::Unavailable
+    );
+    assert_eq!(
+        query(second_pin.snapshot().unwrap(), "beta"),
+        vec!["b".to_owned()]
+    );
+    assert_eq!(rig.reader.deletes.load(Ordering::SeqCst), 0);
+
+    // Wrong digest only: the exact selected key carries available bytes whose
+    // content does not match the selected descriptor.
+    rig.put_pointer(&valid);
+    assert_eq!(
+        rig.reconcile(assignment)
+            .await
+            .expect("valid fixture again"),
+        ReaderObservation::Ready
+    );
+    let bytes = rig.fixture.root_get(gen2_manifest_key.as_str()).body;
+    assert!(!bytes.is_empty());
+    let wrong_descriptor = ContentDescriptor::of(vec![0u8; bytes.len()].as_slice());
+    assert_ne!(wrong_descriptor.digest, gen2.manifest().digest);
+    let wrong_digest_key =
+        crate::publication::manifest_key(rig.shard(), generation(3), wrong_descriptor).unwrap();
+    let placed = rig.fixture.root_put(wrong_digest_key.as_str(), &bytes);
+    assert_eq!(placed.status, 200, "bytes placed at the selected key");
+    let wrong_digest = changed(
+        valid.publish_generation(
+            valid.revision(),
+            rig.shard(),
+            recovery(1),
+            owner(1),
+            valid.committed(),
+            CommittedGeneration::new(
+                generation(3),
+                wrong_descriptor,
+                publication(0xf5),
+                ContentDescriptor::of(b"wrong-digest-intent"),
+            )
+            .unwrap(),
+        ),
+    );
+    rig.put_pointer(&wrong_digest);
+    rig.reader.reset();
+    let error = rig.reconcile(assignment).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ReaderError::OpenFailed | ReaderError::StaleCompletion
+        ),
+        "unexpected wrong-digest result: {error:?}"
+    );
+    assert!(
+        rig.reader
+            .get_keys()
+            .iter()
+            .any(|key| key == wrong_digest_key.as_str()),
+        "the GET reached the available bytes at the exact selected key"
+    );
+    assert_eq!(
+        rig.lifecycle.status(assignment).observation,
+        ReaderObservation::Unavailable
+    );
+    assert_eq!(
+        query(second_pin.snapshot().unwrap(), "beta"),
+        vec!["b".to_owned()]
+    );
+    assert_eq!(rig.reader.deletes.load(Ordering::SeqCst), 0);
 
     rig.finish().await;
 }
@@ -976,7 +1152,7 @@ async fn reader_real_r03_owner_only_and_divergent_equal_generation() {
     );
     let pin = rig.pin(assignment).await.expect("pin");
     assert_eq!(
-        query(&pin.snapshot().unwrap(), "alpha"),
+        query(pin.snapshot().unwrap(), "alpha"),
         vec!["a".to_owned()]
     );
     let opens = rig.lifecycle.core_opens();
@@ -1027,7 +1203,7 @@ async fn reader_real_r03_owner_only_and_divergent_equal_generation() {
         ReaderError::DivergentEqualGeneration
     );
     assert_eq!(
-        query(&pin.snapshot().unwrap(), "alpha"),
+        query(pin.snapshot().unwrap(), "alpha"),
         vec!["a".to_owned()]
     );
 
@@ -1103,6 +1279,67 @@ async fn reader_real_r04_interrupted_bootstrap_and_stale_completion() {
         rig.lifecycle.status(assignment).observation,
         ReaderObservation::Unavailable
     );
+
+    // F7: cancel a dispatched bootstrap only after its private workspace is
+    // physically observable, then require verified cleanup and no readiness.
+    let gen2 = rig.pointer().committed().expect("generation two committed");
+    let third = rig
+        .prepare(
+            RemoteBaseGeneration::Committed(
+                RemoteGeneration::new(gen2.generation().get(), gen2.manifest()).unwrap(),
+            ),
+            "c",
+            "gamma",
+        )
+        .await;
+    let third_pointer = changed(
+        rig.pointer().publish_generation(
+            rig.pointer().revision(),
+            rig.shard(),
+            recovery(1),
+            owner(1),
+            rig.pointer().committed(),
+            CommittedGeneration::new(
+                generation(3),
+                third.candidate().manifest(),
+                publication(0xa7),
+                ContentDescriptor::of(b"cancelled-reader-intent"),
+            )
+            .unwrap(),
+        ),
+    );
+    rig.put_pointer(&third_pointer);
+    let (arrived, release) = rig.reader.arm_pause();
+    let task = rig.reconcile(assignment);
+    let (cancelled, ()) = tokio::join!(task, async {
+        arrived.await.expect("dispatched data GET");
+        assert!(
+            workspace_entries(&rig.workspace) >= 1,
+            "the private workspace is observable while the open is in flight"
+        );
+        rig.lifecycle.shutdown();
+        assert_ne!(
+            rig.lifecycle.status(assignment).observation,
+            ReaderObservation::Ready
+        );
+        release.send(()).expect("release the paused data GET");
+    });
+    assert_eq!(cancelled.unwrap_err(), ReaderError::Cancelled);
+    wait_records_gone(&rig).await;
+    assert_eq!(
+        workspace_entries(&rig.workspace),
+        0,
+        "the cancelled open cleaned its exact private parent"
+    );
+    assert!(!rig.lifecycle.owner().snapshot().cleanup_pending);
+    // The drain was explicit and every operation of the exact assignment is
+    // physically gone, so the released observation is now legal.
+    assert_eq!(
+        rig.lifecycle.status(assignment).observation,
+        ReaderObservation::Released
+    );
+    assert_eq!(rig.reader.deletes.load(Ordering::SeqCst), 0);
+
     rig.finish().await;
 }
 
@@ -1122,7 +1359,7 @@ async fn reader_real_r05_pins_overlap_and_full_capacity_rollover() {
     );
     let old_pin = rig.pin(assignment).await.expect("old pin");
     assert_eq!(
-        query(&old_pin.snapshot().unwrap(), "alpha"),
+        query(old_pin.snapshot().unwrap(), "alpha"),
         vec!["a".to_owned()]
     );
 
@@ -1137,7 +1374,7 @@ async fn reader_real_r05_pins_overlap_and_full_capacity_rollover() {
     );
     assert_eq!(rig.lifecycle.core_opens(), 1, "no overlapped Core open");
     assert_eq!(
-        query(&old_pin.snapshot().unwrap(), "alpha"),
+        query(old_pin.snapshot().unwrap(), "alpha"),
         vec!["a".to_owned()]
     );
 
@@ -1150,7 +1387,7 @@ async fn reader_real_r05_pins_overlap_and_full_capacity_rollover() {
     assert_eq!(rig.lifecycle.core_opens(), 2);
     let new_pin = rig.pin(assignment).await.expect("new pin");
     assert_eq!(
-        query(&new_pin.snapshot().unwrap(), "beta"),
+        query(new_pin.snapshot().unwrap(), "beta"),
         vec!["b".to_owned()]
     );
 
@@ -1173,7 +1410,7 @@ async fn reader_real_r06_closed_gate_lost_enrollment_and_drain() {
     );
     let pin = rig.pin(assignment).await.expect("pin");
     assert_eq!(
-        query(&pin.snapshot().unwrap(), "alpha"),
+        query(pin.snapshot().unwrap(), "alpha"),
         vec!["a".to_owned()]
     );
 
@@ -1189,7 +1426,7 @@ async fn reader_real_r06_closed_gate_lost_enrollment_and_drain() {
         ReaderError::Recovering
     );
     assert_eq!(
-        query(&pin.snapshot().unwrap(), "alpha"),
+        query(pin.snapshot().unwrap(), "alpha"),
         vec!["a".to_owned()]
     );
 
@@ -1202,7 +1439,7 @@ async fn reader_real_r06_closed_gate_lost_enrollment_and_drain() {
         ReaderError::EnrollmentUnavailable
     );
     assert_eq!(
-        query(&pin.snapshot().unwrap(), "alpha"),
+        query(pin.snapshot().unwrap(), "alpha"),
         vec!["a".to_owned()]
     );
 
@@ -1221,6 +1458,74 @@ async fn reader_real_r06_closed_gate_lost_enrollment_and_drain() {
         rig.lifecycle.status(assignment).observation,
         ReaderObservation::Released
     );
+
+    rig.finish().await;
+}
+
+// ---------------------------------------------------------------------------
+// R05b — approved two-slot overlap with two physical private workspaces.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn reader_real_r05b_two_slot_overlap_and_private_parents() {
+    let mut rig = RealReaderRig::start_with("d05c-r05b", 2, 2, 2).await;
+    let assignment = rig.assignment();
+    rig.open_committed("a", "alpha").await;
+    assert_eq!(
+        rig.reconcile(assignment).await.expect("first open"),
+        ReaderObservation::Ready
+    );
+    let old_pin = rig.pin(assignment).await.expect("old pin");
+    assert_eq!(
+        query(old_pin.snapshot().unwrap(), "alpha"),
+        vec!["a".to_owned()]
+    );
+    assert_eq!(workspace_entries(&rig.workspace), 1);
+
+    rig.open_next("b", "beta", 0xa6).await;
+    assert_eq!(
+        rig.reconcile(assignment)
+            .await
+            .expect("overlapped successor"),
+        ReaderObservation::Ready
+    );
+    assert_eq!(rig.lifecycle.core_opens(), 2, "one overlapped Core open");
+
+    // Both physical readers, both independent charges and both private parents
+    // coexist while the predecessor PIT is still pinned.
+    let snapshot = rig.lifecycle.owner().snapshot();
+    assert_eq!(snapshot.held.reader_slots(), 2);
+    assert!(snapshot.peak.reader_slots() >= 2);
+    assert!(snapshot.held.workspace_mib() >= 2 * 3 * 512);
+    assert!(snapshot.peak.workspace_mib() >= 2 * 3 * 512);
+    assert_eq!(workspace_entries(&rig.workspace), 2);
+    assert_eq!(
+        query(old_pin.snapshot().unwrap(), "alpha"),
+        vec!["a".to_owned()]
+    );
+
+    // Releasing the predecessor returns exactly its own charge and parent.
+    drop(old_pin);
+    wait_held_readers(&rig, 1).await;
+    assert_eq!(workspace_entries(&rig.workspace), 1);
+    let new_pin = rig.pin(assignment).await.expect("successor pin");
+    assert_eq!(
+        query(new_pin.snapshot().unwrap(), "beta"),
+        vec!["b".to_owned()]
+    );
+    assert_eq!(workspace_entries(&rig.workspace), 1);
+    drop(new_pin);
+
+    rig.lifecycle.shutdown();
+    wait_records_gone(&rig).await;
+    assert_eq!(
+        workspace_entries(&rig.workspace),
+        0,
+        "every exact private parent was verified removed"
+    );
+    assert!(!rig.lifecycle.owner().snapshot().cleanup_pending);
+    assert_eq!(rig.reader.deletes.load(Ordering::SeqCst), 0);
 
     rig.finish().await;
 }

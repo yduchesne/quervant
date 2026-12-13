@@ -510,6 +510,7 @@ class StandardWorkflowContractTests(unittest.TestCase):
             "reader_real_r03_owner_only_and_divergent_equal_generation",
             "reader_real_r04_interrupted_bootstrap_and_stale_completion",
             "reader_real_r05_pins_overlap_and_full_capacity_rollover",
+            "reader_real_r05b_two_slot_overlap_and_private_parents",
             "reader_real_r06_closed_gate_lost_enrollment_and_drain",
         ):
             self.assertIn(name, rustfs_runner)
@@ -1536,6 +1537,7 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
             "reader_real_r03_owner_only_and_divergent_equal_generation",
             "reader_real_r04_interrupted_bootstrap_and_stale_completion",
             "reader_real_r05_pins_overlap_and_full_capacity_rollover",
+            "reader_real_r05b_two_slot_overlap_and_private_parents",
             "reader_real_r06_closed_gate_lost_enrollment_and_drain",
         )
         with tempfile.TemporaryDirectory() as scratch:
@@ -1586,6 +1588,7 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
                 + "    echo 'local::reader_real::reader_real_r03_owner_only_and_divergent_equal_generation: test'\n"
                 + "    echo 'local::reader_real::reader_real_r04_interrupted_bootstrap_and_stale_completion: test'\n"
                 + "    echo 'local::reader_real::reader_real_r05_pins_overlap_and_full_capacity_rollover: test'\n"
+                + "    echo 'local::reader_real::reader_real_r05b_two_slot_overlap_and_private_parents: test'\n"
                 + "    echo 'local::reader_real::reader_real_r06_closed_gate_lost_enrollment_and_drain: test'\n"
                 + "  fi\n"
                 "  exit 0\n"

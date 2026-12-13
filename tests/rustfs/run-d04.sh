@@ -65,6 +65,7 @@ readonly -a READER_REAL_LIB_TESTS=(
   reader_real_r03_owner_only_and_divergent_equal_generation
   reader_real_r04_interrupted_bootstrap_and_stale_completion
   reader_real_r05_pins_overlap_and_full_capacity_rollover
+  reader_real_r05b_two_slot_overlap_and_private_parents
   reader_real_r06_closed_gate_lost_enrollment_and_drain
 )
 readonly READER_SMOKE_TEST="local::reader_real::reader_real_r01_empty_first_commit_actual_docs"
