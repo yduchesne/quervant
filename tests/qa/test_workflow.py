@@ -442,7 +442,7 @@ class StandardWorkflowContractTests(unittest.TestCase):
         for name in publication_tests:
             self.assertIn(name, rustfs_runner)
             self.assertIn(name, publication_source)
-        self.assertIn("-- --list", rustfs_runner)
+        self.assertIn("-- --list --ignored", rustfs_runner)
         self.assertIn("is missing executable test", rustfs_runner)
         self.assertIn("--publication)", rustfs_runner)
         self.assertIn(
@@ -453,7 +453,7 @@ class StandardWorkflowContractTests(unittest.TestCase):
         # D04-G2 real cases are selected from the crate-internal lib target; the
         # sealed caller cannot be minted from an external test crate.
         self.assertIn('readonly -a PUBLICATION_G2_LIB_TESTS=(', rustfs_runner)
-        self.assertIn("--lib -- --list", rustfs_runner)
+        self.assertIn("--lib -- --list --ignored", rustfs_runner)
         self.assertIn("--ignored --test-threads=1 publication_g2_real_", rustfs_runner)
         self.assertIn("--ignored --test-threads=1 publication_i_real_", rustfs_runner)
         self.assertIn('readonly -a PUBLICATION_I_REAL_LIB_TESTS=(', rustfs_runner)
@@ -492,7 +492,7 @@ class StandardWorkflowContractTests(unittest.TestCase):
             rustfs_runner,
         )
         self.assertIn('readonly -a READER_REAL_LIB_TESTS=(', rustfs_runner)
-        self.assertIn('--exact "local::reader_real::${name}"', rustfs_runner)
+        self.assertIn('run_distributed_lib_exact "D05-C reader" "local::reader_real::${name}"', rustfs_runner)
         self.assertIn('--reader-smoke)', rustfs_runner)
         self.assertIn('readonly -a READER_SMOKE_TESTS=(', rustfs_runner)
         self.assertIn("D05-C reader selection contains duplicate case names", rustfs_runner)
@@ -635,7 +635,7 @@ class StandardWorkflowContractTests(unittest.TestCase):
             cargo.write_text(
                 "#!/usr/bin/env bash\n"
                 'printf "%s\\n" "$*" >> "$QA_CARGO_LOG"\n'
-                'if [[ "$*" == *" --list" ]]; then\n'
+                'if [[ "$*" == *" --list --ignored" ]]; then\n'
                 '  if [[ "${QA_LIST_MISSING:-0}" != "1" ]]; then\n'
                 "    echo 'real::r01_verification_and_exact_reopen_on_real_services: test'\n"
                 "  fi\n"
@@ -662,7 +662,7 @@ class StandardWorkflowContractTests(unittest.TestCase):
             )
             expected_list = (
                 "test --locked -p quervant-core --all-features --test "
-                "d04_external_publication -- --list"
+                "d04_external_publication -- --list --ignored"
             )
 
             # The positive smoke discovers and runs exactly the named case.
@@ -734,7 +734,7 @@ class StandardWorkflowContractTests(unittest.TestCase):
         cargo.write_text(
             "#!/usr/bin/env bash\n"
             'printf "%s\\n" "$*" >> "$QA_CARGO_LOG"\n'
-            'if [[ "$*" == *" --list" ]]; then\n'
+            'if [[ "$*" == *" --list --ignored" ]]; then\n'
             '  if [[ "${QA_LIST_MISSING:-0}" != "1" ]]; then\n'
             "    printf '%s\\n' \\\n"
             "      'metadata_real_r01_creates_exact_intent_and_history_on_real_services: test' \\\n"
@@ -774,7 +774,7 @@ class StandardWorkflowContractTests(unittest.TestCase):
     def test_d04_i_publication_smoke_routes_exact_case_and_propagates_failure(self) -> None:
         runner = ROOT / "tests" / "rustfs" / "run-d04.sh"
         list_call = (
-            "test --locked -p quervant-distributed --all-features --lib -- --list"
+            "test --locked -p quervant-distributed --all-features --lib -- --list --ignored"
         )
         smoke_call = (
             "test --locked -p quervant-distributed --all-features --lib -- "
@@ -887,7 +887,7 @@ class StandardWorkflowContractTests(unittest.TestCase):
             env = self._metadata_runner_env(scratch, os.environ.copy())
             list_call = (
                 "test --locked -p quervant-distributed --all-features --test "
-                "publication_metadata_rustfs -- --list"
+                "publication_metadata_rustfs -- --list --ignored"
             )
             smoke_call = (
                 "test --locked -p quervant-distributed --all-features --test "
@@ -955,7 +955,7 @@ class StandardWorkflowContractTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             calls = log.read_text(encoding="utf-8").splitlines()
         metadata_calls = [call for call in calls if "publication_metadata_rustfs" in call]
-        listings = [call for call in metadata_calls if call.endswith("--list")]
+        listings = [call for call in metadata_calls if call.endswith("--list --ignored")]
         executions = [call for call in metadata_calls if " --list" not in call]
         self.assertEqual(len(listings), len(names), metadata_calls)
         self.assertEqual(
@@ -998,7 +998,7 @@ class StandardWorkflowContractTests(unittest.TestCase):
             cargo.write_text(
                 "#!/usr/bin/env bash\n"
                 'printf "%s\\n" "$*" >> "$QA_CARGO_LOG"\n'
-                'if [[ "$*" == *" --list" ]]; then\n'
+                'if [[ "$*" == *" --list --ignored" ]]; then\n'
                 '  if [[ "${QA_LIST_MISSING:-0}" != "1" ]]; then\n'
                 "    printf '%s\\n' \\\n"
                 "      'perf07e_rf01_real_rustfs_postings_detail_lifecycle: test' \\\n"
@@ -1023,7 +1023,7 @@ class StandardWorkflowContractTests(unittest.TestCase):
             })
             expected_list = (
                 "test --locked -p quervant-core --all-features --test "
-                "pr15g_b_rustfs -- --list"
+                "pr15g_b_rustfs -- --list --ignored"
             )
             expected_run = (
                 "test --locked -p quervant-core --all-features --test "
@@ -1269,6 +1269,15 @@ class StandardWorkflowContractTests(unittest.TestCase):
         self.assertIn("run_d05_exact", runner)
         self.assertIn("-- --ignored --exact --test-threads=1", runner)
         self.assertIn("expected exactly 1 passed and 0 failed", runner)
+        # The broad control suite is preceded by ignored-only discovery of the
+        # exact D05-D real reader-report case.
+        control_discovery = runner.index("--test control_etcd")
+        control_execution = runner.index("-- --ignored --test-threads=1", control_discovery)
+        self.assertLess(control_discovery, control_execution)
+        self.assertIn(
+            "reader_report_real_etcd_tag4_replay_stale_and_lease_loss", runner
+        )
+        self.assertIn("expected exactly one ignored D05-D control case", runner)
         self.assertNotIn("control::tests::enrollment_real::$case_name", runner)
         self.assertIn("--enrollment-smoke", runner)
         self.assertIn("not uniquely discovered", runner)
@@ -1310,6 +1319,12 @@ class StandardWorkflowContractTests(unittest.TestCase):
 printf '%s\n' "$*" >> "$QA_CARGO_LOG"
 if [[ "${1:-}" == "--version" ]]; then echo "cargo 1.98.1 (stub)"; exit 0; fi
 if [[ "${1:-}" == "fetch" ]]; then exit 0; fi
+if [[ "$*" == *" --list"* && "$*" != *" --list --ignored"* ]]; then
+  if [[ "${QA_CONTROL_ORDINARY_ONLY:-0}" == 1 && "$*" == *" --test control_etcd"* ]]; then
+    printf '%s\n' "report::reader_report_real_etcd_tag4_replay_stale_and_lease_loss: test"
+  fi
+  exit 0
+fi
 if [[ "$*" == *" --list --ignored"* ]]; then
   if [[ "$*" == *" --test enrollment_etcd"* ]]; then
     if [[ "${QA_LIST_MISSING_INT:-0}" != 1 ]]; then
@@ -1317,6 +1332,14 @@ if [[ "$*" == *" --list --ignored"* ]]; then
       printf '%s\n' "enrollment_real_negative_control: test"
       if [[ "${QA_DUP_INT:-0}" == 1 ]]; then
         printf '%s\n' "enrollment_real_negative_control: test"
+      fi
+    fi
+  elif [[ "$*" == *" --test control_etcd"* ]]; then
+    if [[ "${QA_FAIL_CONTROL_DISCOVERY:-0}" == 1 ]]; then exit 42; fi
+    if [[ "${QA_LIST_MISSING_CONTROL:-0}" != 1 && "${QA_CONTROL_ORDINARY_ONLY:-0}" != 1 ]]; then
+      printf '%s\n' "report::reader_report_real_etcd_tag4_replay_stale_and_lease_loss: test"
+      if [[ "${QA_DUP_CONTROL:-0}" == 1 ]]; then
+        printf '%s\n' "report::reader_report_real_etcd_tag4_replay_stale_and_lease_loss: test"
       fi
     fi
   elif [[ "$*" == *" --lib "* ]]; then
@@ -1398,6 +1421,11 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
                     1,
                     name,
                 )
+            control_calls = [
+                call for call in calls
+                if " --test control_etcd " in f" {call} " and " --list " not in call
+            ]
+            self.assertEqual(len(control_calls), 1, calls)
             lib_calls = [call for call in calls if " --lib " in f" {call} " and " --list " not in call]
             self.assertEqual(len(lib_calls), 1, calls)
             self.assertTrue(
@@ -1455,6 +1483,33 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("duplicate discovered D05 cases", result.stderr)
             self.assertNotIn("--ignored --exact", "\n".join(calls))
+
+            # The D05-D control case must appear exactly once in ignored
+            # discovery. Ordinary-only, absent, duplicated or failed discovery
+            # fails before the broad control suite runs.
+            for flag in (
+                "QA_LIST_MISSING_CONTROL",
+                "QA_DUP_CONTROL",
+                "QA_CONTROL_ORDINARY_ONLY",
+                "QA_FAIL_CONTROL_DISCOVERY",
+            ):
+                result, calls = invocation({flag: "1"}, [])
+                self.assertNotEqual(result.returncode, 0, flag)
+                if flag == "QA_FAIL_CONTROL_DISCOVERY":
+                    self.assertIn("D05-D control case discovery failed", result.stderr)
+                else:
+                    self.assertIn(
+                        "expected exactly one ignored D05-D control case",
+                        result.stderr,
+                    )
+                self.assertFalse(
+                    any(
+                        " --test control_etcd " in f" {call} "
+                        and " --list " not in call
+                        for call in calls
+                    ),
+                    (flag, calls),
+                )
 
             # A successful Cargo exit that reports zero executed tests is a
             # failure for both targets.
@@ -1589,13 +1644,13 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
             cargo.write_text(
                 "#!/usr/bin/env bash\n"
                 'printf "%s\\n" "$*" >> "$QA_CARGO_LOG"\n'
-                'if [[ "$*" == *" --list" ]]; then\n'
+                'if [[ "$*" == *" --list --ignored" ]]; then\n'
                 '  if [[ "$*" == *"publication_etcd_rustfs"* ]]; then\n'
                 + "".join(f"    echo '{name}: test'\n" for name in publication_tests)
                 + "  else\n"
                 + "".join(f"    echo 'control::tests::publication_g2_real::{name}: test'\n" for name in g2_tests)
                 + "".join(f"    echo 'control::tests::publication_g2_real::{name}: test'\n" for name in i_tests)
-                + "    if [[ \"${QA_ZERO_READERS:-0}\" != \"1\" ]]; then\n"
+                + "    if [[ \"${QA_ZERO_READERS:-0}\" != \"1\" && \"${QA_ORDINARY_ONLY_READERS:-0}\" != \"1\" ]]; then\n"
                 + "".join(
                     f'      if [[ "${{QA_OMIT_READER_CASE:-}}" != "{name}" ]]; then '
                     f"echo 'local::reader_real::{name}: test'; fi\n"
@@ -1608,6 +1663,13 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
                 "  exit 0\n"
                 "fi\n"
                 'if [[ "${QA_FAIL_READER:-0}" == "1" && "$*" == *"reader_real_"* ]]; then exit 42; fi\n'
+                'if [[ "$*" == *" --exact local::reader_real::"* ]]; then\n'
+                '  if [[ "${QA_ZERO_READER_RUN:-0}" == "1" ]]; then\n'
+                "    printf '%s\\n' 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'\n"
+                "    exit 0\n"
+                "  fi\n"
+                "  printf '%s\\n' 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'\n"
+                "fi\n"
                 "exit 0\n",
                 encoding="utf-8",
             )
@@ -1694,6 +1756,21 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
                 for call in log.read_text(encoding="utf-8").splitlines()))
             env.pop("QA_ZERO_READERS", None)
 
+            # Cases visible only in ordinary discovery do not satisfy the
+            # ignored-only selection and never execute.
+            env["QA_ORDINARY_ONLY_READERS"] = "1"
+            log = root / "cargo-ordinary-only.log"
+            env["QA_CARGO_LOG"] = str(log)
+            result = subprocess.run(
+                ["bash", str(runner), "--publication"], cwd=ROOT, env=env,
+                capture_output=True, text=True, timeout=120,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("missing or duplicating executable test", result.stderr)
+            self.assertFalse(any("local::reader_real::" in call and "--list" not in call
+                for call in log.read_text(encoding="utf-8").splitlines()))
+            env.pop("QA_ORDINARY_ONLY_READERS", None)
+
             # Smoke executes R01, the R05b two-slot witness, the R07-R11
             # witnesses and the D05-D T7 report witness by exact name, serially.
             log = root / "cargo-smoke.log"
@@ -1714,6 +1791,7 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
                 "reader_real_r10_reopened_recovery_gate_reuses_reader_and_document",
                 "reader_real_r11_valid_stale_gate_cannot_approve_generation_two_qpub",
                 "reader_report_real_t7_empty_first_commit_and_stable_replay",
+                "reader_report_real_t8_stale_identity_and_divergent_pointer",
             )
             self.assertEqual(len(smoke_runs), len(smoke_names))
             for name, call in zip(smoke_names, smoke_runs):
@@ -1728,6 +1806,20 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("missing or duplicating reader smoke case", result.stderr)
             env.pop("QA_OMIT_READER_CASE", None)
+
+            # A successful Cargo exit that executes zero selected cases is a
+            # failure, never a passing smoke.
+            env["QA_ZERO_READER_RUN"] = "1"
+            log = root / "cargo-smoke-zero.log"
+            env["QA_CARGO_LOG"] = str(log)
+            result = subprocess.run(
+                ["bash", str(runner), "--reader-smoke"], cwd=ROOT, env=env,
+                capture_output=True, text=True, timeout=120,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("executed 0 passed / 0 failed", result.stderr)
+            self.assertNotIn("D05-C reader smoke passed", result.stdout)
+            env.pop("QA_ZERO_READER_RUN", None)
 
             # A Cargo failure in the reader selection propagates without a PASS.
             log = root / "cargo-fail.log"

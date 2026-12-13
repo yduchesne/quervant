@@ -9,6 +9,61 @@ use super::*;
 
 const TAG_EMPTY: u8 = 4;
 
+// Complete pre-D05 format-1 frames for one explicit legacy report entry. These
+// were produced by the pre-D05 encoder, not by `codec::encode_live` at test
+// runtime, so they freeze the old 40-byte suffix and canonical checksum.
+const LEGACY_BOOTSTRAP: &str = "5143544c000105000000007b2121212121212121212121212121212101020304050607080000000000000001000000000000000100000000000000650000000000000001030001000001000000000000000100000000000000000000000401000000000000000000000000000000000000000000000000000000000000000000000000000000002a16830c115f530c2f1487d94ae92742d04e4915f8387d5a982d0cf23cf1daa7";
+const LEGACY_RELEASED: &str = "5143544c000105000000007b2121212121212121212121212121212101020304050607080000000000000001000000000000000100000000000000650000000000000001030001000001000000000000000100000000000000000000000403000000000000000000000000000000000000000000000000000000000000000000000000000000009d24262332e7ccd0639799a1849be079aafefbd053b3d1b6b53aaa45d0b05e41";
+
+/// Frozen pre-D05 decoder: tags 1..3 only, always a 40-byte suffix.
+///
+/// This deliberately reimplements only the old framing and accepted report
+/// tags. It is independent of the current codec and therefore proves the
+/// retained legacy bytes rather than comparing them with a fresh round trip.
+fn legacy_decode(bytes: &[u8]) -> Result<Vec<(u64, u32, u64, u8)>, ()> {
+    if bytes.len() < 44 {
+        return Err(());
+    }
+    let body = &bytes[12..bytes.len() - 32];
+    let mut position = 0usize;
+    let mut take = |count: usize| -> Result<&[u8], ()> {
+        let end = position.checked_add(count).ok_or(())?;
+        if end > body.len() {
+            return Err(());
+        }
+        let slice = &body[position..end];
+        position = end;
+        Ok(slice)
+    };
+    take(16)?;
+    take(8)?;
+    take(8)?;
+    take(8)?;
+    take(8)?;
+    take(8)?;
+    take(1)?;
+    take(2)?;
+    take(2)?;
+    let count = take(1)?[0];
+    let mut out = Vec::new();
+    for _ in 0..count {
+        let index = u64::from_be_bytes(take(8)?.try_into().map_err(|_| ())?);
+        let shard = u32::from_be_bytes(take(4)?.try_into().map_err(|_| ())?);
+        let rev = u64::from_be_bytes(take(8)?.try_into().map_err(|_| ())?);
+        let phase = take(1)?[0];
+        take(8)?;
+        take(32)?;
+        if !(1..=3).contains(&phase) {
+            return Err(());
+        }
+        out.push((index, shard, rev, phase));
+    }
+    if position != body.len() {
+        return Err(());
+    }
+    Ok(out)
+}
+
 /// The canonical live tail for one report entry.
 fn entry(
     index: u64,
@@ -218,50 +273,6 @@ fn tag4_malformed_and_compatibility() {
     assert_eq!(hexstring(&hex(LIVE1)), LIVE1);
     assert_eq!(hexstring(&hex(LIVE_READY)), LIVE_READY);
 
-    // Frozen pre-D05 decoder: tags 1..3 only, always a 40-byte suffix.
-    fn legacy_decode(bytes: &[u8]) -> Result<Vec<(u64, u32, u64, u8)>, ()> {
-        if bytes.len() < 44 {
-            return Err(());
-        }
-        let body = &bytes[12..bytes.len() - 32];
-        let mut position = 0usize;
-        let mut take = |count: usize| -> Result<&[u8], ()> {
-            let end = position.checked_add(count).ok_or(())?;
-            if end > body.len() {
-                return Err(());
-            }
-            let slice = &body[position..end];
-            position = end;
-            Ok(slice)
-        };
-        take(16)?;
-        take(8)?;
-        take(8)?;
-        take(8)?;
-        take(8)?;
-        take(8)?;
-        take(1)?;
-        take(2)?;
-        take(2)?;
-        let count = take(1)?[0];
-        let mut out = Vec::new();
-        for _ in 0..count {
-            let index = u64::from_be_bytes(take(8)?.try_into().map_err(|_| ())?);
-            let shard = u32::from_be_bytes(take(4)?.try_into().map_err(|_| ())?);
-            let rev = u64::from_be_bytes(take(8)?.try_into().map_err(|_| ())?);
-            let phase = take(1)?[0];
-            take(8)?;
-            take(32)?;
-            if !(1..=3).contains(&phase) {
-                return Err(());
-            }
-            out.push((index, shard, rev, phase));
-        }
-        if position != body.len() {
-            return Err(());
-        }
-        Ok(out)
-    }
     assert_eq!(
         legacy_decode(&hex(LIVE1)).unwrap(),
         Vec::new(),
@@ -273,6 +284,64 @@ fn tag4_malformed_and_compatibility() {
         (),
         "a pre-D05 decoder must refuse tag 4"
     );
+}
+
+#[test]
+fn legacy_bootstrapping_and_released_frames_stay_frozen() {
+    let legacy = |report, literal: &str| {
+        let live = LiveRecord {
+            node_id: NodeId::new(1).unwrap(),
+            incarnation: Incarnation::new(1).unwrap(),
+            lease_id: 101,
+            report_seq: 1,
+            advert: advert(RoleMask::BOTH),
+            reports: vec![stored(1, 0, 4, report)],
+        };
+        assert_eq!(
+            hexstring(&codec::encode_live(&CID_BYTES, NATIVE, &live)),
+            literal
+        );
+        assert_eq!(
+            codec::decode_live(&hex(literal), &CID_BYTES, NATIVE).unwrap(),
+            live
+        );
+        live
+    };
+    let bootstrap = legacy(ReaderReport::Bootstrapping, LEGACY_BOOTSTRAP);
+    let released = legacy(ReaderReport::Released, LEGACY_RELEASED);
+    assert_eq!(bootstrap.reports[0].report, ReaderReport::Bootstrapping);
+    assert_eq!(released.reports[0].report, ReaderReport::Released);
+    assert_eq!(
+        legacy_decode(&hex(LEGACY_BOOTSTRAP)).unwrap(),
+        vec![(1, 0, 4, 1)],
+        "the frozen pre-D05 decoder accepts the fixed Bootstrapping frame"
+    );
+    assert_eq!(
+        legacy_decode(&hex(LEGACY_RELEASED)).unwrap(),
+        vec![(1, 0, 4, 3)],
+        "the frozen pre-D05 decoder accepts the fixed Released frame"
+    );
+
+    for literal in [LEGACY_BOOTSTRAP, LEGACY_RELEASED] {
+        // A changed legacy suffix with a valid recomputed checksum is still a
+        // noncanonical report and must be refused.
+        let mut changed_suffix = hex(literal);
+        let checksum_at = changed_suffix.len() - 32;
+        changed_suffix[checksum_at - 1] ^= 0x01;
+        let changed_suffix = resign(&changed_suffix);
+        assert_eq!(
+            codec::decode_live(&changed_suffix, &CID_BYTES, NATIVE).unwrap_err(),
+            ControlError::CorruptMetadata
+        );
+        // A corrupted checksum also fails before any report is observed.
+        let mut bad_checksum = hex(literal);
+        let last = bad_checksum.len() - 1;
+        bad_checksum[last] ^= 0xff;
+        assert_eq!(
+            codec::decode_live(&bad_checksum, &CID_BYTES, NATIVE).unwrap_err(),
+            ControlError::CorruptMetadata
+        );
+    }
 }
 
 #[test]
@@ -611,27 +680,44 @@ async fn drain_empty_to_released_and_stale_guarded_identity() {
 
 #[tokio::test]
 async fn guarded_agent_refuses_direct_reports_before_any_mutation() {
-    let (model, connector, _unguarded) = placed_node().await;
-    let view = read_view(&connector).await;
-    let assignment = view.managed()[0].shards()[0].readers()[0].assignment();
-    let (rev, inc) = (assignment.assignment_revision(), assignment.incarnation());
-
-    // A separate guarded agent with the exact expected incarnation and desired
-    // assignment, but no local reader lifecycle at all.
+    // Register the guarded agent itself: the refusal must be observed at the
+    // active reporting boundary, not on a Busy registration with no session.
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    bootstrap(&connector).await;
+    let mut coord = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    coord.tick().await.unwrap();
+    coord
+        .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+        .await
+        .unwrap();
+    coord.manage_index(id1(), policy_one()).await.unwrap();
     let mut guarded = NodeDriver::new_guarded(
         connector.clone(),
         NodeId::new(1).unwrap(),
         advert(RoleMask::BOTH),
-        inc,
+        Incarnation::new(1).unwrap(),
     );
-    // The unguarded fixture already registered incarnation 1, so the guarded
-    // agent sees a busy live key; use a fresh model for the intended control.
     assert!(matches!(
-        guarded.tick().await,
-        Ok(NodeTick::Busy) | Err(ControlError::NodeBusy)
+        guarded.tick().await.unwrap(),
+        NodeTick::Registered { incarnation } if incarnation.get() == 1
     ));
+    for _ in 0..5 {
+        let _ = coord.tick().await.unwrap();
+    }
+    let view = read_view(&connector).await;
+    let assignment = view.managed()[0].shards()[0].readers()[0].assignment();
+    let (rev, inc) = (assignment.assignment_revision(), assignment.incarnation());
 
-    let (before_image, before_rev, before_seq) = live_image(&model);
+    // No `ReaderLifecycle` is constructed. The guarded agent holds a live lease
+    // and the exact desired Reader assignment, so a broken direct-call guard
+    // can reach the report transaction and write.
+    let snapshot = || {
+        let (image, mod_revision, seq) = live_image(&model);
+        let live = codec::decode_live(&image, &CID_BYTES, NATIVE).unwrap();
+        (image, mod_revision, seq, live)
+    };
+    let before = snapshot();
     for report in [
         ReaderReport::Bootstrapping,
         ReaderReport::ReportedEmpty,
@@ -641,15 +727,24 @@ async fn guarded_agent_refuses_direct_reports_before_any_mutation() {
         },
         ReaderReport::Released,
     ] {
+        let (image, mod_revision, seq, live) = snapshot();
         let request = ReportRequest::new(id1(), 0, rev, inc, report).unwrap();
         assert_eq!(
             guarded.report(request).await.unwrap_err(),
             ControlError::InvalidTransition,
             "direct {report:?} must be refused"
         );
+        assert_eq!(snapshot(), (image, mod_revision, seq, live));
     }
-    assert_eq!(live_image(&model), (before_image, before_rev, before_seq));
-    assert!(guarded.tick().await.is_ok(), "the session was not consumed");
+    assert_eq!(snapshot(), before, "no direct report changed live state");
+    assert!(
+        matches!(
+            guarded.tick().await.unwrap(),
+            NodeTick::Renewed { .. } | NodeTick::Registered { .. }
+        ),
+        "the held session remains usable only after the unchanged-state checks"
+    );
+    assert_eq!(snapshot(), before);
 }
 
 #[tokio::test]

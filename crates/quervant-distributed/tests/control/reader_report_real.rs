@@ -246,7 +246,7 @@ pub(super) async fn t7_empty_first_commit_and_stable_replay() {
 pub(super) async fn t8_stale_identity_and_divergent_pointer() {
     let mut rig = RealReaderRig::start("d05d-t8", 2).await;
     let assignment = rig.assignment();
-    rig.open_committed("t8", "alpha").await;
+    let committed_one = rig.open_committed("t8", "alpha").await;
     assert_eq!(
         rig.reconcile(assignment).await.expect("generation one"),
         ReaderObservation::Ready
@@ -266,6 +266,132 @@ pub(super) async fn t8_stale_identity_and_divergent_pointer() {
         } => (generation, manifest_digest),
         other => panic!("expected reported-ready, got {other:?}"),
     };
+    assert_eq!(
+        reported_one,
+        (
+            committed_one.candidate().generation(),
+            *committed_one.candidate().manifest().digest.as_bytes()
+        )
+    );
+
+    // The exact local assignment is Ready with the installed committed target,
+    // and its pin reads the actual Core document.
+    let exact_status = rig.lifecycle.status(assignment);
+    assert_eq!(exact_status.observation, ReaderObservation::Ready);
+    assert_eq!(
+        exact_status.target.map(|target| target.generation()),
+        Some(Some(generation(committed_one.candidate().generation()))),
+        "status names the installed generation one target"
+    );
+    let pin = rig.pin(assignment).await.expect("generation-one pin");
+    assert_eq!(
+        query(pin.snapshot().unwrap(), "alpha"),
+        vec!["t8".to_owned()]
+    );
+    drop(pin);
+
+    // Root CURRENT describes generation one, and an exact replay writes
+    // nothing.
+    let current_one = rig.fixture.root_get(&rig.pointer_path()).body;
+    assert_eq!(
+        PublicationPointer::decode(&current_one, rig.shard())
+            .expect("generation-one QPUB")
+            .committed()
+            .expect("generation one")
+            .generation(),
+        generation(committed_one.candidate().generation())
+    );
+    assert_eq!(
+        rig.authority
+            .report_status(&rig.lifecycle, assignment)
+            .await
+            .expect("exact replay"),
+        GuardedReportOutcome::Unchanged
+    );
+    let (replayed_live, replayed_bytes, replayed_rev, _) = root_live(&mut rig).await;
+    assert_eq!(replayed_bytes, bytes_one);
+    assert_eq!(replayed_rev, rev_one);
+    assert_eq!(replayed_live.report_seq, live_one.report_seq);
+    assert_eq!(rig.fixture.root_get(&rig.pointer_path()).body, current_one);
+
+    // A stale assignment revision has no exact local status and is refused
+    // while the actual reader remains Ready. No live report or CURRENT byte is
+    // replaced.
+    let stale_revision = Assignment::new(
+        assignment.shard(),
+        AssignmentRole::Reader,
+        node(),
+        assignment.incarnation(),
+        rev_value(assignment.assignment_revision().get() + 1),
+    )
+    .unwrap();
+    assert_ne!(
+        rig.lifecycle.status(stale_revision).observation,
+        ReaderObservation::Ready,
+        "a stale revision must not alias the exact local status"
+    );
+    assert_eq!(
+        rig.authority
+            .report_status(&rig.lifecycle, stale_revision)
+            .await
+            .unwrap_err(),
+        ReaderError::Unavailable,
+        "a stale revision has no exact local status"
+    );
+    assert_eq!(
+        rig.lifecycle.status(assignment).observation,
+        ReaderObservation::Ready,
+        "the stale-revision refusal leaves the exact reader Ready"
+    );
+    let (after_revision_live, after_revision_bytes, after_revision_rev, _) =
+        root_live(&mut rig).await;
+    assert_eq!(after_revision_bytes, bytes_one);
+    assert_eq!(after_revision_rev, rev_one);
+    assert_eq!(after_revision_live.report_seq, live_one.report_seq);
+    assert_eq!(
+        after_revision_live.reports[0].report,
+        live_one.reports[0].report
+    );
+    assert_eq!(rig.fixture.root_get(&rig.pointer_path()).body, current_one);
+
+    // A stale incarnation disagrees with the immutable enrolment and is refused
+    // before any report transaction.
+    let stale_incarnation = Assignment::new(
+        assignment.shard(),
+        AssignmentRole::Reader,
+        node(),
+        Incarnation::new(assignment.incarnation().get() + 1).unwrap(),
+        assignment.assignment_revision(),
+    )
+    .unwrap();
+    assert_ne!(
+        rig.lifecycle.status(stale_incarnation).observation,
+        ReaderObservation::Ready,
+        "a stale incarnation must not alias the exact local status"
+    );
+    assert_eq!(
+        rig.authority
+            .report_status(&rig.lifecycle, stale_incarnation)
+            .await
+            .unwrap_err(),
+        ReaderError::EnrollmentUnavailable,
+        "a stale incarnation disagrees with the immutable enrolment"
+    );
+    assert_eq!(
+        rig.lifecycle.status(assignment).observation,
+        ReaderObservation::Ready,
+        "the stale-incarnation refusal leaves the exact reader Ready"
+    );
+    let (after_incarnation_live, after_incarnation_bytes, after_incarnation_rev, _) =
+        root_live(&mut rig).await;
+    assert_eq!(after_incarnation_bytes, bytes_one);
+    assert_eq!(after_incarnation_rev, rev_one);
+    assert_eq!(after_incarnation_live.report_seq, live_one.report_seq);
+    assert_eq!(
+        after_incarnation_live.reports[0].report,
+        live_one.reports[0].report
+    );
+    assert_eq!(rig.fixture.root_get(&rig.pointer_path()).body, current_one);
 
     // A pointer advance does not rewrite the stale local observation by itself.
     rig.open_next("t8b", "beta", 0xb8).await;
@@ -357,45 +483,7 @@ pub(super) async fn t8_stale_identity_and_divergent_pointer() {
     let (refused_live, bytes_refused, rev_refused, _) = root_live(&mut rig).await;
     assert_eq!(bytes_refused, bytes_before);
     assert_eq!(rev_refused, rev_before);
-    assert_eq!(refused_live.report_seq, 2);
-
-    // Stale assignment revision and incarnation also refuse before any write.
-    let stale_revision = Assignment::new(
-        assignment.shard(),
-        AssignmentRole::Reader,
-        node(),
-        assignment.incarnation(),
-        rev_value(assignment.assignment_revision().get() + 1),
-    )
-    .unwrap();
-    assert_eq!(
-        rig.authority
-            .report_status(&rig.lifecycle, stale_revision)
-            .await
-            .unwrap_err(),
-        ReaderError::Unavailable,
-        "a stale revision has no exact local status"
-    );
-    let stale_incarnation = Assignment::new(
-        assignment.shard(),
-        AssignmentRole::Reader,
-        node(),
-        Incarnation::new(assignment.incarnation().get() + 1).unwrap(),
-        assignment.assignment_revision(),
-    )
-    .unwrap();
-    assert_eq!(
-        rig.authority
-            .report_status(&rig.lifecycle, stale_incarnation)
-            .await
-            .unwrap_err(),
-        ReaderError::EnrollmentUnavailable,
-        "a stale incarnation disagrees with the immutable enrolment"
-    );
-    let (final_live, bytes_final, rev_final, _) = root_live(&mut rig).await;
-    assert_eq!(bytes_final, bytes_before);
-    assert_eq!(rev_final, rev_before);
-    assert_eq!(final_live.report_seq, 2);
+    assert_eq!(refused_live.report_seq, live_one.report_seq);
     rig.finish().await;
 }
 

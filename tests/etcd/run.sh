@@ -110,6 +110,24 @@ main() {
   cargo test --locked -p quervant-distributed --test catalog_etcd \
     -- --ignored --test-threads=1
 
+  # D05-D: discover the ignored reader-report case from the same target before
+  # the broad serial control suite executes it. Ordinary (non-ignored) listing
+  # entries are not an execution proof and must not satisfy this selection.
+  echo "== Discover D05-D real reader-report case =="
+  local control_listing control_cases control_count
+  control_listing="$(cargo test --locked -p quervant-distributed --test control_etcd \
+    -- --list --ignored)" \
+    || { echo "run.sh: D05-D control case discovery failed" >&2; return 1; }
+  control_cases="$(printf '%s\n' "$control_listing" \
+    | sed -n 's/^\(.*reader_report_real_etcd_tag4_replay_stale_and_lease_loss\): test$/\1/p')"
+  control_count="$(printf '%s\n' "$control_cases" | sed '/^$/d' | wc -l | tr -d ' ')"
+  if [ "$control_count" -ne 1 ]; then
+    printf 'run.sh: expected exactly one ignored D05-D control case, found %s\n' \
+      "$control_count" >&2
+    return 1
+  fi
+  printf '%s\n' "$control_cases"
+
   echo "== Real etcd coordinator integration tests =="
   cargo test --locked -p quervant-distributed --test control_etcd \
     -- --ignored --test-threads=1
