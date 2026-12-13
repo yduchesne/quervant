@@ -6,9 +6,10 @@
 //! actual provider method entry, Core open counts and saved PIT snapshots, not
 //! against lifecycle labels alone.
 
+#![allow(clippy::too_many_arguments)]
 #![allow(clippy::too_many_lines)]
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -46,6 +47,7 @@ use crate::publication::{
 
 use super::reader::{
     ReaderAuthority, ReaderConfig, ReaderError, ReaderEvidence, ReaderLifecycle, ReaderObservation,
+    TransitionProbes,
 };
 use super::{LocalLeaseProof, LocalOwner, LocalProofSource, ProofFailure, ProofSnapshot};
 
@@ -624,6 +626,42 @@ struct World {
     prepared: PreparedGeneration,
 }
 
+/// The shared-root state one native fixture builds its lifecycle over.
+///
+/// It exercises the checked startup scan with a real filesystem root and with a
+/// scripted fallible entry source, without inventing production behaviour.
+enum WorkspaceRoot {
+    /// The prepared root is used directly.
+    Ready,
+    /// The root is genuinely absent at construction.
+    Missing,
+    /// The root is a regular file rather than a directory.
+    NonDirectory,
+    /// The root is a present symlink whose target is absent.
+    BrokenSymlink,
+    /// The root is real but scanned through scripted fallible entries.
+    Scripted(Vec<std::io::Result<std::ffi::OsString>>),
+}
+
+/// One scripted fallible entry source for the startup scanner.
+struct ScriptedWorkspaceSource {
+    entries: std::vec::IntoIter<std::io::Result<std::ffi::OsString>>,
+}
+
+impl ScriptedWorkspaceSource {
+    fn new(entries: Vec<std::io::Result<std::ffi::OsString>>) -> Self {
+        Self {
+            entries: entries.into_iter(),
+        }
+    }
+}
+
+impl super::reader::WorkspaceScanSource for ScriptedWorkspaceSource {
+    fn next_name(&mut self) -> Option<std::io::Result<std::ffi::OsString>> {
+        self.entries.next()
+    }
+}
+
 impl World {
     async fn new(label: &str, target: u32, initially_committed: bool, readers: u8) -> Self {
         Self::build(label, target, initially_committed, readers, 1, 1, false).await
@@ -639,6 +677,30 @@ impl World {
         bootstrap_slots: u8,
         materializations: u64,
         residue: bool,
+    ) -> Self {
+        Self::build_with_root(
+            label,
+            target,
+            initially_committed,
+            readers,
+            bootstrap_slots,
+            materializations,
+            residue,
+            WorkspaceRoot::Ready,
+        )
+        .await
+    }
+
+    /// Build one fixture whose shared root is in the supplied startup state.
+    async fn build_with_root(
+        label: &str,
+        target: u32,
+        initially_committed: bool,
+        readers: u8,
+        bootstrap_slots: u8,
+        materializations: u64,
+        residue: bool,
+        root: WorkspaceRoot,
     ) -> Self {
         let fake = Arc::new(FakeObjectStore::immutable());
         let workspace = temp_workspace(label);
@@ -697,12 +759,54 @@ impl World {
             )
             .unwrap(),
         );
-        let lifecycle = ReaderLifecycle::new(
-            owner,
-            proof.clone(),
-            Arc::clone(&store),
-            ReaderConfig::new(&workspace),
-        );
+        let lifecycle = match root {
+            WorkspaceRoot::Scripted(entries) => {
+                let mut source = ScriptedWorkspaceSource::new(entries);
+                ReaderLifecycle::new_with_scan_source(
+                    owner,
+                    proof.clone(),
+                    Arc::clone(&store),
+                    ReaderConfig::new(&workspace),
+                    &mut source,
+                )
+            }
+            WorkspaceRoot::Missing => {
+                std::fs::remove_dir_all(&workspace).unwrap();
+                ReaderLifecycle::new(
+                    owner,
+                    proof.clone(),
+                    Arc::clone(&store),
+                    ReaderConfig::new(&workspace),
+                )
+            }
+            WorkspaceRoot::NonDirectory => {
+                std::fs::remove_dir_all(&workspace).unwrap();
+                std::fs::write(&workspace, b"not a directory").unwrap();
+                ReaderLifecycle::new(
+                    owner,
+                    proof.clone(),
+                    Arc::clone(&store),
+                    ReaderConfig::new(&workspace),
+                )
+            }
+            WorkspaceRoot::BrokenSymlink => {
+                std::fs::remove_dir_all(&workspace).unwrap();
+                let absent = workspace.with_extension("absent-target");
+                std::os::unix::fs::symlink(&absent, &workspace).unwrap();
+                ReaderLifecycle::new(
+                    owner,
+                    proof.clone(),
+                    Arc::clone(&store),
+                    ReaderConfig::new(&workspace),
+                )
+            }
+            WorkspaceRoot::Ready => ReaderLifecycle::new(
+                owner,
+                proof.clone(),
+                Arc::clone(&store),
+                ReaderConfig::new(&workspace),
+            ),
+        };
         Self {
             proof,
             store,
@@ -711,6 +815,19 @@ impl World {
             workspace,
             prepared,
         }
+    }
+
+    /// Construct an independent lifecycle over the same shared root and owner.
+    ///
+    /// Recovery from unattributable residue requires a newly constructed
+    /// lifecycle whose own startup scan proves the root clean.
+    fn rebuild_lifecycle(&self) -> ReaderLifecycle<CountingStore> {
+        ReaderLifecycle::new(
+            Arc::clone(self.lifecycle.owner()),
+            self.proof.clone(),
+            Arc::clone(&self.store),
+            ReaderConfig::new(&self.workspace),
+        )
     }
 
     fn set_pointer(&self, pointer: &PublicationPointer) {
@@ -868,6 +985,74 @@ async fn owner_wait_settled(world: &World, operation: super::LocalOperationId) {
         .wait_settled(operation)
         .await
         .unwrap();
+}
+
+/// One deterministic witness of the admission/drain transition boundary.
+#[derive(Default)]
+struct TransitionWitness {
+    admitted: AtomicBool,
+    queued_records: AtomicU64,
+    charged_reader_slots: AtomicU64,
+    drain_attempted: AtomicBool,
+    drain_done: AtomicBool,
+    drain_completed_during_gap: AtomicBool,
+}
+
+/// Bounded observation of one interleaving flag.
+fn observe(flag: &AtomicBool, label: &str) {
+    for _ in 0..65_536 {
+        if flag.load(Ordering::SeqCst) {
+            return;
+        }
+        std::thread::yield_now();
+    }
+    panic!("{label} was not observed");
+}
+
+/// Bounded observation that returns whether the flag became visible.
+fn observed_within_bound(flag: &AtomicBool) -> bool {
+    for _ in 0..65_536 {
+        if flag.load(Ordering::SeqCst) {
+            return true;
+        }
+        std::thread::yield_now();
+    }
+    false
+}
+
+/// Run one reconcile on a dedicated current-thread runtime inside a scope, so a
+/// racing synchronous drain can block on the production transition boundary
+/// without deadlocking the async test task.
+fn reconcile_on_thread<'scope, 'env>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    lifecycle: &'env ReaderLifecycle<CountingStore>,
+) -> std::thread::ScopedJoinHandle<'scope, Result<ReaderObservation, ReaderError>> {
+    scope.spawn(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("reader runtime")
+            .block_on(lifecycle.reconcile(assignment(0)))
+    })
+}
+
+fn scripted(names: &[&str]) -> WorkspaceRoot {
+    WorkspaceRoot::Scripted(
+        names
+            .iter()
+            .map(|name| Ok(std::ffi::OsString::from(*name)))
+            .collect(),
+    )
+}
+
+fn scripted_with_failure(clean: &str) -> WorkspaceRoot {
+    WorkspaceRoot::Scripted(vec![
+        Ok(std::ffi::OsString::from(clean)),
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "unreadable entry",
+        )),
+    ])
 }
 
 // ---------------------------------------------------------------------------
@@ -2376,4 +2561,535 @@ async fn reader_n13_typed_refusals_and_workspace_boundaries() {
         bounded.lifecycle.cancel(candidate).unwrap();
     }
     assert!(bounded.lifecycle.drained_records() <= super::MAX_READER_RECORDS);
+}
+
+// ---------------------------------------------------------------------------
+// F1 — admission/registration and drain closure share one transition boundary.
+// ---------------------------------------------------------------------------
+
+/// Park a real reconcile after B2 admission, race a drain that must not observe
+/// the unregistered gap, and require a typed refusal with no post-close work.
+async fn drain_race_case(label: &str, immediate: bool) {
+    let world = World::new(label, 0, true, 2).await;
+    let witness = Arc::new(TransitionWitness::default());
+    let owner = Arc::clone(world.lifecycle.owner());
+    let after_admission = {
+        let witness = Arc::clone(&witness);
+        move || {
+            // A real queued B2 identity exists here and owns no physical charge
+            // until its dispatched open is admitted.
+            let snapshot = owner.snapshot();
+            witness
+                .queued_records
+                .store(snapshot.records as u64, Ordering::SeqCst);
+            witness
+                .charged_reader_slots
+                .store(snapshot.held.reader_slots(), Ordering::SeqCst);
+            witness.admitted.store(true, Ordering::SeqCst);
+            // The racing drain may only enter after the guarded registration; if
+            // it completes while this gap is open, the boundary is unsound.
+            observe(&witness.drain_attempted, "racing drain attempt");
+            if observed_within_bound(&witness.drain_done) {
+                witness
+                    .drain_completed_during_gap
+                    .store(true, Ordering::SeqCst);
+            }
+        }
+    };
+    let before_dispatch = {
+        let witness = Arc::clone(&witness);
+        move || observe(&witness.drain_done, "racing drain completion")
+    };
+    world.lifecycle.set_transition_probes(TransitionProbes {
+        after_admission: Some(Box::new(after_admission)),
+        before_dispatch: Some(Box::new(before_dispatch)),
+        ..TransitionProbes::default()
+    });
+
+    let (result, outcome) = std::thread::scope(|scope| {
+        let reconcile = reconcile_on_thread(scope, &world.lifecycle);
+        observe(&witness.admitted, "admitted B2 identity");
+        witness.drain_attempted.store(true, Ordering::SeqCst);
+        let outcome = if immediate {
+            world.lifecycle.shutdown()
+        } else {
+            world.lifecycle.begin_drain()
+        };
+        witness.drain_done.store(true, Ordering::SeqCst);
+        let result = reconcile.join().expect("reconcile thread");
+        (result, outcome)
+    });
+
+    assert!(
+        !witness.drain_completed_during_gap.load(Ordering::SeqCst),
+        "drain closed while the admitted operation had no local registration"
+    );
+    assert_eq!(
+        witness.queued_records.load(Ordering::SeqCst),
+        1,
+        "the exact queued B2 identity was observed at the gap"
+    );
+    assert_eq!(
+        witness.charged_reader_slots.load(Ordering::SeqCst),
+        0,
+        "a queued identity must not hold a physical reader charge"
+    );
+    assert_eq!(result.unwrap_err(), ReaderError::Unavailable);
+    assert_eq!(outcome, super::DrainOutcome::Complete);
+    assert_eq!(
+        world.lifecycle.core_opens(),
+        0,
+        "no Core open after closure"
+    );
+    assert_eq!(
+        world.lifecycle.qpub_reads(),
+        0,
+        "no QPUB dispatch after closure"
+    );
+    assert_eq!(workspace_entries(&world.workspace), 0);
+    assert_eq!(
+        world.lifecycle.owner().snapshot().records,
+        0,
+        "the queued B2 identity was removed by the closure"
+    );
+    assert_eq!(
+        world.lifecycle.status(assignment(0)).observation,
+        ReaderObservation::Released,
+        "an admitted and drained assignment is Released only after B2 absence"
+    );
+    assert!(world.lifecycle.drained_records() <= super::MAX_READER_RECORDS);
+}
+
+#[tokio::test]
+async fn reader_f1_graceful_drain_cannot_observe_an_unregistered_admission() {
+    drain_race_case("f1-race-graceful", false).await;
+}
+
+#[tokio::test]
+async fn reader_f1_immediate_shutdown_cannot_observe_an_unregistered_admission() {
+    drain_race_case("f1-race-immediate", true).await;
+}
+
+#[tokio::test]
+async fn reader_f1_drain_before_admission_refuses_without_a_reservation() {
+    let world = World::new("f1-drain-before-admission", 0, true, 2).await;
+    let (at_admission_tx, at_admission_rx) = std::sync::mpsc::channel();
+    let (drain_done_tx, drain_done_rx) = std::sync::mpsc::channel();
+    let before_admission = move || {
+        at_admission_tx
+            .send(())
+            .expect("announce the pre-admission boundary");
+        drain_done_rx.recv().expect("drain completion");
+    };
+    world.lifecycle.set_transition_probes(TransitionProbes {
+        before_admission: Some(Box::new(before_admission)),
+        ..TransitionProbes::default()
+    });
+
+    let (result, outcome) = std::thread::scope(|scope| {
+        let reconcile = reconcile_on_thread(scope, &world.lifecycle);
+        at_admission_rx.recv().expect("pre-admission boundary");
+        // Closure wins before any B2 reservation exists.
+        let outcome = world.lifecycle.begin_drain();
+        drain_done_tx
+            .send(())
+            .expect("release the pre-admission probe");
+        let result = reconcile.join().expect("reconcile thread");
+        (result, outcome)
+    });
+
+    assert_eq!(result.unwrap_err(), ReaderError::Unavailable);
+    assert_eq!(outcome, super::DrainOutcome::Complete);
+    assert_eq!(
+        world.lifecycle.owner().snapshot().records,
+        0,
+        "no B2 reservation was created after closure"
+    );
+    assert_eq!(
+        world.lifecycle.qpub_reads(),
+        0,
+        "the refused admission dispatched no QPUB read"
+    );
+    assert_eq!(world.lifecycle.core_opens(), 0);
+    assert_eq!(workspace_entries(&world.workspace), 0);
+    assert_ne!(
+        world.lifecycle.status(assignment(0)).observation,
+        ReaderObservation::Ready
+    );
+}
+
+#[tokio::test]
+async fn reader_f1_drain_prevents_post_close_publication() {
+    let world = World::new("f1-publication", 0, true, 2).await;
+    let (at_publication_tx, at_publication_rx) = std::sync::mpsc::channel();
+    let (drain_done_tx, drain_done_rx) = std::sync::mpsc::channel();
+    let before_publication = move || {
+        at_publication_tx
+            .send(())
+            .expect("announce the publication boundary");
+        drain_done_rx.recv().expect("drain completion");
+    };
+    world.lifecycle.set_transition_probes(TransitionProbes {
+        before_publication: Some(Box::new(before_publication)),
+        ..TransitionProbes::default()
+    });
+
+    let (result, outcome) = std::thread::scope(|scope| {
+        let reconcile = reconcile_on_thread(scope, &world.lifecycle);
+        at_publication_rx.recv().expect("publication boundary");
+        // The drain closes local admission and B2 installation while the
+        // completion is already revalidated but not yet published.
+        let outcome = world.lifecycle.begin_drain();
+        drain_done_tx
+            .send(())
+            .expect("release the publication probe");
+        let result = reconcile.join().expect("reconcile thread");
+        (result, outcome)
+    });
+
+    assert_eq!(
+        outcome,
+        super::DrainOutcome::Pending {
+            outstanding: 1,
+            cleanup_pending: false,
+        }
+    );
+    assert_eq!(
+        result.unwrap_err(),
+        ReaderError::Unavailable,
+        "a completion revalidated before closure never publishes readiness"
+    );
+    assert_eq!(
+        world.lifecycle.core_opens(),
+        1,
+        "the physical open happened"
+    );
+    wait_records(&world, 0).await;
+    assert_eq!(
+        world.lifecycle.owner().snapshot().pins,
+        0,
+        "no pin was committed after closure"
+    );
+    assert_eq!(
+        workspace_entries(&world.workspace),
+        0,
+        "the exact private parent was removed by verified cleanup"
+    );
+    assert!(!world.lifecycle.owner().snapshot().cleanup_pending);
+    assert_ne!(
+        world.lifecycle.status(assignment(0)).observation,
+        ReaderObservation::Ready
+    );
+    assert_eq!(
+        world.lifecycle.status(assignment(0)).observation,
+        ReaderObservation::Released
+    );
+    // A post-closure pin is refused and no reader becomes observable again.
+    assert!(matches!(
+        world.lifecycle.pin(assignment(0)).await,
+        Err(ReaderError::NotReady | ReaderError::Unavailable)
+    ));
+}
+
+#[tokio::test]
+async fn reader_f1_graceful_drain_holds_charge_until_verified_cleanup() {
+    let world = World::new("f1-graceful-open", 0, true, 2).await;
+    let (arrived, release) = world.store.arm_pause();
+    let target = assignment(0);
+    let task = world.lifecycle.reconcile(target);
+    let (result, outcome) = tokio::join!(task, async {
+        arrived.await.expect("dispatched data GET");
+        // The dispatched open owns one physical charge and its exact private
+        // parent while the provider request is still in flight.
+        assert_eq!(world.lifecycle.owner().snapshot().held.reader_slots(), 1);
+        assert_eq!(workspace_entries(&world.workspace), 1);
+        let outcome = world.lifecycle.begin_drain();
+        assert!(matches!(outcome, super::DrainOutcome::Pending { .. }));
+        assert_eq!(
+            world.lifecycle.status(target).observation,
+            ReaderObservation::Draining
+        );
+        assert_eq!(
+            world.lifecycle.owner().snapshot().held.reader_slots(),
+            1,
+            "graceful drain retains the in-flight charge"
+        );
+        assert_eq!(workspace_entries(&world.workspace), 1);
+        release.send(()).expect("release the paused data GET");
+        outcome
+    });
+    assert_eq!(result.unwrap_err(), ReaderError::Unavailable);
+    wait_records(&world, 0).await;
+    assert_eq!(
+        outcome,
+        super::DrainOutcome::Pending {
+            outstanding: 1,
+            cleanup_pending: false,
+        }
+    );
+    assert_eq!(world.lifecycle.owner().snapshot().held.reader_slots(), 0);
+    assert_eq!(
+        workspace_entries(&world.workspace),
+        0,
+        "the drained open removed only its own verified parent"
+    );
+    assert!(!world.lifecycle.owner().snapshot().cleanup_pending);
+    assert_eq!(
+        world.lifecycle.status(target).observation,
+        ReaderObservation::Released
+    );
+}
+
+// ---------------------------------------------------------------------------
+// F1 — bounded live-first drain and fence metadata.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn reader_f1_live_drain_marker_survives_never_owned_churn() {
+    let world = World::new("f1-live-drained", 0, true, 2).await;
+    let (arrived, release) = world.store.arm_pause();
+    let task = world.lifecycle.reconcile(assignment(0));
+    let (result, ()) = tokio::join!(task, async {
+        arrived.await.expect("dispatched data GET");
+        // The in-flight opening is a real retained B2 reader identity with a
+        // physical charge and its exact private parent.
+        assert_eq!(world.lifecycle.owner().snapshot().held.reader_slots(), 1);
+        assert_eq!(workspace_entries(&world.workspace), 1);
+        assert!(matches!(
+            world.lifecycle.begin_drain(),
+            super::DrainOutcome::Pending { .. }
+        ));
+        // More never-owned drain observations than the metadata bound must not
+        // evict the live assignment's drained marker.
+        for revision in 100..=116u64 {
+            world
+                .lifecycle
+                .cancel(reader_revision(0, revision))
+                .expect("never-owned drain observation");
+        }
+        assert!(world.lifecycle.drained_records() <= super::MAX_READER_RECORDS);
+        assert_eq!(
+            world.lifecycle.status(assignment(0)).observation,
+            ReaderObservation::Draining
+        );
+        assert_eq!(world.lifecycle.owner().snapshot().held.reader_slots(), 1);
+        release.send(()).expect("settle the drained opening");
+    });
+    assert_eq!(result.unwrap_err(), ReaderError::Unavailable);
+    // The opening settles and releases itself because drain closed installation;
+    // no later call re-records the drained marker.
+    wait_records(&world, 0).await;
+    assert_eq!(
+        world.lifecycle.status(assignment(0)).observation,
+        ReaderObservation::Released,
+        "the live drained marker survived bounded diagnostic churn"
+    );
+    assert!(world.lifecycle.drained_records() <= super::MAX_READER_RECORDS);
+}
+
+#[tokio::test]
+async fn reader_f1_live_fence_survives_never_owned_churn() {
+    let world = World::new("f1-live-fenced", 0, true, 2).await;
+    assert_eq!(
+        world.lifecycle.reconcile(assignment(0)).await.unwrap(),
+        ReaderObservation::Ready
+    );
+    let pin = world.lifecycle.pin(assignment(0)).await.unwrap();
+    let opens = world.lifecycle.core_opens();
+
+    // Seed bounded settled diagnostics that survive ordinary pruning.
+    for revision in 100..=115u64 {
+        world
+            .lifecycle
+            .cancel(reader_revision(0, revision))
+            .expect("settled drain diagnostic");
+    }
+    world.proof.set_fail(true);
+    assert!(matches!(
+        world.lifecycle.reconcile(assignment(0)).await,
+        Err(ReaderError::Proof(_))
+    ));
+    for revision in 100..=115u64 {
+        assert!(matches!(
+            world
+                .lifecycle
+                .reconcile(reader_revision(0, revision))
+                .await,
+            Err(ReaderError::Proof(_))
+        ));
+    }
+    assert!(world.lifecycle.fenced_records() <= super::MAX_READER_RECORDS);
+    assert!(world.lifecycle.drained_records() <= super::MAX_READER_RECORDS);
+    assert_eq!(
+        world.lifecycle.status(assignment(0)).observation,
+        ReaderObservation::Unavailable,
+        "the live freshness fence survived unrelated refusals"
+    );
+    assert_eq!(
+        query(pin.snapshot().unwrap(), "alpha"),
+        vec!["a".to_owned()],
+        "the retained exact pin is unchanged"
+    );
+
+    // One fresh successful observation of the same binding reopens readiness
+    // without reopening the physical reader.
+    world.proof.set_fail(false);
+    assert_eq!(
+        world.lifecycle.reconcile(assignment(0)).await.unwrap(),
+        ReaderObservation::Ready
+    );
+    assert_eq!(world.lifecycle.core_opens(), opens, "no reopen");
+    assert!(world.lifecycle.fenced_records() <= super::MAX_READER_RECORDS);
+}
+
+// ---------------------------------------------------------------------------
+// F2 — the startup workspace scan is checked and fails closed.
+// ---------------------------------------------------------------------------
+
+async fn assert_workspace_refused(world: &World) {
+    assert_eq!(
+        world.lifecycle.reconcile(assignment(0)).await.unwrap_err(),
+        ReaderError::WorkspaceResidue
+    );
+    assert_eq!(
+        world.lifecycle.pin(assignment(0)).await.unwrap_err(),
+        ReaderError::WorkspaceResidue
+    );
+    assert_eq!(
+        world.lifecycle.evidence_observations(),
+        0,
+        "refused before the fresh authority observation"
+    );
+    assert_eq!(
+        world.lifecycle.qpub_reads(),
+        0,
+        "refused before any QPUB read"
+    );
+    assert_eq!(world.lifecycle.core_opens(), 0);
+    assert_eq!(
+        world.lifecycle.owner().snapshot().records,
+        0,
+        "refused before a B2 reservation"
+    );
+    assert_eq!(world.store.get_keys().len(), 0, "no provider call");
+}
+
+#[tokio::test]
+async fn reader_n8_startup_workspace_scan_is_checked_and_fails_closed() {
+    // A genuinely absent root is clean: there is nothing to attribute, and the
+    // first dispatched committed open creates its own private parent.
+    let missing = World::build_with_root(
+        "n8-missing-root",
+        0,
+        true,
+        2,
+        1,
+        1,
+        false,
+        WorkspaceRoot::Missing,
+    )
+    .await;
+    assert!(!missing.workspace.exists());
+    assert_eq!(
+        missing.lifecycle.reconcile(assignment(0)).await.unwrap(),
+        ReaderObservation::Ready
+    );
+    assert_eq!(missing.lifecycle.core_opens(), 1);
+
+    // A clean stream of unrelated entries admits and leaves them untouched.
+    let clean = World::build_with_root(
+        "n8-clean-root",
+        0,
+        true,
+        2,
+        1,
+        1,
+        false,
+        scripted(&["operator-notes"]),
+    )
+    .await;
+    assert_eq!(
+        clean.lifecycle.reconcile(assignment(0)).await.unwrap(),
+        ReaderObservation::Ready
+    );
+    assert!(clean.workspace.is_dir());
+
+    // A real non-directory root cannot be proven clean: both entry points refuse
+    // before proof, QPUB, reservation or Core work, and nothing is deleted.
+    let non_directory = World::build_with_root(
+        "n8-non-directory",
+        0,
+        true,
+        2,
+        1,
+        1,
+        false,
+        WorkspaceRoot::NonDirectory,
+    )
+    .await;
+    assert!(non_directory.workspace.is_file());
+    assert_workspace_refused(&non_directory).await;
+    assert!(
+        non_directory.workspace.is_file(),
+        "the shared root is untouched"
+    );
+
+    // A present symlink whose target is absent is uncertain, never Empty.
+    let broken = World::build_with_root(
+        "n8-broken-symlink",
+        0,
+        true,
+        2,
+        1,
+        1,
+        false,
+        WorkspaceRoot::BrokenSymlink,
+    )
+    .await;
+    assert_workspace_refused(&broken).await;
+    assert!(
+        std::fs::symlink_metadata(&broken.workspace).is_ok(),
+        "the broken symlink is never removed"
+    );
+
+    // An iterator failure after one clean entry is uncertain, not residue-free.
+    let unreadable_entry = World::build_with_root(
+        "n8-entry-failure",
+        0,
+        true,
+        2,
+        1,
+        1,
+        false,
+        scripted_with_failure("operator-notes"),
+    )
+    .await;
+    assert_workspace_refused(&unreadable_entry).await;
+    assert_eq!(workspace_entries(&unreadable_entry.workspace), 0);
+
+    // A discovered D05-owned parent is residue and is never reclaimed.
+    let residue = World::build_with_root(
+        "n8-scan-residue",
+        0,
+        true,
+        2,
+        1,
+        1,
+        false,
+        scripted(&["reader-op-1-1-0"]),
+    )
+    .await;
+    assert_workspace_refused(&residue).await;
+
+    // Recovery requires a newly constructed lifecycle after an independently
+    // verified clean scan of the existing root.
+    let stale = World::build("n8-fresh-lifecycle", 0, true, 2, 1, 1, true).await;
+    assert_workspace_refused(&stale).await;
+    std::fs::remove_dir_all(stale.workspace.join("reader-op-999-1-0")).unwrap();
+    let fresh = stale.rebuild_lifecycle();
+    assert_eq!(
+        fresh.reconcile(assignment(0)).await.unwrap(),
+        ReaderObservation::Ready
+    );
+    assert_eq!(fresh.core_opens(), 1);
 }

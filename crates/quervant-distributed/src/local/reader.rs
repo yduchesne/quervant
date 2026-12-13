@@ -67,6 +67,12 @@ const READER_WORKSPACE_PREFIX: &str = "reader-op-";
 /// Bounded exclusive-name attempts for one private reader parent.
 const WORKSPACE_NAME_ATTEMPTS: u32 = 32;
 
+/// The bounded stack capacity of tracked assignments drain must observe.
+///
+/// Each of the installed, pending and known lists is bounded by the reader
+/// record cap, so no allocation is needed to mark every tracked assignment.
+const MAX_TRACKED_READER_ASSIGNMENTS: usize = MAX_READER_RECORDS * 3;
+
 /// One complete committed-generation descriptor selected by the QPUB.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct CommittedDescriptor {
@@ -356,7 +362,9 @@ impl fmt::Display for ReaderError {
             Self::CleanupPending => "reader cleanup pending",
             Self::InvalidConfiguration => "reader configuration invalid",
             Self::StaleCompletion => "stale reader completion rejected",
-            Self::WorkspaceResidue => "reader workspace residue requires reconciliation",
+            Self::WorkspaceResidue => {
+                "reader workspace residue or unreadability requires reconciliation"
+            }
         })
     }
 }
@@ -548,6 +556,70 @@ fn is_reader_workspace_entry(name: &std::ffi::OsStr) -> bool {
     name.to_string_lossy().starts_with(READER_WORKSPACE_PREFIX)
 }
 
+/// The outcome of one checked startup scan of the shared workspace root.
+///
+/// Only an actually absent root, or a root whose every entry was streamed and
+/// none belonged to D05, permits admission. An unreadable root, an unreadable
+/// entry, a present broken symlink or any D05-owned parent is uncertain
+/// capacity: it cannot be attributed to an owned operation and is never
+/// guessed, adopted or deleted.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WorkspaceScan {
+    /// The root is absent or holds no D05-owned parent.
+    Clean,
+    /// A D05-owned parent is physically present.
+    Residue,
+    /// The root or one of its entries could not be proven clean.
+    Uncertain,
+}
+
+impl WorkspaceScan {
+    const fn is_clean(self) -> bool {
+        matches!(self, Self::Clean)
+    }
+}
+
+/// One fallible, streaming source of directory entry names.
+///
+/// Production supplies the real directory iterator; the native fixture supplies
+/// a source that can fail an item after clean entries, so the scanner's failure
+/// path is exercised without inventing filesystem behaviour.
+pub(super) trait WorkspaceScanSource {
+    /// Return the next entry name, `None` at the end, or one I/O failure.
+    fn next_name(&mut self) -> Option<std::io::Result<std::ffi::OsString>>;
+}
+
+/// The production source over one real directory iterator.
+struct FsWorkspaceScanSource(std::fs::ReadDir);
+
+impl WorkspaceScanSource for FsWorkspaceScanSource {
+    fn next_name(&mut self) -> Option<std::io::Result<std::ffi::OsString>> {
+        match self.0.next()? {
+            Ok(entry) => Some(Ok(entry.file_name())),
+            Err(error) => Some(Err(error)),
+        }
+    }
+}
+
+/// Stream the shared root once, with constant auxiliary storage and early
+/// refusal.
+///
+/// The scan stops at the first attributable or unreadable entry, so a dirty or
+/// unreadable root costs one bounded pass and no allocation per entry. It runs
+/// only at lifecycle construction; no request rescans the directory.
+fn scan_workspace<S: WorkspaceScanSource + ?Sized>(source: &mut S) -> WorkspaceScan {
+    loop {
+        match source.next_name() {
+            None => return WorkspaceScan::Clean,
+            Some(Ok(name)) if is_reader_workspace_entry(&name) => {
+                return WorkspaceScan::Residue;
+            }
+            Some(Ok(_)) => {}
+            Some(Err(_)) => return WorkspaceScan::Uncertain,
+        }
+    }
+}
+
 /// Remove exactly one private parent and verify physical absence.
 ///
 /// `refuse` is the deterministic operating-system-refusal seam: when set, the
@@ -674,14 +746,49 @@ impl<S: ObjectStore + 'static> LifecycleState<S> {
         self.fenced.contains(&assignment)
     }
 
+    /// Whether this exact assignment still owns a live lifecycle cell.
+    ///
+    /// A live cell is an installed or pending reader whose B2 operation is still
+    /// retained. Settled diagnostics are the only entries allowed to yield a
+    /// bound position to newer observations.
+    fn tracks_live(&self, assignment: Assignment) -> bool {
+        self.installed
+            .iter()
+            .any(|installed| installed.binding.assignment == assignment)
+            || self
+                .pending
+                .iter()
+                .any(|pending| pending.assignment == assignment)
+    }
+
     /// Record one observed freshness failure for an exact assignment, bounded by
-    /// the reader-record cap. Retained pins keep their physical reader.
+    /// the reader-record cap.
+    ///
+    /// A live installed or pending cell is never evicted for a settled
+    /// diagnostic, so a freshness fence survives unrelated refusals.
     fn mark_fenced(&mut self, assignment: Assignment) {
         if self.fenced.contains(&assignment) {
             return;
         }
         if self.fenced.len() >= MAX_READER_RECORDS {
-            self.fenced.remove(0);
+            match self
+                .fenced
+                .iter()
+                .position(|fenced| !self.tracks_live(*fenced))
+            {
+                Some(position) => {
+                    self.fenced.remove(position);
+                }
+                // A never-owned diagnostic uses no live position: it is simply
+                // not retained.
+                None if !self.tracks_live(assignment) => return,
+                None => {
+                    // Unreachable under the B2 reader-record cap: at most
+                    // MAX_READER_RECORDS exact live cells can coexist.
+                    debug_assert!(false, "live reader fences exceeded the bound");
+                    return;
+                }
+            }
         }
         self.fenced.push(assignment);
     }
@@ -691,12 +798,25 @@ impl<S: ObjectStore + 'static> LifecycleState<S> {
     }
 
     /// Record one explicit local drain observation, bounded by the reader cap.
-    fn mark_drained(&mut self, assignment: Assignment) {
+    ///
+    /// `live` identifies an assignment whose exact B2 reader operation is still
+    /// retained. Live drained markers are never evicted for never-owned noise;
+    /// only settled diagnostics may be replaced once the bound is reached.
+    fn mark_drained(&mut self, assignment: Assignment, live: impl Fn(Assignment) -> bool) {
         if self.drained.contains(&assignment) {
             return;
         }
         if self.drained.len() >= MAX_READER_RECORDS {
-            self.drained.remove(0);
+            match self.drained.iter().position(|drained| !live(*drained)) {
+                Some(position) => {
+                    self.drained.remove(position);
+                }
+                None if !live(assignment) => return,
+                None => {
+                    debug_assert!(false, "live reader drains exceeded the bound");
+                    return;
+                }
+            }
         }
         self.drained.push(assignment);
     }
@@ -845,11 +965,43 @@ pub(crate) struct ReaderLifecycle<S: ObjectStore + 'static> {
     config: ReaderConfig,
     registry: AnalyzerRegistry,
     state: Mutex<LifecycleState<S>>,
+    /// The short synchronous admission/registration/closure boundary.
+    ///
+    /// The transition guard is outermost: no other reader lock is ever taken
+    /// before it, so a B2 or lifecycle observation can never wait on it. It
+    /// covers only synchronous B2 admission/closure plus the matching local
+    /// state mutation, and is never held across an awaited authority read, QPUB
+    /// GET, Core materialization, pin lifetime or scoring path.
+    transition: Mutex<()>,
     lanes: SelectionLanes,
     counters: ReaderCounters,
     workspace_residue: bool,
     fail_cleanup: Arc<AtomicBool>,
     fail_workspace_removal: Arc<AtomicBool>,
+    #[cfg(test)]
+    probes: Mutex<TransitionProbes>,
+}
+
+/// Test-only deterministic interleaving seams for the transition boundary.
+///
+/// The closures run synchronously while the caller holds the affected guard, so
+/// a witness can observe a real B2 identity and prove that closure cannot enter
+/// the gap. They never alter production behaviour.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct TransitionProbes {
+    /// Runs after fresh selection and before the admission transition guard is
+    /// acquired.
+    pub(crate) before_admission: Option<Box<dyn FnOnce() + Send>>,
+    /// Runs while the transition guard is held, after B2 admission and before
+    /// local `pending`/`known` registration.
+    pub(crate) after_admission: Option<Box<dyn FnOnce() + Send>>,
+    /// Runs after the transition guard is released and before the first B2
+    /// dispatch attempt of an admitted operation.
+    pub(crate) before_dispatch: Option<Box<dyn FnOnce() + Send>>,
+    /// Runs after stale-completion checks and before the final installed-cell
+    /// publication acquires the transition guard.
+    pub(crate) before_publication: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
@@ -862,13 +1014,46 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
     ) -> Self {
         // Residual private reader parents from an earlier lifecycle cannot be
         // attributed to an owned operation, so they are never guessed, reused or
-        // silently reclaimed.
-        let workspace_residue = match std::fs::read_dir(&config.workspace_root) {
-            Ok(entries) => entries
-                .flatten()
-                .any(|entry| is_reader_workspace_entry(&entry.file_name())),
-            Err(_) => false,
+        // silently reclaimed. Only an actually absent root is clean; an
+        // unreadable or ambiguous root refuses through the workspace gate.
+        let scan = match std::fs::read_dir(&config.workspace_root) {
+            Ok(entries) => scan_workspace(&mut FsWorkspaceScanSource(entries)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::symlink_metadata(&config.workspace_root) {
+                    Err(metadata) if metadata.kind() == std::io::ErrorKind::NotFound => {
+                        WorkspaceScan::Clean
+                    }
+                    _ => WorkspaceScan::Uncertain,
+                }
+            }
+            Err(_) => WorkspaceScan::Uncertain,
         };
+        Self::with_workspace_scan(owner, authority, store, config, scan)
+    }
+
+    /// Build one lifecycle through an explicit fallible entry source.
+    ///
+    /// This runs the same streaming scanner as production and lets the native
+    /// fixture inject an entry failure after clean entries.
+    #[cfg(test)]
+    pub(crate) fn new_with_scan_source(
+        owner: Arc<LocalOwner>,
+        authority: Arc<dyn ReaderAuthority>,
+        store: Arc<S>,
+        config: ReaderConfig,
+        source: &mut dyn WorkspaceScanSource,
+    ) -> Self {
+        let scan = scan_workspace(source);
+        Self::with_workspace_scan(owner, authority, store, config, scan)
+    }
+
+    fn with_workspace_scan(
+        owner: Arc<LocalOwner>,
+        authority: Arc<dyn ReaderAuthority>,
+        store: Arc<S>,
+        config: ReaderConfig,
+        scan: WorkspaceScan,
+    ) -> Self {
         Self {
             owner,
             authority,
@@ -876,11 +1061,14 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
             config,
             registry: AnalyzerRegistry::builtin(),
             state: Mutex::new(LifecycleState::default()),
+            transition: Mutex::new(()),
             lanes: SelectionLanes::new(),
             counters: ReaderCounters::default(),
-            workspace_residue,
+            workspace_residue: !scan.is_clean(),
             fail_cleanup: Arc::new(AtomicBool::new(false)),
             fail_workspace_removal: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            probes: Mutex::new(TransitionProbes::default()),
         }
     }
 
@@ -957,6 +1145,74 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
     #[cfg(test)]
     pub(crate) fn drained_records(&self) -> usize {
         self.state.lock().expect("reader state lock").drained.len()
+    }
+
+    /// The number of retained freshness-fence diagnostics.
+    #[cfg(test)]
+    pub(crate) fn fenced_records(&self) -> usize {
+        self.state.lock().expect("reader state lock").fenced.len()
+    }
+
+    /// Install the deterministic transition witnesses for one test.
+    #[cfg(test)]
+    pub(crate) fn set_transition_probes(&self, probes: TransitionProbes) {
+        *self.probes.lock().expect("reader probe lock") = probes;
+    }
+
+    /// Run and clear the before-admission witness, if armed.
+    #[cfg(test)]
+    fn run_before_admission_probe(&self) {
+        let probe = self
+            .probes
+            .lock()
+            .expect("reader probe lock")
+            .before_admission
+            .take();
+        if let Some(probe) = probe {
+            probe();
+        }
+    }
+
+    /// Run and clear the after-admission witness, if armed.
+    #[cfg(test)]
+    fn run_after_admission_probe(&self) {
+        let probe = self
+            .probes
+            .lock()
+            .expect("reader probe lock")
+            .after_admission
+            .take();
+        if let Some(probe) = probe {
+            probe();
+        }
+    }
+
+    /// Run and clear the before-dispatch witness, if armed.
+    #[cfg(test)]
+    fn run_before_dispatch_probe(&self) {
+        let probe = self
+            .probes
+            .lock()
+            .expect("reader probe lock")
+            .before_dispatch
+            .take();
+        if let Some(probe) = probe {
+            probe();
+        }
+    }
+
+    /// Run and clear the before-publication witness, if armed.
+    #[cfg(test)]
+    fn run_before_publication_probe(&self) {
+        let probe = self
+            .probes
+            .lock()
+            .expect("reader probe lock")
+            .before_publication
+            .take();
+        if let Some(probe) = probe {
+            probe();
+        }
     }
 
     /// Force the next owned cleanup callback to fail once.
@@ -1135,9 +1391,32 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
                             && cell.lock().expect("reader cell lock").binding.as_ref()
                                 == Some(&binding)
                         {
-                            self.clear_fence(assignment);
-                            self.prune();
-                            return Ok(observation_of(binding.target));
+                            // Readiness and pin publication are serialized with
+                            // drain closure: once local admission closes, an
+                            // existing reader is only observed as Draining.
+                            let reused = {
+                                let _transition =
+                                    self.transition.lock().expect("reader transition lock");
+                                let draining =
+                                    self.state.lock().expect("reader state lock").draining;
+                                let active = self
+                                    .owner
+                                    .operation(operation)
+                                    .is_some_and(|snapshot| snapshot.phase == Phase::Active);
+                                if draining || !active {
+                                    None
+                                } else {
+                                    self.clear_fence(assignment);
+                                    Some(observation_of(binding.target))
+                                }
+                            };
+                            match reused {
+                                Some(observation) => {
+                                    self.prune();
+                                    return Ok(observation);
+                                }
+                                None => return Err(ReaderError::Unavailable),
+                            }
                         }
                         // The installed cell can no longer serve a reader: never
                         // report readiness for it.
@@ -1169,39 +1448,57 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
         // reader exactly once, charged before its private preselection QPUB GET.
         // A changed target reuses the already observed selection and retires the
         // predecessor through the exact target identity.
-        let admitted = match selected.as_ref().map(ReaderTargetBinding::identity) {
-            // A target observed through an eligible operation retires the
-            // predecessor and admits this exact successor.
-            Some(identity) => self.owner.admit_target_operation(assignment, identity),
-            // The previous operation is no longer active, so one provisional
-            // reservation reads the QPUB and binds the target exactly once while
-            // the retired predecessor keeps its charge, workspace and pins.
-            None => self.owner.admit_provisional_operation(assignment),
-        }
-        .map_err(ReaderError::from_local)?;
-        let operation = match admitted {
-            AdmitOutcome::Admitted(id) | AdmitOutcome::Coalesced(id) => id,
-        };
+        //
+        // B2 admission and local registration form one transition boundary: a
+        // drain either observes the registered identity or refuses this
+        // admission before it exists, never half of one.
+        #[cfg(test)]
+        self.run_before_admission_probe();
         let cell: ScopedCell<S> = Arc::new(Mutex::new(OperationCell::new()));
-        {
-            let mut state = self.state.lock().expect("reader state lock");
-            state
-                .pending
-                .retain(|pending| pending.assignment != assignment);
-            state.pending.push(PendingReader {
-                assignment,
-                operation,
-                cell: Arc::clone(&cell),
-            });
-            state.record_known(
-                KnownReader {
+        let operation = {
+            let _transition = self.transition.lock().expect("reader transition lock");
+            let draining = self.state.lock().expect("reader state lock").draining;
+            if draining {
+                return Err(ReaderError::Unavailable);
+            }
+            let admitted = match selected.as_ref().map(ReaderTargetBinding::identity) {
+                // A target observed through an eligible operation retires the
+                // predecessor and admits this exact successor.
+                Some(identity) => self.owner.admit_target_operation(assignment, identity),
+                // The previous operation is no longer active, so one provisional
+                // reservation reads the QPUB and binds the target exactly once while
+                // the retired predecessor keeps its charge, workspace and pins.
+                None => self.owner.admit_provisional_operation(assignment),
+            }
+            .map_err(ReaderError::from_local)?;
+            let operation = match admitted {
+                AdmitOutcome::Admitted(id) | AdmitOutcome::Coalesced(id) => id,
+            };
+            #[cfg(test)]
+            self.run_after_admission_probe();
+            {
+                let mut state = self.state.lock().expect("reader state lock");
+                state
+                    .pending
+                    .retain(|pending| pending.assignment != assignment);
+                state.pending.push(PendingReader {
                     assignment,
                     operation,
-                    target: selected.as_ref().map(|binding| binding.target),
-                },
-                &self.owner,
-            );
-        }
+                    cell: Arc::clone(&cell),
+                });
+                state.record_known(
+                    KnownReader {
+                        assignment,
+                        operation,
+                        target: selected.as_ref().map(|binding| binding.target),
+                    },
+                    &self.owner,
+                );
+            }
+            operation
+        };
+        #[cfg(test)]
+        self.run_before_dispatch_probe();
         let plan = match selected {
             Some(binding) => OpenPlan::Known(binding),
             None => OpenPlan::Provisional {
@@ -1235,6 +1532,12 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
                 self.fence(assignment);
                 return Err(error);
             }
+            // A drain that closed installation before this completion owns the
+            // typed refusal; the operation itself did not fail.
+            let draining = self.state.lock().expect("reader state lock").draining;
+            if draining {
+                return Err(ReaderError::Unavailable);
+            }
             return Err(match settled.and_then(|snapshot| snapshot.outcome) {
                 Some(OperationOutcome::Cancelled) => ReaderError::Cancelled,
                 Some(OperationOutcome::Deadline) => ReaderError::Deadline,
@@ -1267,32 +1570,52 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
             let _ = self.owner.cancel(operation);
             return Err(ReaderError::StaleCompletion);
         }
-        {
-            let mut state = self.state.lock().expect("reader state lock");
-            state
-                .pending
-                .retain(|pending| pending.operation != operation);
-            state
-                .installed
-                .retain(|installed| installed.binding.assignment != assignment);
-            state.installed.push(InstalledReader {
-                binding: final_binding.clone(),
-                operation,
-                cell,
-            });
-            if let Some(known) = state
-                .known
-                .iter_mut()
-                .rev()
-                .find(|known| known.operation == operation)
-            {
-                known.target = Some(final_binding.target);
+        let published = {
+            #[cfg(test)]
+            self.run_before_publication_probe();
+            let _transition = self.transition.lock().expect("reader transition lock");
+            let draining = self.state.lock().expect("reader state lock").draining;
+            let active = self
+                .owner
+                .operation(operation)
+                .is_some_and(|snapshot| snapshot.phase == Phase::Active);
+            if draining || !active {
+                false
+            } else {
+                let mut state = self.state.lock().expect("reader state lock");
+                state
+                    .pending
+                    .retain(|pending| pending.operation != operation);
+                state
+                    .installed
+                    .retain(|installed| installed.binding.assignment != assignment);
+                state.installed.push(InstalledReader {
+                    binding: final_binding.clone(),
+                    operation,
+                    cell,
+                });
+                if let Some(known) = state
+                    .known
+                    .iter_mut()
+                    .rev()
+                    .find(|known| known.operation == operation)
+                {
+                    known.target = Some(final_binding.target);
+                }
+                true
             }
+        };
+        if !published {
+            // Local drain closed before this completion could be published. The
+            // unfinished operation is retired through its existing B2 ownership
+            // and no readiness or pin is committed.
+            self.discard_pending(operation);
+            let _ = self.owner.cancel(operation);
+            return Err(ReaderError::Unavailable);
         }
         self.prune();
         Ok(observation_of(final_binding.target))
     }
-
     /// Retain one fresh pin on an already installed exact target.
     ///
     /// The pin observes fresh evidence and one bounded QPUB read through a newly
@@ -1343,8 +1666,18 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
             }
             return Err(ReaderError::NotReady);
         }
-        self.clear_fence(assignment);
-        let guard = self.owner.pin(operation).map_err(ReaderError::from_local)?;
+        // The final pin commitment is serialized with drain closure: a pin is
+        // only committed while local admission is still open and the installed
+        // operation is still active. Any retained pin and workspace are kept.
+        let guard = {
+            let _transition = self.transition.lock().expect("reader transition lock");
+            let draining = self.state.lock().expect("reader state lock").draining;
+            if draining {
+                return Err(ReaderError::Unavailable);
+            }
+            self.clear_fence(assignment);
+            self.owner.pin(operation).map_err(ReaderError::from_local)?
+        };
         let staged = cell.lock().expect("reader cell lock");
         let opened = if staged.binding.as_ref() == Some(&binding) {
             staged.opened.clone()
@@ -1376,19 +1709,31 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
     }
 
     /// Close new pins and begin the bounded graceful drain.
+    ///
+    /// Drain tracking, local closure and B2 closure form one transition
+    /// boundary, so no concurrently admitted operation can be omitted.
     pub(crate) fn begin_drain(&self) -> DrainOutcome {
-        self.mark_tracked_drained();
-        let outcome = self.owner.begin_drain();
-        self.state.lock().expect("reader state lock").draining = true;
+        let outcome = {
+            let _transition = self.transition.lock().expect("reader transition lock");
+            self.state.lock().expect("reader state lock").draining = true;
+            self.mark_tracked_drained();
+            self.owner.begin_drain()
+        };
         self.prune();
         outcome
     }
 
     /// Close admission and signal immediate shutdown.
+    ///
+    /// As [`Self::begin_drain`], the tracking and both closures are one
+    /// transition boundary.
     pub(crate) fn shutdown(&self) -> DrainOutcome {
-        self.mark_tracked_drained();
-        let outcome = self.owner.shutdown();
-        self.state.lock().expect("reader state lock").draining = true;
+        let outcome = {
+            let _transition = self.transition.lock().expect("reader transition lock");
+            self.state.lock().expect("reader state lock").draining = true;
+            self.mark_tracked_drained();
+            self.owner.shutdown()
+        };
         self.prune();
         outcome
     }
@@ -1397,18 +1742,24 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
     ///
     /// This is an explicit local drain observation: the assignment is reported
     /// `Released` only after every operation of the exact assignment is
-    /// physically gone.
+    /// physically gone. The exact drain marker and the B2 cancellation share the
+    /// transition boundary, so neither can observe a half registration.
     pub(crate) fn cancel(&self, assignment: Assignment) -> Result<(), ReaderError> {
-        self.state
-            .lock()
-            .expect("reader state lock")
-            .mark_drained(assignment);
         let mut failure = None;
-        for operation in self.owner.assignment_operations(assignment) {
-            if let Err(error) = self.owner.cancel(operation)
-                && failure.is_none()
+        {
+            let _transition = self.transition.lock().expect("reader transition lock");
             {
-                failure = Some(error);
+                let mut state = self.state.lock().expect("reader state lock");
+                state.mark_drained(assignment, |candidate| {
+                    self.owner.operation_retained(candidate)
+                });
+            }
+            for operation in self.owner.assignment_operations(assignment) {
+                if let Err(error) = self.owner.cancel(operation)
+                    && failure.is_none()
+                {
+                    failure = Some(error);
+                }
             }
         }
         self.prune();
@@ -1578,20 +1929,39 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
     }
 
     /// Record the exact local drain observation for every retained assignment.
+    ///
+    /// The install/pending/known lists are each bounded by the reader-record cap,
+    /// so one stack pass marks every tracked assignment without an allocation
+    /// and without rescanning B2 per entry.
     fn mark_tracked_drained(&self) {
         let mut state = self.state.lock().expect("reader state lock");
-        let mut assignments = Vec::new();
-        for installed in &state.installed {
-            assignments.push(installed.binding.assignment);
+        let mut tracked = [None; MAX_TRACKED_READER_ASSIGNMENTS];
+        let mut count = 0usize;
+        {
+            let mut push = |assignment: Assignment| {
+                if count < MAX_TRACKED_READER_ASSIGNMENTS {
+                    tracked[count] = Some(assignment);
+                    count += 1;
+                }
+            };
+            for installed in &state.installed {
+                push(installed.binding.assignment);
+            }
+            for pending in &state.pending {
+                push(pending.assignment);
+            }
+            for known in &state.known {
+                push(known.assignment);
+            }
         }
-        for pending in &state.pending {
-            assignments.push(pending.assignment);
-        }
-        for known in &state.known {
-            assignments.push(known.assignment);
-        }
-        for assignment in assignments {
-            state.mark_drained(assignment);
+        debug_assert!(
+            count <= MAX_TRACKED_READER_ASSIGNMENTS,
+            "tracked reader assignments exceeded the bound"
+        );
+        for assignment in tracked[..count].iter().flatten() {
+            state.mark_drained(*assignment, |candidate| {
+                self.owner.operation_retained(candidate)
+            });
         }
     }
 
