@@ -4,18 +4,28 @@
 //! runtime bounds:
 //!
 //! * one semaphore with exactly the configured in-flight call count; every
-//!   `put`, `get`, `head` and `delete` call holds one permit from dispatch to
-//!   actual settlement;
+//!   `put`, `get`, `head` and `delete` call holds one permit from actual
+//!   provider dispatch to actual settlement;
 //! * one integer GET token bucket that starts empty, refills at the configured
 //!   MiB/s, and is capped at the fixed 64 MiB burst.
+//!
+//! Every invocation acquires an owned [`CallGuard`] before it waits for credit,
+//! a provider permit or provider I/O. The guard counts a predispatch waiter
+//! until the logical dispatch point, then a dispatched call until the provider
+//! future actually returns. Release eligibility requires both counts to be zero.
+//! A guard dropped before dispatch donates nothing and calls no provider; a
+//! guard dropped after dispatch leaves the provider outcome unknown, retains its
+//! operation charge and provider permit, and quarantines node admission.
 //!
 //! A GET charges `TransferLimits::max_bytes` *before* dispatch, so a caller
 //! cannot amplify work with ranges or retries. Tokens are never refunded after
 //! dispatch, and this wrapper performs no retry of its own. Waits are bounded by
 //! the operation's cancellation and absolute deadline and never hold a lock
-//! across sleep or provider I/O.
+//! across sleep or provider I/O. A predispatch waiter holds no provider permit
+//! while it sleeps for GET credit.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -27,6 +37,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use super::{LocalOperationId, OwnerInner};
 use crate::capacity::NodeShare;
 
 /// Maximum bytes one wrapped GET may request, matching the fixed node burst.
@@ -36,6 +47,14 @@ pub(crate) const MAX_GET_BYTES: u64 = 64 * 1024 * 1024;
 const NANOS_PER_SECOND: u128 = 1_000_000_000;
 /// Token budget units in one MiB of burst capacity.
 const UNITS_PER_MIB: u128 = 1024 * 1024 * NANOS_PER_SECOND;
+
+/// A call has registered but no provider request has been made.
+const CALL_WAITING: u8 = 0;
+/// The logical dispatch point has passed; the provider outcome is unknown until
+/// the future returns or is dropped.
+const CALL_DISPATCHED: u8 = 1;
+/// The provider future returned and the guard's ownership is settled.
+const CALL_SETTLED: u8 = 2;
 
 /// The node-wide in-flight call and GET byte budget.
 #[derive(Debug)]
@@ -69,6 +88,13 @@ impl StoreGate {
     /// The configured node share this gate enforces.
     pub(crate) fn share(&self) -> NodeShare {
         self.share
+    }
+
+    /// The provider-call permits that are neither held nor permanently
+    /// retained by an uncertain dispatched call.
+    #[cfg(test)]
+    pub(crate) fn available_provider_calls(&self) -> usize {
+        self.permits.available_permits()
     }
 
     fn budget(&self) -> std::sync::MutexGuard<'_, GetBudget> {
@@ -111,29 +137,119 @@ impl GetBudget {
     }
 }
 
+/// One owned data-store call attempt.
+///
+/// The guard is created by [`OwnerInner::begin_call`] before any wrapper wait
+/// and is dropped by the wrapper future. Scope clones hold no guard, so only an
+/// actually invoked call retains its operation's release eligibility.
+pub(super) struct CallGuard {
+    owner: Arc<OwnerInner>,
+    id: LocalOperationId,
+    state: AtomicU8,
+    permit: Option<OwnedSemaphorePermit>,
+}
+
+impl CallGuard {
+    pub(super) fn waiting(owner: Arc<OwnerInner>, id: LocalOperationId) -> Self {
+        Self {
+            owner,
+            id,
+            state: AtomicU8::new(CALL_WAITING),
+            permit: None,
+        }
+    }
+
+    /// Retain the shared provider permit until this call settles.
+    fn set_permit(&mut self, permit: OwnedSemaphorePermit) {
+        self.permit = Some(permit);
+    }
+
+    /// Cross the logical dispatch point after the owner revalidated the exact
+    /// owner and operation under its lock.
+    fn dispatch(&mut self) -> Result<(), ObjectStoreError> {
+        self.owner.dispatch_call(self.id)?;
+        self.state.store(CALL_DISPATCHED, Ordering::Release);
+        Ok(())
+    }
+
+    /// Mark the provider call settled, donate its permit and drive only this
+    /// operation's eligible release.
+    fn finish(&mut self) {
+        self.state.store(CALL_SETTLED, Ordering::Release);
+        // A settled call donates its provider capacity normally.
+        self.permit.take();
+        self.owner.finish_call(self.id);
+    }
+}
+
+impl fmt::Debug for CallGuard {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CallGuard")
+            .field("id", &self.id)
+            .field("state", &self.state.load(Ordering::Acquire))
+            .finish()
+    }
+}
+
+impl Drop for CallGuard {
+    fn drop(&mut self) {
+        match self.state.load(Ordering::Acquire) {
+            // A call dropped before dispatch performed no provider work.
+            CALL_WAITING => self.owner.abandon_wait(self.id),
+            CALL_DISPATCHED => {
+                // Provider settlement is unknown. Never donate its capacity:
+                // forget the permit so the slot cannot be reused while the
+                // operation holds an unresolved charge.
+                if let Some(permit) = self.permit.take() {
+                    permit.forget();
+                }
+                self.owner.uncertain_call(self.id);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// The admission context of one already admitted local operation.
 ///
-/// The scope is only constructed by [`super::LocalOwner::store_scope`], so a
-/// data-store call cannot be made without an owned operation record, its
-/// cooperative cancellation token, its live admission flag and its bounded
-/// deadline. The value carries no credential and grants no authority beyond the
-/// operation that produced it.
-#[derive(Clone, Debug)]
+/// The scope is only constructed by [`super::LocalOwner::store_scope`] or by the
+/// admitted opening scope, so a data-store call cannot be made without an owned
+/// operation record, its cooperative cancellation token, its live admission flag
+/// and its bounded deadline. The value carries no credential and grants no
+/// authority beyond the operation that produced it.
+#[derive(Clone)]
 pub(crate) struct StoreScope {
+    owner: Arc<OwnerInner>,
+    id: LocalOperationId,
     gate: Arc<StoreGate>,
     cancel: CancellationToken,
     live: Arc<AtomicBool>,
     deadline: Instant,
 }
 
+impl fmt::Debug for StoreScope {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("StoreScope")
+            .field("id", &self.id)
+            .field("deadline", &self.deadline)
+            .finish()
+    }
+}
+
 impl StoreScope {
-    pub(crate) fn new(
+    pub(super) fn new(
+        owner: Arc<OwnerInner>,
+        id: LocalOperationId,
         gate: Arc<StoreGate>,
         cancel: CancellationToken,
         live: Arc<AtomicBool>,
         deadline: Instant,
     ) -> Self {
         Self {
+            owner,
+            id,
             gate,
             cancel,
             live,
@@ -145,6 +261,8 @@ impl StoreScope {
     pub(crate) fn wrap<S: ObjectStore>(&self, inner: Arc<S>) -> ScopedObjectStore<S> {
         ScopedObjectStore {
             inner,
+            owner: Arc::clone(&self.owner),
+            id: self.id,
             gate: Arc::clone(&self.gate),
             cancel: self.cancel.clone(),
             live: Arc::clone(&self.live),
@@ -162,6 +280,8 @@ impl StoreScope {
 #[derive(Debug)]
 pub(crate) struct ScopedObjectStore<S> {
     inner: Arc<S>,
+    owner: Arc<OwnerInner>,
+    id: LocalOperationId,
     gate: Arc<StoreGate>,
     cancel: CancellationToken,
     live: Arc<AtomicBool>,
@@ -170,7 +290,10 @@ pub(crate) struct ScopedObjectStore<S> {
 
 impl<S: ObjectStore> ScopedObjectStore<S> {
     fn check_admitted(&self, now: Instant) -> Result<(), ObjectStoreError> {
-        if !self.live.load(Ordering::Acquire) || self.cancel.is_cancelled() {
+        if !self.owner.is_alive()
+            || !self.live.load(Ordering::Acquire)
+            || self.cancel.is_cancelled()
+        {
             return Err(ObjectStoreError::Cancelled);
         }
         if now >= self.deadline {
@@ -212,28 +335,18 @@ impl<S: ObjectStore> ScopedObjectStore<S> {
         Ok(())
     }
 
-    /// Wait for and atomically debit GET credit before provider dispatch.
-    ///
-    /// The admission flag, cancellation token and deadline are re-checked in
-    /// the same critical section as the debit. The bucket lock is released
-    /// before every sleep and is never held across provider I/O.
-    async fn charge_get(&self, limits: &TransferLimits) -> Result<(), ObjectStoreError> {
+    /// Wait until the GET bucket could cover the request, without a provider
+    /// permit and without debiting. The bucket lock is released before sleep.
+    async fn wait_for_get_credit(&self, limits: &TransferLimits) -> Result<(), ObjectStoreError> {
         let bytes = limits.max_bytes;
+        let required = GetBudget::required_units(bytes);
         loop {
             let wait = {
                 let now = Instant::now();
                 self.check_admitted(now)?;
                 let mut budget = self.gate.budget();
                 budget.refill(now);
-                if !self.live.load(Ordering::Acquire) || self.cancel.is_cancelled() {
-                    return Err(ObjectStoreError::Cancelled);
-                }
-                if now >= self.deadline {
-                    return Err(ObjectStoreError::Timeout);
-                }
-                let required = GetBudget::required_units(bytes);
                 if budget.units >= required {
-                    budget.units -= required;
                     return Ok(());
                 }
                 budget.wait_for(bytes)
@@ -247,6 +360,31 @@ impl<S: ObjectStore> ScopedObjectStore<S> {
                 _ = tokio::time::sleep(wait) => {}
             }
         }
+    }
+
+    /// Recheck admission and atomically debit the GET credit under the bucket
+    /// lock immediately before dispatch. `false` means another waiter consumed
+    /// the observed credit and this call must resume its finite credit wait.
+    fn debit_get(&self, limits: &TransferLimits) -> Result<bool, ObjectStoreError> {
+        let now = Instant::now();
+        self.check_admitted(now)?;
+        let mut budget = self.gate.budget();
+        budget.refill(now);
+        if !self.owner.is_alive()
+            || !self.live.load(Ordering::Acquire)
+            || self.cancel.is_cancelled()
+        {
+            return Err(ObjectStoreError::Cancelled);
+        }
+        if now >= self.deadline {
+            return Err(ObjectStoreError::Timeout);
+        }
+        let required = GetBudget::required_units(limits.max_bytes);
+        if budget.units >= required {
+            budget.units -= required;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn after_dispatch<T>(
@@ -275,13 +413,17 @@ impl<S: ObjectStore> ObjectStore for ScopedObjectStore<S> {
         precondition: PutPrecondition,
         limits: &TransferLimits,
     ) -> Result<PutOutcome, ObjectStoreError> {
-        let _permit = self.permit().await?;
+        let mut call = self.owner.begin_call(self.id)?;
+        let permit = self.permit().await?;
         self.check_admitted(Instant::now())?;
+        call.set_permit(permit);
+        call.dispatch()?;
         let outcome = self
             .inner
             .put(key, expected, body, precondition, limits)
             .await;
         // The permit is retained until the inner future has settled.
+        call.finish();
         self.after_dispatch(outcome)
     }
 
@@ -292,23 +434,48 @@ impl<S: ObjectStore> ObjectStore for ScopedObjectStore<S> {
         limits: &TransferLimits,
     ) -> Result<Vec<u8>, ObjectStoreError> {
         self.validate_get(limits)?;
-        let _permit = self.permit().await?;
-        self.charge_get(limits).await?;
-        let bytes = self.inner.get(key, range, limits).await;
-        self.after_dispatch(bytes)
+        let mut call = self.owner.begin_call(self.id)?;
+        loop {
+            // A credit waiter holds no provider permit, so unrelated HEAD, PUT
+            // and DELETE calls keep using the configured provider capacity.
+            self.wait_for_get_credit(limits).await?;
+            let permit = self.permit().await?;
+            match self.debit_get(limits)? {
+                true => {
+                    call.set_permit(permit);
+                    call.dispatch()?;
+                    let bytes = self.inner.get(key, range, limits).await;
+                    // The permit and the consumed tokens are retained until the
+                    // inner future has settled.
+                    call.finish();
+                    return self.after_dispatch(bytes);
+                }
+                // Another GET took the observed credit; release the permit and
+                // resume the finite, deadline-bounded credit wait.
+                false => drop(permit),
+            }
+        }
     }
 
     async fn head(&self, key: &ObjectKey) -> Result<ObjectMetadata, ObjectStoreError> {
-        let _permit = self.permit().await?;
+        let mut call = self.owner.begin_call(self.id)?;
+        let permit = self.permit().await?;
         self.check_admitted(Instant::now())?;
+        call.set_permit(permit);
+        call.dispatch()?;
         let metadata = self.inner.head(key).await;
+        call.finish();
         self.after_dispatch(metadata)
     }
 
     async fn delete(&self, key: &ObjectKey) -> Result<(), ObjectStoreError> {
-        let _permit = self.permit().await?;
+        let mut call = self.owner.begin_call(self.id)?;
+        let permit = self.permit().await?;
         self.check_admitted(Instant::now())?;
+        call.set_permit(permit);
+        call.dispatch()?;
         let outcome = self.inner.delete(key).await;
+        call.finish();
         self.after_dispatch(outcome)
     }
 }

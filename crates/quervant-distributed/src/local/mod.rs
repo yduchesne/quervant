@@ -35,11 +35,18 @@
 //!   materialization gate. Only those temporary gates are released when the
 //!   open task actually settles. The role slot, memory and workspace charge is
 //!   retained until settlement, the last model pin and verified cleanup.
-//! * Deadline, drain, revocation and shutdown close new admission immediately
-//!   and signal cooperative cancellation. They never assert task termination
-//!   and never refund an unresolved reservation.
-//! * A failed cleanup quarantines node admission and keeps the charge.
-//!   Repeating the same owned cleanup is safe and releases exactly once.
+//! * Opening, drain, revocation and shutdown close new admission immediately.
+//!   An opening is cancelled at its own 120-second deadline, while a drain keeps
+//!   already admitted work until the earlier applicable opening deadline or the
+//!   30-second grace expiry. Explicit cancellation, proof loss and shutdown
+//!   cancel immediately. No timeout, unwind or future drop asserts task
+//!   termination or refunds an unresolved reservation.
+//! * Every scoped store call owns a guard from invocation to actual provider
+//!   settlement. A call dropped after dispatch retains its charge and provider
+//!   capacity and quarantines admission; owner drop fences surviving scopes.
+//! * A failed or unwound cleanup quarantines node admission and keeps the
+//!   charge. A returned failure may be retried; an uncertain unwind may not,
+//!   and a clean owned cleanup releases exactly once.
 //!
 //! There is no production start route, durable state, physical Core reader or
 //! writer, publication authority or RPC here. An installed model handle is a
@@ -56,11 +63,14 @@ mod tests;
 use std::collections::VecDeque;
 use std::fmt;
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
+use futures::FutureExt;
+use quervant_objectstore::ObjectStoreError;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -216,6 +226,11 @@ impl LocalLeaseProof {
 
     fn is_fresh(self, now: Instant) -> bool {
         now < self.valid_until
+    }
+
+    /// The observed absolute lease expiry used to bound active I/O scopes.
+    pub(crate) const fn valid_until(self) -> Instant {
+        self.valid_until
     }
 }
 
@@ -434,6 +449,8 @@ pub(crate) struct OwnerSnapshot {
     pub(crate) queued: usize,
     pub(crate) unsettled_tasks: usize,
     pub(crate) pins: u32,
+    pub(crate) predispatch_calls: u32,
+    pub(crate) active_calls: u32,
     pub(crate) tasks_started: u64,
     pub(crate) charge_scans: u64,
     pub(crate) released: u64,
@@ -469,6 +486,9 @@ pub(crate) struct OperationSnapshot {
     pub(crate) generation: u64,
     pub(crate) phase: Phase,
     pub(crate) pins: u32,
+    pub(crate) calls_waiting: u32,
+    pub(crate) calls_active: u32,
+    pub(crate) uncertain: bool,
     pub(crate) settled: bool,
     pub(crate) cleanup_done: bool,
     pub(crate) outcome: Option<OperationOutcome>,
@@ -515,6 +535,7 @@ impl OpenWork {
 /// Only [`LocalOwner::dispatch_next`] constructs this value, so the scoped
 /// data-store wrapper is reachable only from an admitted operation.
 pub(crate) struct OperationScope {
+    owner: Arc<OwnerInner>,
     id: LocalOperationId,
     cancellation: CancellationToken,
     live: Arc<AtomicBool>,
@@ -543,12 +564,19 @@ impl OperationScope {
         self.deadline
     }
 
+    /// Whether the owning supervisor has been dropped.
+    pub(crate) fn owner_alive(&self) -> bool {
+        self.owner.is_alive()
+    }
+
     /// Wrap one supplied store with this operation's node-wide bounds.
     pub(crate) fn store<S: quervant_objectstore::ObjectStore>(
         &self,
         inner: Arc<S>,
     ) -> ScopedObjectStore<S> {
         StoreScope::new(
+            Arc::clone(&self.owner),
+            self.id,
             Arc::clone(&self.gate),
             self.cancellation.clone(),
             Arc::clone(&self.live),
@@ -601,9 +629,17 @@ struct OperationRecord {
     bootstrapping: bool,
     materializing: bool,
     pins: u32,
+    /// Calls that registered but have not reached the provider dispatch point.
+    calls_waiting: u32,
+    /// Calls whose provider future is dispatched but has not settled.
+    calls_active: u32,
+    /// The provider outcome of a dropped or unwound dispatched call is unknown.
+    uncertain: bool,
     cancellation: CancellationToken,
     live: Arc<AtomicBool>,
-    deadline: Instant,
+    opening_deadline: Instant,
+    /// Whether a reconcile report already counted this operation's deadline.
+    deadline_reported: bool,
     settled: bool,
     outcome: Option<OperationOutcome>,
     cleanup: Option<CleanupRunner>,
@@ -627,9 +663,13 @@ impl OperationRecord {
             bootstrapping: false,
             materializing: false,
             pins: 0,
+            calls_waiting: 0,
+            calls_active: 0,
+            uncertain: false,
             cancellation: CancellationToken::new(),
             live: Arc::new(AtomicBool::new(false)),
-            deadline: now,
+            opening_deadline: now,
+            deadline_reported: false,
             settled: false,
             outcome: None,
             cleanup: None,
@@ -663,8 +703,23 @@ impl OperationRecord {
         self.phase = Phase::Retiring;
     }
 
-    fn effective_deadline(&self, node_deadline: Option<Instant>) -> Instant {
-        node_deadline.map_or(self.deadline, |deadline| self.deadline.min(deadline))
+    /// The opening deadline, shortened by an applicable drain boundary.
+    fn opening_boundary(&self, node_deadline: Option<Instant>) -> Instant {
+        node_deadline.map_or(self.opening_deadline, |deadline| {
+            self.opening_deadline.min(deadline)
+        })
+    }
+
+    /// Whether this operation has reached its phase-specific deadline.
+    ///
+    /// Only an opening has a bounded lifetime. An installed handle remains
+    /// active until retirement, drain grace expiry or proof loss.
+    fn deadline_reached(&self, node_deadline: Option<Instant>, now: Instant) -> bool {
+        match self.phase {
+            Phase::Opening => now >= self.opening_boundary(node_deadline),
+            Phase::Active => node_deadline.is_some_and(|deadline| now >= deadline),
+            Phase::Queued | Phase::Retiring => false,
+        }
     }
 }
 
@@ -691,11 +746,18 @@ impl Admission {
 
 struct OwnerState {
     admission: Admission,
+    /// The first successfully admitted incarnation. This owner's lifetime is
+    /// bound to it; a coherent rollover requires a fresh owner.
+    lifetime: Option<Incarnation>,
     node_deadline: Option<Instant>,
     next_generation: u64,
     queue: VecDeque<LocalOperationId>,
     records: Vec<OperationRecord>,
     cleanup_pending: Option<LocalOperationId>,
+    /// Predispatch wrapper invocations across the whole node.
+    predispatch_waiting: u32,
+    /// The single retained supervision timer, if it has been started.
+    timer: Option<JoinHandle<()>>,
     tasks_started: u64,
     charge_scans: u64,
     released: u64,
@@ -749,6 +811,17 @@ impl OwnerState {
         self.records.retain(|record| record.id != id);
     }
 
+    /// Remove every queued attempt without touching a retained reservation.
+    fn discard_all_queued(&mut self) {
+        self.records.retain(|record| record.phase != Phase::Queued);
+        self.queue.clear();
+    }
+
+    /// The quarantine identity that currently blocks new admission.
+    fn quarantine(&self) -> Option<LocalOperationId> {
+        self.cleanup_pending
+    }
+
     fn release(&mut self, id: LocalOperationId) {
         self.records.retain(|record| record.id != id);
         if self.cleanup_pending == Some(id) {
@@ -761,6 +834,17 @@ impl OwnerState {
 struct AdmittedProof {
     view: Arc<ControlView>,
     policy: PlacementPolicy,
+    lease_until: Instant,
+}
+
+impl fmt::Debug for OwnerInner {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OwnerInner")
+            .field("node", &self.node)
+            .field("cluster", &self.cluster)
+            .finish_non_exhaustive()
+    }
 }
 
 struct OwnerInner {
@@ -773,13 +857,23 @@ struct OwnerInner {
     roster: CapacityRoster,
     proof: Arc<dyn LocalProofSource>,
     gate: Arc<StoreGate>,
+    /// The separate supervisor-liveness fence. A surviving scope or guard that
+    /// still retains this inner value cannot dispatch after owner drop.
+    alive: AtomicBool,
     state: Mutex<OwnerState>,
     settled: Notify,
+    /// Wakes the retained supervision timer when deadlines change or the owner
+    /// is dropped. `notify_one` stores a permit, so no wake can be lost.
+    timer_wake: Notify,
 }
 
 impl OwnerInner {
     fn lock(&self) -> MutexGuard<'_, OwnerState> {
         self.state.lock().expect("local owner lock")
+    }
+
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
     }
 
     fn profile(&self) -> NodeProfile {
@@ -855,31 +949,73 @@ impl OwnerInner {
         desired.then(|| index.policy())
     }
 
+    /// Validate one exact assignment against one observed snapshot.
+    ///
+    /// This is the single admission-proof decision used at admission, queued
+    /// dispatch, installation and reconciliation. It checks the bound cluster
+    /// and node identity, immutable profile and share, live/last membership, the
+    /// exact assignment incarnation, the exact node, the matching fresh lease,
+    /// current desire and current placement. A coherent membership rollover that
+    /// leaves an old assignment or old lease behind can therefore never admit,
+    /// dispatch, install or survive reconciliation.
+    fn validate_assignment(
+        &self,
+        snapshot: &ProofSnapshot,
+        assignment: Assignment,
+        now: Instant,
+    ) -> Result<PlacementPolicy, ProofFailure> {
+        self.node_failure(snapshot, now)?;
+        if assignment.shard().cluster() != self.cluster {
+            return Err(ProofFailure::WrongCluster);
+        }
+        if assignment.node_id() != self.node {
+            return Err(ProofFailure::WrongNode);
+        }
+        let Some(lease) = snapshot.lease() else {
+            return Err(ProofFailure::LeaseMissing);
+        };
+        if !lease.matches(assignment) {
+            return Err(ProofFailure::LeaseMismatch);
+        }
+        let Some(node) = snapshot
+            .view()
+            .nodes()
+            .iter()
+            .find(|node| node.profile().node_id() == self.node)
+        else {
+            return Err(ProofFailure::UnknownNode);
+        };
+        let Some(live) = node.live_incarnation() else {
+            return Err(ProofFailure::NodeNotLive);
+        };
+        // The exact assignment incarnation must be the current live AND durable
+        // incarnation. A coherent new incarnation invalidates an old assignment
+        // even when its old lease is still fresh.
+        if live != assignment.incarnation()
+            || node.last_incarnation() != Some(assignment.incarnation())
+        {
+            return Err(ProofFailure::IncarnationChanged);
+        }
+        if !snapshot.desired().contains(&assignment) {
+            return Err(ProofFailure::NotDesired);
+        }
+        Self::placement(snapshot.view(), assignment).ok_or(ProofFailure::UnknownPlacement)
+    }
+
     /// Observe and validate one proof at a checked boundary.
     fn prove(&self, assignment: Assignment, now: Instant) -> Result<AdmittedProof, LocalError> {
         let snapshot = self.proof.observe().map_err(LocalError::Unproven)?;
-        self.node_failure(&snapshot, now)
+        let policy = self
+            .validate_assignment(&snapshot, assignment, now)
             .map_err(LocalError::Unproven)?;
-        if assignment.shard().cluster() != self.cluster {
-            return Err(LocalError::Unproven(ProofFailure::WrongCluster));
-        }
-        if assignment.node_id() != self.node {
-            return Err(LocalError::Unproven(ProofFailure::WrongNode));
-        }
-        let lease = snapshot
+        let lease_until = snapshot
             .lease()
-            .ok_or(LocalError::Unproven(ProofFailure::LeaseMissing))?;
-        if !lease.matches(assignment) {
-            return Err(LocalError::Unproven(ProofFailure::LeaseMismatch));
-        }
-        if !snapshot.desired().contains(&assignment) {
-            return Err(LocalError::Unproven(ProofFailure::NotDesired));
-        }
-        let policy = Self::placement(snapshot.view(), assignment)
-            .ok_or(LocalError::Unproven(ProofFailure::UnknownPlacement))?;
+            .ok_or(LocalError::Unproven(ProofFailure::LeaseMissing))?
+            .valid_until();
         Ok(AdmittedProof {
-            view: snapshot.view,
+            view: Arc::clone(&snapshot.view),
             policy,
+            lease_until,
         })
     }
 
@@ -892,16 +1028,26 @@ impl OwnerInner {
         Ok(next)
     }
 
-    /// Release one operation exactly once, after settlement, pins and verified
-    /// cleanup. A failed cleanup quarantines admission and keeps the record.
+    /// Release one operation exactly once, after settlement, pins, every owned
+    /// store call and verified cleanup. A failed or uncertain cleanup
+    /// quarantines admission and keeps the record.
     fn drive_release(&self, id: LocalOperationId) -> Result<(), LocalError> {
         let mut runner = {
             let mut state = self.lock();
             let Some(record) = state.record_mut(id) else {
                 return Ok(());
             };
-            if record.phase != Phase::Retiring || !record.settled || record.pins > 0 {
+            if record.phase != Phase::Retiring
+                || !record.settled
+                || record.pins > 0
+                || record.calls_waiting > 0
+                || record.calls_active > 0
+            {
                 return Ok(());
+            }
+            if record.uncertain {
+                state.cleanup_pending.get_or_insert(id);
+                return Err(LocalError::CleanupPending(id));
             }
             // Exactly one invocation owns the in-flight cleanup. A concurrent
             // retry must not release while the owned callback is still running.
@@ -920,7 +1066,9 @@ impl OwnerInner {
                 }
             }
         };
-        let result = runner();
+        // The callback runs outside the owner lock. An unwind is not a verified
+        // failure: retain the typed uncertain ownership instead of releasing.
+        let result = std::panic::catch_unwind(AssertUnwindSafe(&mut runner));
         let mut state = self.lock();
         let Some(record) = state.record_mut(id) else {
             return Ok(());
@@ -928,16 +1076,129 @@ impl OwnerInner {
         record.cleanup_running = false;
         record.cleanup = Some(runner);
         match result {
-            Ok(()) => {
+            Ok(Ok(())) => {
                 record.cleanup_done = true;
                 state.release(id);
                 Ok(())
             }
-            Err(CleanupFailure) => {
+            Ok(Err(CleanupFailure)) => {
                 record.outcome = Some(OperationOutcome::CleanupPending);
                 state.cleanup_pending = Some(id);
                 Err(LocalError::CleanupPending(id))
             }
+            Err(_panic) => {
+                // A callback that unwound may have performed a partial action.
+                // Retain its charge and refuse an automatic retry until an
+                // independent observer verifies the residual state.
+                record.uncertain = true;
+                record.outcome = Some(OperationOutcome::CleanupPending);
+                state.cleanup_pending.get_or_insert(id);
+                Err(LocalError::CleanupPending(id))
+            }
+        }
+    }
+
+    /// Register one predispatch call attempt before any wrapper wait.
+    fn begin_call(
+        self: &Arc<Self>,
+        id: LocalOperationId,
+    ) -> Result<store::CallGuard, ObjectStoreError> {
+        let mut state = self.lock();
+        if !self.is_alive() {
+            return Err(ObjectStoreError::Cancelled);
+        }
+        let waiting = state.predispatch_waiting;
+        let Some(record) = state.record_mut(id) else {
+            return Err(ObjectStoreError::Cancelled);
+        };
+        if !matches!(record.phase, Phase::Opening | Phase::Active)
+            || !record.live.load(Ordering::Acquire)
+            || record.cancellation.is_cancelled()
+            || record.uncertain
+        {
+            return Err(ObjectStoreError::Cancelled);
+        }
+        // The predispatch waiter bound is separate from the lifecycle queue and
+        // never consumes a provider permit while the call waits.
+        let limit = self.share.queue_items();
+        if u64::from(waiting) >= limit {
+            return Err(ObjectStoreError::LimitExceeded {
+                limit,
+                requested: u64::from(waiting).saturating_add(1),
+            });
+        }
+        record.calls_waiting = record.calls_waiting.saturating_add(1);
+        state.predispatch_waiting = waiting.saturating_add(1);
+        drop(state);
+        Ok(store::CallGuard::waiting(Arc::clone(self), id))
+    }
+
+    /// Recheck the exact owner and operation liveness at the logical dispatch
+    /// point. Only a successful transition counts the call as dispatched.
+    fn dispatch_call(&self, id: LocalOperationId) -> Result<(), ObjectStoreError> {
+        let mut state = self.lock();
+        if !self.is_alive() {
+            return Err(ObjectStoreError::Cancelled);
+        }
+        let Some(record) = state.record_mut(id) else {
+            return Err(ObjectStoreError::Cancelled);
+        };
+        if !matches!(record.phase, Phase::Opening | Phase::Active)
+            || !record.live.load(Ordering::Acquire)
+            || record.cancellation.is_cancelled()
+            || record.uncertain
+        {
+            return Err(ObjectStoreError::Cancelled);
+        }
+        record.calls_waiting = record.calls_waiting.saturating_sub(1);
+        record.calls_active = record.calls_active.saturating_add(1);
+        state.predispatch_waiting = state.predispatch_waiting.saturating_sub(1);
+        Ok(())
+    }
+
+    /// A predispatch call ended without any provider work. Its waiting count is
+    /// released and eligible cleanup may proceed.
+    fn abandon_wait(&self, id: LocalOperationId) {
+        {
+            let mut state = self.lock();
+            state.predispatch_waiting = state.predispatch_waiting.saturating_sub(1);
+            if let Some(record) = state.record_mut(id) {
+                record.calls_waiting = record.calls_waiting.saturating_sub(1);
+            }
+        }
+        let _ = self.drive_release(id);
+    }
+
+    /// A dispatched provider call settled normally. Its active count is released
+    /// and eligible cleanup may proceed for this operation only.
+    fn finish_call(&self, id: LocalOperationId) {
+        {
+            let mut state = self.lock();
+            if let Some(record) = state.record_mut(id) {
+                record.calls_active = record.calls_active.saturating_sub(1);
+            }
+        }
+        let _ = self.drive_release(id);
+    }
+
+    /// A dispatched call future was dropped before its provider outcome became
+    /// observable. The operation charge and provider capacity are retained and
+    /// node admission is quarantined until independent verification.
+    fn uncertain_call(&self, id: LocalOperationId) {
+        let mut retained = false;
+        {
+            let mut state = self.lock();
+            if let Some(record) = state.record_mut(id) {
+                record.calls_active = record.calls_active.saturating_sub(1);
+                record.uncertain = true;
+                retained = true;
+            }
+            if retained {
+                state.cleanup_pending.get_or_insert(id);
+            }
+        }
+        if retained {
+            self.settled.notify_waiters();
         }
     }
 
@@ -952,6 +1213,7 @@ impl OwnerInner {
         {
             let mut state = self.lock();
             let node_deadline = state.node_deadline;
+            let admission_open = state.admission.is_open();
             let Some(record) = state.record_mut(id) else {
                 // A late completion for a stale generation has no installation
                 // or release effect on any newer record.
@@ -969,8 +1231,11 @@ impl OwnerInner {
             record.bootstrapping = false;
             record.materializing = false;
             if record.phase == Phase::Opening {
-                let deadline = record.effective_deadline(node_deadline);
+                let deadline = record.opening_boundary(node_deadline);
+                // Drain closes installation immediately even though the existing
+                // opening work may still finish its issued scopes during grace.
                 let installed = matches!(outcome, OpenOutcome::Opened)
+                    && admission_open
                     && record.live.load(Ordering::Acquire)
                     && matches!(proof, Some(Ok(_)))
                     && now < deadline;
@@ -1011,6 +1276,133 @@ impl OwnerInner {
         }
         // A cleanup failure here quarantines admission instead of succeeding.
         let _ = self.drive_release(id);
+    }
+
+    /// The earliest deadline this supervisor must observe.
+    ///
+    /// Only an opening or active record needs a timer. An already-expired drain
+    /// boundary is not a deadline of its own: otherwise the driver would spin
+    /// after every owned timeline became retiring.
+    fn next_deadline(state: &OwnerState) -> Option<Instant> {
+        let mut next: Option<Instant> = None;
+        for record in &state.records {
+            let deadline = match record.phase {
+                Phase::Opening => Some(record.opening_boundary(state.node_deadline)),
+                Phase::Active => state.node_deadline,
+                Phase::Queued | Phase::Retiring => None,
+            };
+            if let Some(deadline) = deadline {
+                next = Some(next.map_or(deadline, |current| current.min(deadline)));
+            }
+        }
+        next
+    }
+
+    /// Signal cancellation for every operation whose phase-specific deadline has
+    /// arrived. A timer never marks a task or provider call settled and never
+    /// releases a reservation.
+    fn expire_due(&self, now: Instant) -> bool {
+        let mut expired = [None; MAX_LOCAL_RECORDS];
+        let mut count = 0;
+        {
+            let mut state = self.lock();
+            let node_deadline = state.node_deadline;
+            for record in &mut state.records {
+                let deadline = match record.phase {
+                    Phase::Opening => Some(record.opening_boundary(node_deadline)),
+                    Phase::Active => node_deadline,
+                    Phase::Queued | Phase::Retiring => None,
+                };
+                if deadline.is_some_and(|deadline| now >= deadline) {
+                    let outcome = match record.phase {
+                        Phase::Opening => OperationOutcome::Deadline,
+                        _ => OperationOutcome::Cancelled,
+                    };
+                    record.retire();
+                    record.outcome.get_or_insert(outcome);
+                    expired[count] = Some(record.id);
+                    count += 1;
+                }
+            }
+        }
+        if count == 0 {
+            return false;
+        }
+        for id in expired[..count].iter().flatten() {
+            let _ = self.drive_release(*id);
+        }
+        true
+    }
+
+    /// Start the single retained supervision timer when a runtime-backed
+    /// operation first needs it. The timer holds only a weak owner reference, so
+    /// it never extends the owner's lifetime.
+    fn ensure_timer(inner: &Arc<Self>) {
+        {
+            let mut state = inner.lock();
+            if state.timer.is_some() {
+                drop(state);
+                inner.timer_wake.notify_one();
+                return;
+            }
+            let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+                return;
+            };
+            let weak = Arc::downgrade(inner);
+            state.timer = Some(runtime.spawn(async move { Self::timer_loop(weak).await }));
+        }
+        inner.timer_wake.notify_one();
+    }
+
+    async fn timer_loop(weak: Weak<Self>) {
+        loop {
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            let now = Instant::now();
+            if inner.expire_due(now) {
+                continue;
+            }
+            let next = {
+                let state = inner.lock();
+                if !inner.is_alive() {
+                    return;
+                }
+                Self::next_deadline(&state)
+            };
+            match next {
+                Some(deadline) if deadline > now => {
+                    tokio::select! {
+                        () = tokio::time::sleep_until(deadline) => {}
+                        () = inner.timer_wake.notified() => {}
+                    }
+                }
+                Some(_) => tokio::task::yield_now().await,
+                None => inner.timer_wake.notified().await,
+            }
+        }
+    }
+}
+
+impl Drop for LocalOwner {
+    fn drop(&mut self) {
+        // Fence every surviving scope and guard before requesting cancellation.
+        self.inner.alive.store(false, Ordering::Release);
+        let mut ids = [None; MAX_LOCAL_RECORDS];
+        let mut count = 0;
+        {
+            let mut state = self.inner.lock();
+            state.discard_all_queued();
+            for record in &mut state.records {
+                record.retire();
+                ids[count] = Some(record.id);
+                count += 1;
+            }
+        }
+        for id in ids[..count].iter().flatten() {
+            let _ = self.inner.drive_release(*id);
+        }
+        self.inner.timer_wake.notify_one();
     }
 }
 
@@ -1059,19 +1451,24 @@ impl LocalOwner {
                 roster,
                 proof,
                 gate,
+                alive: AtomicBool::new(true),
                 state: Mutex::new(OwnerState {
                     admission: Admission::Open,
+                    lifetime: None,
                     node_deadline: None,
                     next_generation: 0,
                     queue: VecDeque::new(),
                     records: Vec::with_capacity(MAX_LOCAL_RECORDS),
                     cleanup_pending: None,
+                    predispatch_waiting: 0,
+                    timer: None,
                     tasks_started: 0,
                     charge_scans: 0,
                     released: 0,
                     peak: Usage::default(),
                 }),
                 settled: Notify::new(),
+                timer_wake: Notify::new(),
             }),
         })
     }
@@ -1122,14 +1519,22 @@ impl LocalOwner {
             queued: state.queue.len(),
             unsettled_tasks,
             pins,
+            predispatch_calls: state.predispatch_waiting,
+            active_calls: state.records.iter().map(|record| record.calls_active).sum(),
             tasks_started: state.tasks_started,
             charge_scans: state.charge_scans,
             released: state.released,
             peak: state.peak,
             held,
             admission_closed: !state.admission.is_open(),
-            cleanup_pending: state.cleanup_pending.is_some(),
+            cleanup_pending: state.quarantine().is_some(),
         }
+    }
+
+    /// The provider-call permits that a dropped dispatched future retained.
+    #[cfg(test)]
+    pub(crate) fn available_provider_calls(&self) -> usize {
+        self.inner.gate.available_provider_calls()
     }
 
     /// One explicit operation observation.
@@ -1139,6 +1544,9 @@ impl LocalOwner {
             generation: record.id.generation,
             phase: record.phase,
             pins: record.pins,
+            calls_waiting: record.calls_waiting,
+            calls_active: record.calls_active,
+            uncertain: record.uncertain,
             settled: record.settled,
             cleanup_done: record.cleanup_done,
             outcome: record.outcome,
@@ -1161,24 +1569,51 @@ impl LocalOwner {
         let now = Instant::now();
         {
             let state = self.inner.lock();
-            if let Some(existing) = state.find_assignment(assignment) {
-                return Ok(AdmitOutcome::Coalesced(existing));
-            }
+            // Closed admission and an unresolved quarantine always win over a
+            // replay result, even when a matching record is still retained.
             state.admission_error()?;
-            if let Some(id) = state.cleanup_pending {
+            if let Some(id) = state.quarantine() {
                 return Err(LocalError::CleanupPending(id));
             }
+            if let Some(existing) = state.find_assignment(assignment)
+                && state
+                    .record(existing)
+                    .is_some_and(|record| record.phase == Phase::Retiring)
+            {
+                // A retained retiring record is not an eligible duplicate and
+                // never receives a new generation while it is unresolved.
+                return Err(LocalError::Cancelled(existing));
+            }
         }
+        // A valid replay still observes fresh proof; it performs no new task,
+        // store call, generation or physical-charge scan.
         let proof = self.inner.prove(assignment, now)?;
         let role = role_of(assignment);
         let policy = proof.policy;
+        let incarnation = assignment.incarnation();
         let mut state = self.inner.lock();
-        if let Some(existing) = state.find_assignment(assignment) {
-            return Ok(AdmitOutcome::Coalesced(existing));
-        }
         state.admission_error()?;
-        if let Some(id) = state.cleanup_pending {
+        if let Some(id) = state.quarantine() {
             return Err(LocalError::CleanupPending(id));
+        }
+        // One owner lifetime is bound to its first admitted incarnation. A
+        // coherent rollover closes this owner to new work and retires its old
+        // records; a fresh owner is required for the new incarnation.
+        if let Some(bound) = state.lifetime {
+            if bound != incarnation {
+                drop(state);
+                self.close(Admission::Closed);
+                return Err(LocalError::AdmissionClosed);
+            }
+        } else {
+            state.lifetime = Some(incarnation);
+        }
+        if let Some(existing) = state.find_assignment(assignment) {
+            let record = state.record(existing).ok_or(LocalError::UnknownOperation)?;
+            if record.phase == Phase::Retiring {
+                return Err(LocalError::Cancelled(existing));
+            }
+            return Ok(AdmitOutcome::Coalesced(existing));
         }
         if u64::try_from(state.queue.len()).unwrap_or(u64::MAX) >= self.inner.share.queue_items() {
             return Err(LocalError::QueueFull);
@@ -1224,12 +1659,18 @@ impl LocalOwner {
         let id = {
             let state = self.inner.lock();
             state.admission_error()?;
-            if let Some(pending) = state.cleanup_pending {
+            if let Some(pending) = state.quarantine() {
                 return Err(LocalError::CleanupPending(pending));
             }
             let Some(id) = state.queue.front().copied() else {
                 return Ok(None);
             };
+            if !state
+                .record(id)
+                .is_some_and(|record| record.phase == Phase::Queued)
+            {
+                return Err(LocalError::Stale(id));
+            }
             id
         };
         let proof = match self.inner.prove(id.assignment, now) {
@@ -1251,10 +1692,14 @@ impl LocalOwner {
         let policy = proof.policy;
         let mut state = self.inner.lock();
         state.admission_error()?;
-        if let Some(pending) = state.cleanup_pending {
+        if let Some(pending) = state.quarantine() {
             return Err(LocalError::CleanupPending(pending));
         }
-        if state.queue.front() != Some(&id) || state.record(id).is_none() {
+        if state.queue.front() != Some(&id)
+            || !state
+                .record(id)
+                .is_some_and(|record| record.phase == Phase::Queued)
+        {
             return Err(LocalError::Stale(id));
         }
 
@@ -1315,12 +1760,14 @@ impl LocalOwner {
             let record = state.record_mut(id).ok_or(LocalError::Stale(id))?;
             record.phase = Phase::Opening;
             record.policy = policy;
-            record.deadline = now + OPEN_DEADLINE;
+            record.opening_deadline = now + OPEN_DEADLINE;
+            record.deadline_reported = false;
             record.bootstrapping = role == PhysicalRole::Reader;
             record.materializing = true;
             record.live.store(true, Ordering::Release);
             record.cleanup = Some(work.cleanup);
             OperationScope {
+                owner: Arc::clone(&self.inner),
                 id,
                 cancellation: record.cancellation.clone(),
                 live: Arc::clone(&record.live),
@@ -1331,47 +1778,106 @@ impl LocalOwner {
         let inner = Arc::clone(&self.inner);
         let body = work.body;
         let task = runtime.spawn(async move {
-            let outcome = body(operation_scope).await;
+            // Supervise both body construction and future polling: either panic
+            // becomes a failed attempt that still reaches owned settlement.
+            let attempt = AssertUnwindSafe(async move { body(operation_scope).await })
+                .catch_unwind()
+                .await;
+            let outcome = match attempt {
+                Ok(outcome) => outcome,
+                Err(_panic) => OpenOutcome::Failed,
+            };
             inner.settle(id, outcome);
         });
         let record = state.record_mut(id).ok_or(LocalError::Stale(id))?;
         record.task = Some(task);
         state.tasks_started = state.tasks_started.saturating_add(1);
         state.queue.pop_front();
+        drop(state);
+        OwnerInner::ensure_timer(&self.inner);
         Ok(Some(id))
     }
 
     /// Build the bounded data-store scope of one admitted operation.
     ///
-    /// The scope inherits the operation's existing absolute deadline (installed
-    /// at dispatch) or an earlier drain deadline. A later D05-C operation that
-    /// needs fresh physical I/O obtains its own admitted deadline; this model
-    /// never extends an existing deadline implicitly.
+    /// An opening scope retains the dispatch-time absolute open deadline. An
+    /// installed active handle has no opening deadline; it first obtains fresh
+    /// per-assignment proof and then issues a new scope bounded by 120 seconds
+    /// from issuance, the observed lease expiry and any earlier drain boundary.
+    /// No scope extends an existing cancellation boundary.
     ///
     /// # Errors
     ///
-    /// Returns [`LocalError::UnknownOperation`], [`LocalError::Cancelled`] or
-    /// [`LocalError::Deadline`] when the operation may no longer issue calls.
+    /// Returns [`LocalError::UnknownOperation`], [`LocalError::Cancelled`],
+    /// [`LocalError::Deadline`] or a typed proof refusal when the operation may
+    /// no longer issue calls.
     pub(crate) fn store_scope(&self, id: LocalOperationId) -> Result<StoreScope, LocalError> {
         let now = Instant::now();
-        let state = self.inner.lock();
-        let record = state.record(id).ok_or(LocalError::UnknownOperation)?;
-        if !matches!(record.phase, Phase::Opening | Phase::Active)
-            || !record.live.load(Ordering::Acquire)
-        {
-            return Err(LocalError::Cancelled(id));
+        let phase = {
+            let state = self.inner.lock();
+            let record = state.record(id).ok_or(LocalError::UnknownOperation)?;
+            if !matches!(record.phase, Phase::Opening | Phase::Active)
+                || !record.live.load(Ordering::Acquire)
+                || record.cancellation.is_cancelled()
+                || record.uncertain
+            {
+                return Err(LocalError::Cancelled(id));
+            }
+            record.phase
+        };
+        match phase {
+            Phase::Opening => {
+                let state = self.inner.lock();
+                let record = state.record(id).ok_or(LocalError::UnknownOperation)?;
+                if record.phase != Phase::Opening || !record.live.load(Ordering::Acquire) {
+                    return Err(LocalError::Cancelled(id));
+                }
+                let deadline = record.opening_boundary(state.node_deadline);
+                if now >= deadline {
+                    return Err(LocalError::Deadline(id));
+                }
+                let scope_deadline = (now + OPEN_DEADLINE).min(deadline);
+                Ok(StoreScope::new(
+                    Arc::clone(&self.inner),
+                    id,
+                    Arc::clone(&self.inner.gate),
+                    record.cancellation.clone(),
+                    Arc::clone(&record.live),
+                    scope_deadline,
+                ))
+            }
+            Phase::Active => {
+                // Fresh proof and lease observation precede any new physical I/O.
+                let proof = self.inner.prove(id.assignment, now)?;
+                let state = self.inner.lock();
+                if !state.admission.is_open() {
+                    return Err(LocalError::Cancelled(id));
+                }
+                let record = state.record(id).ok_or(LocalError::UnknownOperation)?;
+                if record.phase != Phase::Active
+                    || !record.live.load(Ordering::Acquire)
+                    || record.cancellation.is_cancelled()
+                {
+                    return Err(LocalError::Cancelled(id));
+                }
+                let mut deadline = (now + OPEN_DEADLINE).min(proof.lease_until);
+                if let Some(node_deadline) = state.node_deadline {
+                    deadline = deadline.min(node_deadline);
+                }
+                if now >= deadline {
+                    return Err(LocalError::Deadline(id));
+                }
+                Ok(StoreScope::new(
+                    Arc::clone(&self.inner),
+                    id,
+                    Arc::clone(&self.inner.gate),
+                    record.cancellation.clone(),
+                    Arc::clone(&record.live),
+                    deadline,
+                ))
+            }
+            Phase::Queued | Phase::Retiring => Err(LocalError::Cancelled(id)),
         }
-        let deadline = record.effective_deadline(state.node_deadline);
-        if now >= deadline {
-            return Err(LocalError::Deadline(id));
-        }
-        let scope_deadline = (now + OPEN_DEADLINE).min(deadline);
-        Ok(StoreScope::new(
-            Arc::clone(&self.inner.gate),
-            record.cancellation.clone(),
-            Arc::clone(&record.live),
-            scope_deadline,
-        ))
     }
 
     /// Retain one model pin on an opening or active operation.
@@ -1445,7 +1951,10 @@ impl LocalOwner {
             if record.phase != Phase::Retiring
                 || !record.settled
                 || record.pins > 0
+                || record.calls_waiting > 0
+                || record.calls_active > 0
                 || record.cleanup_running
+                || record.uncertain
             {
                 return Err(LocalError::CleanupPending(id));
             }
@@ -1454,6 +1963,11 @@ impl LocalOwner {
     }
 
     /// Close new admission and begin the bounded graceful drain.
+    ///
+    /// Queued attempts are discarded and installation becomes impossible
+    /// immediately, but already admitted work and its issued scopes finish
+    /// during the grace interval. Cancellation is signalled only at the earlier
+    /// applicable opening deadline or the 30-second grace expiry.
     pub(crate) fn begin_drain(&self) -> DrainOutcome {
         self.close(Admission::Draining(Instant::now() + DRAIN_INTERVAL))
     }
@@ -1469,8 +1983,12 @@ impl LocalOwner {
         {
             let mut state = self.inner.lock();
             state.close_new(admission);
-            let mut report = ReconcileReport::default();
-            Self::collect_cancel_all(&mut state, &mut report);
+            if matches!(admission, Admission::Draining(_)) {
+                state.discard_all_queued();
+            } else {
+                let mut report = ReconcileReport::default();
+                Self::collect_cancel_all(&mut state, &mut report);
+            }
             for record in &state.records {
                 ids[count] = Some(record.id);
                 count += 1;
@@ -1479,13 +1997,16 @@ impl LocalOwner {
         for id in ids[..count].iter().flatten() {
             let _ = self.inner.drive_release(*id);
         }
+        // A drain needs the supervised timer to signal grace or opening expiry;
+        // shutdown already cancelled every owned timeline immediately.
+        OwnerInner::ensure_timer(&self.inner);
         let state = self.inner.lock();
-        if state.records.is_empty() && state.cleanup_pending.is_none() {
+        if state.records.is_empty() && state.quarantine().is_none() {
             DrainOutcome::Complete
         } else {
             DrainOutcome::Pending {
                 outstanding: u32::try_from(state.records.len()).unwrap_or(u32::MAX),
-                cleanup_pending: state.cleanup_pending.is_some(),
+                cleanup_pending: state.quarantine().is_some(),
             }
         }
     }
@@ -1508,8 +2029,23 @@ impl LocalOwner {
                 Err(_) => true,
                 Ok(snapshot) => self.inner.node_failure(snapshot, now).is_err(),
             };
+            let rolled = match (&observed, state.lifetime) {
+                (Ok(snapshot), Some(bound)) => snapshot
+                    .view()
+                    .nodes()
+                    .iter()
+                    .find(|node| node.profile().node_id() == self.inner.node)
+                    .and_then(|node| node.live_incarnation())
+                    .is_some_and(|live| live != bound),
+                _ => false,
+            };
             if node_lost {
                 report.proof_failed = observed.is_err();
+                report.admission_closed = state.close_new(Admission::Closed);
+                Self::collect_cancel_all(&mut state, &mut report);
+            } else if rolled {
+                // A coherent new incarnation closes this owner to new work and
+                // retires every record bound to the previous lifetime.
                 report.admission_closed = state.close_new(Admission::Closed);
                 Self::collect_cancel_all(&mut state, &mut report);
             } else if let Ok(snapshot) = &observed {
@@ -1517,27 +2053,34 @@ impl LocalOwner {
                 let mut discard = [None; MAX_LOCAL_RECORDS];
                 let mut discard_count = 0;
                 for record in &mut state.records {
-                    let desired = snapshot.desired().contains(&record.id.assignment)
-                        && OwnerInner::placement(snapshot.view(), record.id.assignment).is_some();
-                    let lease_ok = snapshot.lease().is_some_and(|lease| {
-                        lease.matches(record.id.assignment) && lease.is_fresh(now)
-                    });
+                    // One observed snapshot drives the same exact per-assignment
+                    // validator used at admission, dispatch and installation.
+                    let valid = self
+                        .inner
+                        .validate_assignment(snapshot, record.id.assignment, now)
+                        .is_ok();
                     if record.phase == Phase::Queued {
-                        if !desired || !lease_ok {
+                        if !valid {
                             discard[discard_count] = Some(record.id);
                             discard_count += 1;
                         }
                         continue;
                     }
-                    let expired = now >= record.effective_deadline(node_deadline);
-                    if expired || !desired || !lease_ok {
+                    let expired = record.deadline_reached(node_deadline, now);
+                    // A timer may already have retired an overdue opening and
+                    // recorded its deadline outcome without reconcile observing
+                    // it; report that deadline exactly once.
+                    let unreported_deadline = record.outcome == Some(OperationOutcome::Deadline)
+                        && !record.deadline_reported;
+                    if (expired || unreported_deadline) && !record.deadline_reported {
+                        report.deadlines = report.deadlines.saturating_add(1);
+                        record.deadline_reported = true;
+                    }
+                    if expired || !valid {
                         let already =
                             record.phase == Phase::Retiring && !record.live.load(Ordering::Acquire);
                         if !already {
                             report.cancelled = report.cancelled.saturating_add(1);
-                        }
-                        if expired && record.outcome != Some(OperationOutcome::Deadline) {
-                            report.deadlines = report.deadlines.saturating_add(1);
                         }
                         record.retire();
                         record.outcome.get_or_insert(if expired {
@@ -1564,7 +2107,7 @@ impl LocalOwner {
             report.released =
                 u32::try_from(state.released.saturating_sub(before_released)).unwrap_or(u32::MAX);
             report.pending = u32::try_from(state.records.len()).unwrap_or(u32::MAX);
-            report.cleanup_pending = state.cleanup_pending.is_some();
+            report.cleanup_pending = state.quarantine().is_some();
         }
         report
     }
@@ -1595,12 +2138,29 @@ impl LocalOwner {
 
     /// Await the actual settlement of one supervised task.
     ///
+    /// The waiter is registered with the notification *before* the settlement
+    /// state is inspected, so a settlement between the check and the await can
+    /// never be lost.
+    ///
     /// # Errors
     ///
     /// Returns [`LocalError::UnknownOperation`] when no record exists.
     pub(crate) async fn wait_settled(&self, id: LocalOperationId) -> Result<(), LocalError> {
+        self.wait_settled_with(id, || {}).await
+    }
+
+    async fn wait_settled_with<F: FnOnce()>(
+        &self,
+        id: LocalOperationId,
+        before_await: F,
+    ) -> Result<(), LocalError> {
+        let mut before_await = Some(before_await);
         loop {
             let notified = self.inner.settled.notified();
+            tokio::pin!(notified);
+            // Register the waiter before inspecting state. `notify_waiters`
+            // from `settle` can therefore never be missed.
+            notified.as_mut().enable();
             {
                 let state = self.inner.lock();
                 match state.record(id) {
@@ -1611,8 +2171,21 @@ impl LocalOwner {
                     Some(_) => {}
                 }
             }
+            if let Some(hook) = before_await.take() {
+                hook();
+            }
             notified.await;
         }
+    }
+
+    /// Test-only deterministic check/notify interleaving hook.
+    #[cfg(test)]
+    pub(crate) async fn wait_settled_hooked(
+        &self,
+        id: LocalOperationId,
+        hook: impl FnOnce(),
+    ) -> Result<(), LocalError> {
+        self.wait_settled_with(id, hook).await
     }
 
     /// Inject a generation value for the overflow negative control.

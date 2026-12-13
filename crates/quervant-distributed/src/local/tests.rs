@@ -19,6 +19,7 @@ use quervant_objectstore::{
 };
 use tokio::sync::{Semaphore, oneshot};
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use crate::catalog::{CatalogVersion, ClusterId, IndexId, RoutingTopology, SchemaVersion};
 use crate::control::{
@@ -404,6 +405,105 @@ impl ParkedTask {
         self.started.await.expect("task started");
         (id, self.release, self.log)
     }
+}
+
+/// One parked opening body that exposes the exact scope it observed.
+struct ProbeTask {
+    work: OpenWork,
+    started: oneshot::Receiver<(LocalOperationId, CancellationToken)>,
+    release: oneshot::Sender<()>,
+    log: Arc<TaskLog>,
+}
+
+fn probe_work(log: &Arc<TaskLog>, outcome: OpenOutcome) -> ProbeTask {
+    let (started_tx, started) = oneshot::channel();
+    let (release, release_rx) = oneshot::channel();
+    let body_log = Arc::clone(log);
+    let work = OpenWork::new(
+        Box::new(move |scope| {
+            let observed = (scope.id(), scope.cancellation().clone());
+            Box::pin(async move {
+                body_log.started.fetch_add(1, Ordering::SeqCst);
+                let _ = started_tx.send(observed);
+                let _ = release_rx.await;
+                outcome
+            })
+        }),
+        cleanup_runner(log),
+    );
+    ProbeTask {
+        work,
+        started,
+        release,
+        log: Arc::clone(log),
+    }
+}
+
+impl ProbeTask {
+    async fn start(
+        self,
+        owner: &LocalOwner,
+    ) -> (
+        LocalOperationId,
+        CancellationToken,
+        oneshot::Sender<()>,
+        Arc<TaskLog>,
+    ) {
+        let id = owner
+            .dispatch_next(self.work)
+            .expect("probed dispatch admitted")
+            .expect("queued operation present");
+        let (observed_id, token) = self.started.await.expect("task started");
+        assert_eq!(observed_id, id);
+        (id, token, self.release, self.log)
+    }
+}
+
+fn reincarnate(assignment: Assignment, incarnation: Incarnation) -> Assignment {
+    Assignment::new(
+        assignment.shard(),
+        assignment.role(),
+        assignment.node_id(),
+        incarnation,
+        assignment.assignment_revision(),
+    )
+    .unwrap()
+}
+
+/// Advertise a new live/durable incarnation while deliberately leaving the old
+/// desired assignments and old lease in place.
+fn advertise_incarnation(world: &World, incarnation: Incarnation) {
+    let mut view = (*world.view).clone();
+    view.nodes = vec![live_node(world.profile, incarnation)];
+    world.proof.set_view(Arc::new(view));
+}
+
+/// Produce one coherent rollover: live membership, desired assignments and the
+/// local lease all move to the new incarnation.
+fn rollover_incarnation(world: &World, incarnation: Incarnation) {
+    let mut view = (*world.view).clone();
+    view.nodes = vec![live_node(world.profile, incarnation)];
+    let mut desired = Vec::new();
+    for index in &mut view.managed {
+        for shard in &mut index.shards {
+            for reader in &mut shard.readers {
+                reader.assignment = reincarnate(reader.assignment, incarnation);
+                desired.push(reader.assignment);
+            }
+            shard.writer = shard.writer.map(|writer| {
+                let writer = reincarnate(writer, incarnation);
+                desired.push(writer);
+                writer
+            });
+        }
+    }
+    world.proof.set_view(Arc::new(view));
+    world.proof.set_desired(desired);
+    world.proof.set_lease(Some(LocalLeaseProof::fixture(
+        world.node,
+        incarnation,
+        Instant::now() + Duration::from_secs(3600),
+    )));
 }
 
 /// Dispatch one immediate body and await its actual settlement.
@@ -1131,11 +1231,12 @@ async fn t05_cancellation_pins_deadline_and_cleanup_release_once() {
     assert_eq!(log.cleanups.load(Ordering::SeqCst), 0);
     assert_eq!(owner.snapshot().held.memory_mib(), 1024);
 
-    // A same-identity replay while the old handle is retained is coalesced:
-    // no replacement generation, task or charge can start.
+    // A same-identity replay while the old handle is retained is not an
+    // eligible duplicate: the retained retiring record returns its typed
+    // cancellation without allocating a new generation.
     assert_eq!(
-        owner.admit_operation(world.reader).unwrap(),
-        AdmitOutcome::Coalesced(id)
+        owner.admit_operation(world.reader).unwrap_err(),
+        LocalError::Cancelled(id)
     );
 
     // Cleanup retry cannot bypass an unsettled task or a retained pin.
@@ -1405,6 +1506,10 @@ struct RecordingStore {
     active: AtomicU32,
     peak: AtomicU32,
     get_bytes: AtomicU64,
+    get_entries: AtomicU32,
+    put_entries: AtomicU32,
+    head_entries: AtomicU32,
+    delete_entries: AtomicU32,
     fail_next: AtomicBool,
     gate: Option<Arc<Semaphore>>,
 }
@@ -1425,6 +1530,10 @@ impl RecordingStore {
             active: AtomicU32::new(0),
             peak: AtomicU32::new(0),
             get_bytes: AtomicU64::new(0),
+            get_entries: AtomicU32::new(0),
+            put_entries: AtomicU32::new(0),
+            head_entries: AtomicU32::new(0),
+            delete_entries: AtomicU32::new(0),
             fail_next: AtomicBool::new(false),
             gate: None,
         })
@@ -1437,6 +1546,10 @@ impl RecordingStore {
             active: AtomicU32::new(0),
             peak: AtomicU32::new(0),
             get_bytes: AtomicU64::new(0),
+            get_entries: AtomicU32::new(0),
+            put_entries: AtomicU32::new(0),
+            head_entries: AtomicU32::new(0),
+            delete_entries: AtomicU32::new(0),
             fail_next: AtomicBool::new(false),
             gate: Some(Arc::new(Semaphore::new(0))),
         })
@@ -1447,6 +1560,15 @@ impl RecordingStore {
         self.peak.fetch_max(active, Ordering::SeqCst);
         self.entered.fetch_add(1, Ordering::SeqCst);
         InFlight(self)
+    }
+
+    fn entry(&self, method: CallMethod) -> u32 {
+        match method {
+            CallMethod::Put => self.put_entries.load(Ordering::SeqCst),
+            CallMethod::Get => self.get_entries.load(Ordering::SeqCst),
+            CallMethod::Head => self.head_entries.load(Ordering::SeqCst),
+            CallMethod::Delete => self.delete_entries.load(Ordering::SeqCst),
+        }
     }
 
     async fn park(&self) {
@@ -1509,6 +1631,7 @@ impl ObjectStore for RecordingStore {
         _precondition: PutPrecondition,
         _limits: &TransferLimits,
     ) -> Result<PutOutcome, ObjectStoreError> {
+        self.put_entries.fetch_add(1, Ordering::SeqCst);
         let _guard = self.enter();
         self.park().await;
         self.maybe_fail()?;
@@ -1521,6 +1644,7 @@ impl ObjectStore for RecordingStore {
         _range: Option<ByteRange>,
         limits: &TransferLimits,
     ) -> Result<Vec<u8>, ObjectStoreError> {
+        self.get_entries.fetch_add(1, Ordering::SeqCst);
         let _guard = self.enter();
         self.park().await;
         self.get_bytes.fetch_add(limits.max_bytes, Ordering::SeqCst);
@@ -1529,6 +1653,7 @@ impl ObjectStore for RecordingStore {
     }
 
     async fn head(&self, key: &ObjectKey) -> Result<ObjectMetadata, ObjectStoreError> {
+        self.head_entries.fetch_add(1, Ordering::SeqCst);
         let _guard = self.enter();
         self.park().await;
         self.maybe_fail()?;
@@ -1540,6 +1665,7 @@ impl ObjectStore for RecordingStore {
     }
 
     async fn delete(&self, _key: &ObjectKey) -> Result<(), ObjectStoreError> {
+        self.delete_entries.fetch_add(1, Ordering::SeqCst);
         let _guard = self.enter();
         self.park().await;
         self.maybe_fail()
@@ -1887,6 +2013,8 @@ async fn t07_get_budget_charges_before_dispatch_and_stays_bounded() {
     // An earlier applicable deadline ends a pre-dispatch wait with no dispatch.
     let gate = Arc::new(StoreGate::new(share(1, 8, 32)));
     let earlier = StoreScope::new(
+        Arc::clone(&owner.inner),
+        id,
         Arc::clone(&gate),
         CancellationToken::new(),
         Arc::new(AtomicBool::new(true)),
@@ -2073,6 +2201,7 @@ async fn t10_owner_boundaries_scope_accessors_and_close_paths() {
                     scope.is_cancelled(),
                     scope.deadline(),
                     scope.cancellation().is_cancelled(),
+                    scope.owner_alive(),
                 ));
                 OpenOutcome::Opened
             })
@@ -2080,11 +2209,12 @@ async fn t10_owner_boundaries_scope_accessors_and_close_paths() {
         cleanup_runner(&log),
     );
     let id = owner.dispatch_next(work).unwrap().unwrap();
-    let (scope_id, cancelled, deadline, token_cancelled) = observed.await.unwrap();
+    let (scope_id, cancelled, deadline, token_cancelled, owner_alive) = observed.await.unwrap();
     assert_eq!(scope_id, id);
     assert!(!cancelled);
     assert!(deadline > Instant::now());
     assert!(!token_cancelled);
+    assert!(owner_alive);
     owner.wait_settled(id).await.unwrap();
     assert!(format!("{owner:?}").contains("LocalOwner"));
     let pin = owner.pin(id).unwrap();
@@ -2095,10 +2225,23 @@ async fn t10_owner_boundaries_scope_accessors_and_close_paths() {
         Some(OperationOutcome::Installed)
     );
 
-    // An active operation whose applicable deadline has passed cannot open a
-    // new data-store scope.
+    // The active wait retained the history charges and the writer charge; the
+    // quarantine keeps every charge in place until verified cleanup.
+    assert_eq!(owner.snapshot().held.memory_mib(), 1024);
+
+    // The 120-second opening deadline never expires an installed handle. An
+    // active operation still reconciles healthy and obtains a newly bounded,
+    // freshly proven store scope.
     tokio::time::advance(OPEN_DEADLINE).await;
-    assert_eq!(owner.store_scope(id).unwrap_err(), LocalError::Deadline(id));
+    let report = owner.reconcile();
+    assert_eq!(report.cancelled, 0);
+    assert_eq!(report.deadlines, 0);
+    assert_eq!(owner.operation(id).unwrap().phase, Phase::Active);
+    let active_scope = owner.store_scope(id).unwrap();
+    let active_store = RecordingStore::new(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
+    let active_wrapped = active_scope.wrap(Arc::clone(&active_store));
+    assert!(active_wrapped.head(&key("t10/head")).await.is_ok());
+    assert_eq!(active_store.entered(), 1);
 
     // Drain with a retained pin is a typed pending outcome.
     match owner.begin_drain() {
@@ -2122,7 +2265,10 @@ async fn t10_owner_boundaries_scope_accessors_and_close_paths() {
         LocalError::AdmissionClosed
     );
     drop(pin);
-    assert!(owner.operation(id).is_none());
+    // Drain does not cancel admitted work before grace expiry.
+    assert_eq!(owner.operation(id).unwrap().phase, Phase::Active);
+    tokio::time::advance(DRAIN_INTERVAL).await;
+    poll_until(|| owner.operation(id).is_none()).await;
     assert_eq!(owner.begin_drain(), DrainOutcome::Complete);
 
     // A failed open records its typed outcome and is cleaned once.
@@ -2350,4 +2496,816 @@ async fn t13_in_flight_cleanup_cannot_be_released_by_a_concurrent_retry() {
     assert!(owner.operation(reentrant_id).is_none());
     assert_eq!(owner.snapshot().released, 1);
     assert!(owner.operation(id).is_some());
+}
+
+// ---------------------------------------------------------------------------
+// N1 (review F1): exact assignment incarnation at every checked boundary.
+// ---------------------------------------------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn n01_incarnation_rollover_refuses_the_old_assignment_everywhere() {
+    let world = world();
+
+    // A coherent new live/durable incarnation with the old desired assignment
+    // and old (still fresh) lease is not admissible.
+    advertise_incarnation(&world, inc(2));
+    let owner = world.owner();
+    assert_eq!(
+        owner.admit_operation(world.reader).unwrap_err(),
+        LocalError::Unproven(ProofFailure::IncarnationChanged)
+    );
+    let snapshot = owner.snapshot();
+    assert_eq!(snapshot.records, 0);
+    assert_eq!(snapshot.queued, 0);
+    assert_eq!(snapshot.tasks_started, 0);
+    assert_eq!(snapshot.charge_scans, 0);
+
+    // Positive control: restoring only the disputed membership identity admits.
+    advertise_incarnation(&world, inc(1));
+    let queued = admitted(&owner, world.reader);
+    owner.cancel(queued).unwrap();
+    assert_idle(&owner);
+
+    // The same stale identity is refused at queued dispatch and the queued
+    // attempt is discarded without a task or charge scan.
+    admitted(&owner, world.reader);
+    advertise_incarnation(&world, inc(2));
+    let dispatch_log = Arc::new(TaskLog::default());
+    assert_eq!(
+        owner
+            .dispatch_next(immediate_work(&dispatch_log, OpenOutcome::Opened))
+            .unwrap_err(),
+        LocalError::Unproven(ProofFailure::IncarnationChanged)
+    );
+    let snapshot = owner.snapshot();
+    assert_eq!(snapshot.records, 0);
+    assert_eq!(snapshot.tasks_started, 0);
+    assert_eq!(snapshot.charge_scans, 0);
+    assert_eq!(dispatch_log.started.load(Ordering::SeqCst), 0);
+
+    // A parked opening cannot install after the coherent rollover, and its
+    // charge remains until verified cleanup.
+    advertise_incarnation(&world, inc(1));
+    let install_log = Arc::new(TaskLog::default());
+    let id = admitted(&owner, world.reader);
+    let parked = parked_work(&install_log, OpenOutcome::Opened);
+    let (opening, release, _) = parked.start(&owner).await;
+    assert_eq!(opening, id);
+    let pin = owner.pin(id).unwrap();
+    advertise_incarnation(&world, inc(2));
+    release.send(()).unwrap();
+    owner.wait_settled(id).await.unwrap();
+    let rejected = owner.operation(id).unwrap();
+    assert_eq!(rejected.phase, Phase::Retiring);
+    assert_eq!(rejected.outcome, Some(OperationOutcome::ProofRejected));
+    assert_eq!(install_log.cleanups.load(Ordering::SeqCst), 0);
+    assert_eq!(owner.snapshot().held.memory_mib(), 1024);
+    drop(pin);
+    assert!(owner.operation(id).is_none());
+    assert_eq!(install_log.cleanups.load(Ordering::SeqCst), 1);
+    assert_eq!(owner.snapshot().released, 1);
+
+    // Reconciliation observes one snapshot, retires the old active record and
+    // closes this owner's lifetime.
+    advertise_incarnation(&world, inc(1));
+    admitted(&owner, world.reader);
+    let reconcile_log = Arc::new(TaskLog::default());
+    let active = run_immediate(&owner, &reconcile_log, OpenOutcome::Opened).await;
+    assert_eq!(owner.operation(active).unwrap().phase, Phase::Active);
+    let active_pin = owner.pin(active).unwrap();
+    advertise_incarnation(&world, inc(2));
+    let report = owner.reconcile();
+    assert!(report.admission_closed);
+    assert_eq!(report.cancelled, 1);
+    assert!(!report.cleanup_pending);
+    let retired = owner.operation(active).unwrap();
+    assert_eq!(retired.phase, Phase::Retiring);
+    assert_eq!(owner.snapshot().held.memory_mib(), 1024);
+    assert_eq!(reconcile_log.cleanups.load(Ordering::SeqCst), 0);
+    drop(active_pin);
+    assert!(owner.operation(active).is_none());
+    assert_eq!(reconcile_log.cleanups.load(Ordering::SeqCst), 1);
+
+    // A coherent rollover observed at a new admission closes the owner's
+    // lifetime immediately, retires the old records and requires a fresh owner.
+    let lifetime_world = self::world();
+    let lifetime_owner = lifetime_world.owner();
+    admitted(&lifetime_owner, lifetime_world.reader);
+    let lifetime_log = Arc::new(TaskLog::default());
+    let lifetime_active = run_immediate(&lifetime_owner, &lifetime_log, OpenOutcome::Opened).await;
+    let lifetime_pin = lifetime_owner.pin(lifetime_active).unwrap();
+    rollover_incarnation(&lifetime_world, inc(2));
+    let rolled_reader = reincarnate(lifetime_world.reader, inc(2));
+    assert_eq!(
+        lifetime_owner.admit_operation(rolled_reader).unwrap_err(),
+        LocalError::AdmissionClosed
+    );
+    let lifetime_state = lifetime_owner.operation(lifetime_active).unwrap();
+    assert_eq!(lifetime_state.phase, Phase::Retiring);
+    assert_eq!(lifetime_owner.snapshot().held.memory_mib(), 1024);
+    assert_eq!(lifetime_log.cleanups.load(Ordering::SeqCst), 0);
+    drop(lifetime_pin);
+    assert!(lifetime_owner.operation(lifetime_active).is_none());
+    assert_eq!(lifetime_log.cleanups.load(Ordering::SeqCst), 1);
+    let after_rollover = lifetime_world.owner();
+    match after_rollover.admit_operation(rolled_reader).unwrap() {
+        AdmitOutcome::Admitted(fresh) => assert_eq!(fresh.generation(), 1),
+        AdmitOutcome::Coalesced(_) => panic!("fresh owner must allocate the first generation"),
+    }
+
+    // This owner lifetime is closed: the new incarnation requires a fresh owner.
+    rollover_incarnation(&world, inc(2));
+    let new_reader = reincarnate(world.reader, inc(2));
+    assert_eq!(
+        owner.admit_operation(new_reader).unwrap_err(),
+        LocalError::AdmissionClosed
+    );
+    let fresh_owner = world.owner();
+    match fresh_owner.admit_operation(new_reader).unwrap() {
+        AdmitOutcome::Admitted(fresh) => assert_eq!(fresh.generation(), 1),
+        AdmitOutcome::Coalesced(_) => panic!("fresh owner must allocate the first generation"),
+    }
+    assert_eq!(fresh_owner.snapshot().queued, 1);
+}
+
+// ---------------------------------------------------------------------------
+// N2 (review F8): replay is validated before it can coalesce.
+// ---------------------------------------------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn n02_replay_requires_open_admission_and_an_eligible_record() {
+    let world = world();
+
+    // An eligible active duplicate coalesces with zero new generation, task or
+    // charge scan.
+    let owner = world.owner();
+    admitted(&owner, world.reader);
+    let log = Arc::new(TaskLog::default());
+    let active = run_immediate(&owner, &log, OpenOutcome::Opened).await;
+    let before = owner.snapshot();
+    assert_eq!(
+        owner.admit_operation(world.reader).unwrap(),
+        AdmitOutcome::Coalesced(active)
+    );
+    let after = owner.snapshot();
+    assert_eq!(after.tasks_started, before.tasks_started);
+    assert_eq!(after.charge_scans, before.charge_scans);
+    assert_eq!(after.records, before.records);
+    assert_eq!(
+        owner.operation(active).unwrap().generation,
+        active.generation()
+    );
+
+    // A stale proof is a typed refusal even while the eligible record exists.
+    world.proof.set_desired(Vec::new());
+    assert_eq!(
+        owner.admit_operation(world.reader).unwrap_err(),
+        LocalError::Unproven(ProofFailure::NotDesired)
+    );
+    assert_eq!(owner.operation(active).unwrap().phase, Phase::Active);
+    world.proof.set_desired(vec![
+        world.reader,
+        world.reader_b,
+        world.reader_c,
+        world.reader_d,
+        world.writer,
+    ]);
+
+    // Closed admission wins over an otherwise eligible replay.
+    let draining = world.owner();
+    admitted(&draining, world.reader);
+    let drain_log = Arc::new(TaskLog::default());
+    let drain_id = run_immediate(&draining, &drain_log, OpenOutcome::Opened).await;
+    match draining.begin_drain() {
+        DrainOutcome::Pending { .. } => {}
+        DrainOutcome::Complete => panic!("active drain must remain pending"),
+    }
+    assert_eq!(
+        draining.admit_operation(world.reader).unwrap_err(),
+        LocalError::AdmissionClosed
+    );
+    assert_eq!(draining.operation(drain_id).unwrap().phase, Phase::Active);
+    assert!(draining.operation(drain_id).is_some());
+
+    // A retained retiring record returns Cancelled and never allocates a new
+    // generation.
+    let retiring = world.owner();
+    admitted(&retiring, world.reader);
+    let retiring_log = Arc::new(TaskLog::default());
+    let parked = parked_work(&retiring_log, OpenOutcome::Opened);
+    let (retiring_id, release, _) = parked.start(&retiring).await;
+    retiring.cancel(retiring_id).unwrap();
+    assert_eq!(
+        retiring.admit_operation(world.reader).unwrap_err(),
+        LocalError::Cancelled(retiring_id)
+    );
+    release.send(()).unwrap();
+    retiring.wait_settled(retiring_id).await.unwrap();
+    // The next admission after actual release is monotone.
+    let replacement = admitted(&retiring, world.reader);
+    assert_eq!(replacement.generation(), retiring_id.generation() + 1);
+
+    // Cleanup quarantine wins over replay and refuses the same record.
+    let failing = world.owner();
+    admitted(&failing, world.reader);
+    let failing_log = Arc::new(TaskLog::default());
+    let failing_id = run_immediate(&failing, &failing_log, OpenOutcome::Opened).await;
+    failing_log.fail_cleanup.store(true, Ordering::SeqCst);
+    assert_eq!(
+        failing.retire(failing_id).unwrap_err(),
+        LocalError::CleanupPending(failing_id)
+    );
+    assert_eq!(
+        failing.admit_operation(world.reader).unwrap_err(),
+        LocalError::CleanupPending(failing_id)
+    );
+    failing_log.fail_cleanup.store(false, Ordering::SeqCst);
+    failing.retry_cleanup(failing_id).unwrap();
+    let readmitted = admitted(&failing, world.reader);
+    assert_eq!(readmitted.generation(), failing_id.generation() + 1);
+}
+
+// ---------------------------------------------------------------------------
+// N3 (review F2): scoped calls own their operation lifetime.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CallMethod {
+    Put,
+    Get,
+    Head,
+    Delete,
+}
+
+async fn invoke(
+    store: &ScopedObjectStore<RecordingStore>,
+    method: CallMethod,
+) -> Result<(), ObjectStoreError> {
+    let limits = limits(0);
+    match method {
+        CallMethod::Put => store
+            .put(
+                &key("call/put"),
+                &ContentDescriptor::new(0, ContentDigest::sha256_v1(b"")),
+                b"",
+                PutPrecondition::IfAbsent,
+                &limits,
+            )
+            .await
+            .map(|_| ()),
+        CallMethod::Get => store.get(&key("call/get"), None, &limits).await.map(|_| ()),
+        CallMethod::Head => store.head(&key("call/head")).await.map(|_| ()),
+        CallMethod::Delete => store.delete(&key("call/delete")).await,
+    }
+}
+
+#[tokio::test]
+async fn n03_each_scoped_call_retains_its_operation_until_provider_settlement() {
+    for method in [
+        CallMethod::Put,
+        CallMethod::Get,
+        CallMethod::Head,
+        CallMethod::Delete,
+    ] {
+        let world = world();
+        let owner = world.owner();
+        admitted(&owner, world.reader);
+        let log = Arc::new(TaskLog::default());
+        let id = run_immediate(&owner, &log, OpenOutcome::Opened).await;
+        let scope = owner.store_scope(id).unwrap();
+        let inner = RecordingStore::parked(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
+        let wrapped = Arc::new(scope.wrap(Arc::clone(&inner)));
+        let call = tokio::spawn({
+            let wrapped = Arc::clone(&wrapped);
+            async move { invoke(&wrapped, method).await }
+        });
+        poll_until(|| inner.entry(method) == 1).await;
+        assert_eq!(owner.operation(id).unwrap().calls_active, 1, "{method:?}");
+
+        // No model pin exists: the scoped call itself is the owned lifetime.
+        owner.cancel(id).unwrap();
+        let cancelled = owner.operation(id).unwrap();
+        assert_eq!(cancelled.phase, Phase::Retiring, "{method:?}");
+        assert_eq!(cancelled.calls_active, 1, "{method:?}");
+        assert_eq!(log.cleanups.load(Ordering::SeqCst), 0, "{method:?}");
+        assert_eq!(owner.snapshot().held.memory_mib(), 1024, "{method:?}");
+        assert_eq!(
+            owner.snapshot().tasks_started,
+            1,
+            "{method:?}: no replacement task starts while the call is unresolved"
+        );
+
+        // Actual provider settlement permits exactly one cleanup and release.
+        inner.release(1);
+        assert!(matches!(
+            call.await.unwrap(),
+            Err(ObjectStoreError::Cancelled)
+        ));
+        poll_until(|| owner.operation(id).is_none()).await;
+        assert_eq!(log.cleanups.load(Ordering::SeqCst), 1, "{method:?}");
+        assert_eq!(owner.snapshot().released, 1, "{method:?}");
+        assert!(matches!(
+            owner.admit_operation(world.reader_b),
+            Ok(AdmitOutcome::Admitted(_))
+        ));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn n03b_dropped_call_futures_fence_the_exact_lifetime() {
+    // Dropping before dispatch performs no provider call and no quarantine.
+    let wait_world = world_with(profile_both(4, 2, 2), share(1, 8, 32), policy_min(), 4);
+    let owner = wait_world.owner();
+    admitted(&owner, wait_world.reader);
+    let log = Arc::new(TaskLog::default());
+    let id = run_immediate(&owner, &log, OpenOutcome::Opened).await;
+    let scope = owner.store_scope(id).unwrap();
+    let inner = RecordingStore::parked(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
+    let wrapped = Arc::new(scope.wrap(Arc::clone(&inner)));
+    let waiting = tokio::spawn({
+        let wrapped = Arc::clone(&wrapped);
+        async move { wrapped.get(&key("drop/wait"), None, &limits(MIB)).await }
+    });
+    poll_until(|| owner.snapshot().predispatch_calls == 1).await;
+    assert_eq!(inner.entered(), 0);
+    waiting.abort();
+    let _ = waiting.await;
+    poll_until(|| owner.snapshot().predispatch_calls == 0).await;
+    assert_eq!(inner.entered(), 0, "no provider call before dispatch");
+    assert!(!owner.snapshot().cleanup_pending);
+    assert_eq!(owner.operation(id).unwrap().calls_waiting, 0);
+
+    // Dropping after dispatch retains the charge and provider capacity and
+    // quarantines admission without claiming settlement.
+    let dropped_world = world_with(profile_both(4, 2, 2), share(128, 1, 32), policy_min(), 4);
+    let dropped_owner = dropped_world.owner();
+    admitted(&dropped_owner, dropped_world.reader);
+    let dropped_log = Arc::new(TaskLog::default());
+    let dropped_id = run_immediate(&dropped_owner, &dropped_log, OpenOutcome::Opened).await;
+    let dropped_scope = dropped_owner.store_scope(dropped_id).unwrap();
+    let dropped_inner = RecordingStore::parked(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
+    let dropped_wrapped = Arc::new(dropped_scope.wrap(Arc::clone(&dropped_inner)));
+    let dispatched = tokio::spawn({
+        let wrapped = Arc::clone(&dropped_wrapped);
+        async move { wrapped.head(&key("drop/dispatched")).await }
+    });
+    poll_until(|| dropped_inner.entry(CallMethod::Head) == 1).await;
+    assert_eq!(dropped_owner.available_provider_calls(), 0);
+    dispatched.abort();
+    let _ = dispatched.await;
+    poll_until(|| dropped_owner.operation(dropped_id).unwrap().uncertain).await;
+    let quarantined = dropped_owner.snapshot();
+    assert!(quarantined.cleanup_pending);
+    assert_eq!(quarantined.held.memory_mib(), 1024);
+    assert_eq!(dropped_log.cleanups.load(Ordering::SeqCst), 0);
+    // The forgotten permit is never donated to another call.
+    assert_eq!(dropped_owner.available_provider_calls(), 0);
+    assert_eq!(
+        dropped_owner
+            .admit_operation(dropped_world.reader_b)
+            .unwrap_err(),
+        LocalError::CleanupPending(dropped_id)
+    );
+    assert_eq!(
+        dropped_owner.cancel(dropped_id).unwrap_err(),
+        LocalError::CleanupPending(dropped_id)
+    );
+    assert_eq!(
+        dropped_owner.retry_cleanup(dropped_id).unwrap_err(),
+        LocalError::CleanupPending(dropped_id)
+    );
+    assert_eq!(dropped_log.cleanups.load(Ordering::SeqCst), 0);
+
+    // A surviving scope cannot dispatch after the supervisor is dropped.
+    let owner_drop_world = world();
+    let owner_drop = owner_drop_world.owner();
+    admitted(&owner_drop, owner_drop_world.reader);
+    let owner_drop_log = Arc::new(TaskLog::default());
+    let owner_drop_id = run_immediate(&owner_drop, &owner_drop_log, OpenOutcome::Opened).await;
+    let surviving_scope = owner_drop.store_scope(owner_drop_id).unwrap();
+    let after_drop_store = RecordingStore::new(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
+    let surviving = Arc::new(surviving_scope.wrap(Arc::clone(&after_drop_store)));
+    drop(owner_drop);
+    assert!(matches!(
+        surviving.head(&key("drop/owner")).await,
+        Err(ObjectStoreError::Cancelled)
+    ));
+    assert_eq!(after_drop_store.entered(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// N4 (review F3/F4): phase deadlines and graceful drain.
+// ---------------------------------------------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn n04_phase_deadlines_and_graceful_drain_are_independent() {
+    // An overdue opening is cancelled by the owned timer without reconcile and
+    // stays charged until actual settlement.
+    let timer_world = world();
+    let timer_owner = timer_world.owner();
+    admitted(&timer_owner, timer_world.reader);
+    let timer_log = Arc::new(TaskLog::default());
+    let probe = probe_work(&timer_log, OpenOutcome::Opened);
+    let (timer_id, token, timer_release, _) = probe.start(&timer_owner).await;
+    tokio::time::advance(OPEN_DEADLINE).await;
+    poll_until(|| token.is_cancelled()).await;
+    let overdue = timer_owner.operation(timer_id).unwrap();
+    assert_eq!(overdue.phase, Phase::Retiring);
+    assert_eq!(overdue.outcome, Some(OperationOutcome::Deadline));
+    assert_eq!(timer_owner.snapshot().held.memory_mib(), 1024);
+    assert_eq!(timer_log.cleanups.load(Ordering::SeqCst), 0);
+    timer_release.send(()).unwrap();
+    timer_owner.wait_settled(timer_id).await.unwrap();
+    assert!(timer_owner.operation(timer_id).is_none());
+    assert_eq!(timer_log.cleanups.load(Ordering::SeqCst), 1);
+
+    // An installed handle survives the opening deadline and obtains a freshly
+    // proven, bounded scope.
+    let active_world = world();
+    let active_owner = active_world.owner();
+    admitted(&active_owner, active_world.reader);
+    let active_log = Arc::new(TaskLog::default());
+    let active_id = run_immediate(&active_owner, &active_log, OpenOutcome::Opened).await;
+    tokio::time::advance(OPEN_DEADLINE + Duration::from_secs(1)).await;
+    let report = active_owner.reconcile();
+    assert_eq!(report.cancelled, 0);
+    assert_eq!(report.deadlines, 0);
+    assert_eq!(
+        active_owner.operation(active_id).unwrap().phase,
+        Phase::Active
+    );
+    let active_scope = active_owner.store_scope(active_id).unwrap();
+    let active_store = RecordingStore::new(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
+    let active_wrapped = active_scope.wrap(Arc::clone(&active_store));
+    assert!(active_wrapped.head(&key("n4/head")).await.is_ok());
+    assert_eq!(active_store.entered(), 1);
+
+    // Drain keeps admitted work running until grace expiry; entry and new active
+    // scopes are closed immediately.
+    let drain_world = world();
+    let drain_owner = drain_world.owner();
+    admitted(&drain_owner, drain_world.reader);
+    let drain_log = Arc::new(TaskLog::default());
+    let drain_id = run_immediate(&drain_owner, &drain_log, OpenOutcome::Opened).await;
+    let drain_pin = drain_owner.pin(drain_id).unwrap();
+    let issued_before = drain_owner.store_scope(drain_id).unwrap();
+    match drain_owner.begin_drain() {
+        DrainOutcome::Pending { outstanding, .. } => assert_eq!(outstanding, 1),
+        DrainOutcome::Complete => panic!("active drain must remain pending"),
+    }
+    assert_eq!(
+        drain_owner
+            .admit_operation(drain_world.reader_b)
+            .unwrap_err(),
+        LocalError::AdmissionClosed
+    );
+    assert_eq!(
+        drain_owner
+            .dispatch_next(immediate_work(&drain_log, OpenOutcome::Opened))
+            .unwrap_err(),
+        LocalError::AdmissionClosed
+    );
+    assert_eq!(
+        drain_owner.store_scope(drain_id).unwrap_err(),
+        LocalError::Cancelled(drain_id)
+    );
+    tokio::time::advance(DRAIN_INTERVAL - Duration::from_millis(1)).await;
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        drain_owner.operation(drain_id).unwrap().phase,
+        Phase::Active
+    );
+    assert_eq!(drain_log.cleanups.load(Ordering::SeqCst), 0);
+    assert_eq!(drain_owner.snapshot().held.memory_mib(), 1024);
+    // A scope issued before the drain remains usable during grace.
+    let during_grace = RecordingStore::new(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
+    let during_wrapped = issued_before.wrap(Arc::clone(&during_grace));
+    assert!(during_wrapped.delete(&key("n4/during")).await.is_ok());
+    assert_eq!(during_grace.entered(), 1);
+    tokio::time::advance(Duration::from_millis(1)).await;
+    poll_until(|| drain_owner.operation(drain_id).unwrap().phase == Phase::Retiring).await;
+    assert_eq!(drain_owner.operation(drain_id).unwrap().pins, 1);
+    assert_eq!(drain_owner.snapshot().held.memory_mib(), 1024);
+    assert_eq!(drain_log.cleanups.load(Ordering::SeqCst), 0);
+    drop(drain_pin);
+    assert!(drain_owner.operation(drain_id).is_none());
+    assert_eq!(drain_log.cleanups.load(Ordering::SeqCst), 1);
+
+    // Repeated drain never extends grace; shutdown still cancels immediately.
+    let repeat_world = world();
+    let repeat_owner = repeat_world.owner();
+    admitted(&repeat_owner, repeat_world.reader);
+    let repeat_log = Arc::new(TaskLog::default());
+    let repeat_id = run_immediate(&repeat_owner, &repeat_log, OpenOutcome::Opened).await;
+    let repeat_pin = repeat_owner.pin(repeat_id).unwrap();
+    let _ = repeat_owner.begin_drain();
+    tokio::time::advance(Duration::from_secs(20)).await;
+    let _ = repeat_owner.begin_drain();
+    tokio::time::advance(Duration::from_millis(9_999)).await;
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        repeat_owner.operation(repeat_id).unwrap().phase,
+        Phase::Active
+    );
+    tokio::time::advance(Duration::from_millis(1)).await;
+    poll_until(|| repeat_owner.operation(repeat_id).unwrap().phase == Phase::Retiring).await;
+    let _ = repeat_owner.shutdown();
+    assert_eq!(
+        repeat_owner.operation(repeat_id).unwrap().phase,
+        Phase::Retiring
+    );
+    assert_eq!(repeat_owner.snapshot().held.memory_mib(), 1024);
+    drop(repeat_pin);
+    assert!(repeat_owner.operation(repeat_id).is_none());
+
+    // An opening deadline earlier than the drain grace wins the timer race.
+    let early_world = self::world();
+    let early_owner = early_world.owner();
+    admitted(&early_owner, early_world.reader);
+    let early_log = Arc::new(TaskLog::default());
+    let early_probe = probe_work(&early_log, OpenOutcome::Opened);
+    let (early_id, early_token, early_release, _) = early_probe.start(&early_owner).await;
+    tokio::time::advance(OPEN_DEADLINE - DRAIN_INTERVAL).await;
+    let _ = early_owner.begin_drain();
+    // Grace would expire 30 seconds from now; the opening deadline is earlier.
+    tokio::time::advance(DRAIN_INTERVAL - Duration::from_millis(1)).await;
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!early_token.is_cancelled());
+    assert_eq!(
+        early_owner.operation(early_id).unwrap().phase,
+        Phase::Opening
+    );
+    tokio::time::advance(Duration::from_millis(1)).await;
+    poll_until(|| early_token.is_cancelled()).await;
+    let early_state = early_owner.operation(early_id).unwrap();
+    assert_eq!(early_state.phase, Phase::Retiring);
+    assert_eq!(early_state.outcome, Some(OperationOutcome::Deadline));
+    assert_eq!(early_owner.snapshot().held.memory_mib(), 1024);
+    early_release.send(()).unwrap();
+    early_owner.wait_settled(early_id).await.unwrap();
+    assert!(early_owner.operation(early_id).is_none());
+
+    // An opening that has not settled cannot install after drain began.
+    let install_world = world();
+    let install_owner = install_world.owner();
+    admitted(&install_owner, install_world.reader);
+    let install_log = Arc::new(TaskLog::default());
+    let install_parked = parked_work(&install_log, OpenOutcome::Opened);
+    let (install_id, install_release, _) = install_parked.start(&install_owner).await;
+    let install_pin = install_owner.pin(install_id).unwrap();
+    let _ = install_owner.begin_drain();
+    install_release.send(()).unwrap();
+    install_owner.wait_settled(install_id).await.unwrap();
+    let install_state = install_owner.operation(install_id).unwrap();
+    assert_eq!(install_state.phase, Phase::Retiring);
+    assert_ne!(install_state.outcome, Some(OperationOutcome::Installed));
+    assert_eq!(install_owner.snapshot().held.memory_mib(), 1024);
+    drop(install_pin);
+    assert!(install_owner.operation(install_id).is_none());
+}
+
+// ---------------------------------------------------------------------------
+// N5 (review F5): settlement notification cannot be lost.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn n05_settlement_notification_is_registered_before_the_state_check() {
+    let world = world();
+
+    // Already-settled control.
+    let settled_owner = world.owner();
+    admitted(&settled_owner, world.reader);
+    let settled_log = Arc::new(TaskLog::default());
+    let settled = run_immediate(&settled_owner, &settled_log, OpenOutcome::Opened).await;
+    settled_owner.wait_settled(settled).await.unwrap();
+
+    // Forced interleaving: settlement happens after the waiter checked the
+    // unsettled record and before it awaits, which the pre-fix registration
+    // order would miss.
+    let hooked_owner = world.owner();
+    admitted(&hooked_owner, world.reader);
+    let hooked_log = Arc::new(TaskLog::default());
+    let hooked_parked = parked_work(&hooked_log, OpenOutcome::Opened);
+    let (hooked_id, hooked_release, _) = hooked_parked.start(&hooked_owner).await;
+    let owner_ref = &hooked_owner;
+    hooked_owner
+        .wait_settled_hooked(hooked_id, move || {
+            owner_ref.settle_for_test(hooked_id, OpenOutcome::Opened);
+        })
+        .await
+        .unwrap();
+    assert!(hooked_owner.operation(hooked_id).unwrap().settled);
+    hooked_release.send(()).unwrap();
+
+    // Ordinary pending waiter control.
+    let pending_owner = world.owner();
+    admitted(&pending_owner, world.reader);
+    let pending_log = Arc::new(TaskLog::default());
+    let pending_parked = parked_work(&pending_log, OpenOutcome::Opened);
+    let (pending_id, pending_release, _) = pending_parked.start(&pending_owner).await;
+    let waiter = tokio::spawn({
+        let owner = Arc::new(pending_owner);
+        async move { owner.wait_settled(pending_id).await }
+    });
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    pending_release.send(()).unwrap();
+    waiter.await.unwrap().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// N6 (review F6): panics reach supervised settlement or typed quarantine.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn n06_opening_and_cleanup_unwinds_retain_owned_ownership() {
+    let world = world();
+
+    // Panic while constructing the opening body.
+    let construct_owner = world.owner();
+    admitted(&construct_owner, world.reader);
+    let construct_log = Arc::new(TaskLog::default());
+    let construct_work = OpenWork::new(
+        Box::new(|_scope| panic!("body construction panic")),
+        cleanup_runner(&construct_log),
+    );
+    let construct_id = construct_owner
+        .dispatch_next(construct_work)
+        .unwrap()
+        .unwrap();
+    let construct_pin = construct_owner.pin(construct_id).unwrap();
+    construct_owner.wait_settled(construct_id).await.unwrap();
+    let constructed = construct_owner.operation(construct_id).unwrap();
+    assert_eq!(constructed.phase, Phase::Retiring);
+    assert_eq!(constructed.outcome, Some(OperationOutcome::OpenFailed));
+    assert_eq!(construct_log.cleanups.load(Ordering::SeqCst), 0);
+    assert_eq!(construct_owner.snapshot().held.memory_mib(), 1024);
+    drop(construct_pin);
+    assert!(construct_owner.operation(construct_id).is_none());
+    assert_eq!(construct_log.cleanups.load(Ordering::SeqCst), 1);
+
+    // Panic while polling the opening future.
+    let poll_owner = world.owner();
+    admitted(&poll_owner, world.reader);
+    let poll_log = Arc::new(TaskLog::default());
+    let poll_work = OpenWork::new(
+        Box::new(|_scope| Box::pin(async { panic!("body polling panic") })),
+        cleanup_runner(&poll_log),
+    );
+    let poll_id = poll_owner.dispatch_next(poll_work).unwrap().unwrap();
+    let poll_pin = poll_owner.pin(poll_id).unwrap();
+    poll_owner.wait_settled(poll_id).await.unwrap();
+    let polled = poll_owner.operation(poll_id).unwrap();
+    assert_eq!(polled.phase, Phase::Retiring);
+    assert_eq!(polled.outcome, Some(OperationOutcome::OpenFailed));
+    drop(poll_pin);
+    assert!(poll_owner.operation(poll_id).is_none());
+    assert_eq!(poll_log.cleanups.load(Ordering::SeqCst), 1);
+
+    // A cleanup callback unwind is an uncertain partial action, not verified
+    // success. It retains the charge, blocks admission and refuses retry.
+    let panic_owner = world.owner();
+    admitted(&panic_owner, world.reader_b);
+    let other_log = Arc::new(TaskLog::default());
+    let other_id = run_immediate(&panic_owner, &other_log, OpenOutcome::Opened).await;
+    admitted(&panic_owner, world.reader);
+    let panic_work = OpenWork::new(
+        Box::new(|_scope| Box::pin(async { OpenOutcome::Opened })),
+        Box::new(|| panic!("cleanup panic")),
+    );
+    let panic_id = panic_owner.dispatch_next(panic_work).unwrap().unwrap();
+    panic_owner.wait_settled(panic_id).await.unwrap();
+    let queued = admitted(&panic_owner, world.writer);
+    assert_eq!(
+        panic_owner.retire(panic_id).unwrap_err(),
+        LocalError::CleanupPending(panic_id)
+    );
+    assert!(panic_owner.snapshot().cleanup_pending);
+    assert_eq!(panic_owner.snapshot().held.memory_mib(), 2048);
+    assert_eq!(
+        panic_owner.admit_operation(world.writer).unwrap_err(),
+        LocalError::CleanupPending(panic_id)
+    );
+    assert_eq!(
+        panic_owner.retry_cleanup(panic_id).unwrap_err(),
+        LocalError::CleanupPending(panic_id)
+    );
+    let guard_log = Arc::new(TaskLog::default());
+    // Admission is quarantined, so dispatch also refuses; no queued record is
+    // silently dropped and the unrelated operation keeps its own record.
+    assert_eq!(
+        panic_owner
+            .dispatch_next(immediate_work(&guard_log, OpenOutcome::Opened))
+            .unwrap_err(),
+        LocalError::CleanupPending(panic_id)
+    );
+    assert!(panic_owner.operation(panic_id).is_some());
+    assert!(panic_owner.operation(queued).is_some());
+    assert_eq!(
+        panic_owner.operation(other_id).unwrap().phase,
+        Phase::Active
+    );
+    panic_owner.cancel(other_id).unwrap();
+    assert!(panic_owner.operation(other_id).is_none());
+    assert_eq!(other_log.cleanups.load(Ordering::SeqCst), 1);
+}
+
+// ---------------------------------------------------------------------------
+// N7 (review F7): GET credit waits without occupying provider capacity.
+// ---------------------------------------------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn n07_get_credit_wait_does_not_hold_a_provider_permit() {
+    let world = world_with(profile_both(4, 2, 2), share(1, 1, 2), policy_min(), 4);
+    let owner = world.owner();
+    admitted(&owner, world.reader);
+    let log = Arc::new(TaskLog::default());
+    let id = run_immediate(&owner, &log, OpenOutcome::Opened).await;
+    let scope = owner.store_scope(id).unwrap();
+    let inner = RecordingStore::parked(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
+    let wrapped = Arc::new(scope.wrap(Arc::clone(&inner)));
+
+    // An empty bucket parks the GET on credit without any provider permit.
+    let get = tokio::spawn({
+        let wrapped = Arc::clone(&wrapped);
+        async move { wrapped.get(&key("n7/get"), None, &limits(MIB)).await }
+    });
+    poll_until(|| owner.snapshot().predispatch_calls == 1).await;
+    assert_eq!(inner.entry(CallMethod::Get), 0);
+    assert_eq!(owner.available_provider_calls(), 1);
+
+    // HEAD enters before any clock advance while GET still has zero entries.
+    let head = tokio::spawn({
+        let wrapped = Arc::clone(&wrapped);
+        async move { wrapped.head(&key("n7/head")).await }
+    });
+    poll_until(|| inner.entry(CallMethod::Head) == 1).await;
+    assert_eq!(inner.entry(CallMethod::Get), 0);
+    assert_eq!(inner.peak(), 1);
+
+    // Only enough credit for the GET, then the provider peak stays one.
+    tokio::time::advance(Duration::from_millis(999)).await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(inner.entry(CallMethod::Get), 0);
+    tokio::time::advance(Duration::from_millis(1)).await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    // HEAD still holds the single permit, so GET waits for capacity, not credit.
+    assert_eq!(inner.entry(CallMethod::Get), 0);
+    inner.release(1);
+    assert!(head.await.unwrap().is_ok());
+    poll_until(|| inner.entry(CallMethod::Get) == 1).await;
+    assert_eq!(inner.peak(), 1);
+    inner.release(1);
+    assert!(get.await.unwrap().is_ok());
+    assert_eq!(inner.get_bytes(), MIB);
+
+    // The predispatch waiter admission count is exactly the configured queue
+    // share; one more call is refused without a provider entry.
+    let bounded_world = world_with(profile_both(4, 2, 2), share(1, 8, 2), policy_min(), 4);
+    let bounded_owner = bounded_world.owner();
+    admitted(&bounded_owner, bounded_world.reader);
+    let bounded_log = Arc::new(TaskLog::default());
+    let bounded_id = run_immediate(&bounded_owner, &bounded_log, OpenOutcome::Opened).await;
+    let bounded_scope = bounded_owner.store_scope(bounded_id).unwrap();
+    let bounded_inner = RecordingStore::parked(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
+    let bounded = Arc::new(bounded_scope.wrap(Arc::clone(&bounded_inner)));
+    let first = tokio::spawn({
+        let bounded = Arc::clone(&bounded);
+        async move { bounded.get(&key("n7/first"), None, &limits(MIB)).await }
+    });
+    let second = tokio::spawn({
+        let bounded = Arc::clone(&bounded);
+        async move { bounded.get(&key("n7/second"), None, &limits(MIB)).await }
+    });
+    poll_until(|| bounded_owner.snapshot().predispatch_calls == 2).await;
+    match bounded.head(&key("n7/over")).await {
+        Err(ObjectStoreError::LimitExceeded { limit, requested }) => {
+            assert_eq!(limit, 2);
+            assert_eq!(requested, 3);
+        }
+        other => panic!("predispatch saturation was not refused: {other:?}"),
+    }
+    assert_eq!(bounded_inner.entry(CallMethod::Head), 0);
+    assert_eq!(bounded_inner.entered(), 0);
+    bounded_owner.cancel(bounded_id).unwrap();
+    assert!(matches!(
+        first.await.unwrap(),
+        Err(ObjectStoreError::Cancelled)
+    ));
+    assert!(matches!(
+        second.await.unwrap(),
+        Err(ObjectStoreError::Cancelled)
+    ));
+    assert_eq!(bounded_inner.entered(), 0);
 }
