@@ -865,7 +865,7 @@ impl<S: ObjectStore + 'static> LifecycleState<S> {
     }
 
     /// Record one admitted operation identity within the reader bound.
-    fn record_known(&mut self, entry: KnownReader, owner: &LocalOwner) {
+    fn record_known(&mut self, entry: KnownReader, owner: &LocalOwner) -> bool {
         if let Some(existing) = self
             .known
             .iter_mut()
@@ -873,17 +873,23 @@ impl<S: ObjectStore + 'static> LifecycleState<S> {
         {
             existing.assignment = entry.assignment;
             existing.target = entry.target;
-            return;
+            return true;
         }
         self.retain_live_first(owner);
-        if self.known.len() < MAX_READER_RECORDS {
-            self.known.push(entry);
-        } else {
-            // A newly admitted live identity always replaces a settled one or
-            // coalesces with an existing identity, because B2 retains at most
-            // MAX_READER_RECORDS reader operations. Never evict a live entry.
-            debug_assert!(false, "live reader history unexpectedly filled the bound");
+        if self.known.len() == MAX_READER_RECORDS {
+            let Some(position) = self
+                .known
+                .iter()
+                .position(|known| owner.operation(known.operation).is_none())
+            else {
+                // B2 normally refuses admission first. Keep this defensive
+                // path typed, and never evict a retained operation.
+                return false;
+            };
+            self.known.remove(position);
         }
+        self.known.push(entry);
+        true
     }
 }
 
@@ -1002,6 +1008,9 @@ pub(crate) struct TransitionProbes {
     /// Runs after stale-completion checks and before the final installed-cell
     /// publication acquires the transition guard.
     pub(crate) before_publication: Option<Box<dyn FnOnce() + Send>>,
+    /// Runs at either drain entry, before the transition mutex is acquired.
+    /// The argument directly reports whether that mutex was held at entry.
+    pub(crate) drain_entry: Option<Box<dyn FnOnce(bool) + Send>>,
 }
 
 impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
@@ -1212,6 +1221,21 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
             .take();
         if let Some(probe) = probe {
             probe();
+        }
+    }
+
+    /// Witness the actual drain method reaching the guarded boundary.
+    #[cfg(test)]
+    fn run_drain_entry_probe(&self) {
+        let contended = self.transition.try_lock().is_err();
+        let probe = self
+            .probes
+            .lock()
+            .expect("reader probe lock")
+            .drain_entry
+            .take();
+        if let Some(probe) = probe {
+            probe(contended);
         }
     }
 
@@ -1471,6 +1495,7 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
                 None => self.owner.admit_provisional_operation(assignment),
             }
             .map_err(ReaderError::from_local)?;
+            let newly_admitted = matches!(admitted, AdmitOutcome::Admitted(_));
             let operation = match admitted {
                 AdmitOutcome::Admitted(id) | AdmitOutcome::Coalesced(id) => id,
             };
@@ -1478,6 +1503,20 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
             self.run_after_admission_probe();
             {
                 let mut state = self.state.lock().expect("reader state lock");
+                if !state.record_known(
+                    KnownReader {
+                        assignment,
+                        operation,
+                        target: selected.as_ref().map(|binding| binding.target),
+                    },
+                    &self.owner,
+                ) {
+                    drop(state);
+                    if newly_admitted {
+                        let _ = self.owner.cancel(operation);
+                    }
+                    return Err(ReaderError::Capacity);
+                }
                 state
                     .pending
                     .retain(|pending| pending.assignment != assignment);
@@ -1486,14 +1525,6 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
                     operation,
                     cell: Arc::clone(&cell),
                 });
-                state.record_known(
-                    KnownReader {
-                        assignment,
-                        operation,
-                        target: selected.as_ref().map(|binding| binding.target),
-                    },
-                    &self.owner,
-                );
             }
             operation
         };
@@ -1713,6 +1744,8 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
     /// Drain tracking, local closure and B2 closure form one transition
     /// boundary, so no concurrently admitted operation can be omitted.
     pub(crate) fn begin_drain(&self) -> DrainOutcome {
+        #[cfg(test)]
+        self.run_drain_entry_probe();
         let outcome = {
             let _transition = self.transition.lock().expect("reader transition lock");
             self.state.lock().expect("reader state lock").draining = true;
@@ -1728,6 +1761,8 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
     /// As [`Self::begin_drain`], the tracking and both closures are one
     /// transition boundary.
     pub(crate) fn shutdown(&self) -> DrainOutcome {
+        #[cfg(test)]
+        self.run_drain_entry_probe();
         let outcome = {
             let _transition = self.transition.lock().expect("reader transition lock");
             self.state.lock().expect("reader state lock").draining = true;

@@ -990,34 +990,9 @@ async fn owner_wait_settled(world: &World, operation: super::LocalOperationId) {
 /// One deterministic witness of the admission/drain transition boundary.
 #[derive(Default)]
 struct TransitionWitness {
-    admitted: AtomicBool,
     queued_records: AtomicU64,
     charged_reader_slots: AtomicU64,
-    drain_attempted: AtomicBool,
-    drain_done: AtomicBool,
-    drain_completed_during_gap: AtomicBool,
-}
-
-/// Bounded observation of one interleaving flag.
-fn observe(flag: &AtomicBool, label: &str) {
-    for _ in 0..65_536 {
-        if flag.load(Ordering::SeqCst) {
-            return;
-        }
-        std::thread::yield_now();
-    }
-    panic!("{label} was not observed");
-}
-
-/// Bounded observation that returns whether the flag became visible.
-fn observed_within_bound(flag: &AtomicBool) -> bool {
-    for _ in 0..65_536 {
-        if flag.load(Ordering::SeqCst) {
-            return true;
-        }
-        std::thread::yield_now();
-    }
-    false
+    drain_entry_contended: AtomicBool,
 }
 
 /// Run one reconcile on a dedicated current-thread runtime inside a scope, so a
@@ -1794,6 +1769,22 @@ async fn reader_n5_workspace_cleanup_is_verified_and_retried_exactly() {
         ReaderObservation::Released
     );
 
+    // A new target cannot consume the quarantined predecessor's charge or
+    // erase its exact identity while workspace removal is unverified.
+    let third = prepare(&world.fake, &world.workspace, shard(0), &[("c", "gamma")]).await;
+    world.set_pointer(&successor_pointer(&world.pointer(0), &third, 0xb9));
+    let opens_before_refusal = world.lifecycle.core_opens();
+    assert_eq!(
+        world.lifecycle.reconcile(assignment(0)).await.unwrap_err(),
+        ReaderError::CleanupPending
+    );
+    assert_eq!(world.lifecycle.core_opens(), opens_before_refusal);
+    assert_eq!(
+        world.lifecycle.owner().pending_cleanup(assignment(0)),
+        pending
+    );
+    assert_eq!(world.lifecycle.owner().snapshot().held.reader_slots(), 2);
+
     // A refused retry keeps the same quarantine and reports it instead of
     // converting the failure into a release.
     world.lifecycle.fail_next_workspace_removal();
@@ -1813,6 +1804,12 @@ async fn reader_n5_workspace_cleanup_is_verified_and_retried_exactly() {
     assert!(!world.lifecycle.owner().snapshot().cleanup_pending);
     assert_eq!(world.lifecycle.owner().snapshot().records, 1);
     assert!(sibling.join("keep").exists(), "the sibling survives");
+    assert_eq!(
+        world.lifecycle.reconcile(assignment(0)).await.unwrap(),
+        ReaderObservation::Ready,
+        "verified retry permits the next exact target"
+    );
+    assert_eq!(world.lifecycle.core_opens(), opens_before_refusal + 1);
     let pin = world.lifecycle.pin(assignment(0)).await.unwrap();
     assert_eq!(query(pin.snapshot().unwrap(), "beta"), vec!["b".to_owned()]);
     drop(pin);
@@ -2126,6 +2123,102 @@ fn assert_live_history(world: &World, assignments: &[Assignment]) {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn reader_f1_new_admission_displaces_full_settled_history() {
+    let world = World::new("f1-full-settled-history", 0, false, 2).await;
+    for cycle in 0..super::MAX_READER_RECORDS {
+        assert_eq!(
+            world.lifecycle.reconcile(assignment(0)).await.unwrap(),
+            ReaderObservation::Empty,
+            "validated Empty cycle {cycle}"
+        );
+        let id = world.lifecycle.owner().assignment_operations(assignment(0))[0];
+        assert!(world.lifecycle.known_operations().contains(&id));
+        world.lifecycle.cancel(assignment(0)).unwrap();
+        assert!(
+            world
+                .lifecycle
+                .owner()
+                .assignment_operations(assignment(0))
+                .is_empty()
+        );
+        assert!(world.lifecycle.known_records() <= super::MAX_READER_RECORDS);
+    }
+    assert_eq!(world.lifecycle.known_records(), super::MAX_READER_RECORDS);
+    let (at_dispatch, at_dispatch_rx) = std::sync::mpsc::channel();
+    let (resume, resume_rx) = std::sync::mpsc::channel();
+    world.lifecycle.set_transition_probes(TransitionProbes {
+        before_dispatch: Some(Box::new(move || {
+            at_dispatch.send(()).expect("announce registered admission");
+            resume_rx.recv().expect("release registered admission");
+        })),
+        ..TransitionProbes::default()
+    });
+    std::thread::scope(|scope| {
+        let reconcile = reconcile_on_thread(scope, &world.lifecycle);
+        at_dispatch_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("registration boundary");
+        let newest = world.lifecycle.owner().assignment_operations(assignment(0))[0];
+        assert!(world.lifecycle.known_operations().contains(&newest));
+        assert_eq!(
+            world.lifecycle.status(assignment(0)).observation,
+            ReaderObservation::Opening
+        );
+        resume.send(()).expect("release registered admission");
+        assert_eq!(reconcile.join().unwrap().unwrap(), ReaderObservation::Empty);
+    });
+    assert_eq!(world.lifecycle.known_records(), super::MAX_READER_RECORDS);
+    assert_eq!(
+        world.lifecycle.status(assignment(0)).observation,
+        ReaderObservation::Empty
+    );
+    assert_eq!(world.lifecycle.core_opens(), 0);
+    assert_eq!(workspace_entries(&world.workspace), 0);
+}
+
+#[tokio::test]
+async fn reader_f1_settled_history_displacement_preserves_pinned_predecessor() {
+    let world = World::new("f1-full-history-pinned", 0, false, 2).await;
+    let sibling = prepare(&world.fake, &world.workspace, shard(1), &[("z", "zeta")]).await;
+    world.fake.insert_raw(
+        &pointer_key(shard(1)).unwrap(),
+        &committed_pointer(shard(1), &sibling, 0xc1, 1)
+            .encode()
+            .unwrap(),
+    );
+    assert_eq!(
+        world.lifecycle.reconcile(assignment(1)).await.unwrap(),
+        ReaderObservation::Ready
+    );
+    let pin = world.lifecycle.pin(assignment(1)).await.unwrap();
+    let pinned_id = world.lifecycle.owner().assignment_operations(assignment(1))[0];
+    for _ in 0..super::MAX_READER_RECORDS {
+        assert_eq!(
+            world.lifecycle.reconcile(assignment(0)).await.unwrap(),
+            ReaderObservation::Empty
+        );
+        world.lifecycle.cancel(assignment(0)).unwrap();
+        assert!(world.lifecycle.known_records() <= super::MAX_READER_RECORDS);
+    }
+    assert_eq!(world.lifecycle.known_records(), super::MAX_READER_RECORDS);
+    assert_eq!(
+        world.lifecycle.reconcile(assignment(0)).await.unwrap(),
+        ReaderObservation::Empty
+    );
+    assert_live_history(&world, &[assignment(0), assignment(1)]);
+    assert!(world.lifecycle.known_operations().contains(&pinned_id));
+    assert_eq!(world.lifecycle.owner().snapshot().held.reader_slots(), 2);
+    assert_eq!(query(pin.snapshot().unwrap(), "zeta"), vec!["z".to_owned()]);
+    assert_eq!(world.lifecycle.known_records(), super::MAX_READER_RECORDS);
+    assert_eq!(
+        world.lifecycle.core_opens(),
+        1,
+        "only the pinned reader opened Core"
+    );
+    drop(pin);
 }
 
 #[tokio::test]
@@ -2573,6 +2666,9 @@ async fn drain_race_case(label: &str, immediate: bool) {
     let world = World::new(label, 0, true, 2).await;
     let witness = Arc::new(TransitionWitness::default());
     let owner = Arc::clone(world.lifecycle.owner());
+    let (admitted_tx, admitted_rx) = std::sync::mpsc::channel();
+    let (entry_tx, entry_rx) = std::sync::mpsc::channel();
+    let (drain_done_tx, drain_done_rx) = std::sync::mpsc::channel();
     let after_admission = {
         let witness = Arc::clone(&witness);
         move || {
@@ -2585,44 +2681,53 @@ async fn drain_race_case(label: &str, immediate: bool) {
             witness
                 .charged_reader_slots
                 .store(snapshot.held.reader_slots(), Ordering::SeqCst);
-            witness.admitted.store(true, Ordering::SeqCst);
-            // The racing drain may only enter after the guarded registration; if
-            // it completes while this gap is open, the boundary is unsound.
-            observe(&witness.drain_attempted, "racing drain attempt");
-            if observed_within_bound(&witness.drain_done) {
-                witness
-                    .drain_completed_during_gap
-                    .store(true, Ordering::SeqCst);
-            }
+            admitted_tx.send(()).expect("announce admitted B2 identity");
+            // Require the drain method itself to reach the transition boundary
+            // while this admitted operation has no local registration.
+            entry_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("drain transition entry");
         }
     };
-    let before_dispatch = {
+    let before_dispatch = move || {
+        drain_done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("racing drain completion");
+    };
+    let drain_entry = {
         let witness = Arc::clone(&witness);
-        move || observe(&witness.drain_done, "racing drain completion")
+        move |contended| {
+            witness
+                .drain_entry_contended
+                .store(contended, Ordering::SeqCst);
+            entry_tx.send(()).expect("announce drain transition entry");
+        }
     };
     world.lifecycle.set_transition_probes(TransitionProbes {
         after_admission: Some(Box::new(after_admission)),
         before_dispatch: Some(Box::new(before_dispatch)),
+        drain_entry: Some(Box::new(drain_entry)),
         ..TransitionProbes::default()
     });
 
     let (result, outcome) = std::thread::scope(|scope| {
         let reconcile = reconcile_on_thread(scope, &world.lifecycle);
-        observe(&witness.admitted, "admitted B2 identity");
-        witness.drain_attempted.store(true, Ordering::SeqCst);
+        admitted_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("admitted B2 identity");
         let outcome = if immediate {
             world.lifecycle.shutdown()
         } else {
             world.lifecycle.begin_drain()
         };
-        witness.drain_done.store(true, Ordering::SeqCst);
+        drain_done_tx.send(()).expect("announce drain completion");
         let result = reconcile.join().expect("reconcile thread");
         (result, outcome)
     });
 
     assert!(
-        !witness.drain_completed_during_gap.load(Ordering::SeqCst),
-        "drain closed while the admitted operation had no local registration"
+        witness.drain_entry_contended.load(Ordering::SeqCst),
+        "the drain method must observe the held transition guard at entry"
     );
     assert_eq!(
         witness.queued_records.load(Ordering::SeqCst),
