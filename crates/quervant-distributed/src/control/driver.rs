@@ -4069,6 +4069,22 @@ struct NodeSession {
     valid_until: Instant,
 }
 
+/// One guarded, read-only reader-bootstrap observation.
+///
+/// It is produced only from the held `NodeSession` and one pinned control
+/// snapshot. It carries no credential, provider payload or caller-supplied
+/// lease: the reader lifecycle must still compare the schema, routing, recovery
+/// gate and QPUB descriptor itself.
+pub(crate) struct NodeReaderObservation {
+    pub(crate) view: ControlView,
+    pub(crate) recovery: Option<RecoveryControl>,
+    pub(crate) schema: crate::catalog::SchemaDescriptor,
+    pub(crate) schema_version: SchemaVersion,
+    pub(crate) enrollment_current: bool,
+    pub(crate) valid_until: Instant,
+    pub(crate) incarnation: Incarnation,
+}
+
 pub(crate) struct NodeDriver<C: Connector> {
     connector: C,
     selector: usize,
@@ -4346,6 +4362,76 @@ impl<C: Connector> NodeDriver<C> {
             outcome = "reconciled"
         );
         Ok(NodeTick::Registered { incarnation })
+    }
+
+    /// Observe the exact reader-bootstrap evidence from the held guarded
+    /// session and one pinned control/catalog snapshot.
+    ///
+    /// The method performs only read-only etcd requests: a control snapshot, the
+    /// exact five enrolment point keys and the single recovery gate. It never
+    /// writes, watches, retries or fabricates a lease.
+    pub(crate) async fn reader_observation(
+        &self,
+        shard: LogicalShardId,
+        enrollment: &EnrollmentEntry,
+    ) -> ControlResult<NodeReaderObservation> {
+        let deadline = operation_deadline()?;
+        let Some(session) = self.session.as_ref() else {
+            return Err(ControlError::LeaseLost);
+        };
+        if Instant::now() >= session.valid_until {
+            return Err(ControlError::LeaseLost);
+        }
+        let deadline = bounded(deadline, session.valid_until);
+        check_deadline(deadline)?;
+        let mut store = connect_store(&self.connector, self.selector, deadline).await?;
+        let snapshot = store.snapshot(deadline, None, None).await?;
+        self.validate_own(&snapshot, session)?;
+        let managed = snapshot
+            .state
+            .managed(shard.index())
+            .ok_or(ControlError::StaleAssignment)?;
+        if !snapshot.catalog_current(managed) {
+            return Err(ControlError::StaleAssignment);
+        }
+        let schema_version = managed.schema_version;
+        let cluster = self.connector.cluster_id().as_bytes().to_owned();
+        let native = self.connector.native();
+        let observation = store
+            .observe_enrollment(deadline, snapshot.revision, enrollment)
+            .await?;
+        let enrollment_current = match observation.complete_binding(&cluster, native, enrollment) {
+            Ok(_) => true,
+            Err(ControlError::Revoked | ControlError::NotFound | ControlError::Conflict) => false,
+            Err(error) => return Err(error),
+        };
+        let reply = store
+            .range(
+                deadline,
+                crate::catalog::kv::RangeSpec::exact(recovery_key(shard), Some(snapshot.revision)),
+            )
+            .await?;
+        let recovery = match reply.pairs.into_iter().next() {
+            Some(pair) if pair.lease == 0 => Some(
+                RecoveryControl::decode(&pair.value).map_err(|_| ControlError::CorruptMetadata)?,
+            ),
+            Some(_) => return Err(ControlError::CorruptMetadata),
+            None => None,
+        };
+        let schema = store
+            .pinned_schema(deadline, &snapshot, shard.index(), schema_version)
+            .await?;
+        let view = snapshot.to_view()?;
+        check_deadline(deadline)?;
+        Ok(NodeReaderObservation {
+            view,
+            recovery,
+            schema,
+            schema_version,
+            enrollment_current,
+            valid_until: session.valid_until,
+            incarnation: session.incarnation,
+        })
     }
 
     fn validate_own(&self, snapshot: &Snapshot, session: &NodeSession) -> ControlResult<()> {
@@ -5161,6 +5247,15 @@ impl NodeAgent {
     /// Submit one reader report.
     pub async fn report(&mut self, request: ReportRequest) -> ControlResult<ChangeOutcome> {
         self.driver.report(request).await
+    }
+
+    /// Read-only D05-C reader-bootstrap evidence from the held guarded session.
+    pub(crate) async fn reader_observation(
+        &mut self,
+        shard: LogicalShardId,
+        enrollment: &EnrollmentEntry,
+    ) -> ControlResult<NodeReaderObservation> {
+        self.driver.reader_observation(shard, enrollment).await
     }
 
     /// Withdraw this node's live membership.

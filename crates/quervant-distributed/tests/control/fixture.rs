@@ -2238,6 +2238,19 @@ impl ClusterFixture {
                 &mut commands,
                 &["role", "grant-permission", &role, "readwrite", &live],
             );
+            // D05-C: a reader bootstrap proves the explicit recovery gate
+            // read-only. No grant/publication write is added.
+            arg(
+                &mut commands,
+                &[
+                    "role",
+                    "grant-permission",
+                    &role,
+                    "--prefix=true",
+                    "read",
+                    "/quervant/v1/publication/recovery/",
+                ],
+            );
             // D05: a node may read only its own count, three indexes and denial.
             let principal = format!("d03-node-{hex}");
             let principal_hex: String = principal

@@ -387,8 +387,10 @@ class StandardWorkflowContractTests(unittest.TestCase):
         self.assertIn("set -euo pipefail", runner)
         self.assertIn('"rustc 1.98.1 "*', runner)
         self.assertIn('"cargo 1.98.1 "*', runner)
-        self.assertIn("usage: run-publication.sh [--integration-smoke]", runner)
+        self.assertIn("usage: run-publication.sh [--integration-smoke|--reader-smoke]", runner)
         self.assertIn("--integration-smoke)", runner)
+        self.assertIn("--reader-smoke)", runner)
+        self.assertIn("bash tests/rustfs/run-d04.sh --reader-smoke", runner)
         self.assertIn("tests/etcd/install-fixture.sh", runner)
         self.assertIn("export QUERVANT_D02_REAL_ETCD=1", runner)
         self.assertIn("export QUERVANT_D03_REAL_ETCD=1", runner)
@@ -486,9 +488,32 @@ class StandardWorkflowContractTests(unittest.TestCase):
             self.assertIn(name, rustfs_runner)
             self.assertIn(name, g2_source)
         self.assertIn(
-            "D04-P2/D04-D/D04-E/D04-G2/D04-I publication authority acceptance passed",
+            "D04-P2/D04-D/D04-E/D04-G2/D04-I/D05-C publication and reader acceptance passed",
             rustfs_runner,
         )
+        self.assertIn('readonly -a READER_REAL_LIB_TESTS=(', rustfs_runner)
+        self.assertIn('--ignored --test-threads=1 reader_real_', rustfs_runner)
+        self.assertIn('--reader-smoke)', rustfs_runner)
+        self.assertIn('READER_SMOKE_TEST="local::reader_real::', rustfs_runner)
+        self.assertIn("D05-C reader selection contains duplicate case names", rustfs_runner)
+        reader_source = (
+            ROOT
+            / "crates"
+            / "quervant-distributed"
+            / "src"
+            / "local"
+            / "reader_real.rs"
+        ).read_text(encoding="utf-8")
+        for name in (
+            "reader_real_r01_empty_first_commit_actual_docs",
+            "reader_real_r02_exact_cold_wrong_manifest_generation",
+            "reader_real_r03_owner_only_and_divergent_equal_generation",
+            "reader_real_r04_interrupted_bootstrap_and_stale_completion",
+            "reader_real_r05_pins_overlap_and_full_capacity_rollover",
+            "reader_real_r06_closed_gate_lost_enrollment_and_drain",
+        ):
+            self.assertIn(name, rustfs_runner)
+            self.assertIn(name, reader_source)
         self.assertIn("D04-I integration smoke passed", rustfs_runner)
         checked = subprocess.run(
             ["bash", "-n", str(ROOT / "tests" / "rustfs" / "run-d04.sh")],
@@ -1462,6 +1487,182 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
         self.assertLess(ordinary, real, "real etcd suites run after ordinary tests")
         self.assertNotIn("continue-on-error", runner)
         self.assertNotIn("--skip", runner)
+
+    def test_d05_reader_runner_discovers_cases_once_and_propagates_failure(self) -> None:
+        """D05 discovery is exact, serial, nonduplicating and fail-closed."""
+        runner = ROOT / "tests" / "rustfs" / "run-d04.sh"
+        source = runner.read_text(encoding="utf-8")
+        publication_tests = (
+            "publication_initialization_creates_exact_authority_on_real_services",
+            "publication_initialization_never_overwrites_invalid_authority",
+            "publication_initialization_reconciles_a_lost_create_acknowledgment",
+            "publication_initialization_resumes_after_crash_between_create_and_progress",
+            "publication_initialization_rejects_unadmitted_real_services",
+            "publication_initialization_overlaps_on_real_services",
+            "publication_initialization_preserves_partial_domains_on_real_services",
+            "publication_initialization_rejects_bad_domains_on_real_services",
+            "publication_finish_checks_complete_authority_on_real_services",
+            "publication_grant_allocation_is_cross_store_safe_on_real_services",
+            "publication_owner_installation_is_cross_store_safe_on_real_services",
+            "publication_owner_installation_cas_order_preserves_final_owner_on_real_services",
+            "publication_owner_installation_stale_grant_and_leadership_rejects_on_real_services",
+            "publication_owner_installation_lost_ack_is_reconciled_once_on_real_services",
+        )
+        g2_tests = (
+            "publication_g2_real_r01_publishes_two_generations_on_real_services",
+            "publication_g2_real_r02_takeover_and_closed_gate_fence_the_single_cas",
+            "publication_g2_real_r03_lost_acknowledgments_reconcile_against_root_observations",
+            "publication_g2_real_r04_corrupt_candidate_is_rejected_before_any_cas",
+            "publication_g2_real_r05_recovery_generation_barrier_preserves_and_advances",
+            "publication_g2_real_r06_publication_before_begin_preserves_the_winner",
+            "publication_g2_real_r07_post_barrier_faults_never_reset_and_resume",
+            "publication_g2_real_r08_closed_phases_refuse_and_resume",
+            "publication_g2_real_r09_begin_and_finish_acknowledgment_loss",
+            "publication_g2_real_r10_reconcile_acknowledgment_loss",
+            "publication_g2_real_r11_revision_exhaustion_never_submits_pointer_cas",
+            "publication_g2_real_r12_reconciling_requires_exact_recovering_authority",
+        )
+        i_tests = (
+            "publication_i_real_r01_initial_domains_precede_grants",
+            "publication_i_real_r02_owner_takeover_preserves_generation_and_opens_both_views",
+            "publication_i_real_r03_single_winner_per_base_in_both_legal_orders",
+            "publication_i_real_r04_ambiguous_submission_reconciles_exact_history",
+            "publication_i_real_r05_failover_resumes_exact_recovery_operation",
+            "publication_i_real_r06_barrier_fences_both_orders_and_reopens_exactly",
+        )
+        reader_tests = (
+            "reader_real_r01_empty_first_commit_actual_docs",
+            "reader_real_r02_exact_cold_wrong_manifest_generation",
+            "reader_real_r03_owner_only_and_divergent_equal_generation",
+            "reader_real_r04_interrupted_bootstrap_and_stale_completion",
+            "reader_real_r05_pins_overlap_and_full_capacity_rollover",
+            "reader_real_r06_closed_gate_lost_enrollment_and_drain",
+        )
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            real_python = subprocess.run(
+                ["python3", "-c", "import sys; print(sys.executable)"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            ).stdout.strip()
+            protoc = bin_dir / "protoc"
+            protoc.write_text(
+                "#!/usr/bin/env bash\n"
+                'if [[ "${1:-}" == "--version" ]]; then printf \'libprotoc 31.1\\n\'; exit 0; fi\n'
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            protoc.chmod(0o755)
+            python = bin_dir / "python3"
+            python.write_text(
+                "#!/usr/bin/env bash\n"
+                'if [[ "${1:-}" == "tests/etcd/protoc-path.py" ]]; then\n'
+                '  printf \'%s\\n\' "$QA_PROTOC_PATH"\n'
+                "  exit 0\n"
+                "fi\n"
+                f'exec "{real_python}" "$@"\n',
+                encoding="utf-8",
+            )
+            python.chmod(0o755)
+            curl = bin_dir / "curl"
+            curl.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            curl.chmod(0o755)
+            cargo = bin_dir / "cargo"
+            cargo.write_text(
+                "#!/usr/bin/env bash\n"
+                'printf "%s\\n" "$*" >> "$QA_CARGO_LOG"\n'
+                'if [[ "$*" == *" --list" ]]; then\n'
+                '  if [[ "$*" == *"publication_etcd_rustfs"* ]]; then\n'
+                + "".join(f"    echo '{name}: test'\n" for name in publication_tests)
+                + "  else\n"
+                + "".join(f"    echo 'control::tests::publication_g2_real::{name}: test'\n" for name in g2_tests)
+                + "".join(f"    echo 'control::tests::publication_g2_real::{name}: test'\n" for name in i_tests)
+                + "    echo 'local::reader_real::reader_real_r01_empty_first_commit_actual_docs: test'\n"
+                + "    if [[ \"${QA_OMIT_READER_CASE:-}\" != \"r02\" ]]; then echo '"
+                "local::reader_real::reader_real_r02_exact_cold_wrong_manifest_generation: test'; fi\n"
+                + "    echo 'local::reader_real::reader_real_r03_owner_only_and_divergent_equal_generation: test'\n"
+                + "    echo 'local::reader_real::reader_real_r04_interrupted_bootstrap_and_stale_completion: test'\n"
+                + "    echo 'local::reader_real::reader_real_r05_pins_overlap_and_full_capacity_rollover: test'\n"
+                + "    echo 'local::reader_real::reader_real_r06_closed_gate_lost_enrollment_and_drain: test'\n"
+                + "  fi\n"
+                "  exit 0\n"
+                "fi\n"
+                'if [[ "${QA_FAIL_READER:-0}" == "1" && "$*" == *"reader_real_"* ]]; then exit 42; fi\n'
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            cargo.chmod(0o755)
+            env = os.environ.copy()
+            env.update({
+                "PATH": f"{bin_dir}{os.pathsep}{env.get('PATH', '')}",
+                "QA_PROTOC_PATH": str(protoc),
+                "QUERVANT_RUSTFS_ENDPOINT": "http://127.0.0.1:9000",
+                "QUERVANT_RUSTFS_REGION": "us-east-1",
+                "QUERVANT_RUSTFS_BUCKET": "qa-disposable",
+                "QUERVANT_RUSTFS_ACCESS_KEY": "qa-root",
+                "QUERVANT_RUSTFS_SECRET_KEY": "qa-secret",
+            })
+            log = root / "cargo-ok.log"
+            env["QA_CARGO_LOG"] = str(log)
+            result = subprocess.run(
+                ["bash", str(runner), "--publication"],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            calls = log.read_text(encoding="utf-8").splitlines()
+            reader_runs = [call for call in calls if "reader_real_" in call and "--list" not in call]
+            self.assertEqual(len(reader_runs), 1, calls)
+            self.assertIn("--ignored --test-threads=1 reader_real_", reader_runs[0])
+            self.assertIn(
+                "D04-P2/D04-D/D04-E/D04-G2/D04-I/D05-C publication and reader acceptance passed",
+                result.stdout,
+            )
+
+            # Omitting one D05 case fails at D05 discovery, after all inherited
+            # D04 cases were found, and never runs a partial reader selection.
+            log = root / "cargo-missing.log"
+            env["QA_CARGO_LOG"] = str(log)
+            env["QA_OMIT_READER_CASE"] = "r02"
+            result = subprocess.run(
+                ["bash", str(runner), "--publication"],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("D05-C lib target is missing executable test", result.stderr)
+            self.assertNotIn("publication lib discovery failed", result.stderr)
+            self.assertNotIn("D05-C publication and reader acceptance passed", result.stdout)
+            self.assertFalse(
+                any("reader_real_" in call and "--list" not in call for call in log.read_text(encoding="utf-8").splitlines())
+            )
+
+            # A Cargo failure in the reader selection propagates without a PASS.
+            log = root / "cargo-fail.log"
+            env = dict(env)
+            env.pop("QA_OMIT_READER_CASE", None)
+            env["QA_CARGO_LOG"] = str(log)
+            env["QA_FAIL_READER"] = "1"
+            result = subprocess.run(
+                ["bash", str(runner), "--publication"],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("D05-C publication and reader acceptance passed", result.stdout)
+
 
 
 if __name__ == "__main__":
