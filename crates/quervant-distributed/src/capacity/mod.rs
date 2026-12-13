@@ -825,6 +825,27 @@ struct ChargeCosts {
     workspace_mib: u64,
 }
 
+/// Fold already validated candidate/owned charges into one bounded usage total.
+///
+/// Crate-private so the D05-B2 local lifecycle owner records actual node peaks
+/// with this exact cost formula instead of reimplementing it. The helper adds
+/// no admission decision of its own; [`CapacityRoster::prepare`] remains the
+/// only path that decides eligibility.
+///
+/// # Errors
+///
+/// Returns [`ControlError::LimitExceeded`] on arithmetic overflow.
+pub(crate) fn charge_usage<I>(charges: I) -> ControlResult<NodeUsage>
+where
+    I: IntoIterator<Item = PhysicalCharge>,
+{
+    let mut usage = NodeUsage::default();
+    for charge in charges {
+        usage.add(&charge)?;
+    }
+    Ok(usage)
+}
+
 fn validate_charge_for_profile(
     entry: &CapacityEntry,
     charge: &PhysicalCharge,

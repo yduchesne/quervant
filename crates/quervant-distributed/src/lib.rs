@@ -79,6 +79,18 @@
 //! scheduler and its four-pending-reader limit remain unchanged; live
 //! reservations, physical opens and scheduling composition are later D05 work.
 //!
+//! D05-B2 adds the crate-private bounded local lifecycle owner (`local`). One
+//! owner is bound to a single validated D05-B node entry and owns a finite
+//! queue, at most sixteen reader plus eight writer operation records, checked
+//! monotone local generations, model pins, cooperative cancellation and owned
+//! cleanup. A new admission is possible only from the private proof seam and a
+//! successful D05-B capacity decision; D05-B2 ships no production proof issuer,
+//! start route or physical reader/writer. The same owner exposes the node-wide
+//! in-flight call semaphore and integer GET token bucket as a scoped
+//! `ObjectStore` wrapper for admitted operations only. Drain, deadline,
+//! revocation and shutdown close admission immediately but never assert
+//! physical termination or refund an unresolved reservation.
+//!
 //! Production publication caller issuance remains closed to external API
 //! consumers: this build exposes no enrolment RPC, production host or writer
 //! RPC, and node/recovery caller issuance stays crate-internal. Activation and
@@ -94,6 +106,11 @@ pub mod capacity;
 pub mod catalog;
 pub mod control;
 pub mod enrollment;
+// B2 has no production proof issuer, host or physical activation route; every
+// item is crate-private and exercised by the native in-module tests. D05-C/F and
+// G2 wire the real sources before this module gains a production caller.
+#[allow(dead_code)]
+mod local;
 pub mod publication;
 pub mod rpc;
 pub mod service;
