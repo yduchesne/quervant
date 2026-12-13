@@ -25,7 +25,7 @@
 #   tests/rustfs/run-d04.sh --standalone-counter-regression PERF-07-E/F/H totals only
 #   tests/rustfs/run-d04.sh --publication      D04-P2/D04-I etcd+RustFS authority initialization
 #   tests/rustfs/run-d04.sh --publication-smoke D04-I R2 integration smoke only
-#   tests/rustfs/run-d04.sh --reader-smoke      D05-C R01 exact reader smoke only
+#   tests/rustfs/run-d04.sh --reader-smoke      D05-C R01 and R07-R09 reader smoke
 set -euo pipefail
 
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -67,8 +67,16 @@ readonly -a READER_REAL_LIB_TESTS=(
   reader_real_r05_pins_overlap_and_full_capacity_rollover
   reader_real_r05b_two_slot_overlap_and_private_parents
   reader_real_r06_closed_gate_lost_enrollment_and_drain
+  reader_real_r07_provisioning_refuses_then_first_commit_opens
+  reader_real_r08_completed_proof_survives_agent_lock_but_not_lease_loss
+  reader_real_r09_foreign_desire_cannot_fence_local_reader
 )
-readonly READER_SMOKE_TEST="local::reader_real::reader_real_r01_empty_first_commit_actual_docs"
+readonly -a READER_SMOKE_TESTS=(
+  local::reader_real::reader_real_r01_empty_first_commit_actual_docs
+  local::reader_real::reader_real_r07_provisioning_refuses_then_first_commit_opens
+  local::reader_real::reader_real_r08_completed_proof_survives_agent_lock_but_not_lease_loss
+  local::reader_real::reader_real_r09_foreign_desire_cannot_fence_local_reader
+)
 readonly -a PUBLICATION_TESTS=(
   publication_initialization_creates_exact_authority_on_real_services
   publication_initialization_never_overwrites_invalid_authority
@@ -379,14 +387,22 @@ if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "
     fail "D04-I lib target is missing the integration smoke case"
   fi
   if [[ "$mode" == "reader-smoke" ]]; then
-    if ! grep -Fq "${READER_SMOKE_TEST}: test" <<< "$g2_list"; then
-      fail "D05-C lib target is missing the reader smoke case"
+    if [[ "$(printf '%s\n' "${READER_SMOKE_TESTS[@]}" | sort | uniq -d)" != "" ]]; then
+      fail "D05-C reader smoke selection contains duplicate case names"
     fi
-    log "running the D05-C reader smoke case serially"
-    if ! cargo test --locked -p quervant-distributed --all-features --lib -- \
-      --ignored --test-threads=1 --exact "$READER_SMOKE_TEST"; then
-      fail "D05-C reader smoke case failed"
+    if [[ "${#READER_SMOKE_TESTS[@]}" -eq 0 ]]; then
+      fail "D05-C reader smoke selection is empty"
     fi
+    for name in "${READER_SMOKE_TESTS[@]}"; do
+      if [[ "$(grep -Fxc "${name}: test" <<< "$g2_list")" != "1" ]]; then
+        fail "D05-C lib target is missing or duplicating reader smoke case ${name}"
+      fi
+      log "running D05-C reader smoke ${name} serially"
+      if ! cargo test --locked -p quervant-distributed --all-features --lib -- \
+        --ignored --test-threads=1 --exact "$name"; then
+        fail "D05-C reader smoke case ${name} failed"
+      fi
+    done
     log "D05-C reader smoke passed"
     exit 0
   fi
@@ -408,8 +424,8 @@ if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "
     fail "D05-C reader selection is empty"
   fi
   for name in "${READER_REAL_LIB_TESTS[@]}"; do
-    if ! grep -Fq "${name}: test" <<< "$g2_list"; then
-      fail "D05-C lib target is missing executable test ${name}"
+    if [[ "$(grep -Fxc "local::reader_real::${name}: test" <<< "$g2_list")" != "1" ]]; then
+      fail "D05-C lib target is missing or duplicating executable test ${name}"
     fi
   done
   log "running ${PUBLICATION_TARGET} serially against ${QUERVANT_RUSTFS_ENDPOINT}"
@@ -428,10 +444,12 @@ if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "
     fail "D04-I cross-component cases failed"
   fi
   log "running the D05-C reader cases serially against ${QUERVANT_RUSTFS_ENDPOINT}"
-  if ! cargo test --locked -p quervant-distributed --all-features --lib -- \
-    --ignored --test-threads=1 reader_real_; then
-    fail "D05-C reader cases failed"
-  fi
+  for name in "${READER_REAL_LIB_TESTS[@]}"; do
+    if ! cargo test --locked -p quervant-distributed --all-features --lib -- \
+      --ignored --test-threads=1 --exact "local::reader_real::${name}"; then
+      fail "D05-C reader case ${name} failed"
+    fi
+  done
   log "D04-P2/D04-D/D04-E/D04-G2/D04-I/D05-C publication and reader acceptance passed"
   exit 0
 fi

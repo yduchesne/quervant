@@ -15,8 +15,8 @@
 #
 # The no-argument form is the mandatory combined runner. The optional
 # `--integration-smoke` form uses the same owned-service and toolchain setup but
-# selects only the D04-I R2 real-boundary case. `--reader-smoke` selects only
-# the D05-C R01 reader case for incremental feedback.
+# selects only the D04-I R2 real-boundary case. `--reader-smoke` selects
+# the D05-C R01 and R07-R09 reader cases for incremental feedback.
 set -euo pipefail
 
 if [ "$#" -gt 1 ]; then

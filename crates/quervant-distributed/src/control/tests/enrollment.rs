@@ -231,6 +231,41 @@ async fn enrolled_base() -> Base {
     base
 }
 
+#[tokio::test]
+async fn t8_reader_observation_refuses_misbound_enrollment_before_control_reads() {
+    let base = enrolled_base().await;
+    let shard = crate::catalog::RoutingTopology::new(1)
+        .unwrap()
+        .shard(cid(), id1(), 0)
+        .unwrap();
+    let before = base.connector.invocations().len();
+    for misbound in [second_entry(), entry(1, 2)] {
+        assert_eq!(
+            base.nodes[0]
+                .reader_observation(shard, &misbound)
+                .await
+                .err(),
+            Some(ControlError::LeaseLost)
+        );
+        assert_eq!(
+            base.connector.invocations().len(),
+            before,
+            "mismatched enrollment cannot start a remote read"
+        );
+    }
+    assert_eq!(
+        base.nodes[0]
+            .reader_observation(shard, &entry(1, 1))
+            .await
+            .err(),
+        Some(ControlError::StaleAssignment)
+    );
+    assert!(
+        base.connector.invocations().len() > before,
+        "matching held identity reaches the pinned control read"
+    );
+}
+
 fn enrolment_exact_reads(connector: &FakeConnector) -> usize {
     connector
         .invocations()

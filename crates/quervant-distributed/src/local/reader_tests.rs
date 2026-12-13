@@ -123,12 +123,11 @@ fn document(key: &str, body: &str) -> Document {
 }
 
 fn temp_workspace(label: &str) -> std::path::PathBuf {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let serial = NEXT.fetch_add(1, Ordering::SeqCst);
-    std::env::temp_dir().join(format!(
-        "quervant-d05c-{}-{label}-{serial}",
-        std::process::id()
-    ))
+    tempfile::Builder::new()
+        .prefix(&format!("quervant-d05c-{label}-"))
+        .tempdir()
+        .expect("unique reader test workspace")
+        .keep()
 }
 
 fn shard(number: u32) -> crate::catalog::LogicalShardId {
@@ -2654,6 +2653,71 @@ async fn reader_n13_typed_refusals_and_workspace_boundaries() {
         bounded.lifecycle.cancel(candidate).unwrap();
     }
     assert!(bounded.lifecycle.drained_records() <= super::MAX_READER_RECORDS);
+}
+
+#[tokio::test]
+async fn reader_f3_foreign_entries_leave_local_owner_and_work_untouched() {
+    let world = World::new("foreign-entry", 0, true, 2).await;
+    let local = assignment(0);
+    assert_eq!(
+        world.lifecycle.reconcile(local).await.unwrap(),
+        ReaderObservation::Ready
+    );
+    let pin = world.lifecycle.pin(local).await.unwrap();
+    let foreign = Assignment::new(
+        local.shard(),
+        local.role(),
+        nid(2),
+        local.incarnation(),
+        local.assignment_revision(),
+    )
+    .unwrap();
+    world.proof.set_desired(vec![local, foreign]);
+    assert!(
+        LocalProofSource::observe(&*world.proof)
+            .unwrap()
+            .desired()
+            .contains(&foreign),
+        "foreign refusal must not rely on absent desire"
+    );
+    let owner = world.lifecycle.owner();
+    let held = owner.snapshot().held;
+    let records = owner.snapshot().records;
+    let work = (
+        world.lifecycle.evidence_observations(),
+        world.lifecycle.qpub_reads(),
+        world.lifecycle.core_opens(),
+        world.store.gets.lock().unwrap().len(),
+    );
+    assert_eq!(
+        world.lifecycle.reconcile(foreign).await.unwrap_err(),
+        ReaderError::Proof(ProofFailure::WrongNode)
+    );
+    assert_eq!(
+        world.lifecycle.pin(foreign).await.err(),
+        Some(ReaderError::Proof(ProofFailure::WrongNode))
+    );
+    assert_eq!(
+        (
+            world.lifecycle.evidence_observations(),
+            world.lifecycle.qpub_reads(),
+            world.lifecycle.core_opens(),
+            world.store.gets.lock().unwrap().len()
+        ),
+        work
+    );
+    assert_eq!(owner.snapshot().held, held);
+    assert_eq!(owner.snapshot().records, records);
+    assert!(!owner.snapshot().admission_closed);
+    assert_eq!(
+        query(pin.snapshot().unwrap(), "alpha"),
+        vec!["a".to_owned()]
+    );
+    assert_eq!(
+        world.lifecycle.reconcile(local).await.unwrap(),
+        ReaderObservation::Ready
+    );
+    drop(pin);
 }
 
 // ---------------------------------------------------------------------------

@@ -4375,10 +4375,13 @@ impl<C: Connector> NodeDriver<C> {
         shard: LogicalShardId,
         enrollment: &EnrollmentEntry,
     ) -> ControlResult<NodeReaderObservation> {
-        let deadline = operation_deadline()?;
         let Some(session) = self.session.as_ref() else {
             return Err(ControlError::LeaseLost);
         };
+        if enrollment.node() != self.node || enrollment.incarnation() != session.incarnation {
+            return Err(ControlError::LeaseLost);
+        }
+        let deadline = operation_deadline()?;
         if Instant::now() >= session.valid_until {
             return Err(ControlError::LeaseLost);
         }
@@ -4402,8 +4405,11 @@ impl<C: Connector> NodeDriver<C> {
             .state
             .managed(shard.index())
             .ok_or(ControlError::StaleAssignment)?;
-        if !snapshot.catalog_current(managed) {
-            return Err(ControlError::StaleAssignment);
+        let metadata = snapshot
+            .matched_catalog_entry(managed)
+            .ok_or(ControlError::StaleAssignment)?;
+        if metadata.lifecycle() != IndexLifecycle::Provisioned {
+            return Err(ControlError::InvalidLifecycle);
         }
         let schema_version = managed.schema_version;
         let cluster = self.connector.cluster_id().as_bytes().to_owned();

@@ -236,6 +236,12 @@ fn b01_roster_and_view_identity_validation() {
     );
 
     let roster_two = roster(vec![entry(p1, default_share()), entry(p2, default_share())]);
+    assert!(roster_two.prepare(&view_two, empty()).is_ok());
+    let diagnostic = format!("{roster_two:?} {:?}", roster_two.entries()[0]);
+    assert!(diagnostic.contains("CapacityRoster"));
+    assert!(diagnostic.contains("CapacityEntry"));
+    assert!(!diagnostic.contains("/var/lib/quervant"));
+    assert!(!diagnostic.contains(&NATIVE.to_string()));
     assert_eq!(
         roster_two.prepare(&view_one, empty()).unwrap_err(),
         ControlError::InvalidInput

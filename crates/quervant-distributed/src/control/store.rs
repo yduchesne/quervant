@@ -89,17 +89,23 @@ impl Snapshot {
     /// entry (`Creating`, `Provisioning` or `Provisioned`) with the same schema
     /// and routing. A lifecycle change alone never invalidates placement.
     pub(crate) fn catalog_current(&self, managed: &super::types::ManagedRecord) -> bool {
-        match self.catalog_entry(managed.index_id) {
-            Some(metadata) => {
-                metadata.lifecycle().admits_placement()
-                    && metadata.schema_version().get() == managed.schema_version.get()
-                    && metadata.schema_sha() == &managed.schema_sha
-                    && metadata.routing().shard_count() == managed.shard_count
-                    && metadata.routing().hash_tag() == managed.routing_hash
-                    && metadata.routing().routing_version() == managed.routing_version
-            }
-            None => false,
-        }
+        self.matched_catalog_entry(managed).is_some()
+    }
+
+    /// Return the exact placement-valid catalog binding in this pinned revision.
+    /// Reader activation may impose a stricter lifecycle on this same entry.
+    pub(crate) fn matched_catalog_entry(
+        &self,
+        managed: &super::types::ManagedRecord,
+    ) -> Option<&IndexMetadata> {
+        self.catalog_entry(managed.index_id).filter(|metadata| {
+            metadata.lifecycle().admits_placement()
+                && metadata.schema_version().get() == managed.schema_version.get()
+                && metadata.schema_sha() == &managed.schema_sha
+                && metadata.routing().shard_count() == managed.shard_count
+                && metadata.routing().hash_tag() == managed.routing_hash
+                && metadata.routing().routing_version() == managed.routing_version
+        })
     }
 
     /// Require the current enabled profile, exact epoch and live proof for one

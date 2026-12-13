@@ -35,7 +35,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::catalog::{LogicalShardId, RoutingTopology, SchemaVersion};
-use crate::control::{Assignment, AssignmentRole};
+use crate::control::{Assignment, AssignmentRole, ControlError, NodeTick};
 use crate::publication::{
     CommittedGeneration, CommittedGenerationId, PointerState, PublicationId, PublicationPointer,
     canonical_data_prefix, pointer_key,
@@ -1379,6 +1379,9 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
         if assignment.role() != AssignmentRole::Reader {
             return Err(ReaderError::NotReader);
         }
+        if assignment.node_id() != self.owner.node() {
+            return Err(ReaderError::Proof(ProofFailure::WrongNode));
+        }
         self.require_attributable_workspace()?;
         let lane = self.lane(assignment).ok_or(ReaderError::Capacity)?;
         let _select = lane.lock().await;
@@ -1658,6 +1661,9 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
     ) -> Result<ReaderPin<ScopedObjectStore<S>>, ReaderError> {
         if assignment.role() != AssignmentRole::Reader {
             return Err(ReaderError::NotReader);
+        }
+        if assignment.node_id() != self.owner.node() {
+            return Err(ReaderError::Proof(ProofFailure::WrongNode));
         }
         self.require_attributable_workspace()?;
         let lane = self.lane(assignment).ok_or(ReaderError::Capacity)?;
@@ -2279,13 +2285,9 @@ async fn read_pointer<Q: ObjectStore>(
 /// observation performed by every lifecycle boundary, and B2 still rejects an
 /// expired lease at each commitment.
 pub(crate) struct GuardedReaderAuthority {
-    inner: tokio::sync::Mutex<GuardedReaderState>,
+    agent: tokio::sync::Mutex<crate::control::NodeAgent>,
+    completed: Mutex<Option<ProofSnapshot>>,
     enrollment: crate::enrollment::EnrollmentEntry,
-}
-
-struct GuardedReaderState {
-    agent: crate::control::NodeAgent,
-    last: Option<ProofSnapshot>,
 }
 
 impl GuardedReaderAuthority {
@@ -2296,7 +2298,8 @@ impl GuardedReaderAuthority {
         enrollment: crate::enrollment::EnrollmentEntry,
     ) -> Self {
         Self {
-            inner: tokio::sync::Mutex::new(GuardedReaderState { agent, last: None }),
+            agent: tokio::sync::Mutex::new(agent),
+            completed: Mutex::new(None),
             enrollment,
         }
     }
@@ -2307,30 +2310,76 @@ impl GuardedReaderAuthority {
         &self,
         probe: Arc<crate::control::ControlReadProbe>,
     ) {
-        self.inner
+        self.agent.lock().await.install_control_read_probe(probe);
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn hold_agent_lock(
+        &self,
+        entered: tokio::sync::oneshot::Sender<()>,
+        release: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let _agent = self.agent.lock().await;
+        let _ = entered.send(());
+        let _ = release.await;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn observe_misbound_enrollment(
+        &self,
+        shard: LogicalShardId,
+        enrollment: &crate::enrollment::EnrollmentEntry,
+    ) -> Result<(), ControlError> {
+        self.agent
             .lock()
             .await
-            .agent
-            .install_control_read_probe(probe);
+            .reader_observation(shard, enrollment)
+            .await
+            .map(|_| ())
+    }
+
+    fn clear_completed(&self) {
+        if let Ok(mut completed) = self.completed.lock() {
+            *completed = None;
+        }
     }
 
     /// Renew the guarded node session without taking a reader decision.
     pub(crate) async fn refresh(&self) {
-        let mut inner = self.inner.lock().await;
-        let _ = inner.agent.tick().await;
+        let mut agent = self.agent.lock().await;
+        if !matches!(
+            agent.tick().await,
+            Ok(NodeTick::Registered { .. } | NodeTick::Renewed { .. })
+        ) {
+            self.clear_completed();
+        }
     }
 
     async fn observe(&self, assignment: Assignment) -> Result<ReaderEvidence, ProofFailure> {
         let shard = assignment.shard();
-        let mut inner = self.inner.lock().await;
+        let mut agent = self.agent.lock().await;
         // A fresh membership observation is required before every lifecycle
         // boundary; a guarded agent cannot re-register a different incarnation.
-        let _ = inner.agent.tick().await;
-        let observation = inner
-            .agent
-            .reader_observation(shard, &self.enrollment)
-            .await
-            .map_err(|_| ProofFailure::SourceUnavailable)?;
+        if !matches!(
+            agent.tick().await,
+            Ok(NodeTick::Registered { .. } | NodeTick::Renewed { .. })
+        ) {
+            self.clear_completed();
+            return Err(ProofFailure::SourceUnavailable);
+        }
+        let observation = match agent.reader_observation(shard, &self.enrollment).await {
+            Ok(observation) => observation,
+            Err(error) => {
+                if error == ControlError::LeaseLost {
+                    self.clear_completed();
+                }
+                return Err(ProofFailure::SourceUnavailable);
+            }
+        };
+        if self.enrollment.incarnation() != observation.incarnation {
+            self.clear_completed();
+            return Err(ProofFailure::SourceUnavailable);
+        }
         let recovery_open = observation.recovery.as_ref().is_some_and(|gate| {
             gate.phase == crate::catalog::codec::PHASE_NORMAL
                 && gate.operation().is_none()
@@ -2353,7 +2402,7 @@ impl GuardedReaderAuthority {
                 .into_boxed_slice(),
         );
         let lease = super::LocalLeaseProof::observed(
-            assignment.node_id(),
+            self.enrollment.node(),
             observation.incarnation,
             observation.valid_until,
         );
@@ -2370,7 +2419,10 @@ impl GuardedReaderAuthority {
             .ok_or(ProofFailure::UnknownPlacement)?;
         let routing = managed.routing();
         let snapshot = ProofSnapshot::new(Arc::new(observation.view), desired, Some(lease));
-        inner.last = Some(snapshot.clone());
+        *self
+            .completed
+            .lock()
+            .map_err(|_| ProofFailure::SourceUnavailable)? = Some(snapshot.clone());
         Ok(ReaderEvidence::new(
             snapshot,
             schema,
@@ -2385,11 +2437,11 @@ impl GuardedReaderAuthority {
 
 impl super::LocalProofSource for GuardedReaderAuthority {
     fn observe(&self) -> Result<ProofSnapshot, ProofFailure> {
-        let inner = self
-            .inner
-            .try_lock()
+        let completed = self
+            .completed
+            .lock()
             .map_err(|_| ProofFailure::SourceUnavailable)?;
-        inner.last.clone().ok_or(ProofFailure::SourceUnavailable)
+        completed.clone().ok_or(ProofFailure::SourceUnavailable)
     }
 }
 

@@ -43,15 +43,16 @@ use quervant_core::remote::{
 use quervant_core::search::{LexicalSearcher, SearchLimits};
 
 use quervant_distributed::catalog::{
-    EtcdCatalog, IndexId, IndexName, LogicalShardId, OperationId, ProvisioningOperationId,
-    RoutingTopology, SchemaVersion,
+    CatalogVersion, EtcdCatalog, IndexId, IndexLifecycle, IndexName, LogicalShardId, OperationId,
+    ProvisioningOperationId, RoutingTopology, SchemaVersion,
 };
 use quervant_distributed::control::{
     Advertisement, Assignment, AssignmentRevision, AssignmentRole, BeginOutcome,
     CONTROL_READ_CATEGORIES, ConfirmOutcome, ControlError, ControlReadCategory, ControlReadProbe,
-    ControlReader, Coordinator, CoordinatorId, CoordinatorTick, FailureDomain, FinishOutcome,
-    Incarnation, NodeAgent, NodeCapacity, NodeId, NodeProfile, NodeTick, PlacementPolicy, RoleMask,
-    bootstrap_control,
+    ControlReader, ControlView, Coordinator, CoordinatorId, CoordinatorTick, FailureDomain,
+    FinishOutcome, Incarnation, ManagedIndexView, NodeAgent, NodeCapacity, NodeId, NodeMode,
+    NodeProfile, NodeStatus, NodeTick, NodeView, ObservedReader, PlacementPolicy, ReaderMode,
+    ReaderPlacementView, RoleMask, ShardPlacementView, bootstrap_control,
 };
 use quervant_distributed::enrollment::{EnrollmentEntry, EnrollmentRoster};
 use quervant_distributed::publication::{
@@ -206,13 +207,151 @@ fn profile_with(readers: u8, bootstrap_slots: u8) -> NodeProfile {
     .unwrap()
 }
 
+fn second_profile_with(bootstrap_slots: u8) -> NodeProfile {
+    NodeProfile::new(
+        NodeId::new(2).unwrap(),
+        FailureDomain::new(2).unwrap(),
+        RoleMask::BOTH,
+        NodeCapacity::new(2, 2, bootstrap_slots, 12, 16).unwrap(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn two_node_reader_fixture_has_two_pending_slots_per_node() {
+    let first = profile_with(2, 2);
+    let second = second_profile_with(2);
+    assert_eq!(
+        (
+            first.capacity().bootstrap_slots(),
+            second.capacity().bootstrap_slots()
+        ),
+        (2, 2)
+    );
+    assert_eq!(
+        (
+            first.capacity().reader_slots(),
+            second.capacity().reader_slots()
+        ),
+        (2, 2)
+    );
+    assert_ne!(first.node_id(), second.node_id());
+    assert_ne!(first.domain(), second.domain());
+    assert_eq!(profile_with(2, 1).capacity().bootstrap_slots(), 1);
+    assert_eq!(second_profile_with(1).capacity().bootstrap_slots(), 1);
+}
+
+/// Resolve the two exact live Assign intents from an independent control view.
+fn desired_reader_pair(
+    view: &ControlView,
+    shard: LogicalShardId,
+) -> Option<(Assignment, Assignment)> {
+    let readers = view
+        .managed()
+        .iter()
+        .find(|index| index.index_id() == shard.index())?
+        .shards()
+        .iter()
+        .find(|entry| entry.shard() == shard)?
+        .readers();
+    if readers.len() != 2 {
+        return None;
+    }
+    let assigned = |id| {
+        readers
+            .iter()
+            .find(|reader| {
+                reader.assignment().node_id() == id
+                    && reader.assignment().incarnation() == incarnation()
+                    && reader.assignment().shard() == shard
+                    && reader.desired_mode() == ReaderMode::Assign
+            })
+            .map(|reader| *reader.assignment())
+    };
+    let (local, foreign) = (assigned(node())?, assigned(NodeId::new(2).unwrap())?);
+    [node(), NodeId::new(2).unwrap()]
+        .into_iter()
+        .all(|id| {
+            view.nodes().iter().any(|entry| {
+                entry.profile().node_id() == id && entry.live_incarnation() == Some(incarnation())
+            })
+        })
+        .then_some((local, foreign))
+}
+
+#[test]
+fn two_node_reader_pair_requires_live_exact_assignments() {
+    let shard = logical_shard(0);
+    let local = assignment(0);
+    let foreign = Assignment::new(
+        shard,
+        AssignmentRole::Reader,
+        NodeId::new(2).unwrap(),
+        incarnation(),
+        AssignmentRevision::new(1).unwrap(),
+    )
+    .unwrap();
+    let node_view = |profile: NodeProfile| NodeView {
+        profile,
+        mode: NodeMode::Enabled,
+        last_incarnation: Some(incarnation()),
+        live_incarnation: Some(incarnation()),
+        advertisement: Some(Advertisement::new(RoleMask::BOTH, 1, 0).unwrap()),
+        status: NodeStatus::Active,
+    };
+    let placement = |assignment| ReaderPlacementView {
+        assignment,
+        desired_mode: ReaderMode::Assign,
+        observed: ObservedReader::NotObserved,
+    };
+    let mut view = ControlView {
+        catalog_view: quervant_distributed::catalog::CatalogView::new(
+            cid(),
+            1,
+            1,
+            CatalogVersion::new(0),
+        )
+        .unwrap(),
+        term: 1,
+        leader: None,
+        state_revision: 1,
+        last_writing_term: 1,
+        nodes: vec![
+            node_view(profile_with(2, 2)),
+            node_view(second_profile_with(2)),
+        ],
+        managed: vec![ManagedIndexView {
+            index_id: index_id(),
+            schema_version: SchemaVersion::INITIAL,
+            schema_sha: [1; 32],
+            routing: RoutingTopology::new(2).unwrap(),
+            policy: PlacementPolicy::new(2, 2, 3, 3, 4).unwrap(),
+            catalog_current: true,
+            shards: vec![ShardPlacementView {
+                shard,
+                writer: None,
+                readers: vec![placement(local), placement(foreign)],
+                diagnostics: Vec::new(),
+            }],
+        }],
+    };
+    assert_eq!(desired_reader_pair(&view, shard), Some((local, foreign)));
+    view.nodes[1].live_incarnation = None;
+    assert_eq!(desired_reader_pair(&view, shard), None);
+    view.nodes[1].live_incarnation = Some(incarnation());
+    view.managed[0].shards[0].readers[1].desired_mode = ReaderMode::Drain;
+    assert_eq!(desired_reader_pair(&view, shard), None);
+    view.managed[0].shards[0].readers[1].desired_mode = ReaderMode::Assign;
+    view.managed[0].shards[0].readers.pop();
+    assert_eq!(desired_reader_pair(&view, shard), None);
+}
+
 fn temp_workspace(label: &str) -> PathBuf {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let serial = NEXT.fetch_add(1, Ordering::SeqCst);
-    std::env::temp_dir().join(format!(
-        "quervant-d05c-real-{}-{label}-{serial}",
-        std::process::id()
-    ))
+    tempfile::Builder::new()
+        .prefix(&format!("quervant-d05c-real-{label}-"))
+        .tempdir()
+        .expect("unique real reader workspace")
+        .keep()
 }
 
 fn query(snapshot: &quervant_core::index::ReaderSnapshot, term: &str) -> Vec<String> {
@@ -452,6 +591,10 @@ struct RealReaderRig {
     enrollment: EnrollmentEntry,
     roster: EnrollmentRoster,
     reader_assignment: Assignment,
+    second_renewal: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    )>,
     published: Option<PreparedGeneration>,
 }
 
@@ -467,6 +610,25 @@ impl RealReaderRig {
         reader_capacity: u8,
         bootstrap_slots: u8,
         materializations: u64,
+    ) -> Self {
+        Self::start_staged(
+            label,
+            reader_capacity,
+            bootstrap_slots,
+            materializations,
+            false,
+            false,
+        )
+        .await
+    }
+
+    async fn start_staged(
+        label: &str,
+        reader_capacity: u8,
+        bootstrap_slots: u8,
+        materializations: u64,
+        pause_before_finish: bool,
+        second_node: bool,
     ) -> Self {
         let schema = text_schema();
         let cluster = ClusterFixture::start().await;
@@ -512,8 +674,21 @@ impl RealReaderRig {
             ServiceRole::SearchNode,
         )
         .unwrap();
-        let roster =
-            EnrollmentRoster::new(cid(), cluster.native(), vec![enrollment.clone()]).unwrap();
+        let second_enrollment = second_node.then(|| {
+            EnrollmentEntry::new(
+                format!("d03-node-{:016x}", 2),
+                cluster.pki.nodes[1].fingerprint,
+                NodeId::new(2).unwrap(),
+                incarnation(),
+                ServiceRole::SearchNode,
+            )
+            .unwrap()
+        });
+        let mut entries = vec![enrollment.clone()];
+        entries.extend(second_enrollment.iter().cloned());
+        let roster = EnrollmentRoster::new(cid(), cluster.native(), entries).unwrap();
+        let local_profile = profile_with(reader_capacity, bootstrap_slots);
+        let second_profile = second_node.then(|| second_profile_with(bootstrap_slots));
         let mut enrollment_coord = Coordinator::with_enrollment(
             cluster.endpoints(&cluster.pki.coord_a),
             CoordinatorId::new(1).unwrap(),
@@ -522,9 +697,15 @@ impl RealReaderRig {
         .unwrap();
         acquire(&mut enrollment_coord).await;
         enrollment_coord
-            .configure_node(profile_with(reader_capacity, bootstrap_slots))
+            .configure_node(local_profile)
             .await
             .expect("configure node");
+        if let Some(profile) = second_profile {
+            enrollment_coord
+                .configure_node(profile)
+                .await
+                .expect("configure node 2");
+        }
         enrollment_coord
             .manage_index(index_id(), PlacementPolicy::new(2, 2, 3, 3, 4).unwrap())
             .await
@@ -539,6 +720,21 @@ impl RealReaderRig {
             agent.tick().await.expect("guarded registration"),
             NodeTick::Registered { .. }
         ));
+        let mut second_agent = if second_node {
+            let mut other = NodeAgent::new_guarded(
+                cluster.endpoints(&cluster.pki.nodes[1]),
+                NodeId::new(2).unwrap(),
+                Advertisement::new(RoleMask::BOTH, 1, 0).unwrap(),
+                incarnation(),
+            );
+            assert!(matches!(
+                other.tick().await.expect("node 2 registration"),
+                NodeTick::Registered { .. }
+            ));
+            Some(other)
+        } else {
+            None
+        };
         enrollment_coord
             .bootstrap_enrollment()
             .await
@@ -547,6 +743,12 @@ impl RealReaderRig {
             .enrol_node(node(), incarnation())
             .await
             .expect("node enrolment");
+        if second_enrollment.is_some() {
+            enrollment_coord
+                .enrol_node(NodeId::new(2).unwrap(), incarnation())
+                .await
+                .expect("node 2 enrolment");
+        }
         // The enrollment coordinator has no further role. Relinquish leadership
         // so the ordinary D04 control coordinator can acquire it immediately.
         let _ = enrollment_coord.resign().await;
@@ -555,7 +757,59 @@ impl RealReaderRig {
             CoordinatorId::new(2).unwrap(),
         );
         acquire(&mut coord).await;
-        let reader_assignment = ensure_assignments(&mut coord, &cluster, &mut agent).await;
+        let mut reader_assignment =
+            ensure_assignments(&mut coord, &cluster, &mut agent, second_agent.as_mut()).await;
+        if let Some(other) = second_agent.as_mut() {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+            loop {
+                agent.tick().await.expect("renew node 1");
+                other.tick().await.expect("renew node 2");
+                coord.tick().await.expect("two-node placement tick");
+                let mut reader = ControlReader::new(cluster.endpoints(&cluster.pki.observer));
+                let view = reader.view().await.expect("two-node desired view");
+                if let Some((local, _foreign)) = desired_reader_pair(&view, logical_shard(0)) {
+                    reader_assignment = local;
+                    break;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    // The fixture has one managed index and two shards. The
+                    // capped view Debug includes writer and reader modes/nodes.
+                    let placements: Vec<_> = view.managed().iter().take(2).collect();
+                    let pending = [node(), NodeId::new(2).unwrap()].map(|id| {
+                        view.managed()
+                            .iter()
+                            .flat_map(|index| index.shards())
+                            .flat_map(|shard| shard.readers())
+                            .filter(|reader| {
+                                reader.assignment().node_id() == id
+                                    && reader.desired_mode() == ReaderMode::Assign
+                                    && !matches!(
+                                        reader.observed(),
+                                        ObservedReader::ReportedReady { .. }
+                                    )
+                            })
+                            .count()
+                    });
+                    let nodes: Vec<_> = view.nodes().iter().take(2).collect();
+                    panic!(
+                        "two-node desired reader placement: placements={placements:?}, pending={pending:?}, nodes={nodes:?}"
+                    );
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+        let second_renewal = second_agent.map(|mut other| {
+            let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel();
+            let keeper = tokio::spawn(async move {
+                while tokio::time::timeout(std::time::Duration::from_secs(2), &mut stop_rx)
+                    .await
+                    .is_err()
+                {
+                    other.tick().await.expect("node 2 lease renewal");
+                }
+            });
+            (stop_tx, keeper)
+        });
         // Provision both shards through the existing D04 transaction route.
         let operation = provisioning(0x91);
         assert_eq!(
@@ -575,52 +829,89 @@ impl RealReaderRig {
                 ConfirmOutcome::Confirmed
             );
         }
-        let finish_store = fixture.authority_store(0);
-        assert_eq!(
-            coord
-                .finish_provisioning(index_id(), operation, op(0x92), &finish_store)
-                .await
-                .expect("finish provisioning"),
-            FinishOutcome::Provisioned
-        );
-        let grant = coord
-            .allocate_writer_grant(logical_shard(0), &fixture.authority_store(0))
-            .await
-            .expect("writer grant");
-        coord
-            .install_owner(
-                logical_shard(0),
-                grant.grant_id(),
-                &fixture.authority_store(0),
-            )
-            .await
-            .expect("install owner");
+        if !pause_before_finish {
+            Self::finish_initial_provisioning(&mut coord, &fixture).await;
+        }
 
+        let capacity_share = |profile: NodeProfile| {
+            quervant_distributed::capacity::NodeShare::new(
+                u64::from(profile.capacity().reader_slots()),
+                2,
+                materializations,
+                32,
+                4096,
+                8192,
+                8,
+                128,
+                64,
+            )
+            .unwrap()
+        };
+        let mut capacity_entries = vec![
+            quervant_distributed::capacity::CapacityEntry::new(
+                local_profile,
+                capacity_share(local_profile),
+                1,
+                "/var/lib/quervant/node-1",
+            )
+            .unwrap(),
+        ];
+        if let Some(profile) = second_profile {
+            capacity_entries.push(
+                quervant_distributed::capacity::CapacityEntry::new(
+                    profile,
+                    capacity_share(profile),
+                    2,
+                    "/var/lib/quervant/node-2",
+                )
+                .unwrap(),
+            );
+        }
         let capacity = quervant_distributed::capacity::CapacityRoster::new(
             cid(),
             cluster.native(),
-            vec![
-                quervant_distributed::capacity::CapacityEntry::new(
-                    profile_with(reader_capacity, bootstrap_slots),
-                    quervant_distributed::capacity::NodeShare::new(
-                        u64::from(reader_capacity),
-                        2,
-                        materializations,
-                        32,
-                        4096,
-                        8192,
-                        8,
-                        128,
-                        64,
-                    )
-                    .unwrap(),
-                    1,
-                    "/var/lib/quervant/node-1",
-                )
-                .unwrap(),
-            ],
+            capacity_entries,
         )
         .unwrap();
+        if let Some(foreign_profile) = second_profile {
+            let mut reader = ControlReader::new(cluster.endpoints(&cluster.pki.observer));
+            let view = reader.view().await.expect("independent two-node view");
+            assert_eq!(view.nodes().len(), 2, "both configured nodes are visible");
+            assert!(
+                view.managed()
+                    .iter()
+                    .any(|index| index.index_id() == index_id())
+            );
+            let (local, foreign) = desired_reader_pair(&view, logical_shard(0))
+                .expect("both enrolled nodes have exact live Assign readers");
+            assert_eq!(local, reader_assignment);
+            assert_eq!(foreign.node_id(), foreign_profile.node_id());
+            assert_eq!(*view.nodes()[0].profile(), local_profile);
+            assert_eq!(*view.nodes()[1].profile(), foreign_profile);
+            assert_eq!(capacity.entries().len(), 2);
+            assert_eq!(*capacity.entries()[0].profile(), local_profile);
+            assert_eq!(*capacity.entries()[1].profile(), foreign_profile);
+            assert_eq!(capacity.entries()[0].host_id(), 1);
+            assert_eq!(capacity.entries()[1].host_id(), 2);
+            assert_ne!(
+                capacity.entries()[0].workspace_root(),
+                capacity.entries()[1].workspace_root()
+            );
+            let old_roster = quervant_distributed::capacity::CapacityRoster::new(
+                cid(),
+                cluster.native(),
+                vec![capacity.entries()[0].clone()],
+            )
+            .unwrap();
+            assert_eq!(
+                old_roster.prepare(&view, std::iter::empty()).err(),
+                Some(ControlError::InvalidInput),
+                "the old one-entry fixture fails at prepare against the live view"
+            );
+            capacity
+                .prepare(&view, std::iter::empty())
+                .expect("the corrected roster prepares against the live view");
+        }
         let authority = Arc::new(GuardedReaderAuthority::new(agent, enrollment.clone()));
         let owner = Arc::new(
             LocalOwner::new(
@@ -653,8 +944,32 @@ impl RealReaderRig {
             enrollment,
             roster,
             reader_assignment,
+            second_renewal,
             published: None,
         }
+    }
+
+    async fn finish_initial_provisioning(coord: &mut Coordinator, fixture: &PublicationFixture) {
+        let finish_store = fixture.authority_store(0);
+        assert_eq!(
+            coord
+                .finish_provisioning(index_id(), provisioning(0x91), op(0x92), &finish_store)
+                .await
+                .expect("finish provisioning"),
+            FinishOutcome::Provisioned
+        );
+        let grant = coord
+            .allocate_writer_grant(logical_shard(0), &fixture.authority_store(0))
+            .await
+            .expect("writer grant");
+        coord
+            .install_owner(
+                logical_shard(0),
+                grant.grant_id(),
+                &fixture.authority_store(0),
+            )
+            .await
+            .expect("install owner");
     }
 
     fn shard(&self) -> LogicalShardId {
@@ -808,7 +1123,11 @@ impl RealReaderRig {
             .expect("revoke enrolment");
     }
 
-    async fn finish(self) {
+    async fn finish(mut self) {
+        if let Some((stop, keeper)) = self.second_renewal.take() {
+            let _ = stop.send(());
+            keeper.await.expect("node 2 renewal task");
+        }
         let _ = std::fs::remove_dir_all(&self.workspace);
         let _ = std::fs::remove_dir_all(self.verifier.workspace_root());
         self.cluster.finish().await;
@@ -819,6 +1138,7 @@ async fn ensure_assignments(
     coord: &mut Coordinator,
     cluster: &ClusterFixture,
     agent: &mut NodeAgent,
+    mut second_agent: Option<&mut NodeAgent>,
 ) -> Assignment {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(90);
     loop {
@@ -826,6 +1146,9 @@ async fn ensure_assignments(
             Ok(_) => "node renewed".to_owned(),
             Err(error) => format!("node tick {error:?}"),
         };
+        if let Some(other) = second_agent.as_deref_mut() {
+            other.tick().await.expect("node 2 placement renewal");
+        }
         let tick_note = match coord.tick().await {
             Ok(tick) => format!("coordinator {tick:?}"),
             Err(
@@ -998,6 +1321,306 @@ async fn reader_real_r01_empty_first_commit_actual_docs() {
     let response = rig.fixture.root_get(&rig.pointer_path());
     assert_eq!(response.status, 200, "authority pointer remains present");
 
+    rig.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn reader_real_r07_provisioning_refuses_then_first_commit_opens() {
+    let mut rig = RealReaderRig::start_staged("d05c-r07", 2, 1, 1, true, false).await;
+    let assignment = rig.assignment();
+    let mut catalog = EtcdCatalog::open(rig.cluster.config(&rig.cluster.pki.catalog_writer))
+        .await
+        .expect("catalog read");
+    let view = catalog.view().await.expect("catalog view");
+    assert_eq!(
+        catalog
+            .get_by_id(&view, index_id())
+            .await
+            .expect("pinned entry")
+            .expect("index entry")
+            .metadata()
+            .lifecycle(),
+        IndexLifecycle::Provisioning
+    );
+    let mut control = ControlReader::new(rig.cluster.endpoints(&rig.cluster.pki.observer));
+    let desired = control.view().await.expect("desired view");
+    assert!(
+        desired
+            .managed()
+            .iter()
+            .flat_map(|index| index.shards())
+            .flat_map(|shard| shard.readers())
+            .any(|reader| *reader.assignment() == assignment)
+    );
+    let raw = rig.fixture.root_get(&rig.pointer_path()).body;
+    let pointer = PublicationPointer::decode(&raw, rig.shard()).expect("canonical initial QPUB");
+    assert_eq!(pointer.encode().unwrap(), raw);
+    assert!(pointer.committed().is_none());
+    let recovery_key = quervant_distributed::catalog::store::recovery_key(rig.shard());
+    let recovery = rig
+        .cluster
+        .root()
+        .try_exact(&recovery_key)
+        .await
+        .expect("recovery read")
+        .expect("initialized recovery");
+    let recovery =
+        crate::catalog::codec::RecoveryControl::decode(&recovery.value).expect("recovery decode");
+    assert_eq!(recovery.phase, crate::catalog::codec::PHASE_NORMAL);
+    assert!(recovery.operation().is_none());
+
+    let before = (
+        rig.lifecycle.qpub_reads(),
+        rig.lifecycle.core_opens(),
+        rig.lifecycle.owner().snapshot().records,
+        workspace_entries(&rig.workspace),
+    );
+    assert_eq!(
+        rig.reconcile(assignment)
+            .await
+            .expect_err("Provisioning cannot activate"),
+        ReaderError::Proof(ProofFailure::SourceUnavailable)
+    );
+    assert_eq!(
+        (
+            rig.lifecycle.qpub_reads(),
+            rig.lifecycle.core_opens(),
+            rig.lifecycle.owner().snapshot().records,
+            workspace_entries(&rig.workspace)
+        ),
+        before
+    );
+
+    RealReaderRig::finish_initial_provisioning(&mut rig.coord, &rig.fixture).await;
+    assert_eq!(
+        rig.reconcile(assignment).await.expect("Provisioned Empty"),
+        ReaderObservation::Empty
+    );
+    let prepared = rig
+        .prepare(RemoteBaseGeneration::Empty, "r07", "provisioned")
+        .await;
+    rig.publish(&prepared, 0xa7).await;
+    assert_eq!(
+        rig.reconcile(assignment).await.expect("committed"),
+        ReaderObservation::Ready
+    );
+    let pin = rig.pin(assignment).await.expect("committed pin");
+    assert_eq!(
+        query(pin.snapshot().unwrap(), "provisioned"),
+        vec!["r07".to_owned()]
+    );
+    drop(pin);
+    rig.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn reader_real_r08_completed_proof_survives_agent_lock_but_not_lease_loss() {
+    let mut rig = RealReaderRig::start("d05c-r08", 2).await;
+    assert_eq!(
+        LocalProofSource::observe(&*rig.authority).err(),
+        Some(ProofFailure::SourceUnavailable),
+        "no B2 proof exists before the first complete reader observation"
+    );
+    assert_eq!(rig.lifecycle.owner().snapshot().records, 0);
+    let assignment = rig.assignment();
+    rig.open_committed("r08", "lockproof").await;
+    assert_eq!(
+        rig.reconcile(assignment).await.expect("ready"),
+        ReaderObservation::Ready
+    );
+    let old_pin = rig.pin(assignment).await.expect("old pin");
+    let operation = rig
+        .lifecycle
+        .status(assignment)
+        .operation
+        .expect("installed operation");
+    let proof = LocalProofSource::observe(&*rig.authority).expect("completed proof");
+    assert_eq!(proof.lease().expect("lease").node, node());
+    let probe = Arc::new(ControlReadProbe::new(control_read_keys(&rig)));
+    rig.authority
+        .install_control_read_probe(Arc::clone(&probe))
+        .await;
+    let control_before: Vec<_> = ControlReadCategory::ALL
+        .iter()
+        .map(|category| probe.completed(*category))
+        .collect();
+    let before = rig.lifecycle.owner().snapshot();
+    let counters = (
+        rig.lifecycle.evidence_observations(),
+        rig.lifecycle.qpub_reads(),
+        rig.lifecycle.core_opens(),
+        rig.reader.get_keys().len(),
+    );
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let authority = Arc::clone(&rig.authority);
+    let held = tokio::spawn(async move { authority.hold_agent_lock(entered_tx, release_rx).await });
+    entered_rx.await.expect("actual agent lock held");
+    let scope = rig
+        .lifecycle
+        .owner()
+        .store_scope(operation)
+        .expect("B2 scope under agent lock");
+    let extra_pin = rig
+        .lifecycle
+        .owner()
+        .pin(operation)
+        .expect("B2 pin under agent lock");
+    assert_eq!(rig.lifecycle.owner().snapshot().held, before.held);
+    assert!(!rig.lifecycle.owner().snapshot().admission_closed);
+    assert_eq!(
+        (
+            rig.lifecycle.evidence_observations(),
+            rig.lifecycle.qpub_reads(),
+            rig.lifecycle.core_opens(),
+            rig.reader.get_keys().len()
+        ),
+        counters
+    );
+    let control_after: Vec<_> = ControlReadCategory::ALL
+        .iter()
+        .map(|category| probe.completed(*category))
+        .collect();
+    assert_eq!(
+        control_after, control_before,
+        "B2 proof uses no control read under agent lock"
+    );
+    drop(scope);
+    drop(extra_pin);
+    let _ = release_tx.send(());
+    held.await.expect("lock task");
+
+    // The observed guarded lease is then revoked through the real etcd API.
+    let live = rig
+        .cluster
+        .root()
+        .try_exact(&quervant_distributed::control::live_key(node()))
+        .await
+        .expect("live read")
+        .expect("live record");
+    assert_ne!(live.lease, 0);
+    rig.cluster
+        .root()
+        .try_revoke_lease(live.lease)
+        .await
+        .expect("revoke local lease");
+    rig.authority.refresh().await;
+    assert_eq!(
+        LocalProofSource::observe(&*rig.authority).err(),
+        Some(ProofFailure::SourceUnavailable)
+    );
+    assert!(
+        rig.lifecycle.pin(assignment).await.is_err(),
+        "lost session refuses new pin"
+    );
+    assert_eq!(
+        rig.lifecycle.owner().snapshot().held,
+        before.held,
+        "old physical pin remains charged"
+    );
+    assert_eq!(
+        query(old_pin.snapshot().unwrap(), "lockproof"),
+        vec!["r08".to_owned()]
+    );
+    drop(old_pin);
+    rig.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn reader_real_r09_foreign_desire_cannot_fence_local_reader() {
+    let mut rig = RealReaderRig::start_staged("d05c-r09", 2, 2, 1, false, true).await;
+    let local = rig.assignment();
+    rig.open_committed("r09", "localproof").await;
+    assert_eq!(
+        rig.reconcile(local).await.expect("local ready"),
+        ReaderObservation::Ready
+    );
+    let old_pin = rig.pin(local).await.expect("local pin");
+    let proof = LocalProofSource::observe(&*rig.authority).expect("completed local proof");
+    assert_eq!(proof.lease().expect("lease").node, node());
+    let probe = Arc::new(ControlReadProbe::new(control_read_keys(&rig)));
+    rig.authority
+        .install_control_read_probe(Arc::clone(&probe))
+        .await;
+    let misbound = EnrollmentEntry::new(
+        format!("d03-node-{:016x}", 2),
+        rig.cluster.pki.nodes[1].fingerprint,
+        NodeId::new(2).unwrap(),
+        incarnation(),
+        ServiceRole::SearchNode,
+    )
+    .unwrap();
+    let reads_before: Vec<_> = ControlReadCategory::ALL
+        .iter()
+        .map(|category| probe.completed(*category))
+        .collect();
+    assert_eq!(
+        rig.authority
+            .observe_misbound_enrollment(rig.shard(), &misbound)
+            .await,
+        Err(ControlError::LeaseLost)
+    );
+    let reads_after: Vec<_> = ControlReadCategory::ALL
+        .iter()
+        .map(|category| probe.completed(*category))
+        .collect();
+    assert_eq!(
+        reads_after, reads_before,
+        "misbound enrollment refused before control I/O"
+    );
+
+    rig.coord.tick().await.expect("placement tick");
+    let mut reader = ControlReader::new(rig.cluster.endpoints(&rig.cluster.pki.observer));
+    let view = reader.view().await.expect("independent control view");
+    let (still_local, foreign) =
+        desired_reader_pair(&view, local.shard()).expect("exact live desired reader pair");
+    assert_eq!(still_local, local, "local desire remained exact");
+    let owner_before = rig.lifecycle.owner().snapshot();
+    let counters = (
+        rig.lifecycle.evidence_observations(),
+        rig.lifecycle.qpub_reads(),
+        rig.lifecycle.core_opens(),
+        rig.reader.get_keys().len(),
+        workspace_entries(&rig.workspace),
+    );
+    assert_eq!(
+        rig.lifecycle
+            .reconcile(foreign)
+            .await
+            .expect_err("foreign reconcile"),
+        ReaderError::Proof(ProofFailure::WrongNode)
+    );
+    assert_eq!(
+        rig.lifecycle.pin(foreign).await.err(),
+        Some(ReaderError::Proof(ProofFailure::WrongNode))
+    );
+    assert_eq!(
+        (
+            rig.lifecycle.evidence_observations(),
+            rig.lifecycle.qpub_reads(),
+            rig.lifecycle.core_opens(),
+            rig.reader.get_keys().len(),
+            workspace_entries(&rig.workspace)
+        ),
+        counters,
+        "foreign entry has no local or remote reader work"
+    );
+    let owner_after = rig.lifecycle.owner().snapshot();
+    assert_eq!(owner_after.held, owner_before.held);
+    assert_eq!(owner_after.records, owner_before.records);
+    assert!(!owner_after.admission_closed);
+    assert_eq!(
+        query(old_pin.snapshot().unwrap(), "localproof"),
+        vec!["r09".to_owned()]
+    );
+    assert_eq!(
+        rig.reconcile(local).await.expect("healthy local reconcile"),
+        ReaderObservation::Ready
+    );
+    drop(old_pin);
     rig.finish().await;
 }
 

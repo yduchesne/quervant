@@ -83,7 +83,7 @@ mod store;
 pub mod types;
 
 #[cfg(test)]
-pub(crate) use backend::state_key;
+pub(crate) use backend::{live_key, state_key};
 pub use driver::{ControlReader, Coordinator, NodeAgent, bootstrap_control};
 pub use etcd::ControlEndpoints;
 #[cfg(test)]

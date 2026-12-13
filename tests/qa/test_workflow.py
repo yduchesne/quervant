@@ -492,9 +492,9 @@ class StandardWorkflowContractTests(unittest.TestCase):
             rustfs_runner,
         )
         self.assertIn('readonly -a READER_REAL_LIB_TESTS=(', rustfs_runner)
-        self.assertIn('--ignored --test-threads=1 reader_real_', rustfs_runner)
+        self.assertIn('--exact "local::reader_real::${name}"', rustfs_runner)
         self.assertIn('--reader-smoke)', rustfs_runner)
-        self.assertIn('READER_SMOKE_TEST="local::reader_real::', rustfs_runner)
+        self.assertIn('readonly -a READER_SMOKE_TESTS=(', rustfs_runner)
         self.assertIn("D05-C reader selection contains duplicate case names", rustfs_runner)
         reader_source = (
             ROOT
@@ -512,6 +512,9 @@ class StandardWorkflowContractTests(unittest.TestCase):
             "reader_real_r05_pins_overlap_and_full_capacity_rollover",
             "reader_real_r05b_two_slot_overlap_and_private_parents",
             "reader_real_r06_closed_gate_lost_enrollment_and_drain",
+            "reader_real_r07_provisioning_refuses_then_first_commit_opens",
+            "reader_real_r08_completed_proof_survives_agent_lock_but_not_lease_loss",
+            "reader_real_r09_foreign_desire_cannot_fence_local_reader",
         ):
             self.assertIn(name, rustfs_runner)
             self.assertIn(name, reader_source)
@@ -1539,6 +1542,9 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
             "reader_real_r05_pins_overlap_and_full_capacity_rollover",
             "reader_real_r05b_two_slot_overlap_and_private_parents",
             "reader_real_r06_closed_gate_lost_enrollment_and_drain",
+            "reader_real_r07_provisioning_refuses_then_first_commit_opens",
+            "reader_real_r08_completed_proof_survives_agent_lock_but_not_lease_loss",
+            "reader_real_r09_foreign_desire_cannot_fence_local_reader",
         )
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
@@ -1582,14 +1588,13 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
                 + "  else\n"
                 + "".join(f"    echo 'control::tests::publication_g2_real::{name}: test'\n" for name in g2_tests)
                 + "".join(f"    echo 'control::tests::publication_g2_real::{name}: test'\n" for name in i_tests)
-                + "    echo 'local::reader_real::reader_real_r01_empty_first_commit_actual_docs: test'\n"
-                + "    if [[ \"${QA_OMIT_READER_CASE:-}\" != \"r02\" ]]; then echo '"
-                "local::reader_real::reader_real_r02_exact_cold_wrong_manifest_generation: test'; fi\n"
-                + "    echo 'local::reader_real::reader_real_r03_owner_only_and_divergent_equal_generation: test'\n"
-                + "    echo 'local::reader_real::reader_real_r04_interrupted_bootstrap_and_stale_completion: test'\n"
-                + "    echo 'local::reader_real::reader_real_r05_pins_overlap_and_full_capacity_rollover: test'\n"
-                + "    echo 'local::reader_real::reader_real_r05b_two_slot_overlap_and_private_parents: test'\n"
-                + "    echo 'local::reader_real::reader_real_r06_closed_gate_lost_enrollment_and_drain: test'\n"
+                + "".join(
+                    f'    if [[ "${{QA_OMIT_READER_CASE:-}}" != "{name}" ]]; then '
+                    f"echo 'local::reader_real::{name}: test'; fi\n"
+                    for name in reader_tests
+                )
+                + "    if [[ \"${QA_DUPLICATE_READER_CASE:-0}\" == \"1\" ]]; then "
+                "echo 'local::reader_real::reader_real_r08_completed_proof_survives_agent_lock_but_not_lease_loss: test'; fi\n"
                 + "  fi\n"
                 "  exit 0\n"
                 "fi\n"
@@ -1621,8 +1626,9 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
             self.assertEqual(result.returncode, 0, result.stderr)
             calls = log.read_text(encoding="utf-8").splitlines()
             reader_runs = [call for call in calls if "reader_real_" in call and "--list" not in call]
-            self.assertEqual(len(reader_runs), 1, calls)
-            self.assertIn("--ignored --test-threads=1 reader_real_", reader_runs[0])
+            self.assertEqual(len(reader_runs), len(reader_tests), calls)
+            for name, call in zip(reader_tests, reader_runs):
+                self.assertIn(f"--exact local::reader_real::{name}", call)
             self.assertIn(
                 "D04-P2/D04-D/D04-E/D04-G2/D04-I/D05-C publication and reader acceptance passed",
                 result.stdout,
@@ -1632,7 +1638,7 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
             # D04 cases were found, and never runs a partial reader selection.
             log = root / "cargo-missing.log"
             env["QA_CARGO_LOG"] = str(log)
-            env["QA_OMIT_READER_CASE"] = "r02"
+            env["QA_OMIT_READER_CASE"] = reader_tests[-1]
             result = subprocess.run(
                 ["bash", str(runner), "--publication"],
                 cwd=ROOT,
@@ -1642,17 +1648,55 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
                 timeout=120,
             )
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn("D05-C lib target is missing executable test", result.stderr)
+            self.assertIn("D05-C lib target is missing or duplicating executable test", result.stderr)
             self.assertNotIn("publication lib discovery failed", result.stderr)
             self.assertNotIn("D05-C publication and reader acceptance passed", result.stdout)
             self.assertFalse(
                 any("reader_real_" in call and "--list" not in call for call in log.read_text(encoding="utf-8").splitlines())
             )
 
+            # A duplicate discovered real case is also a hard failure.
+            env.pop("QA_OMIT_READER_CASE", None)
+            env["QA_DUPLICATE_READER_CASE"] = "1"
+            log = root / "cargo-duplicate.log"
+            env["QA_CARGO_LOG"] = str(log)
+            result = subprocess.run(
+                ["bash", str(runner), "--publication"], cwd=ROOT, env=env,
+                capture_output=True, text=True, timeout=120,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("missing or duplicating executable test", result.stderr)
+            self.assertFalse(any("reader_real_" in call and "--list" not in call
+                for call in log.read_text(encoding="utf-8").splitlines()))
+
+            # Smoke executes R01 and all new witnesses by exact name, serially.
+            env.pop("QA_DUPLICATE_READER_CASE", None)
+            log = root / "cargo-smoke.log"
+            env["QA_CARGO_LOG"] = str(log)
+            result = subprocess.run(
+                ["bash", str(runner), "--reader-smoke"], cwd=ROOT, env=env,
+                capture_output=True, text=True, timeout=120,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            smoke_runs = [call for call in log.read_text(encoding="utf-8").splitlines()
+                if "reader_real_" in call and "--list" not in call]
+            self.assertEqual(len(smoke_runs), 4)
+            for name, call in zip((reader_tests[0], *reader_tests[-3:]), smoke_runs):
+                self.assertIn(f"--exact local::reader_real::{name}", call)
+            env["QA_OMIT_READER_CASE"] = reader_tests[-2]
+            log = root / "cargo-smoke-missing.log"
+            env["QA_CARGO_LOG"] = str(log)
+            result = subprocess.run(
+                ["bash", str(runner), "--reader-smoke"], cwd=ROOT, env=env,
+                capture_output=True, text=True, timeout=120,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("missing or duplicating reader smoke case", result.stderr)
+            env.pop("QA_OMIT_READER_CASE", None)
+
             # A Cargo failure in the reader selection propagates without a PASS.
             log = root / "cargo-fail.log"
             env = dict(env)
-            env.pop("QA_OMIT_READER_CASE", None)
             env["QA_CARGO_LOG"] = str(log)
             env["QA_FAIL_READER"] = "1"
             result = subprocess.run(
@@ -1665,6 +1709,15 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
             )
             self.assertNotEqual(result.returncode, 0)
             self.assertNotIn("D05-C publication and reader acceptance passed", result.stdout)
+
+            log = root / "cargo-smoke-fail.log"
+            env["QA_CARGO_LOG"] = str(log)
+            result = subprocess.run(
+                ["bash", str(runner), "--reader-smoke"], cwd=ROOT, env=env,
+                capture_output=True, text=True, timeout=120,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("D05-C reader smoke passed", result.stdout)
 
 
 
