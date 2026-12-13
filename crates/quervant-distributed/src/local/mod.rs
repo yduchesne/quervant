@@ -36,14 +36,19 @@
 //!   open task actually settles. The role slot, memory and workspace charge is
 //!   retained until settlement, the last model pin and verified cleanup.
 //! * Opening, drain, revocation and shutdown close new admission immediately.
+//!   A new model pin or explicit store scope additionally requires open
+//!   admission and one fresh exact assignment proof at its own commitment.
 //!   An opening is cancelled at its own 120-second deadline, while a drain keeps
 //!   already admitted work until the earlier applicable opening deadline or the
 //!   30-second grace expiry. Explicit cancellation, proof loss and shutdown
 //!   cancel immediately. No timeout, unwind or future drop asserts task
 //!   termination or refunds an unresolved reservation.
 //! * Every scoped store call owns a guard from invocation to actual provider
-//!   settlement. A call dropped after dispatch retains its charge and provider
-//!   capacity and quarantines admission; owner drop fences surviving scopes.
+//!   settlement. Its absolute deadline is the earlier of the operation's phase
+//!   boundary and the observed lease, and the final logical dispatch rechecks
+//!   that bound for PUT, GET, HEAD and DELETE. A call dropped after dispatch
+//!   retains its charge and provider capacity and quarantines admission; owner
+//!   drop fences surviving scopes.
 //! * A failed or unwound cleanup quarantines node admission and keeps the
 //!   charge. A returned failure may be retried; an uncertain unwind may not,
 //!   and a clean owned cleanup releases exactly once.
@@ -837,6 +842,39 @@ struct AdmittedProof {
     lease_until: Instant,
 }
 
+/// The kind of new acquisition that must pass the shared admission gate.
+///
+/// A pin adds one owned model reference; an explicit scope adds no pin and only
+/// borrows the already admitted operation for a bounded interval.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AcquisitionKind {
+    /// A retained model pin on an existing handle.
+    Pin,
+    /// A newly issued explicit scope on an existing handle.
+    Scope,
+}
+
+impl AcquisitionKind {
+    /// The established typed refusal when admission is closed.
+    const fn closed(self, id: LocalOperationId) -> LocalError {
+        match self {
+            Self::Pin => LocalError::AdmissionClosed,
+            Self::Scope => LocalError::Cancelled(id),
+        }
+    }
+}
+
+/// One proof-checked acquisition committed under the owner lock.
+struct Acquisition {
+    phase: Phase,
+    opening_boundary: Instant,
+    lease_until: Instant,
+    committed_at: Instant,
+    node_deadline: Option<Instant>,
+    cancellation: CancellationToken,
+    live: Arc<AtomicBool>,
+}
+
 impl fmt::Debug for OwnerInner {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -1002,6 +1040,54 @@ impl OwnerInner {
         Self::placement(snapshot.view(), assignment).ok_or(ProofFailure::UnknownPlacement)
     }
 
+    /// The single cheap and commit-time decision for one new pin or explicit
+    /// scope. The caller holds the owner lock.
+    ///
+    /// Before the proof observation this refuses unknown, queued, retiring and
+    /// already-closed identities without any proof scan. After the observation
+    /// it rechecks admission, quarantine, identity, phase, liveness,
+    /// cancellation and the opening deadline so a concurrent retirement cannot
+    /// authorize a stale acquisition.
+    fn check_acquisition(
+        &self,
+        state: &OwnerState,
+        id: LocalOperationId,
+        kind: AcquisitionKind,
+        now: Instant,
+    ) -> Result<Instant, LocalError> {
+        if !self.is_alive() {
+            return Err(kind.closed(id));
+        }
+        let record = state.record(id).ok_or(LocalError::UnknownOperation)?;
+        match record.phase {
+            Phase::Opening | Phase::Active => {}
+            Phase::Queued => {
+                return Err(match kind {
+                    AcquisitionKind::Pin => LocalError::Stale(id),
+                    AcquisitionKind::Scope => LocalError::Cancelled(id),
+                });
+            }
+            Phase::Retiring => return Err(LocalError::Cancelled(id)),
+        }
+        if !record.live.load(Ordering::Acquire)
+            || record.cancellation.is_cancelled()
+            || record.uncertain
+        {
+            return Err(LocalError::Cancelled(id));
+        }
+        if !state.admission.is_open() {
+            return Err(kind.closed(id));
+        }
+        if let Some(pending) = state.quarantine() {
+            return Err(LocalError::CleanupPending(pending));
+        }
+        let boundary = record.opening_boundary(state.node_deadline);
+        if record.phase == Phase::Opening && now >= boundary {
+            return Err(LocalError::Deadline(id));
+        }
+        Ok(boundary)
+    }
+
     /// Observe and validate one proof at a checked boundary.
     fn prove(&self, assignment: Assignment, now: Instant) -> Result<AdmittedProof, LocalError> {
         let snapshot = self.proof.observe().map_err(LocalError::Unproven)?;
@@ -1133,10 +1219,16 @@ impl OwnerInner {
         Ok(store::CallGuard::waiting(Arc::clone(self), id))
     }
 
-    /// Recheck the exact owner and operation liveness at the logical dispatch
-    /// point. Only a successful transition counts the call as dispatched.
-    fn dispatch_call(&self, id: LocalOperationId) -> Result<(), ObjectStoreError> {
+    /// Recheck the exact owner and operation liveness and the scope deadline at
+    /// the logical dispatch point. Only a successful transition counts the call
+    /// as dispatched.
+    fn dispatch_call(
+        &self,
+        id: LocalOperationId,
+        deadline: Instant,
+    ) -> Result<(), ObjectStoreError> {
         let mut state = self.lock();
+        let now = Instant::now();
         if !self.is_alive() {
             return Err(ObjectStoreError::Cancelled);
         }
@@ -1150,10 +1242,54 @@ impl OwnerInner {
         {
             return Err(ObjectStoreError::Cancelled);
         }
+        if now >= deadline {
+            return Err(ObjectStoreError::Timeout);
+        }
         record.calls_waiting = record.calls_waiting.saturating_sub(1);
         record.calls_active = record.calls_active.saturating_add(1);
         state.predispatch_waiting = state.predispatch_waiting.saturating_sub(1);
         Ok(())
+    }
+
+    /// The combined final GET dispatch point.
+    ///
+    /// The liveness, deadline and GET-credit decision and the
+    /// waiting-to-active transition are one ordered commit under the fixed
+    /// owner-then-bucket lock order. `Ok(false)` means another GET consumed the
+    /// observed credit: nothing was debited or dispatched and the caller must
+    /// release its permit and resume the finite credit wait. No lock is held
+    /// across provider I/O.
+    fn dispatch_get(
+        &self,
+        id: LocalOperationId,
+        deadline: Instant,
+        bytes: u64,
+    ) -> Result<bool, ObjectStoreError> {
+        let mut state = self.lock();
+        let now = Instant::now();
+        if !self.is_alive() {
+            return Err(ObjectStoreError::Cancelled);
+        }
+        let Some(record) = state.record_mut(id) else {
+            return Err(ObjectStoreError::Cancelled);
+        };
+        if !matches!(record.phase, Phase::Opening | Phase::Active)
+            || !record.live.load(Ordering::Acquire)
+            || record.cancellation.is_cancelled()
+            || record.uncertain
+        {
+            return Err(ObjectStoreError::Cancelled);
+        }
+        if now >= deadline {
+            return Err(ObjectStoreError::Timeout);
+        }
+        if !self.gate.try_debit(bytes) {
+            return Ok(false);
+        }
+        record.calls_waiting = record.calls_waiting.saturating_sub(1);
+        record.calls_active = record.calls_active.saturating_add(1);
+        state.predispatch_waiting = state.predispatch_waiting.saturating_sub(1);
+        Ok(true)
     }
 
     /// A predispatch call ended without any provider work. Its waiting count is
@@ -1204,14 +1340,22 @@ impl OwnerInner {
 
     /// The single settlement path for one supervised task.
     fn settle(&self, id: LocalOperationId, outcome: OpenOutcome) {
-        let now = Instant::now();
+        let observed_at = Instant::now();
         let proof = if matches!(outcome, OpenOutcome::Opened) {
-            Some(self.prove(id.assignment, now))
+            Some(self.prove(id.assignment, observed_at))
         } else {
             None
         };
+        // Installation is a final state transition: the observed lease must
+        // still be fresh after proof validation, not merely when it began. The
+        // commitment time is sampled under the owner lock.
         {
             let mut state = self.lock();
+            let committed_at = Instant::now();
+            let lease_fresh = matches!(
+                &proof,
+                Some(Ok(admitted)) if committed_at < admitted.lease_until
+            );
             let node_deadline = state.node_deadline;
             let admission_open = state.admission.is_open();
             let Some(record) = state.record_mut(id) else {
@@ -1238,7 +1382,8 @@ impl OwnerInner {
                     && admission_open
                     && record.live.load(Ordering::Acquire)
                     && matches!(proof, Some(Ok(_)))
-                    && now < deadline;
+                    && lease_fresh
+                    && committed_at < deadline;
                 if installed {
                     record.phase = Phase::Active;
                     record.outcome = Some(OperationOutcome::Installed);
@@ -1246,9 +1391,12 @@ impl OwnerInner {
                     record.retire();
                     let reason = match outcome {
                         OpenOutcome::Failed => OperationOutcome::OpenFailed,
-                        OpenOutcome::Opened if now >= deadline => OperationOutcome::Deadline,
+                        OpenOutcome::Opened if committed_at >= deadline => {
+                            OperationOutcome::Deadline
+                        }
                         OpenOutcome::Opened
-                            if matches!(proof, Some(Err(LocalError::Unproven(_)))) =>
+                            if !lease_fresh
+                                || matches!(proof, Some(Err(LocalError::Unproven(_)))) =>
                         {
                             OperationOutcome::ProofRejected
                         }
@@ -1537,6 +1685,13 @@ impl LocalOwner {
         self.inner.gate.available_provider_calls()
     }
 
+    /// The retained GET credit units, used only by the deadline negative
+    /// controls to observe that an expired call never debited the bucket.
+    #[cfg(test)]
+    pub(crate) fn available_get_credit(&self) -> u128 {
+        self.inner.gate.get_credit_units()
+    }
+
     /// One explicit operation observation.
     pub(crate) fn operation(&self, id: LocalOperationId) -> Option<OperationSnapshot> {
         let state = self.inner.lock();
@@ -1595,6 +1750,12 @@ impl LocalOwner {
         state.admission_error()?;
         if let Some(id) = state.quarantine() {
             return Err(LocalError::CleanupPending(id));
+        }
+        // The observed lease must still be fresh at the final admission
+        // transition; a lease that expired after the proof observation cannot
+        // enqueue new work.
+        if Instant::now() >= proof.lease_until {
+            return Err(LocalError::Unproven(ProofFailure::LeaseExpired));
         }
         // One owner lifetime is bound to its first admitted incarnation. A
         // coherent rollover closes this owner to new work and retires its old
@@ -1753,9 +1914,16 @@ impl LocalOwner {
         let runtime =
             tokio::runtime::Handle::try_current().map_err(|_| LocalError::InvalidConfiguration)?;
         // Only an admitted candidate contributes to the recorded node peak.
+        // The observed lease must still be fresh after the bounded charge scan
+        // and D05-B preparation; otherwise the still-queued attempt is discarded
+        // with no task, charge or provider call.
+        if Instant::now() >= proof.lease_until {
+            state.discard_queued(id);
+            return Err(LocalError::Unproven(ProofFailure::LeaseExpired));
+        }
         state.peak.max_with(Usage::from_node_usage(usage));
 
-        let store_deadline = now + OPEN_DEADLINE;
+        let store_deadline = (now + OPEN_DEADLINE).min(proof.lease_until);
         let operation_scope = {
             let record = state.record_mut(id).ok_or(LocalError::Stale(id))?;
             record.phase = Phase::Opening;
@@ -1800,104 +1968,105 @@ impl LocalOwner {
 
     /// Build the bounded data-store scope of one admitted operation.
     ///
-    /// An opening scope retains the dispatch-time absolute open deadline. An
-    /// installed active handle has no opening deadline; it first obtains fresh
-    /// per-assignment proof and then issues a new scope bounded by 120 seconds
-    /// from issuance, the observed lease expiry and any earlier drain boundary.
-    /// No scope extends an existing cancellation boundary.
+    /// A new pin or explicit scope requires open admission and one fresh exact
+    /// assignment proof. An opening scope is bounded by the earlier of the
+    /// operation's opening boundary and the observed lease expiry. An installed
+    /// active handle has no opening deadline; it is bounded by 120 seconds from
+    /// issuance, the observed lease expiry and any earlier drain boundary. No
+    /// scope extends an existing cancellation boundary.
     ///
     /// # Errors
     ///
-    /// Returns [`LocalError::UnknownOperation`], [`LocalError::Cancelled`],
-    /// [`LocalError::Deadline`] or a typed proof refusal when the operation may
-    /// no longer issue calls.
+    /// Returns [`LocalError::UnknownOperation`], [`LocalError::AdmissionClosed`],
+    /// [`LocalError::Cancelled`], [`LocalError::Deadline`] or a typed proof
+    /// refusal when the operation may no longer issue calls.
     pub(crate) fn store_scope(&self, id: LocalOperationId) -> Result<StoreScope, LocalError> {
-        let now = Instant::now();
-        let phase = {
-            let state = self.inner.lock();
-            let record = state.record(id).ok_or(LocalError::UnknownOperation)?;
-            if !matches!(record.phase, Phase::Opening | Phase::Active)
-                || !record.live.load(Ordering::Acquire)
-                || record.cancellation.is_cancelled()
-                || record.uncertain
-            {
-                return Err(LocalError::Cancelled(id));
-            }
-            record.phase
-        };
-        match phase {
-            Phase::Opening => {
-                let state = self.inner.lock();
-                let record = state.record(id).ok_or(LocalError::UnknownOperation)?;
-                if record.phase != Phase::Opening || !record.live.load(Ordering::Acquire) {
-                    return Err(LocalError::Cancelled(id));
-                }
-                let deadline = record.opening_boundary(state.node_deadline);
-                if now >= deadline {
-                    return Err(LocalError::Deadline(id));
-                }
-                let scope_deadline = (now + OPEN_DEADLINE).min(deadline);
-                Ok(StoreScope::new(
-                    Arc::clone(&self.inner),
-                    id,
-                    Arc::clone(&self.inner.gate),
-                    record.cancellation.clone(),
-                    Arc::clone(&record.live),
-                    scope_deadline,
-                ))
-            }
+        let acquired = self.acquire(id, AcquisitionKind::Scope)?;
+        let deadline = match acquired.phase {
+            Phase::Opening => acquired.opening_boundary.min(acquired.lease_until),
             Phase::Active => {
-                // Fresh proof and lease observation precede any new physical I/O.
-                let proof = self.inner.prove(id.assignment, now)?;
-                let state = self.inner.lock();
-                if !state.admission.is_open() {
-                    return Err(LocalError::Cancelled(id));
-                }
-                let record = state.record(id).ok_or(LocalError::UnknownOperation)?;
-                if record.phase != Phase::Active
-                    || !record.live.load(Ordering::Acquire)
-                    || record.cancellation.is_cancelled()
-                {
-                    return Err(LocalError::Cancelled(id));
-                }
-                let mut deadline = (now + OPEN_DEADLINE).min(proof.lease_until);
-                if let Some(node_deadline) = state.node_deadline {
+                let mut deadline =
+                    (acquired.committed_at + OPEN_DEADLINE).min(acquired.lease_until);
+                if let Some(node_deadline) = acquired.node_deadline {
                     deadline = deadline.min(node_deadline);
                 }
-                if now >= deadline {
+                if Instant::now() >= deadline {
                     return Err(LocalError::Deadline(id));
                 }
-                Ok(StoreScope::new(
-                    Arc::clone(&self.inner),
-                    id,
-                    Arc::clone(&self.inner.gate),
-                    record.cancellation.clone(),
-                    Arc::clone(&record.live),
-                    deadline,
-                ))
+                deadline
             }
-            Phase::Queued | Phase::Retiring => Err(LocalError::Cancelled(id)),
+            Phase::Queued | Phase::Retiring => return Err(LocalError::Cancelled(id)),
+        };
+        Ok(StoreScope::new(
+            Arc::clone(&self.inner),
+            id,
+            Arc::clone(&self.inner.gate),
+            acquired.cancellation,
+            acquired.live,
+            deadline,
+        ))
+    }
+
+    /// The one new-acquisition gate shared by [`Self::pin`] and explicit
+    /// [`Self::store_scope`].
+    ///
+    /// Cheap refusals perform no proof scan. A successful acquisition observes
+    /// exactly one fresh exact-assignment proof outside the owner lock, then
+    /// rechecks owner admission, quarantine, identity, phase, liveness,
+    /// cancellation and both absolute time bounds under the lock before it
+    /// increments a pin or returns the data needed to issue a scope.
+    fn acquire(
+        &self,
+        id: LocalOperationId,
+        kind: AcquisitionKind,
+    ) -> Result<Acquisition, LocalError> {
+        let observed_at = Instant::now();
+        {
+            let state = self.inner.lock();
+            self.inner
+                .check_acquisition(&state, id, kind, observed_at)?;
         }
+        let proof = self.inner.prove(id.assignment, observed_at)?;
+        let mut state = self.inner.lock();
+        // Sample the commitment time under the owner lock so a long lock wait
+        // cannot let an already-expired lease authorize the pin or scope.
+        let committed_at = Instant::now();
+        let opening_boundary = self
+            .inner
+            .check_acquisition(&state, id, kind, committed_at)?;
+        // The observed lease must still be fresh at the exact commitment. A
+        // lease that expired during proof observation and validation cannot
+        // authorize a new pin or scope.
+        if committed_at >= proof.lease_until {
+            return Err(LocalError::Unproven(ProofFailure::LeaseExpired));
+        }
+        let node_deadline = state.node_deadline;
+        let record = state.record_mut(id).ok_or(LocalError::UnknownOperation)?;
+        if kind == AcquisitionKind::Pin {
+            record.pins = record
+                .pins
+                .checked_add(1)
+                .ok_or(LocalError::InvalidConfiguration)?;
+        }
+        Ok(Acquisition {
+            phase: record.phase,
+            opening_boundary,
+            lease_until: proof.lease_until,
+            committed_at,
+            node_deadline,
+            cancellation: record.cancellation.clone(),
+            live: Arc::clone(&record.live),
+        })
     }
 
     /// Retain one model pin on an opening or active operation.
     ///
     /// # Errors
     ///
-    /// Returns a typed refusal for an unknown, queued, retiring or cancelled
-    /// operation.
+    /// Returns a typed refusal for an unknown, queued, retiring, cancelled or
+    /// closed-admission operation.
     pub(crate) fn pin(&self, id: LocalOperationId) -> Result<PinGuard, LocalError> {
-        let mut state = self.inner.lock();
-        let record = state.record_mut(id).ok_or(LocalError::UnknownOperation)?;
-        match record.phase {
-            Phase::Opening | Phase::Active => {}
-            Phase::Queued => return Err(LocalError::Stale(id)),
-            Phase::Retiring => return Err(LocalError::Cancelled(id)),
-        }
-        record.pins = record
-            .pins
-            .checked_add(1)
-            .ok_or(LocalError::InvalidConfiguration)?;
+        self.acquire(id, AcquisitionKind::Pin)?;
         Ok(PinGuard {
             inner: Arc::clone(&self.inner),
             id,
@@ -2016,8 +2185,10 @@ impl LocalOwner {
     /// An unchanged or duplicate observation performs no task, store call or
     /// physical charge scan; it can only release already-settled operations.
     pub(crate) fn reconcile(&self) -> ReconcileReport {
-        let now = Instant::now();
         let observed = self.inner.proof.observe();
+        // Validate and apply consequences with the time *after* the observation,
+        // so a lease that expired while the proof was read is never accepted.
+        let now = Instant::now();
         let before_released;
         let mut report = ReconcileReport::default();
         let mut ids = [None; MAX_LOCAL_RECORDS];
@@ -2192,6 +2363,15 @@ impl LocalOwner {
     #[cfg(test)]
     pub(crate) fn force_next_generation(&self, value: u64) {
         self.inner.lock().next_generation = value;
+    }
+
+    /// Shorten one opening boundary so the acquisition deadline branch can be
+    /// exercised deterministically before the supervision timer runs.
+    #[cfg(test)]
+    pub(crate) fn force_opening_boundary(&self, id: LocalOperationId, boundary: Instant) {
+        if let Some(record) = self.inner.lock().record_mut(id) {
+            record.opening_deadline = boundary;
+        }
     }
 
     /// Drive the real settlement path with an explicit identity so a stale

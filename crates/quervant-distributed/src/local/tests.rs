@@ -13,19 +13,17 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::catalog::{CatalogVersion, ClusterId, IndexId, RoutingTopology, SchemaVersion};
+use crate::control::{
+    Advertisement, AssignmentRevision, FailureDomain, ManagedIndexView, NodeCapacity, NodeView,
+    ObservedReader, ReaderPlacementView, RoleMask, ShardPlacementView,
+};
 use quervant_objectstore::{
     ByteRange, ContentDescriptor, ContentDigest, ObjectKey, ObjectMetadata, ObjectStore,
     ObjectStoreCapabilities, ObjectStoreError, PutOutcome, PutPrecondition, TransferLimits,
 };
 use tokio::sync::{Semaphore, oneshot};
 use tokio::time::Instant;
-use tokio_util::sync::CancellationToken;
-
-use crate::catalog::{CatalogVersion, ClusterId, IndexId, RoutingTopology, SchemaVersion};
-use crate::control::{
-    Advertisement, AssignmentRevision, FailureDomain, ManagedIndexView, NodeCapacity, NodeView,
-    ObservedReader, ReaderPlacementView, RoleMask, ShardPlacementView,
-};
 
 use super::store::MAX_GET_BYTES;
 use super::*;
@@ -275,6 +273,7 @@ struct TestProofState {
     desired: Arc<[Assignment]>,
     lease: Option<LocalLeaseProof>,
     fail: bool,
+    observe_delay: Option<Duration>,
 }
 
 struct TestProof {
@@ -293,6 +292,7 @@ impl TestProof {
                 desired,
                 lease,
                 fail: false,
+                observe_delay: None,
             }),
         }
     }
@@ -312,10 +312,20 @@ impl TestProof {
     fn set_fail(&self, fail: bool) {
         self.state.lock().unwrap().fail = fail;
     }
+
+    /// Delay the next proof observation by real time so a lease can expire
+    /// between observation and the final commitment check.
+    fn set_observe_delay(&self, delay: Option<Duration>) {
+        self.state.lock().unwrap().observe_delay = delay;
+    }
 }
 
 impl LocalProofSource for TestProof {
     fn observe(&self) -> Result<ProofSnapshot, ProofFailure> {
+        let delay = self.state.lock().unwrap().observe_delay;
+        if let Some(delay) = delay {
+            std::thread::sleep(delay);
+        }
         let state = self.state.lock().unwrap();
         if state.fail {
             return Err(ProofFailure::SourceUnavailable);
@@ -407,10 +417,10 @@ impl ParkedTask {
     }
 }
 
-/// One parked opening body that exposes the exact scope it observed.
+/// One parked opening body that hands back the exact scope it observed.
 struct ProbeTask {
     work: OpenWork,
-    started: oneshot::Receiver<(LocalOperationId, CancellationToken)>,
+    started: oneshot::Receiver<OperationScope>,
     release: oneshot::Sender<()>,
     log: Arc<TaskLog>,
 }
@@ -421,10 +431,9 @@ fn probe_work(log: &Arc<TaskLog>, outcome: OpenOutcome) -> ProbeTask {
     let body_log = Arc::clone(log);
     let work = OpenWork::new(
         Box::new(move |scope| {
-            let observed = (scope.id(), scope.cancellation().clone());
+            let _ = started_tx.send(scope);
             Box::pin(async move {
                 body_log.started.fetch_add(1, Ordering::SeqCst);
-                let _ = started_tx.send(observed);
                 let _ = release_rx.await;
                 outcome
             })
@@ -445,7 +454,7 @@ impl ProbeTask {
         owner: &LocalOwner,
     ) -> (
         LocalOperationId,
-        CancellationToken,
+        OperationScope,
         oneshot::Sender<()>,
         Arc<TaskLog>,
     ) {
@@ -453,9 +462,9 @@ impl ProbeTask {
             .dispatch_next(self.work)
             .expect("probed dispatch admitted")
             .expect("queued operation present");
-        let (observed_id, token) = self.started.await.expect("task started");
-        assert_eq!(observed_id, id);
-        (id, token, self.release, self.log)
+        let scope = self.started.await.expect("task started");
+        assert_eq!(scope.id(), id);
+        (id, scope, self.release, self.log)
     }
 }
 
@@ -2180,6 +2189,10 @@ async fn t10_owner_boundaries_scope_accessors_and_close_paths() {
     // A queued operation has no model handle to pin.
     let queued = admitted(&owner, world.reader);
     assert_eq!(owner.pin(queued).unwrap_err(), LocalError::Stale(queued));
+    assert_eq!(
+        owner.store_scope(queued).unwrap_err(),
+        LocalError::Cancelled(queued)
+    );
 
     // The opening scope exposes its identity, cancellation, deadline and the
     // only admitted data-store wrapper construction path.
@@ -2866,6 +2879,16 @@ async fn n03b_dropped_call_futures_fence_the_exact_lifetime() {
             .unwrap_err(),
         LocalError::CleanupPending(dropped_id)
     );
+    // A retained uncertain record is not an acquisition authority, even before
+    // quarantine wins over the identity check.
+    assert_eq!(
+        dropped_owner.pin(dropped_id).unwrap_err(),
+        LocalError::Cancelled(dropped_id)
+    );
+    assert_eq!(
+        dropped_owner.store_scope(dropped_id).unwrap_err(),
+        LocalError::Cancelled(dropped_id)
+    );
     assert_eq!(
         dropped_owner.cancel(dropped_id).unwrap_err(),
         LocalError::CleanupPending(dropped_id)
@@ -2906,9 +2929,9 @@ async fn n04_phase_deadlines_and_graceful_drain_are_independent() {
     admitted(&timer_owner, timer_world.reader);
     let timer_log = Arc::new(TaskLog::default());
     let probe = probe_work(&timer_log, OpenOutcome::Opened);
-    let (timer_id, token, timer_release, _) = probe.start(&timer_owner).await;
+    let (timer_id, timer_scope, timer_release, _) = probe.start(&timer_owner).await;
     tokio::time::advance(OPEN_DEADLINE).await;
-    poll_until(|| token.is_cancelled()).await;
+    poll_until(|| timer_scope.cancellation().is_cancelled()).await;
     let overdue = timer_owner.operation(timer_id).unwrap();
     assert_eq!(overdue.phase, Phase::Retiring);
     assert_eq!(overdue.outcome, Some(OperationOutcome::Deadline));
@@ -3021,35 +3044,6 @@ async fn n04_phase_deadlines_and_graceful_drain_are_independent() {
     assert_eq!(repeat_owner.snapshot().held.memory_mib(), 1024);
     drop(repeat_pin);
     assert!(repeat_owner.operation(repeat_id).is_none());
-
-    // An opening deadline earlier than the drain grace wins the timer race.
-    let early_world = self::world();
-    let early_owner = early_world.owner();
-    admitted(&early_owner, early_world.reader);
-    let early_log = Arc::new(TaskLog::default());
-    let early_probe = probe_work(&early_log, OpenOutcome::Opened);
-    let (early_id, early_token, early_release, _) = early_probe.start(&early_owner).await;
-    tokio::time::advance(OPEN_DEADLINE - DRAIN_INTERVAL).await;
-    let _ = early_owner.begin_drain();
-    // Grace would expire 30 seconds from now; the opening deadline is earlier.
-    tokio::time::advance(DRAIN_INTERVAL - Duration::from_millis(1)).await;
-    for _ in 0..16 {
-        tokio::task::yield_now().await;
-    }
-    assert!(!early_token.is_cancelled());
-    assert_eq!(
-        early_owner.operation(early_id).unwrap().phase,
-        Phase::Opening
-    );
-    tokio::time::advance(Duration::from_millis(1)).await;
-    poll_until(|| early_token.is_cancelled()).await;
-    let early_state = early_owner.operation(early_id).unwrap();
-    assert_eq!(early_state.phase, Phase::Retiring);
-    assert_eq!(early_state.outcome, Some(OperationOutcome::Deadline));
-    assert_eq!(early_owner.snapshot().held.memory_mib(), 1024);
-    early_release.send(()).unwrap();
-    early_owner.wait_settled(early_id).await.unwrap();
-    assert!(early_owner.operation(early_id).is_none());
 
     // An opening that has not settled cannot install after drain began.
     let install_world = world();
@@ -3308,4 +3302,757 @@ async fn n07_get_credit_wait_does_not_hold_a_provider_permit() {
         Err(ObjectStoreError::Cancelled)
     ));
     assert_eq!(bounded_inner.entered(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// N8 (review-2:F1): new pins and explicit scopes require open admission and
+// one current exact proof at the moment of acquisition.
+// ---------------------------------------------------------------------------
+
+async fn assert_new_acquisition_requires_fresh_proof(
+    mutate: impl Fn(&World),
+    expected: ProofFailure,
+) {
+    let world = world();
+    let owner = world.owner();
+    admitted(&owner, world.reader);
+    let log = Arc::new(TaskLog::default());
+    let id = run_immediate(&owner, &log, OpenOutcome::Opened).await;
+
+    // Positive control: an active handle may take a pin and an explicit scope
+    // while its proof is exact and current.
+    let control_pin = owner.pin(id).unwrap();
+    let _control_scope = owner.store_scope(id).unwrap();
+    drop(control_pin);
+
+    mutate(&world);
+    let before = owner.snapshot();
+    assert_eq!(
+        owner.pin(id).unwrap_err(),
+        LocalError::Unproven(expected),
+        "a new pin must require fresh proof"
+    );
+    assert_eq!(
+        owner.store_scope(id).unwrap_err(),
+        LocalError::Unproven(expected),
+        "a new explicit scope must require fresh proof"
+    );
+    let after = owner.snapshot();
+    assert_eq!(after.pins, before.pins, "no pin was added");
+    assert_eq!(after.records, before.records, "no record was added");
+    assert_eq!(after.tasks_started, before.tasks_started, "no task started");
+    assert_eq!(after.held, before.held, "no charge was added");
+    assert_eq!(owner.operation(id).unwrap().phase, Phase::Active);
+
+    owner.cancel(id).unwrap();
+    assert!(owner.operation(id).is_none());
+    assert_eq!(log.cleanups.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn n08_new_acquisitions_require_open_admission_and_current_proof() {
+    // Drain closes new pins and new explicit scopes immediately while retaining
+    // the old pin's charge and the already issued scope's bound.
+    let world = world();
+    let owner = world.owner();
+    admitted(&owner, world.reader);
+    let log = Arc::new(TaskLog::default());
+    let probe = probe_work(&log, OpenOutcome::Opened);
+    let (id, _scope, release, _log) = probe.start(&owner).await;
+    let pin = owner.pin(id).unwrap();
+    let issued = owner.store_scope(id).unwrap();
+    match owner.begin_drain() {
+        DrainOutcome::Pending { outstanding, .. } => assert_eq!(outstanding, 1),
+        DrainOutcome::Complete => panic!("opening drain must remain pending"),
+    }
+
+    let before = owner.snapshot();
+    assert_eq!(
+        owner.pin(id).unwrap_err(),
+        LocalError::AdmissionClosed,
+        "a new pin is refused by closed admission"
+    );
+    assert_eq!(
+        owner.store_scope(id).unwrap_err(),
+        LocalError::Cancelled(id),
+        "a new explicit scope is refused by closed admission"
+    );
+    let after = owner.snapshot();
+    assert_eq!(after.pins, before.pins, "refused pin added no ownership");
+    assert_eq!(
+        after.records, before.records,
+        "refused scope added no record"
+    );
+    assert_eq!(after.tasks_started, before.tasks_started);
+    assert_eq!(owner.operation(id).unwrap().pins, 1);
+
+    // The previously issued scope still works during grace under its original
+    // opening boundary.
+    let during = RecordingStore::new(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
+    let during_wrapped = issued.wrap(Arc::clone(&during));
+    assert!(during_wrapped.head(&key("n8/during")).await.is_ok());
+    assert_eq!(during.entered(), 1);
+
+    // An observed proof loss is a lifecycle event: it closes admission, retires
+    // the record and fences the already issued scope.
+    world.proof.set_fail(true);
+    let report = owner.reconcile();
+    assert!(report.proof_failed);
+    assert!(report.admission_closed);
+    assert_eq!(
+        owner.operation(id).unwrap().phase,
+        Phase::Retiring,
+        "observed loss retires the owned opening"
+    );
+    let after_loss = RecordingStore::new(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
+    let after_loss_wrapped = issued.wrap(Arc::clone(&after_loss));
+    assert!(matches!(
+        after_loss_wrapped.head(&key("n8/lost")).await,
+        Err(ObjectStoreError::Cancelled)
+    ));
+    assert_eq!(after_loss.entered(), 0);
+
+    // The late success cannot install. The task and pin retain the charge until
+    // actual settlement, then one cleanup releases exactly once.
+    release.send(()).unwrap();
+    owner.wait_settled(id).await.unwrap();
+    let settled = owner.operation(id).unwrap();
+    assert_eq!(settled.phase, Phase::Retiring);
+    assert_ne!(settled.outcome, Some(OperationOutcome::Installed));
+    assert_eq!(settled.pins, 1);
+    assert_eq!(owner.snapshot().held.memory_mib(), 1024);
+    assert_eq!(log.cleanups.load(Ordering::SeqCst), 0);
+    drop(pin);
+    assert!(owner.operation(id).is_none());
+    assert_eq!(log.cleanups.load(Ordering::SeqCst), 1);
+    assert_eq!(owner.snapshot().released, 1);
+
+    // Every single-source proof failure refuses a new pin and scope before
+    // reconciliation, each paired with the valid active control above.
+    assert_new_acquisition_requires_fresh_proof(
+        |world| world.proof.set_desired(Vec::new()),
+        ProofFailure::NotDesired,
+    )
+    .await;
+    assert_new_acquisition_requires_fresh_proof(
+        |world| advertise_incarnation(world, inc(2)),
+        ProofFailure::IncarnationChanged,
+    )
+    .await;
+    assert_new_acquisition_requires_fresh_proof(
+        |world| {
+            world.proof.set_lease(Some(LocalLeaseProof::fixture(
+                world.node,
+                world.incarnation,
+                Instant::now() - Duration::from_secs(1),
+            )));
+        },
+        ProofFailure::LeaseExpired,
+    )
+    .await;
+    assert_new_acquisition_requires_fresh_proof(
+        |world| world.proof.set_fail(true),
+        ProofFailure::SourceUnavailable,
+    )
+    .await;
+
+    // A surviving scope cannot dispatch after the owner is dropped.
+    let drop_world = self::world();
+    let drop_owner = drop_world.owner();
+    admitted(&drop_owner, drop_world.reader);
+    let drop_log = Arc::new(TaskLog::default());
+    let drop_id = run_immediate(&drop_owner, &drop_log, OpenOutcome::Opened).await;
+    let drop_pin = drop_owner.pin(drop_id).unwrap();
+    let drop_scope = drop_owner.store_scope(drop_id).unwrap();
+    let live_inner = RecordingStore::new(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
+    let live_wrapped = drop_scope.wrap(Arc::clone(&live_inner));
+    assert!(live_wrapped.head(&key("n8/live")).await.is_ok());
+    assert_eq!(live_inner.entered(), 1);
+    drop(drop_owner);
+    let dead_inner = RecordingStore::new(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
+    let dead_wrapped = drop_scope.wrap(Arc::clone(&dead_inner));
+    assert!(matches!(
+        dead_wrapped.head(&key("n8/dead")).await,
+        Err(ObjectStoreError::Cancelled)
+    ));
+    assert_eq!(dead_inner.entered(), 0);
+    assert_eq!(
+        drop_log.cleanups.load(Ordering::SeqCst),
+        0,
+        "the retained pin keeps the charge after owner drop"
+    );
+    drop(drop_pin);
+    assert_eq!(drop_log.cleanups.load(Ordering::SeqCst), 1);
+}
+
+// ---------------------------------------------------------------------------
+// N9 (review-2:F2): every opening-issued scope and every final logical dispatch
+// is bounded by the observed lease expiry.
+// ---------------------------------------------------------------------------
+
+fn credit_units(bytes: u64) -> u128 {
+    u128::from(bytes) * 1_000_000_000
+}
+
+#[tokio::test(start_paused = true)]
+async fn n09_opening_scopes_never_outlive_the_observed_lease() {
+    // Dispatch under a lease shorter than the 120-second opening deadline.
+    let world = world();
+    let lease_until = Instant::now() + Duration::from_secs(10);
+    world.proof.set_lease(Some(LocalLeaseProof::fixture(
+        world.node,
+        world.incarnation,
+        lease_until,
+    )));
+    let owner = world.owner();
+    admitted(&owner, world.reader);
+    let log = Arc::new(TaskLog::default());
+    let probe = probe_work(&log, OpenOutcome::Opened);
+    let (id, scope, release, _log) = probe.start(&owner).await;
+    assert_eq!(
+        scope.deadline(),
+        lease_until,
+        "the handed-off opening scope is bounded by the observed lease"
+    );
+    let pin = owner.pin(id).unwrap();
+    // A newly acquired explicit opening scope carries the same lease bound.
+    let explicit = owner.store_scope(id).unwrap();
+    assert_eq!(explicit.deadline(), lease_until);
+
+    // Positive control: an immediate HEAD enters under the short valid lease.
+    let positive = RecordingStore::new(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
+    assert!(
+        scope
+            .store(Arc::clone(&positive))
+            .head(&key("n9/positive"))
+            .await
+            .is_ok()
+    );
+    assert_eq!(positive.entered(), 1);
+
+    // At the exact lease boundary every method is refused with zero provider
+    // entry, including a zero-byte GET.
+    tokio::time::advance(Duration::from_secs(10)).await;
+    let expired = RecordingStore::new(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
+    let wrapped = scope.store(Arc::clone(&expired));
+    for method in [
+        CallMethod::Put,
+        CallMethod::Get,
+        CallMethod::Head,
+        CallMethod::Delete,
+    ] {
+        assert!(
+            matches!(
+                invoke(&wrapped, method).await,
+                Err(ObjectStoreError::Timeout)
+            ),
+            "{method:?} must be refused at the lease boundary"
+        );
+    }
+    assert_eq!(expired.entered(), 0);
+    let expired_explicit = RecordingStore::new(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
+    assert!(matches!(
+        explicit
+            .wrap(Arc::clone(&expired_explicit))
+            .head(&key("n9/explicit"))
+            .await,
+        Err(ObjectStoreError::Timeout)
+    ));
+    assert_eq!(expired_explicit.entered(), 0);
+    assert_eq!(
+        owner.store_scope(id).unwrap_err(),
+        LocalError::Unproven(ProofFailure::LeaseExpired)
+    );
+
+    // The opening task and pin retain the charge until settlement/cleanup.
+    assert_eq!(owner.snapshot().held.memory_mib(), 1024);
+    assert_eq!(log.cleanups.load(Ordering::SeqCst), 0);
+    release.send(()).unwrap();
+    owner.wait_settled(id).await.unwrap();
+    let settled = owner.operation(id).unwrap();
+    assert_eq!(settled.phase, Phase::Retiring);
+    assert_eq!(settled.outcome, Some(OperationOutcome::ProofRejected));
+    assert_eq!(settled.pins, 1);
+    assert_eq!(owner.snapshot().held.memory_mib(), 1024);
+    assert_eq!(log.cleanups.load(Ordering::SeqCst), 0);
+    drop(pin);
+    assert!(owner.operation(id).is_none());
+    assert_eq!(log.cleanups.load(Ordering::SeqCst), 1);
+
+    // A nonzero GET parked on empty credit expires without dispatch or debit.
+    let credit_world = world_with(profile_both(4, 2, 2), share(1, 8, 32), policy_min(), 4);
+    let credit_lease = Instant::now() + Duration::from_secs(10);
+    credit_world.proof.set_lease(Some(LocalLeaseProof::fixture(
+        credit_world.node,
+        credit_world.incarnation,
+        credit_lease,
+    )));
+    let credit_owner = credit_world.owner();
+    admitted(&credit_owner, credit_world.reader);
+    let credit_log = Arc::new(TaskLog::default());
+    let credit_probe = probe_work(&credit_log, OpenOutcome::Opened);
+    let (credit_id, credit_scope, credit_release, _) = credit_probe.start(&credit_owner).await;
+    let credit_inner = RecordingStore::new(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
+    let credit_wrapped = Arc::new(credit_scope.store(Arc::clone(&credit_inner)));
+    let credit_get = tokio::spawn({
+        let wrapped = Arc::clone(&credit_wrapped);
+        async move {
+            wrapped
+                .get(&key("n9/credit"), None, &limits(20 * MIB))
+                .await
+        }
+    });
+    poll_until(|| credit_owner.snapshot().predispatch_calls == 1).await;
+    assert_eq!(credit_inner.entry(CallMethod::Get), 0);
+    tokio::time::advance(Duration::from_secs(10)).await;
+    assert!(matches!(
+        credit_get.await.unwrap(),
+        Err(ObjectStoreError::Timeout)
+    ));
+    assert_eq!(credit_inner.entry(CallMethod::Get), 0);
+    assert_eq!(credit_inner.get_bytes(), 0);
+    assert!(
+        credit_owner.available_get_credit() < credit_units(20 * MIB),
+        "an expired credit waiter never debited the bucket"
+    );
+    credit_release.send(()).unwrap();
+    credit_owner.wait_settled(credit_id).await.unwrap();
+    assert!(credit_owner.operation(credit_id).is_none());
+    assert_eq!(credit_log.cleanups.load(Ordering::SeqCst), 1);
+
+    // A GET waiting for the only provider permit expires without dispatch and
+    // without debiting the credit it observed.
+    let permit_world = world_with(profile_both(4, 2, 2), share(1, 1, 32), policy_min(), 4);
+    let permit_lease = Instant::now() + Duration::from_secs(10);
+    permit_world.proof.set_lease(Some(LocalLeaseProof::fixture(
+        permit_world.node,
+        permit_world.incarnation,
+        permit_lease,
+    )));
+    let permit_owner = permit_world.owner();
+    admitted(&permit_owner, permit_world.reader);
+    let permit_log = Arc::new(TaskLog::default());
+    let permit_probe = probe_work(&permit_log, OpenOutcome::Opened);
+    let (permit_id, permit_scope, permit_release, _) = permit_probe.start(&permit_owner).await;
+    let permit_inner = RecordingStore::parked(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
+    let permit_wrapped = Arc::new(permit_scope.store(Arc::clone(&permit_inner)));
+    let head = tokio::spawn({
+        let wrapped = Arc::clone(&permit_wrapped);
+        async move { wrapped.head(&key("n9/permit-head")).await }
+    });
+    poll_until(|| permit_inner.entry(CallMethod::Head) == 1).await;
+    let get = tokio::spawn({
+        let wrapped = Arc::clone(&permit_wrapped);
+        async move { wrapped.get(&key("n9/permit-get"), None, &limits(MIB)).await }
+    });
+    // Accumulate enough credit for the GET while the permit stays held.
+    tokio::time::advance(Duration::from_millis(9_999)).await;
+    poll_until(|| permit_owner.snapshot().predispatch_calls == 1).await;
+    let units_before = permit_owner.available_get_credit();
+    assert!(units_before >= credit_units(MIB));
+    tokio::time::advance(Duration::from_millis(1)).await;
+    assert!(matches!(get.await.unwrap(), Err(ObjectStoreError::Timeout)));
+    assert_eq!(permit_inner.entry(CallMethod::Get), 0);
+    assert_eq!(
+        permit_owner.available_get_credit(),
+        units_before,
+        "the expired GET did not debit the credit"
+    );
+    // Releasing the provider permit after expiry still admits no GET entry.
+    permit_inner.release(1);
+    assert!(matches!(
+        head.await.unwrap(),
+        Err(ObjectStoreError::Timeout)
+    ));
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(permit_inner.entry(CallMethod::Get), 0);
+    assert_eq!(permit_owner.available_get_credit(), units_before);
+    permit_release.send(()).unwrap();
+    permit_owner.wait_settled(permit_id).await.unwrap();
+    assert!(permit_owner.operation(permit_id).is_none());
+    assert_eq!(permit_log.cleanups.load(Ordering::SeqCst), 1);
+
+    // Positive fresh active-scope control: a current proof still issues a new
+    // bounded scope whose HEAD enters.
+    let fresh_world = self::world();
+    let fresh_owner = fresh_world.owner();
+    admitted(&fresh_owner, fresh_world.reader);
+    let fresh_log = Arc::new(TaskLog::default());
+    let fresh_id = run_immediate(&fresh_owner, &fresh_log, OpenOutcome::Opened).await;
+    let fresh_scope = fresh_owner.store_scope(fresh_id).unwrap();
+    let fresh_inner = RecordingStore::new(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
+    assert!(
+        fresh_scope
+            .wrap(Arc::clone(&fresh_inner))
+            .head(&key("n9/fresh"))
+            .await
+            .is_ok()
+    );
+    assert_eq!(fresh_inner.entered(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// N10 (review-2:F3): opening expiry and drain grace are strictly ordered in
+// both directions and the earlier boundary alone cancels.
+// ---------------------------------------------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn n10_opening_and_grace_deadlines_are_strictly_ordered() {
+    // Opening at 120 seconds, drain grace at 130 seconds: opening wins.
+    let opening_world = world();
+    let opening_owner = opening_world.owner();
+    admitted(&opening_owner, opening_world.reader);
+    let opening_log = Arc::new(TaskLog::default());
+    let opening_probe = probe_work(&opening_log, OpenOutcome::Opened);
+    let (opening_id, opening_scope, opening_release, _) = opening_probe.start(&opening_owner).await;
+    let opening_pin = opening_owner.pin(opening_id).unwrap();
+    tokio::time::advance(OPEN_DEADLINE - Duration::from_secs(20)).await;
+    let _ = opening_owner.begin_drain();
+    tokio::time::advance(Duration::from_secs(20) - Duration::from_millis(1)).await;
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!opening_scope.cancellation().is_cancelled());
+    assert_eq!(
+        opening_owner.operation(opening_id).unwrap().phase,
+        Phase::Opening
+    );
+    tokio::time::advance(Duration::from_millis(1)).await;
+    poll_until(|| opening_scope.cancellation().is_cancelled()).await;
+    let opening_state = opening_owner.operation(opening_id).unwrap();
+    assert_eq!(opening_state.phase, Phase::Retiring);
+    assert_eq!(opening_state.outcome, Some(OperationOutcome::Deadline));
+    assert_eq!(opening_state.pins, 1);
+    assert_eq!(opening_owner.snapshot().held.memory_mib(), 1024);
+    assert_eq!(opening_log.cleanups.load(Ordering::SeqCst), 0);
+    // The late Opened cannot install while grace still has ten seconds left.
+    opening_release.send(()).unwrap();
+    opening_owner.wait_settled(opening_id).await.unwrap();
+    let opening_settled = opening_owner.operation(opening_id).unwrap();
+    assert_eq!(opening_settled.phase, Phase::Retiring);
+    assert_ne!(opening_settled.outcome, Some(OperationOutcome::Installed));
+    assert_eq!(opening_log.cleanups.load(Ordering::SeqCst), 0);
+    drop(opening_pin);
+    assert!(opening_owner.operation(opening_id).is_none());
+    assert_eq!(opening_log.cleanups.load(Ordering::SeqCst), 1);
+    assert_eq!(opening_owner.snapshot().released, 1);
+    tokio::time::advance(Duration::from_secs(60)).await;
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(opening_log.cleanups.load(Ordering::SeqCst), 1);
+    assert_eq!(opening_owner.snapshot().released, 1);
+
+    // Opening at 120 seconds, drain grace at 70 seconds: grace wins while the
+    // opening still has fifty seconds left.
+    let grace_world = world();
+    let grace_owner = grace_world.owner();
+    admitted(&grace_owner, grace_world.reader);
+    let grace_log = Arc::new(TaskLog::default());
+    let grace_probe = probe_work(&grace_log, OpenOutcome::Opened);
+    let (grace_id, grace_scope, grace_release, _) = grace_probe.start(&grace_owner).await;
+    let grace_pin = grace_owner.pin(grace_id).unwrap();
+    tokio::time::advance(Duration::from_secs(40)).await;
+    let _ = grace_owner.begin_drain();
+    tokio::time::advance(DRAIN_INTERVAL - Duration::from_millis(1)).await;
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!grace_scope.cancellation().is_cancelled());
+    assert_eq!(
+        grace_owner.operation(grace_id).unwrap().phase,
+        Phase::Opening
+    );
+    tokio::time::advance(Duration::from_millis(1)).await;
+    poll_until(|| grace_scope.cancellation().is_cancelled()).await;
+    let grace_state = grace_owner.operation(grace_id).unwrap();
+    assert_eq!(grace_state.phase, Phase::Retiring);
+    assert_ne!(grace_state.outcome, Some(OperationOutcome::Installed));
+    assert_eq!(grace_state.pins, 1);
+    assert_eq!(grace_owner.snapshot().held.memory_mib(), 1024);
+    assert_eq!(grace_log.cleanups.load(Ordering::SeqCst), 0);
+    // The opening would still be live at 120 seconds; only grace expired here.
+    tokio::time::advance(Duration::from_secs(49)).await;
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        grace_owner.operation(grace_id).unwrap().phase,
+        Phase::Retiring
+    );
+    grace_release.send(()).unwrap();
+    grace_owner.wait_settled(grace_id).await.unwrap();
+    let grace_settled = grace_owner.operation(grace_id).unwrap();
+    assert_ne!(grace_settled.outcome, Some(OperationOutcome::Installed));
+    assert_eq!(grace_log.cleanups.load(Ordering::SeqCst), 0);
+    drop(grace_pin);
+    assert!(grace_owner.operation(grace_id).is_none());
+    assert_eq!(grace_log.cleanups.load(Ordering::SeqCst), 1);
+    assert_eq!(grace_owner.snapshot().released, 1);
+    tokio::time::advance(Duration::from_secs(60)).await;
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(grace_log.cleanups.load(Ordering::SeqCst), 1);
+    assert_eq!(grace_owner.snapshot().released, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn n08b_quarantine_refuses_new_pins_and_scopes_without_adding_ownership() {
+    let world = world();
+    let owner = world.owner();
+    let failing_log = Arc::new(TaskLog::default());
+    admitted(&owner, world.reader);
+    let failing = run_immediate(&owner, &failing_log, OpenOutcome::Opened).await;
+    let healthy_log = Arc::new(TaskLog::default());
+    admitted(&owner, world.reader_b);
+    let healthy = run_immediate(&owner, &healthy_log, OpenOutcome::Opened).await;
+
+    failing_log.fail_cleanup.store(true, Ordering::SeqCst);
+    assert_eq!(
+        owner.retire(failing).unwrap_err(),
+        LocalError::CleanupPending(failing)
+    );
+    let before = owner.snapshot();
+    assert_eq!(
+        owner.pin(healthy).unwrap_err(),
+        LocalError::CleanupPending(failing),
+        "a quarantined owner refuses a new pin"
+    );
+    assert_eq!(
+        owner.store_scope(healthy).unwrap_err(),
+        LocalError::CleanupPending(failing),
+        "a quarantined owner refuses a new scope"
+    );
+    let after = owner.snapshot();
+    assert_eq!(after.pins, before.pins);
+    assert_eq!(after.records, before.records);
+    assert_eq!(after.tasks_started, before.tasks_started);
+    assert_eq!(owner.operation(healthy).unwrap().pins, 0);
+
+    // Verified cleanup lifts the quarantine and the healthy handle acquires
+    // normally again.
+    failing_log.fail_cleanup.store(false, Ordering::SeqCst);
+    owner.retry_cleanup(failing).unwrap();
+    let healthy_pin = owner.pin(healthy).unwrap();
+    let _healthy_scope = owner.store_scope(healthy).unwrap();
+    drop(healthy_pin);
+    owner.retire(healthy).unwrap();
+    assert!(owner.operation(healthy).is_none());
+    assert_eq!(healthy_log.cleanups.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn n08c_expired_opening_refuses_acquisition_before_the_timer_runs() {
+    let world = world();
+    let owner = world.owner();
+    admitted(&owner, world.reader);
+    let log = Arc::new(TaskLog::default());
+    let probe = probe_work(&log, OpenOutcome::Opened);
+    let (id, _scope, release, _) = probe.start(&owner).await;
+
+    // The opening boundary arrives before the supervision timer can retire the
+    // record; the acquisition gate must still return the typed deadline.
+    owner.force_opening_boundary(id, Instant::now());
+    assert_eq!(owner.pin(id).unwrap_err(), LocalError::Deadline(id));
+    assert_eq!(owner.store_scope(id).unwrap_err(), LocalError::Deadline(id));
+    assert_eq!(owner.operation(id).unwrap().pins, 0);
+    assert_eq!(owner.snapshot().held.memory_mib(), 1024);
+
+    release.send(()).unwrap();
+    owner.wait_settled(id).await.unwrap();
+    // No pin is retained: settlement, verified cleanup and release happen once.
+    assert!(owner.operation(id).is_none());
+    assert_eq!(log.cleanups.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn n08d_lease_expiring_during_observation_never_authorizes_new_state() {
+    // A new acquisition commits only while the observed lease is still fresh.
+    let world = world();
+    let owner = world.owner();
+    admitted(&owner, world.reader);
+    let log = Arc::new(TaskLog::default());
+    let id = run_immediate(&owner, &log, OpenOutcome::Opened).await;
+    world.proof.set_lease(Some(LocalLeaseProof::fixture(
+        world.node,
+        world.incarnation,
+        Instant::now() + Duration::from_millis(50),
+    )));
+    world
+        .proof
+        .set_observe_delay(Some(Duration::from_millis(150)));
+    let before = owner.snapshot();
+    assert_eq!(
+        owner.pin(id).unwrap_err(),
+        LocalError::Unproven(ProofFailure::LeaseExpired)
+    );
+    assert_eq!(
+        owner.store_scope(id).unwrap_err(),
+        LocalError::Unproven(ProofFailure::LeaseExpired)
+    );
+    assert_eq!(owner.snapshot().pins, before.pins);
+    assert_eq!(owner.snapshot().records, before.records);
+    world.proof.set_observe_delay(None);
+    owner.retire(id).unwrap();
+    assert_eq!(log.cleanups.load(Ordering::SeqCst), 1);
+
+    // A queued admission refuses at the final admission transition.
+    let admit_world = self::world();
+    let admit_owner = admit_world.owner();
+    admit_world.proof.set_lease(Some(LocalLeaseProof::fixture(
+        admit_world.node,
+        admit_world.incarnation,
+        Instant::now() + Duration::from_millis(50),
+    )));
+    admit_world
+        .proof
+        .set_observe_delay(Some(Duration::from_millis(150)));
+    assert_eq!(
+        admit_owner.admit_operation(admit_world.reader).unwrap_err(),
+        LocalError::Unproven(ProofFailure::LeaseExpired)
+    );
+    assert_idle(&admit_owner);
+
+    // Queued dispatch refuses at the final dispatch transition without a task.
+    let dispatch_world = self::world();
+    let dispatch_owner = dispatch_world.owner();
+    admitted(&dispatch_owner, dispatch_world.reader);
+    dispatch_world
+        .proof
+        .set_lease(Some(LocalLeaseProof::fixture(
+            dispatch_world.node,
+            dispatch_world.incarnation,
+            Instant::now() + Duration::from_millis(50),
+        )));
+    dispatch_world
+        .proof
+        .set_observe_delay(Some(Duration::from_millis(150)));
+    let dispatch_log = Arc::new(TaskLog::default());
+    assert_eq!(
+        dispatch_owner
+            .dispatch_next(immediate_work(&dispatch_log, OpenOutcome::Opened))
+            .unwrap_err(),
+        LocalError::Unproven(ProofFailure::LeaseExpired)
+    );
+    assert_eq!(dispatch_log.started.load(Ordering::SeqCst), 0);
+    assert_eq!(dispatch_owner.snapshot().records, 0);
+    assert_eq!(dispatch_owner.snapshot().tasks_started, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn n09b_final_dispatch_gate_rechecks_the_scope_deadline() {
+    let world = world();
+    let lease_until = Instant::now() + Duration::from_secs(10);
+    world.proof.set_lease(Some(LocalLeaseProof::fixture(
+        world.node,
+        world.incarnation,
+        lease_until,
+    )));
+    let owner = world.owner();
+    admitted(&owner, world.reader);
+    let log = Arc::new(TaskLog::default());
+    let id = run_immediate(&owner, &log, OpenOutcome::Opened).await;
+    let scope = owner.store_scope(id).unwrap();
+    let deadline = scope.deadline();
+    assert_eq!(deadline, lease_until);
+
+    // Register a predispatch call exactly as the wrapper does, then advance to
+    // the captured limit. Both shared final logical dispatch checks must refuse
+    // before any waiting-to-active transition or provider work.
+    let guard = owner.inner.begin_call(id).unwrap();
+    tokio::time::advance(Duration::from_secs(10)).await;
+    assert!(matches!(
+        owner.inner.dispatch_call(id, deadline),
+        Err(ObjectStoreError::Timeout)
+    ));
+    assert!(matches!(
+        owner.inner.dispatch_get(id, deadline, MIB),
+        Err(ObjectStoreError::Timeout)
+    ));
+    let waiting = owner.operation(id).unwrap();
+    assert_eq!(waiting.calls_waiting, 1);
+    assert_eq!(waiting.calls_active, 0);
+    assert_eq!(owner.snapshot().predispatch_calls, 1);
+    drop(guard);
+    assert_eq!(owner.snapshot().predispatch_calls, 0);
+    owner.retire(id).unwrap();
+    assert!(owner.operation(id).is_none());
+    assert_eq!(log.cleanups.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn n09c_contended_get_resumes_its_credit_wait_without_dispatch() {
+    // One GET dispatches with the observed credit; a second GET that observed
+    // the same credit while parked on the only provider permit must recheck,
+    // release the permit, and wait for fresh credit instead of dispatching.
+    let world = world_with(profile_both(4, 2, 2), share(1, 1, 32), policy_min(), 4);
+    let owner = world.owner();
+    admitted(&owner, world.reader);
+    let log = Arc::new(TaskLog::default());
+    let id = run_immediate(&owner, &log, OpenOutcome::Opened).await;
+    let scope = owner.store_scope(id).unwrap();
+    let inner = RecordingStore::parked(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
+    let wrapped = Arc::new(scope.wrap(Arc::clone(&inner)));
+
+    // A dispatched HEAD holds the sole node-wide provider permit.
+    let holder = tokio::spawn({
+        let wrapped = Arc::clone(&wrapped);
+        async move { wrapped.head(&key("n9c/holder")).await }
+    });
+    poll_until(|| inner.entry(CallMethod::Head) == 1).await;
+    assert_eq!(owner.available_provider_calls(), 0);
+
+    // The first GET observes credit and queues for the held permit.
+    let first = tokio::spawn({
+        let wrapped = Arc::clone(&wrapped);
+        async move { wrapped.get(&key("n9c/first"), None, &limits(8 * MIB)).await }
+    });
+    poll_until(|| owner.snapshot().predispatch_calls == 1).await;
+    // The second GET then observes the same still-undebited credit.
+    let second = tokio::spawn({
+        let wrapped = Arc::clone(&wrapped);
+        async move {
+            wrapped
+                .get(&key("n9c/second"), None, &limits(8 * MIB))
+                .await
+        }
+    });
+    poll_until(|| owner.snapshot().predispatch_calls == 2).await;
+    tokio::time::advance(Duration::from_secs(8)).await;
+    poll_until(|| owner.available_get_credit() >= credit_units(8 * MIB)).await;
+    assert_eq!(inner.entry(CallMethod::Get), 0);
+
+    // The holder settles: the first queued GET acquires the permit, debits and
+    // dispatches into the provider.
+    inner.release(1);
+    assert!(holder.await.unwrap().is_ok());
+    poll_until(|| inner.entry(CallMethod::Get) == 1).await;
+    assert_eq!(owner.available_get_credit(), 0);
+    assert!(!first.is_finished());
+
+    // The first GET settles: the second acquires the permit with its stale
+    // credit observation, debits nothing, and returns to the finite credit wait.
+    inner.release(1);
+    assert!(first.await.unwrap().is_ok());
+    poll_until(|| owner.snapshot().predispatch_calls == 1 && owner.available_provider_calls() == 1)
+        .await;
+    assert_eq!(
+        inner.entry(CallMethod::Get),
+        1,
+        "the stale credit waiter never entered the provider"
+    );
+    assert_eq!(inner.get_bytes(), 8 * MIB);
+    assert_eq!(owner.available_get_credit(), 0);
+    assert!(!second.is_finished());
+
+    // Fresh credit admits exactly one retry with one debit and one dispatch.
+    tokio::time::advance(Duration::from_secs(8)).await;
+    poll_until(|| inner.entry(CallMethod::Get) == 2).await;
+    inner.release(1);
+    assert!(second.await.unwrap().is_ok());
+    assert_eq!(inner.entry(CallMethod::Get), 2);
+    assert_eq!(inner.get_bytes(), 16 * MIB);
 }

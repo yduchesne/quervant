@@ -19,10 +19,13 @@
 //!
 //! A GET charges `TransferLimits::max_bytes` *before* dispatch, so a caller
 //! cannot amplify work with ranges or retries. Tokens are never refunded after
-//! dispatch, and this wrapper performs no retry of its own. Waits are bounded by
-//! the operation's cancellation and absolute deadline and never hold a lock
-//! across sleep or provider I/O. A predispatch waiter holds no provider permit
-//! while it sleeps for GET credit.
+//! dispatch, and this wrapper performs no retry of its own. Every scope was
+//! issued with an absolute deadline bounded by the operation's phase boundary
+//! and the observed lease; the final logical dispatch rechecks that deadline
+//! under the owner lock for every method. Waits are bounded by the operation's
+//! cancellation and that absolute deadline and never hold a lock across sleep
+//! or provider I/O. A predispatch waiter holds no provider permit while it
+//! sleeps for GET credit.
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -97,6 +100,30 @@ impl StoreGate {
         self.permits.available_permits()
     }
 
+    /// The current retained GET credit units (no refill is performed).
+    #[cfg(test)]
+    pub(crate) fn get_credit_units(&self) -> u128 {
+        self.budget().units
+    }
+
+    /// Recheck and debit GET credit while the caller holds the owner lock.
+    ///
+    /// The fixed owner-then-bucket order is preserved: this method acquires
+    /// only the bucket lock and never calls back into the owner. `false` leaves
+    /// every token untouched so the caller can resume its finite credit wait.
+    pub(super) fn try_debit(&self, bytes: u64) -> bool {
+        let now = Instant::now();
+        let mut budget = self.budget();
+        budget.refill(now);
+        let required = GetBudget::required_units(bytes);
+        if budget.units >= required {
+            budget.units -= required;
+            true
+        } else {
+            false
+        }
+    }
+
     fn budget(&self) -> std::sync::MutexGuard<'_, GetBudget> {
         self.budget.lock().expect("local get budget lock")
     }
@@ -165,11 +192,22 @@ impl CallGuard {
     }
 
     /// Cross the logical dispatch point after the owner revalidated the exact
-    /// owner and operation under its lock.
-    fn dispatch(&mut self) -> Result<(), ObjectStoreError> {
-        self.owner.dispatch_call(self.id)?;
+    /// owner, operation liveness and the absolute scope deadline under its lock.
+    fn dispatch(&mut self, deadline: Instant) -> Result<(), ObjectStoreError> {
+        self.owner.dispatch_call(self.id, deadline)?;
         self.state.store(CALL_DISPATCHED, Ordering::Release);
         Ok(())
+    }
+
+    /// Cross the combined GET dispatch point. `Ok(false)` means another GET
+    /// consumed the observed credit; the caller releases its permit and resumes
+    /// the finite credit wait with no provider call and no debit.
+    fn dispatch_get(&mut self, deadline: Instant, bytes: u64) -> Result<bool, ObjectStoreError> {
+        if !self.owner.dispatch_get(self.id, deadline, bytes)? {
+            return Ok(false);
+        }
+        self.state.store(CALL_DISPATCHED, Ordering::Release);
+        Ok(true)
     }
 
     /// Mark the provider call settled, donate its permit and drive only this
@@ -255,6 +293,12 @@ impl StoreScope {
             live,
             deadline,
         }
+    }
+
+    /// The absolute deadline this scope was issued with.
+    #[cfg(test)]
+    pub(crate) fn deadline(&self) -> Instant {
+        self.deadline
     }
 
     /// Wrap `inner` with this operation's bounded admission.
@@ -362,31 +406,6 @@ impl<S: ObjectStore> ScopedObjectStore<S> {
         }
     }
 
-    /// Recheck admission and atomically debit the GET credit under the bucket
-    /// lock immediately before dispatch. `false` means another waiter consumed
-    /// the observed credit and this call must resume its finite credit wait.
-    fn debit_get(&self, limits: &TransferLimits) -> Result<bool, ObjectStoreError> {
-        let now = Instant::now();
-        self.check_admitted(now)?;
-        let mut budget = self.gate.budget();
-        budget.refill(now);
-        if !self.owner.is_alive()
-            || !self.live.load(Ordering::Acquire)
-            || self.cancel.is_cancelled()
-        {
-            return Err(ObjectStoreError::Cancelled);
-        }
-        if now >= self.deadline {
-            return Err(ObjectStoreError::Timeout);
-        }
-        let required = GetBudget::required_units(limits.max_bytes);
-        if budget.units >= required {
-            budget.units -= required;
-            return Ok(true);
-        }
-        Ok(false)
-    }
-
     fn after_dispatch<T>(
         &self,
         result: Result<T, ObjectStoreError>,
@@ -417,7 +436,7 @@ impl<S: ObjectStore> ObjectStore for ScopedObjectStore<S> {
         let permit = self.permit().await?;
         self.check_admitted(Instant::now())?;
         call.set_permit(permit);
-        call.dispatch()?;
+        call.dispatch(self.deadline)?;
         let outcome = self
             .inner
             .put(key, expected, body, precondition, limits)
@@ -440,10 +459,9 @@ impl<S: ObjectStore> ObjectStore for ScopedObjectStore<S> {
             // and DELETE calls keep using the configured provider capacity.
             self.wait_for_get_credit(limits).await?;
             let permit = self.permit().await?;
-            match self.debit_get(limits)? {
+            match call.dispatch_get(self.deadline, limits.max_bytes)? {
                 true => {
                     call.set_permit(permit);
-                    call.dispatch()?;
                     let bytes = self.inner.get(key, range, limits).await;
                     // The permit and the consumed tokens are retained until the
                     // inner future has settled.
@@ -462,7 +480,7 @@ impl<S: ObjectStore> ObjectStore for ScopedObjectStore<S> {
         let permit = self.permit().await?;
         self.check_admitted(Instant::now())?;
         call.set_permit(permit);
-        call.dispatch()?;
+        call.dispatch(self.deadline)?;
         let metadata = self.inner.head(key).await;
         call.finish();
         self.after_dispatch(metadata)
@@ -473,7 +491,7 @@ impl<S: ObjectStore> ObjectStore for ScopedObjectStore<S> {
         let permit = self.permit().await?;
         self.check_admitted(Instant::now())?;
         call.set_permit(permit);
-        call.dispatch()?;
+        call.dispatch(self.deadline)?;
         let outcome = self.inner.delete(key).await;
         call.finish();
         self.after_dispatch(outcome)
