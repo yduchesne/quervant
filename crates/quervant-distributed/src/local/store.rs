@@ -21,11 +21,11 @@
 //! cannot amplify work with ranges or retries. Tokens are never refunded after
 //! dispatch, and this wrapper performs no retry of its own. Every scope was
 //! issued with an absolute deadline bounded by the operation's phase boundary
-//! and the observed lease; the final logical dispatch rechecks that deadline
-//! under the owner lock for every method. Waits are bounded by the operation's
-//! cancellation and that absolute deadline and never hold a lock across sleep
-//! or provider I/O. A predispatch waiter holds no provider permit while it
-//! sleeps for GET credit.
+//! and the observed lease. Call admission and final dispatch also recheck the
+//! current drain boundary under the owner lock for every method. Waits are
+//! bounded by cancellation and the absolute scope deadline. No lock is held
+//! across sleep or provider I/O. A predispatch waiter holds no provider permit
+//! while it sleeps for GET credit.
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -293,7 +293,7 @@ impl CallGuard {
     }
 
     /// Cross the logical dispatch point after the owner revalidated the exact
-    /// owner, operation liveness and the absolute scope deadline under its lock.
+    /// owner, operation liveness, current drain boundary and scope deadline.
     fn dispatch(&mut self, deadline: Instant) -> Result<(), ObjectStoreError> {
         self.owner.dispatch_call(self.id, deadline)?;
         self.state.store(CALL_DISPATCHED, Ordering::Release);
@@ -559,7 +559,7 @@ impl<S: ObjectStore> ObjectStore for ScopedObjectStore<S> {
         precondition: PutPrecondition,
         limits: &TransferLimits,
     ) -> Result<PutOutcome, ObjectStoreError> {
-        let mut call = self.owner.begin_call(self.id)?;
+        let mut call = self.owner.begin_call(self.id, self.deadline)?;
         let permit = self.permit().await?;
         self.check_admitted(Instant::now())?;
         call.set_permit(permit);
@@ -580,7 +580,7 @@ impl<S: ObjectStore> ObjectStore for ScopedObjectStore<S> {
         limits: &TransferLimits,
     ) -> Result<Vec<u8>, ObjectStoreError> {
         self.validate_get(limits)?;
-        let mut call = self.owner.begin_call(self.id)?;
+        let mut call = self.owner.begin_call(self.id, self.deadline)?;
         loop {
             // A credit waiter holds no provider permit, so unrelated HEAD, PUT
             // and DELETE calls keep using the configured provider capacity.
@@ -603,7 +603,7 @@ impl<S: ObjectStore> ObjectStore for ScopedObjectStore<S> {
     }
 
     async fn head(&self, key: &ObjectKey) -> Result<ObjectMetadata, ObjectStoreError> {
-        let mut call = self.owner.begin_call(self.id)?;
+        let mut call = self.owner.begin_call(self.id, self.deadline)?;
         let permit = self.permit().await?;
         self.check_admitted(Instant::now())?;
         call.set_permit(permit);
@@ -614,7 +614,7 @@ impl<S: ObjectStore> ObjectStore for ScopedObjectStore<S> {
     }
 
     async fn delete(&self, key: &ObjectKey) -> Result<(), ObjectStoreError> {
-        let mut call = self.owner.begin_call(self.id)?;
+        let mut call = self.owner.begin_call(self.id, self.deadline)?;
         let permit = self.permit().await?;
         self.check_admitted(Instant::now())?;
         call.set_permit(permit);

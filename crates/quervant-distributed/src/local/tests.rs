@@ -2980,6 +2980,227 @@ async fn n03b_dropped_call_futures_fence_the_exact_lifetime() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test(start_paused = true)]
+async fn n04_delayed_timer_cannot_dispatch_after_drain_grace() {
+    for opening in [false, true] {
+        for method in [
+            CallMethod::Put,
+            CallMethod::Get,
+            CallMethod::Head,
+            CallMethod::Delete,
+        ] {
+            let world = world();
+            let owner = world.owner();
+            admitted(&owner, world.reader);
+            let log = Arc::new(TaskLog::default());
+            let (id, scope, release) = if opening {
+                let (id, _, release, _) = probe_work(&log, OpenOutcome::Opened).start(&owner).await;
+                (id, owner.store_scope(id).unwrap(), Some(release))
+            } else {
+                let id = run_immediate(&owner, &log, OpenOutcome::Opened).await;
+                (id, owner.store_scope(id).unwrap(), None)
+            };
+            let pin = owner.pin(id).unwrap();
+            let store = RecordingStore::new(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
+            let wrapped = scope.wrap(Arc::clone(&store));
+            let _ = owner.begin_drain();
+            assert!(scope.deadline() > Instant::now() + DRAIN_INTERVAL);
+            assert!(
+                invoke(&wrapped, method).await.is_ok(),
+                "{opening} {method:?}"
+            );
+            assert_eq!(store.entry(method), 1);
+            {
+                let state = owner.inner.lock();
+                let timer = state.timer.as_ref().expect("retained timer");
+                timer.abort();
+                assert!(!timer.is_finished(), "abort has not run the timer task");
+            }
+            tokio::time::advance(DRAIN_INTERVAL).await;
+            assert_eq!(
+                owner.operation(id).unwrap().phase,
+                if opening {
+                    Phase::Opening
+                } else {
+                    Phase::Active
+                }
+            );
+            assert!(
+                !owner
+                    .inner
+                    .lock()
+                    .record(id)
+                    .unwrap()
+                    .cancellation
+                    .is_cancelled()
+            );
+            let result = invoke(&wrapped, method).await;
+            assert_eq!(
+                store.entry(method),
+                1,
+                "no provider entry after grace: {opening} {method:?}"
+            );
+            assert!(
+                matches!(result, Err(ObjectStoreError::Cancelled)),
+                "{opening} {method:?}: {result:?}"
+            );
+            assert_eq!(store.get_bytes(), 0);
+            assert!(
+                owner
+                    .inner
+                    .lock()
+                    .record(id)
+                    .unwrap()
+                    .cancellation
+                    .is_cancelled()
+            );
+            assert_eq!(owner.operation(id).unwrap().phase, Phase::Retiring);
+            assert_eq!(owner.snapshot().held.memory_mib(), 1024);
+            assert_eq!(log.cleanups.load(Ordering::SeqCst), 0);
+            if let Some(release) = release {
+                release.send(()).unwrap();
+                owner.wait_settled(id).await.unwrap();
+            }
+            drop(pin);
+            assert!(owner.operation(id).is_none());
+            assert_eq!(log.cleanups.load(Ordering::SeqCst), 1);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn n04_reconcile_rechecks_phase_boundary_after_record_scan() {
+    for opening in [false, true] {
+        let world = world();
+        let owner = world.owner();
+        admitted(&owner, world.reader);
+        let log = Arc::new(TaskLog::default());
+        let (id, release) = if opening {
+            let (id, _, release, _) = probe_work(&log, OpenOutcome::Opened).start(&owner).await;
+            (id, Some(release))
+        } else {
+            (run_immediate(&owner, &log, OpenOutcome::Opened).await, None)
+        };
+        let pin = owner.pin(id).unwrap();
+        if !opening {
+            let _ = owner.begin_drain();
+        }
+        let before = owner.snapshot();
+        let observations = world.proof.observations();
+        let inner = Arc::clone(&owner.inner);
+        *owner.inner.reconcile_after_scan.lock().unwrap() = Some(Box::new(move || {
+            *inner.reconcile_clock_offset.lock().unwrap() = if opening {
+                OPEN_DEADLINE
+            } else {
+                DRAIN_INTERVAL
+            };
+        }));
+        let report = owner.reconcile();
+        assert_eq!(world.proof.observations(), observations + 1);
+        assert_eq!(report.cancelled, 1, "crossed boundary: opening={opening}");
+        assert_eq!(report.deadlines, 1);
+        assert_eq!(report.pending, 1);
+        assert_eq!(report.released, 0);
+        let record = owner.operation(id).unwrap();
+        assert_eq!(record.phase, Phase::Retiring);
+        assert_eq!(
+            record.outcome,
+            Some(if opening {
+                OperationOutcome::Deadline
+            } else {
+                OperationOutcome::Cancelled
+            })
+        );
+        assert_eq!(owner.snapshot().held.memory_mib(), before.held.memory_mib());
+        assert_eq!(owner.snapshot().tasks_started, before.tasks_started);
+        assert_eq!(owner.snapshot().charge_scans, before.charge_scans);
+        assert_eq!(log.cleanups.load(Ordering::SeqCst), 0);
+        let repeat = owner.reconcile();
+        assert_eq!(repeat.cancelled, 0);
+        assert_eq!(repeat.deadlines, 0);
+        if let Some(release) = release {
+            release.send(()).unwrap();
+            owner.wait_settled(id).await.unwrap();
+        }
+        drop(pin);
+        assert!(owner.operation(id).is_none());
+        assert_eq!(log.cleanups.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn n04_predispatch_waiters_recheck_grace_before_provider_entry() {
+    for method in [CallMethod::Head, CallMethod::Get] {
+        let world = world_with(profile_both(4, 2, 2), share(128, 1, 32), policy_min(), 4);
+        let owner = world.owner();
+        admitted(&owner, world.reader);
+        let log = Arc::new(TaskLog::default());
+        let id = run_immediate(&owner, &log, OpenOutcome::Opened).await;
+        let pin = owner.pin(id).unwrap();
+        let scope = owner.store_scope(id).unwrap();
+        let store = RecordingStore::parked(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
+        let wrapped = Arc::new(scope.wrap(Arc::clone(&store)));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let held = tokio::spawn({
+            let wrapped = Arc::clone(&wrapped);
+            async move { wrapped.head(&key("n04/held")).await }
+        });
+        poll_until(|| store.entry(CallMethod::Head) == 1).await;
+        let _ = owner.begin_drain();
+        owner.inner.lock().timer.as_ref().unwrap().abort();
+        let waiting = tokio::spawn({
+            let wrapped = Arc::clone(&wrapped);
+            async move {
+                if method == CallMethod::Get {
+                    wrapped
+                        .get(&key("n04/waiting"), None, &limits(MIB))
+                        .await
+                        .map(|_| ())
+                } else {
+                    invoke(&wrapped, method).await
+                }
+            }
+        });
+        poll_until(|| owner.snapshot().predispatch_calls == 1).await;
+        if method == CallMethod::Get {
+            poll_until(|| owner.available_get_credit() >= credit_units(MIB)).await;
+        }
+        assert_eq!(owner.operation(id).unwrap().calls_active, 1);
+        assert_eq!(owner.operation(id).unwrap().calls_waiting, 1);
+        let credit_before = owner.available_get_credit();
+        if method == CallMethod::Get {
+            assert!(credit_before >= credit_units(MIB));
+        }
+        tokio::time::advance(DRAIN_INTERVAL).await;
+        assert_eq!(owner.operation(id).unwrap().phase, Phase::Active);
+        assert_eq!(
+            store.entry(method),
+            if method == CallMethod::Head { 1 } else { 0 }
+        );
+        store.release(2);
+        assert!(held.await.unwrap().is_ok());
+        assert!(matches!(
+            waiting.await.unwrap(),
+            Err(ObjectStoreError::Cancelled)
+        ));
+        assert_eq!(store.entry(CallMethod::Head), 1);
+        assert_eq!(store.entry(CallMethod::Get), 0);
+        assert_eq!(store.get_bytes(), 0);
+        assert_eq!(owner.available_get_credit(), credit_before);
+        let record = owner.operation(id).unwrap();
+        assert_eq!(record.phase, Phase::Retiring);
+        assert_eq!(record.calls_active, 0);
+        assert_eq!(record.calls_waiting, 0);
+        assert_eq!(owner.snapshot().predispatch_calls, 0);
+        assert_eq!(owner.available_provider_calls(), 1);
+        assert_eq!(owner.snapshot().held.memory_mib(), 1024);
+        assert_eq!(log.cleanups.load(Ordering::SeqCst), 0);
+        drop(pin);
+        assert!(owner.operation(id).is_none());
+        assert_eq!(log.cleanups.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn n04_phase_deadlines_and_graceful_drain_are_independent() {
     // An overdue opening is cancelled by the owned timer without reconcile and
     // stays charged until actual settlement.
@@ -4111,7 +4332,7 @@ async fn n09b_final_dispatch_gate_rechecks_the_scope_deadline() {
     // Register a predispatch call exactly as the wrapper does, then advance to
     // the captured limit. Both shared final logical dispatch checks must refuse
     // before any waiting-to-active transition or provider work.
-    let guard = owner.inner.begin_call(id).unwrap();
+    let guard = owner.inner.begin_call(id, deadline).unwrap();
     tokio::time::advance(Duration::from_secs(10)).await;
     assert!(matches!(
         owner.inner.dispatch_call(id, deadline),

@@ -748,16 +748,28 @@ impl OperationRecord {
         })
     }
 
-    /// Whether this operation has reached its phase-specific deadline.
-    ///
-    /// Only an opening has a bounded lifetime. An installed handle remains
-    /// active until retirement, drain grace expiry or proof loss.
-    fn deadline_reached(&self, node_deadline: Option<Instant>, now: Instant) -> bool {
+    /// The current phase boundary, independent of a previously issued scope.
+    fn phase_deadline(&self, node_deadline: Option<Instant>) -> Option<Instant> {
         match self.phase {
-            Phase::Opening => now >= self.opening_boundary(node_deadline),
-            Phase::Active => node_deadline.is_some_and(|deadline| now >= deadline),
-            Phase::Queued | Phase::Retiring => false,
+            Phase::Opening => Some(self.opening_boundary(node_deadline)),
+            Phase::Active => node_deadline,
+            Phase::Queued | Phase::Retiring => None,
         }
+    }
+
+    /// The single phase-aware due decision for calls and lifecycle scans.
+    fn due_outcome(
+        &self,
+        node_deadline: Option<Instant>,
+        now: Instant,
+    ) -> Option<OperationOutcome> {
+        self.phase_deadline(node_deadline)
+            .filter(|deadline| now >= *deadline)
+            .map(|_| match self.phase {
+                Phase::Opening => OperationOutcome::Deadline,
+                Phase::Active => OperationOutcome::Cancelled,
+                Phase::Queued | Phase::Retiring => unreachable!("no phase deadline"),
+            })
     }
 }
 
@@ -808,6 +820,44 @@ impl OwnerState {
 
     fn record_mut(&mut self, id: LocalOperationId) -> Option<&mut OperationRecord> {
         self.records.iter_mut().find(|record| record.id == id)
+    }
+
+    /// Validate one call at the current locked boundary. The boolean on error
+    /// identifies a newly retired record whose cleanup must be driven unlocked.
+    fn call_record(
+        &mut self,
+        id: LocalOperationId,
+        deadline: Instant,
+        now: Instant,
+    ) -> Result<&mut OperationRecord, (ObjectStoreError, bool)> {
+        let node_deadline = self.node_deadline;
+        let Some(record) = self.record_mut(id) else {
+            return Err((ObjectStoreError::Cancelled, false));
+        };
+        if !matches!(record.phase, Phase::Opening | Phase::Active)
+            || !record.live.load(Ordering::Acquire)
+            || record.cancellation.is_cancelled()
+            || record.uncertain
+        {
+            return Err((ObjectStoreError::Cancelled, false));
+        }
+        if let Some(outcome) = record.due_outcome(node_deadline, now) {
+            // A grace boundary earlier than the issued scope is cancellation;
+            // an earlier scope/opening deadline keeps its timeout result.
+            let error = if node_deadline.is_some_and(|grace| grace < deadline && now >= grace) {
+                ObjectStoreError::Cancelled
+            } else if now >= deadline {
+                ObjectStoreError::Timeout
+            } else {
+                ObjectStoreError::Cancelled
+            };
+            record.retire_with(outcome);
+            return Err((error, true));
+        }
+        if now >= deadline {
+            return Err((ObjectStoreError::Timeout, false));
+        }
+        Ok(record)
     }
 
     fn find_assignment(&self, assignment: Assignment) -> Option<LocalOperationId> {
@@ -1485,22 +1535,24 @@ impl OwnerInner {
     fn begin_call(
         self: &Arc<Self>,
         id: LocalOperationId,
+        deadline: Instant,
     ) -> Result<store::CallGuard, ObjectStoreError> {
         let mut state = self.lock();
+        let now = Instant::now();
         if !self.is_alive() {
             return Err(ObjectStoreError::Cancelled);
         }
         let waiting = state.predispatch_waiting;
-        let Some(record) = state.record_mut(id) else {
-            return Err(ObjectStoreError::Cancelled);
+        let record = match state.call_record(id, deadline, now) {
+            Ok(record) => record,
+            Err((error, retired)) => {
+                drop(state);
+                if retired {
+                    let _ = self.drive_release(id);
+                }
+                return Err(error);
+            }
         };
-        if !matches!(record.phase, Phase::Opening | Phase::Active)
-            || !record.live.load(Ordering::Acquire)
-            || record.cancellation.is_cancelled()
-            || record.uncertain
-        {
-            return Err(ObjectStoreError::Cancelled);
-        }
         // The predispatch waiter bound is separate from the lifecycle queue and
         // never consumes a provider permit while the call waits.
         let limit = self.share.queue_items();
@@ -1529,19 +1581,16 @@ impl OwnerInner {
         if !self.is_alive() {
             return Err(ObjectStoreError::Cancelled);
         }
-        let Some(record) = state.record_mut(id) else {
-            return Err(ObjectStoreError::Cancelled);
+        let record = match state.call_record(id, deadline, now) {
+            Ok(record) => record,
+            Err((error, retired)) => {
+                drop(state);
+                if retired {
+                    let _ = self.drive_release(id);
+                }
+                return Err(error);
+            }
         };
-        if !matches!(record.phase, Phase::Opening | Phase::Active)
-            || !record.live.load(Ordering::Acquire)
-            || record.cancellation.is_cancelled()
-            || record.uncertain
-        {
-            return Err(ObjectStoreError::Cancelled);
-        }
-        if now >= deadline {
-            return Err(ObjectStoreError::Timeout);
-        }
         record.calls_waiting = record.calls_waiting.saturating_sub(1);
         record.calls_active = record.calls_active.saturating_add(1);
         state.predispatch_waiting = state.predispatch_waiting.saturating_sub(1);
@@ -1570,19 +1619,17 @@ impl OwnerInner {
         if !self.is_alive() {
             return Err(ObjectStoreError::Cancelled);
         }
-        let Some(record) = state.record_mut(id) else {
-            return Err(ObjectStoreError::Cancelled);
+        let record = match state.call_record(id, deadline, now) {
+            Ok(record) => record,
+            Err((error, retired)) => {
+                drop(budget);
+                drop(state);
+                if retired {
+                    let _ = self.drive_release(id);
+                }
+                return Err(error);
+            }
         };
-        if !matches!(record.phase, Phase::Opening | Phase::Active)
-            || !record.live.load(Ordering::Acquire)
-            || record.cancellation.is_cancelled()
-            || record.uncertain
-        {
-            return Err(ObjectStoreError::Cancelled);
-        }
-        if now >= deadline {
-            return Err(ObjectStoreError::Timeout);
-        }
         if !StoreGate::try_debit(&mut budget, now, bytes) {
             return Ok(false);
         }
@@ -1745,12 +1792,7 @@ impl OwnerInner {
     fn next_deadline(state: &OwnerState) -> Option<Instant> {
         let mut next: Option<Instant> = None;
         for record in &state.records {
-            let deadline = match record.phase {
-                Phase::Opening => Some(record.opening_boundary(state.node_deadline)),
-                Phase::Active => state.node_deadline,
-                Phase::Queued | Phase::Retiring => None,
-            };
-            if let Some(deadline) = deadline {
+            if let Some(deadline) = record.phase_deadline(state.node_deadline) {
                 next = Some(next.map_or(deadline, |current| current.min(deadline)));
             }
         }
@@ -1760,26 +1802,29 @@ impl OwnerInner {
     /// Signal cancellation for every operation whose phase-specific deadline has
     /// arrived. A timer never marks a task or provider call settled and never
     /// releases a reservation.
-    fn expire_due(&self, now: Instant) -> bool {
+    fn expire_due(&self) -> bool {
         let mut expired = [None; MAX_LOCAL_RECORDS];
         let mut count = 0;
         {
             let mut state = self.lock();
-            let node_deadline = state.node_deadline;
-            for record in &mut state.records {
-                let deadline = match record.phase {
-                    Phase::Opening => Some(record.opening_boundary(node_deadline)),
-                    Phase::Active => node_deadline,
-                    Phase::Queued | Phase::Retiring => None,
-                };
-                if deadline.is_some_and(|deadline| now >= deadline) {
-                    let outcome = match record.phase {
-                        Phase::Opening => OperationOutcome::Deadline,
-                        _ => OperationOutcome::Cancelled,
-                    };
-                    record.retire_with(outcome);
-                    expired[count] = Some(record.id);
-                    count += 1;
+            loop {
+                // A repeated pass is only possible when a still-live boundary
+                // crossed during the prior pass; it retires at least one of the
+                // bounded records and performs no I/O or allocation.
+                let now = Instant::now();
+                let node_deadline = state.node_deadline;
+                let mut next: Option<Instant> = None;
+                for record in &mut state.records {
+                    if let Some(outcome) = record.due_outcome(node_deadline, now) {
+                        record.retire_with(outcome);
+                        expired[count] = Some(record.id);
+                        count += 1;
+                    } else if let Some(deadline) = record.phase_deadline(node_deadline) {
+                        next = Some(next.map_or(deadline, |current| current.min(deadline)));
+                    }
+                }
+                if !next.is_some_and(|deadline| Instant::now() >= deadline) {
+                    break;
                 }
             }
         }
@@ -1818,7 +1863,7 @@ impl OwnerInner {
                 return;
             };
             let now = Instant::now();
-            if inner.expire_due(now) {
+            if inner.expire_due() {
                 continue;
             }
             let next = {
@@ -2556,6 +2601,7 @@ impl LocalOwner {
                 Err(_) => true,
                 Ok(snapshot) => self.inner.node_loss(snapshot, state.lifetime, now),
             };
+            let mut earliest_live_deadline: Option<Instant> = None;
             if node_lost {
                 report.proof_failed = observed.is_err();
                 // An owner that never accepted a lifetime and owns no record has
@@ -2584,27 +2630,29 @@ impl LocalOwner {
                         }
                         continue;
                     }
-                    let expired = record.deadline_reached(node_deadline, now);
+                    let due = record.due_outcome(node_deadline, now);
                     // A timer may already have retired an overdue opening and
                     // recorded its deadline outcome without reconcile observing
                     // it; report that deadline exactly once.
                     let unreported_deadline = record.outcome == Some(OperationOutcome::Deadline)
                         && !record.deadline_reported;
-                    if (expired || unreported_deadline) && !record.deadline_reported {
+                    if (due.is_some() || unreported_deadline) && !record.deadline_reported {
                         report.deadlines = report.deadlines.saturating_add(1);
                         record.deadline_reported = true;
                     }
-                    if expired || !valid {
+                    if due.is_some() || !valid {
                         let already =
                             record.phase == Phase::Retiring && !record.live.load(Ordering::Acquire);
                         if !already {
                             report.cancelled = report.cancelled.saturating_add(1);
                         }
-                        record.retire_with(if expired {
-                            OperationOutcome::Deadline
-                        } else {
-                            OperationOutcome::ProofRejected
-                        });
+                        record.retire_with(due.unwrap_or(OperationOutcome::ProofRejected));
+                    }
+                    if let Some(deadline) = record.phase_deadline(node_deadline) {
+                        earliest_live_deadline = Some(
+                            earliest_live_deadline
+                                .map_or(deadline, |current| current.min(deadline)),
+                        );
                     }
                 }
                 for id in discard[..discard_count].iter().flatten() {
@@ -2616,17 +2664,32 @@ impl LocalOwner {
             // The bounded exact-record pass can itself cross the captured
             // lease boundary. Fence the whole owner while the decision remains
             // locked, using the same observation and no placement rescan.
-            if !node_lost
+            let final_now = self.inner.reconcile_now();
+            let lease_crossed = !node_lost
                 && (state.lifetime.is_some() || !state.records.is_empty())
                 && observed
                     .as_ref()
                     .ok()
                     .and_then(ProofSnapshot::lease)
-                    .is_some_and(|lease| !lease.is_fresh(self.inner.reconcile_now()))
-            {
+                    .is_some_and(|lease| !lease.is_fresh(final_now));
+            if lease_crossed {
                 report.admission_closed = state.close_new(Admission::Closed);
                 state.cancel_all(&mut report);
                 state.mark_proof_rejected();
+            } else if !node_lost
+                && earliest_live_deadline.is_some_and(|deadline| final_now >= deadline)
+            {
+                let node_deadline = state.node_deadline;
+                for record in &mut state.records {
+                    if let Some(outcome) = record.due_outcome(node_deadline, final_now) {
+                        if !record.deadline_reported {
+                            report.deadlines = report.deadlines.saturating_add(1);
+                            record.deadline_reported = true;
+                        }
+                        report.cancelled = report.cancelled.saturating_add(1);
+                        record.retire_with(outcome);
+                    }
+                }
             }
             for record in &state.records {
                 ids[count] = Some(record.id);
