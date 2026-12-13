@@ -700,14 +700,83 @@ impl<S: ObjectStore + 'static> LifecycleState<S> {
         }
         self.drained.push(assignment);
     }
+
+    /// Retain exact live identities first, then bounded settled diagnostics.
+    ///
+    /// Every retained B2 operation (including a pinned or `CleanupPending`
+    /// predecessor) keeps its known identity. Settled history is dropped before
+    /// any live entry and only spare positions are used by drained diagnostics.
+    /// The scan is bounded by the reader-record cap.
+    fn retain_live_first(&mut self, owner: &LocalOwner) {
+        let keep_settled = self.draining || !self.drained.is_empty();
+        self.known.retain(|entry| {
+            owner.operation(entry.operation).is_some()
+                || (keep_settled && self.drained.contains(&entry.assignment))
+        });
+        // Deduplicate exact operation identities, keeping the newest target.
+        let mut index = 0;
+        while index < self.known.len() {
+            let operation = self.known[index].operation;
+            if let Some(later) = self.known[index + 1..]
+                .iter()
+                .position(|entry| entry.operation == operation)
+            {
+                self.known.remove(index + 1 + later);
+            } else {
+                index += 1;
+            }
+        }
+        while self.known.len() > MAX_READER_RECORDS {
+            let Some(position) = self
+                .known
+                .iter()
+                .position(|entry| owner.operation(entry.operation).is_none())
+            else {
+                // B2's per-role cap makes more than the reader bound of live
+                // identities unreachable; never discard a live identity here.
+                break;
+            };
+            self.known.remove(position);
+        }
+        debug_assert!(
+            self.known.len() <= MAX_READER_RECORDS,
+            "reader history exceeded the configured bound"
+        );
+    }
+
+    /// Record one admitted operation identity within the reader bound.
+    fn record_known(&mut self, entry: KnownReader, owner: &LocalOwner) {
+        if let Some(existing) = self
+            .known
+            .iter_mut()
+            .find(|known| known.operation == entry.operation)
+        {
+            existing.assignment = entry.assignment;
+            existing.target = entry.target;
+            return;
+        }
+        self.retain_live_first(owner);
+        if self.known.len() < MAX_READER_RECORDS {
+            self.known.push(entry);
+        } else {
+            // A newly admitted live identity always replaces a settled one or
+            // coalesces with an existing identity, because B2 retains at most
+            // MAX_READER_RECORDS reader operations. Never evict a live entry.
+            debug_assert!(false, "live reader history unexpectedly filled the bound");
+        }
+    }
 }
 
 /// The bounded per-assignment selection lanes.
 ///
 /// One assignment's parked provider I/O must not serialize another eligible
 /// assignment, so the lane replaces the former node-wide selection mutex. The
-/// lane table is bounded by [`MAX_READER_RECORDS`]; an exhausted table drops
-/// lanes whose assignment owns no lifecycle state before refusing.
+/// lane table is bounded by [`MAX_READER_RECORDS`]. A lane stays resident while
+/// an external caller holds its `Arc` (including a caller parked before B2
+/// admission) or while the exact assignment still owns a retained B2 operation;
+/// only an idle lane may be replaced. Duplicate requests share the existing
+/// lane before capacity is considered, and an exhausted busy table refuses a
+/// distinct assignment rather than evicting in-use ownership.
 struct SelectionLanes {
     lanes: Mutex<Vec<(Assignment, Arc<tokio::sync::Mutex<()>>)>>,
 }
@@ -725,11 +794,15 @@ impl SelectionLanes {
         keep: impl Fn(Assignment) -> bool,
     ) -> Option<Arc<tokio::sync::Mutex<()>>> {
         let mut lanes = self.lanes.lock().expect("reader lane lock");
+        // An exact duplicate always shares the existing lane, even at the bound.
         if let Some((_, lane)) = lanes.iter().find(|(known, _)| *known == assignment) {
             return Some(Arc::clone(lane));
         }
         if lanes.len() >= MAX_READER_RECORDS {
-            lanes.retain(|(known, _)| keep(*known));
+            // The table's own `Arc` is not a caller, so an entry with a strong
+            // count of one is idle and may be replaced. An external holder may
+            // be parked before B2 admission and still owns this lane.
+            lanes.retain(|(known, lane)| keep(*known) || Arc::strong_count(lane) > 1);
             if lanes.len() >= MAX_READER_RECORDS {
                 return None;
             }
@@ -744,6 +817,13 @@ impl SelectionLanes {
         self.lanes.lock().expect("reader lane lock").len()
     }
 }
+
+/// One test-only external lane reference.
+///
+/// Holding it makes the lane externally owned, so a distinct assignment at the
+/// table bound cannot evict it. It never locks the lane and performs no I/O.
+#[cfg(test)]
+pub(crate) struct SelectionLaneHold(Arc<tokio::sync::Mutex<()>>);
 
 /// Explicit bounded reader counters, used by deterministic tests and explicit
 /// observations. They are never consulted by lifecycle decisions.
@@ -849,6 +929,28 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
     #[cfg(test)]
     pub(crate) fn selection_lanes(&self) -> usize {
         self.lanes.len()
+    }
+
+    /// Hold one external reference to an exact assignment's selection lane.
+    ///
+    /// The hold makes the lane externally owned without locking it, so a
+    /// saturated table must retain it and refuse a distinct assignment rather
+    /// than evicting pre-admission ownership.
+    #[cfg(test)]
+    pub(crate) fn hold_selection_lane(&self, assignment: Assignment) -> Option<SelectionLaneHold> {
+        self.lane(assignment).map(SelectionLaneHold)
+    }
+
+    /// The retained diagnostic operation identities.
+    #[cfg(test)]
+    pub(crate) fn known_operations(&self) -> Vec<LocalOperationId> {
+        self.state
+            .lock()
+            .expect("reader state lock")
+            .known
+            .iter()
+            .map(|known| known.operation)
+            .collect()
     }
 
     /// The number of retained explicit local drain observations.
@@ -1091,14 +1193,14 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
                 operation,
                 cell: Arc::clone(&cell),
             });
-            if state.known.len() >= MAX_READER_RECORDS {
-                state.known.remove(0);
-            }
-            state.known.push(KnownReader {
-                assignment,
-                operation,
-                target: selected.as_ref().map(|binding| binding.target),
-            });
+            state.record_known(
+                KnownReader {
+                    assignment,
+                    operation,
+                    target: selected.as_ref().map(|binding| binding.target),
+                },
+                &self.owner,
+            );
         }
         let plan = match selected {
             Some(binding) => OpenPlan::Known(binding),
@@ -1378,6 +1480,12 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
         assignment: Assignment,
         evidence: &ReaderEvidence,
     ) -> Result<ReaderTargetBinding, SelectionFailure> {
+        // A closed recovery domain refuses before any QPUB or Core work. A
+        // healthy open gate still reads the QPUB and rechecks its state.
+        if !evidence.recovery_open {
+            self.counters.recovery_checks.fetch_add(1, Ordering::SeqCst);
+            return Err(SelectionFailure::Failed(ReaderError::Recovering));
+        }
         let scope = match self.owner.store_scope(operation) {
             Ok(scope) => scope,
             Err(LocalError::Unproven(reason)) => {
@@ -1500,25 +1608,14 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
         state
             .installed
             .retain(|installed| self.owner.operation_retained(installed.binding.assignment));
-        let LifecycleState {
-            known,
-            drained,
-            fenced,
-            draining,
-            ..
-        } = &mut *state;
-        fenced.retain(|assignment| {
+        // Temporarily take the bounded drain list so the fence predicate and
+        // the live-first history pass can inspect it without an allocation.
+        let drained = std::mem::take(&mut state.drained);
+        state.fenced.retain(|assignment| {
             self.owner.operation_retained(*assignment) || drained.contains(assignment)
         });
-        let keep_settled = *draining || !drained.is_empty();
-        known.retain(|entry| {
-            self.owner.operation(entry.operation).is_some()
-                || (keep_settled && drained.contains(&entry.assignment))
-        });
-        if known.len() > MAX_READER_RECORDS {
-            let excess = known.len() - MAX_READER_RECORDS;
-            known.drain(..excess);
-        }
+        state.drained = drained;
+        state.retain_live_first(&self.owner);
     }
 
     fn discard_pending(&self, operation: LocalOperationId) {
@@ -1558,6 +1655,12 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
                             schema_sha,
                             routing,
                         } => {
+                            // A closed recovery gate refuses before the cold
+                            // preselection QPUB read.
+                            if !recovery_open {
+                                counters.recovery_checks.fetch_add(1, Ordering::SeqCst);
+                                return fail(&body_cell, ReaderError::Recovering);
+                            }
                             // The private preselection GET is charged to this
                             // operation before its target identity exists.
                             let pointer =
@@ -1791,6 +1894,19 @@ impl GuardedReaderAuthority {
             inner: tokio::sync::Mutex::new(GuardedReaderState { agent, last: None }),
             enrollment,
         }
+    }
+
+    /// Attach the test-only control exact-read probe to the owned agent.
+    #[cfg(test)]
+    pub(crate) async fn install_control_read_probe(
+        &self,
+        probe: Arc<crate::control::ControlReadProbe>,
+    ) {
+        self.inner
+            .lock()
+            .await
+            .agent
+            .install_control_read_probe(probe);
     }
 
     /// Renew the guarded node session without taking a reader decision.

@@ -147,6 +147,17 @@ fn assignment(number: u32) -> Assignment {
     .unwrap()
 }
 
+fn reader_revision(number: u32, value: u64) -> Assignment {
+    Assignment::new(
+        shard(number),
+        crate::control::AssignmentRole::Reader,
+        nid(1),
+        inc(1),
+        rev(value),
+    )
+    .unwrap()
+}
+
 fn revision(value: u64) -> PointerRevision {
     PointerRevision::new(value).unwrap()
 }
@@ -410,6 +421,13 @@ struct ProofState {
 struct NativeProof {
     state: Mutex<ProofState>,
     async_observations: AtomicU64,
+    observation_pause: Mutex<Option<ObservationPause>>,
+}
+
+struct ObservationPause {
+    assignment: Assignment,
+    arrived: oneshot::Sender<()>,
+    release: oneshot::Receiver<()>,
 }
 
 impl NativeProof {
@@ -431,6 +449,37 @@ impl NativeProof {
 
     fn async_observations(&self) -> u64 {
         self.async_observations.load(Ordering::SeqCst)
+    }
+
+    /// Park one exact assignment's authority observation before B2 admission.
+    ///
+    /// The caller acquires the per-assignment selection lane first, so this
+    /// barrier reproduces a pre-admission selection caller without creating any
+    /// B2 operation or provider call.
+    fn arm_observation_pause(
+        &self,
+        assignment: Assignment,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (arrived, arrived_rx) = oneshot::channel();
+        let (release, release_rx) = oneshot::channel();
+        *self.observation_pause.lock().unwrap() = Some(ObservationPause {
+            assignment,
+            arrived,
+            release: release_rx,
+        });
+        (arrived_rx, release)
+    }
+
+    fn take_observation_pause(&self, assignment: Assignment) -> Option<ObservationPause> {
+        let mut pause = self.observation_pause.lock().unwrap();
+        if pause
+            .as_ref()
+            .is_some_and(|pause| pause.assignment == assignment)
+        {
+            pause.take()
+        } else {
+            None
+        }
     }
 
     fn evidence(&self) -> Result<ReaderEvidence, ProofFailure> {
@@ -476,13 +525,21 @@ impl LocalProofSource for NativeProof {
 impl ReaderAuthority for NativeProof {
     fn observe_reader<'a>(
         &'a self,
-        _assignment: Assignment,
+        assignment: Assignment,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<ReaderEvidence, ProofFailure>> + Send + 'a>,
     > {
         // The native fixture observes synchronously; the boxed future still
-        // crosses the same private production seam.
-        Box::pin(async move { self.evidence() })
+        // crosses the same private production seam. An armed pause holds the
+        // exact pre-admission caller after its lane acquisition until released.
+        Box::pin(async move {
+            let evidence = self.evidence()?;
+            if let Some(pause) = self.take_observation_pause(assignment) {
+                let _ = pause.arrived.send(());
+                let _ = pause.release.await;
+            }
+            Ok(evidence)
+        })
     }
 }
 
@@ -603,6 +660,7 @@ impl World {
         let reader = assignment(target);
         let sha = [0x11; 32];
         let proof = Arc::new(NativeProof {
+            observation_pause: Mutex::new(None),
             state: Mutex::new(ProofState {
                 view: Arc::new(view(
                     reader,
@@ -894,6 +952,11 @@ async fn reader_n1_empty_missing_malformed_wrong_shard_recovering_and_committed(
             .await
             .unwrap_err(),
         ReaderError::Recovering
+    );
+    assert_eq!(
+        recovering.store.get_keys().len(),
+        0,
+        "a closed recovery domain refuses before the cold QPUB read"
     );
 
     // Valid committed target with actual documents opens Core exactly once.
@@ -1256,6 +1319,56 @@ async fn reader_n5_capacity_overlap_drain_cleanup_and_release() {
         ReaderObservation::Empty
     );
     assert_eq!(transition.lifecycle.core_opens(), 0);
+}
+
+#[tokio::test]
+async fn reader_n5_pinned_empty_blocks_first_commit_until_release() {
+    let world = World::new("n5-empty-first-commit", 0, false, 1).await;
+    assert_eq!(
+        world.lifecycle.reconcile(assignment(0)).await.unwrap(),
+        ReaderObservation::Empty
+    );
+    let empty_pin = world.lifecycle.pin(assignment(0)).await.unwrap();
+    assert!(empty_pin.is_empty());
+    assert_eq!(
+        world.lifecycle.owner().snapshot().held.reader_slots(),
+        1,
+        "the one-slot Empty capability is charged while pinned"
+    );
+    assert_eq!(world.lifecycle.core_opens(), 0);
+
+    // The first committed QPUB appears while the Empty pin still owns the only
+    // slot, so the successor cannot overlap and is refused before Core work.
+    world.set_pointer(&committed_pointer(shard(0), &world.prepared, 0xa1, 1));
+    assert_eq!(
+        world.lifecycle.reconcile(assignment(0)).await.unwrap_err(),
+        ReaderError::Capacity
+    );
+    assert!(empty_pin.is_empty(), "the Empty pin keeps its exact target");
+    assert_eq!(
+        world.lifecycle.owner().snapshot().held.reader_slots(),
+        1,
+        "no false release happens at capacity"
+    );
+    assert_eq!(world.lifecycle.core_opens(), 0);
+    let observation = world.lifecycle.status(assignment(0)).observation;
+    assert_eq!(observation, ReaderObservation::Unavailable);
+    assert_ne!(observation, ReaderObservation::Released);
+
+    // Actual release of the Empty pin is observed before the exact first commit
+    // is selected and opened from fresh proof and QPUB.
+    drop(empty_pin);
+    wait_records(&world, 0).await;
+    assert_eq!(
+        world.lifecycle.reconcile(assignment(0)).await.unwrap(),
+        ReaderObservation::Ready
+    );
+    assert_eq!(world.lifecycle.core_opens(), 1);
+    let pin = world.lifecycle.pin(assignment(0)).await.unwrap();
+    assert_eq!(
+        query(pin.snapshot().unwrap(), "alpha"),
+        vec!["a".to_owned()]
+    );
 }
 
 #[tokio::test]
@@ -1711,11 +1824,29 @@ async fn reader_n11_status_requires_active_state_and_complete_release() {
 
 #[tokio::test]
 async fn reader_n12_lifecycle_history_stays_within_the_reader_bound() {
-    let world = World::new("n12", 0, true, 2).await;
+    let world = World::build("n12", 0, true, 2, 2, 2, false).await;
+    // A sibling shard reader stays pinned for the whole rollover sequence, so it
+    // is an exact live identity that history pruning must never discard.
+    let sibling = prepare(&world.fake, &world.workspace, shard(1), &[("z", "zeta")]).await;
+    world.fake.insert_raw(
+        &pointer_key(shard(1)).unwrap(),
+        &committed_pointer(shard(1), &sibling, 0xc1, 1)
+            .encode()
+            .unwrap(),
+    );
     assert_eq!(
-        world.lifecycle.reconcile(assignment(0)).await.unwrap(),
+        world.lifecycle.reconcile(assignment(1)).await.unwrap(),
         ReaderObservation::Ready
     );
+    let live_pin = world.lifecycle.pin(assignment(1)).await.unwrap();
+    let live_operations = world.lifecycle.owner().assignment_operations(assignment(1));
+    assert!(!live_operations.is_empty());
+    assert_live_history(&world, &[assignment(0), assignment(1)]);
+    assert_eq!(
+        query(live_pin.snapshot().unwrap(), "zeta"),
+        vec!["z".to_owned()]
+    );
+
     let mut base = quervant_core::remote::RemoteBaseGeneration::Committed(
         quervant_core::remote::RemoteGeneration::new(
             world.prepared.candidate().generation(),
@@ -1723,8 +1854,9 @@ async fn reader_n12_lifecycle_history_stays_within_the_reader_bound() {
         )
         .unwrap(),
     );
-    // Repeated rollovers with no status or cleanup call in between.
-    for round in 0..8u8 {
+    // Twenty rollovers exceed the sixteen-record history bound with no status or
+    // cleanup call in between, while the pinned sibling identity stays live.
+    for round in 0..20u8 {
         let key = format!("k{round}");
         let body = format!("v{round}");
         let next = prepare_from_base(
@@ -1747,28 +1879,213 @@ async fn reader_n12_lifecycle_history_stays_within_the_reader_bound() {
             )
             .unwrap(),
         );
+        assert!(
+            world.lifecycle.known_records() <= super::MAX_READER_RECORDS,
+            "history exceeded the configured reader bound in round {round}"
+        );
+        assert_live_history(&world, &[assignment(0), assignment(1)]);
+        assert_eq!(
+            query(live_pin.snapshot().unwrap(), "zeta"),
+            vec!["z".to_owned()]
+        );
     }
-    wait_records(&world, 1).await;
-    assert!(
-        world.lifecycle.known_records() <= super::MAX_READER_RECORDS,
-        "history stayed within the configured reader bound"
-    );
+    drop(live_pin);
 
-    // The Empty control creates no private parent and no unbounded history.
+    // The Empty control keeps the same bounds and a live identity without a
+    // private parent or Core open.
     let empty = World::new("n12-empty", 0, false, 2).await;
     assert_eq!(
         empty.lifecycle.reconcile(assignment(0)).await.unwrap(),
         ReaderObservation::Empty
     );
-    for _ in 0..8 {
+    for _ in 0..20 {
         assert_eq!(
             empty.lifecycle.reconcile(assignment(0)).await.unwrap(),
             ReaderObservation::Empty
         );
+        assert!(empty.lifecycle.known_records() <= super::MAX_READER_RECORDS);
+        assert_live_history(&empty, &[assignment(0)]);
     }
-    assert!(empty.lifecycle.known_records() <= super::MAX_READER_RECORDS);
     assert_eq!(workspace_entries(&empty.workspace), 0);
     assert_eq!(empty.lifecycle.core_opens(), 0);
+
+    // Repeated failed opens cannot grow the history or hide a live identity.
+    let failed = World::new("n12-failed", 0, true, 2).await;
+    let pointer = failed.pointer(0);
+    let committed = pointer.committed().unwrap();
+    let manifest_key =
+        crate::publication::manifest_key(shard(0), committed.generation(), committed.manifest())
+            .unwrap();
+    failed.store.set_missing(manifest_key.as_str().to_owned());
+    for _ in 0..20 {
+        assert_eq!(
+            failed.lifecycle.reconcile(assignment(0)).await.unwrap_err(),
+            ReaderError::OpenFailed
+        );
+        assert!(failed.lifecycle.known_records() <= super::MAX_READER_RECORDS);
+        assert_live_history(&failed, &[assignment(0)]);
+    }
+    wait_records(&failed, 0).await;
+}
+
+fn assert_live_history(world: &World, assignments: &[Assignment]) {
+    let known = world.lifecycle.known_operations();
+    assert!(known.len() <= super::MAX_READER_RECORDS);
+    for assignment in assignments {
+        for operation in world.lifecycle.owner().assignment_operations(*assignment) {
+            if world.lifecycle.owner().operation(operation).is_some() {
+                assert!(
+                    known.contains(&operation),
+                    "live identity {operation:?} for {assignment:?} was pruned"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn reader_f1_busy_pre_admission_lanes_are_not_evicted() {
+    let world = World::new("f1-lanes", 0, true, 2).await;
+    // Park one reconcile after lane acquisition and before B2 admission.
+    let (arrived, release) = world.proof.arm_observation_pause(assignment(0));
+    let parked = world.lifecycle.reconcile(assignment(0));
+    let (parked_result, ()) = tokio::join!(parked, async {
+        arrived.await.expect("pre-admission authority barrier");
+        let mut held = Vec::new();
+        for value in 1..16u64 {
+            held.push(
+                world
+                    .lifecycle
+                    .hold_selection_lane(reader_revision(0, 100 + value))
+                    .expect("pre-admission lane"),
+            );
+        }
+        assert_eq!(
+            world.lifecycle.selection_lanes(),
+            super::MAX_READER_RECORDS,
+            "sixteen real pre-admission callers own the table"
+        );
+
+        // A seventeenth distinct request is refused before any proof or QPUB
+        // work; it must not evict the parked or held lanes.
+        let evidence = world.lifecycle.evidence_observations();
+        let gets = world.store.get_keys().len();
+        assert_eq!(
+            world
+                .lifecycle
+                .reconcile(reader_revision(0, 999))
+                .await
+                .unwrap_err(),
+            ReaderError::Capacity
+        );
+        assert_eq!(
+            world.lifecycle.evidence_observations(),
+            evidence,
+            "capacity refusal precedes the fresh authority observation"
+        );
+        assert_eq!(
+            world.store.get_keys().len(),
+            gets,
+            "capacity refusal precedes any QPUB GET"
+        );
+        assert_eq!(world.lifecycle.selection_lanes(), super::MAX_READER_RECORDS);
+
+        // The exact duplicate shares the parked lane and is still waiting while
+        // the first selection holds it; it cannot start a second Core open.
+        let mut duplicate = Box::pin(world.lifecycle.reconcile(assignment(0)));
+        tokio::select! {
+            biased;
+            result = &mut duplicate => {
+                panic!("the duplicate bypassed the parked lane: {result:?}");
+            }
+            _ = tokio::task::yield_now() => {}
+        }
+        assert_eq!(world.lifecycle.core_opens(), 0);
+        release.send(()).expect("release the parked observation");
+        assert_eq!(
+            duplicate.await.expect("duplicate after release"),
+            ReaderObservation::Ready
+        );
+        drop(held);
+    });
+    assert_eq!(
+        parked_result.expect("parked reconcile"),
+        ReaderObservation::Ready
+    );
+    assert_eq!(
+        world.lifecycle.core_opens(),
+        1,
+        "the raced duplicate shared one physical open"
+    );
+    assert_eq!(world.lifecycle.selection_lanes(), super::MAX_READER_RECORDS);
+
+    // Once every external holder is gone, an idle entry can be replaced by a
+    // new distinct assignment without growing the table.
+    world
+        .lifecycle
+        .hold_selection_lane(reader_revision(0, 500))
+        .expect("an idle lane is reusable after release");
+    assert!(
+        world.lifecycle.selection_lanes() <= super::MAX_READER_RECORDS,
+        "replacing idle lanes never grows the bounded table"
+    );
+}
+
+#[tokio::test]
+async fn reader_f1_busy_pre_admission_pins_share_one_reader() {
+    let world = World::new("f1-pin-lanes", 0, true, 2).await;
+    assert_eq!(
+        world.lifecycle.reconcile(assignment(0)).await.unwrap(),
+        ReaderObservation::Ready
+    );
+    let (arrived, release) = world.proof.arm_observation_pause(assignment(0));
+    let parked = world.lifecycle.pin(assignment(0));
+    let (first, _second) = tokio::join!(parked, async {
+        arrived.await.expect("pre-admission pin barrier");
+        let mut held = Vec::new();
+        for value in 1..16u64 {
+            held.push(
+                world
+                    .lifecycle
+                    .hold_selection_lane(reader_revision(0, 200 + value))
+                    .expect("pre-admission lane"),
+            );
+        }
+        assert_eq!(world.lifecycle.selection_lanes(), super::MAX_READER_RECORDS);
+        let evidence = world.lifecycle.evidence_observations();
+        assert_eq!(
+            world
+                .lifecycle
+                .pin(reader_revision(0, 999))
+                .await
+                .unwrap_err(),
+            ReaderError::Capacity
+        );
+        assert_eq!(world.lifecycle.evidence_observations(), evidence);
+        let mut duplicate = Box::pin(world.lifecycle.pin(assignment(0)));
+        tokio::select! {
+            biased;
+            result = &mut duplicate => {
+                panic!("the duplicate pin bypassed the parked lane: {result:?}");
+            }
+            _ = tokio::task::yield_now() => {}
+        }
+        release.send(()).expect("release the parked pin");
+        let second = duplicate.await.expect("duplicate pin after release");
+        assert_eq!(
+            query(second.snapshot().unwrap(), "alpha"),
+            vec!["a".to_owned()]
+        );
+        drop(held);
+        second
+    });
+    let first = first.expect("parked pin");
+    assert_eq!(
+        query(first.snapshot().unwrap(), "alpha"),
+        vec!["a".to_owned()]
+    );
+    assert_eq!(world.lifecycle.core_opens(), 1);
+    assert_eq!(world.lifecycle.selection_lanes(), super::MAX_READER_RECORDS);
 }
 
 #[tokio::test]

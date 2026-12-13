@@ -82,8 +82,12 @@ mod store;
 
 pub mod types;
 
+#[cfg(test)]
+pub(crate) use backend::state_key;
 pub use driver::{ControlReader, Coordinator, NodeAgent, bootstrap_control};
 pub use etcd::ControlEndpoints;
+#[cfg(test)]
+pub(crate) use etcd::{CONTROL_READ_CATEGORIES, ControlReadCategory, ControlReadProbe};
 pub use types::{
     Advertisement, Assignment, AssignmentRevision, AssignmentRole, BeginOutcome, ChangeOutcome,
     ConfirmOutcome, ControlError, ControlResult, ControlView, CoordinatorId, CoordinatorTick,

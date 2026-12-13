@@ -44,13 +44,14 @@ use quervant_core::search::{LexicalSearcher, SearchLimits};
 
 use quervant_distributed::catalog::{
     EtcdCatalog, IndexId, IndexName, LogicalShardId, OperationId, ProvisioningOperationId,
-    RoutingTopology,
+    RoutingTopology, SchemaVersion,
 };
 use quervant_distributed::control::{
-    Advertisement, Assignment, AssignmentRevision, AssignmentRole, BeginOutcome, ConfirmOutcome,
-    ControlError, ControlReader, Coordinator, CoordinatorId, CoordinatorTick, FailureDomain,
-    FinishOutcome, Incarnation, NodeAgent, NodeCapacity, NodeId, NodeProfile, NodeTick,
-    PlacementPolicy, RoleMask, bootstrap_control,
+    Advertisement, Assignment, AssignmentRevision, AssignmentRole, BeginOutcome,
+    CONTROL_READ_CATEGORIES, ConfirmOutcome, ControlError, ControlReadCategory, ControlReadProbe,
+    ControlReader, Coordinator, CoordinatorId, CoordinatorTick, FailureDomain, FinishOutcome,
+    Incarnation, NodeAgent, NodeCapacity, NodeId, NodeProfile, NodeTick, PlacementPolicy, RoleMask,
+    bootstrap_control,
 };
 use quervant_distributed::enrollment::{EnrollmentEntry, EnrollmentRoster};
 use quervant_distributed::publication::{
@@ -71,7 +72,7 @@ use support_publication::PublicationFixture;
 use super::reader::{
     GuardedReaderAuthority, ReaderConfig, ReaderError, ReaderLifecycle, ReaderObservation,
 };
-use super::{LocalOwner, LocalProofSource};
+use super::{LocalOwner, LocalProofSource, ProofFailure};
 
 const CID_BYTES: [u8; 16] = [0x21; 16];
 fn principal_name() -> String {
@@ -237,11 +238,58 @@ fn query(snapshot: &quervant_core::index::ReaderSnapshot, term: &str) -> Vec<Str
     keys
 }
 
+/// The exact eight production control keys observed by the test probe.
+fn control_read_keys(rig: &RealReaderRig) -> [Option<Vec<u8>>; CONTROL_READ_CATEGORIES] {
+    let cluster = cid();
+    let cluster = cluster.as_bytes();
+    let entry = &rig.enrollment;
+    [
+        Some(quervant_distributed::control::state_key()),
+        Some(quervant_distributed::enrollment::count_key(cluster)),
+        Some(
+            quervant_distributed::enrollment::principal_key(cluster, entry.principal_bytes())
+                .expect("principal key"),
+        ),
+        Some(quervant_distributed::enrollment::leaf_key(
+            cluster,
+            entry.fingerprint(),
+        )),
+        Some(quervant_distributed::enrollment::node_key(
+            cluster,
+            entry.node(),
+            entry.incarnation(),
+        )),
+        Some(quervant_distributed::enrollment::denial_key(
+            cluster,
+            entry.node(),
+            entry.incarnation(),
+        )),
+        Some(quervant_distributed::catalog::store::recovery_key(
+            rig.shard(),
+        )),
+        Some(quervant_distributed::catalog::store::schema_key(
+            index_id(),
+            SchemaVersion::INITIAL,
+        )),
+    ]
+}
+
 // ---------------------------------------------------------------------------
 // A forwarding, pausing reader store over the real scoped S3 adapter.
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PauseMode {
+    /// Signal before the inner provider call, so the stale-completion control
+    /// can replace the pointer while the request is still only wrapper-local.
+    BeforeProvider,
+    /// Forward the exact provider GET, record its successful bounded result,
+    /// then signal so cancellation is exercised after real dispatch.
+    AfterProvider,
+}
+
 struct Pause {
+    mode: PauseMode,
     arrived: tokio::sync::oneshot::Sender<()>,
     release: tokio::sync::oneshot::Receiver<()>,
 }
@@ -251,6 +299,7 @@ struct PauseStore {
     gets: Mutex<Vec<String>>,
     deletes: AtomicU64,
     pause: Mutex<Option<Pause>>,
+    completed: Mutex<Option<(String, usize)>>,
 }
 
 impl PauseStore {
@@ -260,12 +309,18 @@ impl PauseStore {
             gets: Mutex::new(Vec::new()),
             deletes: AtomicU64::new(0),
             pause: Mutex::new(None),
+            completed: Mutex::new(None),
         }
     }
 
     fn reset(&self) {
         self.gets.lock().unwrap().clear();
         self.deletes.store(0, Ordering::SeqCst);
+        *self.completed.lock().unwrap() = None;
+    }
+
+    fn completed_provider_read(&self) -> Option<(String, usize)> {
+        self.completed.lock().unwrap().clone()
     }
 
     fn data_gets(&self) -> u64 {
@@ -287,9 +342,29 @@ impl PauseStore {
         tokio::sync::oneshot::Receiver<()>,
         tokio::sync::oneshot::Sender<()>,
     ) {
+        self.arm_pause_with(PauseMode::BeforeProvider)
+    }
+
+    fn arm_post_provider_pause(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        self.arm_pause_with(PauseMode::AfterProvider)
+    }
+
+    fn arm_pause_with(
+        &self,
+        mode: PauseMode,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
         let (arrived, arrived_rx) = tokio::sync::oneshot::channel();
         let (release, release_rx) = tokio::sync::oneshot::channel();
         *self.pause.lock().unwrap() = Some(Pause {
+            mode,
             arrived,
             release: release_rx,
         });
@@ -327,11 +402,25 @@ impl ObjectStore for PauseStore {
         } else {
             None
         };
-        if let Some(pause) = pause {
-            let _ = pause.arrived.send(());
-            let _ = pause.release.await;
+        match pause {
+            Some(pause) if pause.mode == PauseMode::AfterProvider => {
+                let bytes = self.inner.get(key, range, limits).await?;
+                assert!(
+                    bytes.len() as u64 <= limits.max_bytes,
+                    "the provider response stayed within its transfer bound"
+                );
+                *self.completed.lock().unwrap() = Some((key.as_str().to_owned(), bytes.len()));
+                let _ = pause.arrived.send(());
+                let _ = pause.release.await;
+                Ok(bytes)
+            }
+            Some(pause) => {
+                let _ = pause.arrived.send(());
+                let _ = pause.release.await;
+                self.inner.get(key, range, limits).await
+            }
+            None => self.inner.get(key, range, limits).await,
         }
-        self.inner.get(key, range, limits).await
     }
 
     async fn head(&self, key: &ObjectKey) -> Result<ObjectMetadata, ObjectStoreError> {
@@ -1171,6 +1260,126 @@ async fn reader_real_r03_owner_only_and_divergent_equal_generation() {
     assert_eq!(rig.lifecycle.core_opens(), opens, "no reopen");
     assert_eq!(rig.reader.data_gets(), data_gets, "no segment transfer");
 
+    // F5: one hundred unchanged reconciles each complete every production
+    // control read exactly once while performing one scoped QPUB GET and no
+    // additional Core open or data download.
+    let probe = Arc::new(ControlReadProbe::new(control_read_keys(&rig)));
+    rig.authority
+        .install_control_read_probe(Arc::clone(&probe))
+        .await;
+    rig.reader.reset();
+    probe.reset();
+    let data_gets = rig.reader.data_gets();
+    let pointer_key_text = pointer_key(rig.shard()).unwrap().as_str().to_owned();
+    let qpub = rig.lifecycle.qpub_reads();
+    for _ in 0..100 {
+        assert_eq!(
+            rig.reconcile(assignment)
+                .await
+                .expect("unchanged reconcile"),
+            ReaderObservation::Ready
+        );
+    }
+    for category in ControlReadCategory::ALL {
+        assert_eq!(
+            probe.completed(category),
+            100,
+            "the {category:?} production read was skipped"
+        );
+        assert!(
+            probe.revision(category) > 0,
+            "the {category:?} read recorded no pinned revision"
+        );
+    }
+    assert_eq!(rig.lifecycle.qpub_reads(), qpub + 100);
+    assert_eq!(
+        rig.reader
+            .get_keys()
+            .iter()
+            .filter(|key| **key == pointer_key_text)
+            .count(),
+        100,
+        "one scoped QPUB GET per unchanged reconcile"
+    );
+    assert_eq!(rig.lifecycle.core_opens(), opens, "zero additional opens");
+    assert_eq!(rig.reader.data_gets(), data_gets, "zero data downloads");
+    assert_eq!(
+        query(pin.snapshot().unwrap(), "alpha"),
+        vec!["a".to_owned()]
+    );
+
+    // Each exact control-read boundary independently refuses a one-shot fault
+    // after request validation: the intended read is attempted, later stages
+    // and the QPUB are absent, no Core work or Ready appears, and the old pin
+    // keeps its exact data. A following clean read recovers completely.
+    for (index, category) in ControlReadCategory::ALL.into_iter().enumerate() {
+        let before: Vec<u64> = ControlReadCategory::ALL
+            .iter()
+            .map(|candidate| probe.completed(*candidate))
+            .collect();
+        let faulted = probe.faulted(category);
+        let qpub = rig.lifecycle.qpub_reads();
+        let opens = rig.lifecycle.core_opens();
+        let data_gets = rig.reader.data_gets();
+        probe.arm_fault(category);
+        assert_eq!(
+            rig.reconcile(assignment).await.unwrap_err(),
+            ReaderError::Proof(ProofFailure::SourceUnavailable),
+            "fault at {category:?}"
+        );
+        assert_eq!(
+            probe.faulted(category),
+            faulted + 1,
+            "the {category:?} read was never attempted"
+        );
+        for (position, other) in ControlReadCategory::ALL.iter().enumerate() {
+            let expected = if position < index {
+                before[position] + 1
+            } else {
+                before[position]
+            };
+            assert_eq!(
+                probe.completed(*other),
+                expected,
+                "stage ordering after the {category:?} fault at {other:?}"
+            );
+        }
+        assert_eq!(rig.lifecycle.qpub_reads(), qpub, "no QPUB after the fault");
+        assert_eq!(
+            rig.lifecycle.core_opens(),
+            opens,
+            "no Core open after the fault"
+        );
+        assert_eq!(
+            rig.reader.data_gets(),
+            data_gets,
+            "no data GET after the fault"
+        );
+        assert_ne!(
+            rig.lifecycle.status(assignment).observation,
+            ReaderObservation::Ready
+        );
+        assert_eq!(
+            query(pin.snapshot().unwrap(), "alpha"),
+            vec!["a".to_owned()]
+        );
+        probe.clear_fault();
+        assert_eq!(
+            rig.reconcile(assignment).await.expect("clean recovery"),
+            ReaderObservation::Ready
+        );
+        assert_eq!(
+            probe.completed(category),
+            before[index] + 1,
+            "the clean read completed {category:?}"
+        );
+        assert_eq!(rig.lifecycle.qpub_reads(), qpub + 1);
+        assert_eq!(
+            query(pin.snapshot().unwrap(), "alpha"),
+            vec!["a".to_owned()]
+        );
+    }
+
     // The same generation with a divergent descriptor fails closed.
     let divergent = changed(PublicationPointer::initial(rig.shard()).install_owner(
         revision(1),
@@ -1309,20 +1518,34 @@ async fn reader_real_r04_interrupted_bootstrap_and_stale_completion() {
         ),
     );
     rig.put_pointer(&third_pointer);
-    let (arrived, release) = rig.reader.arm_pause();
+    rig.reader.reset();
+    let opens = rig.lifecycle.core_opens();
+    let (arrived, release) = rig.reader.arm_post_provider_pause();
     let task = rig.reconcile(assignment);
     let (cancelled, ()) = tokio::join!(task, async {
-        arrived.await.expect("dispatched data GET");
+        arrived.await.expect("completed provider data GET");
+        let (key, length) = rig
+            .reader
+            .completed_provider_read()
+            .expect("RustFS returned before the cancellation pause");
+        assert!(key.contains("/data/"), "the exact data key was forwarded");
+        assert!(length > 0, "the provider returned real bounded bytes");
+        assert_eq!(rig.lifecycle.core_opens(), opens + 1);
+        assert_eq!(
+            rig.lifecycle.owner().snapshot().held.reader_slots(),
+            1,
+            "B2 keeps the dispatched call charged while unsettled"
+        );
         assert!(
             workspace_entries(&rig.workspace) >= 1,
-            "the private workspace is observable while the open is in flight"
+            "the private parent is observable after provider completion"
         );
         rig.lifecycle.shutdown();
         assert_ne!(
             rig.lifecycle.status(assignment).observation,
             ReaderObservation::Ready
         );
-        release.send(()).expect("release the paused data GET");
+        release.send(()).expect("settle the completed data GET");
     });
     assert_eq!(cancelled.unwrap_err(), ReaderError::Cancelled);
     wait_records_gone(&rig).await;
@@ -1428,6 +1651,83 @@ async fn reader_real_r06_closed_gate_lost_enrollment_and_drain() {
     assert_eq!(
         query(pin.snapshot().unwrap(), "alpha"),
         vec!["a".to_owned()]
+    );
+
+    // A real persisted FENCING recovery record closes new reader admission
+    // before any QPUB or Core work, while the old exact pin remains usable.
+    let recovery_path = quervant_distributed::catalog::store::recovery_key(rig.shard());
+    let original_recovery = rig
+        .cluster
+        .root()
+        .try_exact(&recovery_path)
+        .await
+        .expect("raw recovery read")
+        .expect("fixture recovery record")
+        .value;
+    let fencing_operation =
+        quervant_distributed::publication::RecoveryOperationId::from_source(recovery(1)).unwrap();
+    let fencing = crate::catalog::codec::RecoveryControl::operational(
+        rig.shard(),
+        crate::catalog::codec::PHASE_FENCING,
+        *fencing_operation.as_bytes(),
+    )
+    .expect("fencing recovery record")
+    .encode()
+    .expect("encoded fencing record");
+    rig.cluster
+        .root()
+        .try_put(&recovery_path, &fencing)
+        .await
+        .expect("raw recovery replacement");
+    let observed = rig
+        .cluster
+        .root()
+        .try_exact(&recovery_path)
+        .await
+        .expect("raw recovery reread")
+        .expect("replaced recovery record");
+    assert_eq!(observed.value, fencing, "the exact FENCING bytes persist");
+    rig.reader.reset();
+    let opens = rig.lifecycle.core_opens();
+    assert_eq!(
+        rig.reconcile(assignment)
+            .await
+            .expect_err("closed recovery domain"),
+        ReaderError::Recovering
+    );
+    assert_eq!(
+        rig.reader.get_keys().len(),
+        0,
+        "the closed gate performed no QPUB GET"
+    );
+    assert_eq!(
+        rig.lifecycle.core_opens(),
+        opens,
+        "the closed gate performed no Core open"
+    );
+    assert_ne!(
+        rig.lifecycle.status(assignment).observation,
+        ReaderObservation::Ready
+    );
+    assert_eq!(
+        query(pin.snapshot().unwrap(), "alpha"),
+        vec!["a".to_owned()]
+    );
+    // Restore the exact original gate for the rest of the case.
+    rig.cluster
+        .root()
+        .try_put(&recovery_path, &original_recovery)
+        .await
+        .expect("raw recovery restore");
+    assert_eq!(
+        rig.cluster
+            .root()
+            .try_exact(&recovery_path)
+            .await
+            .expect("raw recovery verify")
+            .expect("restored recovery record")
+            .value,
+        original_recovery
     );
 
     // Restore, then revoke the durable incarnation enrolment: new pins are

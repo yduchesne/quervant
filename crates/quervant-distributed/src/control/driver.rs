@@ -4384,6 +4384,17 @@ impl<C: Connector> NodeDriver<C> {
         }
         let deadline = bounded(deadline, session.valid_until);
         check_deadline(deadline)?;
+        // Test-only exact-read accounting is active only for this observation,
+        // never for an ordinary membership tick.
+        #[cfg(test)]
+        let _read_probe = self.connector.read_probe().map(|probe| {
+            let guard = probe.activate();
+            // The snapshot validates the managed index and loads its schema
+            // internally. Count only this method's explicit pinned-schema
+            // boundary, enabled immediately before that read.
+            probe.set_enabled(crate::control::ControlReadCategory::CatalogSchema, false);
+            guard
+        });
         let mut store = connect_store(&self.connector, self.selector, deadline).await?;
         let snapshot = store.snapshot(deadline, None, None).await?;
         self.validate_own(&snapshot, session)?;
@@ -4418,6 +4429,10 @@ impl<C: Connector> NodeDriver<C> {
             Some(_) => return Err(ControlError::CorruptMetadata),
             None => None,
         };
+        #[cfg(test)]
+        if let Some(probe) = self.connector.read_probe() {
+            probe.set_enabled(crate::control::ControlReadCategory::CatalogSchema, true);
+        }
         let schema = store
             .pinned_schema(deadline, &snapshot, shard.index(), schema_version)
             .await?;
@@ -5223,6 +5238,16 @@ impl NodeAgent {
         Self {
             driver: NodeDriver::new(EtcdFactory::new(endpoints), id, advert),
         }
+    }
+
+    /// Attach the test-only exact-read probe used by the real control-boundary
+    /// acceptance cases. Production builds have no probe path.
+    #[cfg(test)]
+    pub(crate) fn install_control_read_probe(
+        &mut self,
+        probe: Arc<crate::control::ControlReadProbe>,
+    ) {
+        self.driver.connector.set_read_probe(probe);
     }
 
     /// Build a guarded D05 NodeAgent whose immutable operator expectation is the

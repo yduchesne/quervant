@@ -30,6 +30,192 @@ const MAX_DECODING_BYTES: usize = 4 * 1024 * 1024;
 /// Max encoded gRPC message size for a bounded control transaction.
 const MAX_ENCODING_BYTES: usize = 512 * 1024;
 
+/// The fixed number of exact control reads observed by the test-only probe.
+#[cfg(test)]
+pub(crate) const CONTROL_READ_CATEGORIES: usize = 8;
+
+/// One exact production control-read boundary.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ControlReadCategory {
+    ControlState = 0,
+    EnrollmentCount = 1,
+    EnrollmentPrincipal = 2,
+    EnrollmentLeaf = 3,
+    EnrollmentNode = 4,
+    EnrollmentDenial = 5,
+    Recovery = 6,
+    CatalogSchema = 7,
+}
+
+#[cfg(test)]
+impl ControlReadCategory {
+    pub(crate) const ALL: [Self; CONTROL_READ_CATEGORIES] = [
+        Self::ControlState,
+        Self::EnrollmentCount,
+        Self::EnrollmentPrincipal,
+        Self::EnrollmentLeaf,
+        Self::EnrollmentNode,
+        Self::EnrollmentDenial,
+        Self::Recovery,
+        Self::CatalogSchema,
+    ];
+
+    const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+#[cfg(test)]
+struct ControlReadProbeState {
+    active: bool,
+    enabled: [bool; CONTROL_READ_CATEGORIES],
+    keys: [Option<Vec<u8>>; CONTROL_READ_CATEGORIES],
+    completions: [u64; CONTROL_READ_CATEGORIES],
+    faulted: [u64; CONTROL_READ_CATEGORIES],
+    revisions: [i64; CONTROL_READ_CATEGORIES],
+    fault: Option<ControlReadCategory>,
+}
+
+/// A fixed-size, test-only record of completed exact control reads.
+///
+/// It is attached to one test connector and activated only around
+/// `NodeDriver::reader_observation`, so an ordinary membership tick is excluded
+/// and no production build contains the probe path.
+#[cfg(test)]
+pub(crate) struct ControlReadProbe {
+    state: std::sync::Mutex<ControlReadProbeState>,
+}
+
+#[cfg(test)]
+impl ControlReadProbe {
+    pub(crate) fn new(keys: [Option<Vec<u8>>; CONTROL_READ_CATEGORIES]) -> Self {
+        Self {
+            state: std::sync::Mutex::new(ControlReadProbeState {
+                active: false,
+                enabled: [true; CONTROL_READ_CATEGORIES],
+                keys,
+                completions: [0; CONTROL_READ_CATEGORIES],
+                faulted: [0; CONTROL_READ_CATEGORIES],
+                revisions: [0; CONTROL_READ_CATEGORIES],
+                fault: None,
+            }),
+        }
+    }
+
+    /// Activate the probe for one scoped observation and return its off-switch.
+    pub(crate) fn activate(self: &std::sync::Arc<Self>) -> ControlReadProbeGuard {
+        let mut state = self.state.lock().expect("control read probe lock");
+        state.active = true;
+        state.enabled = [true; CONTROL_READ_CATEGORIES];
+        drop(state);
+        ControlReadProbeGuard {
+            probe: std::sync::Arc::clone(self),
+        }
+    }
+
+    /// Include or exclude one exact boundary within the scoped observation.
+    ///
+    /// The catalog snapshot loads the managed index schema internally; the
+    /// reader's own pinned-schema boundary is enabled only immediately before
+    /// its explicit read, so the two boundaries are never conflated.
+    pub(crate) fn set_enabled(&self, category: ControlReadCategory, enabled: bool) {
+        let mut state = self.state.lock().expect("control read probe lock");
+        state.enabled[category.index()] = enabled;
+    }
+
+    /// Clear every completed and faulted count and revision.
+    pub(crate) fn reset(&self) {
+        let mut state = self.state.lock().expect("control read probe lock");
+        state.completions = [0; CONTROL_READ_CATEGORIES];
+        state.faulted = [0; CONTROL_READ_CATEGORIES];
+        state.revisions = [0; CONTROL_READ_CATEGORIES];
+        state.fault = None;
+    }
+
+    /// Arm one one-shot `Unavailable` at the selected exact key.
+    pub(crate) fn arm_fault(&self, category: ControlReadCategory) {
+        self.state.lock().expect("control read probe lock").fault = Some(category);
+    }
+
+    pub(crate) fn clear_fault(&self) {
+        self.state.lock().expect("control read probe lock").fault = None;
+    }
+
+    pub(crate) fn completed(&self, category: ControlReadCategory) -> u64 {
+        self.state
+            .lock()
+            .expect("control read probe lock")
+            .completions[category.index()]
+    }
+
+    pub(crate) fn faulted(&self, category: ControlReadCategory) -> u64 {
+        self.state.lock().expect("control read probe lock").faulted[category.index()]
+    }
+
+    pub(crate) fn revision(&self, category: ControlReadCategory) -> i64 {
+        self.state
+            .lock()
+            .expect("control read probe lock")
+            .revisions[category.index()]
+    }
+
+    fn category(&self, key: &[u8]) -> Option<ControlReadCategory> {
+        let state = self.state.lock().expect("control read probe lock");
+        ControlReadCategory::ALL
+            .into_iter()
+            .find(|category| state.keys[category.index()].as_deref() == Some(key))
+    }
+
+    /// Validate an exact request and inject one selected fault before dispatch.
+    fn before_range(&self, spec: &RangeSpec) -> Option<KvFailure> {
+        if spec.end.is_some() {
+            return None;
+        }
+        let category = self.category(&spec.start)?;
+        let mut state = self.state.lock().expect("control read probe lock");
+        if !state.active || !state.enabled[category.index()] || state.fault != Some(category) {
+            return None;
+        }
+        state.fault = None;
+        state.faulted[category.index()] += 1;
+        Some(KvFailure::Unavailable)
+    }
+
+    /// Record one successful exact read after the provider reply was validated.
+    fn completed_range(&self, spec: &RangeSpec, reply: &RangeReply) {
+        if spec.end.is_some() {
+            return;
+        }
+        let Some(category) = self.category(&spec.start) else {
+            return;
+        };
+        let mut state = self.state.lock().expect("control read probe lock");
+        if !state.active || !state.enabled[category.index()] {
+            return;
+        }
+        state.completions[category.index()] += 1;
+        state.revisions[category.index()] = spec.revision.unwrap_or(reply.revision);
+    }
+}
+
+/// Turns the probe off when one scoped observation ends.
+#[cfg(test)]
+pub(crate) struct ControlReadProbeGuard {
+    probe: std::sync::Arc<ControlReadProbe>,
+}
+
+#[cfg(test)]
+impl Drop for ControlReadProbeGuard {
+    fn drop(&mut self) {
+        self.probe
+            .state
+            .lock()
+            .expect("control read probe lock")
+            .active = false;
+    }
+}
+
 /// 1..=3 explicit, unique, same-cluster endpoint configurations.
 pub struct ControlEndpoints {
     configs: Vec<EtcdCatalogConfig>,
@@ -101,10 +287,27 @@ pub(crate) struct EtcdControlBackend {
     kv: KvClient,
     lease: LeaseClient,
     expected_native: u64,
+    #[cfg(test)]
+    probe: Option<std::sync::Arc<ControlReadProbe>>,
 }
 
 impl EtcdControlBackend {
     fn build(client: etcd_client::Client, expected_native: u64) -> Self {
+        Self::build_parts(client, expected_native)
+    }
+
+    #[cfg(test)]
+    fn build_with_probe(
+        client: etcd_client::Client,
+        expected_native: u64,
+        probe: std::sync::Arc<ControlReadProbe>,
+    ) -> Self {
+        let mut backend = Self::build_parts(client, expected_native);
+        backend.probe = Some(probe);
+        backend
+    }
+
+    fn build_parts(client: etcd_client::Client, expected_native: u64) -> Self {
         Self {
             kv: client
                 .kv_client()
@@ -112,6 +315,8 @@ impl EtcdControlBackend {
                 .max_encoding_message_size(MAX_ENCODING_BYTES),
             lease: client.lease_client(),
             expected_native,
+            #[cfg(test)]
+            probe: None,
         }
     }
 
@@ -194,6 +399,12 @@ impl Kv for EtcdControlBackend {
     ) -> Pin<Box<dyn Future<Output = Result<RangeReply, KvFailure>> + Send + 'a>> {
         Box::pin(async move {
             spec.validate()?;
+            #[cfg(test)]
+            if let Some(probe) = self.probe.as_ref()
+                && let Some(failure) = probe.before_range(&spec)
+            {
+                return Err(failure);
+            }
             let options = build_get_options(&spec);
             let response = self
                 .kv
@@ -201,7 +412,12 @@ impl Kv for EtcdControlBackend {
                 .await
                 .map_err(|error| map_error(&error))?;
             checked_kv_header(header_tuple3(response.header()))?;
-            map_get_response(&response, &spec)
+            let reply = map_get_response(&response, &spec)?;
+            #[cfg(test)]
+            if let Some(probe) = self.probe.as_ref() {
+                probe.completed_range(&spec, &reply);
+            }
+            Ok(reply)
         })
     }
 
@@ -361,11 +577,22 @@ impl ControlBackend for EtcdControlBackend {
 /// The production endpoint connector.
 pub(crate) struct EtcdFactory {
     endpoints: ControlEndpoints,
+    #[cfg(test)]
+    probe: Option<std::sync::Arc<ControlReadProbe>>,
 }
 
 impl EtcdFactory {
     pub(crate) fn new(endpoints: ControlEndpoints) -> Self {
-        Self { endpoints }
+        Self {
+            endpoints,
+            #[cfg(test)]
+            probe: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_read_probe(&mut self, probe: std::sync::Arc<ControlReadProbe>) {
+        self.probe = Some(probe);
     }
 }
 
@@ -398,10 +625,92 @@ impl Connector for EtcdFactory {
             let client = connect_etcd_client(config, deadline)
                 .await
                 .map_err(super::types::map_catalog)?;
+            #[cfg(test)]
+            if let Some(probe) = self.probe.as_ref() {
+                return Ok(EtcdControlBackend::build_with_probe(
+                    client,
+                    config.expected_native_etcd_id(),
+                    std::sync::Arc::clone(probe),
+                ));
+            }
             Ok(EtcdControlBackend::build(
                 client,
                 config.expected_native_etcd_id(),
             ))
         })
+    }
+
+    #[cfg(test)]
+    fn read_probe(&self) -> Option<std::sync::Arc<ControlReadProbe>> {
+        self.probe.clone()
+    }
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    fn probe_keys() -> [Option<Vec<u8>>; CONTROL_READ_CATEGORIES] {
+        std::array::from_fn(|index| Some(format!("probe-key-{index}").into_bytes()))
+    }
+
+    fn reply(revision: i64) -> RangeReply {
+        RangeReply {
+            native_cluster_id: 1,
+            revision,
+            pairs: Vec::new(),
+            more: false,
+        }
+    }
+
+    #[test]
+    fn control_read_probe_counts_completions_faults_and_scope() {
+        let probe = Arc::new(ControlReadProbe::new(probe_keys()));
+        let state = RangeSpec::exact(b"probe-key-0".to_vec(), Some(11));
+        let recovery = RangeSpec::exact(b"probe-key-6".to_vec(), Some(11));
+        let guard = probe.activate();
+
+        assert_eq!(probe.before_range(&state), None);
+        probe.completed_range(&state, &reply(12));
+        assert_eq!(probe.completed(ControlReadCategory::ControlState), 1);
+        assert_eq!(probe.revision(ControlReadCategory::ControlState), 11);
+
+        // A disabled boundary is neither counted nor faulted.
+        probe.set_enabled(ControlReadCategory::Recovery, false);
+        probe.completed_range(&recovery, &reply(12));
+        assert_eq!(probe.completed(ControlReadCategory::Recovery), 0);
+        probe.arm_fault(ControlReadCategory::Recovery);
+        assert_eq!(probe.before_range(&recovery), None);
+        assert_eq!(probe.faulted(ControlReadCategory::Recovery), 0);
+
+        // Enabling the exact boundary exposes one one-shot typed fault.
+        probe.set_enabled(ControlReadCategory::Recovery, true);
+        assert_eq!(probe.before_range(&recovery), Some(KvFailure::Unavailable));
+        assert_eq!(probe.faulted(ControlReadCategory::Recovery), 1);
+        assert_eq!(probe.before_range(&recovery), None);
+
+        // Only exact reads are observed; a prefix read is not one boundary.
+        let prefix = RangeSpec::prefix(b"probe-key-0", Some(11), 4);
+        assert_eq!(probe.before_range(&prefix), None);
+        probe.completed_range(&prefix, &reply(12));
+        assert_eq!(probe.completed(ControlReadCategory::ControlState), 1);
+
+        // Dropping the scope deactivates the probe.
+        drop(guard);
+        probe.arm_fault(ControlReadCategory::ControlState);
+        assert_eq!(probe.before_range(&state), None);
+        assert_eq!(probe.faulted(ControlReadCategory::ControlState), 0);
+
+        // Reset clears completed counts, revisions and faults.
+        probe.reset();
+        let guard = probe.activate();
+        probe.completed_range(&state, &reply(12));
+        assert_eq!(probe.completed(ControlReadCategory::ControlState), 1);
+        probe.reset();
+        assert_eq!(probe.completed(ControlReadCategory::ControlState), 0);
+        assert_eq!(probe.revision(ControlReadCategory::ControlState), 0);
+        drop(guard);
     }
 }
