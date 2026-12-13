@@ -559,6 +559,8 @@ async fn reader_assignment(
 mod authentication;
 #[path = "control/scenarios/bootstrap.rs"]
 mod bootstrap;
+#[path = "control/scenarios/capacity.rs"]
+mod capacity;
 #[path = "control/scenarios/failover.rs"]
 mod failover;
 #[path = "control/scenarios/membership.rs"]

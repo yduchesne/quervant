@@ -72,6 +72,13 @@
 //! grant, old binding or stale connection cannot mint a caller. D05 grant and
 //! desired-state writes compare each participant's denial absent.
 //!
+//! D05-B adds the pure static cluster-capacity policy (`capacity`). It binds an
+//! operator roster to one exact admitted D03 view, folds already supplied
+//! physical charges into bounded per-node totals and answers placement/open
+//! eligibility without I/O, tasks, locks or durable authority. The D03-only
+//! scheduler and its four-pending-reader limit remain unchanged; live
+//! reservations, physical opens and scheduling composition are later D05 work.
+//!
 //! Production publication caller issuance remains closed to external API
 //! consumers: this build exposes no enrolment RPC, production host or writer
 //! RPC, and node/recovery caller issuance stays crate-internal. Activation and
@@ -83,6 +90,7 @@
 // fixture modules by `#[path]`, and those modules address the crate by name.
 extern crate self as quervant_distributed;
 
+pub mod capacity;
 pub mod catalog;
 pub mod control;
 pub mod enrollment;
