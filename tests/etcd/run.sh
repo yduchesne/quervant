@@ -2,6 +2,41 @@
 # Run the real etcd suites in isolated, pinned infrastructure. Cargo owns test results.
 set -euo pipefail
 
+# Select exactly one discovered full test name for a smoke leaf. The complete
+# discovered name is retained; no module path is reconstructed.
+select_d05_case() {
+  local names="$1" leaf="$2" label="$3" matches count
+  matches="$(printf '%s\n' "$names" | grep -E "(^|::)${leaf}$" || true)"
+  count="$(printf '%s\n' "$matches" | sed '/^$/d' | wc -l | tr -d ' ')"
+  if [ "$count" -ne 1 ]; then
+    printf 'run.sh: %s not uniquely discovered (matches=%s)\n' "$label" "$count" >&2
+    return 1
+  fi
+  printf '%s\n' "$matches"
+}
+
+# Execute one exact discovered D05 case once and fail closed when the ordinary
+# libtest summary does not report exactly one passed and zero failed tests.
+run_d05_exact() {
+  local label="$1" spool="$2"
+  shift 2
+  local status=0 passed failed
+  cargo test --locked -p quervant-distributed "$@" \
+    -- --ignored --exact --test-threads=1 > "$spool" 2>&1 || status=$?
+  cat "$spool"
+  if [ "$status" -ne 0 ]; then
+    printf 'run.sh: %s failed with status %s\n' "$label" "$status" >&2
+    return "$status"
+  fi
+  passed="$(sed -n 's/^test result: ok\. \([0-9][0-9]*\) passed; \([0-9][0-9]*\) failed;.*/\1/p' "$spool" | tail -n 1)"
+  failed="$(sed -n 's/^test result: ok\. [0-9][0-9]* passed; \([0-9][0-9]*\) failed;.*/\1/p' "$spool" | tail -n 1)"
+  if [ "$passed" != 1 ] || [ "$failed" != 0 ]; then
+    printf 'run.sh: %s executed %s passed / %s failed; expected exactly 1 passed and 0 failed\n' \
+      "$label" "${passed:-0}" "${failed:-0}" >&2
+    return 1
+  fi
+}
+
 main() {
   local mode=full
   case "${1:-}" in
@@ -91,14 +126,17 @@ main() {
   # the integration target and the in-crate real fault target before serial
   # execution. Either missing/zero discovery result is a hard failure.
   echo "== Discover D05 enrolment integration cases =="
-  local enrollment_listing enrollment_cases case_name
+  local enrollment_listing enrollment_cases case_name duplicates
   enrollment_listing="$(cargo test --locked -p quervant-distributed \
     --test enrollment_etcd -- --list --ignored)" \
     || { echo "run.sh: enrolment case discovery failed" >&2; return 1; }
   enrollment_cases="$(printf '%s\n' "$enrollment_listing" \
-    | sed -n 's/^\(enrollment_real_[A-Za-z0-9_]*\): test$/\1/p')"
+    | sed -n 's/^\(.*enrollment_real_[A-Za-z0-9_]*\): test$/\1/p')"
   [ -n "$enrollment_cases" ] \
     || { echo "run.sh: no ignored enrollment_real_* case discovered" >&2; return 1; }
+  duplicates="$(printf '%s\n' "$enrollment_cases" | sort | uniq -d)"
+  [ -z "$duplicates" ] \
+    || { printf 'run.sh: duplicate discovered D05 cases: %s\n' "$duplicates" >&2; return 1; }
   printf '%s\n' "$enrollment_cases"
 
   echo "== Discover D05 in-crate real fault cases =="
@@ -107,39 +145,46 @@ main() {
     --lib -- --list --ignored)" \
     || { echo "run.sh: in-crate enrolment case discovery failed" >&2; return 1; }
   lib_cases="$(printf '%s\n' "$lib_listing" \
-    | sed -n 's/.*\(enrollment_real_[A-Za-z0-9_]*\): test$/\1/p')"
+    | sed -n 's/^\(.*enrollment_real_[A-Za-z0-9_]*\): test$/\1/p')"
   [ -n "$lib_cases" ] \
     || { echo "run.sh: no ignored in-crate enrollment_real_* case discovered" >&2; return 1; }
+  duplicates="$(printf '%s\n' "$lib_cases" | sort | uniq -d)"
+  [ -z "$duplicates" ] \
+    || { printf 'run.sh: duplicate discovered in-crate D05 cases: %s\n' "$duplicates" >&2; return 1; }
   printf '%s\n' "$lib_cases"
 
   if [ "$mode" = smoke ]; then
-    case_name=enrollment_real_etcd_durable_binding_rbac_and_denial
-    printf '%s\n' "$enrollment_cases" | grep -qx "$case_name" \
-      || { echo "run.sh: smoke case not discovered" >&2; return 1; }
+    case_name="$(select_d05_case "$enrollment_cases" \
+      enrollment_real_etcd_durable_binding_rbac_and_denial "smoke case")" \
+      || return 1
     echo "== D05 enrolment smoke: $case_name =="
-    cargo test --locked -p quervant-distributed --test enrollment_etcd \
-      "$case_name" -- --ignored --exact --test-threads=1
-    case_name=enrollment_real_lost_acknowledgment_fenced_conflicts_and_no_resubmit
-    printf '%s\n' "$lib_cases" | grep -qx "$case_name" \
-      || { echo "run.sh: in-crate smoke case not discovered" >&2; return 1; }
+    run_d05_exact "smoke $case_name" "$work/d05-smoke-integration.log" \
+      --test enrollment_etcd "$case_name" || return $?
+    case_name="$(select_d05_case "$lib_cases" \
+      enrollment_real_lost_acknowledgment_fenced_conflicts_and_no_resubmit \
+      "in-crate smoke case")" || return 1
     echo "== D05 enrolment fault smoke: $case_name =="
-    cargo test --locked -p quervant-distributed --lib \
-      "control::tests::enrollment_real::$case_name" -- --ignored --exact --test-threads=1
+    run_d05_exact "in-crate smoke $case_name" "$work/d05-smoke-lib.log" \
+      --lib "$case_name" || return $?
     return 0
   fi
 
   echo "== Real etcd D05 enrolment integration tests =="
+  local exact_index=0
   while IFS= read -r case_name; do
     [ -n "$case_name" ] || continue
-    cargo test --locked -p quervant-distributed --test enrollment_etcd \
-      "$case_name" -- --ignored --exact --test-threads=1
+    exact_index=$((exact_index + 1))
+    run_d05_exact "integration $case_name" "$work/d05-integration-$exact_index.log" \
+      --test enrollment_etcd "$case_name" || return $?
   done <<< "$enrollment_cases"
 
   echo "== Real etcd D05 in-crate enrolment fault tests =="
+  exact_index=0
   while IFS= read -r case_name; do
     [ -n "$case_name" ] || continue
-    cargo test --locked -p quervant-distributed --lib \
-      "control::tests::enrollment_real::$case_name" -- --ignored --exact --test-threads=1
+    exact_index=$((exact_index + 1))
+    run_d05_exact "in-crate $case_name" "$work/d05-lib-$exact_index.log" \
+      --lib "$case_name" || return $?
   done <<< "$lib_cases"
 }
 

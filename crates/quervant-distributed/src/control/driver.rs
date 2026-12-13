@@ -3706,15 +3706,25 @@ impl<C: Connector> CoordinatorDriver<C> {
         self.validate_leader(&snapshot, session)?;
         match store.bootstrap_enrollment(deadline, &snapshot).await {
             Ok(()) => Ok(ChangeOutcome::Changed),
-            Err(ControlError::AmbiguousWrite) => self.reconcile_bootstrap().await,
+            Err(ControlError::AmbiguousWrite) => self.reconcile_bootstrap(session, deadline).await,
             Err(error) => Err(error),
         }
     }
 
-    async fn reconcile_bootstrap(&self) -> ControlResult<ChangeOutcome> {
-        let deadline = operation_deadline()?;
+    /// One bounded fresh re-observation after an uncertain bootstrap. The exact
+    /// durable effect is only reported while the original leader proof still
+    /// holds on that same snapshot; absence remains ambiguous.
+    async fn reconcile_bootstrap(
+        &self,
+        session: &CoordinatorSession,
+        deadline: Instant,
+    ) -> ControlResult<ChangeOutcome> {
+        let deadline = bounded(deadline, session.valid_until);
+        check_deadline(deadline)?;
         let mut store = connect_store(&self.connector, self.selector, deadline).await?;
-        if store.bootstrap_effect(deadline).await? {
+        let snapshot = store.snapshot(deadline, None, None).await?;
+        self.validate_leader(&snapshot, session)?;
+        if store.bootstrap_effect(deadline, &snapshot).await? {
             Ok(ChangeOutcome::Changed)
         } else {
             Err(ControlError::AmbiguousWrite)
@@ -3834,15 +3844,27 @@ impl<C: Connector> CoordinatorDriver<C> {
         match store.deny_enrollment(deadline, &snapshot, entry).await {
             Ok(true) => Ok(ChangeOutcome::Changed),
             Ok(false) => Ok(ChangeOutcome::Unchanged),
-            Err(ControlError::AmbiguousWrite) => self.reconcile_denial(entry).await,
+            Err(ControlError::AmbiguousWrite) => {
+                self.reconcile_denial(session, entry, deadline).await
+            }
             Err(error) => Err(error),
         }
     }
 
-    async fn reconcile_denial(&self, entry: &EnrollmentEntry) -> ControlResult<ChangeOutcome> {
-        let deadline = operation_deadline()?;
+    /// One bounded fresh re-observation after an uncertain denial. As with bind
+    /// and bootstrap confirmation, the historical effect is only reported while
+    /// the original leader proof still holds on the same snapshot.
+    async fn reconcile_denial(
+        &self,
+        session: &CoordinatorSession,
+        entry: &EnrollmentEntry,
+        deadline: Instant,
+    ) -> ControlResult<ChangeOutcome> {
+        let deadline = bounded(deadline, session.valid_until);
+        check_deadline(deadline)?;
         let mut store = connect_store(&self.connector, self.selector, deadline).await?;
         let snapshot = store.snapshot(deadline, None, Some(entry.node())).await?;
+        self.validate_leader(&snapshot, session)?;
         if store.denial_applied(deadline, &snapshot, entry).await? {
             Ok(ChangeOutcome::Changed)
         } else {

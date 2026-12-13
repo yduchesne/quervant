@@ -25,6 +25,7 @@ use quervant_distributed::enrollment::{EnrollmentEntry, EnrollmentRoster};
 use quervant_distributed::service::ServiceRole;
 
 use control::fixture::{ClusterFixture, RawRecord, RawSnapshot};
+use etcd_client::{Txn, TxnOp};
 
 const CID_BYTES: [u8; 16] = [0x21; 16];
 const QENR_DOMAIN: &[u8] = b"quervant-enrollment-record-v1\0";
@@ -112,6 +113,10 @@ fn binding_bytes(
     body.extend_from_slice(&incarnation.to_be_bytes());
     body.push(4);
     qenr(2, &body, native)
+}
+
+fn count_bytes(count: u32, native: u64) -> Vec<u8> {
+    qenr(1, &count.to_be_bytes(), native)
 }
 
 fn denial_bytes(
@@ -784,6 +789,159 @@ async fn enrollment_real_etcd_rejects_reverse_index_overwrite_and_loss() {
                 .await,
             &before,
         );
+        fixture.finish().await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned authenticated three-member etcd fixture"]
+async fn enrollment_real_etcd_rejects_reverse_value_mismatch_in_one_metadata_tuple() {
+    // A single root transaction creates the canonical count increment and all
+    // three version-one indexes at one revision. Only the node reverse value
+    // varies, so version, creation revision, lease and count ordering cannot be
+    // alternative rejection causes.
+    for mismatch in [true, false] {
+        let mut fixture = start_cluster().await;
+        let (_entries, mut coord, _agents) = live_members(&fixture, &[1]).await;
+        assert_eq!(
+            coord
+                .bootstrap_enrollment()
+                .await
+                .expect("enrolment bootstrap"),
+            ChangeOutcome::Changed
+        );
+        let native = fixture.native();
+        let fingerprint = fixture.pki.nodes[0].fingerprint;
+        let target = binding_bytes(&principal_for(1), &fingerprint, 1, 1, native);
+        let reverse = if mismatch {
+            binding_bytes(
+                &principal_for(2),
+                &fixture.pki.nodes[1].fingerprint,
+                1,
+                1,
+                native,
+            )
+        } else {
+            target.clone()
+        };
+        let (inserted, revision) = fixture
+            .root()
+            .try_txn(Txn::new().and_then(vec![
+                TxnOp::put(count_key(), count_bytes(1, native), None),
+                TxnOp::put(principal_key(&principal_for(1)), target.clone(), None),
+                TxnOp::put(leaf_key(&fingerprint), target.clone(), None),
+                TxnOp::put(node_key(1, 1), reverse.clone(), None),
+            ]))
+            .await
+            .expect("seed one metadata tuple");
+        assert!(inserted, "root setup transaction committed");
+
+        let seeded = fixture
+            .snapshot_retry(&enrollment_prefix(), Duration::from_secs(10))
+            .await;
+        let count = record(&seeded, &count_key());
+        assert_eq!(count.value, count_bytes(1, native));
+        assert_eq!(count.version, 2);
+        assert_eq!(count.lease, 0);
+        assert_eq!(count.mod_revision, revision);
+        assert!(
+            count.create_revision < revision,
+            "bootstrap precedes binding"
+        );
+        for key in [
+            principal_key(&principal_for(1)),
+            leaf_key(&fingerprint),
+            node_key(1, 1),
+        ] {
+            let index = record(&seeded, &key);
+            assert_eq!(index.version, 1);
+            assert_eq!(index.create_revision, revision);
+            assert_eq!(index.mod_revision, revision);
+            assert_eq!(index.lease, 0);
+        }
+        assert_eq!(
+            record(&seeded, &principal_key(&principal_for(1))).value,
+            target
+        );
+        assert_eq!(record(&seeded, &leaf_key(&fingerprint)).value, target);
+        assert_eq!(record(&seeded, &node_key(1, 1)).value, reverse);
+
+        if mismatch {
+            assert_eq!(
+                coord
+                    .enrol_node(node(1), Incarnation::new(1).unwrap())
+                    .await
+                    .err(),
+                Some(ControlError::CorruptMetadata)
+            );
+            assert_records_equal(
+                &fixture
+                    .snapshot_retry(&enrollment_prefix(), Duration::from_secs(10))
+                    .await,
+                &seeded,
+            );
+            assert_eq!(
+                coord
+                    .revoke_node(node(1), Incarnation::new(1).unwrap())
+                    .await
+                    .err(),
+                Some(ControlError::CorruptMetadata)
+            );
+            assert_records_equal(
+                &fixture
+                    .snapshot_retry(&enrollment_prefix(), Duration::from_secs(10))
+                    .await,
+                &seeded,
+            );
+            assert!(
+                fixture
+                    .root()
+                    .try_exact(&denial_key(1, 1))
+                    .await
+                    .expect("raw denial")
+                    .is_none(),
+                "no denial was appended"
+            );
+        } else {
+            // The identical matching tuple is admitted read-only, then the
+            // denial appends exactly one canonical record without touching the
+            // count or indexes.
+            assert_eq!(
+                coord
+                    .enrol_node(node(1), Incarnation::new(1).unwrap())
+                    .await
+                    .expect("matching replay"),
+                ChangeOutcome::Unchanged
+            );
+            assert_records_equal(
+                &fixture
+                    .snapshot_retry(&enrollment_prefix(), Duration::from_secs(10))
+                    .await,
+                &seeded,
+            );
+            assert_eq!(
+                coord
+                    .revoke_node(node(1), Incarnation::new(1).unwrap())
+                    .await
+                    .expect("matching denial"),
+                ChangeOutcome::Changed
+            );
+            let revoked = fixture
+                .snapshot_retry(&enrollment_prefix(), Duration::from_secs(10))
+                .await;
+            for key in [
+                count_key(),
+                principal_key(&principal_for(1)),
+                leaf_key(&fingerprint),
+                node_key(1, 1),
+            ] {
+                assert_eq!(record(&revoked, &key), record(&seeded, &key));
+            }
+            assert_eq!(
+                record(&revoked, &denial_key(1, 1)).value,
+                denial_bytes(&principal_for(1), &fingerprint, 1, 1, native)
+            );
+        }
         fixture.finish().await;
     }
 }

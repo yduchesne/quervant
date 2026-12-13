@@ -441,6 +441,8 @@ enum ScriptAction {
     Lease(LeaseReply),
     TxnApplyThenError,
     TxnApplyThenMutateThenError(Box<dyn Fn(&mut Model) + Send + 'static>),
+    /// No apply, one independent external mutation, then an unknown outcome.
+    TxnFailThenMutateThenError(Box<dyn Fn(&mut Model) + Send + 'static>),
     TxnApplyThenDelay(tokio::time::Instant),
     TxnApplyThenPending,
     RangeReply(RangeReply),
@@ -701,6 +703,11 @@ impl FakeBackend {
                         if !reply.succeeded {
                             panic!("apply-mutate-error requires a successful actual apply");
                         }
+                        mutate(&mut model);
+                        return Err(KvFailure::Unavailable);
+                    }
+                    ScriptAction::TxnFailThenMutateThenError(mutate) => {
+                        let mut model = self.model.lock().unwrap();
                         mutate(&mut model);
                         return Err(KvFailure::Unavailable);
                     }

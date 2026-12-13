@@ -85,6 +85,16 @@ fn binding_bytes(principal: &[u8], fingerprint: &[u8; 32], node: u64, incarnatio
     qenr(2, &body)
 }
 
+fn denial_record(principal: &[u8], fingerprint: &[u8; 32], node: u64, incarnation: u64) -> Vec<u8> {
+    let mut body = vec![u8::try_from(principal.len()).unwrap()];
+    body.extend_from_slice(principal);
+    body.extend_from_slice(fingerprint);
+    body.extend_from_slice(&node.to_be_bytes());
+    body.extend_from_slice(&incarnation.to_be_bytes());
+    body.push(4);
+    qenr(3, &body)
+}
+
 fn count_bytes(count: u32) -> Vec<u8> {
     qenr(1, &count.to_be_bytes())
 }
@@ -1751,6 +1761,381 @@ async fn f2_revocation_conflicting_denial_is_not_unchanged() {
     );
     assert_eq!(enrolment_txns(&base.connector), txns);
     assert_eq!(model_image(&base.model.lock().unwrap()), before);
+}
+
+// ===========================================================================
+// F1 — a complete binding requires a counted, increment-ordered counter.
+// ===========================================================================
+
+#[tokio::test]
+async fn f1_complete_binding_rejects_zero_count_and_impossible_counter_order() {
+    let binding = binding_bytes(principal().as_bytes(), &fingerprint(), 1, 1);
+    let other_binding = binding_bytes(b"writer-9", &[0x99; 32], 1, 1);
+    for case in 0..4 {
+        let mut base = build_base(vec![entry(1, 1)], &[1]).await;
+        if case == 0 {
+            assert_eq!(
+                base.coord.bootstrap_enrollment().await.unwrap(),
+                ChangeOutcome::Changed
+            );
+        }
+        {
+            let mut model = base.model.lock().unwrap();
+            let at = model.revision + 1;
+            match case {
+                // A legacy version-one zero count alongside an otherwise
+                // complete atomic index tuple.
+                0 => {
+                    for key in [
+                        key_principal(principal().as_bytes()),
+                        key_leaf(&fingerprint()),
+                        key_node(1, 1),
+                    ] {
+                        model.put_at(at, key, binding.clone(), 0);
+                    }
+                }
+                // Count last modified before the indexes were created.
+                1 => {
+                    model.put_at(at, key_count(), count_bytes(0), 0);
+                    model.put_at(at + 1, key_count(), count_bytes(1), 0);
+                    for key in [
+                        key_principal(principal().as_bytes()),
+                        key_leaf(&fingerprint()),
+                        key_node(1, 1),
+                    ] {
+                        model.put_at(at + 2, key, binding.clone(), 0);
+                    }
+                }
+                // Count recreated after the indexes were created.
+                2 => {
+                    for key in [
+                        key_principal(principal().as_bytes()),
+                        key_leaf(&fingerprint()),
+                        key_node(1, 1),
+                    ] {
+                        model.put_at(at, key, binding.clone(), 0);
+                    }
+                    model.put_at(at + 1, key_count(), count_bytes(0), 0);
+                    model.put_at(at + 2, key_count(), count_bytes(1), 0);
+                }
+                // The count and index metadata are complete and ordered, but
+                // the reverse index carries a different canonical binding.
+                _ => {
+                    model.put_at(at, key_count(), count_bytes(0), 0);
+                    model.put_at(at + 1, key_count(), count_bytes(1), 0);
+                    model.put_at(
+                        at + 2,
+                        key_principal(principal().as_bytes()),
+                        binding.clone(),
+                        0,
+                    );
+                    model.put_at(at + 2, key_leaf(&fingerprint()), binding.clone(), 0);
+                    model.put_at(at + 2, key_node(1, 1), other_binding.clone(), 0);
+                }
+            }
+        }
+        let before = model_image(&base.model.lock().unwrap());
+        let txns = enrolment_txns(&base.connector);
+        assert_eq!(
+            base.coord
+                .enrol_node(NodeId::new(1).unwrap(), Incarnation::new(1).unwrap())
+                .await
+                .err(),
+            Some(ControlError::CorruptMetadata),
+            "case {case} replay"
+        );
+        assert_eq!(
+            base.coord
+                .lookup_enrollment(NodeId::new(1).unwrap(), Incarnation::new(1).unwrap())
+                .await
+                .err(),
+            Some(ControlError::CorruptMetadata),
+            "case {case} historical lookup"
+        );
+        assert_eq!(
+            base.coord
+                .revoke_node(NodeId::new(1).unwrap(), Incarnation::new(1).unwrap())
+                .await
+                .err(),
+            Some(ControlError::CorruptMetadata),
+            "case {case} denial"
+        );
+        let registry = d01(principal(), fingerprint(), ServiceRole::SearchNode);
+        let peer = registry.authenticate_leaf(leaf()).expect("authenticated");
+        assert_eq!(
+            base.coord.issue_node_caller(&peer).await.err(),
+            Some(ControlError::CorruptMetadata),
+            "case {case} caller"
+        );
+        assert_eq!(
+            enrolment_txns(&base.connector),
+            txns,
+            "case {case} writes nothing"
+        );
+        assert_eq!(
+            model_image(&base.model.lock().unwrap()),
+            before,
+            "case {case} retains the QENR image"
+        );
+    }
+}
+
+#[tokio::test]
+async fn f1_fresh_bind_rejects_non_canonical_counter_metadata() {
+    let mut base = build_base(vec![entry(1, 1)], &[1]).await;
+    assert_eq!(
+        base.coord.bootstrap_enrollment().await.unwrap(),
+        ChangeOutcome::Changed
+    );
+    // Keep the canonical zero bytes but claim a version the create-once
+    // protocol cannot produce. The fresh first bind must not repair it.
+    {
+        let mut model = base.model.lock().unwrap();
+        let last = model
+            .data
+            .get_mut(&key_count())
+            .expect("count")
+            .last_mut()
+            .expect("version");
+        last.version = 5;
+    }
+    let before = model_image(&base.model.lock().unwrap());
+    let txns = enrolment_txns(&base.connector);
+    assert_eq!(
+        base.coord
+            .enrol_node(NodeId::new(1).unwrap(), Incarnation::new(1).unwrap())
+            .await
+            .err(),
+        Some(ControlError::CorruptMetadata)
+    );
+    assert_eq!(enrolment_txns(&base.connector), txns, "no index write");
+    assert_eq!(model_image(&base.model.lock().unwrap()), before);
+    for key in [
+        key_principal(principal().as_bytes()),
+        key_leaf(&fingerprint()),
+        key_node(1, 1),
+    ] {
+        assert!(pair(&base.model.lock().unwrap(), &key).is_none());
+    }
+}
+
+#[tokio::test]
+async fn f1_grant_participant_check_rejects_a_zero_count_binding() {
+    let mut fixture = super::allocation::Fixture::d05_ready(1, vec![entry(1, 1)]).await;
+    // Keep the complete atomic index tuple but make the count the legacy
+    // version-one zero value, which cannot describe a counted binding.
+    {
+        let mut model = fixture.model.lock().unwrap();
+        let last = model
+            .data
+            .get_mut(&key_count())
+            .expect("count")
+            .last_mut()
+            .expect("version");
+        last.value = count_bytes(0);
+        last.version = 1;
+    }
+    let before = model_image(&fixture.model.lock().unwrap());
+    let txns = fixture.connector.grant_txn_calls();
+    assert_eq!(
+        fixture.allocate(0).await.unwrap_err(),
+        ControlError::CorruptMetadata,
+        "the participant binding check rejects the impossible counter"
+    );
+    assert_eq!(
+        fixture.connector.grant_txn_calls(),
+        txns,
+        "no grant transaction is submitted"
+    );
+    assert_eq!(model_image(&fixture.model.lock().unwrap()), before);
+}
+
+// ===========================================================================
+// F2 — ambiguous bootstrap and denial confirmation require the original leader.
+// ===========================================================================
+
+fn leader_lease(base: &Base) -> i64 {
+    let model = base.model.lock().unwrap();
+    pair(&model, b"/quervant/v1/control/leader")
+        .expect("leader")
+        .lease
+}
+
+#[tokio::test]
+async fn f2_ambiguous_bootstrap_requires_the_original_leader_proof() {
+    for successor_supplies_effect in [false, true] {
+        let mut base = build_base(vec![entry(1, 1)], &[1]).await;
+        let lease = leader_lease(&base);
+        let counter = key_count();
+        let script = base.connector.script();
+        if successor_supplies_effect {
+            // The original submission is ambiguous with no local apply; an
+            // independent successor effect exists and the old leader proof is
+            // gone before confirmation.
+            script.push(
+                ScriptInvocation::AnyEnrollmentTxn,
+                ScriptAction::TxnFailThenMutateThenError(Box::new(move |model| {
+                    let at = model.revision + 1;
+                    model.put_at(at, counter.clone(), count_bytes(0), 0);
+                    model.expire(lease);
+                })),
+            );
+        } else {
+            // The real submission applied, then the original leader proof was
+            // lost before the suppressed reply was confirmed.
+            script.push(
+                ScriptInvocation::AnyEnrollmentTxn,
+                ScriptAction::TxnApplyThenMutateThenError(Box::new(move |model| {
+                    model.expire(lease);
+                })),
+            );
+        }
+        let txns = enrolment_txns(&base.connector);
+        assert_eq!(
+            base.coord.bootstrap_enrollment().await.err(),
+            Some(ControlError::NotLeader),
+            "successor_supplies_effect={successor_supplies_effect}"
+        );
+        assert_eq!(
+            enrolment_txns(&base.connector) - txns,
+            1,
+            "exactly the original submission"
+        );
+        let count = pair(&base.model.lock().unwrap(), &key_count()).expect("durable effect");
+        assert_eq!(count.value, count_bytes(0));
+        assert_eq!(count.version, 1);
+        // The lost proof is discarded: no further leader operation and no
+        // resubmission.
+        let txns = enrolment_txns(&base.connector);
+        assert_eq!(
+            base.coord.bootstrap_enrollment().await.err(),
+            Some(ControlError::NotLeader)
+        );
+        assert_eq!(enrolment_txns(&base.connector), txns);
+        // A successor observes the persisted effect and denies initialization.
+        let mut successor = CoordinatorDriver::with_enrollment(
+            base.connector.clone(),
+            CoordinatorId::new(2).unwrap(),
+            base.roster.clone(),
+        )
+        .unwrap();
+        assert!(matches!(
+            successor.tick().await.unwrap(),
+            CoordinatorTick::Acquired { .. }
+        ));
+        assert_eq!(
+            successor.bootstrap_enrollment().await.err(),
+            Some(ControlError::AlreadyInitialized)
+        );
+    }
+}
+
+#[tokio::test]
+async fn f2_ambiguous_denial_requires_the_original_leader_proof() {
+    let denial = denial_record(principal().as_bytes(), &fingerprint(), 1, 1);
+    for successor_supplies_effect in [false, true] {
+        let mut base = enrolled_base().await;
+        let lease = leader_lease(&base);
+        let count_before = pair(&base.model.lock().unwrap(), &key_count()).unwrap();
+        let key = key_denial(1, 1);
+        let bytes = denial.clone();
+        let script = base.connector.script();
+        if successor_supplies_effect {
+            script.push(
+                ScriptInvocation::AnyEnrollmentTxn,
+                ScriptAction::TxnFailThenMutateThenError(Box::new(move |model| {
+                    let at = model.revision + 1;
+                    model.put_at(at, key.clone(), bytes.clone(), 0);
+                    model.expire(lease);
+                })),
+            );
+        } else {
+            script.push(
+                ScriptInvocation::AnyEnrollmentTxn,
+                ScriptAction::TxnApplyThenMutateThenError(Box::new(move |model| {
+                    model.expire(lease);
+                })),
+            );
+        }
+        let txns = enrolment_txns(&base.connector);
+        assert_eq!(
+            base.coord
+                .revoke_node(NodeId::new(1).unwrap(), Incarnation::new(1).unwrap())
+                .await
+                .err(),
+            Some(ControlError::NotLeader),
+            "successor_supplies_effect={successor_supplies_effect}"
+        );
+        assert_eq!(
+            enrolment_txns(&base.connector) - txns,
+            1,
+            "exactly the original submission"
+        );
+        assert_eq!(
+            pair(&base.model.lock().unwrap(), &key_denial(1, 1))
+                .expect("durable denial")
+                .value,
+            denial
+        );
+        assert_eq!(
+            pair(&base.model.lock().unwrap(), &key_count()),
+            Some(count_before.clone()),
+            "revocation never writes the count"
+        );
+        let txns = enrolment_txns(&base.connector);
+        assert_eq!(
+            base.coord
+                .revoke_node(NodeId::new(1).unwrap(), Incarnation::new(1).unwrap())
+                .await
+                .err(),
+            Some(ControlError::NotLeader)
+        );
+        assert_eq!(enrolment_txns(&base.connector), txns);
+        // The successor confirms the same durable denial without a stale claim
+        // from the old coordinator.
+        let mut successor = CoordinatorDriver::with_enrollment(
+            base.connector.clone(),
+            CoordinatorId::new(2).unwrap(),
+            base.roster.clone(),
+        )
+        .unwrap();
+        assert!(matches!(
+            successor.tick().await.unwrap(),
+            CoordinatorTick::Acquired { .. }
+        ));
+        assert_eq!(
+            successor
+                .revoke_node(NodeId::new(1).unwrap(), Incarnation::new(1).unwrap())
+                .await
+                .unwrap(),
+            ChangeOutcome::Unchanged
+        );
+    }
+}
+
+#[tokio::test]
+async fn f2_ambiguous_bootstrap_effect_requires_the_exact_zero_counter() {
+    let mut base = build_base(vec![entry(1, 1)], &[1]).await;
+    let script = base.connector.script();
+    script.push(
+        ScriptInvocation::AnyEnrollmentTxn,
+        ScriptAction::TxnApplyThenMutateThenError(Box::new(|model| {
+            // Same canonical zero bytes, but a second write makes the counter
+            // version two: no longer the exact create-once bootstrap effect.
+            let at = model.revision + 1;
+            model.put_at(at, key_count(), count_bytes(0), 0);
+        })),
+    );
+    assert_eq!(
+        base.coord.bootstrap_enrollment().await.err(),
+        Some(ControlError::CorruptMetadata)
+    );
+    let txns = enrolment_txns(&base.connector);
+    assert_eq!(
+        base.coord.bootstrap_enrollment().await.err(),
+        Some(ControlError::AlreadyInitialized)
+    );
+    assert_eq!(enrolment_txns(&base.connector), txns);
 }
 
 // ===========================================================================

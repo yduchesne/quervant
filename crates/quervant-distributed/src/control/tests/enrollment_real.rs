@@ -27,9 +27,9 @@ use crate::control::backend::{
 };
 use crate::control::etcd::{EtcdControlBackend, EtcdFactory};
 use crate::control::{
-    Advertisement, ChangeOutcome, ControlError, ControlResult, CoordinatorId, CoordinatorTick,
-    FailureDomain, Incarnation, NodeAgent, NodeCapacity, NodeId, NodeProfile, NodeTick, RoleMask,
-    bootstrap_control,
+    Advertisement, ChangeOutcome, ControlError, ControlResult, Coordinator, CoordinatorId,
+    CoordinatorTick, FailureDomain, Incarnation, NodeAgent, NodeCapacity, NodeId, NodeProfile,
+    NodeTick, RoleMask, bootstrap_control,
 };
 use crate::enrollment::{EnrollmentEntry, EnrollmentRoster};
 use crate::service::ServiceRole;
@@ -98,6 +98,23 @@ async fn acquire_driver(
     }
 }
 
+async fn acquire_coordinator(coord: &mut Coordinator) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "coordinator election"
+        );
+        match coord.tick().await {
+            Ok(CoordinatorTick::Acquired { .. }) => return,
+            Ok(_)
+            | Err(ControlError::Conflict | ControlError::Unavailable | ControlError::Deadline) => {}
+            Err(error) => panic!("unexpected election failure: {error:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 fn key_count() -> Vec<u8> {
     crate::enrollment::count_key(&CID_BYTES)
 }
@@ -116,6 +133,50 @@ fn key_node(node: NodeId, incarnation: Incarnation) -> Vec<u8> {
 
 fn key_prefix() -> Vec<u8> {
     crate::enrollment::prefix(&CID_BYTES)
+}
+
+fn key_leader() -> &'static [u8] {
+    b"/quervant/v1/control/leader"
+}
+
+fn count_bytes(native: u64, count: u32) -> Vec<u8> {
+    crate::enrollment::encode_count(&CID_BYTES, native, count).expect("canonical count")
+}
+
+async fn start_fixture() -> ClusterFixture {
+    let fixture = ClusterFixture::start().await;
+    let _ = EtcdCatalog::bootstrap_new(fixture.config(&fixture.pki.catalog_bootstrap))
+        .await
+        .expect("D02 bootstrap");
+    let mut catalog = EtcdCatalog::open(fixture.config(&fixture.pki.catalog_writer))
+        .await
+        .expect("D02 open");
+    let _ = catalog
+        .create(
+            OperationId::from_bytes([1; 16]).unwrap(),
+            crate::catalog::IndexName::new("alpha").unwrap(),
+            &super::simple_schema(),
+            2,
+        )
+        .await
+        .expect("create");
+    bootstrap_control(fixture.endpoints(&fixture.pki.bootstrap))
+        .await
+        .expect("control bootstrap");
+    fixture
+}
+
+/// Remove the current leader's lease through the real etcd lease API so a
+/// successor can be elected by the ordinary protocol.
+async fn revoke_current_leader(fixture: &mut ClusterFixture) {
+    let leader = fixture
+        .exact_retry(key_leader(), Duration::from_secs(10))
+        .await;
+    fixture
+        .root()
+        .try_revoke_lease(leader.lease)
+        .await
+        .expect("revoke leader lease");
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -500,6 +561,294 @@ async fn enrollment_real_lost_acknowledgment_fenced_conflicts_and_no_resubmit() 
             .records
             .contains_key(&key_node(node(4), Incarnation::new(1).unwrap()))
     );
+    fixture.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the pinned authenticated three-member etcd fixture"]
+async fn enrollment_real_ambiguous_bootstrap_requires_original_leader() {
+    // The real bootstrap applies, its reply is suppressed, and the original
+    // leader lease is replaced before confirmation.
+    let mut fixture = start_fixture().await;
+    let entries = roster(&fixture, &[1, 2]);
+    let connector = EnrollmentFaultConnector::new(fixture.endpoints(&fixture.pki.coord_a));
+    let mut driver = super::CoordinatorDriver::with_enrollment(
+        connector.clone(),
+        CoordinatorId::new(1).unwrap(),
+        entries.clone(),
+    )
+    .expect("D05 driver");
+    acquire_driver(&mut driver).await.expect("acquire");
+    let native = fixture.native();
+    let (arrived, release) = connector.arm_pause();
+    connector.set_fault(Fault::ApplyThenPauseBeforeError);
+    let before = connector.submissions();
+    let (result, ()) = tokio::join!(async { driver.bootstrap_enrollment().await }, async {
+        arrived.await.expect("apply barrier");
+        revoke_current_leader(&mut fixture).await;
+        let mut successor = Coordinator::with_enrollment(
+            fixture.endpoints(&fixture.pki.coord_b),
+            CoordinatorId::new(2).unwrap(),
+            entries.clone(),
+        )
+        .expect("successor");
+        acquire_coordinator(&mut successor).await;
+        let _ = release.send(());
+    });
+    assert_eq!(result.err(), Some(ControlError::NotLeader));
+    assert_eq!(connector.submissions() - before, 1, "no resubmit");
+    let counter = fixture
+        .exact_retry(&key_count(), Duration::from_secs(10))
+        .await;
+    assert_eq!(counter.value, count_bytes(native, 0));
+    assert_eq!(counter.version, 1);
+    assert_eq!(counter.lease, 0);
+    // The old coordinator discarded its proof and cannot retry the operation.
+    let before = connector.submissions();
+    assert_eq!(
+        driver.bootstrap_enrollment().await.err(),
+        Some(ControlError::NotLeader)
+    );
+    assert_eq!(connector.submissions(), before);
+    fixture.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the pinned authenticated three-member etcd fixture"]
+async fn enrollment_real_competing_bootstrap_never_reports_successor_effect() {
+    // The original submission is held before the provider call; a successor is
+    // elected and commits the sole bootstrap count; the old etcd compare fails.
+    let mut fixture = start_fixture().await;
+    let entries = roster(&fixture, &[1, 2]);
+    let connector = EnrollmentFaultConnector::new(fixture.endpoints(&fixture.pki.coord_a));
+    let mut driver = super::CoordinatorDriver::with_enrollment(
+        connector.clone(),
+        CoordinatorId::new(1).unwrap(),
+        entries.clone(),
+    )
+    .expect("D05 driver");
+    acquire_driver(&mut driver).await.expect("acquire");
+    let native = fixture.native();
+    let (arrived, release) = connector.arm_pause();
+    connector.set_fault(Fault::PauseBeforeSubmit);
+    let before = connector.submissions();
+    let (result, ()) = tokio::join!(async { driver.bootstrap_enrollment().await }, async {
+        arrived.await.expect("pre-submit barrier");
+        revoke_current_leader(&mut fixture).await;
+        let mut successor = Coordinator::with_enrollment(
+            fixture.endpoints(&fixture.pki.coord_b),
+            CoordinatorId::new(2).unwrap(),
+            entries.clone(),
+        )
+        .expect("successor");
+        acquire_coordinator(&mut successor).await;
+        assert_eq!(
+            successor
+                .bootstrap_enrollment()
+                .await
+                .expect("successor bootstrap"),
+            ChangeOutcome::Changed
+        );
+        let _ = release.send(());
+    });
+    assert_eq!(result.err(), Some(ControlError::Conflict));
+    assert_eq!(
+        connector.submissions() - before,
+        1,
+        "one attempted submission"
+    );
+    let snapshot = fixture
+        .snapshot_retry(&key_prefix(), Duration::from_secs(10))
+        .await;
+    assert_eq!(snapshot.records.len(), 1, "only the successor count exists");
+    let counter = record(&snapshot, &key_count());
+    assert_eq!(counter.value, count_bytes(native, 0));
+    assert_eq!(counter.version, 1);
+    let before = connector.submissions();
+    assert_eq!(
+        driver.bootstrap_enrollment().await.err(),
+        Some(ControlError::NotLeader)
+    );
+    assert_eq!(connector.submissions(), before);
+    fixture.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the pinned authenticated three-member etcd fixture"]
+async fn enrollment_real_ambiguous_denial_requires_original_leader() {
+    // A real applied denial whose reply is suppressed loses its leader proof and
+    // is never reported as Changed; then the same old coordinator cannot report
+    // a successor's competing denial change.
+    let mut fixture = start_fixture().await;
+    let entries = roster(&fixture, &[1, 2]);
+    let connector = EnrollmentFaultConnector::new(fixture.endpoints(&fixture.pki.coord_a));
+    let mut driver = super::CoordinatorDriver::with_enrollment(
+        connector.clone(),
+        CoordinatorId::new(1).unwrap(),
+        entries.clone(),
+    )
+    .expect("D05 driver");
+    acquire_driver(&mut driver).await.expect("acquire");
+    for id in 1..=2u64 {
+        assert_eq!(
+            driver.configure_node(profile(id)).await.expect("configure"),
+            ChangeOutcome::Changed
+        );
+    }
+    let mut agents = Vec::new();
+    for id in 1..=2u64 {
+        let mut agent = NodeAgent::new_guarded(
+            fixture.endpoints(&fixture.pki.nodes[(id - 1) as usize]),
+            node(id),
+            advert(),
+            Incarnation::new(1).unwrap(),
+        );
+        assert!(matches!(
+            agent.tick().await.expect("registration"),
+            NodeTick::Registered { incarnation } if incarnation == Incarnation::new(1).unwrap()
+        ));
+        agents.push(agent);
+    }
+    assert_eq!(
+        driver.bootstrap_enrollment().await.expect("bootstrap"),
+        ChangeOutcome::Changed
+    );
+    for id in 1..=2u64 {
+        assert_eq!(
+            driver
+                .enrol_node(node(id), Incarnation::new(1).unwrap())
+                .await
+                .expect("enrol"),
+            ChangeOutcome::Changed
+        );
+    }
+    let count = fixture
+        .exact_retry(&key_count(), Duration::from_secs(10))
+        .await;
+
+    // Applied denial, reply suppressed, leader replaced before confirmation.
+    let mut successor = Coordinator::with_enrollment(
+        fixture.endpoints(&fixture.pki.coord_b),
+        CoordinatorId::new(2).unwrap(),
+        entries.clone(),
+    )
+    .expect("successor");
+    let (arrived, release) = connector.arm_pause();
+    connector.set_fault(Fault::ApplyThenPauseBeforeError);
+    let before = connector.submissions();
+    let (result, ()) = tokio::join!(
+        async {
+            driver
+                .revoke_node(node(1), Incarnation::new(1).unwrap())
+                .await
+        },
+        async {
+            arrived.await.expect("apply barrier");
+            revoke_current_leader(&mut fixture).await;
+            acquire_coordinator(&mut successor).await;
+            let _ = release.send(());
+        }
+    );
+    assert_eq!(result.err(), Some(ControlError::NotLeader));
+    assert_eq!(connector.submissions() - before, 1, "no resubmit");
+    assert!(
+        fixture
+            .root()
+            .try_exact(&crate::enrollment::denial_key(
+                &CID_BYTES,
+                node(1),
+                Incarnation::new(1).unwrap()
+            ))
+            .await
+            .expect("raw denial")
+            .is_some(),
+        "the applied denial remains for independent diagnosis"
+    );
+    assert_eq!(
+        fixture
+            .exact_retry(&key_count(), Duration::from_secs(10))
+            .await,
+        count,
+        "denial never writes the count"
+    );
+    assert_eq!(
+        driver
+            .revoke_node(node(1), Incarnation::new(1).unwrap())
+            .await
+            .err(),
+        Some(ControlError::NotLeader)
+    );
+
+    // Re-acquire the old coordinator after the successor resigns, then hold a
+    // competing denial before submission while the successor commits it.
+    successor.resign().await.expect("resign successor");
+    assert!(matches!(
+        driver.tick().await.expect("re-acquire"),
+        CoordinatorTick::Acquired { .. }
+    ));
+    let mut competing = Coordinator::with_enrollment(
+        fixture.endpoints(&fixture.pki.coord_b),
+        CoordinatorId::new(3).unwrap(),
+        entries.clone(),
+    )
+    .expect("successor");
+    let (arrived, release) = connector.arm_pause();
+    connector.set_fault(Fault::PauseBeforeSubmit);
+    let before = connector.submissions();
+    let (result, ()) = tokio::join!(
+        async {
+            driver
+                .revoke_node(node(2), Incarnation::new(1).unwrap())
+                .await
+        },
+        async {
+            arrived.await.expect("pre-submit barrier");
+            revoke_current_leader(&mut fixture).await;
+            acquire_coordinator(&mut competing).await;
+            assert_eq!(
+                competing
+                    .revoke_node(node(2), Incarnation::new(1).unwrap())
+                    .await
+                    .expect("successor denial"),
+                ChangeOutcome::Changed
+            );
+            let _ = release.send(());
+        }
+    );
+    assert_eq!(result.err(), Some(ControlError::Conflict));
+    assert_eq!(
+        connector.submissions() - before,
+        1,
+        "one attempted submission"
+    );
+    assert!(
+        fixture
+            .root()
+            .try_exact(&crate::enrollment::denial_key(
+                &CID_BYTES,
+                node(2),
+                Incarnation::new(1).unwrap()
+            ))
+            .await
+            .expect("raw denial")
+            .is_some(),
+        "the successor's denial is durable"
+    );
+    assert_eq!(
+        fixture
+            .exact_retry(&key_count(), Duration::from_secs(10))
+            .await,
+        count,
+        "the count is unchanged throughout"
+    );
+    assert_eq!(
+        driver
+            .revoke_node(node(2), Incarnation::new(1).unwrap())
+            .await
+            .err(),
+        Some(ControlError::NotLeader)
+    );
+    drop(agents);
     fixture.finish().await;
 }
 

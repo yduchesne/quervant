@@ -1318,6 +1318,27 @@ pub(crate) struct EnrollmentObservation {
     pub(crate) denial: Option<KvPair>,
 }
 
+/// Validate the create-once counter metadata shared by complete-binding
+/// observations and the fresh first-bind path.
+///
+/// The protocol creates the count before any binding (positive creation
+/// revision) and only ever increments it (`mod_revision >= create_revision`,
+/// `version == count + 1`). The record must be canonical, unleased and never
+/// repaired here.
+fn canonical_counter(pair: &KvPair, cluster: &[u8; 16], native: u64) -> ControlResult<u32> {
+    if pair.lease != 0 || pair.create_revision <= 0 || pair.mod_revision < pair.create_revision {
+        return Err(ControlError::CorruptMetadata);
+    }
+    let count = decode_count(&pair.value, cluster, native)?;
+    let expected = u64::from(count)
+        .checked_add(1)
+        .ok_or(ControlError::CorruptMetadata)?;
+    if u64::try_from(pair.version).ok() != Some(expected) {
+        return Err(ControlError::CorruptMetadata);
+    }
+    Ok(count)
+}
+
 impl EnrollmentObservation {
     fn pair_values(&self) -> [Option<&KvPair>; 3] {
         [
@@ -1357,13 +1378,7 @@ impl EnrollmentObservation {
         entry: &EnrollmentEntry,
     ) -> ControlResult<BindingRecord> {
         let count_pair = self.count.as_ref().ok_or(ControlError::NotInitialized)?;
-        if count_pair.lease != 0 {
-            return Err(ControlError::CorruptMetadata);
-        }
-        let count = decode_count(&count_pair.value, cluster, native)?;
-        if u64::try_from(count_pair.version).ok() != Some(u64::from(count) + 1) {
-            return Err(ControlError::CorruptMetadata);
-        }
+        let count = canonical_counter(count_pair, cluster, native)?;
         let mut first: Option<&KvPair> = None;
         for pair in self.pair_values() {
             let pair = pair.ok_or(ControlError::NotFound)?;
@@ -1384,6 +1399,16 @@ impl EnrollmentObservation {
             }
         }
         let pair = first.ok_or(ControlError::NotFound)?;
+        // Bootstrap creates the count before the binding; every bind increments
+        // it in the same revision that creates the three indexes. A zero count,
+        // a count created after the indexes or a count last modified before
+        // them cannot describe a complete binding.
+        if count == 0
+            || count_pair.create_revision >= pair.create_revision
+            || count_pair.mod_revision < pair.create_revision
+        {
+            return Err(ControlError::CorruptMetadata);
+        }
         let record = decode_binding(&pair.value, cluster, native)?;
         if record.principal != entry.principal_bytes()
             || record.fingerprint != *entry.fingerprint()
@@ -1587,10 +1612,7 @@ impl<B: ControlBackend> Store<B> {
             .count
             .as_ref()
             .ok_or(ControlError::NotInitialized)?;
-        let count = decode_count(&count_pair.value, &cluster, native)?;
-        if u64::try_from(count_pair.version).ok() != Some(u64::from(count) + 1) {
-            return Err(ControlError::CorruptMetadata);
-        }
+        let count = canonical_counter(count_pair, &cluster, native)?;
         snapshot.enrollment_current(entry)?;
         if count >= MAX_ENROLMENTS {
             return Err(ControlError::LimitExceeded);
@@ -1793,15 +1815,16 @@ impl<B: ControlBackend> Store<B> {
         Ok(denial_key(&cluster, entry.node(), entry.incarnation()))
     }
 
-    /// Confirm the exact complete bootstrap effect: only the canonical zero count
-    /// exists with version one and no lease. Any other state is not repaired.
+    /// Confirm the exact complete bootstrap effect at the caller's already
+    /// validated snapshot: only the canonical create-once zero count exists.
+    /// Any other state is not repaired.
     pub(crate) async fn bootstrap_effect(
         &mut self,
         deadline: tokio::time::Instant,
+        snapshot: &Snapshot,
     ) -> ControlResult<bool> {
         let cluster = self.cluster_id.as_bytes().to_owned();
         let native = self.native;
-        let snapshot = self.snapshot(deadline, None, None).await?;
         let pairs = self
             .read_prefix(deadline, &prefix(&cluster), Some(snapshot.revision), 2)
             .await?;
@@ -1809,10 +1832,11 @@ impl<B: ControlBackend> Store<B> {
             return Ok(false);
         }
         let pair = &pairs.pairs[0];
-        if pair.key != count_key(&cluster) || pair.lease != 0 || pair.version != 1 {
+        if pair.key != count_key(&cluster) {
             return Ok(false);
         }
-        Ok(decode_count(&pair.value, &cluster, native)? == 0)
+        let count = canonical_counter(pair, &cluster, native)?;
+        Ok(count == 0 && pair.mod_revision == pair.create_revision)
     }
 
     /// Confirm the exact complete denial effect for one historical binding.

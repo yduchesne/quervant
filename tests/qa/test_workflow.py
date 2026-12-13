@@ -1224,18 +1224,24 @@ class StandardWorkflowContractTests(unittest.TestCase):
         # real fault target happens before any enrolment case executes.
         discovery = runner.index("--test enrollment_etcd -- --list --ignored")
         lib_discovery = runner.index("--lib -- --list --ignored")
-        execute = runner.index("--test enrollment_etcd \\\n      \"$case_name\"")
-        lib_execute = runner.index("--lib \\\n      \"control::tests::enrollment_real::$case_name\"")
+        execute = runner.index('run_d05_exact "integration', discovery)
+        lib_execute = runner.index('run_d05_exact "in-crate', lib_discovery)
         self.assertLess(discovery, execute, "discovery precedes serial execution")
         self.assertLess(lib_discovery, lib_execute, "in-crate discovery precedes execution")
         self.assertIn("enrollment_real_", runner)
         self.assertIn("no ignored enrollment_real_* case discovered", runner)
         self.assertIn("no ignored in-crate enrollment_real_* case discovered", runner)
+        self.assertIn("duplicate discovered D05 cases", runner)
+        self.assertIn("duplicate discovered in-crate D05 cases", runner)
+        # Complete discovered names are retained and executed exactly once.
+        self.assertIn("select_d05_case", runner)
+        self.assertIn("run_d05_exact", runner)
+        self.assertIn("-- --ignored --exact --test-threads=1", runner)
+        self.assertIn("expected exactly 1 passed and 0 failed", runner)
+        self.assertNotIn("control::tests::enrollment_real::$case_name", runner)
         self.assertIn("--enrollment-smoke", runner)
-        self.assertIn("smoke case not discovered", runner)
-        self.assertIn("in-crate smoke case not discovered", runner)
-        self.assertIn("grep -qx \"$case_name\"", runner)
-        self.assertIn('for case_name', runner.replace("IFS= read -r case_name", "for case_name"))
+        self.assertIn("not uniquely discovered", runner)
+        self.assertIn('while IFS= read -r case_name', runner)
         # The no-argument path remains authoritative and takes no other mode.
         self.assertIn("usage: run.sh [--enrollment-smoke]", runner)
         self.assertNotIn("--skip", runner)
@@ -1278,15 +1284,29 @@ if [[ "$*" == *" --list --ignored"* ]]; then
     if [[ "${QA_LIST_MISSING_INT:-0}" != 1 ]]; then
       printf '%s\n' "enrollment_real_etcd_durable_binding_rbac_and_denial: test"
       printf '%s\n' "enrollment_real_negative_control: test"
+      if [[ "${QA_DUP_INT:-0}" == 1 ]]; then
+        printf '%s\n' "enrollment_real_negative_control: test"
+      fi
     fi
   elif [[ "$*" == *" --lib "* ]]; then
     if [[ "${QA_LIST_MISSING_LIB:-0}" != 1 ]]; then
-      printf '%s\n' "control::tests::enrollment_real::enrollment_real_lost_acknowledgment_fenced_conflicts_and_no_resubmit: test"
+      module="${QA_ALT_LIB_MODULE:-control::tests::enrollment_real}"
+      printf '%s\n' "${module}::enrollment_real_lost_acknowledgment_fenced_conflicts_and_no_resubmit: test"
     fi
   fi
   exit 0
 fi
 if [[ "${QA_FAIL_RUN:-0}" == 1 ]]; then exit 42; fi
+if [[ "$*" == *" --ignored --exact --test-threads=1"* ]]; then
+  if { [[ "$*" == *" --test enrollment_etcd "* ]] && [[ "${QA_ZERO_INT:-0}" == 1 ]]; } \
+    || { [[ "$*" == *" --lib "* ]] && [[ "${QA_ZERO_LIB:-0}" == 1 ]]; }; then
+    printf '%s\n' "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+    exit 0
+  fi
+  printf '%s\n' "running 1 test"
+  printf '%s\n' "test selected_case ... ok"
+  printf '%s\n' "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+fi
 exit 0
 ''')
             stub("python3", 'printf "%s\\n" "$QA_PROTOC_STUB"\n')
@@ -1355,6 +1375,23 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
                 )
             )
 
+            # An alternate in-crate module path is retained whole rather than
+            # reconstructed from the leaf name.
+            result, calls = invocation(
+                {"QA_ALT_LIB_MODULE": "control::tests::enrollment_real_alternate"}, []
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            alternate = [
+                call for call in calls if " --lib " in f" {call} " and " --list " not in call
+            ]
+            self.assertEqual(len(alternate), 1, calls)
+            self.assertTrue(
+                alternate[0].endswith(
+                    "control::tests::enrollment_real_alternate::"
+                    f"{lib_name} -- --ignored --exact --test-threads=1"
+                )
+            )
+
             # Smoke selects exactly the positive integration case and one
             # targeted in-crate negative case, once each.
             result, calls = invocation({}, ["--enrollment-smoke"])
@@ -1369,9 +1406,11 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
             self.assertTrue(smoke_calls[0].endswith(
                 f"{integration_names[0]} -- --ignored --exact --test-threads=1"
             ))
+            self.assertEqual(smoke_calls[0].count(" --ignored --exact "), 1)
             self.assertTrue(smoke_calls[1].endswith(
                 f"control::tests::enrollment_real::{lib_name} -- --ignored --exact --test-threads=1"
             ))
+            self.assertEqual(smoke_calls[1].count(" --ignored --exact "), 1)
 
             # A missing/zero integration or in-crate discovery result fails
             # closed before any case executes.
@@ -1379,6 +1418,19 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
                 result, calls = invocation(missing, [])
                 self.assertNotEqual(result.returncode, 0, missing)
                 self.assertNotIn("--ignored --exact", "\n".join(calls), missing)
+
+            # Duplicate selected names fail closed before any case executes.
+            result, calls = invocation({"QA_DUP_INT": "1"}, [])
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("duplicate discovered D05 cases", result.stderr)
+            self.assertNotIn("--ignored --exact", "\n".join(calls))
+
+            # A successful Cargo exit that reports zero executed tests is a
+            # failure for both targets.
+            for zero in ({"QA_ZERO_INT": "1"}, {"QA_ZERO_LIB": "1"}):
+                result, _calls = invocation(zero, [])
+                self.assertNotEqual(result.returncode, 0, zero)
+                self.assertIn("expected exactly 1 passed and 0 failed", result.stderr)
 
             # A failed Cargo execution propagates without a passing report.
             result, _calls = invocation({"QA_FAIL_RUN": "1"}, [])
