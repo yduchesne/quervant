@@ -281,6 +281,7 @@ struct TestProofState {
 struct TestProof {
     state: Mutex<TestProofState>,
     observations: AtomicU32,
+    observe_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl TestProof {
@@ -291,6 +292,7 @@ impl TestProof {
     ) -> Self {
         Self {
             observations: AtomicU32::new(0),
+            observe_hook: Mutex::new(None),
             state: Mutex::new(TestProofState {
                 view,
                 desired,
@@ -326,11 +328,18 @@ impl TestProof {
     fn set_observe_delay(&self, delay: Option<Duration>) {
         self.state.lock().unwrap().observe_delay = delay;
     }
+
+    fn set_observe_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.observe_hook.lock().unwrap() = Some(Box::new(hook));
+    }
 }
 
 impl LocalProofSource for TestProof {
     fn observe(&self) -> Result<ProofSnapshot, ProofFailure> {
         self.observations.fetch_add(1, Ordering::SeqCst);
+        if let Some(hook) = self.observe_hook.lock().unwrap().take() {
+            hook();
+        }
         let delay = self.state.lock().unwrap().observe_delay;
         if let Some(delay) = delay {
             std::thread::sleep(delay);
@@ -409,6 +418,22 @@ fn parked_work(log: &Arc<TaskLog>, outcome: OpenOutcome) -> ParkedTask {
         release,
         log: Arc::clone(log),
     }
+}
+
+/// A one-shot synchronous seam for a blocking dispatch or proof observation.
+/// The test task advances Tokio's paused clock only after the seam is reached.
+fn blocking_boundary() -> (
+    impl FnOnce() + Send + 'static,
+    oneshot::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+) {
+    let (arrived_tx, arrived_rx) = oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let hook = move || {
+        arrived_tx.send(()).expect("boundary observer alive");
+        release_rx.recv().expect("boundary release sent");
+    };
+    (hook, arrived_rx, release_tx)
 }
 
 impl ParkedTask {
@@ -4211,21 +4236,315 @@ async fn n08c_expired_opening_refuses_acquisition_before_the_timer_runs() {
     admitted(&owner, world.reader);
     let log = Arc::new(TaskLog::default());
     let probe = probe_work(&log, OpenOutcome::Opened);
-    let (id, _scope, release, _) = probe.start(&owner).await;
+    let (id, scope, release, _) = probe.start(&owner).await;
+    let retained = owner.pin(id).unwrap();
+    let before = owner.snapshot();
 
     // The opening boundary arrives before the supervision timer can retire the
     // record; the acquisition gate must still return the typed deadline.
     owner.force_opening_boundary(id, Instant::now());
     assert_eq!(owner.pin(id).unwrap_err(), LocalError::Deadline(id));
-    assert_eq!(owner.store_scope(id).unwrap_err(), LocalError::Deadline(id));
-    assert_eq!(owner.operation(id).unwrap().pins, 0);
+    assert_eq!(owner.operation(id).unwrap().phase, Phase::Retiring);
+    assert!(scope.cancellation().is_cancelled());
+    assert!(scope.is_cancelled());
+    assert_eq!(
+        owner.store_scope(id).unwrap_err(),
+        LocalError::Cancelled(id)
+    );
+    assert_eq!(
+        owner.operation(id).unwrap().outcome,
+        Some(OperationOutcome::Deadline)
+    );
+    assert_eq!(owner.operation(id).unwrap().pins, 1);
+    assert_eq!(owner.snapshot().held, before.held);
+    let store = RecordingStore::new(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
+    assert!(matches!(
+        scope
+            .store(Arc::clone(&store))
+            .head(&key("n08c/expired"))
+            .await,
+        Err(ObjectStoreError::Cancelled)
+    ));
+    assert_eq!(store.entered(), 0);
     assert_eq!(owner.snapshot().held.memory_mib(), 1024);
 
     release.send(()).unwrap();
     owner.wait_settled(id).await.unwrap();
-    // No pin is retained: settlement, verified cleanup and release happen once.
+    assert_eq!(owner.operation(id).unwrap().pins, 1);
+    assert_eq!(log.cleanups.load(Ordering::SeqCst), 0);
+    drop(retained);
     assert!(owner.operation(id).is_none());
     assert_eq!(log.cleanups.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn n08e_acquisition_and_replay_crossing_proof_retire_the_owned_opening() {
+    for replay in [false, true] {
+        let world = world();
+        let owner = world.owner();
+        admitted(&owner, world.reader);
+        let log = Arc::new(TaskLog::default());
+        let (id, scope, release, _) = probe_work(&log, OpenOutcome::Opened).start(&owner).await;
+        owner.inner.lock().timer.as_ref().unwrap().abort();
+        let retained = owner.pin(id).unwrap();
+        let before = owner.snapshot();
+        let (hook, arrived, resume) = blocking_boundary();
+        world.proof.set_observe_hook(hook);
+        let task = tokio::task::spawn_blocking(move || {
+            let result = if replay {
+                owner.admit_operation(world.reader).map(|_| ())
+            } else {
+                owner.store_scope(id).map(|_| ())
+            };
+            (owner, result)
+        });
+        arrived.await.unwrap();
+        tokio::time::advance(OPEN_DEADLINE).await;
+        resume.send(()).unwrap();
+        let (owner, result) = task.await.unwrap();
+        assert_eq!(result, Err(LocalError::Deadline(id)));
+        let operation = owner.operation(id).unwrap();
+        assert_eq!(operation.phase, Phase::Retiring);
+        assert_eq!(operation.outcome, Some(OperationOutcome::Deadline));
+        assert!(scope.is_cancelled());
+        assert_eq!(owner.snapshot().held, before.held);
+        assert_eq!(owner.snapshot().charge_scans, before.charge_scans);
+        assert_eq!(owner.snapshot().tasks_started, before.tasks_started);
+        assert_eq!(owner.pin(id).unwrap_err(), LocalError::Cancelled(id));
+        assert_eq!(log.cleanups.load(Ordering::SeqCst), 0);
+        release.send(()).unwrap();
+        owner.wait_settled(id).await.unwrap();
+        assert_eq!(log.cleanups.load(Ordering::SeqCst), 0);
+        drop(retained);
+        assert!(owner.operation(id).is_none());
+        assert_eq!(log.cleanups.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn n08f_delayed_timer_replay_and_repeated_drain_fence_exact_work() {
+    let world = world();
+    let owner = world.owner();
+    admitted(&owner, world.reader);
+    let log = Arc::new(TaskLog::default());
+    let (id, scope, release, _) = probe_work(&log, OpenOutcome::Opened).start(&owner).await;
+    owner.inner.lock().timer.as_ref().unwrap().abort();
+    let retained = owner.pin(id).unwrap();
+    let before = owner.snapshot();
+    owner.force_opening_boundary(id, Instant::now());
+    let observed = world.proof.observations();
+    assert_eq!(
+        owner.admit_operation(world.reader),
+        Err(LocalError::Deadline(id))
+    );
+    assert_eq!(
+        world.proof.observations(),
+        observed,
+        "due replay is a cheap refusal"
+    );
+    assert_eq!(owner.snapshot().charge_scans, before.charge_scans);
+    assert_eq!(owner.snapshot().tasks_started, before.tasks_started);
+    assert_eq!(owner.operation(id).unwrap().phase, Phase::Retiring);
+    assert!(scope.is_cancelled());
+    assert_eq!(owner.snapshot().held, before.held);
+    assert_eq!(
+        owner.admit_operation(world.reader),
+        Err(LocalError::Cancelled(id))
+    );
+    let report = owner.reconcile();
+    assert_eq!(report.cancelled, 0);
+    assert_eq!(report.deadlines, 1);
+    let repeated = owner.reconcile();
+    assert_eq!(repeated.cancelled, 0);
+    assert_eq!(repeated.deadlines, 0);
+    release.send(()).unwrap();
+    owner.wait_settled(id).await.unwrap();
+    assert_eq!(log.cleanups.load(Ordering::SeqCst), 0);
+    drop(retained);
+    assert!(owner.operation(id).is_none());
+    assert_eq!(log.cleanups.load(Ordering::SeqCst), 1);
+
+    let world = self::world();
+    let owner = world.owner();
+    admitted(&owner, world.reader);
+    let log = Arc::new(TaskLog::default());
+    let id = run_immediate(&owner, &log, OpenOutcome::Opened).await;
+    let pin = owner.pin(id).unwrap();
+    let issued = owner.store_scope(id).unwrap();
+    let _ = owner.begin_drain();
+    owner.inner.lock().timer.as_ref().unwrap().abort();
+    tokio::time::advance(DRAIN_INTERVAL).await;
+    assert_eq!(owner.operation(id).unwrap().phase, Phase::Active);
+    let before = owner.snapshot();
+    let _ = owner.begin_drain();
+    assert_eq!(owner.operation(id).unwrap().phase, Phase::Retiring);
+    assert_eq!(
+        owner.operation(id).unwrap().outcome,
+        Some(OperationOutcome::Cancelled)
+    );
+    let store = RecordingStore::new(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
+    assert!(matches!(
+        issued
+            .wrap(Arc::clone(&store))
+            .head(&key("n08f/drained"))
+            .await,
+        Err(ObjectStoreError::Cancelled)
+    ));
+    assert_eq!(store.entered(), 0);
+    assert_eq!(owner.pin(id).unwrap_err(), LocalError::Cancelled(id));
+    assert_eq!(
+        owner.store_scope(id).unwrap_err(),
+        LocalError::Cancelled(id)
+    );
+    assert_eq!(owner.snapshot().held, before.held);
+    assert_eq!(log.cleanups.load(Ordering::SeqCst), 0);
+    assert_eq!(owner.reconcile().cancelled, 0);
+    drop(pin);
+    assert!(owner.operation(id).is_none());
+    assert_eq!(log.cleanups.load(Ordering::SeqCst), 1);
+
+    // AdmissionClosed keeps its refusal priority, but an exact replay still
+    // fences an opening whose drain boundary elapsed while its timer was late.
+    let world = self::world();
+    let owner = world.owner();
+    admitted(&owner, world.reader);
+    let log = Arc::new(TaskLog::default());
+    let (id, scope, release, _) = probe_work(&log, OpenOutcome::Opened).start(&owner).await;
+    let pin = owner.pin(id).unwrap();
+    let _ = owner.begin_drain();
+    owner.inner.lock().timer.as_ref().unwrap().abort();
+    tokio::time::advance(DRAIN_INTERVAL).await;
+    assert_eq!(owner.operation(id).unwrap().phase, Phase::Opening);
+    let before = owner.snapshot();
+    let observed = world.proof.observations();
+    assert_eq!(
+        owner.admit_operation(world.reader),
+        Err(LocalError::AdmissionClosed)
+    );
+    assert_eq!(world.proof.observations(), observed);
+    assert_eq!(owner.operation(id).unwrap().phase, Phase::Retiring);
+    assert_eq!(
+        owner.operation(id).unwrap().outcome,
+        Some(OperationOutcome::Deadline)
+    );
+    assert!(scope.is_cancelled());
+    assert_eq!(owner.snapshot().held, before.held);
+    release.send(()).unwrap();
+    owner.wait_settled(id).await.unwrap();
+    assert_eq!(log.cleanups.load(Ordering::SeqCst), 0);
+    drop(pin);
+    assert!(owner.operation(id).is_none());
+    assert_eq!(log.cleanups.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn n08h_first_post_grace_acquisition_retires_active_work_without_timer() {
+    for first_scope in [false, true] {
+        let world = world();
+        let owner = world.owner();
+        admitted(&owner, world.reader);
+        let log = Arc::new(TaskLog::default());
+        let id = run_immediate(&owner, &log, OpenOutcome::Opened).await;
+        let retained = owner.pin(id).unwrap();
+        let issued = owner.store_scope(id).unwrap();
+        let _ = owner.begin_drain();
+        owner.inner.lock().timer.as_ref().unwrap().abort();
+        tokio::time::advance(DRAIN_INTERVAL).await;
+        assert_eq!(owner.operation(id).unwrap().phase, Phase::Active);
+        let before = owner.snapshot();
+        if first_scope {
+            assert_eq!(
+                owner.store_scope(id).unwrap_err(),
+                LocalError::Cancelled(id)
+            );
+        } else {
+            assert_eq!(owner.pin(id).unwrap_err(), LocalError::AdmissionClosed);
+        }
+        assert_eq!(owner.operation(id).unwrap().phase, Phase::Retiring);
+        assert_eq!(
+            owner.operation(id).unwrap().outcome,
+            Some(OperationOutcome::Cancelled)
+        );
+        assert_eq!(owner.operation(id).unwrap().pins, 1);
+        assert_eq!(owner.snapshot().held, before.held);
+        let store = RecordingStore::new(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
+        assert!(matches!(
+            issued
+                .wrap(Arc::clone(&store))
+                .head(&key("n08h/expired"))
+                .await,
+            Err(ObjectStoreError::Cancelled)
+        ));
+        assert_eq!(store.entered(), 0);
+        assert_eq!(owner.pin(id).unwrap_err(), LocalError::Cancelled(id));
+        assert_eq!(log.cleanups.load(Ordering::SeqCst), 0);
+        drop(retained);
+        assert!(owner.operation(id).is_none());
+        assert_eq!(log.cleanups.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn n08g_queued_start_deadlines_fence_before_and_after_capacity_preparation() {
+    for after_capacity in [false, true] {
+        let world = world();
+        let owner = world.owner();
+        let id = admitted(&owner, world.reader);
+        let log = Arc::new(TaskLog::default());
+        let provider = RecordingStore::new(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
+        let before = owner.snapshot();
+        let (hook, arrived, resume) = blocking_boundary();
+        if after_capacity {
+            *owner.inner.dispatch_after_capacity.lock().unwrap() = Some(Box::new(hook));
+        } else {
+            world.proof.set_observe_hook(hook);
+        }
+        let work_log = Arc::clone(&log);
+        let body_provider = Arc::clone(&provider);
+        let work = OpenWork::new(
+            Box::new(move |scope| {
+                Box::pin(async move {
+                    work_log.started.fetch_add(1, Ordering::SeqCst);
+                    let _ = scope
+                        .store(body_provider)
+                        .head(&key("n08g/late-start"))
+                        .await;
+                    OpenOutcome::Opened
+                })
+            }),
+            cleanup_runner(&log),
+        );
+        let task = tokio::task::spawn_blocking(move || {
+            let result = owner.dispatch_next(work);
+            (owner, result)
+        });
+        arrived.await.unwrap();
+        tokio::time::advance(OPEN_DEADLINE).await;
+        resume.send(()).unwrap();
+        let (owner, result) = task.await.unwrap();
+        if result.is_ok() {
+            // The unfenced implementation starts the body after this seam;
+            // observe that effect before checking its returned start identity.
+            poll_until(|| log.started.load(Ordering::SeqCst) > 0).await;
+        }
+        assert_eq!(log.started.load(Ordering::SeqCst), 0);
+        assert_eq!(result, Err(LocalError::Deadline(id)));
+        let after = owner.snapshot();
+        assert_eq!(after.records, 0);
+        assert_eq!(after.queued, 0);
+        assert_eq!(after.tasks_started, before.tasks_started);
+        assert_eq!(
+            after.charge_scans - before.charge_scans,
+            u64::from(after_capacity)
+        );
+        assert_eq!(after.held, before.held);
+        assert_eq!(after.peak, before.peak);
+        assert_eq!(provider.entered(), 0);
+        assert_eq!(log.cleanups.load(Ordering::SeqCst), 0);
+        let next = admitted(&owner, world.reader);
+        assert!(next.generation > id.generation);
+        assert_eq!(owner.snapshot().queued, 1);
+    }
 }
 
 #[tokio::test]

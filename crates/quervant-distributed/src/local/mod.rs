@@ -771,6 +771,18 @@ impl OperationRecord {
                 Phase::Queued | Phase::Retiring => unreachable!("no phase deadline"),
             })
     }
+
+    /// Fence this exact record when its current phase boundary is due. Its
+    /// charges remain owned until the usual settlement and cleanup path.
+    fn retire_if_due(
+        &mut self,
+        node_deadline: Option<Instant>,
+        now: Instant,
+    ) -> Option<OperationOutcome> {
+        let outcome = self.due_outcome(node_deadline, now)?;
+        self.retire_with(outcome);
+        Some(outcome)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -820,6 +832,31 @@ impl OwnerState {
 
     fn record_mut(&mut self, id: LocalOperationId) -> Option<&mut OperationRecord> {
         self.records.iter_mut().find(|record| record.id == id)
+    }
+
+    /// Keep admission/quarantine refusal priority while fencing a matching
+    /// record whose phase boundary is already due. Closed and shutdown owners
+    /// have already cancelled their records; only drain may retain live work.
+    fn replay_gate(
+        &mut self,
+        assignment: Assignment,
+        now: Instant,
+    ) -> Option<(LocalError, Option<LocalOperationId>)> {
+        let refusal = match self.admission {
+            Admission::Open => self.quarantine().map(LocalError::CleanupPending),
+            Admission::Draining(_) => Some(LocalError::AdmissionClosed),
+            Admission::Shutdown | Admission::Closed => {
+                return Some((LocalError::AdmissionClosed, None));
+            }
+        };
+        let error = refusal?;
+        let node_deadline = self.node_deadline;
+        let retired = self.find_assignment(assignment).and_then(|id| {
+            self.record_mut(id)
+                .and_then(|record| record.retire_if_due(node_deadline, now))
+                .map(|_| id)
+        });
+        Some((error, retired))
     }
 
     /// Validate one call at the current locked boundary. The boolean on error
@@ -1067,6 +1104,8 @@ struct OwnerInner {
     reconcile_before_lock: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     reconcile_after_scan: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    dispatch_after_capacity: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl OwnerInner {
@@ -1232,40 +1271,58 @@ impl OwnerInner {
     /// authorize a stale acquisition.
     fn check_acquisition(
         &self,
-        state: &OwnerState,
+        state: &mut OwnerState,
         id: LocalOperationId,
         kind: AcquisitionKind,
         now: Instant,
-    ) -> Result<Instant, LocalError> {
+    ) -> Result<Instant, (LocalError, bool)> {
         if !self.is_alive() {
-            return Err(kind.closed(id));
+            return Err((kind.closed(id), false));
         }
-        let record = state.record(id).ok_or(LocalError::UnknownOperation)?;
+        let node_deadline = state.node_deadline;
+        let record = state
+            .record_mut(id)
+            .ok_or((LocalError::UnknownOperation, false))?;
         match record.phase {
             Phase::Opening | Phase::Active => {}
             Phase::Queued => {
-                return Err(match kind {
-                    AcquisitionKind::Pin => LocalError::Stale(id),
-                    AcquisitionKind::Scope => LocalError::Cancelled(id),
-                });
+                return Err((
+                    match kind {
+                        AcquisitionKind::Pin => LocalError::Stale(id),
+                        AcquisitionKind::Scope => LocalError::Cancelled(id),
+                    },
+                    false,
+                ));
             }
-            Phase::Retiring => return Err(LocalError::Cancelled(id)),
+            Phase::Retiring => return Err((LocalError::Cancelled(id), false)),
         }
         if !record.live.load(Ordering::Acquire)
             || record.cancellation.is_cancelled()
             || record.uncertain
         {
-            return Err(LocalError::Cancelled(id));
+            return Err((LocalError::Cancelled(id), false));
+        }
+        let due = record.retire_if_due(node_deadline, now);
+        let boundary = record.opening_boundary(node_deadline);
+        if let Some(outcome) = due {
+            // Preserve the preexisting refusal precedence while fencing the
+            // observed deadline, even when admission has already closed.
+            let error = if !state.admission.is_open() {
+                kind.closed(id)
+            } else if let Some(pending) = state.quarantine() {
+                LocalError::CleanupPending(pending)
+            } else if outcome == OperationOutcome::Deadline {
+                LocalError::Deadline(id)
+            } else {
+                LocalError::Cancelled(id)
+            };
+            return Err((error, true));
         }
         if !state.admission.is_open() {
-            return Err(kind.closed(id));
+            return Err((kind.closed(id), false));
         }
         if let Some(pending) = state.quarantine() {
-            return Err(LocalError::CleanupPending(pending));
-        }
-        let boundary = record.opening_boundary(state.node_deadline);
-        if record.phase == Phase::Opening && now >= boundary {
-            return Err(LocalError::Deadline(id));
+            return Err((LocalError::CleanupPending(pending), false));
         }
         Ok(boundary)
     }
@@ -1977,6 +2034,8 @@ impl LocalOwner {
                 reconcile_before_lock: Mutex::new(None),
                 #[cfg(test)]
                 reconcile_after_scan: Mutex::new(None),
+                #[cfg(test)]
+                dispatch_after_capacity: Mutex::new(None),
             }),
         })
     }
@@ -2084,25 +2143,40 @@ impl LocalOwner {
         let now = Instant::now();
         let owned;
         {
-            let state = self.inner.lock();
+            let mut state = self.inner.lock();
             // Closed admission and an unresolved quarantine always win over a
             // replay result, even when a matching record is still retained.
-            state.admission_error()?;
-            if let Some(id) = state.quarantine() {
-                return Err(LocalError::CleanupPending(id));
+            if let Some((error, retired)) = state.replay_gate(assignment, Instant::now()) {
+                drop(state);
+                if let Some(id) = retired {
+                    let _ = self.inner.drive_release(id);
+                }
+                return Err(error);
             }
             // One bounded exact scan supplies both the replay identity and the
             // owned/foreign classification of an observed loss.
             let existing = state.find_assignment(assignment);
             owned = existing.is_some();
-            if let Some(existing) = existing
-                && state
+            if let Some(existing) = existing {
+                if state
                     .record(existing)
                     .is_some_and(|record| record.phase == Phase::Retiring)
-            {
-                // A retained retiring record is not an eligible duplicate and
-                // never receives a new generation while it is unresolved.
-                return Err(LocalError::Cancelled(existing));
+                {
+                    return Err(LocalError::Cancelled(existing));
+                }
+                let node_deadline = state.node_deadline;
+                let due = state
+                    .record_mut(existing)
+                    .and_then(|record| record.retire_if_due(node_deadline, Instant::now()));
+                if let Some(outcome) = due {
+                    drop(state);
+                    let _ = self.inner.drive_release(existing);
+                    return Err(match outcome {
+                        OperationOutcome::Deadline => LocalError::Deadline(existing),
+                        OperationOutcome::Cancelled => LocalError::Cancelled(existing),
+                        _ => unreachable!("due phase outcome"),
+                    });
+                }
             }
         }
         // A valid replay still observes fresh proof; it performs no new task,
@@ -2120,9 +2194,12 @@ impl LocalOwner {
         let policy = proof.policy;
         let incarnation = assignment.incarnation();
         let mut state = self.inner.lock();
-        state.admission_error()?;
-        if let Some(id) = state.quarantine() {
-            return Err(LocalError::CleanupPending(id));
+        if let Some((error, retired)) = state.replay_gate(assignment, Instant::now()) {
+            drop(state);
+            if let Some(id) = retired {
+                let _ = self.inner.drive_release(id);
+            }
+            return Err(error);
         }
         // The observed lease must still be fresh at the final admission
         // transition; a lease that expired after the proof observation cannot
@@ -2145,9 +2222,24 @@ impl LocalOwner {
             state.lifetime = Some(incarnation);
         }
         if let Some(existing) = state.find_assignment(assignment) {
-            let record = state.record(existing).ok_or(LocalError::UnknownOperation)?;
-            if record.phase == Phase::Retiring {
+            if state
+                .record(existing)
+                .is_some_and(|record| record.phase == Phase::Retiring)
+            {
                 return Err(LocalError::Cancelled(existing));
+            }
+            let node_deadline = state.node_deadline;
+            let due = state
+                .record_mut(existing)
+                .and_then(|record| record.retire_if_due(node_deadline, Instant::now()));
+            if let Some(outcome) = due {
+                drop(state);
+                let _ = self.inner.drive_release(existing);
+                return Err(match outcome {
+                    OperationOutcome::Deadline => LocalError::Deadline(existing),
+                    OperationOutcome::Cancelled => LocalError::Cancelled(existing),
+                    _ => unreachable!("due phase outcome"),
+                });
             }
             return Ok(AdmitOutcome::Coalesced(existing));
         }
@@ -2209,6 +2301,9 @@ impl LocalOwner {
             }
             id
         };
+        let opening_deadline = now
+            .checked_add(OPEN_DEADLINE)
+            .ok_or(LocalError::InvalidConfiguration)?;
         let proof = match self.inner.prove(id.assignment, true, now) {
             Ok(proof) => proof,
             Err(refusal) => {
@@ -2240,6 +2335,18 @@ impl LocalOwner {
                 .is_some_and(|record| record.phase == Phase::Queued)
         {
             return Err(LocalError::Stale(id));
+        }
+        // The proof may have consumed the entire opening budget. Refuse before
+        // the bounded physical-charge scan, while preserving lease-loss priority.
+        let checked_at = Instant::now();
+        if checked_at >= proof.lease_until {
+            drop(state);
+            self.inner.apply_loss(ProofLoss::Node, id.assignment);
+            return Err(LocalError::Unproven(ProofFailure::LeaseExpired));
+        }
+        if checked_at >= opening_deadline {
+            state.discard_queued(id);
+            return Err(LocalError::Deadline(id));
         }
 
         // One bounded scan of every owned physical charge, once per handle.
@@ -2287,6 +2394,8 @@ impl LocalOwner {
         if let Some(denial) = decision.denial() {
             return Err(LocalError::Capacity(denial));
         }
+        #[cfg(test)]
+        OwnerInner::run_reconcile_hook(&self.inner.dispatch_after_capacity);
         // A start requires an owned runtime before any reservation bookkeeping
         // changes; the typed refusal leaves the queued attempt untouched.
         let runtime =
@@ -2295,19 +2404,24 @@ impl LocalOwner {
         // The observed lease must still be fresh after the bounded charge scan
         // and D05-B preparation; otherwise the observed expiry is node-wide loss
         // and no task, charge or provider call is created.
-        if Instant::now() >= proof.lease_until {
+        let checked_at = Instant::now();
+        if checked_at >= proof.lease_until {
             drop(state);
             self.inner.apply_loss(ProofLoss::Node, id.assignment);
             return Err(LocalError::Unproven(ProofFailure::LeaseExpired));
         }
+        if checked_at >= opening_deadline {
+            state.discard_queued(id);
+            return Err(LocalError::Deadline(id));
+        }
         state.peak.max_with(Usage::from_node_usage(usage));
 
-        let store_deadline = (now + OPEN_DEADLINE).min(proof.lease_until);
+        let store_deadline = opening_deadline.min(proof.lease_until);
         let operation_scope = {
             let record = state.record_mut(id).ok_or(LocalError::Stale(id))?;
             record.phase = Phase::Opening;
             record.policy = policy;
-            record.opening_deadline = now + OPEN_DEADLINE;
+            record.opening_deadline = opening_deadline;
             record.deadline_reported = false;
             record.bootstrapping = role == PhysicalRole::Reader;
             record.materializing = true;
@@ -2407,9 +2521,17 @@ impl LocalOwner {
     ) -> Result<Acquisition, LocalError> {
         let observed_at = Instant::now();
         {
-            let state = self.inner.lock();
-            self.inner
-                .check_acquisition(&state, id, kind, observed_at)?;
+            let mut state = self.inner.lock();
+            if let Err((error, retired)) =
+                self.inner
+                    .check_acquisition(&mut state, id, kind, Instant::now())
+            {
+                drop(state);
+                if retired {
+                    let _ = self.inner.drive_release(id);
+                }
+                return Err(error);
+            }
         }
         let proof = match self.inner.prove(id.assignment, true, observed_at) {
             Ok(proof) => proof,
@@ -2424,9 +2546,20 @@ impl LocalOwner {
         // Sample the commitment time under the owner lock so a long lock wait
         // cannot let an already-expired lease authorize the pin or scope.
         let committed_at = Instant::now();
-        let opening_boundary = self
-            .inner
-            .check_acquisition(&state, id, kind, committed_at)?;
+        let opening_boundary =
+            match self
+                .inner
+                .check_acquisition(&mut state, id, kind, committed_at)
+            {
+                Ok(boundary) => boundary,
+                Err((error, retired)) => {
+                    drop(state);
+                    if retired {
+                        let _ = self.inner.drive_release(id);
+                    }
+                    return Err(error);
+                }
+            };
         // The observed lease must still be fresh at the exact commitment. A
         // lease that expired during proof observation and validation is an
         // observed node-wide loss, not a plain refusal.
@@ -2548,6 +2681,11 @@ impl LocalOwner {
             state.close_new(admission);
             if matches!(admission, Admission::Draining(_)) {
                 state.discard_all_queued();
+                let node_deadline = state.node_deadline;
+                let now = Instant::now();
+                for record in &mut state.records {
+                    record.retire_if_due(node_deadline, now);
+                }
             } else {
                 let mut report = ReconcileReport::default();
                 state.cancel_all(&mut report);
@@ -2560,8 +2698,8 @@ impl LocalOwner {
         for id in ids[..count].iter().flatten() {
             let _ = self.inner.drive_release(*id);
         }
-        // A drain needs the supervised timer to signal grace or opening expiry;
-        // shutdown already cancelled every owned timeline immediately.
+        // The supervised timer handles future expiry; this pass also fences
+        // boundaries already due when a repeated drain is observed.
         OwnerInner::ensure_timer(&self.inner);
         let state = self.inner.lock();
         if state.records.is_empty() && state.quarantine().is_none() {
