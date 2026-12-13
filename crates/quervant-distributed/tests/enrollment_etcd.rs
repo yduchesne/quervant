@@ -233,6 +233,72 @@ fn roster(fixture: &ClusterFixture, ids: &[u64]) -> EnrollmentRoster {
     EnrollmentRoster::new(cid(), fixture.native(), entries).expect("roster")
 }
 
+async fn start_cluster() -> ClusterFixture {
+    let fixture = ClusterFixture::start().await;
+    let _ = bootstrap_d02(&fixture).await;
+    bootstrap_control(fixture.endpoints(&fixture.pki.bootstrap))
+        .await
+        .expect("control bootstrap");
+    fixture
+}
+
+async fn live_members(
+    fixture: &ClusterFixture,
+    ids: &[u64],
+) -> (EnrollmentRoster, Coordinator, Vec<NodeAgent>) {
+    let entries = roster(fixture, ids);
+    let mut coord = Coordinator::with_enrollment(
+        fixture.endpoints(&fixture.pki.coord_a),
+        CoordinatorId::new(1).unwrap(),
+        entries.clone(),
+    )
+    .expect("D05 coordinator");
+    acquire(&mut coord).await;
+    let mut agents = Vec::new();
+    for id in ids {
+        assert_eq!(
+            coord.configure_node(profile(*id)).await.expect("configure"),
+            ChangeOutcome::Changed
+        );
+        let mut agent = NodeAgent::new_guarded(
+            fixture.endpoints(&fixture.pki.nodes[(*id - 1) as usize]),
+            node(*id),
+            advert(),
+            Incarnation::new(1).unwrap(),
+        );
+        assert!(matches!(
+            agent.tick().await.expect("guarded registration"),
+            NodeTick::Registered { incarnation } if incarnation == Incarnation::new(1).unwrap()
+        ));
+        agents.push(agent);
+    }
+    (entries, coord, agents)
+}
+
+async fn enrolled_members(
+    fixture: &ClusterFixture,
+    ids: &[u64],
+) -> (EnrollmentRoster, Coordinator, Vec<NodeAgent>) {
+    let (entries, mut coord, agents) = live_members(fixture, ids).await;
+    assert_eq!(
+        coord
+            .bootstrap_enrollment()
+            .await
+            .expect("enrolment bootstrap"),
+        ChangeOutcome::Changed
+    );
+    for id in ids {
+        assert_eq!(
+            coord
+                .enrol_node(node(*id), Incarnation::new(1).unwrap())
+                .await
+                .expect("enrol"),
+            ChangeOutcome::Changed
+        );
+    }
+    (entries, coord, agents)
+}
+
 #[tokio::test]
 #[ignore = "requires the pinned authenticated three-member etcd fixture"]
 async fn enrollment_real_etcd_durable_binding_rbac_and_denial() {
@@ -327,15 +393,22 @@ async fn enrollment_real_etcd_durable_binding_rbac_and_denial() {
             assert!(read.is_some());
         }
     }
-    // Another owner's leaf, any prefix scan and every write are denied.
+    // Every other owner's principal, leaf, node and denial key, any prefix
+    // scan and every write are denied to this node credential.
     let other_fingerprint = fixture.pki.nodes[1].fingerprint;
-    assert_eq!(
-        node_raw
-            .try_exact(&leaf_key(&other_fingerprint))
-            .await
-            .err(),
-        Some(tonic::Code::PermissionDenied)
-    );
+    for other in [
+        principal_key(&principal_for(2)),
+        leaf_key(&other_fingerprint),
+        node_key(2, 1),
+        denial_key(2, 1),
+    ] {
+        assert_eq!(
+            node_raw.try_exact(&other).await.err(),
+            Some(tonic::Code::PermissionDenied),
+            "other owner key {}",
+            String::from_utf8_lossy(&other)
+        );
+    }
     assert_eq!(
         node_raw.try_snapshot(&enrollment_prefix()).await.err(),
         Some(tonic::Code::PermissionDenied)
@@ -384,7 +457,7 @@ async fn enrollment_real_etcd_durable_binding_rbac_and_denial() {
     let mut replacement = Coordinator::with_enrollment(
         fixture.endpoints(&fixture.pki.coord_b),
         CoordinatorId::new(2).unwrap(),
-        entries,
+        entries.clone(),
     )
     .expect("replacement coordinator");
     acquire(&mut replacement).await;
@@ -452,5 +525,316 @@ async fn enrollment_real_etcd_durable_binding_rbac_and_denial() {
         &revoked,
     );
 
+    // A non-leader member restart plus a fresh Coordinator still reconstructs
+    // the exact durable binding from etcd alone and writes nothing.
+    replacement.resign().await.expect("resign before restart");
+    let raft_leader = fixture.raft_leader().await;
+    let restarted = (0..3)
+        .find(|index| fixture.member_id(*index) != Some(raft_leader))
+        .expect("a non-leader member");
+    fixture.stop_member(restarted).await;
+    fixture.restart_member(restarted).await;
+    let mut after_restart = Coordinator::with_enrollment(
+        fixture.endpoints(&fixture.pki.coord_a),
+        CoordinatorId::new(3).unwrap(),
+        entries,
+    )
+    .expect("post-restart coordinator");
+    acquire(&mut after_restart).await;
+    assert_eq!(
+        after_restart
+            .revoke_node(node(1), Incarnation::new(1).unwrap())
+            .await
+            .expect("denial replay after restart"),
+        ChangeOutcome::Unchanged
+    );
+    assert_records_equal(
+        &fixture
+            .snapshot_retry(&enrollment_prefix(), Duration::from_secs(10))
+            .await,
+        &revoked,
+    );
+
+    fixture.finish_after_restarts(1).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned authenticated three-member etcd fixture"]
+async fn enrollment_real_etcd_bootstrap_occupation_and_index_collisions() {
+    // An occupied namespace without a count is corruption, never initialization.
+    let mut occupied = start_cluster().await;
+    let (_, mut occupied_coord, _) = live_members(&occupied, &[1]).await;
+    occupied
+        .root()
+        .try_put(
+            &{
+                let mut key = enrollment_prefix();
+                key.extend_from_slice(b"foreign");
+                key
+            },
+            b"foreign",
+        )
+        .await
+        .expect("seed foreign key");
+    assert_eq!(
+        occupied_coord.bootstrap_enrollment().await.err(),
+        Some(ControlError::CorruptMetadata)
+    );
+    assert!(
+        occupied
+            .root()
+            .try_exact(&count_key())
+            .await
+            .expect("raw count")
+            .is_none()
+    );
+    occupied.finish().await;
+
+    let mut fixture = start_cluster().await;
+    let (_entries, mut coord, _agents) = live_members(&fixture, &[1, 2]).await;
+    assert_eq!(
+        coord.bootstrap_enrollment().await.expect("bootstrap"),
+        ChangeOutcome::Changed
+    );
+    assert_eq!(
+        coord.bootstrap_enrollment().await.err(),
+        Some(ControlError::AlreadyInitialized)
+    );
+    let native = fixture.native();
+    let fingerprint1 = fixture.pki.nodes[0].fingerprint;
+    let fingerprint2 = fixture.pki.nodes[1].fingerprint;
+    let count_before = fixture
+        .exact_retry(&count_key(), Duration::from_secs(10))
+        .await;
+    // A separately valid binding for another roster candidate occupying exactly
+    // one index key of the target leaves a partial reverse index: corruption.
+    for key in [
+        principal_key(&principal_for(1)),
+        leaf_key(&fingerprint1),
+        node_key(1, 1),
+    ] {
+        fixture
+            .root()
+            .try_put(
+                &key,
+                &binding_bytes(&principal_for(2), &fingerprint2, 2, 1, native),
+            )
+            .await
+            .expect("seed colliding index");
+        let before = fixture
+            .snapshot_retry(&enrollment_prefix(), Duration::from_secs(10))
+            .await;
+        assert_eq!(
+            coord
+                .enrol_node(node(1), Incarnation::new(1).unwrap())
+                .await
+                .err(),
+            Some(ControlError::CorruptMetadata),
+            "collision at {}",
+            String::from_utf8_lossy(&key)
+        );
+        assert_records_equal(
+            &fixture
+                .snapshot_retry(&enrollment_prefix(), Duration::from_secs(10))
+                .await,
+            &before,
+        );
+        assert_eq!(
+            record(
+                &fixture
+                    .snapshot_retry(&enrollment_prefix(), Duration::from_secs(10))
+                    .await,
+                &count_key()
+            ),
+            &count_before,
+            "collision never advances the count"
+        );
+        fixture
+            .root()
+            .try_delete(&key)
+            .await
+            .expect("clear collision");
+    }
+    assert_eq!(
+        coord
+            .enrol_node(node(1), Incarnation::new(1).unwrap())
+            .await
+            .expect("enrol after clearing collisions"),
+        ChangeOutcome::Changed
+    );
+    fixture.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned authenticated three-member etcd fixture"]
+async fn enrollment_real_etcd_stale_replay_drain_and_successor_epoch() {
+    let mut fixture = start_cluster().await;
+    let (_entries, mut coord, mut agents) = enrolled_members(&fixture, &[1, 2]).await;
+
+    // Leave removes current membership while retaining the exact old binding.
+    assert_eq!(agents[0].leave().await.unwrap(), ChangeOutcome::Changed);
+    let before = fixture
+        .snapshot_retry(&enrollment_prefix(), Duration::from_secs(10))
+        .await;
+    assert_eq!(
+        coord
+            .enrol_node(node(1), Incarnation::new(1).unwrap())
+            .await
+            .err(),
+        Some(ControlError::StaleAssignment)
+    );
+    assert_records_equal(
+        &fixture
+            .snapshot_retry(&enrollment_prefix(), Duration::from_secs(10))
+            .await,
+        &before,
+    );
+
+    // Draining is not enabled current admission, even with a live incarnation.
+    assert_eq!(
+        coord
+            .set_node_mode(node(2), quervant_distributed::control::NodeMode::Draining)
+            .await
+            .expect("drain"),
+        ChangeOutcome::Changed
+    );
+    let before = fixture
+        .snapshot_retry(&enrollment_prefix(), Duration::from_secs(10))
+        .await;
+    assert_eq!(
+        coord
+            .enrol_node(node(2), Incarnation::new(1).unwrap())
+            .await
+            .err(),
+        Some(ControlError::InvalidLifecycle)
+    );
+    assert_records_equal(
+        &fixture
+            .snapshot_retry(&enrollment_prefix(), Duration::from_secs(10))
+            .await,
+        &before,
+    );
+
+    // A successor incarnation makes the old exact binding historical only.
+    let mut successor = NodeAgent::new_guarded(
+        fixture.endpoints(&fixture.pki.nodes[0]),
+        node(1),
+        advert(),
+        Incarnation::new(2).unwrap(),
+    );
+    assert!(matches!(
+        successor.tick().await.expect("successor registration"),
+        NodeTick::Registered { incarnation } if incarnation == Incarnation::new(2).unwrap()
+    ));
+    let before = fixture
+        .snapshot_retry(&enrollment_prefix(), Duration::from_secs(10))
+        .await;
+    assert_eq!(
+        coord
+            .enrol_node(node(1), Incarnation::new(1).unwrap())
+            .await
+            .err(),
+        Some(ControlError::StaleAssignment)
+    );
+    assert_records_equal(
+        &fixture
+            .snapshot_retry(&enrollment_prefix(), Duration::from_secs(10))
+            .await,
+        &before,
+    );
+    fixture.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned authenticated three-member etcd fixture"]
+async fn enrollment_real_etcd_rejects_reverse_index_overwrite_and_loss() {
+    for overwrite in [true, false] {
+        let mut fixture = start_cluster().await;
+        let (_entries, mut coord, _agents) = enrolled_members(&fixture, &[1]).await;
+        let native = fixture.native();
+        let fingerprint = fixture.pki.nodes[0].fingerprint;
+        let expected = binding_bytes(&principal_for(1), &fingerprint, 1, 1, native);
+        if overwrite {
+            fixture
+                .root()
+                .try_put(&leaf_key(&fingerprint), &expected)
+                .await
+                .expect("same-byte overwrite");
+        } else {
+            fixture
+                .root()
+                .try_delete(&node_key(1, 1))
+                .await
+                .expect("remove reverse index");
+        }
+        let before = fixture
+            .snapshot_retry(&enrollment_prefix(), Duration::from_secs(10))
+            .await;
+        assert_eq!(
+            coord
+                .enrol_node(node(1), Incarnation::new(1).unwrap())
+                .await
+                .err(),
+            Some(ControlError::CorruptMetadata),
+            "overwrite={overwrite}"
+        );
+        assert_records_equal(
+            &fixture
+                .snapshot_retry(&enrollment_prefix(), Duration::from_secs(10))
+                .await,
+            &before,
+        );
+        fixture.finish().await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned authenticated three-member etcd fixture"]
+async fn enrollment_real_etcd_guarded_registration_rejects_wrong_successor() {
+    let mut fixture = start_cluster().await;
+    let (_entries, _coord, _agents) = live_members(&fixture, &[1]).await;
+    let live = fixture
+        .exact_retry(
+            b"/quervant/v1/control/nodes/0000000000000001/live".as_slice(),
+            Duration::from_secs(10),
+        )
+        .await;
+    fixture
+        .root()
+        .try_revoke_lease(live.lease)
+        .await
+        .expect("expire live lease");
+    let before = fixture
+        .exact_retry(
+            b"/quervant/v1/control/nodes/0000000000000001/epoch".as_slice(),
+            Duration::from_secs(10),
+        )
+        .await;
+    let mut wrong = NodeAgent::new_guarded(
+        fixture.endpoints(&fixture.pki.nodes[0]),
+        node(1),
+        advert(),
+        Incarnation::new(3).unwrap(),
+    );
+    assert_eq!(wrong.tick().await.err(), Some(ControlError::Conflict));
+    assert!(
+        fixture
+            .root()
+            .try_exact(b"/quervant/v1/control/nodes/0000000000000001/live")
+            .await
+            .expect("raw live")
+            .is_none(),
+        "no silent second registration"
+    );
+    assert_eq!(
+        fixture
+            .exact_retry(
+                b"/quervant/v1/control/nodes/0000000000000001/epoch".as_slice(),
+                Duration::from_secs(10),
+            )
+            .await,
+        before,
+        "the wrong expected epoch changes no durable epoch"
+    );
     fixture.finish().await;
 }

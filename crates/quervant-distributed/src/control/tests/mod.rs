@@ -440,6 +440,7 @@ enum ScriptAction {
     TxnReply(TxnReply),
     Lease(LeaseReply),
     TxnApplyThenError,
+    TxnApplyThenMutateThenError(Box<dyn Fn(&mut Model) + Send + 'static>),
     TxnApplyThenDelay(tokio::time::Instant),
     TxnApplyThenPending,
     RangeReply(RangeReply),
@@ -692,6 +693,15 @@ impl FakeBackend {
                         if !reply.succeeded {
                             panic!("apply-then-error requires a successful actual apply");
                         }
+                        return Err(KvFailure::Unavailable);
+                    }
+                    ScriptAction::TxnApplyThenMutateThenError(mutate) => {
+                        let mut model = self.model.lock().unwrap();
+                        let reply = model.txn(&spec)?;
+                        if !reply.succeeded {
+                            panic!("apply-mutate-error requires a successful actual apply");
+                        }
+                        mutate(&mut model);
                         return Err(KvFailure::Unavailable);
                     }
                     ScriptAction::TxnApplyThenDelay(at) => {
@@ -2716,3 +2726,4 @@ mod publication_g2_real;
 mod publication_i_model;
 
 mod enrollment;
+mod enrollment_real;

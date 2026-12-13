@@ -102,6 +102,34 @@ impl Snapshot {
         }
     }
 
+    /// Require the current enabled profile, exact epoch and live proof for one
+    /// roster entry. This is the single current-admission predicate shared by
+    /// new binds, exact replay and ambiguous-effect reconciliation.
+    pub(crate) fn enrollment_current(&self, entry: &EnrollmentEntry) -> ControlResult<()> {
+        let profile = self
+            .state
+            .profile(entry.node())
+            .ok_or(ControlError::NotFound)?;
+        if profile.mode != NodeMode::Enabled {
+            return Err(ControlError::InvalidLifecycle);
+        }
+        let observation = self
+            .nodes
+            .get(&entry.node())
+            .ok_or(ControlError::StaleAssignment)?;
+        if observation.epoch.map(|record| record.incarnation) != Some(entry.incarnation()) {
+            return Err(ControlError::StaleAssignment);
+        }
+        let live = observation
+            .live
+            .as_ref()
+            .ok_or(ControlError::StaleAssignment)?;
+        if live.incarnation != entry.incarnation() {
+            return Err(ControlError::StaleAssignment);
+        }
+        Ok(())
+    }
+
     /// Exact active-enabled candidate eligibility for a role on a node.
     pub(crate) fn eligible(&self, node: NodeId, role_is_writer: bool) -> bool {
         let Some(profile) = self.state.profile(node) else {
@@ -1300,8 +1328,8 @@ impl EnrollmentObservation {
     }
 
     /// Verify one complete, atomically created and unleased binding for `entry`,
-    /// with a valid canonical counter and no denial. Historical bindings remain
-    /// readable through this read-only check.
+    /// with a valid canonical counter. A present denial must also be the exact
+    /// canonical unleased record for that binding before `Revoked` is returned.
     pub(crate) fn complete_binding(
         &self,
         cluster: &[u8; 16],
@@ -1309,7 +1337,7 @@ impl EnrollmentObservation {
         entry: &EnrollmentEntry,
     ) -> ControlResult<BindingRecord> {
         let record = self.binding_ignoring_denial(cluster, native, entry)?;
-        if self.denial.is_some() {
+        if self.validate_denial(cluster, native, &record)? {
             return Err(ControlError::Revoked);
         }
         Ok(record)
@@ -1317,6 +1345,11 @@ impl EnrollmentObservation {
 
     /// Verify the complete binding indexes and counter without interpreting the
     /// denial record. Used only by exact-replay confirmation after revocation.
+    ///
+    /// The three indexes must be identical, unleased, created in one atomic
+    /// revision and immutable thereafter (`version == 1`,
+    /// `mod_revision == create_revision`). The counter must be canonical and
+    /// counted exactly once per binding.
     pub(crate) fn binding_ignoring_denial(
         &self,
         cluster: &[u8; 16],
@@ -1334,7 +1367,11 @@ impl EnrollmentObservation {
         let mut first: Option<&KvPair> = None;
         for pair in self.pair_values() {
             let pair = pair.ok_or(ControlError::NotFound)?;
-            if pair.lease != 0 {
+            if pair.lease != 0
+                || pair.create_revision <= 0
+                || pair.version != 1
+                || pair.mod_revision != pair.create_revision
+            {
                 return Err(ControlError::CorruptMetadata);
             }
             match first {
@@ -1374,6 +1411,35 @@ impl EnrollmentObservation {
             return Err(ControlError::CorruptMetadata);
         }
         Ok(record)
+    }
+
+    /// Validate a present denial as the exact canonical immutable record for
+    /// `record`. Returns `false` only when no denial exists.
+    fn validate_denial(
+        &self,
+        cluster: &[u8; 16],
+        native: u64,
+        record: &BindingRecord,
+    ) -> ControlResult<bool> {
+        let Some(denial) = &self.denial else {
+            return Ok(false);
+        };
+        if denial.key != denial_key(cluster, record.node, record.incarnation)
+            || denial.lease != 0
+            || denial.create_revision <= 0
+            || denial.version != 1
+            || denial.mod_revision != denial.create_revision
+        {
+            return Err(ControlError::CorruptMetadata);
+        }
+        let decoded = decode_denial(&denial.value, cluster, native)?;
+        if decoded != *record {
+            return Err(ControlError::Conflict);
+        }
+        if denial.value != encode_denial(cluster, native, record)? {
+            return Err(ControlError::CorruptMetadata);
+        }
+        Ok(true)
     }
 }
 
@@ -1497,16 +1563,25 @@ impl<B: ControlBackend> Store<B> {
         let native = self.native;
         let revision = snapshot.revision;
         let observed = self.observe_enrollment(deadline, revision, entry).await?;
-        if let Some(denial) = &observed.denial {
-            let record = decode_denial(&denial.value, &cluster, native)?;
-            if record.principal == entry.principal_bytes()
-                && record.fingerprint == *entry.fingerprint()
-                && record.node == entry.node()
-                && record.incarnation == entry.incarnation()
-            {
-                return Err(ControlError::Revoked);
+        if observed.denial.is_some() {
+            let record = observed
+                .binding_ignoring_denial(&cluster, native, entry)
+                .map_err(|error| match error {
+                    ControlError::NotFound => ControlError::CorruptMetadata,
+                    other => other,
+                })?;
+            observed.validate_denial(&cluster, native, &record)?;
+            return Err(ControlError::Revoked);
+        }
+        match observed.pair_values() {
+            [Some(_), Some(_), Some(_)] => {
+                let record = observed.complete_binding(&cluster, native, entry)?;
+                snapshot.enrollment_current(entry)?;
+                return Ok((record, false));
             }
-            return Err(ControlError::Conflict);
+            [None, None, None] => {}
+            // A missing or partial reverse index is corruption, never a rebind.
+            _ => return Err(ControlError::CorruptMetadata),
         }
         let count_pair = observed
             .count
@@ -1516,40 +1591,14 @@ impl<B: ControlBackend> Store<B> {
         if u64::try_from(count_pair.version).ok() != Some(u64::from(count) + 1) {
             return Err(ControlError::CorruptMetadata);
         }
-        match observed.pair_values() {
-            [Some(_), Some(_), Some(_)] => {
-                return observed
-                    .complete_binding(&cluster, native, entry)
-                    .map(|record| (record, false));
-            }
-            [None, None, None] => {}
-            // A missing or partial reverse index is corruption, never a rebind.
-            _ => return Err(ControlError::CorruptMetadata),
-        }
+        snapshot.enrollment_current(entry)?;
         if count >= MAX_ENROLMENTS {
             return Err(ControlError::LimitExceeded);
-        }
-        let profile = snapshot
-            .state
-            .profile(entry.node())
-            .ok_or(ControlError::NotFound)?;
-        if profile.mode != NodeMode::Enabled {
-            return Err(ControlError::InvalidLifecycle);
         }
         let observation = snapshot
             .nodes
             .get(&entry.node())
             .ok_or(ControlError::StaleAssignment)?;
-        if observation.epoch.map(|record| record.incarnation) != Some(entry.incarnation()) {
-            return Err(ControlError::StaleAssignment);
-        }
-        let live = observation
-            .live
-            .as_ref()
-            .ok_or(ControlError::StaleAssignment)?;
-        if live.incarnation != entry.incarnation() {
-            return Err(ControlError::StaleAssignment);
-        }
         let epoch_pair = observation
             .epoch_pair
             .as_ref()
@@ -1652,37 +1701,18 @@ impl<B: ControlBackend> Store<B> {
         let native = self.native;
         let revision = snapshot.revision;
         let observed = self.observe_enrollment(deadline, revision, entry).await?;
+        let record = observed.binding_ignoring_denial(&cluster, native, entry)?;
+        if observed.validate_denial(&cluster, native, &record)? {
+            return Ok(false);
+        }
         let count_pair = observed
             .count
             .as_ref()
             .ok_or(ControlError::NotInitialized)?;
-        let count = decode_count(&count_pair.value, &cluster, native)?;
-        if u64::try_from(count_pair.version).ok() != Some(u64::from(count) + 1) {
-            return Err(ControlError::CorruptMetadata);
-        }
         let [Some(principal), Some(leaf), Some(node)] = observed.pair_values() else {
-            return Err(ControlError::NotFound);
-        };
-        if principal.value != leaf.value || principal.value != node.value {
             return Err(ControlError::CorruptMetadata);
-        }
-        let record = decode_binding(&principal.value, &cluster, native)?;
-        if record.principal != entry.principal_bytes()
-            || record.fingerprint != *entry.fingerprint()
-            || record.node != entry.node()
-            || record.incarnation != entry.incarnation()
-        {
-            return Err(ControlError::Conflict);
-        }
+        };
         let denial = encode_denial(&cluster, native, &record)?;
-        if let Some(existing) = &observed.denial {
-            if existing.value == denial
-                && decode_denial(&existing.value, &cluster, native)? == record
-            {
-                return Ok(false);
-            }
-            return Err(ControlError::Conflict);
-        }
         let pkey = principal_key(&cluster, &record.principal)?;
         let lkey = leaf_key(&cluster, &record.fingerprint);
         let nkey = node_key(&cluster, record.node, record.incarnation);
@@ -1798,14 +1828,7 @@ impl<B: ControlBackend> Store<B> {
             .observe_enrollment(deadline, snapshot.revision, entry)
             .await?;
         let record = observed.binding_ignoring_denial(&cluster, native, entry)?;
-        let Some(denial) = &observed.denial else {
-            return Ok(false);
-        };
-        if denial.key != denial_key(&cluster, record.node, record.incarnation) {
-            return Ok(false);
-        }
-        Ok(decode_denial(&denial.value, &cluster, native)? == record
-            && denial.value == encode_denial(&cluster, native, &record)?)
+        observed.validate_denial(&cluster, native, &record)
     }
 }
 

@@ -1110,13 +1110,22 @@ async fn t9_desired_write_rejects_a_denial_appended_between_anchor_and_commit() 
     }
     let state_before = pair(&base.model.lock().unwrap(), b"/quervant/v1/control/state").unwrap();
     let denial = key_denial(1, 1);
+    let denial_value = {
+        let mut body = vec![u8::try_from(principal().len()).unwrap()];
+        body.extend_from_slice(principal().as_bytes());
+        body.extend_from_slice(&fingerprint());
+        body.extend_from_slice(&1u64.to_be_bytes());
+        body.extend_from_slice(&1u64.to_be_bytes());
+        body.push(4);
+        qenr(3, &body)
+    };
     let script = base.connector.script();
     let injected = denial.clone();
     script.push(
         ScriptInvocation::AnyTxn,
         ScriptAction::BeforeTxn(Box::new(move |model| {
             let at = model.revision + 1;
-            model.put_at(at, injected.clone(), vec![9], 0);
+            model.put_at(at, injected.clone(), denial_value.clone(), 0);
         })),
     );
     assert_eq!(
@@ -1422,4 +1431,452 @@ fn d05_coordinator_rejects_a_foreign_logical_or_native_roster() {
         .err(),
         Some(ControlError::WrongCluster)
     );
+}
+
+// ===========================================================================
+// F1 — historical bindings are never current replay admission.
+// ===========================================================================
+
+#[tokio::test]
+async fn f1_stale_replay_after_leave_drain_or_successor_epoch_writes_nothing() {
+    // Node leave removes current membership but retains the durable binding.
+    let mut left = enrolled_base().await;
+    assert_eq!(left.nodes[0].leave().await.unwrap(), ChangeOutcome::Changed);
+    let before = model_image(&left.model.lock().unwrap());
+    let txns = enrolment_txns(&left.connector);
+    assert_eq!(
+        left.coord
+            .enrol_node(NodeId::new(1).unwrap(), Incarnation::new(1).unwrap())
+            .await
+            .err(),
+        Some(ControlError::StaleAssignment)
+    );
+    assert_eq!(enrolment_txns(&left.connector), txns, "no replay write");
+    assert_eq!(model_image(&left.model.lock().unwrap()), before);
+    // Read-only historical lookup still resolves the old exact binding.
+    assert_eq!(
+        left.coord
+            .lookup_enrollment(NodeId::new(1).unwrap(), Incarnation::new(1).unwrap())
+            .await
+            .unwrap()
+            .node,
+        NodeId::new(1).unwrap()
+    );
+    // An already authenticated D01 peer gets no fresh current caller.
+    let registry = d01(principal(), fingerprint(), ServiceRole::SearchNode);
+    let peer = registry.authenticate_leaf(leaf()).unwrap();
+    assert_eq!(
+        left.coord.issue_node_caller(&peer).await.err(),
+        Some(ControlError::PermissionDenied)
+    );
+
+    // Draining is not enabled current admission, even with the live proof.
+    let mut draining = enrolled_base().await;
+    assert_eq!(
+        draining
+            .coord
+            .set_node_mode(NodeId::new(1).unwrap(), NodeMode::Draining)
+            .await
+            .unwrap(),
+        ChangeOutcome::Changed
+    );
+    let before = model_image(&draining.model.lock().unwrap());
+    let txns = enrolment_txns(&draining.connector);
+    assert_eq!(
+        draining
+            .coord
+            .enrol_node(NodeId::new(1).unwrap(), Incarnation::new(1).unwrap())
+            .await
+            .err(),
+        Some(ControlError::InvalidLifecycle)
+    );
+    assert_eq!(enrolment_txns(&draining.connector), txns);
+    assert_eq!(model_image(&draining.model.lock().unwrap()), before);
+
+    // A successor incarnation makes the old exact binding historical.
+    let mut successor = enrolled_base().await;
+    assert_eq!(
+        successor.nodes[0].leave().await.unwrap(),
+        ChangeOutcome::Changed
+    );
+    assert!(matches!(
+        successor.nodes[0].tick().await.unwrap(),
+        NodeTick::Registered { incarnation } if incarnation == Incarnation::new(2).unwrap()
+    ));
+    let before = model_image(&successor.model.lock().unwrap());
+    let txns = enrolment_txns(&successor.connector);
+    assert_eq!(
+        successor
+            .coord
+            .enrol_node(NodeId::new(1).unwrap(), Incarnation::new(1).unwrap())
+            .await
+            .err(),
+        Some(ControlError::StaleAssignment)
+    );
+    assert_eq!(enrolment_txns(&successor.connector), txns);
+    assert_eq!(model_image(&successor.model.lock().unwrap()), before);
+}
+
+#[tokio::test]
+async fn f1_capacity_replay_with_history_remains_read_only() {
+    let mut base = enrolled_base().await;
+    {
+        let mut model = base.model.lock().unwrap();
+        for index in 0..1024u64 {
+            let principal = format!("history-{index}");
+            let mut fingerprint = [0u8; 32];
+            fingerprint[0] = u8::try_from(index % 251 + 1).unwrap();
+            fingerprint[1] = u8::try_from(index / 251 + 1).unwrap();
+            let value = binding_bytes(principal.as_bytes(), &fingerprint, index + 1000, 1);
+            let at = model.revision + 1;
+            model.put_at(at, key_principal(principal.as_bytes()), value, 0);
+        }
+    }
+    seed_capacity(&base, 65_536, 65_537);
+    let before = model_image(&base.model.lock().unwrap());
+    let reads = enrolment_exact_reads(&base.connector);
+    let scans = enrolment_prefix_reads(&base.connector);
+    let txns = enrolment_txns(&base.connector);
+    assert_eq!(
+        base.coord
+            .enrol_node(NodeId::new(1).unwrap(), Incarnation::new(1).unwrap())
+            .await
+            .unwrap(),
+        ChangeOutcome::Unchanged
+    );
+    assert_eq!(enrolment_exact_reads(&base.connector) - reads, 5);
+    assert_eq!(enrolment_prefix_reads(&base.connector) - scans, 0);
+    assert_eq!(enrolment_txns(&base.connector), txns);
+    assert_eq!(model_image(&base.model.lock().unwrap()), before);
+}
+
+#[tokio::test]
+async fn f1_applied_but_lost_bind_with_lost_membership_is_not_success() {
+    let mut base = build_base(vec![entry(1, 1)], &[1]).await;
+    assert_eq!(
+        base.coord.bootstrap_enrollment().await.unwrap(),
+        ChangeOutcome::Changed
+    );
+    let lease = {
+        let model = base.model.lock().unwrap();
+        pair(&model, b"/quervant/v1/control/nodes/0000000000000001/live")
+            .expect("live")
+            .lease
+    };
+    let txns = enrolment_txns(&base.connector);
+    let script = base.connector.script();
+    script.push(
+        ScriptInvocation::AnyEnrollmentTxn,
+        ScriptAction::TxnApplyThenMutateThenError(Box::new(move |model| {
+            model.expire(lease);
+        })),
+    );
+    assert_eq!(
+        base.coord
+            .enrol_node(NodeId::new(1).unwrap(), Incarnation::new(1).unwrap())
+            .await
+            .err(),
+        Some(ControlError::StaleAssignment),
+        "the durable effect exists but current membership proof is gone"
+    );
+    assert_eq!(enrolment_txns(&base.connector) - txns, 1, "no resubmit");
+    let model = base.model.lock().unwrap();
+    assert_eq!(pair(&model, &key_count()).unwrap().value, count_bytes(1));
+    for key in [
+        key_principal(principal().as_bytes()),
+        key_leaf(&fingerprint()),
+        key_node(1, 1),
+    ] {
+        assert!(
+            pair(&model, &key).is_some(),
+            "the exact bind effect remains"
+        );
+    }
+}
+
+// ===========================================================================
+// F2 — denial and replay only accept complete immutable index metadata.
+// ===========================================================================
+
+fn reseed_at_new_creation(model: &mut Model, key: &[u8], value: Vec<u8>, offset: i64) {
+    let at = model.revision + offset;
+    model.delete_at(at, key);
+    model.put_at(at + 1, key.to_vec(), value, 0);
+}
+
+#[tokio::test]
+async fn f2_denial_rejects_non_atomic_same_byte_or_mutated_index_metadata() {
+    let binding = binding_bytes(principal().as_bytes(), &fingerprint(), 1, 1);
+    let denial = {
+        let mut body = vec![u8::try_from(principal().len()).unwrap()];
+        body.extend_from_slice(principal().as_bytes());
+        body.extend_from_slice(&fingerprint());
+        body.extend_from_slice(&1u64.to_be_bytes());
+        body.extend_from_slice(&1u64.to_be_bytes());
+        body.push(4);
+        qenr(3, &body)
+    };
+
+    for case in 0..3 {
+        let mut base = enrolled_base().await;
+        assert_eq!(base.nodes[0].leave().await.unwrap(), ChangeOutcome::Changed);
+        {
+            let mut model = base.model.lock().unwrap();
+            match case {
+                // A deleted/recreated index has a later creation revision.
+                0 => reseed_at_new_creation(
+                    &mut model,
+                    &key_leaf(&fingerprint()),
+                    binding.clone(),
+                    1,
+                ),
+                // A same-byte overwrite is version two, not create-once.
+                1 => {
+                    let at = model.revision + 1;
+                    model.put_at(at, key_leaf(&fingerprint()), binding.clone(), 0);
+                }
+                // A mutated denial record is not the canonical denial.
+                _ => {
+                    let at = model.revision + 1;
+                    model.put_at(at, key_denial(1, 1), vec![9, 9, 9], 0);
+                }
+            }
+        }
+        let before = model_image(&base.model.lock().unwrap());
+        let txns = enrolment_txns(&base.connector);
+        assert_eq!(
+            base.coord
+                .revoke_node(NodeId::new(1).unwrap(), Incarnation::new(1).unwrap())
+                .await
+                .err(),
+            Some(ControlError::CorruptMetadata),
+            "case {case} must reject before a denial write"
+        );
+        assert_eq!(enrolment_txns(&base.connector), txns, "no denial write");
+        assert_eq!(model_image(&base.model.lock().unwrap()), before);
+        if case < 2 {
+            assert!(
+                pair(&base.model.lock().unwrap(), &key_denial(1, 1)).is_none(),
+                "no denial appeared for index corruption"
+            );
+        }
+    }
+
+    // Positive control: the same denial is appended after membership loss and
+    // its exact replay writes nothing while retaining the canonical bytes.
+    let mut base = enrolled_base().await;
+    assert_eq!(base.nodes[0].leave().await.unwrap(), ChangeOutcome::Changed);
+    assert_eq!(
+        base.coord
+            .revoke_node(NodeId::new(1).unwrap(), Incarnation::new(1).unwrap())
+            .await
+            .unwrap(),
+        ChangeOutcome::Changed
+    );
+    let record = pair(&base.model.lock().unwrap(), &key_denial(1, 1)).unwrap();
+    assert_eq!(record.value, denial);
+    let before = model_image(&base.model.lock().unwrap());
+    assert_eq!(
+        base.coord
+            .revoke_node(NodeId::new(1).unwrap(), Incarnation::new(1).unwrap())
+            .await
+            .unwrap(),
+        ChangeOutcome::Unchanged
+    );
+    assert_eq!(model_image(&base.model.lock().unwrap()), before);
+}
+
+#[tokio::test]
+async fn f2_bind_replay_rejects_non_atomic_or_overwritten_indexes() {
+    let binding = binding_bytes(principal().as_bytes(), &fingerprint(), 1, 1);
+    for case in 0..2 {
+        let mut base = enrolled_base().await;
+        {
+            let mut model = base.model.lock().unwrap();
+            match case {
+                0 => reseed_at_new_creation(
+                    &mut model,
+                    &key_principal(principal().as_bytes()),
+                    binding.clone(),
+                    1,
+                ),
+                _ => {
+                    let at = model.revision + 1;
+                    model.put_at(at, key_node(1, 1), binding.clone(), 0);
+                }
+            }
+        }
+        let before = model_image(&base.model.lock().unwrap());
+        let txns = enrolment_txns(&base.connector);
+        assert_eq!(
+            base.coord
+                .enrol_node(NodeId::new(1).unwrap(), Incarnation::new(1).unwrap())
+                .await
+                .err(),
+            Some(ControlError::CorruptMetadata),
+            "case {case} must reject replay"
+        );
+        assert_eq!(enrolment_txns(&base.connector), txns, "no replay write");
+        assert_eq!(model_image(&base.model.lock().unwrap()), before);
+    }
+}
+
+#[tokio::test]
+async fn f2_revocation_conflicting_denial_is_not_unchanged() {
+    let mut base = enrolled_base().await;
+    assert_eq!(base.nodes[0].leave().await.unwrap(), ChangeOutcome::Changed);
+    // Seed a canonical denial for a different binding at this node's denial key.
+    let other = {
+        let mut body = vec![u8::try_from(principal().len()).unwrap()];
+        body.extend_from_slice(principal().as_bytes());
+        body.extend_from_slice(&[0x55; 32]);
+        body.extend_from_slice(&1u64.to_be_bytes());
+        body.extend_from_slice(&1u64.to_be_bytes());
+        body.push(4);
+        qenr(3, &body)
+    };
+    {
+        let mut model = base.model.lock().unwrap();
+        let at = model.revision + 1;
+        model.put_at(at, key_denial(1, 1), other, 0);
+    }
+    let before = model_image(&base.model.lock().unwrap());
+    let txns = enrolment_txns(&base.connector);
+    assert_eq!(
+        base.coord
+            .revoke_node(NodeId::new(1).unwrap(), Incarnation::new(1).unwrap())
+            .await
+            .err(),
+        Some(ControlError::Conflict)
+    );
+    assert_eq!(enrolment_txns(&base.connector), txns);
+    assert_eq!(model_image(&base.model.lock().unwrap()), before);
+}
+
+// ===========================================================================
+// F3 — the real D05 allocation transaction rejects a denial race.
+// ===========================================================================
+
+#[tokio::test]
+async fn f3_actual_allocation_rejects_canonical_denial_at_the_grant_commit_boundary() {
+    let mut fixture = super::allocation::Fixture::d05_ready(1, vec![entry(1, 1)]).await;
+    let shard = fixture.shard(0);
+    let grant = crate::catalog::store::grant_key(shard);
+    let count = key_count();
+    let denial = key_denial(1, 1);
+    let denial_bytes = {
+        let mut body = vec![u8::try_from(principal().len()).unwrap()];
+        body.extend_from_slice(principal().as_bytes());
+        body.extend_from_slice(&fingerprint());
+        body.extend_from_slice(&1u64.to_be_bytes());
+        body.extend_from_slice(&1u64.to_be_bytes());
+        body.push(4);
+        qenr(3, &body)
+    };
+
+    let grant_before = pair(&fixture.model.lock().unwrap(), &grant).expect("grant allocation");
+    let count_before = pair(&fixture.model.lock().unwrap(), &count).expect("count");
+    let txns = fixture.connector.grant_txn_calls();
+    let script = fixture.connector.script();
+    let injected = denial.clone();
+    let injected_bytes = denial_bytes.clone();
+    script.push(
+        ScriptInvocation::AnyGrantTxn,
+        ScriptAction::BeforeTxn(Box::new(move |model| {
+            let at = model.revision + 1;
+            model.put_at(at, injected.clone(), injected_bytes.clone(), 0);
+        })),
+    );
+    assert_eq!(
+        fixture.allocate(0).await.unwrap_err(),
+        ControlError::Conflict,
+        "the denial-absence compare must reject the allocation"
+    );
+    assert_eq!(
+        fixture.connector.grant_txn_calls(),
+        txns + 1,
+        "exactly the real allocation transaction was submitted"
+    );
+    let (spec, _, _, _) = fixture
+        .connector
+        .race_witness()
+        .expect("grant race witness");
+    assert!(
+        spec.compares.iter().any(|compare| matches!(
+            compare,
+            ControlCompare::VersionEq(key, 0) if key == &denial
+        )),
+        "the rejecting guard is the canonical denial absence compare: {:?}",
+        spec.compares
+    );
+    {
+        let model = fixture.model.lock().unwrap();
+        assert_eq!(
+            pair(&model, &grant),
+            Some(grant_before),
+            "grant/high-water bytes and MVCC metadata are unchanged"
+        );
+        assert_eq!(
+            pair(&model, &count),
+            Some(count_before.clone()),
+            "the QENR count is unchanged"
+        );
+        assert_eq!(
+            pair(&model, &denial).expect("injected denial").value,
+            denial_bytes,
+            "only the independent canonical denial was added"
+        );
+    }
+
+    // Positive control on an otherwise identical fresh fixture: the same
+    // eligible allocation succeeds without a denial.
+    let mut clean = super::allocation::Fixture::d05_ready(1, vec![entry(1, 1)]).await;
+    let clean_shard = clean.shard(0);
+    let clean_count = pair(&clean.model.lock().unwrap(), &key_count()).expect("count");
+    let grant = clean.allocate(0).await.expect("no-denial allocation");
+    assert_eq!(grant.epoch().get(), 1);
+    let granted = pair(
+        &clean.model.lock().unwrap(),
+        &crate::catalog::store::grant_key(clean_shard),
+    )
+    .expect("new grant");
+    assert_eq!(
+        pair(&clean.model.lock().unwrap(), &key_count()),
+        Some(clean_count.clone()),
+        "grant never writes the count"
+    );
+
+    // A denied grant replay is not admission and submits no new grant.
+    assert_eq!(
+        clean
+            .coord
+            .revoke_node(NodeId::new(1).unwrap(), Incarnation::new(1).unwrap())
+            .await
+            .unwrap(),
+        ChangeOutcome::Changed
+    );
+    let txns = clean.connector.grant_txn_calls();
+    assert_eq!(
+        clean.allocate(0).await.unwrap_err(),
+        ControlError::Revoked,
+        "the historical grant cannot replay after revocation"
+    );
+    assert_eq!(
+        clean.connector.grant_txn_calls(),
+        txns,
+        "no grant transaction after denial"
+    );
+    {
+        let model = clean.model.lock().unwrap();
+        assert_eq!(
+            pair(&model, &crate::catalog::store::grant_key(clean_shard)),
+            Some(granted),
+            "the granted record is retained byte-for-byte"
+        );
+        assert_eq!(
+            pair(&model, &key_count()),
+            Some(clean_count),
+            "the count is retained"
+        );
+    }
 }

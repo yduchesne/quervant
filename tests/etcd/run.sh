@@ -87,8 +87,9 @@ main() {
   cargo test --locked -p quervant-distributed --test grant_etcd \
     -- --ignored --test-threads=1
 
-  # D05: fail-closed discovery of every ignored enrolment_real_* case before
-  # serial execution. A missing/zero discovery result is a hard failure.
+  # D05: fail-closed discovery of every ignored enrolment_real_* case in both
+  # the integration target and the in-crate real fault target before serial
+  # execution. Either missing/zero discovery result is a hard failure.
   echo "== Discover D05 enrolment integration cases =="
   local enrollment_listing enrollment_cases case_name
   enrollment_listing="$(cargo test --locked -p quervant-distributed \
@@ -100,6 +101,17 @@ main() {
     || { echo "run.sh: no ignored enrollment_real_* case discovered" >&2; return 1; }
   printf '%s\n' "$enrollment_cases"
 
+  echo "== Discover D05 in-crate real fault cases =="
+  local lib_listing lib_cases
+  lib_listing="$(cargo test --locked -p quervant-distributed \
+    --lib -- --list --ignored)" \
+    || { echo "run.sh: in-crate enrolment case discovery failed" >&2; return 1; }
+  lib_cases="$(printf '%s\n' "$lib_listing" \
+    | sed -n 's/.*\(enrollment_real_[A-Za-z0-9_]*\): test$/\1/p')"
+  [ -n "$lib_cases" ] \
+    || { echo "run.sh: no ignored in-crate enrollment_real_* case discovered" >&2; return 1; }
+  printf '%s\n' "$lib_cases"
+
   if [ "$mode" = smoke ]; then
     case_name=enrollment_real_etcd_durable_binding_rbac_and_denial
     printf '%s\n' "$enrollment_cases" | grep -qx "$case_name" \
@@ -107,6 +119,12 @@ main() {
     echo "== D05 enrolment smoke: $case_name =="
     cargo test --locked -p quervant-distributed --test enrollment_etcd \
       "$case_name" -- --ignored --exact --test-threads=1
+    case_name=enrollment_real_lost_acknowledgment_fenced_conflicts_and_no_resubmit
+    printf '%s\n' "$lib_cases" | grep -qx "$case_name" \
+      || { echo "run.sh: in-crate smoke case not discovered" >&2; return 1; }
+    echo "== D05 enrolment fault smoke: $case_name =="
+    cargo test --locked -p quervant-distributed --lib \
+      "control::tests::enrollment_real::$case_name" -- --ignored --exact --test-threads=1
     return 0
   fi
 
@@ -116,6 +134,13 @@ main() {
     cargo test --locked -p quervant-distributed --test enrollment_etcd \
       "$case_name" -- --ignored --exact --test-threads=1
   done <<< "$enrollment_cases"
+
+  echo "== Real etcd D05 in-crate enrolment fault tests =="
+  while IFS= read -r case_name; do
+    [ -n "$case_name" ] || continue
+    cargo test --locked -p quervant-distributed --lib \
+      "control::tests::enrollment_real::$case_name" -- --ignored --exact --test-threads=1
+  done <<< "$lib_cases"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

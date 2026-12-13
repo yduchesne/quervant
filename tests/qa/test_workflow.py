@@ -1220,20 +1220,176 @@ class StandardWorkflowContractTests(unittest.TestCase):
 
     def test_d05_enrollment_runner_discovery_and_smoke(self) -> None:
         runner = (ROOT / "tests" / "etcd" / "run.sh").read_text(encoding="utf-8")
-        # Fail-closed discovery happens before any enrolment case executes.
-        discovery = runner.index("--list --ignored")
+        # Fail-closed discovery of both the integration target and the in-crate
+        # real fault target happens before any enrolment case executes.
+        discovery = runner.index("--test enrollment_etcd -- --list --ignored")
+        lib_discovery = runner.index("--lib -- --list --ignored")
         execute = runner.index("--test enrollment_etcd \\\n      \"$case_name\"")
+        lib_execute = runner.index("--lib \\\n      \"control::tests::enrollment_real::$case_name\"")
         self.assertLess(discovery, execute, "discovery precedes serial execution")
+        self.assertLess(lib_discovery, lib_execute, "in-crate discovery precedes execution")
         self.assertIn("enrollment_real_", runner)
         self.assertIn("no ignored enrollment_real_* case discovered", runner)
+        self.assertIn("no ignored in-crate enrollment_real_* case discovered", runner)
         self.assertIn("--enrollment-smoke", runner)
         self.assertIn("smoke case not discovered", runner)
+        self.assertIn("in-crate smoke case not discovered", runner)
         self.assertIn("grep -qx \"$case_name\"", runner)
         self.assertIn('for case_name', runner.replace("IFS= read -r case_name", "for case_name"))
         # The no-argument path remains authoritative and takes no other mode.
         self.assertIn("usage: run.sh [--enrollment-smoke]", runner)
         self.assertNotIn("--skip", runner)
         self.assertNotIn("continue-on-error", runner)
+        source = (
+            ROOT / "crates" / "quervant-distributed" / "src" / "control" / "tests"
+            / "enrollment_real.rs"
+        ).read_text(encoding="utf-8")
+        self.assertIn(
+            "enrollment_real_lost_acknowledgment_fenced_conflicts_and_no_resubmit",
+            source,
+        )
+
+    def test_d05_enrollment_runner_stub_discovery_selection_and_failures(self) -> None:
+        runner = ROOT / "tests" / "etcd" / "run.sh"
+        integration_names = (
+            "enrollment_real_etcd_durable_binding_rbac_and_denial",
+            "enrollment_real_negative_control",
+        )
+        lib_name = "enrollment_real_lost_acknowledgment_fenced_conflicts_and_no_resubmit"
+        with tempfile.TemporaryDirectory() as scratch:
+            scratch_path = Path(scratch)
+            bin_dir = scratch_path / "bin"
+            bin_dir.mkdir()
+            log = scratch_path / "cargo.log"
+
+            def stub(name: str, body: str) -> None:
+                path = bin_dir / name
+                path.write_text("#!/usr/bin/env bash\nset -euo pipefail\n" + body, encoding="utf-8")
+                path.chmod(0o755)
+
+            stub("rustc", 'if [[ "${1:-}" == "-vV" ]]; then echo "host: x86_64-unknown-linux-gnu"; '
+                 'else echo "rustc 1.98.1 (stub)"; fi\n')
+            stub("cargo", r'''
+printf '%s\n' "$*" >> "$QA_CARGO_LOG"
+if [[ "${1:-}" == "--version" ]]; then echo "cargo 1.98.1 (stub)"; exit 0; fi
+if [[ "${1:-}" == "fetch" ]]; then exit 0; fi
+if [[ "$*" == *" --list --ignored"* ]]; then
+  if [[ "$*" == *" --test enrollment_etcd"* ]]; then
+    if [[ "${QA_LIST_MISSING_INT:-0}" != 1 ]]; then
+      printf '%s\n' "enrollment_real_etcd_durable_binding_rbac_and_denial: test"
+      printf '%s\n' "enrollment_real_negative_control: test"
+    fi
+  elif [[ "$*" == *" --lib "* ]]; then
+    if [[ "${QA_LIST_MISSING_LIB:-0}" != 1 ]]; then
+      printf '%s\n' "control::tests::enrollment_real::enrollment_real_lost_acknowledgment_fenced_conflicts_and_no_resubmit: test"
+    fi
+  fi
+  exit 0
+fi
+if [[ "${QA_FAIL_RUN:-0}" == 1 ]]; then exit 42; fi
+exit 0
+''')
+            stub("python3", 'printf "%s\\n" "$QA_PROTOC_STUB"\n')
+            stub("protoc", 'echo "libprotoc 31.1"\n')
+            stub("curl", r'''
+out=""
+while [[ $# -gt 0 ]]; do
+  if [[ "$1" == "--output" ]]; then out="$2"; shift 2; continue; fi
+  shift
+done
+printf 'archive' > "$out"
+''')
+            stub("sha256sum", 'exit 0\n')
+            stub("stat", r'''
+if [[ "$*" == *"-c %s"* ]]; then echo 25282039; else /usr/bin/stat "$@"; fi
+''')
+            stub("tar", r'''
+dest=""
+while [[ $# -gt 0 ]]; do
+  if [[ "$1" == "-C" ]]; then dest="$2"; shift 2; continue; fi
+  shift
+done
+dir="$dest/etcd-v3.6.17-linux-amd64"
+mkdir -p "$dir"
+printf '#!/usr/bin/env bash\nif [[ "${1:-}" == "--version" ]]; then echo "etcd Version: 3.6.17"; fi\n' > "$dir/etcd"
+printf '#!/usr/bin/env bash\nif [[ "${1:-}" == "version" ]]; then echo "etcdctl version: 3.6.17"; fi\n' > "$dir/etcdctl"
+chmod +x "$dir/etcd" "$dir/etcdctl"
+''')
+            env = os.environ.copy()
+            env.pop("PROTOC", None)
+            env.update({
+                "PATH": f"{bin_dir}{os.pathsep}{env.get('PATH', '')}",
+                "QA_CARGO_LOG": str(log),
+                "QA_PROTOC_STUB": str(bin_dir / "protoc"),
+            })
+
+            def invocation(extra_env: dict, args: list[str]) -> tuple[subprocess.CompletedProcess, list[str]]:
+                log.write_text("", encoding="utf-8")
+                run_env = dict(env, **extra_env)
+                result = subprocess.run(
+                    ["bash", str(runner), *args],
+                    cwd=ROOT, env=run_env, capture_output=True, text=True, timeout=120,
+                )
+                return result, log.read_text(encoding="utf-8").splitlines()
+
+            # Full selection executes each discovered case exactly once, serially.
+            result, calls = invocation({}, [])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            integration_calls = [
+                call for call in calls
+                if " --test enrollment_etcd " in f" {call} " and " --list " not in call
+            ]
+            self.assertEqual(len(integration_calls), len(integration_names), calls)
+            for name in integration_names:
+                self.assertEqual(
+                    sum(call.endswith(f" {name} -- --ignored --exact --test-threads=1")
+                        for call in integration_calls),
+                    1,
+                    name,
+                )
+            lib_calls = [call for call in calls if " --lib " in f" {call} " and " --list " not in call]
+            self.assertEqual(len(lib_calls), 1, calls)
+            self.assertTrue(
+                lib_calls[0].endswith(
+                    f"control::tests::enrollment_real::{lib_name} -- --ignored --exact --test-threads=1"
+                )
+            )
+
+            # Smoke selects exactly the positive integration case and one
+            # targeted in-crate negative case, once each.
+            result, calls = invocation({}, ["--enrollment-smoke"])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            smoke_calls = [
+                call for call in calls
+                if " --list " not in call
+                and call.startswith("test ")
+                and (" --test enrollment_etcd " in f" {call} " or " --lib " in f" {call} ")
+            ]
+            self.assertEqual(len(smoke_calls), 2, calls)
+            self.assertTrue(smoke_calls[0].endswith(
+                f"{integration_names[0]} -- --ignored --exact --test-threads=1"
+            ))
+            self.assertTrue(smoke_calls[1].endswith(
+                f"control::tests::enrollment_real::{lib_name} -- --ignored --exact --test-threads=1"
+            ))
+
+            # A missing/zero integration or in-crate discovery result fails
+            # closed before any case executes.
+            for missing in ({"QA_LIST_MISSING_INT": "1"}, {"QA_LIST_MISSING_LIB": "1"}):
+                result, calls = invocation(missing, [])
+                self.assertNotEqual(result.returncode, 0, missing)
+                self.assertNotIn("--ignored --exact", "\n".join(calls), missing)
+
+            # A failed Cargo execution propagates without a passing report.
+            result, _calls = invocation({"QA_FAIL_RUN": "1"}, [])
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("Real etcd D05", result.stdout)
+
+            # The workflow keeps one PR etcd-catalog invocation and the required
+            # rust aggregate over the same selected jobs.
+            workflow = text()
+            self.assertEqual(job_block(workflow, "etcd-catalog").count("run: bash tests/etcd/run.sh"), 1)
+            self.assertIn("needs: [scope, workspace, etcd-catalog, rustfs,", job_block(workflow, "rust"))
 
     def test_pinned_etcd_installer_contract(self) -> None:
         installer = (ROOT / "tests" / "etcd" / "install-fixture.sh").read_text(encoding="utf-8")

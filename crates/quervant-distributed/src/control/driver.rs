@@ -3760,20 +3760,44 @@ impl<C: Connector> CoordinatorDriver<C> {
         self.validate_leader(&snapshot, session)?;
         match store.bind_enrollment(deadline, &snapshot, entry).await {
             Ok(outcome) => Ok(outcome),
-            Err(ControlError::AmbiguousWrite) => self.reconcile_binding(entry).await,
+            Err(ControlError::AmbiguousWrite) => {
+                self.reconcile_binding(session, entry, deadline).await
+            }
             Err(error) => Err(error),
         }
     }
 
+    /// One bounded fresh re-observation after an uncertain bind. The exact
+    /// durable effect is only reported as an enrolment success while the same
+    /// leader proof and current membership still hold; absence remains ambiguous.
     async fn reconcile_binding(
         &self,
+        session: &CoordinatorSession,
         entry: &EnrollmentEntry,
+        deadline: Instant,
     ) -> ControlResult<(BindingRecord, bool)> {
-        let deadline = operation_deadline()?;
+        let deadline = bounded(deadline, session.valid_until);
+        check_deadline(deadline)?;
         let mut store = connect_store(&self.connector, self.selector, deadline).await?;
         let snapshot = store.snapshot(deadline, None, Some(entry.node())).await?;
+        self.validate_leader(&snapshot, session)?;
         match store.lookup_enrollment(deadline, &snapshot, entry).await {
-            Ok(record) => Ok((record, false)),
+            Ok(record) => {
+                snapshot.enrollment_current(entry)?;
+                check_deadline(deadline)?;
+                Ok((record, false))
+            }
+            Err(ControlError::NotFound) => Err(ControlError::AmbiguousWrite),
+            Err(
+                error @ (ControlError::Revoked
+                | ControlError::InvalidLifecycle
+                | ControlError::StaleAssignment
+                | ControlError::Conflict
+                | ControlError::CorruptMetadata
+                | ControlError::NotLeader
+                | ControlError::LeaseLost
+                | ControlError::Deadline),
+            ) => Err(error),
             Err(_) => Err(ControlError::AmbiguousWrite),
         }
     }
