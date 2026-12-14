@@ -1241,7 +1241,18 @@ reacquisition. The bounded-issuer cases separately park the actual current and
 historical pinned connector read, cancel admission or expire the effective call
 budget, and require the precise redacted `Cancelled`/`DeadlineExceeded` refusal
 with zero D04 invocation, zero provider mutation, released Coordinator turn and
-permits, and a paired later success. The dropped-dispatch case aborts a
+permits, and a paired later success. The reconciliation pre-dispatch cases arm
+a test-only one-shot stop after the final liveness check and before the D04
+future is polled: service-token cancellation and advancing the paused clock to
+the effective deadline require the typed `Cancelled`/`DeadlineExceeded` refusal
+with zero provider GET/versioned-read/HEAD/PUT/create/CAS/delete, unchanged
+pointer and raw etcd image, released permit and Coordinator turn, incremented
+pre-dispatch rejection and unchanged started-invocation count. A paired exact
+intent confirms `CommittedCurrent`, counts one started reconciliation, observes
+the exact QINT and CURRENT reads and performs zero writes; missing QINT returns
+typed `OutcomeUnknown` with one started invocation, only the exact QINT read and
+no mutation; a wrong-owner refusal leaves the started count unchanged. The
+dropped-dispatch case aborts a
 publication at D04's pre-CAS barrier, requires immediate outer refusal without a
 second dispatch or CAS, verifies a failed renewal leaves admission closed, then
 renews and dispatches a new attempt once. The service-entry capacity case uses

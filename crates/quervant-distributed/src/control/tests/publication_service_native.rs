@@ -1901,6 +1901,265 @@ async fn publication_service_f4_admission_capacity_limits_are_exact_and_release(
 }
 
 // ---------------------------------------------------------------------------
+// review-2:F1 — started D04 reconciliation invocation accounting.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn publication_service_f7_reconcile_pre_dispatch_cancellation_counts_no_invocation() {
+    let (rig, intent) = published_intent_rig("f7-reconcile-cancel").await;
+    rig.objects.reset();
+    let pointer_before = rig.pointer_bytes();
+    let etcd_before = rig.etcd_image();
+    let rejected_before = rig.service.stats().pre_dispatch_rejections();
+    let published_before = rig.service.stats().publish_dispatched();
+    let mut fired = rig.service.arm_reconcile_stop_cancel();
+    let leaf = rig.leaves[0].clone();
+    let reconcile_header = header(CAP_RECONCILE_PUBLICATION_V1, 0x91);
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        rig.reconcile(&leaf, &reconcile_header, intent),
+    )
+    .await
+    .expect("post-check cancellation must return promptly");
+    assert!(
+        fired.try_recv().is_ok(),
+        "the post-liveness reconciliation stop must have fired"
+    );
+    let error = result.expect_err("cancellation before D04 dispatch must be refused");
+    assert_eq!(error.code(), crate::service::ErrorCode::Cancelled);
+    assert_eq!(
+        error.request_id(),
+        Some(RequestId::new(&[0x91; 16]).unwrap()),
+        "the refusal is bound to the validated request"
+    );
+    assert_zero_reconcile_work(&rig, &pointer_before, &etcd_before);
+    assert_eq!(
+        rig.service.stats().pre_dispatch_rejections(),
+        rejected_before + 1,
+        "pre-dispatch rejection is still diagnosed"
+    );
+    assert_eq!(
+        rig.service.stats().publish_dispatched(),
+        published_before,
+        "publication dispatch count is unchanged"
+    );
+    assert_eq!(
+        rig.service.stats().reconcile_dispatched(),
+        0,
+        "a cancellation before the D04 future is polled is not an invocation"
+    );
+}
+
+#[tokio::test]
+async fn publication_service_f7_reconcile_pre_dispatch_deadline_counts_no_invocation() {
+    let (rig, intent) = published_intent_rig("f7-reconcile-deadline").await;
+    rig.objects.reset();
+    let pointer_before = rig.pointer_bytes();
+    let etcd_before = rig.etcd_image();
+    let rejected_before = rig.service.stats().pre_dispatch_rejections();
+    let published_before = rig.service.stats().publish_dispatched();
+    let mut fired = rig.service.arm_reconcile_stop_deadline();
+    let leaf = rig.leaves[0].clone();
+    let mut deadline_header = header(CAP_RECONCILE_PUBLICATION_V1, 0x92);
+    deadline_header.timeout_ms = 1_000;
+    // Freeze the clock only for the admitted call so the seam can advance to
+    // its exact effective deadline without perturbing fixture setup.
+    tokio::time::pause();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        rig.reconcile(&leaf, &deadline_header, intent),
+    )
+    .await
+    .expect("post-check deadline must return promptly");
+    assert!(
+        fired.try_recv().is_ok(),
+        "the post-liveness reconciliation stop must have fired"
+    );
+    let error = result.expect_err("expiry before D04 dispatch must be refused");
+    assert_eq!(error.code(), crate::service::ErrorCode::DeadlineExceeded);
+    assert_eq!(
+        error.request_id(),
+        Some(RequestId::new(&[0x92; 16]).unwrap()),
+        "the refusal is bound to the validated request"
+    );
+    assert_zero_reconcile_work(&rig, &pointer_before, &etcd_before);
+    assert_eq!(
+        rig.service.stats().pre_dispatch_rejections(),
+        rejected_before + 1,
+        "pre-dispatch rejection is still diagnosed"
+    );
+    assert_eq!(
+        rig.service.stats().publish_dispatched(),
+        published_before,
+        "publication dispatch count is unchanged"
+    );
+    assert_eq!(
+        rig.service.stats().reconcile_dispatched(),
+        0,
+        "an expiry before the D04 future is polled is not an invocation"
+    );
+}
+
+#[tokio::test]
+async fn publication_service_f7_reconcile_positive_counts_started_invocation_and_reads() {
+    let (rig, intent) = published_intent_rig("f7-reconcile-positive").await;
+    let intent_key =
+        crate::publication::intent_key(shard(), generation(1), intent.publication_id()).unwrap();
+    rig.objects.reset();
+    let pointer_before = rig.pointer_bytes();
+    let etcd_before = rig.etcd_image();
+    let rejected_before = rig.service.stats().pre_dispatch_rejections();
+    let published_before = rig.service.stats().publish_dispatched();
+    let dispatched_before = rig.service.stats().reconcile_dispatched();
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        rig.reconcile(
+            &rig.leaves[0].clone(),
+            &header(CAP_RECONCILE_PUBLICATION_V1, 0x93),
+            intent.clone(),
+        ),
+    )
+    .await
+    .expect("valid reconciliation must return promptly")
+    .expect("exact original intent reconciles");
+    assert!(matches!(
+        completed(&outcome),
+        PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
+    ));
+    assert_eq!(outcome.capability(), CAP_RECONCILE_PUBLICATION_V1);
+    assert_eq!(outcome.request_id(), RequestId::new(&[0x93; 16]).unwrap());
+    assert_eq!(
+        rig.service.stats().reconcile_dispatched(),
+        dispatched_before + 1,
+        "one started reconciliation invocation"
+    );
+    assert_eq!(
+        rig.service.stats().publish_dispatched(),
+        published_before,
+        "publication dispatch count is unchanged"
+    );
+    assert_eq!(
+        rig.service.stats().pre_dispatch_rejections(),
+        rejected_before,
+        "the valid call is admitted"
+    );
+    assert!(rig.objects.gets() > 0, "provider QINT GETs are observed");
+    assert!(
+        rig.objects.versioned_reads() > 0,
+        "provider CURRENT versioned read is observed"
+    );
+    assert!(
+        rig.objects
+            .get_keys()
+            .iter()
+            .any(|key| key == intent_key.as_str()),
+        "the exact persisted QINT key is read"
+    );
+    assert_eq!(rig.objects.counts(), (0, 0, 0), "zero create/CAS/delete");
+    assert_eq!(rig.objects.mutations(), (0, 0, 0), "zero PUT/CAS/delete");
+    assert_eq!(rig.objects.heads(), 0, "zero HEAD");
+    assert_eq!(rig.pointer_bytes(), pointer_before, "pointer unchanged");
+    assert_eq!(rig.etcd_image(), etcd_before, "etcd image unchanged");
+    assert_eq!(rig.service.active_work(), 0, "admission permit released");
+    assert!(
+        rig.service.coordinator_for_test().try_lock().is_ok(),
+        "exclusive Coordinator turn released"
+    );
+
+    // A wrong-owner intent is refused before D04 and leaves the started
+    // invocation count unchanged.
+    let foreign =
+        PublicationIntent::new(intent.attempt().clone(), rig_owner(&rig, 2, 1, 1)).unwrap();
+    let dispatched_before = rig.service.stats().reconcile_dispatched();
+    let rejected_before = rig.service.stats().pre_dispatch_rejections();
+    rig.objects.reset();
+    let pointer_before = rig.pointer_bytes();
+    let etcd_before = rig.etcd_image();
+    let error = rig
+        .reconcile(
+            &rig.leaves[0].clone(),
+            &header(CAP_RECONCILE_PUBLICATION_V1, 0x94),
+            foreign,
+        )
+        .await
+        .expect_err("wrong owner must be refused before D04");
+    assert_eq!(error.code(), crate::service::ErrorCode::Forbidden);
+    assert_eq!(
+        rig.service.stats().reconcile_dispatched(),
+        dispatched_before,
+        "wrong-owner refusal does not start a reconciliation invocation"
+    );
+    assert_eq!(
+        rig.service.stats().pre_dispatch_rejections(),
+        rejected_before + 1,
+        "wrong-owner refusal is diagnosed as a pre-dispatch rejection"
+    );
+    assert_zero_reconcile_work(&rig, &pointer_before, &etcd_before);
+}
+
+#[tokio::test]
+async fn publication_service_f7_reconcile_unknown_intent_counts_one_started_invocation() {
+    let (rig, intent) = published_intent_rig("f7-reconcile-unknown").await;
+    let intent_key =
+        crate::publication::intent_key(shard(), generation(1), intent.publication_id()).unwrap();
+    rig.raw.delete(&intent_key).await.unwrap();
+    rig.objects.reset();
+    let pointer_before = rig.pointer_bytes();
+    let etcd_before = rig.etcd_image();
+    let rejected_before = rig.service.stats().pre_dispatch_rejections();
+    let published_before = rig.service.stats().publish_dispatched();
+    let dispatched_before = rig.service.stats().reconcile_dispatched();
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        rig.reconcile(
+            &rig.leaves[0].clone(),
+            &header(CAP_RECONCILE_PUBLICATION_V1, 0x95),
+            intent,
+        ),
+    )
+    .await
+    .expect("missing QINT reconciliation must return promptly")
+    .expect("outer admission accepts the exact intent");
+    assert!(matches!(
+        completed(&outcome),
+        PublicationCallResult::Completed(ReconcileOutcome::OutcomeUnknown)
+    ));
+    assert_eq!(
+        rig.service.stats().reconcile_dispatched(),
+        dispatched_before + 1,
+        "the D04 reconciliation future actually started"
+    );
+    assert_eq!(
+        rig.service.stats().publish_dispatched(),
+        published_before,
+        "publication dispatch count is unchanged"
+    );
+    assert_eq!(
+        rig.service.stats().pre_dispatch_rejections(),
+        rejected_before,
+        "a typed D04 unknown outcome is not a pre-dispatch rejection"
+    );
+    assert_eq!(
+        rig.objects.versioned_reads(),
+        0,
+        "missing QINT returns before any CURRENT read"
+    );
+    let read_keys = rig.objects.get_keys();
+    assert_eq!(read_keys.len(), 1, "only the exact QINT is read");
+    assert_eq!(read_keys[0], intent_key.as_str());
+    assert_eq!(rig.objects.heads(), 0, "zero HEAD");
+    assert_eq!(rig.objects.counts(), (0, 0, 0), "zero create/CAS/delete");
+    assert_eq!(rig.objects.mutations(), (0, 0, 0), "zero PUT/CAS/delete");
+    assert_eq!(rig.pointer_bytes(), pointer_before, "pointer unchanged");
+    assert_eq!(rig.etcd_image(), etcd_before, "etcd image unchanged");
+    assert_eq!(rig.service.active_work(), 0, "admission permit released");
+    assert!(
+        rig.service.coordinator_for_test().try_lock().is_ok(),
+        "exclusive Coordinator turn released"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // F1/F2 — bounded issuer and drop-safe publication proof fencing.
 // ---------------------------------------------------------------------------
 
@@ -1951,6 +2210,33 @@ fn assert_no_dispatch_work(
         rig.objects.get_keys().is_empty(),
         "issuer refusal sends no provider GET"
     );
+    assert_eq!(rig.pointer_bytes(), pointer_before, "pointer unchanged");
+    assert_eq!(&rig.etcd_image(), etcd_before, "etcd image unchanged");
+    assert_eq!(rig.service.active_work(), 0, "admission permit released");
+    assert!(
+        rig.service.coordinator_for_test().try_lock().is_ok(),
+        "exclusive Coordinator turn released"
+    );
+}
+
+fn assert_zero_reconcile_work(
+    rig: &NativeRig,
+    pointer_before: &[u8],
+    etcd_before: &(
+        i64,
+        std::collections::BTreeMap<Vec<u8>, crate::catalog::kv::KvPair>,
+    ),
+) {
+    assert_eq!(rig.objects.gets(), 0, "zero provider GET");
+    assert_eq!(
+        rig.objects.versioned_reads(),
+        0,
+        "zero provider versioned read"
+    );
+    assert_eq!(rig.objects.heads(), 0, "zero provider HEAD");
+    assert_eq!(rig.objects.mutations(), (0, 0, 0), "zero PUT/CAS/delete");
+    assert_eq!(rig.objects.counts(), (0, 0, 0), "zero create/CAS/delete");
+    assert!(rig.objects.get_keys().is_empty(), "zero provider GET keys");
     assert_eq!(rig.pointer_bytes(), pointer_before, "pointer unchanged");
     assert_eq!(&rig.etcd_image(), etcd_before, "etcd image unchanged");
     assert_eq!(rig.service.active_work(), 0, "admission permit released");

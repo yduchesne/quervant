@@ -185,13 +185,13 @@ pub(crate) struct ApplicationStatsSnapshot {
 }
 
 impl ApplicationStatsSnapshot {
-    /// Successful D04 `publish_generation` invocations.
+    /// Started D04 `publish_generation` invocations, including typed failures.
     #[must_use]
     pub(crate) const fn publish_dispatched(&self) -> u64 {
         self.publish_dispatched
     }
 
-    /// Successful D04 `reconcile_publication` invocations.
+    /// Started D04 `reconcile_publication` invocations, including typed failures.
     #[must_use]
     pub(crate) const fn reconcile_dispatched(&self) -> u64 {
         self.reconcile_dispatched
@@ -333,12 +333,27 @@ pub(crate) struct PublicationService<C: Connector, S: ConditionalObjectStore + '
     pre_dispatch_pause: std::sync::Mutex<Option<PreDispatchPause>>,
     #[cfg(test)]
     service_entry_pause: std::sync::Mutex<Option<ServiceEntryPause>>,
+    #[cfg(test)]
+    reconcile_stop: std::sync::Mutex<Option<ReconcileStop>>,
 }
 
 #[cfg(test)]
 struct PreDispatchPause {
     arrived: tokio::sync::oneshot::Sender<()>,
     release: tokio::sync::oneshot::Receiver<()>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+enum ReconcileStopMode {
+    CancelService,
+    ExpireDeadline,
+}
+
+#[cfg(test)]
+struct ReconcileStop {
+    fired: tokio::sync::oneshot::Sender<()>,
+    mode: ReconcileStopMode,
 }
 
 #[cfg(test)]
@@ -394,6 +409,8 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
             pre_dispatch_pause: std::sync::Mutex::new(None),
             #[cfg(test)]
             service_entry_pause: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            reconcile_stop: std::sync::Mutex::new(None),
         })
     }
 
@@ -587,10 +604,8 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
         }
         self.refuse_if_renewal_due(&context)?;
         context.check_live()?;
-
-        self.stats
-            .reconcile_dispatched
-            .fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        self.pause_reconcile_dispatch(&context).await;
         let capability = context.capability();
         let result = self
             .dispatch_reconcile(&context, &coordinator, caller, &intent)
@@ -796,8 +811,10 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
         let cancel = context.cancellation_token();
         let deadline = context.deadline();
         let objects = self.objects.as_ref();
+        let stats = &self.stats;
         let dispatch = async {
             started.store(true, Ordering::SeqCst);
+            stats.reconcile_dispatched.fetch_add(1, Ordering::Relaxed);
             coordinator
                 .reconcile_publication(&caller, intent, objects)
                 .await
@@ -902,6 +919,45 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
         let (release_tx, release) = tokio::sync::oneshot::channel();
         *self.pre_dispatch_pause.lock().unwrap() = Some(PreDispatchPause { arrived, release });
         (arrived_rx, release_tx)
+    }
+
+    /// Arms one deterministic post-liveness/pre-reconciliation-dispatch stop.
+    pub(crate) fn arm_reconcile_stop_cancel(&self) -> tokio::sync::oneshot::Receiver<()> {
+        self.arm_reconcile_stop(ReconcileStopMode::CancelService)
+    }
+
+    /// Arms one deterministic post-liveness/pre-reconciliation-dispatch stop
+    /// that advances the paused test clock through the admitted call deadline
+    /// to its next timer tick.
+    pub(crate) fn arm_reconcile_stop_deadline(&self) -> tokio::sync::oneshot::Receiver<()> {
+        self.arm_reconcile_stop(ReconcileStopMode::ExpireDeadline)
+    }
+
+    fn arm_reconcile_stop(&self, mode: ReconcileStopMode) -> tokio::sync::oneshot::Receiver<()> {
+        let (fired, fired_rx) = tokio::sync::oneshot::channel();
+        *self.reconcile_stop.lock().unwrap() = Some(ReconcileStop { fired, mode });
+        fired_rx
+    }
+
+    async fn pause_reconcile_dispatch(&self, context: &ApplicationContext) {
+        let stop = self.reconcile_stop.lock().unwrap().take();
+        let Some(stop) = stop else {
+            return;
+        };
+        match stop.mode {
+            ReconcileStopMode::CancelService => self.close(),
+            ReconcileStopMode::ExpireDeadline => {
+                let now = tokio::time::Instant::now();
+                let deadline = context.deadline();
+                // Tokio timers have millisecond granularity and round deadlines
+                // up, so advance through the effective deadline to its next
+                // timer tick before the dispatch select runs.
+                let until =
+                    deadline.saturating_duration_since(now) + std::time::Duration::from_millis(1);
+                tokio::time::advance(until).await;
+            }
+        }
+        let _ = stop.fired.send(());
     }
 
     /// Arms one deterministic service-entry barrier after permit acquisition
