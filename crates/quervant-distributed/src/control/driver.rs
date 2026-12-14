@@ -44,7 +44,7 @@ use super::backend::{
 use super::codec;
 use super::etcd::{ControlEndpoints, EtcdFactory};
 use super::placement::{
-    GuardedPlacement, GuardedPlan, PointerReader, ReaderSlotProbe, ShardAuthority, SlotBinding,
+    GuardedPlacement, GuardedPlan, PointerReader, ReaderSlotProbe, ShardAuthority,
     SlotProbeRequest, SlotProbeResult, SlotTarget,
 };
 use super::scheduler::{self};
@@ -67,6 +67,13 @@ const CONNECT_BUDGET: Duration = Duration::from_secs(3);
 
 /// The approved hard bound for one read-only QPUB pointer transfer.
 const POINTER_READ_LIMIT_BYTES: u64 = 512;
+
+/// Tick-local control flow for one decisive negative elective-retirement probe.
+///
+/// This never reaches a caller as an error: a negative only defers the elective
+/// drain and lets independent recovery continue under the same deadline.
+#[derive(Debug)]
+struct RetirementDeferred;
 
 /// Map one provider-neutral ObjectStore failure to a typed control failure.
 ///
@@ -1397,6 +1404,13 @@ impl<C: Connector> CoordinatorDriver<C> {
     /// must have exact live reports and positive installed-binding probes that
     /// select the same freshly re-read canonical NORMAL QPUB identity. The
     /// retiring reader's own report is never a comparison target.
+    ///
+    /// Probe results are validated as they complete. One decisive negative
+    /// releases the remaining tick-local probe futures immediately, so a stalled
+    /// sibling can neither consume the active deadline nor delay independent
+    /// P0/P1/P2 recovery. The complete batch still shares the operation/lease
+    /// deadline and the four-probe ceiling, and the second authority read only
+    /// happens after every required probe is positive.
     #[allow(clippy::too_many_arguments)]
     async fn retirement_ready(
         &self,
@@ -1443,7 +1457,7 @@ impl<C: Connector> CoordinatorDriver<C> {
                 return Ok(false);
             }
         }
-        let mut requests = Vec::with_capacity(targets.len());
+        let mut probes = Vec::with_capacity(targets.len());
         for target in &targets {
             let assignment = Assignment::new(
                 shard_id,
@@ -1452,47 +1466,37 @@ impl<C: Connector> CoordinatorDriver<C> {
                 target.incarnation,
                 target.assignment_rev,
             )?;
-            requests.push(SlotProbeRequest::new(
-                self.connector.native(),
-                assignment,
-                None,
-            )?);
+            let request = SlotProbeRequest::new(self.connector.native(), assignment, None)?;
+            probes.push((assignment, request));
         }
-        let mut results = Vec::with_capacity(requests.len());
-        for chunk in requests.chunks(4) {
-            // The complete bounded probe batch shares the active operation/lease
-            // deadline. `await_before` cancels every pending child future by
-            // dropping the `join_all` when the deadline elapses; no background
-            // task or cross-tick result survives the abandoned observation.
-            let chunk_results = await_before(
-                deadline,
-                futures::future::join_all(chunk.iter().map(|request| guarded.probe.probe(request))),
-            )
-            .await?;
-            results.extend(chunk_results);
-        }
-        check_deadline(deadline)?;
-        for (target, result) in targets.iter().zip(results) {
-            let binding: SlotBinding = match result {
-                SlotProbeResult::Ready(binding) | SlotProbeResult::Empty(binding) => binding,
-                SlotProbeResult::Released { .. } | SlotProbeResult::Unavailable => {
-                    return Ok(false);
+        for chunk in probes.chunks(4) {
+            // Each future validates its own completed result against the exact
+            // assignment, managed schema/routing binding and pre-probe
+            // authority. `try_join_all` polls in request order and returns the
+            // first negative immediately, dropping any unfinished siblings.
+            // `await_before` still bounds the whole chunk by the active
+            // operation/lease deadline and a typed expiry drops every child.
+            let batch = chunk.iter().map(|(expected, request)| async move {
+                let binding = match guarded.probe.probe(request).await {
+                    SlotProbeResult::Ready(binding) | SlotProbeResult::Empty(binding) => binding,
+                    SlotProbeResult::Released { .. } | SlotProbeResult::Unavailable => {
+                        return Err(RetirementDeferred);
+                    }
+                };
+                if binding.assignment != *expected
+                    || !binding.matches_managed(managed)
+                    || !authority.matches_binding(&binding)
+                {
+                    return Err(RetirementDeferred);
                 }
-            };
-            let expected = Assignment::new(
-                shard_id,
-                AssignmentRole::Reader,
-                target.node_id,
-                target.incarnation,
-                target.assignment_rev,
-            )?;
-            if binding.assignment != expected
-                || !binding.matches_managed(managed)
-                || !authority.matches_binding(&binding)
-            {
-                return Ok(false);
+                Ok(())
+            });
+            match await_before(deadline, futures::future::try_join_all(batch)).await? {
+                Ok(_) => {}
+                Err(RetirementDeferred) => return Ok(false),
             }
         }
+        check_deadline(deadline)?;
         let Some(after) = self
             .read_shard_authority(store, snapshot, deadline, shard_id)
             .await?

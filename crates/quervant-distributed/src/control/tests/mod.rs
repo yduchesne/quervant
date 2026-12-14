@@ -2863,6 +2863,8 @@ pub(super) struct TestPlacement {
     probes: Mutex<BTreeMap<(NodeId, u64), SlotProbeResult>>,
     pointer_sequence: Mutex<VecDeque<PointerStep>>,
     probe_pending: Mutex<Option<DropCounter>>,
+    probe_pending_by_key: Mutex<BTreeMap<(NodeId, u64), DropCounter>>,
+    probe_requests: Mutex<Vec<(NodeId, u64)>>,
     default_probe: Mutex<SlotProbeResult>,
     pub(super) pointer_reads: AtomicUsize,
     pub(super) probe_calls: AtomicUsize,
@@ -2876,6 +2878,8 @@ impl TestPlacement {
             probes: Mutex::new(BTreeMap::new()),
             pointer_sequence: Mutex::new(VecDeque::new()),
             probe_pending: Mutex::new(None),
+            probe_pending_by_key: Mutex::new(BTreeMap::new()),
+            probe_requests: Mutex::new(Vec::new()),
             default_probe: Mutex::new(SlotProbeResult::Unavailable),
             pointer_reads: AtomicUsize::new(0),
             probe_calls: AtomicUsize::new(0),
@@ -2914,6 +2918,43 @@ impl TestPlacement {
         let witness = DropCounter::new();
         *self.probe_pending.lock().unwrap() = Some(witness.clone());
         witness
+    }
+
+    /// Stall only the probe for one exact assignment and return its drop
+    /// witness. This selects a result by request identity instead of poll order.
+    pub(super) fn stall_probe_for(&self, assignment: Assignment) -> DropCounter {
+        let witness = DropCounter::new();
+        self.probe_pending_by_key.lock().unwrap().insert(
+            (assignment.node_id(), assignment.assignment_revision().get()),
+            witness.clone(),
+        );
+        witness
+    }
+
+    /// Select one probe result by exact request identity. The returned binding
+    /// may deliberately name a different assignment so a test can prove the
+    /// driver rejects a mismatched physical observation.
+    pub(super) fn set_probe_result_for(&self, assignment: Assignment, result: SlotProbeResult) {
+        self.probes.lock().unwrap().insert(
+            (assignment.node_id(), assignment.assignment_revision().get()),
+            result,
+        );
+    }
+
+    /// The exact probe request identities observed by this fixture, in poll
+    /// order. A decisive negative must not invoke later siblings.
+    pub(super) fn probe_requests(&self) -> Vec<(NodeId, u64)> {
+        self.probe_requests.lock().unwrap().clone()
+    }
+
+    /// Remove one keyed stall so a later healthy tick can observe the exact
+    /// assignment. The returned witness counts the fixture-held guard when the
+    /// caller drops it, never a probe that already completed.
+    pub(super) fn clear_probe_stall_for(&self, assignment: Assignment) -> Option<DropCounter> {
+        self.probe_pending_by_key
+            .lock()
+            .unwrap()
+            .remove(&(assignment.node_id(), assignment.assignment_revision().get()))
     }
 
     pub(super) fn set_probe(&self, binding: SlotBinding) {
@@ -2992,7 +3033,17 @@ impl ReaderSlotProbe for TestPlacement {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = SlotProbeResult> + Send + 'a>> {
         Box::pin(async move {
             self.probe_calls.fetch_add(1, AtomicOrdering::SeqCst);
-            let pending = self.probe_pending.lock().unwrap().take();
+            let key = (
+                request.assignment.node_id(),
+                request.assignment.assignment_revision().get(),
+            );
+            self.probe_requests.lock().unwrap().push(key);
+            let pending = self
+                .probe_pending_by_key
+                .lock()
+                .unwrap()
+                .remove(&key)
+                .or_else(|| self.probe_pending.lock().unwrap().take());
             if let Some(witness) = pending {
                 let _witness = witness;
                 std::future::pending::<()>().await;
@@ -3004,10 +3055,7 @@ impl ReaderSlotProbe for TestPlacement {
             self.probes
                 .lock()
                 .unwrap()
-                .get(&(
-                    request.assignment.node_id(),
-                    request.assignment.assignment_revision().get(),
-                ))
+                .get(&key)
                 .cloned()
                 .unwrap_or_else(|| self.default_probe.lock().unwrap().clone())
         })

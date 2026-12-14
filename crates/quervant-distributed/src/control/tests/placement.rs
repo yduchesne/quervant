@@ -3075,3 +3075,415 @@ async fn placement_d2_f1_expired_and_ready_at_deadline_results_are_rejected() {
         Err(ControlError::Deadline)
     );
 }
+
+// ===========================================================================
+// D05-D2 F1 — a decisive negative releases unrelated pending probes.
+// ===========================================================================
+
+fn d2_assignment(rig: &D2Rig, node: u64, revision_value: u64) -> Assignment {
+    Assignment::new(
+        rig.shard,
+        AssignmentRole::Reader,
+        NodeId::new(node).unwrap(),
+        Incarnation::new(1).unwrap(),
+        AssignmentRevision::new(revision_value).unwrap(),
+    )
+    .unwrap()
+}
+
+/// Three exact Assign rows for a target-two P-1 excess with one missing writer.
+async fn d2_f1_target_two_rig(writer: Option<u64>) -> (D2Rig, u64) {
+    let mut rig = D2Rig::start(&[1, 2, 3], 3, 2).await;
+    let revision = rig.seed_rows(
+        writer,
+        &[
+            (1, ReaderMode::Assign),
+            (2, ReaderMode::Assign),
+            (3, ReaderMode::Assign),
+        ],
+    );
+    rig.report_empty(1, revision).await;
+    rig.report_empty(2, revision).await;
+    (rig, revision)
+}
+
+#[tokio::test(start_paused = true)]
+async fn placement_d2_f1_target_two_prompt_negative_releases_pending_sibling() {
+    let (mut rig, revision) = d2_f1_target_two_rig(None).await;
+    // The first target is parked; the second returns a decisive Unavailable.
+    rig.probe_empty(1, revision);
+    let witness = rig
+        .placement
+        .stall_probe_for(d2_assignment(&rig, 1, revision));
+    let state_before = rig.state_image();
+    let live_one = raw_live(&rig.model, NodeId::new(1).unwrap());
+    let live_two = raw_live(&rig.model, NodeId::new(2).unwrap());
+    let reads_before = rig.placement.pointer_reads();
+    let probes_before = rig.placement.probe_calls();
+    let requests_before = rig.placement.probe_requests().len();
+    let cas_before = d2_state_cas_calls(&rig);
+    let txns_before = rig.connector.txn_calls();
+
+    let outcome = rig
+        .coord
+        .tick()
+        .await
+        .expect("a prompt negative must defer, never become a deadline");
+    assert!(
+        matches!(outcome, CoordinatorTick::Changed { .. }),
+        "independent P0 recovery must proceed in the same tick: {outcome:?}"
+    );
+    assert_eq!(
+        witness.count(),
+        1,
+        "the unfinished sibling probe future was dropped"
+    );
+    assert_eq!(
+        rig.placement.probe_calls() - probes_before,
+        2,
+        "both exact target requests were polled before the negative completed"
+    );
+    assert_eq!(
+        rig.placement.probe_requests()[requests_before..],
+        [
+            (NodeId::new(1).unwrap(), revision),
+            (NodeId::new(2).unwrap(), revision)
+        ],
+        "both intended exact assignments were requested once"
+    );
+    assert_eq!(
+        rig.placement.pointer_reads() - reads_before,
+        1,
+        "the negative skipped the post-probe CURRENT read"
+    );
+    assert_eq!(
+        d2_state_cas_calls(&rig),
+        cas_before + 1,
+        "exactly one independent recovery desired CAS"
+    );
+    assert_eq!(
+        rig.connector.txn_calls(),
+        txns_before + 1,
+        "no extra election or desired transaction"
+    );
+    assert_ne!(rig.state_image(), state_before, "the writer was assigned");
+    let (writer, rows) = d2_rows(&current_state(&rig.model));
+    assert!(writer.is_some(), "P0 recovery installed a writer intent");
+    assert_eq!(
+        rows,
+        vec![
+            (NodeId::new(1).unwrap(), ReaderMode::Assign),
+            (NodeId::new(2).unwrap(), ReaderMode::Assign),
+            (NodeId::new(3).unwrap(), ReaderMode::Assign),
+        ],
+        "no reader was drained and no row was otherwise rewritten"
+    );
+    assert_eq!(
+        raw_live(&rig.model, NodeId::new(1).unwrap()),
+        live_one,
+        "the first target report is unchanged"
+    );
+    assert_eq!(
+        raw_live(&rig.model, NodeId::new(2).unwrap()),
+        live_two,
+        "the negative target report is unchanged"
+    );
+
+    // A later tick drains only after both exact probes are positive.
+    rig.probe_empty(2, revision);
+    assert!(matches!(
+        rig.coord.tick().await.unwrap(),
+        CoordinatorTick::Changed { .. }
+    ));
+    let (_, rows) = d2_rows(&current_state(&rig.model));
+    assert!(
+        rows.iter()
+            .any(|(node, mode)| *node == NodeId::new(3).unwrap() && *mode == ReaderMode::Drain),
+        "the later all-positive tick performed the single elective drain: {rows:?}"
+    );
+    assert_eq!(
+        d2_state_cas_calls(&rig),
+        cas_before + 2,
+        "the recovery and drain are separate single CAS writes"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn placement_d2_f1_negative_first_does_not_invoke_an_unneeded_sibling() {
+    let (mut rig, revision) = d2_f1_target_two_rig(None).await;
+    let witness = rig
+        .placement
+        .stall_probe_for(d2_assignment(&rig, 2, revision));
+    let probes_before = rig.placement.probe_calls();
+    let requests_before = rig.placement.probe_requests().len();
+    let cas_before = d2_state_cas_calls(&rig);
+    let state_before = rig.state_image();
+
+    // Node 1 is the first target and returns Unavailable immediately.
+    let outcome = rig.coord.tick().await.expect("prompt negative tick");
+    assert!(
+        matches!(outcome, CoordinatorTick::Changed { .. }),
+        "the negative still admits independent recovery: {outcome:?}"
+    );
+    assert_eq!(
+        rig.placement.probe_calls() - probes_before,
+        1,
+        "the negative-first order never polled the pending sibling"
+    );
+    assert_eq!(
+        rig.placement.probe_requests()[requests_before..],
+        [(NodeId::new(1).unwrap(), revision)],
+        "only the decisive exact request was observed"
+    );
+    assert_eq!(witness.count(), 0, "the unneeded sibling was never polled");
+    assert_eq!(d2_state_cas_calls(&rig), cas_before + 1);
+    assert_ne!(rig.state_image(), state_before);
+    assert_eq!(
+        d2_rows(&current_state(&rig.model)).1,
+        vec![
+            (NodeId::new(1).unwrap(), ReaderMode::Assign),
+            (NodeId::new(2).unwrap(), ReaderMode::Assign),
+            (NodeId::new(3).unwrap(), ReaderMode::Assign),
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn placement_d2_f1_mismatched_binding_stops_the_probe_batch() {
+    let (mut rig, revision) = d2_f1_target_two_rig(None).await;
+    let first = d2_assignment(&rig, 1, revision);
+    let wrong = d2_assignment(&rig, 2, revision);
+    let binding = slot_binding(&rig.managed(), wrong, SlotTarget::Empty);
+    rig.placement
+        .set_probe_result_for(first, SlotProbeResult::Empty(binding));
+    let witness = rig
+        .placement
+        .stall_probe_for(d2_assignment(&rig, 2, revision));
+    let probes_before = rig.placement.probe_calls();
+    let cas_before = d2_state_cas_calls(&rig);
+
+    let outcome = rig.coord.tick().await.expect("mismatched binding tick");
+    assert!(
+        matches!(outcome, CoordinatorTick::Changed { .. }),
+        "a mismatched exact binding defers only the elective drain: {outcome:?}"
+    );
+    assert_eq!(
+        rig.placement.probe_calls() - probes_before,
+        1,
+        "the mismatched first result released the pending sibling immediately"
+    );
+    assert_eq!(witness.count(), 0, "the unneeded sibling was never polled");
+    assert_eq!(d2_state_cas_calls(&rig), cas_before + 1);
+    assert!(
+        !d2_rows(&current_state(&rig.model))
+            .1
+            .iter()
+            .any(|(_, mode)| *mode == ReaderMode::Drain),
+        "a mismatched binding never drains"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn placement_d2_f1_pending_only_target_two_expires_with_deadline() {
+    let (mut rig, revision) = d2_f1_target_two_rig(None).await;
+    let first = rig
+        .placement
+        .stall_probe_for(d2_assignment(&rig, 1, revision));
+    let second = rig
+        .placement
+        .stall_probe_for(d2_assignment(&rig, 2, revision));
+    let state_before = rig.state_image();
+    let reads_before = rig.placement.pointer_reads();
+    let probes_before = rig.placement.probe_calls();
+    let cas_before = d2_state_cas_calls(&rig);
+    let txns_before = rig.connector.txn_calls();
+
+    assert_eq!(
+        rig.coord.tick().await.unwrap_err(),
+        ControlError::Deadline,
+        "pending-only target probes expire with the typed deadline"
+    );
+    assert_eq!(first.count(), 1, "the first pending probe was dropped");
+    assert_eq!(second.count(), 1, "the second pending probe was dropped");
+    assert_eq!(
+        rig.placement.probe_calls() - probes_before,
+        2,
+        "both pending probes were polled before expiry"
+    );
+    assert_eq!(
+        rig.placement.pointer_reads() - reads_before,
+        1,
+        "only the pre-probe CURRENT read completed"
+    );
+    assert_eq!(rig.state_image(), state_before, "no stale desired write");
+    assert_eq!(rig.connector.txn_calls(), txns_before, "no desired CAS");
+    assert_eq!(d2_state_cas_calls(&rig), cas_before);
+}
+
+#[tokio::test(start_paused = true)]
+async fn placement_d2_f1_cancelled_target_two_tick_drops_probes_and_recovers_later() {
+    let (mut rig, revision) = d2_f1_target_two_rig(None).await;
+    let first = rig
+        .placement
+        .stall_probe_for(d2_assignment(&rig, 1, revision));
+    let second = rig
+        .placement
+        .stall_probe_for(d2_assignment(&rig, 2, revision));
+    let state_before = rig.state_image();
+    let cas_before = d2_state_cas_calls(&rig);
+
+    let cancelled = tokio::time::timeout(Duration::from_millis(250), rig.coord.tick()).await;
+    assert!(
+        cancelled.is_err(),
+        "the tick was cancelled before its deadline"
+    );
+    assert_eq!(first.count(), 1, "cancellation dropped the first probe");
+    assert_eq!(second.count(), 1, "cancellation dropped the second probe");
+    assert_eq!(rig.state_image(), state_before, "no partial desired write");
+    assert_eq!(d2_state_cas_calls(&rig), cas_before, "no desired CAS");
+
+    let _ = rig
+        .placement
+        .clear_probe_stall_for(d2_assignment(&rig, 1, revision));
+    let _ = rig
+        .placement
+        .clear_probe_stall_for(d2_assignment(&rig, 2, revision));
+    rig.probe_empty(1, revision);
+    rig.probe_empty(2, revision);
+    d2_f1_drive_changed(&mut rig).await;
+    assert_eq!(d2_state_cas_calls(&rig), cas_before + 1, "one fresh CAS");
+    assert!(
+        d2_rows(&current_state(&rig.model))
+            .1
+            .iter()
+            .any(|(node, mode)| { *node == NodeId::new(3).unwrap() && *mode == ReaderMode::Drain }),
+        "a fresh invocation drained only after both exact positives"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn placement_d2_f1_p3_negative_first_does_not_invoke_an_unneeded_sibling() {
+    let mut rig = D2Rig::start(&[1, 2, 3], 3, 2).await;
+    assert_eq!(
+        rig.coord
+            .set_node_mode(NodeId::new(1).unwrap(), NodeMode::Draining)
+            .await
+            .unwrap(),
+        ChangeOutcome::Changed
+    );
+    let revision = rig.seed_rows(
+        Some(2),
+        &[
+            (1, ReaderMode::Assign),
+            (2, ReaderMode::Assign),
+            (3, ReaderMode::Assign),
+        ],
+    );
+    rig.report_empty(2, revision).await;
+    rig.report_empty(3, revision).await;
+    let witness = rig
+        .placement
+        .stall_probe_for(d2_assignment(&rig, 3, revision));
+    let state_before = rig.state_image();
+    let probes_before = rig.placement.probe_calls();
+    let requests_before = rig.placement.probe_requests().len();
+    let cas_before = d2_state_cas_calls(&rig);
+
+    // The P-3 retirement route shares the same fail-fast evaluation: node 2 is
+    // the first exact target and denies the drain without polling node 3.
+    assert!(matches!(
+        rig.coord.tick().await.unwrap(),
+        CoordinatorTick::Stable { .. }
+    ));
+    assert_eq!(
+        rig.placement.probe_calls() - probes_before,
+        1,
+        "the P-3 route did not wait for an irrelevant sibling"
+    );
+    assert_eq!(
+        rig.placement.probe_requests()[requests_before..],
+        [(NodeId::new(2).unwrap(), revision)]
+    );
+    assert_eq!(
+        witness.count(),
+        0,
+        "the unneeded P-3 sibling was not polled"
+    );
+    assert_eq!(
+        rig.state_image(),
+        state_before,
+        "rows and charges are retained"
+    );
+    assert_eq!(d2_state_cas_calls(&rig), cas_before);
+
+    // Once both exact targets are positive the same route drains node 1.
+    let _ = rig
+        .placement
+        .clear_probe_stall_for(d2_assignment(&rig, 3, revision));
+    rig.probe_empty(2, revision);
+    rig.probe_empty(3, revision);
+    assert!(matches!(
+        rig.coord.tick().await.unwrap(),
+        CoordinatorTick::Changed { .. }
+    ));
+    let (_, rows) = d2_rows(&current_state(&rig.model));
+    assert!(
+        rows.iter()
+            .any(|(node, mode)| *node == NodeId::new(1).unwrap() && *mode == ReaderMode::Drain),
+        "the all-positive P-3 tick retired only the draining reader: {rows:?}"
+    );
+    assert_eq!(d2_state_cas_calls(&rig), cas_before + 1);
+}
+
+/// Disposable oracle for the real missing-owner negative: the same rows and
+/// reports stay unchanged, and only a positive physical binding authorizes the
+/// drain. The real-service acceptance case supplies that binding through the
+/// actual local owner probe; this fixture proves the negative is not vacuous.
+#[tokio::test]
+async fn placement_d2_f1_missing_owner_negative_is_discriminating() {
+    let mut rig = D2Rig::start(&[1, 2], 2, 1).await;
+    let committed = d2_committed(1, 0x71);
+    rig.set_committed_pointer(committed);
+    let revision = rig.seed_rows(Some(1), &[(1, ReaderMode::Assign)]);
+    rig.report_ready(1, revision, 1, 0x71).await;
+    let excess = rig.append_reader(2, 1, ReaderMode::Assign);
+    rig.report_empty(2, excess).await;
+    let state_before = rig.state_image();
+    let live_one = raw_live(&rig.model, NodeId::new(1).unwrap());
+    let live_two = raw_live(&rig.model, NodeId::new(2).unwrap());
+
+    // Exact report and authority, but no installed physical binding.
+    assert!(matches!(
+        rig.coord.tick().await.unwrap(),
+        CoordinatorTick::Stable { .. }
+    ));
+    assert_eq!(rig.state_image(), state_before, "no drain without an owner");
+    assert_eq!(
+        raw_live(&rig.model, NodeId::new(1).unwrap()),
+        live_one,
+        "the exact report was not rewritten"
+    );
+    assert_eq!(raw_live(&rig.model, NodeId::new(2).unwrap()), live_two);
+
+    // Fabricating the exact positive binding is the only changed condition and
+    // is sufficient for the otherwise identical drain.
+    rig.probe_committed(1, revision, committed);
+    assert!(matches!(
+        rig.coord.tick().await.unwrap(),
+        CoordinatorTick::Changed { .. }
+    ));
+    let (_, rows) = d2_rows(&current_state(&rig.model));
+    assert_eq!(
+        rows,
+        vec![
+            (NodeId::new(1).unwrap(), ReaderMode::Assign),
+            (NodeId::new(2).unwrap(), ReaderMode::Drain),
+        ],
+        "the positive binding closes exactly the missing-owner negative"
+    );
+    assert_eq!(
+        raw_live(&rig.model, NodeId::new(1).unwrap()),
+        live_one,
+        "the positive control did not rewrite the report"
+    );
+}
