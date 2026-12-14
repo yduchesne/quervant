@@ -414,6 +414,16 @@ impl NativeRig {
         }
     }
 
+    fn expire_leader_lease(&self) {
+        let key = leader_key();
+        let model = self.model.lock().unwrap();
+        let lease = model.current(&key).map(|version| version.lease);
+        drop(model);
+        if let Some(lease) = lease {
+            self.model.lock().unwrap().expire(lease);
+        }
+    }
+
     async fn takeover_to_incarnation_two(&mut self) {
         let mut coordinator = self.service.coordinator_for_test().lock().await;
         self.node.leave().await.unwrap();
@@ -1379,6 +1389,895 @@ async fn publication_service_n5_exclusive_turn_renewal_and_cleanup() {
         0,
         "the refused call released its admission charge"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Five-identity capacity fixture (F4/N5).
+// ---------------------------------------------------------------------------
+
+struct CapacityRig {
+    model: Arc<Mutex<Model>>,
+    connector: FakeConnector,
+    service: Arc<PublicationService<FakeConnector, CountingStore>>,
+    raw: Arc<FakeObjectStore>,
+    objects: Arc<CountingStore>,
+    leaves: Vec<Vec<u8>>,
+    _nodes: Vec<NodeDriver<FakeConnector>>,
+    workspaces: Vec<std::path::PathBuf>,
+}
+
+impl CapacityRig {
+    async fn ready(name: &str) -> Self {
+        let (model, _seed) = model_with_catalog(1);
+        let connector = FakeConnector::new(Arc::clone(&model));
+        bootstrap(&connector).await;
+
+        let leaves: Vec<Vec<u8>> = (1..=5u8)
+            .map(|tag| format!("capacity-service-leaf-{tag}").into_bytes())
+            .collect();
+        let fingerprints: Vec<[u8; 32]> = leaves.iter().map(|leaf| fingerprint_of(leaf)).collect();
+        let entries: Vec<EnrollmentEntry> = (1..=5usize)
+            .map(|index| {
+                EnrollmentEntry::new(
+                    format!("capacity-node-{index}"),
+                    fingerprints[index - 1],
+                    NodeId::new(index as u64).unwrap(),
+                    Incarnation::new(1).unwrap(),
+                    ServiceRole::SearchNode,
+                )
+                .unwrap()
+            })
+            .collect();
+        let roster = EnrollmentRoster::new(cid(), NATIVE, entries).unwrap();
+        let profiles: Vec<NodeProfile> = (1..=5u64)
+            .map(|id| {
+                if id == 1 {
+                    profile(1, 1, RoleMask::BOTH, 2, 2, 1)
+                } else {
+                    profile(id, id as u32, RoleMask::READER, 2, 0, 1)
+                }
+            })
+            .collect();
+        let mut coord = guarded_coord(connector.clone(), roster, &profiles, TestPlacement::new());
+        assert!(matches!(
+            coord.tick().await.unwrap(),
+            CoordinatorTick::Acquired { .. }
+        ));
+        for node_profile in &profiles {
+            assert_eq!(
+                coord.configure_node(*node_profile).await.unwrap(),
+                ChangeOutcome::Changed
+            );
+        }
+        let mut nodes = Vec::new();
+        for id in 1..=5u64 {
+            let roles = if id == 1 {
+                RoleMask::BOTH
+            } else {
+                RoleMask::READER
+            };
+            let mut node =
+                NodeDriver::new(connector.clone(), NodeId::new(id).unwrap(), advert(roles));
+            assert!(matches!(
+                node.tick().await.unwrap(),
+                NodeTick::Registered { incarnation } if incarnation == Incarnation::new(1).unwrap()
+            ));
+            nodes.push(node);
+        }
+        assert_eq!(
+            coord.bootstrap_enrollment().await.unwrap(),
+            ChangeOutcome::Changed
+        );
+        for id in 1..=5u64 {
+            assert_eq!(
+                coord
+                    .enrol_node(NodeId::new(id).unwrap(), Incarnation::new(1).unwrap())
+                    .await
+                    .unwrap(),
+                ChangeOutcome::Changed
+            );
+        }
+        assert_eq!(
+            coord.manage_index(id1(), policy_one()).await.unwrap(),
+            ChangeOutcome::Changed
+        );
+        for _ in 0..40 {
+            if matches!(coord.tick().await.unwrap(), CoordinatorTick::Changed { .. }) {
+                let view = read_view(&connector).await;
+                if view.managed()[0].shards()[0]
+                    .writer()
+                    .is_some_and(|writer| writer.node_id() == NodeId::new(1).unwrap())
+                {
+                    break;
+                }
+            }
+        }
+        let view = read_view(&connector).await;
+        assert!(
+            view.managed()[0].shards()[0]
+                .writer()
+                .is_some_and(|writer| writer.node_id() == NodeId::new(1).unwrap()),
+            "node one is the single writer"
+        );
+
+        let raw = Arc::new(FakeObjectStore::new(
+            ObjectStoreCapabilities::IMMUTABLE_BASELINE.with_conditional_versioned_update(true),
+        ));
+        let key = crate::publication::pointer_key(shard()).unwrap();
+        raw.insert_raw(
+            &key,
+            &crate::publication::PublicationPointer::initial(shard())
+                .encode()
+                .unwrap(),
+        );
+        let objects = Arc::new(CountingStore::new(Arc::clone(&raw)));
+        let operation = provisioning_op(0x93);
+        assert_eq!(
+            coord
+                .begin_provisioning(id1(), entry(1), operation)
+                .await
+                .unwrap(),
+            BeginOutcome::Admitted
+        );
+        assert_eq!(
+            coord
+                .confirm_provisioning_shard(id1(), operation, 0, objects.as_ref())
+                .await
+                .unwrap(),
+            ConfirmOutcome::Confirmed
+        );
+        assert_eq!(
+            coord
+                .finish_provisioning(id1(), operation, op(0x94), objects.as_ref())
+                .await
+                .unwrap(),
+            FinishOutcome::Provisioned
+        );
+        let allocated = coord
+            .allocate_writer_grant(shard(), objects.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(allocated.grant_id(), grant(1));
+        assert_eq!(
+            coord
+                .install_owner(shard(), allocated.grant_id(), objects.as_ref())
+                .await
+                .unwrap()
+                .owner(),
+            owner_at(1, 1, 1)
+        );
+
+        let scope = AuthorityScope::new(cid(), NATIVE, shard()).unwrap();
+        let bindings: Vec<PeerBinding> = (1..=5usize)
+            .map(|index| {
+                PeerBinding::new(
+                    fingerprints[index - 1],
+                    format!("capacity-node-{index}"),
+                    ServiceRole::SearchNode,
+                )
+                .unwrap()
+            })
+            .collect();
+        let service = Arc::new(
+            PublicationService::new(
+                bindings,
+                coord,
+                scope,
+                Arc::clone(&objects),
+                PublicationVerifier::new(temp_workspace(name)),
+            )
+            .unwrap(),
+        );
+        objects.reset();
+        Self {
+            model,
+            connector,
+            service,
+            raw,
+            objects,
+            leaves,
+            _nodes: nodes,
+            workspaces: Vec::new(),
+        }
+    }
+
+    fn etcd_image(
+        &self,
+    ) -> (
+        i64,
+        std::collections::BTreeMap<Vec<u8>, crate::catalog::kv::KvPair>,
+    ) {
+        model_image(&self.model.lock().unwrap())
+    }
+
+    fn pointer_bytes(&self) -> Vec<u8> {
+        self.raw
+            .object(&crate::publication::pointer_key(shard()).unwrap())
+            .expect("canonical pointer")
+    }
+
+    fn pointer(&self) -> crate::publication::PublicationPointer {
+        crate::publication::PublicationPointer::decode(&self.pointer_bytes(), shard()).unwrap()
+    }
+
+    async fn prepare(
+        &mut self,
+        base: RemoteBaseGeneration,
+        key: &str,
+        value: i64,
+    ) -> PreparedGeneration {
+        let workspace = temp_workspace(&format!("capacity-writer-{key}"));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let config = RemoteConfig::new(canonical_data_prefix(shard()).unwrap(), &workspace);
+        let mut writer = ExternalPublicationWriter::open_from_base(
+            Arc::clone(&self.raw),
+            config,
+            simple_schema(),
+            AnalyzerRegistry::builtin(),
+            IndexLimits::default(),
+            base,
+        )
+        .await
+        .expect("open external writer");
+        writer.insert(document(key, value)).expect("insert");
+        let prepared = match writer.prepare_commit().await.expect("prepare commit") {
+            PreparationOutcome::Prepared(prepared) => prepared,
+            PreparationOutcome::NoChange => panic!("preparation must advance"),
+        };
+        writer.close().expect("close writer");
+        self.workspaces.push(workspace);
+        prepared
+    }
+
+    fn attempt(
+        &self,
+        base: RemoteBaseGeneration,
+        candidate: &PreparedGeneration,
+        publication_byte: u8,
+    ) -> PublishAttempt {
+        PublishAttempt::new(
+            shard(),
+            grant(1).recovery_generation(),
+            grant(1),
+            revision(self.pointer().revision().get()),
+            base,
+            candidate.candidate().clone(),
+            publication(publication_byte),
+        )
+        .unwrap()
+    }
+}
+
+impl Drop for CapacityRig {
+    fn drop(&mut self) {
+        for workspace in &self.workspaces {
+            let _ = std::fs::remove_dir_all(workspace);
+        }
+        let _ = std::fs::remove_dir_all(self.service.scope().shard().cluster().to_string());
+    }
+}
+
+#[tokio::test]
+async fn publication_service_f4_admission_capacity_limits_are_exact_and_release() {
+    // Per-principal limit: four held calls from one principal fill its four
+    // permits; its fifth is refused while another principal can still enter.
+    let mut per_principal = CapacityRig::ready("f4-per-principal").await;
+    let prepared = per_principal
+        .prepare(RemoteBaseGeneration::Empty, "a", 1)
+        .await;
+    let attempt = per_principal.attempt(RemoteBaseGeneration::Empty, &prepared, 0xa1);
+    let etcd_before = per_principal.etcd_image();
+    let pointer_before = per_principal.pointer_bytes();
+    per_principal.objects.reset();
+    let connector_invocations = per_principal.connector.invocations().len();
+    let (mut arrived, release) = per_principal.service.arm_service_entry();
+    let mut tasks = Vec::new();
+    for index in 0..4u8 {
+        let service = Arc::clone(&per_principal.service);
+        let leaf = per_principal.leaves[0].clone();
+        let attempt = attempt.clone();
+        let call_header = header(CAP_PUBLISH_GENERATION_V1, 0x90 + index);
+        tasks.push(tokio::spawn(async move {
+            service
+                .publish_generation(Some(&leaf), &call_header, None, attempt)
+                .await
+        }));
+    }
+    for _ in 0..4 {
+        tokio::time::timeout(std::time::Duration::from_secs(2), arrived.recv())
+            .await
+            .expect("per-principal arrival bound")
+            .expect("per-principal arrival");
+    }
+    assert_eq!(
+        per_principal.service.active_work(),
+        4,
+        "four same-principal calls hold exactly four permits"
+    );
+
+    let overflow = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        per_principal.service.publish_generation(
+            Some(&per_principal.leaves[0]),
+            &header(CAP_PUBLISH_GENERATION_V1, 0x9f),
+            None,
+            attempt.clone(),
+        ),
+    )
+    .await
+    .expect("fifth same-principal refusal is immediate")
+    .expect_err("fifth same-principal call over capacity");
+    assert_eq!(
+        overflow.code(),
+        crate::service::ErrorCode::ResourceExhausted
+    );
+    assert_eq!(per_principal.service.active_work(), 4);
+    assert!(
+        arrived.try_recv().is_err(),
+        "refused fifth call never enters the service barrier"
+    );
+    assert_eq!(per_principal.service.stats().publish_dispatched(), 0);
+    assert_eq!(per_principal.objects.counts(), (0, 0, 0));
+    assert_eq!(per_principal.pointer_bytes(), pointer_before);
+    assert_eq!(per_principal.etcd_image(), etcd_before);
+    assert_eq!(
+        per_principal.connector.invocations().len(),
+        connector_invocations,
+        "overflow performs no Coordinator work"
+    );
+
+    let other_service = Arc::clone(&per_principal.service);
+    let other_leaf = per_principal.leaves[1].clone();
+    let other_attempt = attempt.clone();
+    let other_header = header(CAP_PUBLISH_GENERATION_V1, 0x9e);
+    let other_task = tokio::spawn(async move {
+        other_service
+            .publish_generation(Some(&other_leaf), &other_header, None, other_attempt)
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), arrived.recv())
+        .await
+        .expect("other-principal arrival bound")
+        .expect("other-principal arrival");
+    assert_eq!(
+        per_principal.service.active_work(),
+        5,
+        "another principal enters while the first principal is at its limit"
+    );
+    assert_eq!(per_principal.service.stats().publish_dispatched(), 0);
+    assert_eq!(per_principal.objects.counts(), (0, 0, 0));
+    assert_eq!(
+        per_principal.connector.invocations().len(),
+        connector_invocations
+    );
+
+    for task in &tasks {
+        task.abort();
+    }
+    other_task.abort();
+    for task in tasks {
+        let _ = task.await;
+    }
+    let _ = other_task.await;
+    assert_eq!(
+        per_principal.service.active_work(),
+        0,
+        "aborted parked calls release their global and per-principal permits"
+    );
+
+    // Barrier release control: one authorized call proceeds to exactly one D04
+    // invocation after the barrier is released.
+    let release_service = Arc::clone(&per_principal.service);
+    let release_leaf = per_principal.leaves[0].clone();
+    let release_header = header(CAP_PUBLISH_GENERATION_V1, 0x9d);
+    let release_attempt = attempt.clone();
+    let release_task = tokio::spawn(async move {
+        release_service
+            .publish_generation(Some(&release_leaf), &release_header, None, release_attempt)
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), arrived.recv())
+        .await
+        .expect("release arrival bound")
+        .expect("release arrival");
+    release.send(true).expect("release service-entry barrier");
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), release_task)
+        .await
+        .expect("released call bound")
+        .expect("released task")
+        .expect("released publication");
+    assert!(matches!(
+        completed(&outcome),
+        PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
+    ));
+    assert_eq!(per_principal.service.stats().publish_dispatched(), 1);
+    assert_eq!(per_principal.objects.swaps.load(Ordering::SeqCst), 1);
+    assert_eq!(per_principal.service.active_work(), 0);
+
+    // Global limit: sixteen calls across four principals fill the global
+    // sixteen-permit pool; a fifth principal's first call is refused.
+    let mut global = CapacityRig::ready("f4-global").await;
+    let prepared = global.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let attempt = global.attempt(RemoteBaseGeneration::Empty, &prepared, 0xa1);
+    let etcd_before = global.etcd_image();
+    let pointer_before = global.pointer_bytes();
+    global.objects.reset();
+    let connector_invocations = global.connector.invocations().len();
+    let (mut arrived, release) = global.service.arm_service_entry();
+    let mut tasks = Vec::new();
+    for principal in 0..4usize {
+        for slot in 0..4u8 {
+            let service = Arc::clone(&global.service);
+            let leaf = global.leaves[principal].clone();
+            let attempt = attempt.clone();
+            let call_header = header(
+                CAP_PUBLISH_GENERATION_V1,
+                0x20 + (principal as u8) * 4 + slot,
+            );
+            tasks.push(tokio::spawn(async move {
+                service
+                    .publish_generation(Some(&leaf), &call_header, None, attempt)
+                    .await
+            }));
+        }
+    }
+    for _ in 0..16 {
+        tokio::time::timeout(std::time::Duration::from_secs(2), arrived.recv())
+            .await
+            .expect("global arrival bound")
+            .expect("global arrival");
+    }
+    assert_eq!(
+        global.service.active_work(),
+        16,
+        "four principals holding four calls each fill the global limit"
+    );
+
+    let overflow = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        global.service.publish_generation(
+            Some(&global.leaves[4]),
+            &header(CAP_PUBLISH_GENERATION_V1, 0x3f),
+            None,
+            attempt.clone(),
+        ),
+    )
+    .await
+    .expect("seventeenth refusal is immediate")
+    .expect_err("seventeenth global call over capacity");
+    assert_eq!(
+        overflow.code(),
+        crate::service::ErrorCode::ResourceExhausted
+    );
+    assert_eq!(global.service.active_work(), 16);
+    assert!(
+        arrived.try_recv().is_err(),
+        "refused seventeenth call never enters the service barrier"
+    );
+    assert_eq!(global.service.stats().publish_dispatched(), 0);
+    assert_eq!(global.objects.counts(), (0, 0, 0));
+    assert_eq!(global.pointer_bytes(), pointer_before);
+    assert_eq!(global.etcd_image(), etcd_before);
+    assert_eq!(
+        global.connector.invocations().len(),
+        connector_invocations,
+        "global overflow performs no Coordinator work"
+    );
+
+    for task in &tasks {
+        task.abort();
+    }
+    for task in tasks {
+        let _ = task.await;
+    }
+    assert_eq!(
+        global.service.active_work(),
+        0,
+        "aborted global holders release every permit"
+    );
+    assert_eq!(global.service.stats().publish_dispatched(), 0);
+    assert_eq!(global.objects.counts(), (0, 0, 0));
+
+    // Subsequent admission after the barrier is disarmed.
+    global.service.disarm_service_entry();
+    let outcome = global
+        .service
+        .publish_generation(
+            Some(&global.leaves[0]),
+            &header(CAP_PUBLISH_GENERATION_V1, 0x3d),
+            None,
+            attempt,
+        )
+        .await
+        .expect("subsequent admission after capacity release");
+    assert!(matches!(
+        completed(&outcome),
+        PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
+    ));
+    assert_eq!(global.service.stats().publish_dispatched(), 1);
+    assert_eq!(global.objects.swaps.load(Ordering::SeqCst), 1);
+    assert_eq!(global.service.active_work(), 0);
+    drop(release);
+}
+
+// ---------------------------------------------------------------------------
+// F1/F2 — bounded issuer and drop-safe publication proof fencing.
+// ---------------------------------------------------------------------------
+
+async fn published_intent_rig(name: &str) -> (NativeRig, PublicationIntent) {
+    let mut rig = NativeRig::ready(name).await;
+    let prepared = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let attempt = rig.attempt(
+        rig.pointer().revision().get(),
+        RemoteBaseGeneration::Empty,
+        &prepared,
+        0xa1,
+    );
+    let outcome = rig
+        .publish(
+            &rig.leaves[0].clone(),
+            &header(CAP_PUBLISH_GENERATION_V1, 0x70),
+            attempt.clone(),
+        )
+        .await
+        .expect("seed generation one");
+    assert!(matches!(
+        completed(&outcome),
+        PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
+    ));
+    let intent = PublicationIntent::new(attempt, rig_owner(&rig, 1, 1, 1)).unwrap();
+    (rig, intent)
+}
+
+fn assert_no_dispatch_work(
+    rig: &NativeRig,
+    pointer_before: &[u8],
+    etcd_before: &(
+        i64,
+        std::collections::BTreeMap<Vec<u8>, crate::catalog::kv::KvPair>,
+    ),
+) {
+    assert_eq!(
+        rig.objects.counts(),
+        (0, 0, 0),
+        "issuer refusal mutates no provider"
+    );
+    assert_eq!(
+        rig.objects.versioned_reads(),
+        0,
+        "issuer refusal reads no authority object"
+    );
+    assert!(
+        rig.objects.get_keys().is_empty(),
+        "issuer refusal sends no provider GET"
+    );
+    assert_eq!(rig.pointer_bytes(), pointer_before, "pointer unchanged");
+    assert_eq!(&rig.etcd_image(), etcd_before, "etcd image unchanged");
+    assert_eq!(rig.service.active_work(), 0, "admission permit released");
+    assert!(
+        rig.service.coordinator_for_test().try_lock().is_ok(),
+        "exclusive Coordinator turn released"
+    );
+}
+
+#[tokio::test]
+async fn publication_service_f1_current_issuer_is_bounded_by_cancellation_and_deadline() {
+    // Cancellation while the actual pinned issuer read is parked.
+    let mut cancelled = NativeRig::ready("f1-current-cancel").await;
+    let prepared = cancelled.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let attempt = cancelled.attempt(
+        cancelled.pointer().revision().get(),
+        RemoteBaseGeneration::Empty,
+        &prepared,
+        0xa1,
+    );
+    let etcd_before = cancelled.etcd_image();
+    let pointer_before = cancelled.pointer_bytes();
+    cancelled.objects.reset();
+    let drops_before = cancelled.connector.drops();
+    let (arrived, _release) = cancelled
+        .connector
+        .script()
+        .pause(ScriptInvocation::AnyRange);
+    let leaf = cancelled.leaves[0].clone();
+    let cancelled_header = header(CAP_PUBLISH_GENERATION_V1, 0x61);
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::join!(
+            cancelled.publish(&leaf, &cancelled_header, attempt.clone()),
+            async {
+                arrived.await.expect("current issuer pinned read entered");
+                cancelled.service.close();
+            }
+        )
+    })
+    .await
+    .expect("cancelled issuer must return promptly");
+    let error = result.expect_err("cancelled issuer refused");
+    assert_eq!(error.code(), crate::service::ErrorCode::Cancelled);
+    assert_eq!(cancelled.service.stats().publish_dispatched(), 0);
+    assert_eq!(cancelled.service.stats().reconcile_dispatched(), 0);
+    assert_no_dispatch_work(&cancelled, &pointer_before, &etcd_before);
+    assert!(
+        cancelled.connector.drops() > drops_before,
+        "stopped issuer future is dropped, not detached"
+    );
+
+    // Deadline while the same actual pinned issuer read is parked.
+    let mut expired = NativeRig::ready("f1-current-deadline").await;
+    let prepared = expired.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let attempt = expired.attempt(
+        expired.pointer().revision().get(),
+        RemoteBaseGeneration::Empty,
+        &prepared,
+        0xa1,
+    );
+    let etcd_before = expired.etcd_image();
+    let pointer_before = expired.pointer_bytes();
+    expired.objects.reset();
+    let drops_before = expired.connector.drops();
+    let (arrived, _release) = expired.connector.script().pause(ScriptInvocation::AnyRange);
+    let leaf = expired.leaves[0].clone();
+    let mut deadline_header = header(CAP_PUBLISH_GENERATION_V1, 0x62);
+    deadline_header.timeout_ms = 200;
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::join!(
+            expired.publish(&leaf, &deadline_header, attempt.clone()),
+            async {
+                arrived.await.expect("current issuer pinned read entered");
+            }
+        )
+    })
+    .await
+    .expect("expired issuer must return promptly");
+    let error = result.expect_err("expired issuer refused");
+    assert_eq!(error.code(), crate::service::ErrorCode::DeadlineExceeded);
+    assert_eq!(expired.service.stats().publish_dispatched(), 0);
+    assert_eq!(expired.service.stats().reconcile_dispatched(), 0);
+    assert_no_dispatch_work(&expired, &pointer_before, &etcd_before);
+    assert!(
+        expired.connector.drops() > drops_before,
+        "expired issuer future is dropped, not detached"
+    );
+
+    // Paired positive control after the fault is removed: one D04 invocation.
+    let outcome = expired
+        .publish(&leaf, &header(CAP_PUBLISH_GENERATION_V1, 0x63), attempt)
+        .await
+        .expect("valid publication after fault removal");
+    assert!(matches!(
+        completed(&outcome),
+        PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
+    ));
+    assert_eq!(expired.service.stats().publish_dispatched(), 1);
+    assert_eq!(expired.objects.swaps.load(Ordering::SeqCst), 1);
+    assert_eq!(expired.service.active_work(), 0);
+}
+
+#[tokio::test]
+async fn publication_service_f1_historical_issuer_is_bounded_by_cancellation_and_deadline() {
+    let (cancelled, intent) = published_intent_rig("f1-history-cancel").await;
+    let etcd_before = cancelled.etcd_image();
+    let pointer_before = cancelled.pointer_bytes();
+    cancelled.objects.reset();
+    let drops_before = cancelled.connector.drops();
+    let dispatched_before = cancelled.service.stats().publish_dispatched();
+    let (arrived, _release) = cancelled
+        .connector
+        .script()
+        .pause(ScriptInvocation::AnyRange);
+    let leaf = cancelled.leaves[0].clone();
+    let reconcile_header = header(CAP_RECONCILE_PUBLICATION_V1, 0x71);
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::join!(
+            cancelled.reconcile(&leaf, &reconcile_header, intent.clone()),
+            async {
+                arrived
+                    .await
+                    .expect("historical issuer pinned read entered");
+                cancelled.service.close();
+            }
+        )
+    })
+    .await
+    .expect("cancelled historical issuer must return promptly");
+    let error = result.expect_err("cancelled historical issuer refused");
+    assert_eq!(error.code(), crate::service::ErrorCode::Cancelled);
+    assert_eq!(cancelled.service.stats().reconcile_dispatched(), 0);
+    assert_eq!(
+        cancelled.service.stats().publish_dispatched(),
+        dispatched_before
+    );
+    assert_no_dispatch_work(&cancelled, &pointer_before, &etcd_before);
+    assert!(
+        cancelled.connector.drops() > drops_before,
+        "stopped historical issuer future is dropped"
+    );
+
+    // Paired positive control on a fresh service.
+    let (control, intent) = published_intent_rig("f1-history-control").await;
+    control.objects.reset();
+    let pointer_before = control.pointer_bytes();
+    let outcome = control
+        .reconcile(
+            &control.leaves[0].clone(),
+            &header(CAP_RECONCILE_PUBLICATION_V1, 0x72),
+            intent,
+        )
+        .await
+        .expect("historical reconcile control");
+    assert!(matches!(
+        completed(&outcome),
+        PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
+    ));
+    assert_eq!(control.service.stats().reconcile_dispatched(), 1);
+    assert_eq!(control.objects.counts(), (0, 0, 0));
+    assert_eq!(control.pointer_bytes(), pointer_before);
+    assert_eq!(control.service.active_work(), 0);
+
+    // Historical deadline on a fresh service, then positive control on it.
+    let (expired, intent) = published_intent_rig("f1-history-deadline").await;
+    let etcd_before = expired.etcd_image();
+    let pointer_before = expired.pointer_bytes();
+    expired.objects.reset();
+    let drops_before = expired.connector.drops();
+    let dispatched_before = expired.service.stats().publish_dispatched();
+    let (arrived, _release) = expired.connector.script().pause(ScriptInvocation::AnyRange);
+    let leaf = expired.leaves[0].clone();
+    let mut deadline_header = header(CAP_RECONCILE_PUBLICATION_V1, 0x73);
+    deadline_header.timeout_ms = 200;
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::join!(
+            expired.reconcile(&leaf, &deadline_header, intent.clone()),
+            async {
+                arrived
+                    .await
+                    .expect("historical issuer pinned read entered");
+            }
+        )
+    })
+    .await
+    .expect("expired historical issuer must return promptly");
+    let error = result.expect_err("expired historical issuer refused");
+    assert_eq!(error.code(), crate::service::ErrorCode::DeadlineExceeded);
+    assert_eq!(expired.service.stats().reconcile_dispatched(), 0);
+    assert_eq!(
+        expired.service.stats().publish_dispatched(),
+        dispatched_before
+    );
+    assert_no_dispatch_work(&expired, &pointer_before, &etcd_before);
+    assert!(
+        expired.connector.drops() > drops_before,
+        "expired historical issuer future is dropped"
+    );
+
+    let outcome = expired
+        .reconcile(&leaf, &header(CAP_RECONCILE_PUBLICATION_V1, 0x74), intent)
+        .await
+        .expect("historical reconcile after fault removal");
+    assert!(matches!(
+        completed(&outcome),
+        PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
+    ));
+    assert_eq!(expired.service.stats().reconcile_dispatched(), 1);
+    assert_eq!(expired.objects.counts(), (0, 0, 0));
+    assert_eq!(expired.pointer_bytes(), pointer_before);
+    assert_eq!(expired.service.active_work(), 0);
+}
+
+#[tokio::test]
+async fn publication_service_f2_aborted_dispatch_remains_fenced_until_renewal() {
+    let mut rig = NativeRig::ready("f2-abort").await;
+    let prepared = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let attempt = rig.attempt(
+        rig.pointer().revision().get(),
+        RemoteBaseGeneration::Empty,
+        &prepared,
+        0xa1,
+    );
+    let (arrived, _release) = rig.objects.arm_pre_cas();
+    let leaf = rig.leaves[0].clone();
+    let abort_header = header(CAP_PUBLISH_GENERATION_V1, 0x81);
+    {
+        let publish = rig.publish(&leaf, &abort_header, attempt.clone());
+        tokio::pin!(publish);
+        tokio::select! {
+            result = &mut publish => panic!("publication completed before abort: {result:?}"),
+            _ = async { arrived.await.expect("D04 pre-CAS barrier"); } => {}
+        }
+    }
+    assert_eq!(
+        rig.service.stats().publish_dispatched(),
+        1,
+        "the first D04 invocation started"
+    );
+    let counts_after_abort = rig.objects.counts();
+    assert_eq!(
+        counts_after_abort.1, 0,
+        "aborted invocation submitted no CAS"
+    );
+    let pointer_after_abort = rig.pointer_bytes();
+
+    // Immediate second call is refused before any D04 invocation or CAS.
+    let error = rig
+        .publish(
+            &leaf,
+            &header(CAP_PUBLISH_GENERATION_V1, 0x82),
+            attempt.clone(),
+        )
+        .await
+        .expect_err("dropped publication leaves proof uncertain");
+    assert_eq!(error.code(), crate::service::ErrorCode::Unavailable);
+    assert_eq!(
+        rig.service.stats().publish_dispatched(),
+        1,
+        "no second D04 invocation"
+    );
+    assert_eq!(
+        rig.objects.counts(),
+        counts_after_abort,
+        "refusal neither mutates nor resubmits the uncertain CAS"
+    );
+    assert_eq!(rig.pointer_bytes(), pointer_after_abort);
+    assert_eq!(rig.service.active_work(), 0);
+    assert!(rig.service.coordinator_for_test().try_lock().is_ok());
+
+    // A failed renewal leaves admission closed.
+    assert!(matches!(
+        rig.service.renew().await,
+        RenewalOutcome::Failed(_)
+    ));
+    let refused = rig
+        .publish(
+            &leaf,
+            &header(CAP_PUBLISH_GENERATION_V1, 0x83),
+            attempt.clone(),
+        )
+        .await
+        .expect_err("failed renewal leaves admission closed");
+    assert_eq!(refused.code(), crate::service::ErrorCode::Unavailable);
+    assert_eq!(rig.service.stats().publish_dispatched(), 1);
+
+    // Expire only the leader lease, establish a valid renewal proof, then a new
+    // authorized call may reach D04 without resubmitting the original CAS.
+    rig.expire_leader_lease();
+    assert!(matches!(
+        rig.service.renew().await,
+        RenewalOutcome::Renewed(CoordinatorTick::Acquired { .. })
+    ));
+    let prepared_two = rig.prepare(RemoteBaseGeneration::Empty, "b", 2).await;
+    let new_attempt = rig.attempt(
+        rig.pointer().revision().get(),
+        RemoteBaseGeneration::Empty,
+        &prepared_two,
+        0xb2,
+    );
+    rig.objects.reset();
+    let outcome = rig
+        .publish(
+            &leaf,
+            &header(CAP_PUBLISH_GENERATION_V1, 0x84),
+            new_attempt.clone(),
+        )
+        .await
+        .expect("post-renewal publication");
+    assert!(matches!(
+        completed(&outcome),
+        PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
+    ));
+    assert_eq!(rig.service.stats().publish_dispatched(), 2);
+    assert_eq!(
+        rig.objects.swaps.load(Ordering::SeqCst),
+        1,
+        "only the new attempt submitted a CAS"
+    );
+    assert_eq!(
+        rig.pointer()
+            .committed()
+            .expect("committed generation")
+            .publication_id(),
+        new_attempt.publication_id()
+    );
+    assert_eq!(rig.service.active_work(), 0);
 }
 
 // ---------------------------------------------------------------------------

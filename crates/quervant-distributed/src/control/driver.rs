@@ -4398,6 +4398,15 @@ impl<C: Connector> CoordinatorDriver<C> {
         self.roster.as_ref()
     }
 
+    /// Whether this Coordinator still retains a local leader proof that has not
+    /// expired. This is a narrow observation of the existing session state; it
+    /// does not refresh or revalidate leadership.
+    pub(crate) fn has_live_session(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| Instant::now() < session.valid_until)
+    }
+
     fn roster_entry(
         &self,
         node: NodeId,

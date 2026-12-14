@@ -68,7 +68,7 @@ pub use types::{
 };
 
 #[cfg(test)]
-mod metadata_tests;
+pub(crate) mod metadata_tests;
 #[cfg(test)]
 mod publish_tests;
 #[cfg(test)]

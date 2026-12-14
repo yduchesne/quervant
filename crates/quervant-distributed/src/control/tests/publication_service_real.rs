@@ -7,9 +7,10 @@
 //! independent raw observations.
 
 use super::*;
-use crate::control::{ChangeOutcome, CoordinatorDriver, EtcdFactory};
+use crate::control::{ChangeOutcome, CoordinatorDriver, EtcdFactory, OwnershipInstallation};
 use crate::enrollment::{EnrollmentEntry, EnrollmentRoster};
-use crate::publication::PublicationIntent;
+use crate::publication::metadata_tests::{oracle_history_bytes, oracle_intent_bytes};
+use crate::publication::{MetadataError, PublicationHistory, PublicationIntent};
 use crate::service::application::{
     ApplicationOutcome, AuthorityScope, PublicationCallResult, PublicationService, RenewalOutcome,
 };
@@ -35,10 +36,10 @@ fn header(capability: u32, id: u8) -> HeaderInput {
     }
 }
 
-fn owner(epoch_value: u64) -> InstalledOwner {
+fn owner_at(node_value: u64, incarnation_value: u64, epoch_value: u64) -> InstalledOwner {
     InstalledOwner::new(
-        node(1),
-        Incarnation::new(1).unwrap(),
+        node(node_value),
+        Incarnation::new(incarnation_value).unwrap(),
         epoch(epoch_value),
         GrantId::from_parts(recovery(1), epoch(epoch_value)),
         recovery(1),
@@ -46,10 +47,21 @@ fn owner(epoch_value: u64) -> InstalledOwner {
     .unwrap()
 }
 
+fn owner(epoch_value: u64) -> InstalledOwner {
+    owner_at(1, 1, epoch_value)
+}
+
+fn root_object(rig: &RealRig, path: &str) -> (u16, Vec<u8>, Option<String>) {
+    let response = rig.fixture.root_get(path);
+    let etag = response.etag();
+    (response.status, response.body, etag)
+}
+
 struct AuthorityRig {
     rig: RealRig,
     service: PublicationService<EtcdFactory, GuardedStore<S3ObjectStore>>,
     der_one: Vec<u8>,
+    der_two: Vec<u8>,
 }
 
 impl AuthorityRig {
@@ -60,7 +72,9 @@ impl AuthorityRig {
             ChangeOutcome::Changed
         );
         let fingerprint_one = rig.cluster.pki.nodes[0].fingerprint;
+        let fingerprint_two = rig.cluster.pki.nodes[1].fingerprint;
         let principal_one = principal_for(1);
+        let principal_two = principal_for(2);
         let roster = EnrollmentRoster::new(
             cid(),
             rig.cluster.native(),
@@ -70,6 +84,14 @@ impl AuthorityRig {
                     fingerprint_one,
                     node(1),
                     Incarnation::new(1).unwrap(),
+                    ServiceRole::SearchNode,
+                )
+                .unwrap(),
+                EnrollmentEntry::new(
+                    principal_two.clone(),
+                    fingerprint_two,
+                    node(1),
+                    Incarnation::new(2).unwrap(),
                     ServiceRole::SearchNode,
                 )
                 .unwrap(),
@@ -98,6 +120,7 @@ impl AuthorityRig {
         let scope = AuthorityScope::new(cid(), rig.cluster.native(), rig.shard()).unwrap();
         let bindings = vec![
             PeerBinding::new(fingerprint_one, principal_one, ServiceRole::SearchNode).unwrap(),
+            PeerBinding::new(fingerprint_two, principal_two, ServiceRole::SearchNode).unwrap(),
             // A valid, authenticated non-SearchNode identity for role refusals.
             PeerBinding::new(
                 rig.cluster.pki.coord_a.fingerprint,
@@ -134,11 +157,13 @@ impl AuthorityRig {
             );
         }
         let der_one = std::fs::read(&rig.cluster.pki.nodes[0].der).expect("leaf DER");
+        let der_two = std::fs::read(&rig.cluster.pki.nodes[1].der).expect("second leaf DER");
         let _ = &roster;
         Self {
             rig,
             service,
             der_one,
+            der_two,
         }
     }
 
@@ -239,15 +264,17 @@ impl AuthorityRig {
 
     async fn commit_generation_two(
         &mut self,
+        der: &[u8],
         prepared_one: &PreparedGeneration,
         tag: &str,
-    ) -> PreparedGeneration {
+        owner_epoch: u64,
+    ) -> (PublishAttempt, PreparedGeneration) {
         let base = RemoteBaseGeneration::Committed(prepared_one.candidate().clone());
         let prepared = self.rig.prepare(base.clone(), tag, 2).await;
         let attempt = PublishAttempt::new(
             self.rig.shard(),
             recovery(1),
-            GrantId::from_parts(recovery(1), epoch(1)),
+            GrantId::from_parts(recovery(1), epoch(owner_epoch)),
             revision(self.rig.pointer().revision().get()),
             base,
             prepared.candidate().clone(),
@@ -255,7 +282,7 @@ impl AuthorityRig {
         )
         .unwrap();
         let outcome = self
-            .publish(&self.der_one, attempt, CAP_PUBLISH_GENERATION_V1, 0x02)
+            .publish(der, attempt.clone(), CAP_PUBLISH_GENERATION_V1, 0x02)
             .await
             .expect("generation two admitted");
         assert!(
@@ -265,7 +292,100 @@ impl AuthorityRig {
             ),
             "outcome: {outcome:?}"
         );
-        prepared
+        (attempt, prepared)
+    }
+
+    async fn takeover_to_incarnation_two(&mut self) -> OwnershipInstallation {
+        self.rig.node.leave().await.expect("node leave");
+        self.rig
+            .node
+            .tick()
+            .await
+            .expect("register incarnation two");
+        {
+            let mut coordinator = self.service.coordinator_for_test().lock().await;
+            assert_eq!(
+                coordinator
+                    .enrol_node(node(1), Incarnation::new(2).unwrap())
+                    .await
+                    .expect("enrol incarnation two"),
+                ChangeOutcome::Changed
+            );
+            assert_eq!(
+                coordinator
+                    .resign()
+                    .await
+                    .expect("service resign for fixture scheduling"),
+                ChangeOutcome::Changed
+            );
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "writer reassignment"
+            );
+            match self.rig.coord.tick().await {
+                Ok(_)
+                | Err(
+                    ControlError::Conflict | ControlError::Unavailable | ControlError::Deadline,
+                ) => {}
+                Err(error) => panic!("unexpected fixture coordinator tick: {error:?}"),
+            }
+            let view =
+                ControlReader::new(self.rig.cluster.endpoints(&self.rig.cluster.pki.observer))
+                    .view()
+                    .await
+                    .expect("control view");
+            if view.managed()[0].shards()[0]
+                .writer()
+                .is_some_and(|writer| writer.incarnation().get() == 2)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(
+            self.rig
+                .coord
+                .resign()
+                .await
+                .expect("fixture coordinator resign"),
+            ChangeOutcome::Changed
+        );
+        let mut coordinator = self.service.coordinator_for_test().lock().await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "restore service leadership"
+            );
+            match coordinator.tick().await {
+                Ok(CoordinatorTick::Acquired { .. }) => break,
+                Ok(_)
+                | Err(
+                    ControlError::Conflict | ControlError::Unavailable | ControlError::Deadline,
+                ) => {}
+                Err(error) => panic!("unexpected service election failure: {error:?}"),
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let allocated = coordinator
+            .allocate_writer_grant(self.rig.shard(), self.rig.store.as_ref())
+            .await
+            .expect("epoch two grant");
+        assert_eq!(allocated.epoch().get(), 2);
+        let installed = coordinator
+            .install_owner(
+                self.rig.shard(),
+                allocated.grant_id(),
+                self.rig.store.as_ref(),
+            )
+            .await
+            .expect("epoch two owner installation");
+        assert_eq!(installed.owner(), owner_at(1, 2, 2));
+        assert_eq!(installed.owner().grant_id(), allocated.grant_id());
+        installed
     }
 }
 
@@ -273,36 +393,125 @@ impl AuthorityRig {
 #[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
 async fn publication_service_real_r1_publishes_and_historically_reconciles() {
     let mut rig = AuthorityRig::start("service-real-r1").await;
-    let (attempt_one, prepared_one) = rig.commit_generation_one("a").await;
-    let intent_one = PublicationIntent::new(attempt_one.clone(), owner(1)).unwrap();
-    assert_eq!(
-        rig.rig
-            .fixture
-            .root_get(&rig.rig.intent_path(&intent_one))
-            .status,
-        200,
-        "the immutable intent exists under the supplied identity"
-    );
-    let first_pointer = rig.pointer_bytes();
-    let first_etag = rig.pointer_etag();
-    let reader = rig.rig.open_reader(prepared_one.candidate()).await;
-    assert_match_all(&rig.rig, &reader, &["a"]);
+    let shard = rig.rig.shard();
 
-    let prepared_two = rig.commit_generation_two(&prepared_one, "b").await;
-    let second_pointer = rig.pointer_bytes();
-    let second_etag = rig.pointer_etag();
+    rig.rig.store.reset();
+    let (attempt_one, prepared_one) = rig.commit_generation_one("a").await;
+    assert_eq!(
+        rig.rig.store.counts().1,
+        1,
+        "generation one submits exactly one CAS"
+    );
+    let intent_one = PublicationIntent::new(attempt_one.clone(), owner(1)).unwrap();
+    let qint_one = oracle_intent_bytes(&intent_one);
+    let (status, qint_one_body, qint_one_etag) =
+        root_object(&rig.rig, &rig.rig.intent_path(&intent_one));
+    assert_eq!(status, 200, "generation one QINT exists");
+    assert_eq!(qint_one_body, qint_one, "exact independent QINT bytes");
+    assert!(qint_one_etag.is_some());
+    let manifest_one = rig.rig.manifest_bytes(prepared_one.candidate());
+    let expected_first = committed_owner_qpub(
+        shard,
+        3,
+        1,
+        1,
+        1,
+        1,
+        &manifest_one,
+        *intent_one.publication_id().as_bytes(),
+        &qint_one,
+    );
+    let (status, first_pointer, first_etag) = root_object(&rig.rig, &rig.rig.pointer_path());
+    assert_eq!(status, 200);
+    assert_eq!(
+        first_pointer, expected_first,
+        "exact independent QPUB bytes"
+    );
+    assert!(first_etag.is_some());
+    let reader_one = rig.rig.open_reader(prepared_one.candidate()).await;
+    assert_match_all(&rig.rig, &reader_one, &["a"]);
+
+    let installed = rig.takeover_to_incarnation_two().await;
+    assert_eq!(installed.owner(), owner_at(1, 2, 2));
+    assert_eq!(
+        installed.revision().get(),
+        4,
+        "owner installation advances exactly one revision"
+    );
+    let pointer_after_takeover = rig.rig.pointer();
+    assert_eq!(pointer_after_takeover.revision().get(), 4);
+    assert_eq!(pointer_after_takeover.owner(), Some(owner_at(1, 2, 2)));
+    assert_eq!(
+        pointer_after_takeover.committed(),
+        Some(intent_one.committed().unwrap()),
+        "the generation-one committed descriptor is preserved across takeover"
+    );
+
+    rig.rig.store.reset();
+    let der_two = rig.der_two.clone();
+    let (attempt_two, prepared_two) = rig
+        .commit_generation_two(&der_two, &prepared_one, "b", 2)
+        .await;
+    assert_eq!(
+        rig.rig.store.counts().1,
+        1,
+        "generation two submits exactly one CAS"
+    );
+    let intent_two = PublicationIntent::new(attempt_two.clone(), owner_at(1, 2, 2)).unwrap();
+    let qint_two = oracle_intent_bytes(&intent_two);
+    let (status, qint_two_body, qint_two_etag) =
+        root_object(&rig.rig, &rig.rig.intent_path(&intent_two));
+    assert_eq!(status, 200, "generation two QINT exists");
+    assert_eq!(qint_two_body, qint_two, "exact independent QINT bytes");
+    assert!(qint_two_etag.is_some());
+    let manifest_two = rig.rig.manifest_bytes(prepared_two.candidate());
+    let expected_second = committed_owner_qpub(
+        shard,
+        5,
+        2,
+        1,
+        2,
+        2,
+        &manifest_two,
+        *intent_two.publication_id().as_bytes(),
+        &qint_two,
+    );
+    let (status, second_pointer, second_etag) = root_object(&rig.rig, &rig.rig.pointer_path());
+    assert_eq!(status, 200);
+    assert_eq!(
+        second_pointer, expected_second,
+        "exact successor QPUB bytes"
+    );
+    assert!(second_etag.is_some());
     assert_ne!(first_pointer, second_pointer, "the successor advanced QPUB");
     assert_ne!(first_etag, second_etag, "the successor changed the ETag");
-    assert_eq!(
-        rig.rig.fixture.root_get(&rig.rig.history_path(1)).status,
-        200,
-        "generation one history was preserved"
-    );
+    let history = PublicationHistory::new(shard, intent_one.committed().unwrap()).unwrap();
+    let qhis_one = oracle_history_bytes(&history);
+    let (status, qhis_one_body, qhis_one_etag) = root_object(&rig.rig, &rig.rig.history_path(1));
+    assert_eq!(status, 200, "generation one QHIS was preserved");
+    assert_eq!(qhis_one_body, qhis_one, "exact independent QHIS bytes");
+    assert!(qhis_one_etag.is_some());
     let reader_two = rig.rig.open_reader(prepared_two.candidate()).await;
     assert_match_all(&rig.rig, &reader_two, &["a", "b"]);
 
     rig.expire_node_live().await;
     let etcd_before = rig.rig.etcd_image().await;
+    let old_binding =
+        crate::enrollment::node_key(cid().as_bytes(), node(1), Incarnation::new(1).unwrap());
+    let old_denial =
+        crate::enrollment::denial_key(cid().as_bytes(), node(1), Incarnation::new(1).unwrap());
+    assert!(
+        etcd_before.contains_key(&old_binding),
+        "the original binding remains durable and unrevoked"
+    );
+    assert!(
+        !etcd_before.contains_key(&old_denial),
+        "no denial exists for the original incarnation"
+    );
+    let before_pointer = root_object(&rig.rig, &rig.rig.pointer_path());
+    let before_qint_one = root_object(&rig.rig, &rig.rig.intent_path(&intent_one));
+    let before_qint_two = root_object(&rig.rig, &rig.rig.intent_path(&intent_two));
+    let before_qhis = root_object(&rig.rig, &rig.rig.history_path(1));
     rig.rig.store.reset();
     let outcome = rig
         .reconcile(intent_one.clone(), 0x03)
@@ -320,9 +529,32 @@ async fn publication_service_real_r1_publishes_and_historically_reconciles() {
         (0, 0, 0),
         "historical reconciliation never writes"
     );
-    assert_eq!(rig.pointer_bytes(), second_pointer);
-    assert_eq!(rig.pointer_etag(), second_etag);
+    assert_eq!(rig.rig.store.puts(), 0, "no object put on reconciliation");
+    assert_eq!(
+        root_object(&rig.rig, &rig.rig.pointer_path()),
+        before_pointer,
+        "QPUB bytes and ETag are unchanged by reconciliation"
+    );
+    assert_eq!(
+        root_object(&rig.rig, &rig.rig.intent_path(&intent_one)),
+        before_qint_one,
+        "generation-one QINT bytes and ETag are unchanged"
+    );
+    assert_eq!(
+        root_object(&rig.rig, &rig.rig.intent_path(&intent_two)),
+        before_qint_two,
+        "generation-two QINT bytes and ETag are unchanged"
+    );
+    assert_eq!(
+        root_object(&rig.rig, &rig.rig.history_path(1)),
+        before_qhis,
+        "generation-one QHIS bytes and ETag are unchanged"
+    );
     assert_eq!(rig.rig.etcd_image().await, etcd_before);
+    let old_reader_after = rig.rig.open_reader(prepared_one.candidate()).await;
+    assert_match_all(&rig.rig, &old_reader_after, &["a"]);
+    let new_reader_after = rig.rig.open_reader(prepared_two.candidate()).await;
+    assert_match_all(&rig.rig, &new_reader_after, &["a", "b"]);
     rig.rig.finish().await;
 }
 
@@ -330,6 +562,7 @@ async fn publication_service_real_r1_publishes_and_historically_reconciles() {
 #[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
 async fn publication_service_real_r2_refuses_before_any_dispatch_or_cas() {
     let mut rig = AuthorityRig::start("service-real-r2").await;
+    let shard = rig.rig.shard();
     let prepared = rig.rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
     let attempt = rig.rig.attempt(
         rig.rig.pointer().revision().get(),
@@ -338,6 +571,7 @@ async fn publication_service_real_r2_refuses_before_any_dispatch_or_cas() {
         0xa1,
         1,
     );
+    let attempt_one = attempt.clone();
     let pointer_before = rig.pointer_bytes();
     let etcd_before = rig.rig.etcd_image().await;
 
@@ -395,7 +629,8 @@ async fn publication_service_real_r2_refuses_before_any_dispatch_or_cas() {
     assert_eq!(rig.rig.etcd_image().await, etcd_before);
 
     // Positive control: the same state with only the fault corrected dispatches
-    // once and publishes.
+    // once and publishes under the original old leaf.
+    rig.rig.store.reset();
     let outcome = rig
         .publish(&rig.der_one, attempt, CAP_PUBLISH_GENERATION_V1, 0x14)
         .await
@@ -405,17 +640,18 @@ async fn publication_service_real_r2_refuses_before_any_dispatch_or_cas() {
         PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
     ));
     assert_eq!(rig.service.stats().publish_dispatched(), 1);
+    assert_eq!(rig.rig.store.counts().1, 1, "one old-leaf CAS");
 
     // A stale/foreign grant epoch reaches D04 and is refused with zero CAS
     // and an unchanged pointer.
     let base = RemoteBaseGeneration::Committed(prepared.candidate().clone());
     let prepared_two = rig.rig.prepare(base.clone(), "b", 2).await;
     let stale = PublishAttempt::new(
-        rig.rig.shard(),
+        shard,
         recovery(1),
         GrantId::from_parts(recovery(1), epoch(99)),
         revision(rig.rig.pointer().revision().get()),
-        base,
+        base.clone(),
         prepared_two.candidate().clone(),
         publication(0xb2),
     )
@@ -430,8 +666,110 @@ async fn publication_service_real_r2_refuses_before_any_dispatch_or_cas() {
         outcome.result(),
         PublicationCallResult::Failed(PublishError::NotAdmitted(_))
     ));
+    assert_eq!(rig.service.stats().publish_dispatched(), 2);
     assert_eq!(rig.rig.store.counts(), (0, 0, 0));
     assert_eq!(rig.pointer_bytes(), pointer_before);
+
+    // Real takeover installs node 1/incarnation 2 and its epoch-2 owner while
+    // preserving the generation-one committed descriptor.
+    let installed = rig.takeover_to_incarnation_two().await;
+    assert_eq!(installed.owner(), owner_at(1, 2, 2));
+    assert_eq!(installed.revision().get(), 4);
+    let pointer_after_takeover = rig.rig.pointer();
+    assert_eq!(pointer_after_takeover.owner(), Some(owner_at(1, 2, 2)));
+    assert_eq!(
+        pointer_after_takeover
+            .committed()
+            .map(|committed| committed.generation()),
+        Some(generation(1))
+    );
+
+    // The newly bound leaf and exact epoch-2 grant form the positive current
+    // owner control, publishing the successor generation.
+    let attempt_two = PublishAttempt::new(
+        shard,
+        recovery(1),
+        GrantId::from_parts(recovery(1), epoch(2)),
+        revision(pointer_after_takeover.revision().get()),
+        base,
+        prepared_two.candidate().clone(),
+        publication(0xb3),
+    )
+    .unwrap();
+    rig.rig.store.reset();
+    let outcome = rig
+        .publish(
+            &rig.der_two,
+            attempt_two.clone(),
+            CAP_PUBLISH_GENERATION_V1,
+            0x17,
+        )
+        .await
+        .expect("new leaf accepted publication control");
+    assert!(matches!(
+        outcome.result(),
+        PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
+    ));
+    assert_eq!(rig.service.stats().publish_dispatched(), 3);
+    assert_eq!(rig.rig.store.counts().1, 1, "one new-leaf CAS");
+
+    let intent_one = PublicationIntent::new(attempt_one, owner(1)).unwrap();
+    let intent_two = PublicationIntent::new(attempt_two.clone(), owner_at(1, 2, 2)).unwrap();
+    let dispatch_before_stale = rig.service.stats().publish_dispatched();
+    let pointer_before_stale = root_object(&rig.rig, &rig.rig.pointer_path());
+    let qint_one_before = root_object(&rig.rig, &rig.rig.intent_path(&intent_one));
+    let qint_two_before = root_object(&rig.rig, &rig.rig.intent_path(&intent_two));
+    let qhis_before = root_object(&rig.rig, &rig.rig.history_path(1));
+    assert_eq!(pointer_before_stale.0, 200);
+    assert_eq!(qint_one_before.0, 200);
+    assert_eq!(qint_two_before.0, 200);
+    assert_eq!(qhis_before.0, 200);
+    let etcd_before_stale = rig.rig.etcd_image().await;
+    rig.rig.store.reset();
+
+    // The same authenticated old leaf is now a stale incarnation and is
+    // refused by the outer issuer before any D04 dispatch or provider access.
+    let stale_old = rig
+        .publish(
+            &rig.der_one,
+            attempt_two.clone(),
+            CAP_PUBLISH_GENERATION_V1,
+            0x18,
+        )
+        .await
+        .expect_err("stale incarnation refused before dispatch");
+    assert_eq!(stale_old.code(), crate::service::ErrorCode::Forbidden);
+    assert_eq!(
+        rig.service.stats().publish_dispatched(),
+        dispatch_before_stale,
+        "stale leaf causes no D04 dispatch"
+    );
+    assert_eq!(rig.rig.store.counts(), (0, 0, 0));
+    assert_eq!(rig.rig.store.puts(), 0);
+    assert_eq!(rig.rig.store.versioned_reads(), 0);
+    assert!(rig.rig.store.get_keys().is_empty());
+    assert_eq!(rig.rig.store.heads(), 0);
+    assert_eq!(
+        root_object(&rig.rig, &rig.rig.pointer_path()),
+        pointer_before_stale,
+        "stale refusal leaves QPUB bytes and ETag unchanged"
+    );
+    assert_eq!(
+        root_object(&rig.rig, &rig.rig.intent_path(&intent_one)),
+        qint_one_before,
+        "stale refusal leaves generation-one QINT unchanged"
+    );
+    assert_eq!(
+        root_object(&rig.rig, &rig.rig.intent_path(&intent_two)),
+        qint_two_before,
+        "stale refusal leaves generation-two QINT unchanged"
+    );
+    assert_eq!(
+        root_object(&rig.rig, &rig.rig.history_path(1)),
+        qhis_before,
+        "stale refusal leaves QHIS unchanged"
+    );
+    assert_eq!(rig.rig.etcd_image().await, etcd_before_stale);
 
     // Revocation is append-only: the same authenticated caller is refused
     // before dispatch and no provider write happens.
@@ -442,30 +780,24 @@ async fn publication_service_real_r2_refuses_before_any_dispatch_or_cas() {
             .await
             .expect("revoke");
     }
-    let pointer_before = rig.pointer_bytes();
+    let pointer_before = root_object(&rig.rig, &rig.rig.pointer_path());
+    let etcd_before = rig.rig.etcd_image().await;
     rig.rig.store.reset();
-    let revoked_attempt = PublishAttempt::new(
-        rig.rig.shard(),
-        recovery(1),
-        GrantId::from_parts(recovery(1), epoch(1)),
-        revision(rig.rig.pointer().revision().get()),
-        RemoteBaseGeneration::Committed(prepared.candidate().clone()),
-        prepared_two.candidate().clone(),
-        publication(0xb3),
-    )
-    .unwrap();
     let revoked = rig
-        .publish(
-            &rig.der_one,
-            revoked_attempt,
-            CAP_PUBLISH_GENERATION_V1,
-            0x16,
-        )
+        .publish(&rig.der_one, attempt_two, CAP_PUBLISH_GENERATION_V1, 0x19)
         .await
         .expect_err("revoked");
     assert_eq!(revoked.code(), crate::service::ErrorCode::Forbidden);
+    assert_eq!(
+        rig.service.stats().publish_dispatched(),
+        dispatch_before_stale
+    );
     assert_eq!(rig.rig.store.counts(), (0, 0, 0));
-    assert_eq!(rig.pointer_bytes(), pointer_before);
+    assert_eq!(
+        root_object(&rig.rig, &rig.rig.pointer_path()),
+        pointer_before
+    );
+    assert_eq!(rig.rig.etcd_image().await, etcd_before);
     rig.rig.finish().await;
 }
 
@@ -527,7 +859,8 @@ async fn publication_service_real_r3_uncertainty_conflict_and_corrupt_history() 
 
     // Make generation one historical, then prove wrong bytes, a foreign owner
     // and corrupt history fail closed with zero writes.
-    let prepared_two = rig.commit_generation_two(&prepared, "b").await;
+    let der_one = rig.der_one.clone();
+    let (_attempt_two, prepared_two) = rig.commit_generation_two(&der_one, &prepared, "b", 1).await;
     let intent_key =
         crate::publication::intent_key(rig.rig.shard(), generation(1), attempt.publication_id())
             .unwrap();
@@ -587,18 +920,105 @@ async fn publication_service_real_r3_uncertainty_conflict_and_corrupt_history() 
 
     rig.put_object(&intent_key, &intent_one.encode().unwrap());
     let history_key = crate::publication::history_key(rig.rig.shard(), generation(1)).unwrap();
-    rig.put_object(&history_key, b"corrupt-history");
+    let intact_history = oracle_history_bytes(
+        &PublicationHistory::new(rig.rig.shard(), intent_one.committed().unwrap()).unwrap(),
+    );
+    let (status, intact_body, intact_etag) = root_object(&rig.rig, &rig.rig.history_path(1));
+    assert_eq!(status, 200);
+    assert_eq!(intact_body, intact_history, "intact QHIS is present");
+    assert!(intact_etag.is_some());
+
+    // Establish the intact historical confirmation before corruption.
+    rig.rig.store.reset();
+    let intact = rig
+        .reconcile(intent_one.clone(), 0x26)
+        .await
+        .expect("intact historical reconcile");
+    assert!(matches!(
+        intact.result(),
+        PublicationCallResult::Completed(ReconcileOutcome::CommittedHistorical)
+    ));
+    assert_eq!(rig.rig.store.counts(), (0, 0, 0));
+    assert_eq!(rig.rig.store.puts(), 0);
+
+    // Deliberately overwrite the required QHIS through root with corrupt bytes.
+    let mut corrupt_bytes = intact_history.clone();
+    let middle = corrupt_bytes.len() / 2;
+    corrupt_bytes[middle] ^= 0xff;
+    let put = rig
+        .rig
+        .fixture
+        .root_put(&rig.rig.history_path(1), &corrupt_bytes);
+    assert!(
+        put.status == 200 || put.status == 201,
+        "root corrupt history put status {}",
+        put.status
+    );
+    let pointer_before_corrupt = root_object(&rig.rig, &rig.rig.pointer_path());
+    let intent_before_corrupt = root_object(&rig.rig, &rig.rig.intent_path(&intent_one));
+    let (status, corrupt_body, corrupt_etag) = root_object(&rig.rig, &rig.rig.history_path(1));
+    assert_eq!(status, 200, "corrupt QHIS is present");
+    assert_eq!(
+        corrupt_body, corrupt_bytes,
+        "root reads the exact corrupt QHIS"
+    );
+    assert!(corrupt_etag.is_some());
+    let etcd_before_corrupt = rig.rig.etcd_image().await;
     rig.rig.store.reset();
     let corrupt = rig
         .reconcile(intent_one.clone(), 0x24)
         .await
         .expect("corrupt history");
+    match corrupt.result() {
+        PublicationCallResult::Failed(PublishError::Metadata(MetadataError::CorruptRecord)) => {}
+        other => panic!("expected exact corrupt metadata failure, got {other:?}"),
+    }
+    assert_eq!(
+        rig.rig.store.counts(),
+        (0, 0, 0),
+        "corrupt history writes nothing"
+    );
+    assert_eq!(rig.rig.store.puts(), 0);
+    assert_eq!(
+        root_object(&rig.rig, &rig.rig.pointer_path()),
+        pointer_before_corrupt,
+        "corrupt history refusal leaves QPUB unchanged"
+    );
+    assert_eq!(
+        root_object(&rig.rig, &rig.rig.intent_path(&intent_one)),
+        intent_before_corrupt,
+        "corrupt history refusal leaves QINT unchanged"
+    );
+    assert_eq!(
+        root_object(&rig.rig, &rig.rig.history_path(1)),
+        (status, corrupt_bytes.clone(), corrupt_etag),
+        "corrupt QHIS bytes and ETag are unchanged"
+    );
+    assert_eq!(rig.rig.etcd_image().await, etcd_before_corrupt);
+
+    // Restore the exact intact QHIS and confirm the original intent again.
+    rig.put_object(&history_key, &intact_history);
+    let (status, restored_body, _) = root_object(&rig.rig, &rig.rig.history_path(1));
+    assert_eq!(status, 200);
+    assert_eq!(restored_body, intact_history);
+    let etcd_before_restore = rig.rig.etcd_image().await;
+    let pointer_before_restore = root_object(&rig.rig, &rig.rig.pointer_path());
+    rig.rig.store.reset();
+    let restored = rig
+        .reconcile(intent_one.clone(), 0x27)
+        .await
+        .expect("restored historical reconcile");
     assert!(matches!(
-        corrupt.result(),
-        PublicationCallResult::Failed(PublishError::Metadata(_))
-            | PublicationCallResult::Failed(PublishError::OutcomeUnknown)
+        restored.result(),
+        PublicationCallResult::Completed(ReconcileOutcome::CommittedHistorical)
     ));
     assert_eq!(rig.rig.store.counts(), (0, 0, 0));
+    assert_eq!(rig.rig.store.puts(), 0);
+    assert_eq!(
+        root_object(&rig.rig, &rig.rig.pointer_path()),
+        pointer_before_restore
+    );
+    assert_eq!(rig.rig.etcd_image().await, etcd_before_restore);
 
     let reader = rig.rig.open_reader(prepared_two.candidate()).await;
     assert_match_all(&rig.rig, &reader, &["a", "b"]);

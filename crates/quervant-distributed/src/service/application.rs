@@ -34,8 +34,8 @@ use quervant_objectstore::ConditionalObjectStore;
 use crate::catalog::{ClusterId, LogicalShardId};
 use crate::control::{Connector, ControlError, CoordinatorDriver, CoordinatorTick};
 use crate::publication::{
-    AdmissionFailure, PublicationCaller, PublicationIntent, PublicationVerifier, PublishAttempt,
-    PublishError, ReconcileOutcome,
+    PublicationCaller, PublicationIntent, PublicationVerifier, PublishAttempt, PublishError,
+    ReconcileOutcome,
 };
 
 use super::admission::{
@@ -331,12 +331,20 @@ pub(crate) struct PublicationService<C: Connector, S: ConditionalObjectStore + '
     stats: ApplicationStats,
     #[cfg(test)]
     pre_dispatch_pause: std::sync::Mutex<Option<PreDispatchPause>>,
+    #[cfg(test)]
+    service_entry_pause: std::sync::Mutex<Option<ServiceEntryPause>>,
 }
 
 #[cfg(test)]
 struct PreDispatchPause {
     arrived: tokio::sync::oneshot::Sender<()>,
     release: tokio::sync::oneshot::Receiver<()>,
+}
+
+#[cfg(test)]
+struct ServiceEntryPause {
+    arrived: tokio::sync::mpsc::UnboundedSender<()>,
+    release: tokio::sync::watch::Receiver<bool>,
 }
 
 impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S> {
@@ -384,6 +392,8 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
             stats: ApplicationStats::default(),
             #[cfg(test)]
             pre_dispatch_pause: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            service_entry_pause: std::sync::Mutex::new(None),
         })
     }
 
@@ -428,13 +438,18 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
                 tick @ (CoordinatorTick::Acquired { .. }
                 | CoordinatorTick::Stable { .. }
                 | CoordinatorTick::Changed { .. }),
-            ) => {
+            ) if coordinator.has_live_session() => {
                 self.publication_proof_uncertain
                     .store(false, Ordering::SeqCst);
                 self.renewal_due.store(false, Ordering::SeqCst);
                 self.stats.renewals.fetch_add(1, Ordering::Relaxed);
                 RenewalOutcome::Renewed(tick)
             }
+            Ok(
+                CoordinatorTick::Acquired { .. }
+                | CoordinatorTick::Stable { .. }
+                | CoordinatorTick::Changed { .. },
+            ) => RenewalOutcome::Failed(ControlError::LeaseLost),
             Ok(CoordinatorTick::Standby) => RenewalOutcome::Failed(ControlError::NotLeader),
             Err(error) => RenewalOutcome::Failed(error),
         }
@@ -461,51 +476,42 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
     ) -> Result<ApplicationOutcome, ServiceError> {
         let method = ApplicationMethod::PublishGeneration;
         let context = self.admit(leaf_der, method, header, grpc_timeout, attempt.shard())?;
-        let request_id = context.request_id();
-
-        // An in-flight publication cancelled by the host may have discarded the
-        // Coordinator's local proof. Require a renewal before another
-        // publication can be attempted.
-        if self.publication_proof_uncertain.load(Ordering::SeqCst) {
+        #[cfg(test)]
+        if let Err(error) = self.pause_at_service_entry(&context).await {
             self.stats.reject();
-            return Err(ServiceError::new(ErrorCode::Unavailable, Some(request_id)));
+            return Err(error);
         }
+        let request_id = context.request_id();
 
         let mut coordinator = self.exclusive_turn(&context)?;
         self.refuse_if_renewal_due(&context)?;
-        if self.publication_proof_uncertain.load(Ordering::SeqCst) {
-            self.stats.reject();
-            return Err(ServiceError::new(ErrorCode::Unavailable, Some(request_id)));
-        }
+        self.refuse_if_proof_uncertain(&context)?;
         context.check_live()?;
-        let caller = self
-            .issue_current_caller(&mut coordinator, &context)
-            .await?;
+        let caller = match self.issue_current_caller(&mut coordinator, &context).await {
+            Ok(caller) => caller,
+            Err(error) => {
+                self.stats.reject();
+                return Err(error);
+            }
+        };
         #[cfg(test)]
-        self.pause_before_dispatch().await;
+        if let Err(error) = self.pause_before_dispatch(&context).await {
+            self.stats.reject();
+            return Err(error);
+        }
+        self.refuse_if_renewal_due(&context)?;
+        self.refuse_if_proof_uncertain(&context)?;
         context.check_live()?;
 
-        self.stats
-            .publish_dispatched
-            .fetch_add(1, Ordering::Relaxed);
         let capability = context.capability();
         let result = self
-            .dispatch_publish(&context, coordinator, caller, attempt.clone())
+            .dispatch_publish(&context, &mut coordinator, caller, attempt.clone())
             .await;
         match result {
             DispatchResult::Done(result) => {
-                if matches!(
-                    &result,
-                    Err(PublishError::OutcomeUnknown
-                        | PublishError::Deadline
-                        | PublishError::Unavailable
-                        | PublishError::NotAdmitted(AdmissionFailure::NotLeader))
-                ) {
-                    // D04 abandons its local leader proof for these outcomes.
-                    // Require the next renewal to reacquire one before another
-                    // publication is attempted.
+                if coordinator.has_live_session() {
                     self.publication_proof_uncertain
-                        .store(true, Ordering::SeqCst);
+                        .store(false, Ordering::SeqCst);
                 }
                 Ok(ApplicationOutcome::Publish {
                     request_id,
@@ -520,8 +526,6 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
                 Err(pre_dispatch_stop(&context))
             }
             DispatchResult::CancelledAfter | DispatchResult::DeadlineAfter => {
-                self.publication_proof_uncertain
-                    .store(true, Ordering::SeqCst);
                 Ok(ApplicationOutcome::Publish {
                     request_id,
                     capability,
@@ -552,6 +556,11 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
     ) -> Result<ApplicationOutcome, ServiceError> {
         let method = ApplicationMethod::ReconcilePublication;
         let context = self.admit(leaf_der, method, header, grpc_timeout, intent.shard())?;
+        #[cfg(test)]
+        if let Err(error) = self.pause_at_service_entry(&context).await {
+            self.stats.reject();
+            return Err(error);
+        }
         let request_id = context.request_id();
 
         let mut coordinator = self.exclusive_turn(&context)?;
@@ -561,14 +570,22 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
         // deliberately does not require current epoch, live membership, grant
         // or leadership. It may only mint the node form for the original bound
         // incarnation.
-        let caller = self
+        let caller = match self
             .issue_historical_caller(&mut coordinator, &context)
-            .await?;
+            .await
+        {
+            Ok(caller) => caller,
+            Err(error) => {
+                self.stats.reject();
+                return Err(error);
+            }
+        };
         if caller.node_identity() != Some((intent.owner().node_id(), intent.owner().incarnation()))
         {
             self.stats.reject();
             return Err(ServiceError::new(ErrorCode::Forbidden, Some(request_id)));
         }
+        self.refuse_if_renewal_due(&context)?;
         context.check_live()?;
 
         self.stats
@@ -632,6 +649,19 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
         Ok(context)
     }
 
+    /// Refuses publication dispatch while a dropped or uncertain invocation
+    /// requires a successful renewal proof first.
+    fn refuse_if_proof_uncertain(&self, context: &ApplicationContext) -> Result<(), ServiceError> {
+        if self.publication_proof_uncertain.load(Ordering::SeqCst) {
+            self.stats.reject();
+            return Err(ServiceError::new(
+                ErrorCode::Unavailable,
+                Some(context.request_id()),
+            ));
+        }
+        Ok(())
+    }
+
     /// Refuses application dispatch while a host renewal is due.
     fn refuse_if_renewal_due(&self, context: &ApplicationContext) -> Result<(), ServiceError> {
         if self.renewal_due.load(Ordering::SeqCst) {
@@ -668,10 +698,7 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
         coordinator: &mut CoordinatorDriver<C>,
         context: &ApplicationContext,
     ) -> Result<PublicationCaller, ServiceError> {
-        coordinator
-            .issue_node_caller(context.peer())
-            .await
-            .map_err(|error| map_issuer_error(error, context.request_id()))
+        Self::bounded_issuer(context, coordinator.issue_node_caller(context.peer())).await
     }
 
     async fn issue_historical_caller(
@@ -679,16 +706,45 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
         coordinator: &mut CoordinatorDriver<C>,
         context: &ApplicationContext,
     ) -> Result<PublicationCaller, ServiceError> {
-        coordinator
-            .issue_historical_node_caller(context.peer())
-            .await
-            .map_err(|error| map_issuer_error(error, context.request_id()))
+        Self::bounded_issuer(
+            context,
+            coordinator.issue_historical_node_caller(context.peer()),
+        )
+        .await
+    }
+
+    /// Bounds one issuer I/O future by the effective call deadline and
+    /// cancellation token, with deadline precedence. Dropping the losing future
+    /// also drops the exclusive Coordinator guard and permits owned by the
+    /// enclosing operation.
+    async fn bounded_issuer<F>(
+        context: &ApplicationContext,
+        future: F,
+    ) -> Result<PublicationCaller, ServiceError>
+    where
+        F: std::future::Future<Output = Result<PublicationCaller, ControlError>>,
+    {
+        context.check_live()?;
+        let cancel = context.cancellation_token();
+        let deadline = context.deadline();
+        let mut future = std::pin::pin!(future);
+        let result = tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(deadline) => {
+                return Err(pre_dispatch_stop(context));
+            }
+            _ = cancel.cancelled() => {
+                return Err(pre_dispatch_stop(context));
+            }
+            result = &mut future => result,
+        };
+        result.map_err(|error| map_issuer_error(error, context.request_id()))
     }
 
     async fn dispatch_publish(
         &self,
         context: &ApplicationContext,
-        coordinator: MutexGuard<'_, CoordinatorDriver<C>>,
+        coordinator: &mut MutexGuard<'_, CoordinatorDriver<C>>,
         caller: PublicationCaller,
         attempt: PublishAttempt,
     ) -> DispatchResult<Result<ReconcileOutcome, PublishError>> {
@@ -697,10 +753,14 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
         let deadline = context.deadline();
         let verifier = &self.verifier;
         let objects = Arc::clone(&self.objects);
+        let stats = &self.stats;
+        let uncertain = &self.publication_proof_uncertain;
+        let driver: &mut CoordinatorDriver<C> = coordinator;
         let dispatch = async {
             started.store(true, Ordering::SeqCst);
-            let mut coordinator = coordinator;
-            coordinator
+            stats.publish_dispatched.fetch_add(1, Ordering::Relaxed);
+            uncertain.store(true, Ordering::SeqCst);
+            driver
                 .publish_generation(&caller, attempt, verifier, objects)
                 .await
         };
@@ -844,11 +904,89 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
         (arrived_rx, release_tx)
     }
 
-    async fn pause_before_dispatch(&self) {
+    /// Arms one deterministic service-entry barrier after permit acquisition
+    /// and before the exclusive Coordinator gate. Every call while armed
+    /// reports arrival and waits until the release watch is true.
+    pub(crate) fn arm_service_entry(
+        &self,
+    ) -> (
+        tokio::sync::mpsc::UnboundedReceiver<()>,
+        tokio::sync::watch::Sender<bool>,
+    ) {
+        let (arrived, arrived_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (release_tx, release) = tokio::sync::watch::channel(false);
+        *self.service_entry_pause.lock().unwrap() = Some(ServiceEntryPause { arrived, release });
+        (arrived_rx, release_tx)
+    }
+
+    /// Disarms the test-only service-entry barrier.
+    pub(crate) fn disarm_service_entry(&self) {
+        *self.service_entry_pause.lock().unwrap() = None;
+    }
+
+    async fn pause_at_service_entry(
+        &self,
+        context: &ApplicationContext,
+    ) -> Result<(), ServiceError> {
+        let pause = self
+            .service_entry_pause
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|pause| (pause.arrived.clone(), pause.release.clone()));
+        let Some((arrived, mut release)) = pause else {
+            return context.check_live();
+        };
+        let _ = arrived.send(());
+        let cancel = context.cancellation_token();
+        let deadline = context.deadline();
+        let wait = async {
+            loop {
+                if *release.borrow() {
+                    return true;
+                }
+                if release.changed().await.is_err() {
+                    return true;
+                }
+            }
+        };
+        tokio::pin!(wait);
+        let released = tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(deadline) => false,
+            _ = cancel.cancelled() => false,
+            result = &mut wait => result,
+        };
+        if released {
+            context.check_live()
+        } else {
+            Err(pre_dispatch_stop(context))
+        }
+    }
+
+    async fn pause_before_dispatch(
+        &self,
+        context: &ApplicationContext,
+    ) -> Result<(), ServiceError> {
         let pause = self.pre_dispatch_pause.lock().unwrap().take();
-        if let Some(pause) = pause {
-            let _ = pause.arrived.send(());
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(10), pause.release).await;
+        let Some(pause) = pause else {
+            return context.check_live();
+        };
+        let _ = pause.arrived.send(());
+        let cancel = context.cancellation_token();
+        let deadline = context.deadline();
+        let release = pause.release;
+        tokio::pin!(release);
+        let released = tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(deadline) => false,
+            _ = cancel.cancelled() => false,
+            result = &mut release => result.is_ok(),
+        };
+        if released {
+            context.check_live()
+        } else {
+            Err(pre_dispatch_stop(context))
         }
     }
 }
