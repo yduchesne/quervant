@@ -592,6 +592,89 @@ struct KnownWriter {
     target: Option<LocalWriterTarget>,
 }
 
+/// The last completely validated QPUB comparison binding for one local writer
+/// shard. It is a bounded refusal guard only, never an authority or a
+/// readiness proof; D04 QPUB remains authoritative after every restart.
+struct RetainedWriterFloor {
+    binding: WriterTargetBinding,
+    desired: bool,
+}
+
+#[derive(Default)]
+struct WriterFloorState {
+    floors: Vec<RetainedWriterFloor>,
+}
+
+impl WriterFloorState {
+    fn update_desired(&mut self, desired: &[Assignment]) {
+        for floor in &mut self.floors {
+            let shard = floor.binding.assignment.shard();
+            let node = floor.binding.assignment.node_id();
+            floor.desired = desired.iter().any(|candidate| {
+                candidate.role() == AssignmentRole::WriterIntent
+                    && candidate.shard() == shard
+                    && candidate.node_id() == node
+            });
+        }
+    }
+
+    fn prune(&mut self, owner: &LocalOwner) {
+        self.prune_with(|shard| owner.shard_operation_retained(shard));
+    }
+
+    fn prune_with(&mut self, retained: impl Fn(LogicalShardId) -> bool) {
+        self.floors
+            .retain(|floor| floor.desired || retained(floor.binding.assignment.shard()));
+    }
+
+    fn advance(
+        &mut self,
+        candidate: &WriterTargetBinding,
+        owner: &LocalOwner,
+    ) -> Result<(), WriterError> {
+        self.advance_with(candidate, |shard| owner.shard_operation_retained(shard))
+    }
+
+    fn advance_with(
+        &mut self,
+        candidate: &WriterTargetBinding,
+        retained: impl Fn(LogicalShardId) -> bool,
+    ) -> Result<(), WriterError> {
+        self.prune_with(&retained);
+        let shard = candidate.assignment.shard();
+        if let Some(floor) = self
+            .floors
+            .iter_mut()
+            .find(|floor| floor.binding.assignment.shard() == shard)
+        {
+            return match classify_binding_change(&floor.binding, candidate) {
+                BindingChange::Same => {
+                    floor.desired = true;
+                    Ok(())
+                }
+                BindingChange::Successor => {
+                    floor.binding = candidate.clone();
+                    floor.desired = true;
+                    Ok(())
+                }
+                BindingChange::DivergentEqualGeneration => {
+                    Err(WriterError::DivergentEqualGeneration)
+                }
+                BindingChange::TargetRegression => Err(WriterError::TargetRegression),
+                BindingChange::RegressiveAuthority => Err(WriterError::RegressiveAuthority),
+            };
+        }
+        if self.floors.len() >= MAX_WRITER_RECORDS {
+            return Err(WriterError::Capacity);
+        }
+        self.floors.push(RetainedWriterFloor {
+            binding: candidate.clone(),
+            desired: true,
+        });
+        Ok(())
+    }
+}
+
 struct WriterLifecycleState<S: ObjectStore + 'static> {
     installed: Vec<InstalledWriter<S>>,
     pending: Vec<PendingWriter<S>>,
@@ -801,6 +884,7 @@ pub(crate) struct WriterLifecycle<S: ObjectStore + 'static> {
     config: WriterConfig,
     registry: AnalyzerRegistry,
     state: Mutex<WriterLifecycleState<S>>,
+    floors: Arc<Mutex<WriterFloorState>>,
     transition: Mutex<()>,
     lanes: WriterLanes,
     counters: WriterCounters,
@@ -885,6 +969,7 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
             config,
             registry: AnalyzerRegistry::builtin(),
             state: Mutex::new(WriterLifecycleState::default()),
+            floors: Arc::new(Mutex::new(WriterFloorState::default())),
             transition: Mutex::new(()),
             lanes: WriterLanes::new(),
             counters: WriterCounters::default(),
@@ -1102,6 +1187,7 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
             Ok(fields) => fields,
             Err(rejection) => return Err(self.reject_evidence(assignment, rejection)),
         };
+        self.note_validated_desire(evidence.snapshot.desired());
 
         let mut selected: Option<WriterTargetBinding> = None;
         let installed = {
@@ -1124,6 +1210,9 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
             {
                 Ok(candidate) => {
                     if candidate == binding {
+                        if let Err(error) = self.advance_floor(&candidate) {
+                            return Err(self.fence_and_retire(assignment, error));
+                        }
                         if self.operation_ready(operation, &cell)
                             && cell.lock().expect("writer cell lock").binding.as_ref()
                                 == Some(&binding)
@@ -1176,7 +1265,12 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
                                 self.fence_and_retire(assignment, WriterError::RegressiveAuthority)
                             );
                         }
-                        BindingChange::Successor => selected = Some(candidate),
+                        BindingChange::Successor => {
+                            if let Err(error) = self.advance_floor(&candidate) {
+                                return Err(self.fence_and_retire(assignment, error));
+                            }
+                            selected = Some(candidate);
+                        }
                     }
                 }
                 Err(SelectionFailure::NotEligible) => {}
@@ -1248,10 +1342,25 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
         if !settled.is_some_and(|snapshot| snapshot.phase == Phase::Active) {
             self.discard_pending(operation);
             let observed = cell.lock().expect("writer cell lock").failure;
-            let _ = self.owner.cancel(operation);
+            let cleanup_pending = settled.is_some_and(|snapshot| {
+                snapshot.outcome == Some(OperationOutcome::CleanupPending) || snapshot.uncertain
+            });
+            if !cleanup_pending {
+                let _ = self.owner.cancel(operation);
+            }
+            let cleanup_pending = self.owner.operation(operation).is_some_and(|snapshot| {
+                snapshot.outcome == Some(OperationOutcome::CleanupPending) || snapshot.uncertain
+            });
             if let Some(error) = observed {
                 self.fence(assignment);
+                if cleanup_pending {
+                    return Err(WriterError::CleanupPending);
+                }
                 return Err(error);
+            }
+            if cleanup_pending {
+                self.fence(assignment);
+                return Err(WriterError::CleanupPending);
             }
             let draining = self.state.lock().expect("writer state lock").draining;
             if draining {
@@ -1290,38 +1399,51 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
             self.fence(assignment);
             return Err(WriterError::StaleCompletion);
         }
-        let published = {
+        let publication = {
             let _transition = self.transition.lock().expect("writer transition lock");
-            let draining = self.state.lock().expect("writer state lock").draining;
-            let active = self
-                .owner
-                .operation(operation)
-                .is_some_and(|snapshot| snapshot.phase == Phase::Active);
-            if draining || !active {
-                false
-            } else {
-                let mut state = self.state.lock().expect("writer state lock");
-                state
-                    .pending
-                    .retain(|pending| pending.operation != operation);
-                state
-                    .installed
-                    .retain(|installed| installed.binding.assignment != assignment);
-                state.installed.push(InstalledWriter {
-                    binding: final_binding.clone(),
-                    operation,
-                    cell,
-                });
-                if let Some(known) = state
-                    .known
-                    .iter_mut()
-                    .rev()
-                    .find(|known| known.operation == operation)
-                {
-                    known.target = Some(final_binding.target);
+            let mut floors = self.floors.lock().expect("writer floor lock");
+            match floors.advance(&final_binding, &self.owner) {
+                Err(error) => Err(error),
+                Ok(()) => {
+                    let draining = self.state.lock().expect("writer state lock").draining;
+                    let active = self
+                        .owner
+                        .operation(operation)
+                        .is_some_and(|snapshot| snapshot.phase == Phase::Active);
+                    if draining || !active {
+                        Ok(false)
+                    } else {
+                        let mut state = self.state.lock().expect("writer state lock");
+                        state
+                            .pending
+                            .retain(|pending| pending.operation != operation);
+                        state
+                            .installed
+                            .retain(|installed| installed.binding.assignment != assignment);
+                        state.installed.push(InstalledWriter {
+                            binding: final_binding.clone(),
+                            operation,
+                            cell,
+                        });
+                        if let Some(known) = state
+                            .known
+                            .iter_mut()
+                            .rev()
+                            .find(|known| known.operation == operation)
+                        {
+                            known.target = Some(final_binding.target);
+                        }
+                        state.clear_fenced(assignment);
+                        Ok(true)
+                    }
                 }
-                state.clear_fenced(assignment);
-                true
+            }
+        };
+        let published = match publication {
+            Ok(published) => published,
+            Err(error) => {
+                self.discard_pending(operation);
+                return Err(self.fence_and_retire(assignment, error));
             }
         };
         if !published {
@@ -1366,6 +1488,7 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
             Ok(fields) => fields,
             Err(rejection) => return Err(self.reject_evidence(assignment, rejection)),
         };
+        self.note_validated_desire(evidence.snapshot.desired());
         let installed = {
             let state = self.state.lock().expect("writer state lock");
             state.installed(assignment).map(|installed| {
@@ -1393,31 +1516,50 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
         };
         if candidate != binding {
             let error = match classify_binding_change(&binding, &candidate) {
-                BindingChange::Same | BindingChange::Successor => WriterError::NotReady,
+                BindingChange::Same => WriterError::NotReady,
+                BindingChange::Successor => {
+                    if let Err(error) = self.advance_floor(&candidate) {
+                        return Err(self.fence_and_retire(assignment, error));
+                    }
+                    WriterError::NotReady
+                }
                 BindingChange::DivergentEqualGeneration => WriterError::DivergentEqualGeneration,
                 BindingChange::TargetRegression => WriterError::TargetRegression,
                 BindingChange::RegressiveAuthority => WriterError::RegressiveAuthority,
             };
             return Err(self.fence_and_retire(assignment, error));
         }
+        let mut floor_error = None;
         let guard = {
             let _transition = self.transition.lock().expect("writer transition lock");
-            let draining = self.state.lock().expect("writer state lock").draining;
-            if draining {
-                return Err(WriterError::Unavailable);
+            let mut floors = self.floors.lock().expect("writer floor lock");
+            if let Err(error) = floors.advance(&binding, &self.owner) {
+                floor_error = Some(error);
+                None
+            } else {
+                let draining = self.state.lock().expect("writer state lock").draining;
+                if draining {
+                    return Err(WriterError::Unavailable);
+                }
+                if !self.operation_ready(operation, &cell) {
+                    return Err(WriterError::NotReady);
+                }
+                let guard = self.owner.pin(operation).map_err(WriterError::from_local)?;
+                let cell_matches =
+                    cell.lock().expect("writer cell lock").binding.as_ref() == Some(&binding);
+                if !cell_matches {
+                    drop(guard);
+                    return Err(WriterError::NotReady);
+                }
+                self.clear_fence(assignment);
+                Some(guard)
             }
-            if !self.operation_ready(operation, &cell) {
-                return Err(WriterError::NotReady);
-            }
-            let guard = self.owner.pin(operation).map_err(WriterError::from_local)?;
-            let cell_matches =
-                cell.lock().expect("writer cell lock").binding.as_ref() == Some(&binding);
-            if !cell_matches {
-                drop(guard);
-                return Err(WriterError::NotReady);
-            }
-            self.clear_fence(assignment);
-            guard
+        };
+        if let Some(error) = floor_error {
+            return Err(self.fence_and_retire(assignment, error));
+        }
+        let Some(guard) = guard else {
+            return Err(self.fence_and_retire(assignment, WriterError::NotReady));
         };
         Ok(WriterWorkGuard {
             binding,
@@ -1726,7 +1868,16 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
             .select_with_operation(operation, assignment, &fields)
             .await
         {
-            Ok(binding) => Ok(binding),
+            Ok(binding) => match self.advance_floor(&binding) {
+                Ok(()) => Ok(binding),
+                Err(error) => {
+                    if requires_predecessor_retirement(error) {
+                        Err(WriterRejection::terminal(error))
+                    } else {
+                        Err(WriterRejection::uncertain(error))
+                    }
+                }
+            },
             Err(SelectionFailure::NotEligible) => {
                 Err(WriterRejection::uncertain(WriterError::StaleCompletion))
             }
@@ -1799,19 +1950,38 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
     }
 
     fn prune(&self) {
-        let mut state = self.state.lock().expect("writer state lock");
-        state
-            .pending
-            .retain(|pending| self.owner.operation_retained(pending.assignment));
-        state
-            .installed
-            .retain(|installed| self.owner.operation_retained(installed.binding.assignment));
-        let drained = std::mem::take(&mut state.drained);
-        state.fenced.retain(|assignment| {
-            self.owner.operation_retained(*assignment) || drained.contains(assignment)
-        });
-        state.drained = drained;
-        state.retain_live_first(&self.owner);
+        {
+            let mut state = self.state.lock().expect("writer state lock");
+            state
+                .pending
+                .retain(|pending| self.owner.operation_retained(pending.assignment));
+            state
+                .installed
+                .retain(|installed| self.owner.operation_retained(installed.binding.assignment));
+            let drained = std::mem::take(&mut state.drained);
+            state.fenced.retain(|assignment| {
+                self.owner.operation_retained(*assignment) || drained.contains(assignment)
+            });
+            state.drained = drained;
+            state.retain_live_first(&self.owner);
+        }
+        self.floors
+            .lock()
+            .expect("writer floor lock")
+            .prune(&self.owner);
+    }
+
+    fn note_validated_desire(&self, desired: &[Assignment]) {
+        let mut floors = self.floors.lock().expect("writer floor lock");
+        floors.update_desired(desired);
+        floors.prune(&self.owner);
+    }
+
+    fn advance_floor(&self, binding: &WriterTargetBinding) -> Result<(), WriterError> {
+        self.floors
+            .lock()
+            .expect("writer floor lock")
+            .advance(binding, &self.owner)
     }
 
     fn discard_pending(&self, operation: LocalOperationId) {
@@ -1835,6 +2005,7 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
         let registry = self.registry.clone();
         let counters = self.counters.clone();
         let owner = Arc::clone(&self.owner);
+        let floors = Arc::clone(&self.floors);
         let body_cell = Arc::clone(&cell);
         let body: Box<dyn FnOnce(OperationScope) -> super::OpenFuture + Send + 'static> =
             Box::new(move |scope| {
@@ -1843,8 +2014,8 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
                         return fail(&body_cell, WriterError::Cancelled);
                     }
                     let scoped = Arc::new(scope.store(Arc::clone(&store)));
-                    let binding = match plan {
-                        OpenPlan::Known(binding) => binding,
+                    let (binding, provisional) = match plan {
+                        OpenPlan::Known(binding) => (binding, false),
                         OpenPlan::Provisional(fields) => {
                             let pointer =
                                 match read_pointer(scoped.as_ref(), assignment.shard(), &counters)
@@ -1865,12 +2036,20 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
                                     return OpenOutcome::Failed;
                                 }
                             };
-                            if owner.bind_target(scope.id(), binding.identity()).is_err() {
-                                return fail(&body_cell, WriterError::StaleCompletion);
-                            }
-                            binding
+                            (binding, true)
                         }
                     };
+                    if let Err(error) = floors
+                        .lock()
+                        .expect("writer floor lock")
+                        .advance(&binding, &owner)
+                    {
+                        body_cell.lock().expect("writer cell lock").failure = Some(error);
+                        return OpenOutcome::Failed;
+                    }
+                    if provisional && owner.bind_target(scope.id(), binding.identity()).is_err() {
+                        return fail(&body_cell, WriterError::StaleCompletion);
+                    }
                     if scope.is_cancelled() {
                         return fail(&body_cell, WriterError::Cancelled);
                     }
@@ -2052,6 +2231,12 @@ fn classify_binding_change(
     if left == right {
         return BindingChange::Same;
     }
+    if let (LocalWriterTarget::Committed(old), LocalWriterTarget::Committed(new)) =
+        (left.target, right.target)
+        && new.generation() < old.generation()
+    {
+        return BindingChange::RegressiveAuthority;
+    }
     if same_authority_domain(left, right) {
         if matches!(
             (left.target, right.target),
@@ -2061,6 +2246,9 @@ fn classify_binding_change(
         }
         if left.target == right.target || same_generation(left, right) {
             return BindingChange::DivergentEqualGeneration;
+        }
+        if right.pointer_revision <= left.pointer_revision {
+            return BindingChange::RegressiveAuthority;
         }
         return BindingChange::Successor;
     }
@@ -2411,5 +2599,106 @@ mod control_error_classification_tests {
                 WriterAuthorityFailure::Uncertain(ProofFailure::SourceUnavailable)
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod floor_tests {
+    use super::*;
+    use crate::catalog::{ClusterId, IndexId, RoutingTopology, SchemaVersion};
+    use crate::publication::{OwnerEpoch, RecoveryGeneration};
+
+    fn binding(shard_number: u32, revision: u64) -> WriterTargetBinding {
+        let cluster = ClusterId::from_bytes([0x21; 16]).unwrap();
+        let routing = RoutingTopology::new(16).unwrap();
+        let shard = routing
+            .shard(cluster, IndexId::new(1).unwrap(), shard_number)
+            .unwrap();
+        let assignment = Assignment::new(
+            shard,
+            AssignmentRole::WriterIntent,
+            crate::control::NodeId::new(1).unwrap(),
+            crate::control::Incarnation::new(1).unwrap(),
+            crate::control::AssignmentRevision::new(1).unwrap(),
+        )
+        .unwrap();
+        let recovery_generation = RecoveryGeneration::new(1).unwrap();
+        let epoch = OwnerEpoch::new(1).unwrap();
+        let grant = WriterGrant::new(
+            shard,
+            recovery_generation,
+            epoch,
+            crate::publication::GrantId::from_parts(recovery_generation, epoch),
+            crate::control::NodeId::new(1).unwrap(),
+            crate::control::Incarnation::new(1).unwrap(),
+            crate::control::AssignmentRevision::new(1).unwrap(),
+            SchemaVersion::INITIAL,
+            [0x11; 32],
+            routing,
+        )
+        .unwrap();
+        let owner = InstalledOwner::new(
+            crate::control::NodeId::new(1).unwrap(),
+            crate::control::Incarnation::new(1).unwrap(),
+            epoch,
+            crate::publication::GrantId::from_parts(recovery_generation, epoch),
+            recovery_generation,
+        )
+        .unwrap();
+        let control = crate::catalog::codec::RecoveryControl::initial(shard);
+        let recovery = RecoveryDomain::from_control(shard, &control).unwrap();
+        WriterTargetBinding::new(
+            assignment,
+            SchemaVersion::INITIAL,
+            [0x11; 32],
+            routing,
+            grant,
+            owner,
+            recovery,
+            PointerRevision::new(revision).unwrap(),
+            LocalWriterTarget::Empty,
+        )
+    }
+
+    #[test]
+    fn writer_floor_refuses_capacity_without_evicting_relevant_bindings() {
+        let mut state = WriterFloorState::default();
+        for shard in 0..u32::try_from(MAX_WRITER_RECORDS).unwrap() {
+            let candidate = binding(shard, 2);
+            state.advance_with(&candidate, |_| false).unwrap();
+        }
+        assert_eq!(state.floors.len(), MAX_WRITER_RECORDS);
+        let before: Vec<WriterTargetBinding> = state
+            .floors
+            .iter()
+            .map(|floor| floor.binding.clone())
+            .collect();
+        assert_eq!(
+            state.advance_with(&binding(MAX_WRITER_RECORDS as u32, 2), |_| false),
+            Err(WriterError::Capacity)
+        );
+        let after: Vec<WriterTargetBinding> = state
+            .floors
+            .iter()
+            .map(|floor| floor.binding.clone())
+            .collect();
+        assert_eq!(after, before, "no still-relevant floor is silently evicted");
+    }
+
+    #[test]
+    fn writer_floor_prunes_only_after_verified_desire_loss_and_release() {
+        let mut state = WriterFloorState::default();
+        let candidate = binding(0, 2);
+        state.advance_with(&candidate, |_| false).unwrap();
+        assert!(state.floors[0].desired);
+        state.update_desired(&[]);
+        assert!(!state.floors[0].desired);
+        state.prune_with(|_| true);
+        assert_eq!(state.floors.len(), 1, "still-owned shard retains its floor");
+        state.prune_with(|_| false);
+        assert!(
+            state.floors.is_empty(),
+            "released undemanded floor is removed"
+        );
     }
 }

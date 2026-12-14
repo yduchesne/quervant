@@ -107,7 +107,7 @@ use crate::capacity::{
     CapacityDenial, CapacityEntry, CapacityRoster, ChargePhase, EffectiveCapacity, NodeShare,
     NodeUsage, PhysicalCharge, PhysicalRole, charge_usage,
 };
-use crate::catalog::ClusterId;
+use crate::catalog::{ClusterId, LogicalShardId};
 use crate::control::types::{CORE_FORMAT_MAJOR, CORE_FORMAT_MINOR};
 use crate::control::{
     Assignment, AssignmentRole, ControlError, ControlView, Incarnation, NodeId, NodeMode,
@@ -2290,6 +2290,18 @@ impl LocalOwner {
             .records
             .iter()
             .any(|record| record.id.assignment == assignment)
+    }
+
+    /// Whether any retained writer operation still belongs to one shard.
+    ///
+    /// The bounded writer floor guard uses this to retain its last validated
+    /// comparison binding until local ownership of the shard is actually
+    /// released, without conflating a different shard or reader record.
+    pub(crate) fn shard_operation_retained(&self, shard: LogicalShardId) -> bool {
+        let state = self.inner.lock();
+        state.records.iter().any(|record| {
+            record.role == PhysicalRole::Writer && record.id.assignment.shard() == shard
+        })
     }
 
     /// The exact retiring operation of one assignment whose owned cleanup is
