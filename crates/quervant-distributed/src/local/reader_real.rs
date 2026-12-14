@@ -72,10 +72,13 @@ use quervant_objectstore::{
 };
 
 use cluster_fixture::ClusterFixture;
+use etcd_client::{Compare, Txn, TxnOp};
+use quervant_distributed::control::encode_live;
 use support_publication::PublicationFixture;
 
 use super::reader::{
-    GuardedReaderAuthority, ReaderConfig, ReaderError, ReaderLifecycle, ReaderObservation,
+    GuardedReaderAuthority, InProcessReaderProbe, ReaderConfig, ReaderError, ReaderLifecycle,
+    ReaderObservation,
 };
 use super::{LocalOwner, LocalProofSource, ProofFailure};
 
@@ -898,13 +901,14 @@ struct RealReaderRig {
     root: Arc<S3ObjectStore>,
     writer: Arc<S3ObjectStore>,
     reader: Arc<PauseStore>,
-    lifecycle: ReaderLifecycle<PauseStore>,
+    lifecycle: Arc<ReaderLifecycle<PauseStore>>,
     authority: Arc<GuardedReaderAuthority>,
     workspace: PathBuf,
     verifier: PublicationVerifier,
     schema: Schema,
     enrollment: EnrollmentEntry,
     roster: EnrollmentRoster,
+    capacity: quervant_distributed::capacity::CapacityRoster,
     reader_assignment: Assignment,
     second_renewal: Option<(
         tokio::sync::oneshot::Sender<()>,
@@ -944,6 +948,28 @@ impl RealReaderRig {
         materializations: u64,
         pause_before_finish: bool,
         second_node: bool,
+    ) -> Self {
+        Self::start_staged_target(
+            label,
+            reader_capacity,
+            bootstrap_slots,
+            materializations,
+            pause_before_finish,
+            second_node,
+            2,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_staged_target(
+        label: &str,
+        reader_capacity: u8,
+        bootstrap_slots: u8,
+        materializations: u64,
+        pause_before_finish: bool,
+        second_node: bool,
+        target_readers: u8,
     ) -> Self {
         let schema = text_schema();
         let cluster = ClusterFixture::start().await;
@@ -1022,7 +1048,10 @@ impl RealReaderRig {
                 .expect("configure node 2");
         }
         enrollment_coord
-            .manage_index(index_id(), PlacementPolicy::new(2, 2, 3, 3, 4).unwrap())
+            .manage_index(
+                index_id(),
+                PlacementPolicy::new(target_readers, 2, 3, 3, 4).unwrap(),
+            )
             .await
             .expect("manage index");
         let mut agent = NodeAgent::new_guarded(
@@ -1074,7 +1103,9 @@ impl RealReaderRig {
         acquire(&mut coord).await;
         let mut reader_assignment =
             ensure_assignments(&mut coord, &cluster, &mut agent, second_agent.as_mut()).await;
-        if let Some(other) = second_agent.as_mut() {
+        if target_readers >= 2
+            && let Some(other) = second_agent.as_mut()
+        {
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
             loop {
                 agent.tick().await.expect("renew node 1");
@@ -1115,7 +1146,12 @@ impl RealReaderRig {
         }
         // Reader credentials are provisioned from the observed desired
         // placement and only before any reader observation or activation.
-        provision_exact_recovery_grants(&cluster, logical_shard(0), second_node).await;
+        provision_exact_recovery_grants(
+            &cluster,
+            logical_shard(0),
+            second_node && target_readers >= 2,
+        )
+        .await;
         let second_renewal = second_agent.map(|mut other| {
             let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel();
             let keeper = tokio::spawn(async move {
@@ -1191,7 +1227,9 @@ impl RealReaderRig {
             capacity_entries,
         )
         .unwrap();
-        if let Some(foreign_profile) = second_profile {
+        if target_readers >= 2
+            && let Some(foreign_profile) = second_profile
+        {
             let mut reader = ControlReader::new(cluster.endpoints(&cluster.pki.observer));
             let view = reader.view().await.expect("independent two-node view");
             assert_eq!(view.nodes().len(), 2, "both configured nodes are visible");
@@ -1233,7 +1271,7 @@ impl RealReaderRig {
         let authority = Arc::new(GuardedReaderAuthority::new(agent, enrollment.clone()));
         let owner = Arc::new(
             LocalOwner::new(
-                capacity,
+                capacity.clone(),
                 node(),
                 authority.clone() as Arc<dyn LocalProofSource>,
             )
@@ -1245,7 +1283,12 @@ impl RealReaderRig {
             .with_max_concurrent_ranges(2)
             .with_max_concurrent_segment_fills(2);
         let authority_dyn: Arc<dyn super::reader::ReaderAuthority> = authority.clone();
-        let lifecycle = ReaderLifecycle::new(owner, authority_dyn, Arc::clone(&reader), config);
+        let lifecycle = Arc::new(ReaderLifecycle::new(
+            owner,
+            authority_dyn,
+            Arc::clone(&reader),
+            config,
+        ));
 
         Self {
             cluster,
@@ -1261,6 +1304,7 @@ impl RealReaderRig {
             schema,
             enrollment,
             roster,
+            capacity,
             reader_assignment,
             second_renewal,
             published: None,
@@ -1300,6 +1344,13 @@ impl RealReaderRig {
 
     async fn keepalive(&self) {
         self.authority.refresh().await;
+    }
+
+    async fn stop_second_renewal(&mut self) {
+        if let Some((stop, keeper)) = self.second_renewal.take() {
+            let _ = stop.send(());
+            let _ = keeper.await;
+        }
     }
 
     async fn reconcile(&self, assignment: Assignment) -> Result<ReaderObservation, ReaderError> {
@@ -3337,4 +3388,186 @@ async fn reader_report_real_t8_stale_identity_and_divergent_pointer() {
 #[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
 async fn reader_report_real_t9_drain_cleanup_and_lease_loss() {
     reader_report_real::t9_drain_cleanup_and_lease_loss().await;
+}
+
+/// Seed one canonical live report for a foreign node through root-only
+/// fixture access. This is fixture preparation, never a product write path.
+async fn seed_real_live_report(
+    rig: &RealReaderRig,
+    node: NodeId,
+    assignment: Assignment,
+    report: ReaderReport,
+) {
+    use crate::control::types::StoredReport;
+    let key = quervant_distributed::control::live_key(node);
+    let mut raw = rig.cluster.raw_client(&rig.cluster.pki.root).await;
+    let pair = raw.try_exact(&key).await.expect("read live").expect("live");
+    let mut live = crate::control::decode_live(&pair.value, &CID_BYTES, rig.cluster.native())
+        .expect("decode live");
+    live.reports.retain(|stored| {
+        !(stored.index_id == assignment.shard().index()
+            && stored.shard == assignment.shard().shard()
+            && stored.assignment_rev == assignment.assignment_revision())
+    });
+    live.reports.push(StoredReport {
+        index_id: assignment.shard().index(),
+        shard: assignment.shard().shard(),
+        assignment_rev: assignment.assignment_revision(),
+        report,
+    });
+    live.reports.sort_by_key(StoredReport::order_key);
+    live.report_seq = live.report_seq.checked_add(1).expect("report seq");
+    let bytes = encode_live(&CID_BYTES, rig.cluster.native(), &live);
+    let txn = Txn::new()
+        .when([Compare::mod_revision(
+            key.clone(),
+            etcd_client::CompareOp::Equal,
+            pair.mod_revision,
+        )])
+        .and_then([TxnOp::put(
+            key,
+            bytes,
+            Some(etcd_client::PutOptions::new().with_lease(live.lease_id)),
+        )])
+        .or_else(Vec::new());
+    let (succeeded, _) = raw.try_txn(txn).await.expect("seed report txn");
+    assert!(
+        succeeded,
+        "report seed applied at the observed live revision"
+    );
+}
+
+/// Seed one extra canonical desired reader row through root-only fixture
+/// access. This prepares the target+1 P-1 excess case without inventing a
+/// product write path; the guarded Coordinator still makes the only decision.
+async fn seed_real_second_reader(rig: &RealReaderRig, node: NodeId) -> Assignment {
+    use crate::control::types::ReaderRecord;
+    let key = quervant_distributed::control::state_key();
+    let mut raw = rig.cluster.raw_client(&rig.cluster.pki.root).await;
+    let pair = raw
+        .try_exact(&key)
+        .await
+        .expect("read state")
+        .expect("state");
+    let mut state =
+        crate::control::decode_state(&pair.value, &CID_BYTES, rig.cluster.native()).expect("state");
+    let revision = state.state_rev + 1;
+    state.state_rev = revision;
+    state.last_writing_term = state.last_writing_term.max(1);
+    let assignment = Assignment::new(
+        rig.shard(),
+        AssignmentRole::Reader,
+        node,
+        incarnation(),
+        AssignmentRevision::new(revision).unwrap(),
+    )
+    .unwrap();
+    let managed = state
+        .managed
+        .iter_mut()
+        .find(|managed| managed.index_id == rig.shard().index())
+        .expect("managed index");
+    managed.shards[0].readers.push(ReaderRecord {
+        node_id: node,
+        incarnation: incarnation(),
+        assignment_rev: assignment.assignment_revision(),
+        mode: ReaderMode::Assign,
+    });
+    managed.shards[0]
+        .readers
+        .sort_by_key(|reader| reader.node_id);
+    let bytes = crate::control::encode_state(&CID_BYTES, rig.cluster.native(), &state);
+    raw.try_put(&key, &bytes).await.expect("seed desired");
+    assignment
+}
+
+/// D05-D2 real boundary: a real local owner and the real etcd/RustFS authority
+/// jointly authorize exactly one guarded MarkDrain.
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn placement_real_d2_guarded_drain_uses_real_owner_and_authority() {
+    let mut rig =
+        RealReaderRig::start_staged_target("d05-d2-placement", 2, 2, 2, false, true, 1).await;
+    let local = rig.reader_assignment;
+    assert_eq!(
+        rig.reconcile(local).await.expect("local open"),
+        ReaderObservation::Empty
+    );
+    assert_eq!(
+        rig.authority
+            .report_status(&rig.lifecycle, local)
+            .await
+            .expect("local report"),
+        quervant_distributed::control::GuardedReportOutcome::Changed,
+        "the bridge commits the Bootstrapping opener and then the exact Empty report"
+    );
+
+    rig.stop_second_renewal().await;
+    assert_eq!(
+        rig.coord.resign().await.expect("D04 resign"),
+        quervant_distributed::control::ChangeOutcome::Changed
+    );
+    // Prepare the target+1 excess: the local exact owner remains the only
+    // configured comparison target while the foreign row is elective.
+    let foreign = seed_real_second_reader(&rig, NodeId::new(2).unwrap()).await;
+    seed_real_live_report(
+        &rig,
+        foreign.node_id(),
+        foreign,
+        ReaderReport::ReportedEmpty,
+    )
+    .await;
+
+    let pointer_before = rig.fixture.root_get(&rig.pointer_path()).body;
+    let mut reader = ControlReader::new(rig.cluster.endpoints(&rig.cluster.pki.observer));
+    let pointer = Arc::new(crate::control::placement::ObjectStorePointerReader::new(
+        Arc::clone(&rig.reader),
+    ));
+    let probe = Arc::new(InProcessReaderProbe::new(
+        Arc::clone(&rig.lifecycle),
+        cid(),
+        rig.cluster.native(),
+    ));
+    let mut guarded = Coordinator::with_guarded_placement(
+        rig.cluster.endpoints(&rig.cluster.pki.coord_b),
+        CoordinatorId::new(4).unwrap(),
+        rig.roster.clone(),
+        rig.capacity.clone(),
+        pointer,
+        probe,
+    )
+    .expect("guarded coordinator");
+    acquire(&mut guarded).await;
+    let mut view = reader.view().await.expect("initial view");
+    for _ in 0..50 {
+        let _ = guarded.tick().await.expect("guarded tick");
+        view = reader.view().await.expect("post-tick view");
+        if view.managed()[0].shards()[0]
+            .readers()
+            .iter()
+            .any(|candidate| {
+                candidate.assignment().node_id() == foreign.node_id()
+                    && candidate.desired_mode() == ReaderMode::Drain
+            })
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let shard = &view.managed()[0].shards()[0];
+    assert!(shard.readers().iter().any(|candidate| {
+        candidate.assignment().node_id() == foreign.node_id()
+            && candidate.desired_mode() == ReaderMode::Drain
+    }));
+    assert_eq!(
+        rig.lifecycle.status(local).observation,
+        ReaderObservation::Empty,
+        "the local exact owner remains physically installed"
+    );
+    assert_eq!(
+        rig.fixture.root_get(&rig.pointer_path()).body,
+        pointer_before,
+        "no QPUB bytes were written"
+    );
+    rig.finish().await;
 }

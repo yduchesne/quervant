@@ -85,6 +85,7 @@ mod backend;
 mod codec;
 mod driver;
 mod etcd;
+pub(crate) mod placement;
 mod scheduler;
 mod store;
 
@@ -93,7 +94,7 @@ pub mod types;
 #[cfg(test)]
 pub(crate) use backend::{live_key, state_key};
 #[cfg(test)]
-pub(crate) use codec::{decode_live, decode_state, encode_state};
+pub(crate) use codec::{decode_live, decode_state, encode_live, encode_state};
 pub(crate) use driver::GuardedReportOutcome;
 pub use driver::{ControlReader, Coordinator, NodeAgent, bootstrap_control};
 pub use etcd::ControlEndpoints;

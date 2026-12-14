@@ -1,6 +1,8 @@
 //! Control-plane placement tests.
 
 use super::*;
+use crate::enrollment::EnrollmentEntry;
+use sha2::{Digest, Sha256};
 
 #[tokio::test]
 async fn priority_and_stickiness() {
@@ -1122,4 +1124,1398 @@ async fn cap_scheduler() {
     );
     assert_eq!(txn_invocations(&connector), txns);
     assert_eq!(model_image(&connector.model.lock().unwrap()), capped);
+}
+
+// ===========================================================================
+// D05-D2 guarded replacement and placement reconciliation (T1–T11).
+// ===========================================================================
+
+use crate::publication::{CommittedGeneration, PublicationPointer};
+
+/// One independent native guarded-placement rig.
+struct D2Rig {
+    model: Arc<Mutex<Model>>,
+    connector: FakeConnector,
+    coord: CoordinatorDriver<FakeConnector>,
+    placement: Arc<TestPlacement>,
+    roster: EnrollmentRoster,
+    profiles: Vec<NodeProfile>,
+    nodes: BTreeMap<u64, NodeDriver<FakeConnector>>,
+    shard: LogicalShardId,
+}
+
+fn d2_roster(ids: &[u64]) -> EnrollmentRoster {
+    let entries = ids
+        .iter()
+        .map(|id| {
+            EnrollmentEntry::new(
+                format!("d2-node-{id:016x}"),
+                [u8::try_from(id % 251 + 1).unwrap(); 32],
+                NodeId::new(*id).unwrap(),
+                Incarnation::new(1).unwrap(),
+                crate::service::ServiceRole::SearchNode,
+            )
+            .unwrap()
+        })
+        .collect();
+    EnrollmentRoster::new(cid(), NATIVE, entries).unwrap()
+}
+
+impl D2Rig {
+    async fn start(ids: &[u64], reader_slots: u8, target: u8) -> Self {
+        let profiles: Vec<NodeProfile> = ids
+            .iter()
+            .map(|id| {
+                profile(
+                    *id,
+                    u32::try_from(*id).unwrap(),
+                    RoleMask::BOTH,
+                    reader_slots,
+                    2,
+                    reader_slots.min(2),
+                )
+            })
+            .collect();
+        Self::start_profiles(profiles, ids, target).await
+    }
+
+    async fn start_profiles(profiles: Vec<NodeProfile>, roster_ids: &[u64], target: u8) -> Self {
+        let (model, _seed) = model_with_catalog(1);
+        let shard = crate::catalog::RoutingTopology::new(1)
+            .unwrap()
+            .shard(cid(), id1(), 0)
+            .unwrap();
+        seed_normal_gate(&mut model.lock().unwrap(), shard);
+        let connector = FakeConnector::new(model.clone());
+        bootstrap(&connector).await;
+        let roster = d2_roster(roster_ids);
+        let placement = TestPlacement::new();
+        placement.set_pointer(shard, PublicationPointer::initial(shard));
+        let mut coord = guarded_coord(
+            connector.clone(),
+            roster.clone(),
+            &profiles,
+            placement.clone(),
+        );
+        assert!(matches!(
+            coord.tick().await.unwrap(),
+            CoordinatorTick::Acquired { .. }
+        ));
+        for candidate in &profiles {
+            assert_eq!(
+                coord.configure_node(*candidate).await.unwrap(),
+                ChangeOutcome::Changed
+            );
+        }
+        let mut nodes = BTreeMap::new();
+        for candidate in &profiles {
+            let id = candidate.node_id().get();
+            let mut driver = NodeDriver::new(
+                connector.clone(),
+                NodeId::new(id).unwrap(),
+                advert(RoleMask::BOTH),
+            );
+            assert!(matches!(
+                driver.tick().await.unwrap(),
+                NodeTick::Registered { .. }
+            ));
+            nodes.insert(id, driver);
+        }
+        assert_eq!(
+            coord.bootstrap_enrollment().await.unwrap(),
+            ChangeOutcome::Changed
+        );
+        for id in roster_ids {
+            assert_eq!(
+                coord
+                    .enrol_node(NodeId::new(*id).unwrap(), Incarnation::new(1).unwrap())
+                    .await
+                    .unwrap(),
+                ChangeOutcome::Changed
+            );
+        }
+        let policy = if target == 1 { policy_one() } else { policy() };
+        assert_eq!(
+            coord.manage_index(id1(), policy).await.unwrap(),
+            ChangeOutcome::Changed
+        );
+        Self {
+            model,
+            connector,
+            coord,
+            placement,
+            roster,
+            profiles,
+            nodes,
+            shard,
+        }
+    }
+
+    fn next_revision(&self) -> u64 {
+        current_state(&self.model).state_rev + 1
+    }
+
+    fn seed_rows(&self, writer: Option<u64>, readers: &[(u64, ReaderMode)]) -> u64 {
+        self.seed_rows_inc(
+            writer.map(|node| (node, 1)),
+            &readers
+                .iter()
+                .map(|(node, mode)| (*node, 1, *mode))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    fn seed_rows_inc(&self, writer: Option<(u64, u64)>, readers: &[(u64, u64, ReaderMode)]) -> u64 {
+        let revision = self.next_revision();
+        rewrite_state(&self.model, |state| {
+            state.last_writing_term = state.last_writing_term.max(1);
+            let managed = &mut state.managed[0];
+            let shard = &mut managed.shards[0];
+            shard.writer = writer.map(|(node, incarnation)| WriterRecord {
+                node_id: NodeId::new(node).unwrap(),
+                incarnation: Incarnation::new(incarnation).unwrap(),
+                assignment_rev: AssignmentRevision::new(revision).unwrap(),
+            });
+            shard.readers = readers
+                .iter()
+                .map(|(node, incarnation, mode)| ReaderRecord {
+                    node_id: NodeId::new(*node).unwrap(),
+                    incarnation: Incarnation::new(*incarnation).unwrap(),
+                    assignment_rev: AssignmentRevision::new(revision).unwrap(),
+                    mode: *mode,
+                })
+                .collect();
+            shard.readers.sort_by_key(|reader| reader.node_id);
+        });
+        let state = current_state(&self.model);
+        super::super::codec::validate_state_structure(&state)
+            .unwrap_or_else(|error| panic!("seeded state invalid: {error:?} {state:?}"));
+        revision
+    }
+
+    fn managed(&self) -> ManagedRecord {
+        current_state(&self.model).managed[0].clone()
+    }
+
+    async fn report(&mut self, node: u64, revision: u64, report: ReaderReport) {
+        let driver = self.nodes.get_mut(&node).expect("node");
+        let _ = driver
+            .report(
+                ReportRequest::new(
+                    id1(),
+                    0,
+                    AssignmentRevision::new(revision).unwrap(),
+                    Incarnation::new(1).unwrap(),
+                    report,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap_or_else(|error| {
+                panic!("fixture report node={node} rev={revision} report={report:?}: {error:?}")
+            });
+    }
+
+    async fn report_empty(&mut self, node: u64, revision: u64) {
+        self.report(node, revision, ReaderReport::Bootstrapping)
+            .await;
+        self.report(node, revision, ReaderReport::ReportedEmpty)
+            .await;
+    }
+
+    async fn report_ready(&mut self, node: u64, revision: u64, generation: u64, digest: u8) {
+        self.report(node, revision, ReaderReport::Bootstrapping)
+            .await;
+        self.report(
+            node,
+            revision,
+            ReaderReport::ReportedReady {
+                generation,
+                manifest_digest: [digest; 32],
+            },
+        )
+        .await;
+    }
+
+    async fn report_released(&mut self, node: u64, revision: u64) {
+        self.report(node, revision, ReaderReport::Released).await;
+    }
+
+    fn probe_empty(&self, node: u64, revision: u64) {
+        self.probe_target(node, revision, SlotTarget::Empty);
+    }
+
+    fn probe_committed(&self, node: u64, revision: u64, committed: CommittedGeneration) {
+        self.probe_target(node, revision, SlotTarget::Committed(committed));
+    }
+
+    fn probe_target(&self, node: u64, revision: u64, target: SlotTarget) {
+        let assignment = Assignment::new(
+            self.shard,
+            AssignmentRole::Reader,
+            NodeId::new(node).unwrap(),
+            Incarnation::new(1).unwrap(),
+            AssignmentRevision::new(revision).unwrap(),
+        )
+        .unwrap();
+        let managed = self.managed();
+        self.placement
+            .set_probe(slot_binding(&managed, assignment, target));
+    }
+
+    fn set_committed_pointer(&self, committed: CommittedGeneration) {
+        let revision = committed.generation().get() + 2;
+        self.placement.set_pointer(
+            self.shard,
+            PublicationPointer::test_normal(self.shard, revision, 1, Some(committed)),
+        );
+    }
+
+    async fn snapshot(&self) -> super::super::store::Snapshot {
+        let backend = self.connector.connect(0, deadline()).await.unwrap();
+        let mut store = Store::new(backend, cid(), NATIVE);
+        store.snapshot(deadline(), None, None).await.unwrap()
+    }
+
+    fn state_image(&self) -> (Vec<u8>, i64) {
+        raw_state(&self.model)
+    }
+}
+
+fn d2_committed(generation: u64, digest: u8) -> CommittedGeneration {
+    committed_descriptor(generation, digest)
+}
+
+fn d2_rows(state: &StateRecord) -> (Option<NodeId>, Vec<(NodeId, ReaderMode)>) {
+    let shard = &state.managed[0].shards[0];
+    (
+        shard.writer.as_ref().map(|writer| writer.node_id),
+        shard
+            .readers
+            .iter()
+            .map(|reader| (reader.node_id, reader.mode))
+            .collect(),
+    )
+}
+
+#[tokio::test]
+async fn placement_d2_t1_reports_require_a_positive_exact_owner_probe() {
+    let mut rig = D2Rig::start(&[1, 2], 2, 1).await;
+    let committed = d2_committed(1, 0x71);
+    rig.set_committed_pointer(committed);
+    let revision = rig.seed_rows(Some(1), &[(1, ReaderMode::Assign), (2, ReaderMode::Assign)]);
+    rig.report_ready(1, revision, 1, 0x71).await;
+    rig.report_ready(2, revision, 1, 0x71).await;
+    let before = rig.state_image();
+    let snapshot = rig.snapshot().await;
+    // Independent negative control: the retained D03 predicate accepts the
+    // matching report pair and would elect MarkDrain without any owner check.
+    assert!(matches!(
+        super::super::scheduler::choose_step(&snapshot).unwrap(),
+        Some(super::super::scheduler::Step::MarkDrain { node, .. })
+            if node == NodeId::new(2).unwrap()
+    ));
+
+    // The replacement owner is absent: no drain, no probe-retained evidence.
+    assert!(matches!(
+        rig.coord.tick().await.unwrap(),
+        CoordinatorTick::Stable { .. }
+    ));
+    assert_eq!(rig.state_image(), before, "no desired transition");
+    assert_eq!(rig.placement.probe_calls(), 1);
+    assert_eq!(rig.placement.pointer_reads(), 1);
+
+    // Installing the exact real owner target permits exactly one transition.
+    rig.probe_committed(1, revision, committed);
+    assert!(matches!(
+        rig.coord.tick().await.unwrap(),
+        CoordinatorTick::Changed { .. }
+    ));
+    let (_, rows) = d2_rows(&current_state(&rig.model));
+    assert_eq!(
+        rows,
+        vec![
+            (NodeId::new(1).unwrap(), ReaderMode::Assign),
+            (NodeId::new(2).unwrap(), ReaderMode::Drain)
+        ]
+    );
+}
+
+#[tokio::test]
+async fn placement_d2_t2_authority_advance_and_binding_divergence_defer() {
+    let mut rig = D2Rig::start(&[1, 2], 2, 1).await;
+    let first = d2_committed(1, 0x71);
+    rig.set_committed_pointer(first);
+    let revision = rig.seed_rows(Some(1), &[(1, ReaderMode::Assign), (2, ReaderMode::Assign)]);
+    rig.report_ready(1, revision, 1, 0x71).await;
+    rig.report_ready(2, revision, 1, 0x71).await;
+    rig.probe_committed(1, revision, first);
+    let before = rig.state_image();
+
+    // CURRENT advances while the reports and local binding remain old.
+    let second = d2_committed(2, 0x72);
+    rig.set_committed_pointer(second);
+    assert!(matches!(
+        rig.coord.tick().await.unwrap(),
+        CoordinatorTick::Stable { .. }
+    ));
+    assert_eq!(rig.state_image(), before);
+    assert_eq!(
+        rig.placement.pointer_reads(),
+        1,
+        "one bounded QPUB read before defer"
+    );
+
+    // A fresh report and matching physical open select the new authority.
+    // A Ready-to-Ready update is the canonical transition; the Bootstrapping
+    // opener is only valid before the first complete report.
+    rig.report(
+        1,
+        revision,
+        ReaderReport::ReportedReady {
+            generation: 2,
+            manifest_digest: [0x72; 32],
+        },
+    )
+    .await;
+    rig.report(
+        2,
+        revision,
+        ReaderReport::ReportedReady {
+            generation: 2,
+            manifest_digest: [0x72; 32],
+        },
+    )
+    .await;
+    rig.probe_committed(1, revision, second);
+    assert!(matches!(
+        rig.coord.tick().await.unwrap(),
+        CoordinatorTick::Changed { .. }
+    ));
+    let (_, rows) = d2_rows(&current_state(&rig.model));
+    assert!(
+        rows.iter()
+            .any(|(node, mode)| *node == NodeId::new(2).unwrap() && *mode == ReaderMode::Drain)
+    );
+
+    // Wrong schema/routing binding is refused even when the data identity looks
+    // equal: seed the same target with a divergent routing binding.
+    let mut rig = D2Rig::start(&[1, 2], 2, 1).await;
+    rig.set_committed_pointer(first);
+    let revision = rig.seed_rows(Some(1), &[(1, ReaderMode::Assign), (2, ReaderMode::Assign)]);
+    rig.report_ready(1, revision, 1, 0x71).await;
+    rig.report_ready(2, revision, 1, 0x71).await;
+    let managed = rig.managed();
+    let assignment = Assignment::new(
+        rig.shard,
+        AssignmentRole::Reader,
+        NodeId::new(1).unwrap(),
+        Incarnation::new(1).unwrap(),
+        AssignmentRevision::new(revision).unwrap(),
+    )
+    .unwrap();
+    let mut binding = slot_binding(&managed, assignment, SlotTarget::Committed(first));
+    binding.schema_sha = [0x99; 32];
+    rig.placement.set_probe(binding);
+    let before = rig.state_image();
+    assert!(matches!(
+        rig.coord.tick().await.unwrap(),
+        CoordinatorTick::Stable { .. }
+    ));
+    assert_eq!(rig.state_image(), before);
+}
+
+#[tokio::test]
+async fn placement_d2_t3_duplicate_domain_revoked_and_unenrolled_candidates_are_skipped() {
+    // Node 2 shares node 1's failure domain, so it is never a second reader.
+    let profiles = vec![
+        profile(1, 1, RoleMask::BOTH, 2, 2, 2),
+        profile(2, 1, RoleMask::BOTH, 2, 2, 2),
+        profile(3, 2, RoleMask::BOTH, 2, 2, 2),
+    ];
+    let mut rig = D2Rig::start_profiles(profiles, &[1, 2, 3], 2).await;
+    let revision = rig.seed_rows(Some(1), &[(1, ReaderMode::Assign)]);
+    rig.report_empty(1, revision).await;
+    rig.probe_empty(1, revision);
+    assert!(matches!(
+        rig.coord.tick().await.unwrap(),
+        CoordinatorTick::Changed { .. }
+    ));
+    let (_, rows) = d2_rows(&current_state(&rig.model));
+    assert!(
+        rows.iter()
+            .any(|(node, _)| *node == NodeId::new(3).unwrap())
+    );
+    assert!(
+        !rows
+            .iter()
+            .any(|(node, _)| *node == NodeId::new(2).unwrap())
+    );
+
+    // A revoked exact candidate is excluded; the next distinct-domain
+    // replacement is selected instead.
+    let mut rig = D2Rig::start(&[1, 2, 3], 2, 1).await;
+    assert_eq!(
+        rig.coord
+            .set_node_mode(NodeId::new(1).unwrap(), NodeMode::Draining)
+            .await
+            .unwrap(),
+        ChangeOutcome::Changed
+    );
+    let revision = rig.seed_rows(Some(3), &[(1, ReaderMode::Assign)]);
+    rig.report_empty(1, revision).await;
+    assert_eq!(
+        rig.coord
+            .revoke_node(NodeId::new(2).unwrap(), Incarnation::new(1).unwrap())
+            .await
+            .unwrap(),
+        ChangeOutcome::Changed
+    );
+    assert!(matches!(
+        rig.coord.tick().await.unwrap(),
+        CoordinatorTick::Changed { .. }
+    ));
+    let (_, rows) = d2_rows(&current_state(&rig.model));
+    assert_eq!(rows.len(), 2, "old draining reader plus one replacement");
+    assert!(
+        rows.iter()
+            .any(|(node, _)| *node == NodeId::new(3).unwrap())
+    );
+    assert!(
+        !rows
+            .iter()
+            .any(|(node, _)| *node == NodeId::new(2).unwrap())
+    );
+
+    // An unenrolled configured node is never assigned: the only remaining
+    // writer candidate is excluded, so the draining intent is removed instead.
+    let profiles = vec![
+        profile(1, 1, RoleMask::BOTH, 2, 2, 2),
+        profile(2, 2, RoleMask::BOTH, 2, 2, 2),
+        profile(3, 3, RoleMask::BOTH, 2, 2, 2),
+    ];
+    let mut rig = D2Rig::start_profiles(profiles, &[1, 2], 1).await;
+    assert_eq!(
+        rig.coord
+            .set_node_mode(NodeId::new(1).unwrap(), NodeMode::Draining)
+            .await
+            .unwrap(),
+        ChangeOutcome::Changed
+    );
+    assert_eq!(
+        rig.coord
+            .revoke_node(NodeId::new(2).unwrap(), Incarnation::new(1).unwrap())
+            .await
+            .unwrap(),
+        ChangeOutcome::Changed
+    );
+    let revision = rig.seed_rows(Some(1), &[]);
+    let _ = revision;
+    assert!(matches!(
+        rig.coord.tick().await.unwrap(),
+        CoordinatorTick::Changed { .. }
+    ));
+    let (writer, rows) = d2_rows(&current_state(&rig.model));
+    assert!(writer.is_none(), "unenrolled node 3 is never assigned");
+    assert!(rows.is_empty());
+}
+
+#[tokio::test]
+async fn placement_d2_t4_empty_authority_excess_and_graceful_drain() {
+    // P-1 excess with a canonical initial Empty pointer and real Empty owners.
+    let mut rig = D2Rig::start(&[1, 2], 2, 1).await;
+    let revision = rig.seed_rows(Some(1), &[(1, ReaderMode::Assign), (2, ReaderMode::Assign)]);
+    rig.report_empty(1, revision).await;
+    rig.report_empty(2, revision).await;
+    rig.probe_empty(1, revision);
+    assert!(matches!(
+        rig.coord.tick().await.unwrap(),
+        CoordinatorTick::Changed { .. }
+    ));
+    let (_, rows) = d2_rows(&current_state(&rig.model));
+    assert!(
+        rows.iter()
+            .any(|(node, mode)| *node == NodeId::new(2).unwrap() && *mode == ReaderMode::Drain)
+    );
+
+    // Missing pointer never authorizes the same drain.
+    let mut rig = D2Rig::start(&[1, 2], 2, 1).await;
+    rig.placement.remove_pointer(rig.shard);
+    let revision = rig.seed_rows(Some(1), &[(1, ReaderMode::Assign), (2, ReaderMode::Assign)]);
+    rig.report_empty(1, revision).await;
+    rig.report_empty(2, revision).await;
+    rig.probe_empty(1, revision);
+    let before = rig.state_image();
+    assert!(matches!(
+        rig.coord.tick().await.unwrap(),
+        CoordinatorTick::Stable { .. }
+    ));
+    assert_eq!(rig.state_image(), before);
+    assert_eq!(rig.placement.probe_calls(), 0, "no probe without authority");
+
+    // P3 graceful replacement: instal the replacement first, then drain.
+    let mut rig = D2Rig::start(&[1, 2], 2, 1).await;
+    assert_eq!(
+        rig.coord
+            .set_node_mode(NodeId::new(1).unwrap(), NodeMode::Draining)
+            .await
+            .unwrap(),
+        ChangeOutcome::Changed
+    );
+    let revision = rig.seed_rows(Some(2), &[(1, ReaderMode::Assign)]);
+    rig.report_empty(1, revision).await;
+    // The node-1 profile change via `set_node_mode` increments the state, so
+    // the seeded row already carries a fresh explicit revision.
+    assert!(matches!(
+        rig.coord.tick().await.unwrap(),
+        CoordinatorTick::Changed { .. }
+    ));
+    let state = current_state(&rig.model);
+    let (_, rows) = d2_rows(&state);
+    assert_eq!(rows.len(), 2, "replacement installed before drain");
+    assert!(
+        rows.iter()
+            .any(|(node, mode)| *node == NodeId::new(1).unwrap() && *mode == ReaderMode::Assign)
+    );
+    let replacement = rows
+        .iter()
+        .find(|(node, _)| *node != NodeId::new(1).unwrap())
+        .map(|(node, _)| *node)
+        .unwrap();
+    let replacement_rev = state.managed[0].shards[0]
+        .readers
+        .iter()
+        .find(|reader| reader.node_id == replacement)
+        .unwrap()
+        .assignment_rev
+        .get();
+    rig.report_empty(replacement.get(), replacement_rev).await;
+    rig.probe_empty(replacement.get(), replacement_rev);
+    assert!(matches!(
+        rig.coord.tick().await.unwrap(),
+        CoordinatorTick::Changed { .. }
+    ));
+    let (_, rows) = d2_rows(&current_state(&rig.model));
+    assert!(
+        rows.iter()
+            .any(|(node, mode)| *node == NodeId::new(1).unwrap() && *mode == ReaderMode::Drain)
+    );
+}
+
+#[tokio::test]
+async fn placement_d2_t5_physical_release_and_late_reports() {
+    let mut rig = D2Rig::start(&[1, 2], 2, 1).await;
+    let revision = rig.seed_rows(Some(1), &[(1, ReaderMode::Drain)]);
+    rig.report_released(1, revision).await;
+    let before = rig.state_image();
+    // Owner still holds a pin/operation/cleanup: no voluntary removal. Other
+    // independent work may still progress, but the Drain row and its charge
+    // remain exactly as before.
+    let _ = rig.coord.tick().await.unwrap();
+    let (_, rows) = d2_rows(&current_state(&rig.model));
+    assert!(
+        rows.iter()
+            .any(|(node, mode)| *node == NodeId::new(1).unwrap() && *mode == ReaderMode::Drain)
+    );
+    assert!(
+        rows.len() <= 2,
+        "the Drain charge is retained, never duplicated"
+    );
+    assert_ne!(rig.state_image().1, before.1, "no identical state rewrite");
+
+    // The exact settled owner release permits exactly one removal.
+    rig.placement.set_released(
+        Assignment::new(
+            rig.shard,
+            AssignmentRole::Reader,
+            NodeId::new(1).unwrap(),
+            Incarnation::new(1).unwrap(),
+            AssignmentRevision::new(revision).unwrap(),
+        )
+        .unwrap(),
+    );
+    assert!(matches!(
+        rig.coord.tick().await.unwrap(),
+        CoordinatorTick::Changed { .. }
+    ));
+    let (_, rows) = d2_rows(&current_state(&rig.model));
+    assert_eq!(
+        rows,
+        vec![(NodeId::new(2).unwrap(), ReaderMode::Assign)],
+        "exactly the retired row is removed; no charge refund or extra churn"
+    );
+
+    // A late Released for the old assignment cannot remove a new assignment.
+    let mut rig = D2Rig::start(&[1, 2], 2, 1).await;
+    let old = rig.seed_rows(Some(1), &[(1, ReaderMode::Drain)]);
+    rig.report_released(1, old).await;
+    rig.placement.set_released(
+        Assignment::new(
+            rig.shard,
+            AssignmentRole::Reader,
+            NodeId::new(1).unwrap(),
+            Incarnation::new(1).unwrap(),
+            AssignmentRevision::new(old).unwrap(),
+        )
+        .unwrap(),
+    );
+    assert!(matches!(
+        rig.coord.tick().await.unwrap(),
+        CoordinatorTick::Changed { .. }
+    ));
+    let new = rig.seed_rows(Some(1), &[(1, ReaderMode::Assign)]);
+    let before = rig.state_image();
+    let stale = rig
+        .nodes
+        .get_mut(&1)
+        .unwrap()
+        .report(
+            ReportRequest::new(
+                id1(),
+                0,
+                AssignmentRevision::new(old).unwrap(),
+                Incarnation::new(1).unwrap(),
+                ReaderReport::Released,
+            )
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(stale.err(), Some(ControlError::StaleAssignment));
+    assert_eq!(rig.state_image(), before);
+    assert!(new < old + 3);
+}
+
+#[tokio::test]
+async fn placement_d2_t6_capacity_saturation_defers_and_resumes_after_release() {
+    let mut rig = D2Rig::start(&[1], 1, 2).await;
+    let revision = rig.seed_rows(Some(1), &[(1, ReaderMode::Assign)]);
+    rig.report_empty(1, revision).await;
+    rig.probe_empty(1, revision);
+    let before = rig.state_image();
+    // The only reader slot is occupied: P2 cannot oversubscribe.
+    assert!(matches!(
+        rig.coord.tick().await.unwrap(),
+        CoordinatorTick::Stable { .. }
+    ));
+    assert_eq!(rig.state_image(), before);
+    assert_eq!(rig.placement.probe_calls(), 0, "stable work is not probed");
+
+    // Actual release of the retired row frees exactly one slot.
+    let drain = rig.seed_rows(Some(1), &[(1, ReaderMode::Drain)]);
+    rig.report_released(1, drain).await;
+    rig.placement.set_released(
+        Assignment::new(
+            rig.shard,
+            AssignmentRole::Reader,
+            NodeId::new(1).unwrap(),
+            Incarnation::new(1).unwrap(),
+            AssignmentRevision::new(drain).unwrap(),
+        )
+        .unwrap(),
+    );
+    assert!(matches!(
+        rig.coord.tick().await.unwrap(),
+        CoordinatorTick::Changed { .. }
+    ));
+    assert!(matches!(
+        rig.coord.tick().await.unwrap(),
+        CoordinatorTick::Changed { .. }
+    ));
+    let state = current_state(&rig.model);
+    let (_, rows) = d2_rows(&state);
+    assert_eq!(rows, vec![(NodeId::new(1).unwrap(), ReaderMode::Assign)]);
+    let managed = &state.managed[0];
+    for reader in &managed.shards[0].readers {
+        let profile = state.profile(reader.node_id).unwrap().profile;
+        assert!(u32::from(profile.capacity().reader_slots()) >= 1);
+    }
+}
+
+#[tokio::test]
+async fn placement_d2_t6b_four_pending_readers_block_new_admission() {
+    let ids = [1u64, 2, 3, 4, 5];
+    let profiles: Vec<NodeProfile> = ids
+        .iter()
+        .map(|id| profile(*id, u32::try_from(*id).unwrap(), RoleMask::BOTH, 2, 2, 2))
+        .collect();
+    let managed = ManagedRecord {
+        index_id: id1(),
+        schema_version: SchemaVersion::new(1).unwrap(),
+        schema_sha: [0x11; 32],
+        shard_count: 5,
+        routing_hash: 1,
+        routing_version: 1,
+        policy: policy_one(),
+        shards: (0..5)
+            .map(|shard| ShardRecord {
+                shard_number: shard,
+                writer: None,
+                readers: if shard < 4 {
+                    vec![ReaderRecord {
+                        node_id: NodeId::new(u64::from(shard) + 1).unwrap(),
+                        incarnation: Incarnation::new(1).unwrap(),
+                        assignment_rev: AssignmentRevision::new(1).unwrap(),
+                        mode: ReaderMode::Assign,
+                    }]
+                } else {
+                    Vec::new()
+                },
+            })
+            .collect(),
+    };
+    let state = StateRecord {
+        state_rev: 1,
+        last_writing_term: 1,
+        profiles: profiles
+            .iter()
+            .map(|profile| ProfileRecord {
+                profile: *profile,
+                mode: NodeMode::Enabled,
+            })
+            .collect(),
+        managed: vec![managed],
+    };
+    let mut live = BTreeMap::new();
+    for id in ids {
+        live.insert(id, 0);
+    }
+    let snapshot = synthetic_snapshot(state, &live, &[]);
+    let view = snapshot.to_view().unwrap();
+    let charges = super::super::placement::physical_charges(&snapshot).unwrap();
+    let capacity = test_capacity_roster(&profiles);
+    let prepared = capacity.prepare(&view, charges).unwrap();
+    let plan = super::super::placement::GuardedPlan::new(&snapshot).unwrap();
+    let candidates = plan
+        .candidates(
+            &prepared,
+            &snapshot.state.managed[0],
+            &snapshot.state.managed[0].shards[4],
+            AssignmentRole::Reader,
+            false,
+        )
+        .unwrap();
+    assert!(
+        candidates.is_empty(),
+        "four cluster-wide pending readers block a fifth admission"
+    );
+}
+
+#[tokio::test]
+async fn placement_d2_t7_revocation_and_lost_leadership_never_commit_stale_evidence() {
+    let mut rig = D2Rig::start(&[1, 2], 2, 1).await;
+    let revision = rig.seed_rows(Some(1), &[(1, ReaderMode::Assign), (2, ReaderMode::Assign)]);
+    rig.report_empty(1, revision).await;
+    rig.report_empty(2, revision).await;
+    rig.probe_empty(1, revision);
+    let before = rig.state_image();
+    // Append the canonical denial immediately before the real CAS. The
+    // decision already checked the binding; only the absent-denial compare
+    // can catch the race.
+    let denial = crate::enrollment::denial_key(
+        &CID_BYTES,
+        NodeId::new(1).unwrap(),
+        Incarnation::new(1).unwrap(),
+    );
+    let script = rig.connector.script();
+    let mut body = vec![u8::try_from("d2-node-0000000000000001".len()).unwrap()];
+    body.extend_from_slice(b"d2-node-0000000000000001");
+    body.extend_from_slice(&[2u8; 32]);
+    body.extend_from_slice(&1u64.to_be_bytes());
+    body.extend_from_slice(&1u64.to_be_bytes());
+    body.push(4);
+    let denial_value = qenr_with_tail(3, &body);
+    script.push(
+        ScriptInvocation::AnyTxn,
+        ScriptAction::BeforeTxn(Box::new(move |model| {
+            let at = model.revision + 1;
+            model.put_at(at, denial.clone(), denial_value.clone(), 0);
+        })),
+    );
+    assert_eq!(rig.coord.tick().await.err(), Some(ControlError::Conflict));
+    assert_eq!(rig.state_image(), before, "no stale desired write");
+    assert_eq!(rig.placement.probe_calls(), 1);
+}
+
+#[tokio::test]
+async fn placement_d2_t8_failover_rebuilds_authority_and_old_leader_cannot_write() {
+    let mut rig = D2Rig::start(&[1, 2], 2, 1).await;
+    let revision = rig.seed_rows(Some(1), &[(1, ReaderMode::Assign), (2, ReaderMode::Assign)]);
+    rig.report_empty(1, revision).await;
+    rig.report_empty(2, revision).await;
+    rig.probe_empty(1, revision);
+    assert_eq!(rig.coord.resign().await.unwrap(), ChangeOutcome::Changed);
+    let before = rig.state_image();
+    let mut successor = guarded_coord(
+        rig.connector.clone(),
+        rig.roster.clone(),
+        &rig.profiles,
+        rig.placement.clone(),
+    );
+    assert!(matches!(
+        successor.tick().await.unwrap(),
+        CoordinatorTick::Acquired { .. }
+    ));
+    // The old leader has no live session and observes the successor; it cannot
+    // replay its old probe or submit a delayed write.
+    assert!(matches!(
+        rig.coord.tick().await.unwrap(),
+        CoordinatorTick::Standby
+    ));
+    assert_eq!(rig.state_image(), before);
+    assert!(matches!(
+        successor.tick().await.unwrap(),
+        CoordinatorTick::Changed { .. }
+    ));
+    let (_, rows) = d2_rows(&current_state(&rig.model));
+    assert!(
+        rows.iter()
+            .any(|(node, mode)| *node == NodeId::new(2).unwrap() && *mode == ReaderMode::Drain)
+    );
+}
+
+#[tokio::test]
+async fn placement_d2_t9_validator_rejects_missing_extra_duplicate_and_unrelated_denials() {
+    use crate::control::backend::DesiredTxn;
+    let participants = vec![
+        (NodeId::new(1).unwrap(), Incarnation::new(1).unwrap()),
+        (NodeId::new(2).unwrap(), Incarnation::new(1).unwrap()),
+    ];
+    let denials: Vec<Vec<u8>> = participants
+        .iter()
+        .map(|(node, incarnation)| crate::enrollment::denial_key(&CID_BYTES, *node, *incarnation))
+        .collect();
+    let state = state_key();
+    let write = vec![ControlWrite::Put {
+        key: state.clone(),
+        value: vec![1],
+        lease: None,
+    }];
+    let valid = DesiredTxn {
+        cluster: CID_BYTES,
+        participants: participants.clone(),
+        compares: vec![
+            ControlCompare::VersionEq(denials[0].clone(), 0),
+            ControlCompare::VersionEq(denials[1].clone(), 0),
+            ControlCompare::ModRevisionEq(state.clone(), 1),
+        ],
+        writes: write.clone(),
+    };
+    assert!(valid.validate().is_ok());
+
+    for compares in [
+        // missing one participant denial
+        vec![
+            ControlCompare::VersionEq(denials[0].clone(), 0),
+            ControlCompare::ModRevisionEq(state.clone(), 1),
+        ],
+        // extra denial for a non-participant
+        vec![
+            ControlCompare::VersionEq(denials[0].clone(), 0),
+            ControlCompare::VersionEq(denials[1].clone(), 0),
+            ControlCompare::VersionEq(
+                crate::enrollment::denial_key(
+                    &CID_BYTES,
+                    NodeId::new(3).unwrap(),
+                    Incarnation::new(1).unwrap(),
+                ),
+                0,
+            ),
+            ControlCompare::ModRevisionEq(state.clone(), 1),
+        ],
+        // unrelated enrollment key
+        vec![
+            ControlCompare::VersionEq(denials[0].clone(), 0),
+            ControlCompare::VersionEq(denials[1].clone(), 0),
+            ControlCompare::VersionEq(
+                crate::enrollment::principal_key(&CID_BYTES, b"d2-node-1").unwrap(),
+                0,
+            ),
+            ControlCompare::ModRevisionEq(state.clone(), 1),
+        ],
+        // malformed denial compare (non-absence)
+        vec![
+            ControlCompare::VersionEq(denials[0].clone(), 0),
+            ControlCompare::ValueEq(denials[1].clone(), vec![1]),
+            ControlCompare::ModRevisionEq(state.clone(), 1),
+        ],
+    ] {
+        assert!(
+            DesiredTxn {
+                cluster: CID_BYTES,
+                participants: participants.clone(),
+                compares,
+                writes: write.clone(),
+            }
+            .validate()
+            .is_err()
+        );
+    }
+    // Duplicate participant identities are refused before any backend call.
+    assert!(
+        DesiredTxn {
+            cluster: CID_BYTES,
+            participants: vec![participants[0], participants[0]],
+            compares: vec![
+                ControlCompare::VersionEq(denials[0].clone(), 0),
+                ControlCompare::ModRevisionEq(state.clone(), 1),
+            ],
+            writes: write.clone(),
+        }
+        .validate()
+        .is_err()
+    );
+    // A valid D05 write commits one state CAS and never writes enrollment/QPUB.
+    let mut rig = D2Rig::start(&[1, 2], 2, 1).await;
+    let _revision = rig.seed_rows(None, &[]);
+    let qpub_reads = rig.placement.pointer_reads();
+    let enrollment_before = enrollment_keys(&rig.model);
+    let before_txns = rig.connector.txn_calls();
+    assert!(matches!(
+        rig.coord.tick().await.unwrap(),
+        CoordinatorTick::Changed { .. }
+    ));
+    assert_eq!(rig.connector.txn_calls(), before_txns + 1, "one state CAS");
+    assert_eq!(enrollment_keys(&rig.model), enrollment_before);
+    assert_eq!(rig.placement.pointer_reads(), qpub_reads);
+}
+
+#[tokio::test]
+async fn placement_d2_t10_stable_replay_work_counts_and_fresh_authority() {
+    let mut rig = D2Rig::start(&[1], 2, 1).await;
+    let committed = d2_committed(1, 0x71);
+    rig.set_committed_pointer(committed);
+    let revision = rig.seed_rows(Some(1), &[(1, ReaderMode::Assign)]);
+    rig.report_ready(1, revision, 1, 0x71).await;
+    rig.probe_committed(1, revision, committed);
+    let txn_calls = rig.connector.txn_calls();
+    let live_before = raw_live(&rig.model, NodeId::new(1).unwrap());
+    let state_before = rig.state_image();
+    for _ in 0..100 {
+        assert!(matches!(
+            rig.coord.tick().await.unwrap(),
+            CoordinatorTick::Stable { .. }
+        ));
+    }
+    assert_eq!(rig.connector.txn_calls(), txn_calls, "zero desired writes");
+    assert_eq!(rig.placement.pointer_reads(), 0, "zero QPUB GETs");
+    assert_eq!(rig.placement.probe_calls(), 0, "zero local probes");
+    assert_eq!(rig.state_image(), state_before, "zero placement churn");
+    assert_eq!(
+        raw_live(&rig.model, NodeId::new(1).unwrap()),
+        live_before,
+        "zero report rewrites"
+    );
+
+    // Advancing authority does not churn a healthy stable placement but does
+    // invalidate the same unchanged report for a later retirement attempt.
+    let advanced = d2_committed(2, 0x72);
+    rig.set_committed_pointer(advanced);
+    for _ in 0..3 {
+        assert!(matches!(
+            rig.coord.tick().await.unwrap(),
+            CoordinatorTick::Stable { .. }
+        ));
+    }
+    assert_eq!(rig.placement.pointer_reads(), 0);
+    let _ = rig.seed_rows(Some(1), &[(1, ReaderMode::Assign)]);
+    // The report is keyed to the old assignment revision, so a fresh report is
+    // required before any drain decision can observe it.
+    assert!(matches!(
+        rig.coord.tick().await.unwrap(),
+        CoordinatorTick::Stable { .. }
+    ));
+}
+
+#[tokio::test]
+async fn placement_d2_t11_d03_mode_and_roster_only_mode_never_bypass_guards() {
+    // A D03-only fixture keeps its historical scheduling behavior.
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model);
+    bootstrap(&connector).await;
+    let mut d03 = CoordinatorDriver::new(connector.clone(), CoordinatorId::new(1).unwrap());
+    assert!(matches!(
+        d03.tick().await.unwrap(),
+        CoordinatorTick::Acquired { .. }
+    ));
+    d03.configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+        .await
+        .unwrap();
+    d03.manage_index(id1(), policy_one()).await.unwrap();
+    let mut node = NodeDriver::new(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::BOTH),
+    );
+    node.tick().await.unwrap();
+    assert!(matches!(
+        d03.tick().await.unwrap(),
+        CoordinatorTick::Changed { .. }
+    ));
+
+    // A roster-bearing Coordinator without the complete D05 placement inputs
+    // may elect, renew and run admin operations, but never schedules a desired
+    // change. The D03 positive control above proves the same fixture would.
+    let (model, _seed) = model_with_catalog(1);
+    let connector = FakeConnector::new(model.clone());
+    bootstrap(&connector).await;
+    let roster = d2_roster(&[1]);
+    let mut roster_only = CoordinatorDriver::with_enrollment(
+        connector.clone(),
+        CoordinatorId::new(1).unwrap(),
+        roster,
+    )
+    .unwrap();
+    assert!(matches!(
+        roster_only.tick().await.unwrap(),
+        CoordinatorTick::Acquired { .. }
+    ));
+    roster_only
+        .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
+        .await
+        .unwrap();
+    let mut node = NodeDriver::new(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::BOTH),
+    );
+    node.tick().await.unwrap();
+    roster_only.manage_index(id1(), policy_one()).await.unwrap();
+    let before = raw_state(&model);
+    for _ in 0..4 {
+        assert!(matches!(
+            roster_only.tick().await.unwrap(),
+            CoordinatorTick::Stable { .. }
+        ));
+    }
+    assert_eq!(raw_state(&model), before, "no ungated desired change");
+}
+
+fn qenr_with_tail(kind: u8, tail: &[u8]) -> Vec<u8> {
+    let mut frame = b"QENR".to_vec();
+    frame.extend_from_slice(&1u16.to_be_bytes());
+    frame.push(kind);
+    frame.push(0);
+    let mut body = CID_BYTES.to_vec();
+    body.extend_from_slice(&NATIVE.to_be_bytes());
+    body.extend_from_slice(tail);
+    frame.extend_from_slice(&u32::try_from(body.len()).unwrap().to_be_bytes());
+    frame.extend_from_slice(&body);
+    let mut hasher = Sha256::new();
+    hasher.update(b"quervant-enrollment-record-v1\0");
+    hasher.update(&frame);
+    frame.extend_from_slice(&hasher.finalize());
+    frame
+}
+
+fn enrollment_keys(model: &Arc<Mutex<Model>>) -> Vec<Vec<u8>> {
+    let model = model.lock().unwrap();
+    model
+        .data
+        .keys()
+        .filter(|key| key.starts_with(b"/quervant/v1/enrollment/"))
+        .cloned()
+        .collect()
+}
+
+#[tokio::test]
+async fn placement_d2_pointer_reader_is_bounded_and_fail_closed() {
+    use crate::control::placement::{ObjectStorePointerReader, PointerReader};
+    use crate::publication::pointer_key;
+    use quervant_objectstore::{FakeObjectStore, FaultKind};
+
+    let shard = crate::catalog::RoutingTopology::new(1)
+        .unwrap()
+        .shard(cid(), id1(), 0)
+        .unwrap();
+    let key = pointer_key(shard).unwrap();
+    let store = Arc::new(FakeObjectStore::immutable());
+    let reader = ObjectStorePointerReader::new(Arc::clone(&store));
+    assert_eq!(
+        reader.read(shard).await.err(),
+        Some(ControlError::MissingAuthority),
+        "a missing pointer never becomes an inferred Empty authority"
+    );
+
+    let initial = PublicationPointer::initial(shard);
+    store.insert_raw(&key, &initial.encode().unwrap());
+    assert_eq!(reader.read(shard).await.unwrap(), initial);
+
+    // Malformed and oversized bytes are rejected before decoding.
+    store.insert_raw(&key, b"garbage");
+    assert_eq!(
+        reader.read(shard).await.err(),
+        Some(ControlError::InvalidAuthority)
+    );
+    store.insert_raw(&key, &[0u8; 513]);
+    assert_eq!(
+        reader.read(shard).await.err(),
+        Some(ControlError::InvalidAuthority)
+    );
+
+    // Provider transport faults are unavailable, never a positive authority.
+    let faulted = Arc::new(FakeObjectStore::immutable());
+    let faulted_reader = ObjectStorePointerReader::new(Arc::clone(&faulted));
+    faulted.insert_raw(&key, &initial.encode().unwrap());
+    faulted.set_get_fault(FaultKind::Timeout);
+    assert_eq!(
+        faulted_reader.read(shard).await.err(),
+        Some(ControlError::Unavailable)
+    );
+    faulted.set_get_fault(FaultKind::ReadInterrupt);
+    assert_eq!(
+        faulted_reader.read(shard).await.err(),
+        Some(ControlError::Unavailable)
+    );
+
+    // The request identity is validated before a probe can run.
+    let assignment = Assignment::new(
+        shard,
+        AssignmentRole::Reader,
+        NodeId::new(1).unwrap(),
+        Incarnation::new(1).unwrap(),
+        AssignmentRevision::new(1).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        crate::control::placement::SlotProbeRequest::new(0, assignment, None).err(),
+        Some(ControlError::InvalidInput)
+    );
+    let writer = Assignment::new(
+        shard,
+        AssignmentRole::WriterIntent,
+        NodeId::new(1).unwrap(),
+        Incarnation::new(1).unwrap(),
+        AssignmentRevision::new(1).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        crate::control::placement::SlotProbeRequest::new(NATIVE, writer, None).err(),
+        Some(ControlError::InvalidInput)
+    );
+}
+
+#[tokio::test]
+async fn placement_d2_t3b_draining_writer_is_replaced_through_guarded_eligibility() {
+    let mut rig = D2Rig::start(&[1, 2], 2, 1).await;
+    assert_eq!(
+        rig.coord
+            .set_node_mode(NodeId::new(1).unwrap(), NodeMode::Draining)
+            .await
+            .unwrap(),
+        ChangeOutcome::Changed
+    );
+    let revision = rig.seed_rows(Some(1), &[]);
+    let _ = revision;
+    assert!(matches!(
+        rig.coord.tick().await.unwrap(),
+        CoordinatorTick::Changed { .. }
+    ));
+    let (writer, _) = d2_rows(&current_state(&rig.model));
+    assert_eq!(
+        writer,
+        Some(NodeId::new(2).unwrap()),
+        "the draining writer intent moves to an eligible enrolled node"
+    );
+}
+
+#[tokio::test]
+async fn placement_d2_t4b_target_two_requires_two_distinct_probed_others() {
+    let mut rig = D2Rig::start(&[1, 2, 3], 3, 2).await;
+    let revision = rig.seed_rows(
+        Some(1),
+        &[
+            (1, ReaderMode::Assign),
+            (2, ReaderMode::Assign),
+            (3, ReaderMode::Assign),
+        ],
+    );
+    for node in 1..=3 {
+        rig.report_empty(node, revision).await;
+    }
+    rig.probe_empty(1, revision);
+    rig.probe_empty(2, revision);
+    assert!(matches!(
+        rig.coord.tick().await.unwrap(),
+        CoordinatorTick::Changed { .. }
+    ));
+    assert_eq!(
+        rig.placement.probe_calls(),
+        2,
+        "exactly the configured target of other readers is probed"
+    );
+    let (_, rows) = d2_rows(&current_state(&rig.model));
+    assert!(
+        rows.iter()
+            .any(|(node, mode)| { *node == NodeId::new(3).unwrap() && *mode == ReaderMode::Drain })
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|(_, mode)| *mode == ReaderMode::Assign)
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn placement_d2_t11b_guarded_metadata_cleanup_and_alternate_steps() {
+    let mut rig = D2Rig::start(&[1, 2, 3], 2, 1).await;
+    // A lost live observation (epoch retained) is metadata cleanup.
+    assert_eq!(
+        rig.nodes.get_mut(&3).unwrap().leave().await.unwrap(),
+        ChangeOutcome::Changed
+    );
+    let revision = rig.seed_rows_inc(Some((3, 1)), &[]);
+    let _ = revision;
+    assert!(matches!(
+        rig.coord.tick().await.unwrap(),
+        CoordinatorTick::Changed { .. }
+    ));
+    assert!(d2_rows(&current_state(&rig.model)).0.is_none());
+
+    // The same lost-membership rule applies to a reader row.
+    let revision = rig.seed_rows_inc(Some((1, 1)), &[(3, 1, ReaderMode::Assign)]);
+    let _ = revision;
+    assert!(matches!(
+        rig.coord.tick().await.unwrap(),
+        CoordinatorTick::Changed { .. }
+    ));
+    let (writer, rows) = d2_rows(&current_state(&rig.model));
+    assert_eq!(writer, Some(NodeId::new(1).unwrap()));
+    assert!(rows.is_empty());
+
+    // A divergent managed schema binding is reset from the catalog anchor.
+    rewrite_state(&rig.model, |state| {
+        state.last_writing_term = state.last_writing_term.max(1);
+        state.managed[0].schema_sha = [0x99; 32];
+        state.managed[0].shards[0].writer = None;
+        state.managed[0].shards[0].readers.clear();
+    });
+    assert!(matches!(
+        rig.coord.tick().await.unwrap(),
+        CoordinatorTick::Changed { .. }
+    ));
+    let state = current_state(&rig.model);
+    assert_eq!(
+        state.managed[0].schema_sha,
+        *rig.snapshot()
+            .await
+            .catalog_entry(id1())
+            .unwrap()
+            .schema_sha()
+    );
+    assert!(d2_rows(&state).0.is_none());
+
+    // A draining writer with no eligible candidate removes only the intent.
+    for id in 1..=2 {
+        assert_eq!(
+            rig.coord
+                .set_node_mode(NodeId::new(id).unwrap(), NodeMode::Draining)
+                .await
+                .unwrap(),
+            ChangeOutcome::Changed
+        );
+    }
+    let revision = rig.seed_rows(Some(1), &[]);
+    let _ = revision;
+    assert!(matches!(
+        rig.coord.tick().await.unwrap(),
+        CoordinatorTick::Changed { .. }
+    ));
+    assert!(d2_rows(&current_state(&rig.model)).0.is_none());
+}
+
+#[tokio::test]
+async fn placement_d2_t5b_released_probe_must_name_the_exact_assignment() {
+    let mut rig = D2Rig::start(&[1, 2], 2, 1).await;
+    let revision = rig.seed_rows(Some(1), &[(1, ReaderMode::Drain)]);
+    rig.report_released(1, revision).await;
+    let exact = Assignment::new(
+        rig.shard,
+        AssignmentRole::Reader,
+        NodeId::new(1).unwrap(),
+        Incarnation::new(1).unwrap(),
+        AssignmentRevision::new(revision).unwrap(),
+    )
+    .unwrap();
+    let stale = Assignment::new(
+        rig.shard,
+        AssignmentRole::Reader,
+        NodeId::new(1).unwrap(),
+        Incarnation::new(1).unwrap(),
+        AssignmentRevision::new(revision - 1).unwrap(),
+    )
+    .unwrap();
+    rig.placement.set_released_assignment(exact, stale);
+    let _ = rig.coord.tick().await.unwrap();
+    assert!(
+        d2_rows(&current_state(&rig.model))
+            .1
+            .iter()
+            .any(|(_, mode)| *mode == ReaderMode::Drain)
+    );
+    // Only the exact released assignment removes the row.
+    rig.placement.set_released(exact);
+    assert!(matches!(
+        rig.coord.tick().await.unwrap(),
+        CoordinatorTick::Changed { .. }
+    ));
+    assert!(
+        !d2_rows(&current_state(&rig.model))
+            .1
+            .iter()
+            .any(|(_, mode)| *mode == ReaderMode::Drain)
+    );
+}
+
+#[tokio::test]
+async fn placement_d2_t2b_authority_errors_and_changes_defer_without_probes() {
+    let mut rig = D2Rig::start(&[1, 2], 2, 1).await;
+    let revision = rig.seed_rows(Some(1), &[(1, ReaderMode::Assign), (2, ReaderMode::Assign)]);
+    rig.report_empty(1, revision).await;
+    rig.report_empty(2, revision).await;
+    rig.probe_empty(1, revision);
+    let before = rig.state_image();
+    for error in [
+        ControlError::MissingAuthority,
+        ControlError::InvalidAuthority,
+        ControlError::Unavailable,
+    ] {
+        rig.placement.push_pointer_result(Err(error));
+        let outcome = rig.coord.tick().await.unwrap();
+        assert!(
+            matches!(outcome, CoordinatorTick::Stable { .. }),
+            "unexpected outcome for {error:?}: {outcome:?}"
+        );
+        assert_eq!(rig.state_image(), before);
+        assert_eq!(rig.placement.probe_calls(), 0, "no probe without authority");
+    }
+    // Authority that changes between the two reads invalidates the evidence.
+    let first = PublicationPointer::initial(rig.shard);
+    let second = PublicationPointer::test_normal(rig.shard, 3, 1, Some(d2_committed(1, 0x71)));
+    rig.placement.push_pointer_result(Ok(first));
+    rig.placement.push_pointer_result(Ok(second));
+    assert!(matches!(
+        rig.coord.tick().await.unwrap(),
+        CoordinatorTick::Stable { .. }
+    ));
+    assert_eq!(rig.placement.probe_calls(), 1);
+    assert_eq!(rig.state_image(), before);
+
+    // A malformed recovery gate also defers without a probe or write.
+    {
+        let mut model = rig.model.lock().unwrap();
+        let at = model.revision + 1;
+        model.put_at(
+            at,
+            quervant_distributed::catalog::store::recovery_key(rig.shard),
+            b"malformed".to_vec(),
+            0,
+        );
+    }
+    assert!(matches!(
+        rig.coord.tick().await.unwrap(),
+        CoordinatorTick::Stable { .. }
+    ));
+    assert_eq!(rig.placement.probe_calls(), 1);
+    assert_eq!(rig.state_image(), before);
 }

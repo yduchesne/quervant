@@ -1607,6 +1607,7 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
             "reader_report_real_t7_empty_first_commit_and_stable_replay",
             "reader_report_real_t8_stale_identity_and_divergent_pointer",
             "reader_report_real_t9_drain_cleanup_and_lease_loss",
+            "placement_real_d2_guarded_drain_uses_real_owner_and_authority",
         )
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)

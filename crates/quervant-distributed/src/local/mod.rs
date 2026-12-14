@@ -107,6 +107,9 @@ use crate::control::{
     NodeProfile, NodeStatus, PlacementPolicy, ReaderMode,
 };
 
+#[allow(unused_imports)]
+pub(crate) use reader::InProcessReaderProbe;
+pub(crate) use reader::RecoveryDomain;
 pub(crate) use store::{ScopedObjectStore, StoreGate, StoreScope};
 
 /// Maximum retained reader records (matches the D05-B reader ceiling).
@@ -174,6 +177,21 @@ impl LocalOperationId {
     /// The checked nonzero local operation generation.
     pub(crate) const fn generation(self) -> u64 {
         self.generation
+    }
+
+    /// Build one exact operation identity for a crate test fixture only.
+    #[cfg(test)]
+    pub(crate) fn test_operation(
+        assignment: Assignment,
+        generation: u64,
+    ) -> crate::control::ControlResult<Self> {
+        if generation == 0 {
+            return Err(ControlError::InvalidInput);
+        }
+        Ok(Self {
+            assignment,
+            generation,
+        })
     }
 }
 

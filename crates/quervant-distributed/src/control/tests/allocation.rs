@@ -212,21 +212,19 @@ impl Fixture {
         let connector = FakeConnector::new(model.clone());
         bootstrap(&connector).await;
         let roster = EnrollmentRoster::new(cid(), NATIVE, entries).expect("enrollment roster");
-        let mut coord = CoordinatorDriver::with_enrollment(
+        let local_profile = profile(1, 1, RoleMask::BOTH, 2, 2, 1);
+        let mut coord = guarded_coord(
             connector.clone(),
-            CoordinatorId::new(1).unwrap(),
             roster,
-        )
-        .unwrap();
+            &[local_profile],
+            TestPlacement::new(),
+        );
         assert!(matches!(
             coord.tick().await.unwrap(),
             CoordinatorTick::Acquired { .. }
         ));
         assert_eq!(
-            coord
-                .configure_node(profile(1, 1, RoleMask::BOTH, 2, 2, 1))
-                .await
-                .unwrap(),
+            coord.configure_node(local_profile).await.unwrap(),
             ChangeOutcome::Changed
         );
         let mut node = NodeDriver::new(

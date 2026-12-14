@@ -45,6 +45,9 @@ use std::sync::{Arc, Mutex};
 
 use crate::catalog::codec::{PHASE_NORMAL, RecoveryControl};
 use crate::catalog::{ClusterId, LogicalShardId, RoutingTopology, SchemaVersion};
+use crate::control::placement::{
+    ReaderSlotProbe, SlotBinding, SlotProbeRequest, SlotProbeResult, SlotTarget,
+};
 use crate::control::{
     Assignment, AssignmentRole, ControlError, ControlResult, GuardedReportOutcome, NodeId,
     NodeTick, ReaderReport, ReportRequest,
@@ -794,7 +797,7 @@ impl WorkspaceScan {
 /// Production supplies the real directory iterator; the native fixture supplies
 /// a source that can fail an item after clean entries, so the scanner's failure
 /// path is exercised without inventing filesystem behaviour.
-pub(super) trait WorkspaceScanSource {
+pub(crate) trait WorkspaceScanSource {
     /// Return the next entry name, `None` at the end, or one I/O failure.
     fn next_name(&mut self) -> Option<std::io::Result<std::ffi::OsString>>;
 }
@@ -1572,6 +1575,78 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
             observation: ReaderObservation::Unavailable,
             operation: first,
             target: diagnostic_target,
+        }
+    }
+
+    /// Observe one exact installed slot for the D05-D2 guarded placement probe.
+    ///
+    /// This is a read-only observation of the actual local owner state. It does
+    /// not reconcile, pin, cancel or open a reader. `Ready`/`Empty` require the
+    /// complete installed binding (assignment, frozen schema/routing and the
+    /// whole committed descriptor or empty discriminator) to be the current
+    /// ready cell; `Released` requires the exact settled drained assignment and
+    /// no retained operation, pin, reservation or cleanup.
+    pub(crate) fn probe_slot(&self, request: &SlotProbeRequest) -> SlotProbeResult {
+        let assignment = request.assignment;
+        if assignment.role() != AssignmentRole::Reader
+            || request.cluster != assignment.shard().cluster()
+        {
+            return SlotProbeResult::Unavailable;
+        }
+        let status = self.status(assignment);
+        match status.observation {
+            ReaderObservation::Ready | ReaderObservation::Empty => {
+                let state = self.state.lock().expect("reader state lock");
+                let Some(installed) = state.installed(assignment) else {
+                    return SlotProbeResult::Unavailable;
+                };
+                if status.operation != Some(installed.operation)
+                    || request
+                        .operation
+                        .is_some_and(|expected| expected != installed.operation)
+                {
+                    return SlotProbeResult::Unavailable;
+                }
+                let binding = &installed.binding;
+                let target = match binding.target {
+                    LocalReaderTarget::Empty => SlotTarget::Empty,
+                    LocalReaderTarget::Committed(descriptor) => {
+                        match CommittedGeneration::new(
+                            descriptor.generation(),
+                            descriptor.manifest(),
+                            descriptor.publication_id(),
+                            descriptor.intent(),
+                        ) {
+                            Ok(committed) => SlotTarget::Committed(committed),
+                            Err(_) => return SlotProbeResult::Unavailable,
+                        }
+                    }
+                };
+                let slot = SlotBinding {
+                    assignment: binding.assignment(),
+                    operation: installed.operation,
+                    schema_version: binding.schema_version,
+                    schema_sha: binding.schema_sha,
+                    routing: binding.routing,
+                    target,
+                };
+                match (status.observation, target) {
+                    (ReaderObservation::Empty, SlotTarget::Empty) => SlotProbeResult::Empty(slot),
+                    (ReaderObservation::Ready, SlotTarget::Committed(_)) => {
+                        SlotProbeResult::Ready(slot)
+                    }
+                    _ => SlotProbeResult::Unavailable,
+                }
+            }
+            ReaderObservation::Released
+                if status.operation.is_none() && request.operation.is_none() =>
+            {
+                SlotProbeResult::Released { assignment }
+            }
+            ReaderObservation::Unavailable
+            | ReaderObservation::Opening
+            | ReaderObservation::Draining
+            | ReaderObservation::Released => SlotProbeResult::Unavailable,
         }
     }
 
@@ -2502,6 +2577,42 @@ async fn read_pointer<Q: ObjectStore>(
         return Err(ReaderError::PointerOversized);
     }
     PublicationPointer::decode(&bytes, shard).map_err(|_| ReaderError::PointerMalformed)
+}
+
+/// The production in-process application probe over one actual reader owner.
+///
+/// It is a coarse boundary object: D2 supplies it directly to the configured
+/// Coordinator, and D05-G may later implement the same crate-private trait over
+/// an authenticated transport without changing the guarded decision path.
+pub(crate) struct InProcessReaderProbe<S: ObjectStore + 'static> {
+    lifecycle: Arc<ReaderLifecycle<S>>,
+    cluster: ClusterId,
+    native: u64,
+}
+
+impl<S: ObjectStore + 'static> InProcessReaderProbe<S> {
+    /// Bind one probe to the exact lifecycle and cluster identity it observes.
+    pub(crate) fn new(lifecycle: Arc<ReaderLifecycle<S>>, cluster: ClusterId, native: u64) -> Self {
+        Self {
+            lifecycle,
+            cluster,
+            native,
+        }
+    }
+}
+
+impl<S: ObjectStore + 'static> ReaderSlotProbe for InProcessReaderProbe<S> {
+    fn probe<'a>(
+        &'a self,
+        request: &'a SlotProbeRequest,
+    ) -> Pin<Box<dyn Future<Output = SlotProbeResult> + Send + 'a>> {
+        Box::pin(async move {
+            if request.cluster != self.cluster || request.native != self.native {
+                return SlotProbeResult::Unavailable;
+            }
+            self.lifecycle.probe_slot(request)
+        })
+    }
 }
 
 /// Production fresh evidence derived from an actual guarded NodeAgent session.

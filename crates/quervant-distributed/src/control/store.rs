@@ -1283,11 +1283,7 @@ impl<B: ControlBackend> Store<B> {
     ) -> ControlResult<CommitOutcome> {
         spec.validate()?;
         crate::control::backend::check_deadline(deadline)?;
-        let wire = ControlTxn {
-            compares: spec.compares,
-            writes: spec.writes,
-        };
-        let future = self.backend.control_txn(wire);
+        let future = self.backend.desired_txn(spec);
         let outcome = tokio::time::timeout_at(deadline, future).await;
         let reply: TxnReply = match outcome {
             Err(_elapsed) => return Err(ControlError::AmbiguousWrite),
@@ -1819,6 +1815,37 @@ impl<B: ControlBackend> Store<B> {
             .await?;
         observed.complete_binding(&cluster, self.native, entry)?;
         Ok(denial_key(&cluster, entry.node(), entry.incarnation()))
+    }
+
+    /// Read the one canonical recovery gate for an exact shard at the pinned
+    /// revision and decode it as an open NORMAL [`crate::local::RecoveryDomain`].
+    ///
+    /// A missing, leased, malformed, closed or foreign gate yields `None`; the
+    /// caller defers elective retirement instead of inventing authority.
+    pub(crate) async fn read_recovery_domain(
+        &mut self,
+        deadline: tokio::time::Instant,
+        snapshot: &Snapshot,
+        shard: LogicalShardId,
+    ) -> ControlResult<Option<crate::local::RecoveryDomain>> {
+        let reply = self
+            .range(
+                deadline,
+                crate::catalog::kv::RangeSpec::exact(
+                    crate::catalog::store::recovery_key(shard),
+                    Some(snapshot.revision),
+                ),
+            )
+            .await?;
+        match reply.pairs.into_iter().next() {
+            Some(pair) if pair.lease == 0 => {
+                let control = crate::catalog::codec::RecoveryControl::decode(&pair.value)
+                    .map_err(|_| ControlError::CorruptMetadata)?;
+                Ok(crate::local::RecoveryDomain::from_control(shard, &control))
+            }
+            Some(_) => Ok(None),
+            None => Ok(None),
+        }
     }
 
     /// Confirm the exact complete bootstrap effect at the caller's already

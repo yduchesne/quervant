@@ -1125,6 +1125,24 @@ async fn t8_applied_but_lost_registration_reconciles_the_same_owned_lease() {
 #[tokio::test]
 async fn t9_desired_write_rejects_a_denial_appended_between_anchor_and_commit() {
     let mut base = build_base(vec![entry(1, 1), second_entry()], &[1, 2]).await;
+    // A roster-bearing Coordinator without complete placement inputs never
+    // schedules placement. Use a complete guarded Coordinator so the desired
+    // state actually has participants when the denial is appended.
+    assert_eq!(base.coord.resign().await.unwrap(), ChangeOutcome::Changed);
+    let profiles = [
+        profile(1, 1, RoleMask::BOTH, 2, 2, 1),
+        profile(2, 2, RoleMask::BOTH, 2, 2, 1),
+    ];
+    base.coord = guarded_coord(
+        base.connector.clone(),
+        base.roster.clone(),
+        &profiles,
+        TestPlacement::new(),
+    );
+    assert!(matches!(
+        base.coord.tick().await.unwrap(),
+        CoordinatorTick::Acquired { .. }
+    ));
     assert_eq!(
         base.coord.bootstrap_enrollment().await.unwrap(),
         ChangeOutcome::Changed
@@ -1257,6 +1275,7 @@ async fn t9_legacy_control_and_desired_validators_keep_enrolment_keys_out() {
     assert!(
         DesiredTxn {
             cluster: CID_BYTES,
+            participants: vec![(NodeId::new(1).unwrap(), Incarnation::new(1).unwrap())],
             compares: compares.clone(),
             writes: writes.clone(),
         }
@@ -1272,6 +1291,7 @@ async fn t9_legacy_control_and_desired_validators_keep_enrolment_keys_out() {
     assert!(
         DesiredTxn {
             cluster: CID_BYTES,
+            participants: vec![(NodeId::new(1).unwrap(), Incarnation::new(1).unwrap())],
             compares: bad,
             writes,
         }

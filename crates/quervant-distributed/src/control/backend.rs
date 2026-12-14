@@ -24,7 +24,7 @@ use crate::enrollment::{
 };
 use crate::publication::RecoveryOperationId;
 
-use super::types::{ControlError, ControlResult, Incarnation, NodeId};
+use super::types::{ControlError, ControlResult, Incarnation, MAX_NODES, NodeId};
 
 /// The absolute per-operation budget.
 pub(crate) const OPERATION_BUDGET: Duration = Duration::from_secs(10);
@@ -204,13 +204,58 @@ impl ControlTxn {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DesiredTxn {
     pub(crate) cluster: [u8; 16],
+    /// The exact sorted-unique successor desired participants. Exactly one
+    /// absent-denial compare must exist for each pair and for no other node.
+    pub(crate) participants: Vec<(NodeId, Incarnation)>,
     pub(crate) compares: Vec<ControlCompare>,
     pub(crate) writes: Vec<ControlWrite>,
 }
 
 impl DesiredTxn {
     pub(crate) fn validate(&self) -> ControlResult<()> {
+        self.validate_participants()?;
         validate_control_parts(&self.compares, &self.writes, Some(&self.cluster))
+    }
+
+    /// Reject missing, extra, duplicate or malformed participant denial guards
+    /// relative to the exact successor participant set. The ordinary control
+    /// route has no enrollment compares at all; this route admits only one
+    /// canonical absence compare per participant.
+    fn validate_participants(&self) -> ControlResult<()> {
+        if self.participants.len() > MAX_NODES {
+            return Err(ControlError::LimitExceeded);
+        }
+        let mut sorted = self.participants.clone();
+        sorted.sort_unstable_by_key(|(node, _)| *node);
+        if sorted.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            return Err(ControlError::CorruptMetadata);
+        }
+        let mut seen = 0usize;
+        for compare in &self.compares {
+            let key = compare.key();
+            if !key.starts_with(ENROLLMENT_PREFIX) {
+                continue;
+            }
+            let EnrollmentKey::Denial(node, incarnation) =
+                classify_enrollment_key(key, &self.cluster)?
+            else {
+                return Err(ControlError::CorruptMetadata);
+            };
+            let position = sorted
+                .binary_search_by_key(&node, |(candidate, _)| *candidate)
+                .map_err(|_| ControlError::CorruptMetadata)?;
+            if sorted[position].1 != incarnation {
+                return Err(ControlError::CorruptMetadata);
+            }
+            if !matches!(compare, ControlCompare::VersionEq(_, 0)) {
+                return Err(ControlError::CorruptMetadata);
+            }
+            seen = seen.checked_add(1).ok_or(ControlError::CorruptMetadata)?;
+        }
+        if seen != sorted.len() {
+            return Err(ControlError::CorruptMetadata);
+        }
+        Ok(())
     }
 }
 
@@ -1966,6 +2011,14 @@ pub(crate) trait ControlBackend: Kv + Send {
     fn recovery_txn<'a>(
         &'a mut self,
         spec: RecoveryTxn,
+    ) -> Pin<Box<dyn Future<Output = Result<TxnReply, KvFailure>> + Send + 'a>>;
+
+    /// Submit one admitted D05 desired-state transaction. It retains the exact
+    /// participant denial-absence compares that the ordinary control route
+    /// deliberately rejects.
+    fn desired_txn<'a>(
+        &'a mut self,
+        spec: DesiredTxn,
     ) -> Pin<Box<dyn Future<Output = Result<TxnReply, KvFailure>> + Send + 'a>>;
 
     /// Submit one admitted D05 enrolment transaction. Exactly the bootstrap,

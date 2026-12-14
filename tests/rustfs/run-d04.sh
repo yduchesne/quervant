@@ -75,6 +75,7 @@ readonly -a READER_REAL_LIB_TESTS=(
   reader_report_real_t7_empty_first_commit_and_stable_replay
   reader_report_real_t8_stale_identity_and_divergent_pointer
   reader_report_real_t9_drain_cleanup_and_lease_loss
+  placement_real_d2_guarded_drain_uses_real_owner_and_authority
 )
 readonly -a READER_SMOKE_TESTS=(
   local::reader_real::reader_real_r01_empty_first_commit_actual_docs

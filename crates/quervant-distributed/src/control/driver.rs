@@ -5,6 +5,7 @@
 //! retried blindly and a later tick always reconciles from fresh persisted
 //! state.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -42,17 +43,22 @@ use super::backend::{
 };
 use super::codec;
 use super::etcd::{ControlEndpoints, EtcdFactory};
+use super::placement::{
+    GuardedPlacement, GuardedPlan, PointerReader, ReaderSlotProbe, ShardAuthority, SlotBinding,
+    SlotProbeRequest, SlotProbeResult, SlotTarget,
+};
 use super::scheduler::{self};
 use super::store::{
     BeginDecision, FinishDecision, ProgressDecision, Snapshot, Store, build_provisioning_txn,
 };
 use super::types::{
-    AssignmentRevision, BeginOutcome, ChangeOutcome, ConfirmOutcome, ControlError, ControlResult,
-    ControlView, CoordinatorId, CoordinatorTick, FinishOutcome, Incarnation, LeaderRecord,
-    LeadershipTerm, LiveRecord, MAX_INDEXES, MAX_NODES, MAX_REPORTS, MAX_TOTAL_SHARDS,
-    ManagedRecord, NodeId, NodeMode, NodeProfile, NodeTick, OwnershipInstallation, PlacementPolicy,
-    ReaderMode, ReaderReport, RecoveryAuthorization, RecoveryOutcome, ReportRequest, StateRecord,
-    StoredReport, TermRecord, VERSION_CAP,
+    Assignment, AssignmentRevision, AssignmentRole, BeginOutcome, ChangeOutcome, ConfirmOutcome,
+    ControlError, ControlResult, ControlView, CoordinatorId, CoordinatorTick, FinishOutcome,
+    Incarnation, LeaderRecord, LeadershipTerm, LiveRecord, MAX_INDEXES, MAX_NODES, MAX_REPORTS,
+    MAX_TOTAL_SHARDS, ManagedRecord, NodeId, NodeMode, NodeProfile, NodeTick,
+    OwnershipInstallation, PlacementPolicy, ReaderMode, ReaderRecord, ReaderReport,
+    RecoveryAuthorization, RecoveryOutcome, ReportRequest, StateRecord, StoredReport, TermRecord,
+    VERSION_CAP,
 };
 use crate::enrollment::{BindingRecord, EnrollmentEntry, EnrollmentRoster};
 use crate::service::admission::AuthenticatedPeer;
@@ -342,6 +348,26 @@ fn keep_on_semantic(error: ControlError) -> bool {
             | ControlError::MissingAuthority
             | ControlError::InvalidAuthority
     )
+}
+
+/// One guarded decision plus the exact enrollment denial keys already checked
+/// at this snapshot anchor. The keys remain only for this invocation and are
+/// still submitted as absent-denial CAS guards.
+struct GuardedDecision {
+    step: scheduler::Step,
+    denials: BTreeMap<(NodeId, Incarnation), Vec<u8>>,
+}
+
+/// The exact logical shard for one managed desired row.
+fn shard_logical(
+    snapshot: &Snapshot,
+    managed: &ManagedRecord,
+    shard: &super::types::ShardRecord,
+) -> ControlResult<LogicalShardId> {
+    managed
+        .routing()?
+        .shard(snapshot.cluster_id, managed.index_id, shard.shard_number)
+        .map_err(|_| ControlError::CorruptMetadata)
 }
 
 /// Sorted unique `(node, incarnation)` pairs that one desired state assigns.
@@ -1040,6 +1066,7 @@ pub(crate) struct CoordinatorDriver<C: Connector> {
     id: CoordinatorId,
     session: Option<CoordinatorSession>,
     roster: Option<EnrollmentRoster>,
+    guarded: Option<GuardedPlacement>,
 }
 
 impl<C: Connector> CoordinatorDriver<C> {
@@ -1050,6 +1077,7 @@ impl<C: Connector> CoordinatorDriver<C> {
             id,
             session: None,
             roster: None,
+            guarded: None,
         }
     }
 
@@ -1070,6 +1098,43 @@ impl<C: Connector> CoordinatorDriver<C> {
             id,
             session: None,
             roster: Some(roster),
+            guarded: None,
+        })
+    }
+
+    /// Build the complete D05-D2 guarded Coordinator driver.
+    ///
+    /// All three placement inputs are explicit: the immutable enrollment roster,
+    /// the matching static capacity roster, and a scoped read-only QPUB source
+    /// plus in-process probe. A partially configured guarded Coordinator is not
+    /// constructible, and the roster-only constructor can never elect a desired
+    /// change without these inputs.
+    pub(crate) fn with_guarded_placement(
+        connector: C,
+        id: CoordinatorId,
+        roster: EnrollmentRoster,
+        capacity: crate::capacity::CapacityRoster,
+        pointer: Arc<dyn PointerReader>,
+        probe: Arc<dyn ReaderSlotProbe>,
+    ) -> ControlResult<Self> {
+        if roster.cluster_id() != connector.cluster_id()
+            || roster.native() != connector.native()
+            || capacity.cluster_id() != connector.cluster_id()
+            || capacity.native() != connector.native()
+        {
+            return Err(ControlError::WrongCluster);
+        }
+        Ok(Self {
+            connector,
+            selector: 0,
+            id,
+            session: None,
+            roster: Some(roster),
+            guarded: Some(GuardedPlacement {
+                capacity,
+                pointer,
+                probe,
+            }),
         })
     }
 
@@ -1257,6 +1322,643 @@ impl<C: Connector> CoordinatorDriver<C> {
         }
     }
 
+    /// Verify one exact candidate's immutable enrollment binding at the
+    /// snapshot anchor. A complete, unrevoked binding is cached for the commit
+    /// in this same invocation; absent, revoked or stale identity is ineligible.
+    async fn enrolled_candidate(
+        &self,
+        store: &mut Store<C::Backend>,
+        deadline: Instant,
+        snapshot: &Snapshot,
+        node: NodeId,
+        incarnation: Incarnation,
+        denials: &mut BTreeMap<(NodeId, Incarnation), Vec<u8>>,
+    ) -> ControlResult<bool> {
+        if let Some(key) = denials.get(&(node, incarnation)) {
+            return Ok(!key.is_empty());
+        }
+        let Some(roster) = self.roster.as_ref() else {
+            return Ok(false);
+        };
+        let Some(entry) = roster.find_node(node, incarnation) else {
+            return Ok(false);
+        };
+        if snapshot.enrollment_current(entry).is_err() {
+            return Ok(false);
+        }
+        match store
+            .participant_denial_key(deadline, snapshot, entry)
+            .await
+        {
+            Ok(key) => {
+                denials.insert((node, incarnation), key);
+                Ok(true)
+            }
+            Err(
+                ControlError::Revoked
+                | ControlError::NotFound
+                | ControlError::NotInitialized
+                | ControlError::StaleAssignment
+                | ControlError::InvalidLifecycle,
+            ) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Read the canonical NORMAL QPUB identity for one exact shard.
+    ///
+    /// Missing, malformed, closed or divergent authority yields `None`; the
+    /// caller defers elective retirement rather than inventing authority.
+    async fn read_shard_authority(
+        &self,
+        store: &mut Store<C::Backend>,
+        snapshot: &Snapshot,
+        deadline: Instant,
+        shard: LogicalShardId,
+    ) -> ControlResult<Option<ShardAuthority>> {
+        let Some(guarded) = self.guarded.as_ref() else {
+            return Ok(None);
+        };
+        let recovery = match store.read_recovery_domain(deadline, snapshot, shard).await {
+            Ok(recovery) => recovery,
+            Err(
+                ControlError::CorruptMetadata
+                | ControlError::Unavailable
+                | ControlError::Deadline
+                | ControlError::SnapshotExpired,
+            ) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let Some(recovery) = recovery else {
+            return Ok(None);
+        };
+        let pointer = match guarded.pointer.read(shard).await {
+            Ok(pointer) => pointer,
+            Err(
+                ControlError::MissingAuthority
+                | ControlError::InvalidAuthority
+                | ControlError::Unavailable
+                | ControlError::Deadline
+                | ControlError::Conflict
+                | ControlError::SnapshotExpired,
+            ) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if pointer.state() != PointerState::Normal
+            || pointer.recovery_generation() != recovery.generation()
+            || pointer.recovery_operation() != recovery.operation()
+        {
+            return Ok(None);
+        }
+        let target = match pointer.committed() {
+            Some(committed) => SlotTarget::Committed(committed),
+            None => SlotTarget::Empty,
+        };
+        Ok(Some(ShardAuthority {
+            target,
+            recovery_generation: recovery.generation(),
+            recovery_operation: recovery.operation(),
+        }))
+    }
+
+    /// Gate one elective MarkDrain on fresh authority and positive probes.
+    ///
+    /// The configured target of other Assign readers in distinct failure domains
+    /// must have exact live reports and positive installed-binding probes that
+    /// select the same freshly re-read canonical NORMAL QPUB identity. The
+    /// retiring reader's own report is never a comparison target.
+    #[allow(clippy::too_many_arguments)]
+    async fn retirement_ready(
+        &self,
+        store: &mut Store<C::Backend>,
+        deadline: Instant,
+        snapshot: &Snapshot,
+        managed: &ManagedRecord,
+        shard: &super::types::ShardRecord,
+        old: &ReaderRecord,
+        plan: &GuardedPlan<'_>,
+        denials: &mut BTreeMap<(NodeId, Incarnation), Vec<u8>>,
+    ) -> ControlResult<bool> {
+        let Some(guarded) = self.guarded.as_ref() else {
+            return Ok(false);
+        };
+        let targets = plan.retirement_targets(managed, shard, old);
+        if targets.len() != usize::from(managed.policy.readers()) {
+            return Ok(false);
+        }
+        for target in &targets {
+            if !self
+                .enrolled_candidate(
+                    store,
+                    deadline,
+                    snapshot,
+                    target.node_id,
+                    target.incarnation,
+                    denials,
+                )
+                .await?
+            {
+                return Ok(false);
+            }
+        }
+        let shard_id = shard_logical(snapshot, managed, shard)?;
+        let Some(authority) = self
+            .read_shard_authority(store, snapshot, deadline, shard_id)
+            .await?
+        else {
+            return Ok(false);
+        };
+        for target in &targets {
+            if !authority.matches_report(snapshot.observed_reader(managed, shard, target)) {
+                return Ok(false);
+            }
+        }
+        let mut requests = Vec::with_capacity(targets.len());
+        for target in &targets {
+            let assignment = Assignment::new(
+                shard_id,
+                AssignmentRole::Reader,
+                target.node_id,
+                target.incarnation,
+                target.assignment_rev,
+            )?;
+            requests.push(SlotProbeRequest::new(
+                self.connector.native(),
+                assignment,
+                None,
+            )?);
+        }
+        let mut results = Vec::with_capacity(requests.len());
+        for chunk in requests.chunks(4) {
+            let chunk_results =
+                futures::future::join_all(chunk.iter().map(|request| guarded.probe.probe(request)))
+                    .await;
+            results.extend(chunk_results);
+        }
+        check_deadline(deadline)?;
+        for (target, result) in targets.iter().zip(results) {
+            let binding: SlotBinding = match result {
+                SlotProbeResult::Ready(binding) | SlotProbeResult::Empty(binding) => binding,
+                SlotProbeResult::Released { .. } | SlotProbeResult::Unavailable => {
+                    return Ok(false);
+                }
+            };
+            let expected = Assignment::new(
+                shard_id,
+                AssignmentRole::Reader,
+                target.node_id,
+                target.incarnation,
+                target.assignment_rev,
+            )?;
+            if binding.assignment != expected
+                || !binding.matches_managed(managed)
+                || !authority.matches_binding(&binding)
+            {
+                return Ok(false);
+            }
+        }
+        let Some(after) = self
+            .read_shard_authority(store, snapshot, deadline, shard_id)
+            .await?
+        else {
+            return Ok(false);
+        };
+        if after != authority {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Require one positive exact physical-release probe before voluntary
+    /// removal of a Drain row. An unavailable probe defers removal.
+    async fn release_ready(
+        &self,
+        deadline: Instant,
+        shard: LogicalShardId,
+        reader: &ReaderRecord,
+    ) -> ControlResult<bool> {
+        let Some(guarded) = self.guarded.as_ref() else {
+            return Ok(false);
+        };
+        let assignment = Assignment::new(
+            shard,
+            AssignmentRole::Reader,
+            reader.node_id,
+            reader.incarnation,
+            reader.assignment_rev,
+        )?;
+        let request = SlotProbeRequest::new(self.connector.native(), assignment, None)?;
+        match guarded.probe.probe(&request).await {
+            SlotProbeResult::Released {
+                assignment: released,
+            } if released == assignment => {
+                check_deadline(deadline)?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// The single guarded decision path: D03 priority and deterministic tie
+    /// order composed with D05-B capacity and D05-A enrollment evidence.
+    #[allow(clippy::too_many_arguments)]
+    async fn guarded_step(
+        &self,
+        store: &mut Store<C::Backend>,
+        snapshot: &Snapshot,
+        plan: &GuardedPlan<'_>,
+        prepared: &crate::capacity::PreparedCapacity<'_>,
+        deadline: Instant,
+    ) -> ControlResult<Option<GuardedDecision>> {
+        let mut denials = BTreeMap::new();
+        // P-2: catalog invalidation / binding reset.
+        for managed in &snapshot.state.managed {
+            let metadata = snapshot
+                .catalog_entry(managed.index_id)
+                .ok_or(ControlError::CorruptMetadata)?;
+            if !metadata.lifecycle().admits_placement() {
+                return Ok(Some(GuardedDecision {
+                    step: scheduler::Step::RemoveManaged(managed.index_id),
+                    denials,
+                }));
+            }
+            if metadata.schema_version().get() != managed.schema_version.get()
+                || metadata.schema_sha() != &managed.schema_sha
+            {
+                return Ok(Some(GuardedDecision {
+                    step: scheduler::Step::ResetSchema {
+                        index: managed.index_id,
+                        schema_version: metadata.schema_version(),
+                        schema_sha: *metadata.schema_sha(),
+                    },
+                    denials,
+                }));
+            }
+        }
+
+        // P-1: invalid membership metadata cleanup and exact physical release.
+        for managed in &snapshot.state.managed {
+            for shard in &managed.shards {
+                if let Some(writer) = &shard.writer
+                    && scheduler::membership_invalid(
+                        snapshot,
+                        writer.node_id,
+                        writer.incarnation,
+                        false,
+                    )
+                {
+                    return Ok(Some(GuardedDecision {
+                        step: scheduler::Step::RemoveWriter {
+                            index: managed.index_id,
+                            shard: shard.shard_number,
+                        },
+                        denials,
+                    }));
+                }
+                let mut sorted: Vec<&ReaderRecord> = shard.readers.iter().collect();
+                sorted.sort_by_key(|reader| reader.node_id);
+                for reader in sorted {
+                    if scheduler::membership_invalid(
+                        snapshot,
+                        reader.node_id,
+                        reader.incarnation,
+                        true,
+                    ) {
+                        return Ok(Some(GuardedDecision {
+                            step: scheduler::Step::RemoveReader {
+                                index: managed.index_id,
+                                shard: shard.shard_number,
+                                node: reader.node_id,
+                                rev: reader.assignment_rev,
+                            },
+                            denials,
+                        }));
+                    }
+                    if reader.mode == ReaderMode::Drain
+                        && matches!(
+                            snapshot.observed_reader(managed, shard, reader),
+                            super::types::ObservedReader::Released
+                        )
+                    {
+                        let shard_id = shard_logical(snapshot, managed, shard)?;
+                        if self.release_ready(deadline, shard_id, reader).await? {
+                            return Ok(Some(GuardedDecision {
+                                step: scheduler::Step::RemoveReader {
+                                    index: managed.index_id,
+                                    shard: shard.shard_number,
+                                    node: reader.node_id,
+                                    rev: reader.assignment_rev,
+                                },
+                                denials,
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+
+        // P-1 cleanup: cancel an already-satisfied replacement (target+1 Assign).
+        for managed in &snapshot.state.managed {
+            let target = usize::from(managed.policy.readers());
+            for shard in &managed.shards {
+                if shard
+                    .readers
+                    .iter()
+                    .any(|reader| reader.mode == ReaderMode::Drain)
+                {
+                    continue;
+                }
+                let assigns: Vec<&ReaderRecord> = shard
+                    .readers
+                    .iter()
+                    .filter(|reader| reader.mode == ReaderMode::Assign)
+                    .collect();
+                if assigns.len() != target + 1 {
+                    continue;
+                }
+                if !assigns
+                    .iter()
+                    .all(|reader| scheduler::profile_enabled(snapshot, reader.node_id))
+                {
+                    continue;
+                }
+                let Some(highest) = assigns.iter().max_by_key(|reader| reader.node_id).copied()
+                else {
+                    continue;
+                };
+                if self
+                    .retirement_ready(
+                        store,
+                        deadline,
+                        snapshot,
+                        managed,
+                        shard,
+                        highest,
+                        plan,
+                        &mut denials,
+                    )
+                    .await?
+                {
+                    return Ok(Some(GuardedDecision {
+                        step: scheduler::Step::MarkDrain {
+                            index: managed.index_id,
+                            shard: shard.shard_number,
+                            node: highest.node_id,
+                            rev: highest.assignment_rev,
+                        },
+                        denials,
+                    }));
+                }
+            }
+        }
+
+        // P0: missing safe writer intent.
+        for managed in &snapshot.state.managed {
+            for shard in &managed.shards {
+                match &shard.writer {
+                    None => {
+                        let candidates = plan.candidates(
+                            prepared,
+                            managed,
+                            shard,
+                            AssignmentRole::WriterIntent,
+                            false,
+                        )?;
+                        for (node, incarnation) in candidates {
+                            if self
+                                .enrolled_candidate(
+                                    store,
+                                    deadline,
+                                    snapshot,
+                                    node,
+                                    incarnation,
+                                    &mut denials,
+                                )
+                                .await?
+                            {
+                                return Ok(Some(GuardedDecision {
+                                    step: scheduler::Step::AssignWriter {
+                                        index: managed.index_id,
+                                        shard: shard.shard_number,
+                                        node,
+                                        incarnation,
+                                    },
+                                    denials,
+                                }));
+                            }
+                        }
+                    }
+                    Some(writer) => {
+                        let draining = snapshot
+                            .state
+                            .profile(writer.node_id)
+                            .is_some_and(|record| record.mode == NodeMode::Draining);
+                        if draining {
+                            let candidates = plan.candidates(
+                                prepared,
+                                managed,
+                                shard,
+                                AssignmentRole::WriterIntent,
+                                true,
+                            )?;
+                            for (node, incarnation) in candidates {
+                                if self
+                                    .enrolled_candidate(
+                                        store,
+                                        deadline,
+                                        snapshot,
+                                        node,
+                                        incarnation,
+                                        &mut denials,
+                                    )
+                                    .await?
+                                {
+                                    return Ok(Some(GuardedDecision {
+                                        step: scheduler::Step::ReplaceWriter {
+                                            index: managed.index_id,
+                                            shard: shard.shard_number,
+                                            node,
+                                            incarnation,
+                                        },
+                                        denials,
+                                    }));
+                                }
+                            }
+                            return Ok(Some(GuardedDecision {
+                                step: scheduler::Step::RemoveWriter {
+                                    index: managed.index_id,
+                                    shard: shard.shard_number,
+                                },
+                                denials,
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+
+        // P1: restore the first reader placement.
+        for managed in &snapshot.state.managed {
+            let target = usize::from(managed.policy.readers());
+            for shard in &managed.shards {
+                let assign = shard
+                    .readers
+                    .iter()
+                    .filter(|reader| reader.mode == ReaderMode::Assign)
+                    .count();
+                let total = shard.readers.len();
+                if assign == 0 && total < target + 1 {
+                    let candidates =
+                        plan.candidates(prepared, managed, shard, AssignmentRole::Reader, false)?;
+                    for (node, incarnation) in candidates {
+                        if self
+                            .enrolled_candidate(
+                                store,
+                                deadline,
+                                snapshot,
+                                node,
+                                incarnation,
+                                &mut denials,
+                            )
+                            .await?
+                        {
+                            return Ok(Some(GuardedDecision {
+                                step: scheduler::Step::AddReader {
+                                    index: managed.index_id,
+                                    shard: shard.shard_number,
+                                    node,
+                                    incarnation,
+                                },
+                                denials,
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+
+        // P2: restore the target reader count.
+        for managed in &snapshot.state.managed {
+            let target = usize::from(managed.policy.readers());
+            for shard in &managed.shards {
+                let assign = shard
+                    .readers
+                    .iter()
+                    .filter(|reader| reader.mode == ReaderMode::Assign)
+                    .count();
+                let total = shard.readers.len();
+                if assign >= 1 && assign < target && total <= target {
+                    let candidates =
+                        plan.candidates(prepared, managed, shard, AssignmentRole::Reader, false)?;
+                    for (node, incarnation) in candidates {
+                        if self
+                            .enrolled_candidate(
+                                store,
+                                deadline,
+                                snapshot,
+                                node,
+                                incarnation,
+                                &mut denials,
+                            )
+                            .await?
+                        {
+                            return Ok(Some(GuardedDecision {
+                                step: scheduler::Step::AddReader {
+                                    index: managed.index_id,
+                                    shard: shard.shard_number,
+                                    node,
+                                    incarnation,
+                                },
+                                denials,
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+
+        // P3: graceful reader replacement.
+        for managed in &snapshot.state.managed {
+            let target = usize::from(managed.policy.readers());
+            for shard in &managed.shards {
+                if shard
+                    .readers
+                    .iter()
+                    .any(|reader| reader.mode == ReaderMode::Drain)
+                {
+                    continue;
+                }
+                let mut candidates: Vec<&ReaderRecord> = shard
+                    .readers
+                    .iter()
+                    .filter(|reader| {
+                        reader.mode == ReaderMode::Assign
+                            && snapshot
+                                .state
+                                .profile(reader.node_id)
+                                .is_some_and(|record| record.mode == NodeMode::Draining)
+                    })
+                    .collect();
+                candidates.sort_by_key(|reader| reader.node_id);
+                let Some(old) = candidates.first().copied() else {
+                    continue;
+                };
+                if self
+                    .retirement_ready(
+                        store,
+                        deadline,
+                        snapshot,
+                        managed,
+                        shard,
+                        old,
+                        plan,
+                        &mut denials,
+                    )
+                    .await?
+                {
+                    return Ok(Some(GuardedDecision {
+                        step: scheduler::Step::MarkDrain {
+                            index: managed.index_id,
+                            shard: shard.shard_number,
+                            node: old.node_id,
+                            rev: old.assignment_rev,
+                        },
+                        denials,
+                    }));
+                }
+                if shard.readers.len() < target + 1 {
+                    let candidates =
+                        plan.candidates(prepared, managed, shard, AssignmentRole::Reader, false)?;
+                    for (node, incarnation) in candidates {
+                        if self
+                            .enrolled_candidate(
+                                store,
+                                deadline,
+                                snapshot,
+                                node,
+                                incarnation,
+                                &mut denials,
+                            )
+                            .await?
+                        {
+                            return Ok(Some(GuardedDecision {
+                                step: scheduler::Step::AddReader {
+                                    index: managed.index_id,
+                                    shard: shard.shard_number,
+                                    node,
+                                    incarnation,
+                                },
+                                denials,
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(None)
+    }
+
     async fn active_inner(
         &mut self,
         session: CoordinatorSession,
@@ -1272,7 +1974,26 @@ impl<C: Connector> CoordinatorDriver<C> {
         let valid_until = checked_renewal_until(renew_start, lease.ttl, deadline)?;
         let deadline = bounded(deadline, valid_until);
         check_deadline(deadline)?;
-        match scheduler::choose_step(&snapshot)? {
+        // Exactly one guarded decision path for every D05 mode entry. A
+        // roster-bearing Coordinator without the complete placement inputs may
+        // renew and run its separately authorized control operations, but it
+        // never falls through to the ungated D03 scheduler.
+        let decision = if let Some(guarded) = self.guarded.as_ref() {
+            let view = snapshot.to_view()?;
+            let charges = super::placement::physical_charges(&snapshot)?;
+            let prepared = guarded.capacity.prepare(&view, charges)?;
+            let plan = GuardedPlan::new(&snapshot)?;
+            self.guarded_step(&mut store, &snapshot, &plan, &prepared, deadline)
+                .await?
+        } else if self.roster.is_some() {
+            None
+        } else {
+            scheduler::choose_step(&snapshot)?.map(|step| GuardedDecision {
+                step,
+                denials: BTreeMap::new(),
+            })
+        };
+        match decision {
             None => {
                 check_deadline(deadline)?;
                 self.session = Some(CoordinatorSession {
@@ -1290,13 +2011,21 @@ impl<C: Connector> CoordinatorDriver<C> {
                 );
                 Ok(CoordinatorTick::Stable { term: session.term })
             }
-            Some(step) => {
+            Some(decision) => {
+                let step = decision.step;
                 let step_kind = scheduler::step_kind(&step);
                 let state = scheduler::apply_step(&snapshot, step)?;
                 let state_rev = state.state_rev;
                 let typed_revision = AssignmentRevision::new(state_rev)?;
                 match self
-                    .commit_state(&mut store, &snapshot, state, session.term, deadline)
+                    .commit_state(
+                        &mut store,
+                        &snapshot,
+                        state,
+                        session.term,
+                        deadline,
+                        Some(&decision.denials),
+                    )
                     .await
                 {
                     Ok(_) => {
@@ -1350,6 +2079,7 @@ impl<C: Connector> CoordinatorDriver<C> {
         mut state: StateRecord,
         term: LeadershipTerm,
         deadline: Instant,
+        checked_denials: Option<&BTreeMap<(NodeId, Incarnation), Vec<u8>>>,
     ) -> ControlResult<i64> {
         let expected = snapshot.state.next_state_revision()?;
         if state.state_rev != expected.get() || term.get() == 0 {
@@ -1373,14 +2103,22 @@ impl<C: Connector> CoordinatorDriver<C> {
         }];
         if let Some(roster) = &self.roster {
             // D05 mode: every participating node must have one complete
-            // immutable binding, and its denial must be absent at commit.
+            // immutable binding, and its denial must be absent at commit. A
+            // binding already verified at this snapshot anchor is reused for
+            // this invocation only; the CAS compare is still the real guard.
             let participants = participant_incarnations(&state)?;
             if participants.len() > MAX_NODES {
                 return Err(ControlError::LimitExceeded);
             }
-            for (node, incarnation) in participants {
+            for (node, incarnation) in &participants {
+                if let Some(denial) =
+                    checked_denials.and_then(|checked| checked.get(&(*node, *incarnation)))
+                {
+                    compares.push(ControlCompare::VersionEq(denial.clone(), 0));
+                    continue;
+                }
                 let entry = roster
-                    .find_node(node, incarnation)
+                    .find_node(*node, *incarnation)
                     .ok_or(ControlError::StaleAssignment)?;
                 let denial = store
                     .participant_denial_key(deadline, snapshot, entry)
@@ -1389,6 +2127,7 @@ impl<C: Connector> CoordinatorDriver<C> {
             }
             let spec = DesiredTxn {
                 cluster: *self.connector.cluster_id().as_bytes(),
+                participants,
                 compares,
                 writes,
             };
@@ -1577,6 +2316,7 @@ impl<C: Connector> CoordinatorDriver<C> {
             state,
             session.term,
             bounded(deadline, session.valid_until),
+            None,
         )
         .await?;
         Ok(AdminOutcome::Changed(next))
@@ -1622,6 +2362,7 @@ impl<C: Connector> CoordinatorDriver<C> {
             state,
             session.term,
             bounded(deadline, session.valid_until),
+            None,
         )
         .await?;
         Ok(AdminOutcome::Changed(next))
@@ -1707,6 +2448,7 @@ impl<C: Connector> CoordinatorDriver<C> {
             state,
             session.term,
             bounded(deadline, session.valid_until),
+            None,
         )
         .await?;
         Ok(AdminOutcome::Changed(next))
@@ -5102,6 +5844,33 @@ impl Coordinator {
     ) -> ControlResult<Self> {
         Ok(Self {
             driver: CoordinatorDriver::with_enrollment(EtcdFactory::new(endpoints), id, roster)?,
+        })
+    }
+
+    /// Build the complete D05-D2 guarded Coordinator over real endpoints.
+    ///
+    /// This constructor is crate-private until D05-G owns the authenticated
+    /// probe transport; the in-crate real-service fixture supplies the actual
+    /// local owner adapter. The capacity, enrollment, pointer and probe inputs
+    /// are validated as one matching cluster identity.
+    #[allow(dead_code)]
+    pub(crate) fn with_guarded_placement(
+        endpoints: ControlEndpoints,
+        id: CoordinatorId,
+        roster: EnrollmentRoster,
+        capacity: crate::capacity::CapacityRoster,
+        pointer: Arc<dyn PointerReader>,
+        probe: Arc<dyn ReaderSlotProbe>,
+    ) -> ControlResult<Self> {
+        Ok(Self {
+            driver: CoordinatorDriver::with_guarded_placement(
+                EtcdFactory::new(endpoints),
+                id,
+                roster,
+                capacity,
+                pointer,
+                probe,
+            )?,
         })
     }
 
