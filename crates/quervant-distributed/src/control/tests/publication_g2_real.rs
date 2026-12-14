@@ -298,7 +298,7 @@ fn owner_qpub(
 /// Independently assemble a QPUB with an installed owner and one committed
 /// generation descriptor.
 #[allow(clippy::too_many_arguments)]
-fn committed_owner_qpub(
+pub(super) fn committed_owner_qpub(
     shard: LogicalShardId,
     revision_value: u64,
     owner_epoch: u64,
@@ -385,7 +385,7 @@ fn assert_term_hits(
     assert_eq!(keys, expected, "term {term} hits");
 }
 
-fn assert_match_all(
+pub(super) fn assert_match_all(
     rig: &RealRig,
     reader: &ExternalGenerationReader<S3ObjectStore>,
     expected: &[&str],
@@ -403,7 +403,7 @@ fn assert_match_all(
 
 /// A forwarding store that counts provider submissions and can hold, withhold or
 /// alter an acknowledgment around the real call.
-struct GuardedStore<S> {
+pub(super) struct GuardedStore<S> {
     inner: S,
     creates: AtomicU64,
     puts: AtomicU64,
@@ -425,7 +425,7 @@ struct Pause {
 }
 
 impl<S> GuardedStore<S> {
-    fn new(inner: S) -> Self {
+    pub(super) fn new(inner: S) -> Self {
         Self {
             inner,
             creates: AtomicU64::new(0),
@@ -443,7 +443,7 @@ impl<S> GuardedStore<S> {
         }
     }
 
-    fn counts(&self) -> (u64, u64, u64) {
+    pub(super) fn counts(&self) -> (u64, u64, u64) {
         (
             self.creates.load(Ordering::SeqCst),
             self.swaps.load(Ordering::SeqCst),
@@ -451,7 +451,7 @@ impl<S> GuardedStore<S> {
         )
     }
 
-    fn reset(&self) {
+    pub(super) fn reset(&self) {
         self.creates.store(0, Ordering::SeqCst);
         self.puts.store(0, Ordering::SeqCst);
         self.swaps.store(0, Ordering::SeqCst);
@@ -461,19 +461,19 @@ impl<S> GuardedStore<S> {
         self.get_keys.lock().unwrap().clear();
     }
 
-    fn heads(&self) -> u64 {
+    pub(super) fn heads(&self) -> u64 {
         self.heads.load(Ordering::SeqCst)
     }
 
-    fn puts(&self) -> u64 {
+    pub(super) fn puts(&self) -> u64 {
         self.puts.load(Ordering::SeqCst)
     }
 
-    fn get_keys(&self) -> Vec<String> {
+    pub(super) fn get_keys(&self) -> Vec<String> {
         self.get_keys.lock().unwrap().clone()
     }
 
-    fn versioned_reads(&self) -> u64 {
+    pub(super) fn versioned_reads(&self) -> u64 {
         self.versioned_reads.load(Ordering::SeqCst)
     }
 
@@ -597,52 +597,52 @@ impl<S: ConditionalObjectStore> ConditionalObjectStore for GuardedStore<S> {
 // Real fixture.
 // ---------------------------------------------------------------------------
 
-struct RealRig {
-    cluster: ClusterFixture,
-    fixture: PublicationFixture,
-    index: IndexId,
-    coord: Coordinator,
-    node: NodeAgent,
-    root: Arc<S3ObjectStore>,
-    writer: Arc<S3ObjectStore>,
-    reader: Arc<S3ObjectStore>,
-    store: Arc<GuardedStore<S3ObjectStore>>,
-    verifier: PublicationVerifier,
-    schema: Schema,
-    workspace: PathBuf,
-    reader_workspace: PathBuf,
+pub(super) struct RealRig {
+    pub(super) cluster: ClusterFixture,
+    pub(super) fixture: PublicationFixture,
+    pub(super) index: IndexId,
+    pub(super) coord: Coordinator,
+    pub(super) node: NodeAgent,
+    pub(super) root: Arc<S3ObjectStore>,
+    pub(super) writer: Arc<S3ObjectStore>,
+    pub(super) reader: Arc<S3ObjectStore>,
+    pub(super) store: Arc<GuardedStore<S3ObjectStore>>,
+    pub(super) verifier: PublicationVerifier,
+    pub(super) schema: Schema,
+    pub(super) workspace: PathBuf,
+    pub(super) reader_workspace: PathBuf,
 }
 
 impl RealRig {
-    fn shard(&self) -> LogicalShardId {
+    pub(super) fn shard(&self) -> LogicalShardId {
         logical_shard(self.index, 0)
     }
 
-    fn layout(&self) -> &Layout {
+    pub(super) fn layout(&self) -> &Layout {
         &self.fixture.layouts[0]
     }
 
-    fn pointer_path(&self) -> String {
+    pub(super) fn pointer_path(&self) -> String {
         self.pointer_path_at(0)
     }
 
-    fn pointer_path_at(&self, shard: usize) -> String {
+    pub(super) fn pointer_path_at(&self, shard: usize) -> String {
         assert!(shard < self.fixture.layouts.len(), "covered shard");
         self.fixture.layouts[shard].full("authority/CURRENT")
     }
 
-    fn shard_at(&self, shard: u32) -> LogicalShardId {
+    pub(super) fn shard_at(&self, shard: u32) -> LogicalShardId {
         logical_shard(self.index, shard)
     }
 
-    fn relative(&self, key: &ObjectKey) -> String {
+    pub(super) fn relative(&self, key: &ObjectKey) -> String {
         key.as_str()
             .strip_prefix(&format!("{}/", self.layout().shard_root()))
             .unwrap_or_else(|| panic!("key outside the shard root: {}", key.as_str()))
             .to_owned()
     }
 
-    fn intent_path(&self, intent: &PublicationIntent) -> String {
+    pub(super) fn intent_path(&self, intent: &PublicationIntent) -> String {
         let key = intent_key(
             self.shard(),
             generation(intent.generation()),
@@ -652,12 +652,12 @@ impl RealRig {
         self.layout().full(&self.relative(&key))
     }
 
-    fn history_path(&self, generation_value: u64) -> String {
+    pub(super) fn history_path(&self, generation_value: u64) -> String {
         let key = history_key(self.shard(), generation(generation_value)).unwrap();
         self.layout().full(&self.relative(&key))
     }
 
-    fn caller(&self, node: u64, incarnation: u64) -> PublicationCaller {
+    pub(super) fn caller(&self, node: u64, incarnation: u64) -> PublicationCaller {
         let principal = Principal::new("writer-node".to_owned(), ServiceRole::SearchNode);
         let enrollment = NodeEnrollment::new(
             "writer-node",
@@ -668,7 +668,7 @@ impl RealRig {
         PublicationCaller::node(&principal, &enrollment).unwrap()
     }
 
-    fn owner(&self, node: u64, incarnation: u64, owner_epoch: u64) -> InstalledOwner {
+    pub(super) fn owner(&self, node: u64, incarnation: u64, owner_epoch: u64) -> InstalledOwner {
         InstalledOwner::new(
             NodeId::new(node).unwrap(),
             Incarnation::new(incarnation).unwrap(),
@@ -679,7 +679,7 @@ impl RealRig {
         .unwrap()
     }
 
-    async fn prepare(
+    pub(super) async fn prepare(
         &self,
         base: RemoteBaseGeneration,
         key: &str,
@@ -688,7 +688,7 @@ impl RealRig {
         self.prepare_document(base, document(key, value)).await
     }
 
-    async fn prepare_text(
+    pub(super) async fn prepare_text(
         &self,
         base: RemoteBaseGeneration,
         key: &str,
@@ -697,7 +697,7 @@ impl RealRig {
         self.prepare_document(base, text_document(key, text)).await
     }
 
-    async fn prepare_document(
+    pub(super) async fn prepare_document(
         &self,
         base: RemoteBaseGeneration,
         document: Document,
@@ -726,7 +726,7 @@ impl RealRig {
         prepared
     }
 
-    async fn open_reader(
+    pub(super) async fn open_reader(
         &self,
         selected: &RemoteGeneration,
     ) -> ExternalGenerationReader<S3ObjectStore> {
@@ -746,7 +746,7 @@ impl RealRig {
         .expect("open scoped reader from committed generation")
     }
 
-    fn search_keys(
+    pub(super) fn search_keys(
         &self,
         reader: &ExternalGenerationReader<S3ObjectStore>,
         query: Query,
@@ -772,7 +772,7 @@ impl RealRig {
         keys
     }
 
-    fn attempt(
+    pub(super) fn attempt(
         &self,
         expected_revision: u64,
         base: RemoteBaseGeneration,
@@ -792,7 +792,7 @@ impl RealRig {
         .unwrap()
     }
 
-    fn intent(
+    pub(super) fn intent(
         &self,
         attempt: &PublishAttempt,
         node: u64,
@@ -802,7 +802,7 @@ impl RealRig {
         PublicationIntent::new(attempt.clone(), self.owner(node, incarnation, owner_epoch)).unwrap()
     }
 
-    async fn publish(
+    pub(super) async fn publish(
         &mut self,
         caller: &PublicationCaller,
         attempt: PublishAttempt,
@@ -813,24 +813,24 @@ impl RealRig {
             .await
     }
 
-    async fn etcd_image(&mut self) -> BTreeMap<Vec<u8>, RawRecord> {
+    pub(super) async fn etcd_image(&mut self) -> BTreeMap<Vec<u8>, RawRecord> {
         self.cluster.root().snapshot(b"/quervant/v1/").await.records
     }
 
-    async fn acquire(&mut self, id: u64) -> Coordinator {
+    pub(super) async fn acquire(&mut self, id: u64) -> Coordinator {
         acquire(&mut self.cluster, id).await
     }
 
-    async fn restart_writer(&mut self) {
+    pub(super) async fn restart_writer(&mut self) {
         reassign_writer(&mut self.node, &mut self.coord, &self.cluster).await;
     }
 
-    fn pointer(&self) -> PublicationPointer {
+    pub(super) fn pointer(&self) -> PublicationPointer {
         let bytes = self.fixture.root_get(&self.pointer_path()).body;
         PublicationPointer::decode(&bytes, self.shard()).expect("canonical pointer bytes")
     }
 
-    fn authority() -> crate::control::RecoveryAuthorization {
+    pub(super) fn authority() -> crate::control::RecoveryAuthorization {
         let principal = Principal::new(
             "publication-authority".to_owned(),
             ServiceRole::PublicationAuthority,
@@ -838,7 +838,7 @@ impl RealRig {
         crate::control::RecoveryAuthorization::issue(&principal).expect("authority role")
     }
 
-    async fn recover(
+    pub(super) async fn recover(
         &mut self,
         operation: RecoveryOperationId,
     ) -> Result<crate::control::RecoveryOutcome, ControlError> {
@@ -855,7 +855,7 @@ impl RealRig {
             .await
     }
 
-    async fn gate(&mut self) -> crate::catalog::codec::RecoveryControl {
+    pub(super) async fn gate(&mut self) -> crate::catalog::codec::RecoveryControl {
         let image = self.etcd_image().await;
         let record = image
             .get(&recovery_key(self.index, 0))
@@ -863,7 +863,7 @@ impl RealRig {
         crate::catalog::codec::RecoveryControl::decode(&record.value).expect("valid gate")
     }
 
-    async fn allocation(&mut self) -> crate::catalog::codec::GrantAllocation {
+    pub(super) async fn allocation(&mut self) -> crate::catalog::codec::GrantAllocation {
         let image = self.etcd_image().await;
         let record = image
             .get(&grant_key(self.index, 0))
@@ -872,7 +872,7 @@ impl RealRig {
     }
 
     /// The exact manifest bytes of one prepared generation, read by root.
-    fn manifest_bytes(&self, candidate: &RemoteGeneration) -> Vec<u8> {
+    pub(super) fn manifest_bytes(&self, candidate: &RemoteGeneration) -> Vec<u8> {
         let key = manifest_key(
             self.shard(),
             generation(candidate.generation()),
@@ -894,7 +894,7 @@ impl RealRig {
 
 impl RealRig {
     /// Remove the disposable local workspaces and stop the owned etcd cluster.
-    async fn finish(self) {
+    pub(super) async fn finish(self) {
         let _ = std::fs::remove_dir_all(&self.workspace);
         let _ = std::fs::remove_dir_all(&self.reader_workspace);
         let _ = std::fs::remove_dir_all(self.verifier.workspace_root());
@@ -968,7 +968,7 @@ async fn reassign_writer(node: &mut NodeAgent, coord: &mut Coordinator, cluster:
     }
 }
 
-async fn real_rig(label: &str) -> RealRig {
+pub(super) async fn real_rig(label: &str) -> RealRig {
     real_rig_with(label, numeric_schema()).await
 }
 

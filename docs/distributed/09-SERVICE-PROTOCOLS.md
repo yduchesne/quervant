@@ -200,3 +200,41 @@ Server shutdown is one bounded cooperative budget covering both the transport dr
 and tracked application work, with typed `DrainTimeout`/`Lifecycle` failures and an
 explicit caller responsibility to tear down the owning runtime when the budget
 expires. See [D01-RPC-FOUNDATION.md](D01-RPC-FOUNDATION.md) §11.
+
+## DS-001-11 — D05-E2 Authority transport (implemented)
+
+D05-E2 adds a separate internal package
+`quervant.internal.authority.v1` with exactly two unary methods:
+`PublishGeneration` (capability 3) and `ReconcilePublication` (capability 4).
+The D01 `quervant.internal.control.v1.InternalNodeControl` service remains
+unchanged and continues to advertise only capabilities `[1, 2]` and its original
+role matrix.
+
+- The Authority server extracts node identity only from the verified mTLS
+  client leaf, authorizes the exact Search Node role before body interpretation,
+  validates each call's version-1/CallHeader/required-method-capability/deadline
+  envelope, then validates the typed attempt or canonical QINT and exact shard
+  scope. It enters the existing D05-E application admission on every call; no
+  channel or prior call caches authorization.
+- The Authority client requires configured CA, expected DNS name and a nonzero
+  pinned Authority server-leaf SHA-256 fingerprint. The rustls WebPKI verifier
+  performs chain, validity, usage, DNS and signature checks; the pin is checked
+  only after that verification succeeds. A channel is bound to one endpoint, CA,
+  DNS name, pin and client identity; changed trust requires a new verified
+  channel. There is no plaintext or native-root fallback.
+- Requests and replies are capped at 16,384 encoded bytes in both directions,
+  QINT remains bounded at 512 bytes, default server admission is 16 connections,
+  8 streams per connection, 16 active calls, 4 per principal and one exclusive
+  Coordinator turn with no wait queue, and one client owns at most 8 nonblocking
+  outstanding calls with no automatic retry.
+- Replies echo the request id, selected version, method, capability and the
+  typed attempt or canonical QINT; the client checks every echoed field and the
+  closed outcome. Server gRPC status details are used only for pre-dispatch
+  `ServiceError` refusals. After possible submission, an absent, malformed or
+  mismatched reply, transport loss, timeout or cancellation is a typed unknown
+  outcome bound to the original attempt or intent; only D04's independently
+  observed committed current/historical result establishes success.
+- `ReconcilePublication` is read-only and never makes a publication current or
+  mutates the pointer. This transport exposes no arbitrary-history, pointer-image,
+  provider-token, credential, grant, enrollment or recovery RPC and does not close
+  G2 host-supervision, arbitrary-provider or out-of-band rollback residual risks.

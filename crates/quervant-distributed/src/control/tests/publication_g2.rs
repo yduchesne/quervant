@@ -4165,5 +4165,9 @@ async fn recovery_h21_successor_resume_and_competing_operations() {
     let _ = shard;
 }
 
+#[path = "authority_rpc_native.rs"]
+mod authority_rpc_native;
+#[path = "authority_rpc_real.rs"]
+mod authority_rpc_real;
 #[path = "publication_service_native.rs"]
 mod publication_service_native;

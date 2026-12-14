@@ -472,6 +472,74 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
         }
     }
 
+    /// Returns the configured admission limits for the transport composition.
+    #[must_use]
+    pub(crate) fn limits(&self) -> RpcLimits {
+        *self.admission.limits()
+    }
+
+    /// Returns the shared connection/work statistics handle.
+    #[must_use]
+    pub(crate) fn shared_stats(&self) -> Arc<super::ServiceStats> {
+        self.admission.shared_stats()
+    }
+
+    /// Records one refused call before dispatch (used by the wire adapter for
+    /// body-decode failures after envelope admission).
+    pub(crate) fn record_pre_dispatch_rejection(&self) {
+        self.stats.reject();
+    }
+
+    /// Performs only envelope authentication, role/version/capability/deadline
+    /// validation and nonblocking work admission.
+    ///
+    /// The returned context owns the permits, deadline and cancellation token.
+    /// Body decoding, exact scope verification and dispatch follow separately so
+    /// the transport adapter can reject a malformed body only after role and
+    /// envelope checks without acquiring a second admission or caching proof.
+    ///
+    /// # Errors
+    ///
+    /// Returns a fixed, redacted [`ServiceError`] for any refusal before body
+    /// interpretation and before any permit is held on failure.
+    pub(crate) fn admit_envelope(
+        &self,
+        leaf_der: Option<&[u8]>,
+        method: ApplicationMethod,
+        header: &HeaderInput,
+        grpc_timeout: Option<&str>,
+    ) -> Result<ApplicationContext, ServiceError> {
+        let peer = self.admission.authenticate(leaf_der)?;
+        self.admission.authorize_application(&peer, method)?;
+        let validated: ValidatedHeader =
+            validate_header(header, self.admission.limits().max_timeout_ms())?;
+        self.admission
+            .admit_application(peer, method, &validated, grpc_timeout)
+    }
+
+    /// Verifies that a decoded body targets exactly the configured scope and
+    /// that no host renewal is due, without taking the Coordinator turn.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Forbidden` for a scope mismatch or `Unavailable` while a renewal
+    /// is due.
+    pub(crate) fn check_scope(
+        &self,
+        context: &ApplicationContext,
+        shard: LogicalShardId,
+    ) -> Result<(), ServiceError> {
+        if shard != self.scope.shard() {
+            self.stats.reject();
+            return Err(ServiceError::new(
+                ErrorCode::Forbidden,
+                Some(context.request_id()),
+            ));
+        }
+        self.refuse_if_renewal_due(context)?;
+        Ok(())
+    }
+
     /// Admits and dispatches exactly one authorized publication generation.
     ///
     /// The target scope, fresh pinned D05-A enrollment and sealed node caller
@@ -492,7 +560,25 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
         attempt: PublishAttempt,
     ) -> Result<ApplicationOutcome, ServiceError> {
         let method = ApplicationMethod::PublishGeneration;
-        let context = self.admit(leaf_der, method, header, grpc_timeout, attempt.shard())?;
+        let context = self.admit_envelope(leaf_der, method, header, grpc_timeout)?;
+        self.check_scope(&context, attempt.shard())?;
+        self.dispatch_publish_admitted(context, attempt).await
+    }
+
+    /// Dispatches one already-envelope-admitted publication generation.
+    ///
+    /// The supplied context must have been minted by [`Self::admit_envelope`]
+    /// and the scope checked by [`Self::check_scope`]. It owns the permits,
+    /// deadline and cancellation token for the whole operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns a fixed [`ServiceError`] for pre-dispatch refusals.
+    pub(crate) async fn dispatch_publish_admitted(
+        &self,
+        context: ApplicationContext,
+        attempt: PublishAttempt,
+    ) -> Result<ApplicationOutcome, ServiceError> {
         #[cfg(test)]
         if let Err(error) = self.pause_at_service_entry(&context).await {
             self.stats.reject();
@@ -572,7 +658,21 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
         intent: PublicationIntent,
     ) -> Result<ApplicationOutcome, ServiceError> {
         let method = ApplicationMethod::ReconcilePublication;
-        let context = self.admit(leaf_der, method, header, grpc_timeout, intent.shard())?;
+        let context = self.admit_envelope(leaf_der, method, header, grpc_timeout)?;
+        self.check_scope(&context, intent.shard())?;
+        self.dispatch_reconcile_admitted(context, intent).await
+    }
+
+    /// Dispatches one already-envelope-admitted read-only reconciliation.
+    ///
+    /// # Errors
+    ///
+    /// Returns a fixed [`ServiceError`] for pre-dispatch refusals.
+    pub(crate) async fn dispatch_reconcile_admitted(
+        &self,
+        context: ApplicationContext,
+        intent: PublicationIntent,
+    ) -> Result<ApplicationOutcome, ServiceError> {
         #[cfg(test)]
         if let Err(error) = self.pause_at_service_entry(&context).await {
             self.stats.reject();
@@ -634,34 +734,6 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
                 result: PublicationCallResult::Failed(PublishError::Deadline),
             }),
         }
-    }
-
-    /// Validates the envelope, authenticates and authorizes the exact call and
-    /// checks the exact target scope.
-    fn admit(
-        &self,
-        leaf_der: Option<&[u8]>,
-        method: ApplicationMethod,
-        header: &HeaderInput,
-        grpc_timeout: Option<&str>,
-        shard: LogicalShardId,
-    ) -> Result<ApplicationContext, ServiceError> {
-        let peer = self.admission.authenticate(leaf_der)?;
-        self.admission.authorize_application(&peer, method)?;
-        let validated: ValidatedHeader =
-            validate_header(header, self.admission.limits().max_timeout_ms())?;
-        let context = self
-            .admission
-            .admit_application(peer, method, &validated, grpc_timeout)?;
-        if shard != self.scope.shard() {
-            self.stats.reject();
-            return Err(ServiceError::new(
-                ErrorCode::Forbidden,
-                Some(context.request_id()),
-            ));
-        }
-        self.refuse_if_renewal_due(&context)?;
-        Ok(context)
     }
 
     /// Refuses publication dispatch while a dropped or uncertain invocation
